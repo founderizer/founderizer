@@ -22663,14 +22663,15 @@ def need_gives(need_id):
 def need_give_door(agent, repo, level):
     """Why Give cannot give `agent` this repository at this level because the door checks its commits, in words for
     the manager, or None (owner feature pool_default, the coordinator's read of 25 November 2026): one that the door
-    syncs to a server (door.gitops) or that an Operator holds as a commit target (resource_kept "fleet"), whose commits
-    the door checks (NEVER_PATHS), so a token of a grant would let a session commit around those checks; and one that
-    the door made (new-projects plan N3), which goes at write at most, and never to an agent that holds a server
-    through the door (grant_check). The product's own repositories have their own words (repo_vendor)."""
+    syncs to a server (door.gitops) or that an Operator holds as a commit target (resource_kept "door_target", which the
+    owner's own level opens), whose commits the door checks (NEVER_PATHS), so a token of a grant would let a session
+    commit around those checks; and one that the door made (new-projects plan N3), which goes at write at most, and
+    never to an agent that holds a server through the door (grant_check). The product's own repositories have their own
+    words (repo_vendor)."""
     import door_targets
     if door_targets.vendor(repo):
         return None
-    if resource_kept(f"repo:{repo}") == "fleet":
+    if resource_kept(f"repo:{repo}") in ("fleet", "door_target"):
         return (f"The door checks each commit to {repo}, which it syncs to a server or which an Operator commits to, "
                 f"so Give does not give it: a grant would let a session commit around those checks. Give that part of "
                 f"the work to the agent that commits to it through the door.")
@@ -54007,6 +54008,9 @@ def resource_pool():
 # app gives by its Tailscale tag. The vault's own keys, the release and tester signers and the owner's access keys are
 # files and Keychain items, never secrets of the catalog, so no grant reaches them.
 RESOURCE_KEPT = {"fleet": "the fleet runs on it, so only the owner gives it",
+                 # a commit target of the door (an Operator commits to it through the door): any level of the owner's
+                 # own opens it at that level
+                 "door_target": "the door checks each commit to it, so only the owner gives it, with their own level",
                  "owner": "the owner keeps it, so only the owner gives it",
                  # the product's own private source (product_source): in no default, ever
                  "source": "it is the product's own private source, which developer agents get through the agents' "
@@ -54163,7 +54167,7 @@ def kept_word(why):
     """The `kept` that the owner's page and the manager read: a key or an app that moves money, the product's private
     source, and an app of a code, cloud, DNS or gateway host or with an administrator's scope (kept_app), are kept as
     the owner's."""
-    return "owner" if why in ("money", "source", "code", "cloud", "admin", "gateway", "secrets") else why
+    return "owner" if why in ("money", "source", "code", "cloud", "admin", "gateway", "secrets", "door_target") else why
 
 
 def vault_unpooled():
@@ -54243,8 +54247,15 @@ def resource_kept(rid, team=None):
         # (NEVER_PATHS: policy.hujson, .github/**, AGENTS.md); a direct write token would go around that (the Door
         # area's read of the pool default). A read that the manager gave an Operator is no target, so it keeps
         # nothing (a Mac app before the targets of UI-API 1.364 still makes it one: VAULT.md limit 32). One that the
-        # door made stays as N3 gives it.
-        return "fleet"
+        # door made stays as N3 gives it. Any level of the owner's own opens it at that level, as their level opens a
+        # key that moves money (the Door area's ruling of 28 November 2026: operator_needs_owner asks for write or
+        # deploy, and the row refused any level, so each write grant there was a card for ever). A read holds no
+        # commit power; at write or deploy GitHub's branch protection or rulesets are the owner's tool for the commits
+        # (VAULT.md limit 32). An Operator's own grant still needs write or deploy on the row (operator_needs_owner).
+        entry = (team.get("resources") or {}).get(rid)
+        if isinstance(entry, dict) and entry.get("max"):
+            return None
+        return "door_target"
     entry = (team.get("resources") or {}).get(rid)
     if isinstance(entry, dict) and entry.get("owner") is True:
         return "owner"
@@ -54634,7 +54645,6 @@ def save_resource(body):
     "default" takes the entry out, so the default counts again. The owner's own grants do not change with it; only who
     may hand this resource out. A new standing of one of the product's own repositories is refused, as grant_check would
     refuse each grant from it; one from before can be taken out, and validate_team keeps it."""
-    import door_targets
     rid, policy = body["resource"], body["policy"]
     kind, what = resource_parts(rid)
 
@@ -54647,10 +54657,9 @@ def save_resource(body):
             raise Refusal(400, str(e)) from None
         if pool.get(rid) == entry or (entry is None and rid not in pool):
             return False
-        if entry is not None and entry.get("max") and kind == "repo" and door_targets.vendor(what):
-            raise Refusal(400, code="repo_vendor", names={"repo": what})
-        if entry is not None and entry.get("max") and resource_kept(rid, team) == "fleet":
-            raise Refusal(400, f"{resource_phrase(kind, what)}: {RESOURCE_KEPT['fleet']}")
+        refused = resource_level_refusal(rid, entry, team)
+        if refused:
+            raise refused
         if entry is None:
             pool.pop(rid, None)
         else:
@@ -54668,6 +54677,22 @@ def save_resource(body):
         emit(manager_name(), "say", f"[hub] The owner changed the standing of {resource_phrase(kind, what)}: {said}." +
              (team_no_holder_for(rid) if (entry or {}).get("max") else ""))
     return dict(result, resource=rid, policy=entry)
+
+
+def resource_level_refusal(rid, entry, team):
+    """None, or the Refusal of the owner's own level `entry` for one resource in `team` (POST /ui/resources): a level
+    on one of the product's own repositories, or on a resource that the fleet runs on. A commit target of the door
+    takes any level, which opens it at that level (the Door area's ruling of 28 November 2026). No level (None, or
+    "Only you") is never refused."""
+    import door_targets
+    if entry is None or not entry.get("max"):
+        return None
+    kind, what = resource_parts(rid)
+    if kind == "repo" and door_targets.vendor(what):
+        return Refusal(400, code="repo_vendor", names={"repo": what})
+    if resource_kept(rid, team) == "fleet":
+        return Refusal(400, f"{resource_phrase(kind, what)}: {RESOURCE_KEPT['fleet']}")
+    return None
 
 
 def take_resource(body):
@@ -55202,10 +55227,11 @@ def team_section_change(was, now_):
     whole = f"Before:\n\n{team_quote(was) if was else '> (none)'}\n\nAfter:\n\n{team_quote(now_) if now_ else '> (removed)'}"
     if not was or not now_:
         return whole
-    import difflib
     old, new = ([line for line in text.split("\n") if line.strip()] for text in (was, now_))
     blocks, kept = [], 0
-    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, old, new, autojunk=False).get_opcodes():
+    # at a bounded cost (team_diff_ops): the card's sweep runs this under LOCK each minute, and a section of 8,000
+    # characters can hold 4,000 lines of two words that alternate
+    for op, i1, i2, j1, j2 in team_diff_ops(old, new):
         if op == "equal":
             kept += i2 - i1
         else:
@@ -55981,14 +56007,26 @@ TEAM_DIFF_SMALL = 100000
 TEAM_DIFF_CELLS = 4000000
 
 
-def team_diff_ops(old, new):
-    """difflib's opcodes of two lists (the paragraphs or the lines of a team card's change), at a bounded cost. The
-    items that both lists share at their start and at their end are equal with no search, and the matcher compares only
-    the rest, while the pairs of equal items in it (an item of the one list and an equal item of the other) are at most
-    TEAM_DIFF_PAIRS and its cells (its items before times its items after) at most TEAM_DIFF_CELLS, or its cells at most
-    TEAM_DIFF_SMALL. Past that, the rest is one change, whole before and whole after (the fit reader of the knowledge
-    key fix, S2 of 28 November 2026: a text of repeated paragraphs held LOCK for a minute)."""
+def team_diff_ops(old, new, cut=None):
+    """Opcodes in difflib's form of two lists (the paragraphs or the lines of a team card's change), at a bounded cost.
+    Two lists within the bound below go to the matcher whole, so the opcodes are difflib's own (the order check reads
+    them line by line, and a cut of a shared start and end aligns repeated lines in another way: the reader of 28
+    November 2026 found 23% of small lists with other opcodes). Past it, the items that both lists share at their start
+    and at their end are equal with no search, and the matcher compares only the rest, while the pairs of equal items in
+    it (an item of the one list and an equal item of the other) are at most TEAM_DIFF_PAIRS and its cells (its items
+    before times its items after) at most TEAM_DIFF_CELLS, or its cells at most TEAM_DIFF_SMALL. Past that, the rest is
+    one change, whole before and whole after (the fit reader of the knowledge key fix, S2 of 28 November 2026: a text of
+    repeated paragraphs held LOCK for a minute), and `cut`, a list when the caller gives one, gets True: a caller that
+    must not judge such a change line by line (profile_order_change) reads it there."""
     import difflib
+
+    def fits(a, b):
+        counts, cells = collections.Counter(b), len(a) * len(b)
+        return cells <= TEAM_DIFF_SMALL or cells <= TEAM_DIFF_CELLS and sum(counts[x] for x in a) <= TEAM_DIFF_PAIRS
+    if old == new:                  # no search, and the same opcodes as the matcher's
+        return [("equal", 0, len(old), 0, len(new))] if old else []
+    if fits(old, new):
+        return difflib.SequenceMatcher(None, old, new, autojunk=False).get_opcodes()
     head = 0
     while head < len(old) and head < len(new) and old[head] == new[head]:
         head += 1
@@ -55997,13 +56035,13 @@ def team_diff_ops(old, new):
         tail += 1
     a, b = old[head:len(old) - tail], new[head:len(new) - tail]
     ops = [("equal", 0, head, 0, head)] if head else []
-    counts = collections.Counter(b)
-    cells = len(a) * len(b)
-    if cells <= TEAM_DIFF_SMALL or cells <= TEAM_DIFF_CELLS and sum(counts[x] for x in a) <= TEAM_DIFF_PAIRS:
+    if fits(a, b):
         ops += [(op, i1 + head, i2 + head, j1 + head, j2 + head)
                 for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes()]
     else:
         ops.append(("replace", head, head + len(a), head, head + len(b)))
+        if cut is not None:
+            cut.append(True)
     if tail:
         ops.append(("equal", len(old) - tail, len(old), len(new) - tail, len(new)))
     return ops
@@ -56418,16 +56456,21 @@ def profile_order_change(p, was, now_, rev):
     """(lines, miss, words) of one profile of a plan whose free sections go from `was` to `now_` ({title: section}): the
     lines of its record, the words of the first thing that no order may do (or None), and True when the plan gives
     this profile a word or a form that is neither of before nor a piece that comes back by the rules. A line that
-    leaves takes its piece with it whole (order_pieces); what stays is checked whole, by its text (order_text)."""
-    import difflib
+    leaves takes its piece with it whole (order_pieces); what stays is checked whole, by its text (order_text). A
+    section whose lines are past team_diff_ops' bound has no line judged by itself: its miss says so, and the plan is
+    never an order (profile_order: a shorter profile is refused, as F15 keeps it off a card; any other is a card)."""
     n, lines, miss, words, places, back = p["agent"], [], None, False, None, profile_order_back(p["agent"])
     for title in list(was) + [t for t in now_ if t not in was]:
         (before, opener), (after, _) = (order_pieces(x[title]["text"] if title in x else "") for x in (was, now_))
         a = [(k, line) for k, piece in enumerate(before) for line in piece[0]]
         b = [(k, line) for k, piece in enumerate(after) for line in piece[0]]
-        gone, came, first = collections.Counter(), collections.Counter(), {}
-        for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, [x for _, x in a], [x for _, x in b],
-                                                          autojunk=False).get_opcodes():
+        gone, came, first, cut = collections.Counter(), collections.Counter(), {}, []
+        ops = team_diff_ops([x for _, x in a], [x for _, x in b], cut)
+        if cut:
+            return lines, (f"the lines of {title} in the profile of {p['role']} repeat so often that the hub cannot "
+                           f"tell which ones leave: take out the lines of one place of that section in each "
+                           f"plan."), True
+        for op, i1, i2, j1, j2 in ops:
             if op != "equal":
                 gone.update(k for k, _ in a[i1:i2])
                 came.update(k for k, _ in b[j1:j2])
@@ -56437,9 +56480,10 @@ def profile_order_change(p, was, now_, rev):
         into = {k for k in came if came[k] == len(after[k][0])}
         if set(came) != into or order_text(before, out) != order_text(after, into):
             words = True                    # a word or the form of what stays
+        seen = collections.Counter(x for piece in after for x in piece[0])     # once for the section, not per piece
         for k in sorted(into):              # C4: only a piece that an order took out, just after the one line before
             prior = after[k - 1][0][-1] if k else None
-            once = prior is None or sum(x == prior for piece in after for x in piece[0]) == 1
+            once = prior is None or seen[prior] == 1
             text = "\n".join(after[k][0])
             if after[k][1] is None or back[(title, text, prior)] < 1 or not once:
                 words = True

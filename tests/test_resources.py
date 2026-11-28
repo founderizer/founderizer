@@ -370,10 +370,38 @@ class Resources(OwnerAPI):
         hub.TEAM["door"] = {"gitops": {"acme/web": {"sync": "argocd", "agents": ["shopper"]}}}
         self.assertEqual(hub.resource_kept("repo:acme/web"), "fleet")
         hub.TEAM.pop("door")
-        # and an Operator's repository, a commit target of the door, whose commits it checks (NEVER_PATHS)
+        # and an Operator's repository, a commit target of the door, whose commits it checks (NEVER_PATHS): kept, but
+        # any level of the owner's own opens it at that level (the Door area's ruling of 28 November 2026), and the
+        # Operator's own grant still needs write or deploy on the row (operator_needs_owner). Bugs: the row refuses the
+        # owner's level, so each grant there is a card for ever; or a read on the row lets the manager give the
+        # Operator a hold that the door turns into commits; or the gitops and vendor rows open too
         hub.TEAM["agents"]["shopper"]["servers"] = {"web-1": "fix"}
-        self.assertEqual(hub.resource_kept("repo:acme/web"), "fleet")
+        self.assertEqual(hub.resource_kept("repo:acme/web"), "door_target")
+        self.assertEqual(hub.kept_word("door_target"), "owner")
         self.refused("dev", "repo:acme/web", "read")       # its words send the work to shopper, which holds it
+        level = lambda top: hub.resource_level_refusal("repo:acme/web", {"max": top}, hub.TEAM)  # POST /ui/resources
+        for top in ("read", "write", "deploy"):
+            self.assertIsNone(level(top))
+        hub.TEAM["resources"] = {"repo:acme/web": {"max": "read"}}
+        self.assertIsNone(hub.resource_kept("repo:acme/web"))
+        self.assertEqual(hub.resource_standing("repo:acme/web")["max"], "read")
+        self.assertIsNone(hub.grant_check("dev", "repo:acme/web", "read"))         # the manager gives read: no card
+        self.assertIn("holds a server through the door", hub.grant_check("shopper", "repo:acme/web", "read"))
+        hub.TEAM["resources"] = {"repo:acme/web": {"max": "write"}}
+        self.assertIsNone(hub.resource_kept("repo:acme/web"))
+        self.assertIsNone(hub.grant_check("dev", "repo:acme/web", "write"))
+        self.assertIsNone(hub.grant_check("shopper", "repo:acme/web", "write"))    # the owner's write: no card
+        del hub.TEAM["resources"]
+        self.assertEqual(hub.resource_kept("repo:acme/web"), "door_target")
+        hub.TEAM["door"] = {"gitops": {"acme/web": {"sync": "argocd", "agents": ["shopper"]}}}
+        self.assertEqual(level("write").status, 400)                    # the door syncs it: no level opens it
+        hub.TEAM["resources"] = {"repo:acme/web": {"max": "write"}}
+        self.assertEqual(hub.resource_kept("repo:acme/web"), "fleet")   # not even a stored write of the owner's
+        del hub.TEAM["resources"]
+        hub.TEAM.pop("door")
+        import door_targets
+        with patch.object(door_targets, "vendor", lambda repo: True):
+            self.assertEqual(level("write").status, 400)                # one of the product's own: no level
         # only a hold that may be a commit target keeps it (door_commit_holds): a read that the manager gave the
         # Operator is none, and a read under a newer record of another level, in any case, is the owner's own again.
         # Bugs: every hold of an Operator keeps the repository, so Give and the default refuse it for nothing; a record
@@ -383,7 +411,7 @@ class Resources(OwnerAPI):
         self.assertIsNone(hub.resource_kept("repo:acme/web"))
         with hub.transaction():
             rows.append(hub.resource_record("repo:ACME/Web", "shopper", None, "owner", None))
-        self.assertEqual(hub.resource_kept("repo:acme/web"), "fleet")
+        self.assertEqual(hub.resource_kept("repo:acme/web"), "door_target")
         hub.q(f"DELETE FROM resource_grants WHERE id IN ({rows[0]},{rows[1]})")
         hub.TEAM["agents"]["shopper"].pop("servers")
         # M2: a repository that a GitHub App of its own reaches on the door is the owner's to give, never the

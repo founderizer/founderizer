@@ -247,7 +247,7 @@ SITES = {
     'save_lines': {'team_changed_lines': 1},
     'save_login': {'profile_unread': 1},           # the delete guard: a profile that git does not give now
     'save_profile': {'profile_unread': 1, 'revision_unreadable': 1},
-    'save_resource': {'repo_vendor': 1},
+    'resource_level_refusal': {'repo_vendor': 1},
     'save_runtime': {'no_such_agent': 1, 'team_changed': 1},
     'save_secret': {'secret_app_setting': 1},       # a new value of an app's setting on a host (UI-API.md 1.295)
     'save_team_entry': {'team_changed': 1},

@@ -1440,8 +1440,10 @@ host.
     Write in Settings, one choice, and the manager then gives write of it with no card for each grant. That level is
     the owner's own risk, as above. Two limits of that choice: a repository that only the App reaches and that no
     agent holds has no row until the manager's first grant of it (`resource_ids`), so the owner cannot set its level
-    before; and once an agent that holds a server through the door holds a repository, it is kept as `fleet` for every
-    other agent, whatever the row says. A repository counts as one that the fleet holds also when the newest reading of
+    before; and once an agent that holds a server through the door holds a repository at a level that may be one of the
+    door's commit targets, the manager gives it to that agent only with the owner's own write or deploy on its row, and
+    to other agents only with a level of the owner's own on it (limit 32; a repository that the door made has its own
+    rule, new-projects plan N3). A repository counts as one that the fleet holds also when the newest reading of
     the fleet's GitHub App reaches it (`github_reaches`: by its name, or by an account whose installation has all of its
     repositories; since 26 November 2026), and one that an agent holds counts with no reading of the App too. So with an
     installation of all of an account's repositories, each private repository of that account is in the pool at read
@@ -1474,6 +1476,21 @@ host.
     back. The hub reads the door's targets from `team.json`, not from the door's file, so a target that the file
     holds with no such grant (an Operator with no ready host, a target with fields of its own after its grant ended, a
     hand-written one) is not kept (none on 24 November 2026).
+
+    Any level of the owner's own opens such a commit target at that level (`resource_kept` "door_target"; the Door
+    area's ruling of 28 November 2026), as their level opens a key that moves money. At read, the manager gives read of
+    it with no card, but never to an Operator: the door commits for an Operator to each repository that it holds, so
+    `operator_needs_owner` asks for the owner's own write or deploy on the row before the manager gives it to one. A
+    read holds no commit power, so only the row at write or deploy, or the owner's own Give of write or deploy to one
+    agent on a card (their decision for that one grant, as on any other repository), lets a direct writer go around the
+    door's checks of each commit (`NEVER_PATHS`: policy.hujson, .github/**, AGENTS.md): GitHub's branch protection or
+    rulesets on the repository are the owner's tool for those paths then. On 28 November 2026 the owner's fleet had 28
+    such rows with a level, all at write or deploy and none at read: until this release they were kept as `fleet`
+    whatever the row said, and from it the manager gives write or deploy of those 28 repositories with no card, to
+    Operators too. A repository that the door syncs (`door.gitops`) and one of the product's own stay kept with no
+    level. Like a money key's level, the owner's entry lives in `team.json`, so a `team.json` that someone pushes to the
+    configuration ref with such an entry opens the row too, until only the hub's own commits steer the fleet (Hub core's
+    work on the configuration ref).
 
     Each `unpool` that the Mac's round signs lasts as the owner's own does: only their own `pool` puts it back (it fails
     closed). A secret out of the catalog gets one too, because the hub reads that as their removal and the vault removes

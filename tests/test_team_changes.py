@@ -595,6 +595,22 @@ class TeamChanges(Remove):
                 self.assertEqual(said, "card") if why is None else self.assertIn(why, said)
                 if why:
                     self.assertEqual(order(before, after, asked=True), "card")
+        # a section of lines of two words that alternate, past team_diff_ops' bound (the card's sweep and the order
+        # check run under LOCK), whose first and last lines leave: no line is judged by itself, so the plan, which only
+        # makes the profile shorter, is refused with words that say what to do, and is a card when the owner asked;
+        # never an order (bug: the matcher holds LOCK for seconds, or an order makes what nobody judged)
+        import difflib
+        long = "\n".join(["Top."] + ["Yes.", "No."] * 880 + ["End."])
+        with patch.object(difflib, "SequenceMatcher", side_effect=AssertionError("the matcher ran past its bound")):
+            short = long.split("\n", 1)[1].rsplit("\n", 1)[0]
+            self.assertIn("repeat so often that the hub cannot tell which ones leave: take out the lines of one place",
+                          order(long, short))
+            self.assertEqual(order(long, short, asked=True), "card")
+            # and a flat list of such items, whose pieces each stand alone
+            items = "\n".join(["- Top."] + ["- Yes.", "- No."] * 880 + ["- End."])
+            self.assertIn("repeat so often", order(items, items.split("\n", 1)[1].rsplit("\n", 1)[0]))
+            self.assertIn("Before:", hub.team_section_change(long, long.replace("Top.", "Head.").replace("End.",
+                                                                                                        "Foot.")))
         for name, before, after in (
                 ("-", "- a refund\n- a deploy", "- a deploy"), ("*", "* a refund\n* a deploy", "* a refund"),
                 ("+", "+ a refund\n+ a deploy", ""), ("end spaces", "- a deploy  \n- a refund", "- a deploy"),
