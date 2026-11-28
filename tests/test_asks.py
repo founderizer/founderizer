@@ -1148,8 +1148,10 @@ class FirstJob(Asks):
         self.assertIn("The fleet has no first result yet, and this task for w holds the owner's files", said)
         self.assertIn("from a list that you do not read", said)
         # the manager may not give a task to w while its lead can act (authority): the lead asks for the words
-        self.assertIn("ask the manager with ask_my_requester for the exact words of one first piece", said)
+        self.assertIn("ask your requester with ask_my_requester for the exact words of one first piece", said)
         self.assertNotIn("give this task", said)
+        # the validator's R2-S3: the lead reads which part failed, so it does not send the same task again
+        self.assertIn("Here its title is the title of no first piece.", said)
         ref = f"M-{self.says(text='No samples, just connect my mailbox.')['event_id']}"
         mine, _ = self.create(owner="lead", title="Connect the mailbox", ask=ref, asked="Connect the mailbox")
         part, _ = self.create("lead", "w", task=mine["id"], title="Read the mailbox")

@@ -1083,6 +1083,12 @@ class Capacity(OwnerAPI):
             self.assertIn(f"Material: {job['material']}.", text)
             if job["first"] == "none":          # a job of files: its piece works with no file, from its own examples
                 self.assertIn("marked as", done_when)
+                # the validator's R2-S2: and its details say so, so that a cut of them cannot bring back a task for
+                # examples whose result is empty and ends the first job
+                self.assertRegex(details, r"(?i)\b(when|if) (the task has no file|they hold none)[^.]*\bwrite\b"
+                                          r"[^.]*\bexample")
+                # and it marks what it made up, so that nobody takes an example email or price for a real one
+                self.assertRegex(details, r"(?i)\bmark\b[^.]*\bas (an example|one)\b")
             self.assertIn(f'First piece: title "{title}"; done_when "{done_when}"; details "{details}"', text)
             for words in (title, title_es):
                 self.assertIsNone(hub.title_words(words), words)

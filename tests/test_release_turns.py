@@ -1071,7 +1071,9 @@ LATER_COLUMNS = (("tasks", "source_conversation", "INTEGER"), ("tasks", "source_
                  ("tasks", "scope_person", "INTEGER"),       # the person access plan (11 November 2026)
                  # and the mark on a narrowed pair's rows (person-scope-row-mark-spec.md, 20 November 2026)
                  ("conversation_messages", "scope_person", "INTEGER"),
-                 ("calls", "scope_person", "INTEGER"))      # and on its calls (person-scope-call-mark.md)
+                 ("calls", "scope_person", "INTEGER"),      # and on its calls (person-scope-call-mark.md)
+                 # who may read a history row (b5-privacy.md P8): its person and the mark of their role
+                 ("history", "label", "INTEGER"), ("history", "closed", "INTEGER"))
 LATER = """
 CREATE TABLE IF NOT EXISTS person_scopes(person INTEGER NOT NULL, agent TEXT NOT NULL, grants TEXT NOT NULL,
   updated REAL NOT NULL, PRIMARY KEY(person, agent));
@@ -1219,10 +1221,11 @@ def later_data(t0=None):
     hub.q("INSERT INTO kv(k,v) VALUES(?,?)", (f"standing_told:{made['talk']}", '{"1": "0123456789abcdef"}'))
     # lane L5 (AUTONOMY.md P6), as hub.history_step writes them: the record's row, its words in the index under the
     # agent's key, the key itself, and the cursor of its stream
-    made["history"] = hub.ins("INSERT INTO history(agent,kind,ref,person,task,at,owner_chat,src,src_id,text) "
-                              "VALUES('vps','conversation',?,?,?,?,0,'conversation',?,"
-                              "'Bruno: Can you fix the export?')",
-                              (f"CM-{made['said']}", f"P-{made['peer']}", made["task"], t0, made["said"]))
+    made["history"] = hub.ins("INSERT INTO history(agent,kind,ref,person,task,at,owner_chat,src,src_id,text,label,"
+                              "closed) VALUES('vps','conversation',?,?,?,?,0,'conversation',?,"
+                              "'Bruno: Can you fix the export?',?,0)",
+                              (f"CM-{made['said']}", f"P-{made['peer']}", made["task"], t0, made["said"],
+                               made["peer"]))
     hub.q("INSERT INTO history_fts(rowid,text,agent) VALUES(?,'Bruno: Can you fix the export?','a1')",
           (made["history"],))
     for key, value in (("history_agent:vps", "1"), ("history_agent_count", "1"),

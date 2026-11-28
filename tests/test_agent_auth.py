@@ -588,7 +588,8 @@ class Routes(OwnerAPI):
     def test_a_finished_desktop_task_holds_the_desktop_until_a_quiet_close_is_confirmed(self):
         for outcome in ("completed", "canceled"):
             with self.subTest(outcome=outcome):
-                for table in ("tasks", "attempts", "events", "holds"):
+                # task_labels too (B5): a task row that goes leaves its label, and the next task can take its id
+                for table in ("tasks", "task_labels", "attempts", "events", "holds"):
                     hub.q(f"DELETE FROM {table}")
                 self.status("alpha")
                 done = self.task("alpha", needs="browser")

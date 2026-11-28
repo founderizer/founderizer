@@ -581,16 +581,19 @@ class Provenance(Base):
             return hub.owner_message_rows(str(uuid.uuid4()), "message", None, text, "founderizer-cli/1/test",
                                           recipient, None, hub.now(), session="claude-code/0d8aa41c")
 
-    def test_an_owner_chat_keeps_and_ends_only_the_owner_s_own_words_to_this_agent(self):
+    def test_an_owner_chat_keeps_only_the_owner_s_words_and_asks_the_owner_nothing_about_its_own_items(self):
         """The design "An agent keeps its own rules", decision 3: a wish that the owner says in an agent's own chat is
         kept there, in the owner's words, with that message as its source. The believable bug: a chat keeps its own
         words as a rule, or the owner's words to another agent, and each later session of the agent follows them. So
         a chat refuses an item with no source, a person's or an agent's message, the owner's message to another
         agent, also to the agent above it, which a task session takes, a steer of a task and an answer to a Needs-you
-        item; and it ends an item only on the owner's word. A rule from an AI session goes into a task of the agent's
-        own (Fable's read of 22 November 2026, finding 2), and so does putting crowded items in order: no agent of its
-        line ends one (finding 5). That task is the agent's next task session, whose start says so, and the chat asks
-        the owner for nothing: bug, the chat asks the owner to open that task (F15, piece 4)."""
+        item; and it ends the owner's item only on the owner's word. A rule from an AI session goes into a task of the
+        agent's own (Fable's read of 22 November 2026, finding 2), and so does putting crowded items in order: no agent
+        of its line ends one (finding 5). That task is the agent's next task session, whose start says so, and the chat
+        asks the owner for nothing: bug, the chat asks the owner to open that task (F15, piece 4). Nor for a yes to end
+        an item of the agent's own, which the chat ends on its own word, as a task session does: bug, the chat writes
+        to the owner "Reply yes and I'll replace it" (the owner, 28 November 2026: "who is he talking to? why can't he
+        update an answer??"). A person's item names its route, never the owner."""
         own = self.owner_says("hand", "Hi! From now on, answer me in Spanish. Thanks.")
         above = self.owner_says("lead", "Tell hand: from now on, answer me in Spanish.")
         other = self.owner_says("solo", "From now on, answer me in Spanish.")
@@ -638,7 +641,7 @@ class Provenance(Base):
                 text, error = self.chat("end_standing", id="I-1", why="The owner asked",
                                         **({"asked_by": asked} if asked else {}))
                 self.assertTrue(error, text)
-                self.assertIn("A chat ends an item only when the owner asks.", text)
+                self.assertIn("An item of the owner's ends here only on the owner's message to you.", text)
         self.assertIsNone(self.item(1)["ended"])
         text, error = self.chat("end_standing", id="I-1", why="The owner asked",          # round 2, finding 6
                                 asked_by=f"M-{self.session_says('hand', 'Stop the Spanish, please.')}")
@@ -649,6 +652,32 @@ class Provenance(Base):
         text, error = self.chat("end_standing", id="I-1", why="The owner asked", asked_by=f"M-{stop}")
         self.assertFalse(error, text)
         self.assertEqual((self.item(1)["ended_by"], self.item(1)["ended_why"]), ("owner", "The owner asked"))
+        # an item of its own (I-2, kept with no source): the chat ends it on its own word, and no refusal sends it to
+        # the owner for a yes
+        for asked in ("AM-1", f"M-{self.session_says('hand', 'That answer is done.')}"):
+            with self.subTest(asked):
+                text, error = self.chat("end_standing", id="I-2", why="Done", asked_by=asked)
+                self.assertTrue(error, text)
+                self.assertIn("Leave asked_by out to end an item of your own.", text)
+                self.assertNotIn("Tell the owner", text)
+        text, error = self.chat("end_standing", id="I-2", why="The price changed: the answer is done")
+        self.assertFalse(error, text)
+        self.assertEqual(self.item(2)["ended_by"], "hand")
+        # a person's item: its route, never the owner
+        self.people_on()
+        pid = self.person()
+        hub.q("UPDATE standing SET author_kind='person', author=? WHERE id=3", (f"P-{pid}",))
+        text, error = self.chat("end_standing", id="I-3", why="Done")
+        self.assertTrue(error, text)
+        self.assertEqual(text, "In your owner chat, asked_by names the owner's message to you that this comes from: "
+                               "M-<n>, as read_messages gives it. I-3 is a wish of Maria's: it ends on their message "
+                               "(asked_by CM-<n>), in your next task session or in their conversation with you.")
+        self.assertIsNone(self.item(3)["ended"])
+        # in a task session, an AI session's message as asked_by of an item of its own says the same: no card, no owner
+        text = self.refused("hand", "end_standing", id="I-4", why="Done",
+                            asked_by=f"M-{self.session_says('hand', 'That one is done.')}")
+        self.assertIn("Leave asked_by out to end an item of your own.", text)
+        self.assertNotIn("card", text)
 
     def test_the_chat_of_an_agent_whose_shell_box_is_off_keeps_the_owner_s_whole_message_or_nothing(self):
         """The design "An agent keeps its own rules", slice 4: such an agent reads strangers' text all day, and its
@@ -728,6 +757,14 @@ class Provenance(Base):
                          [("Never tell customers to call us. Write to them instead! Thanks", "agent", "owner", said),
                           ("don't tell customers to call us.", "agent", "owner", curly),
                           ("Answer every customer within one day.", "agent", "owner", spaced)])
+        # an item of its own (a colleague's wish that a question task kept): this chat does not end it, and its line
+        # does, never the owner (the commit of 28 November 2026 that lets a chat with its Shell box on end its own)
+        own = hub.ins("INSERT INTO standing(agent,scope,kind,words,author_kind,author,created) VALUES('hand','agent',"
+                      "'instruction','Close the plans after a week.','agent','hand',?)", (hub.now(),))
+        text, error = self.chat("end_standing", id=f"I-{own}", why="Done")
+        self.assertTrue(error, text)
+        self.assertIn(f"Your line ends it: tell {hub.task_giver('hand')} with message_agent.", text)
+        self.assertIsNone(self.item(own)["ended"])
 
 
 class Ending(Base):
@@ -1090,8 +1127,8 @@ class Sessions(Base):
         for agent in ("manager", "lead", "hand"):
             with self.subTest(agent):
                 self.assertLessEqual(self.TOOLS, self.names(agent))
-        # an owner chat keeps and ends the owner's own wish (test_an_owner_chat_keeps_and_ends_only_the_owner_s_own_
-        # words_to_this_agent), and neither sets a target nor reads the items
+        # an owner chat keeps and ends the owner's own wish and ends its own items (test_an_owner_chat_keeps_only_the_
+        # owner_s_words_and_asks_the_owner_nothing_about_its_own_items), and neither sets a target nor reads the items
         chat = ("test-generation", "owner-chat", 1)
         self.assertEqual(self.TOOLS & self.names("hand", chat), {"keep_instruction", "end_standing"})
         pid = self.person("Ana")

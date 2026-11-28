@@ -454,15 +454,29 @@ CREATE INDEX IF NOT EXISTS memory_shown_task ON memory_shown(task);
 -- of HISTORY_STREAMS from the rows above. Its words are indexed in history_fts, which migrate makes where sqlite3 has
 -- FTS5 (history_search_probe). `src` and `src_id` name the row it came from; `text` keeps its words, except a tool
 -- record's where the index holds them, which are read back from that row. `person` is P-<id>, an agent, or owner.
+-- `label` and `closed` are who may read the row (b5-privacy.md R1, history_label), as task_labels has them, written
+-- when the row is made; NULL for a row from before them, which is no person's until history_heal makes it again from
+-- its record (index history_of_label: migrate).
 CREATE TABLE IF NOT EXISTS history(id INTEGER PRIMARY KEY, agent TEXT NOT NULL, kind TEXT NOT NULL, ref TEXT NOT NULL,
   person TEXT, task INTEGER, at REAL NOT NULL, owner_chat INTEGER NOT NULL DEFAULT 0, src TEXT NOT NULL,
-  src_id INTEGER, text TEXT);
+  src_id INTEGER, text TEXT, label INTEGER, closed INTEGER);
 CREATE INDEX IF NOT EXISTS history_agent_at ON history(agent, at);
 CREATE INDEX IF NOT EXISTS history_of_task ON history(task, at) WHERE task IS NOT NULL;
 CREATE INDEX IF NOT EXISTS history_of_person ON history(person, at) WHERE person IS NOT NULL;
 CREATE INDEX IF NOT EXISTS history_of_ref ON history(ref, agent) WHERE kind<>'tool';
 -- the ids of the history's rows that the raw sweep took, whose words the index still holds (history_unindex)
 CREATE TABLE IF NOT EXISTS history_unindexed(id INTEGER PRIMARY KEY);
+-- b5-privacy.md, R1: the label of a task's rows for the rules of who reads them, written when the task is born
+-- (task_birth_label) and never changed: a person's id, NO_PERSON, LABEL_OWNER or LABEL_OWN, and closed, the mark of
+-- that person's role then (1: its tools off, 0: on, NULL: not known). A task with no row was born before this table,
+-- or in a release before it: task_person walks its links, and task_labels_rows writes its row at the start. A table
+-- of its own and not columns of tasks, so that GET /ui/state, which gives each column of a task, stays as it was.
+CREATE TABLE IF NOT EXISTS task_labels(task INTEGER PRIMARY KEY, label INTEGER NOT NULL, closed INTEGER);
+-- b5-privacy.md, R1: the same for each row of a conversation (CM-<cm>), which no task holds when the conversation is
+-- closed (a customer's): the conversation's person, and closed, the mark of that person's role when the row was
+-- written. The row's agent is its conversation's, which an agent's rename moves and its removal decides. The trigger
+-- message_label_birth (MESSAGE_LABEL_TRIGGER) writes it with each row; message_labels_rows the older rows'.
+CREATE TABLE IF NOT EXISTS message_labels(cm INTEGER PRIMARY KEY, person INTEGER NOT NULL, closed INTEGER);
 CREATE TABLE IF NOT EXISTS tool_commands(agent TEXT NOT NULL, request_id TEXT NOT NULL, tool TEXT NOT NULL,
   digest TEXT NOT NULL, receipt TEXT NOT NULL, created REAL NOT NULL, PRIMARY KEY(agent, request_id));
 CREATE TABLE IF NOT EXISTS chat_in(id INTEGER PRIMARY KEY, account TEXT NOT NULL, msg_id TEXT NOT NULL, chat TEXT NOT NULL,
@@ -5963,14 +5977,16 @@ def older_triggers():
 
 
 def older_unwatch(table):
-    """Drops every trigger of the marks, task_block_* and row_block_* (owner API 1.258: a trigger of one table names
+    """Drops every trigger of the marks, task_block_* and row_block_*, and message_label_birth (b5-privacy.md, R1),
+    which names columns of conversations, people and roles (owner API 1.258: a trigger of one table names
     columns of others, as the steers' keys in the triggers of the events and the files), so that a column of `table`
     can be dropped: an UPDATE trigger of the marks names each column of its table, and SQLite refuses the drop of a
     column that a trigger names. For a step of migrate() and for a test that makes the records of
     an earlier release. older_schema and row_schema, at the end of migrate(), make the triggers again and count every
-    block once, for the writes that no trigger saw meanwhile."""
+    block once, for the writes that no trigger saw meanwhile; message_label_trigger makes its own again, and
+    message_labels_rows fills the rows that no trigger saw (closed NULL)."""
     for r in q("SELECT name FROM sqlite_master WHERE type='trigger' AND (name LIKE 'task\\_block\\_%' ESCAPE '\\' OR "
-               "name LIKE 'row\\_block\\_%' ESCAPE '\\')"):
+               "name LIKE 'row\\_block\\_%' ESCAPE '\\' OR name=?)", (MESSAGE_LABEL_NAME,)):
         q(f"DROP TRIGGER IF EXISTS {r['name']}")
 
 
@@ -10759,6 +10775,9 @@ def migrate():
         # D143: the time of the last call that sent a run hash (action_runs_sweep), on a table of before it; such a
         # row reads as old, and the sweep takes it at its next pass
         "action_runs": {"at": "REAL NOT NULL DEFAULT 0"},
+        # b5-privacy.md R1 and P8: who may read a history row (history_label). An older row keeps NULL, no person's,
+        # until history_heal makes it again from its record with its source's label (history_reader)
+        "history": {"label": "INTEGER", "closed": "INTEGER"},
     }.items():
         try:
             have = {r["name"] for r in q(f"PRAGMA table_info({table})")}
@@ -10929,6 +10948,9 @@ def migrate():
         "CREATE INDEX IF NOT EXISTS task_parent ON tasks(parent) WHERE parent IS NOT NULL",
         # person access plan, section 5: every history read of an agent's session leaves out a narrowed pair's tasks
         "CREATE INDEX IF NOT EXISTS task_scope_person ON tasks(scope_person) WHERE scope_person IS NOT NULL",
+        # b5-privacy.md P8: a person's session reads the agent's history rows of its own person (history_label_sql),
+        # newest first, and those are few among the agent's rows. A migrated column, so here
+        "CREATE INDEX IF NOT EXISTS history_of_label ON history(agent, label, at) WHERE label IS NOT NULL",
         # asking_and_waiting: parked() asks it of one task on every pass of the silence loop and of liveness. Here
         # and not in SCHEMA, because SCHEMA runs first and an existing database has no reminders.task yet.
         "CREATE INDEX IF NOT EXISTS reminder_task ON reminders(task, done) WHERE task IS NOT NULL",
@@ -11010,6 +11032,10 @@ def migrate():
         "CREATE INDEX IF NOT EXISTS conversation_message_task ON conversation_messages(task) WHERE task IS NOT NULL",
         # the unknown outcomes, which owner_count and outcome_check_sweep read at each tick and each read of the count
         "CREATE INDEX IF NOT EXISTS outcome_unknown ON outcomes(task) WHERE state='unknown'",
+        # b5-privacy.md, R1: the receipt of the task that start_task opened (START_TASK_RECEIPT), read for a task's
+        # label
+        "CREATE INDEX IF NOT EXISTS tool_commands_start_task ON tool_commands(agent, json_extract(receipt, '$.task')) "
+        "WHERE tool='start_task'",
     ]:
         sql_step(statement, problems)
     # Plan P1: the default roles, one time, so a role that the owner deleted does not come back at the next start.
@@ -11051,6 +11077,12 @@ def migrate():
     # recorded as a refused step, which is what a release reads (memory_search_probe, history_search_probe).
     memory_search_probe()
     history_search_probe()
+    message_label_trigger(problems)     # b5-privacy.md, R1: after each column step, as older_schema's triggers
+    try:
+        task_labels_rows()      # b5-privacy.md, R1: a label for each task and each conversation row born before them
+        message_labels_rows()
+    except Exception as e:      # a start goes on: such a row reads as no person's until then
+        problems.append(f"the task labels: {e}")
     older_schema(problems)      # the lane "A bound for the state page": last, after every column of its six tables
     row_schema(problems)        # the lane "A bound for the rest of the state page": after every column of its tables
     return problems
@@ -12074,7 +12106,8 @@ def start_text(agent, task_id, resume=False, note="", row=None, opening=None, fi
              task_start_text(agent, task_id, resume, note, row, opening))   # 1. the task or wake (L8)
             + holdings_team_text(agent, task_id)                            # 2. holdings and the team directory (L8)
             # 3. standing items (L3), with the sentence that puts crowded ones in order in a task's own session
-            + ("" if narrowed else standing_start_text(agent, kpis=kpis, tidy=first is None))
+            + ("" if narrowed else standing_start_text(agent, kpis=kpis, tidy=first is None, reader=steer_reader(
+                lambda: task_person(task_id) if task_id is not None else None)))
             + (kpi_parent_text(agent) if team_results_task(own) and first is None else "")  # and the KPI parent's line
             # (person access plan, section 5: a narrowed task reads none of the agent's notes, skills, lessons or
             # knowledge, which speak of everything the agent holds, not of the person's list)
@@ -12242,8 +12275,9 @@ def task_start_text(agent, task_id, resume=False, note="", row=None, opening=Non
                  (warm_attempt(t) if t else ""))
     else:
         t = read_row("SELECT id, owner, follows, scope_person, source_conversation FROM tasks WHERE id=?", (task_id,))
-        said += warm_follows(t["follows"] if t else None, closed, task_scope(t), t["owner"] if t else None)
-    return said + report_feedback(agent) + "\n"
+        said += warm_follows(t["follows"] if t else None, closed, task_scope(t), t["owner"] if t else None,
+                             task_id)
+    return said + report_feedback(agent, task_id) + "\n"
 
 
 TASK_DETAILS_CHARS = 6000       # the most of a task's details that its start carries; list_my_tasks has the rest
@@ -13694,7 +13728,7 @@ def attempt_rows(t, reason, event, t0, counted=False):
         memory_shown_rows(t["owner"], t["id"], t["attempt"] + 1, t0)
         seen_notes_row(t["owner"], t["id"], str(event[3]))
     waiting_say_rows(t["owner"], t["id"])
-    feedback_rows(t["owner"], t0)
+    feedback_rows(t["owner"], t0, t["id"])
     carry_steers(t)
 
 
@@ -14013,12 +14047,13 @@ def settle_hold(h, confirmed, detail, ran=False, ended=0):
     return state
 
 
-def outcome_text(task_id, closed=False):
+def outcome_text(task_id, closed=False, notes_of=None):
     """Each outcome of the task and what is known of it. closed: for an agent of the line of a task whose owner's Shell
-    box is off, each call named by its server and tool only (outcome_title)."""
+    box is off, each call named by its server and tool only (outcome_title). notes_of: only the notes of that agent
+    (the task's owner, for a person's reader: b5-privacy.md P8)."""
     words = {"unknown": "unknown", "done": "done (it took effect)", "not_done": "not done"}
     return "; ".join(f"O-{o['id']} {outcome_title(o, True) if closed else o['title']}: {words[o['state']]}" +
-                     (f" ({o['by']}: {o['note']})" if o["note"] else "")
+                     (f" ({o['by']}: {o['note']})" if o["note"] and notes_of in (None, o["by"]) else "")
                      for o in q("SELECT * FROM outcomes WHERE task=? ORDER BY id", (task_id,)))
 
 
@@ -15194,10 +15229,11 @@ def describe_task(t, details=None):
     if t["follows"]:
         p = q1("SELECT * FROM tasks WHERE id=?", (t["follows"],))
         if p and not narrowed_from(p, task_scope(t), t["owner"]):     # a narrowed pair's is no other task's
+            what = apart_what(p, apart_task_person(t["id"]))     # b5-privacy.md, R3: no cancel reason for a person
             lines.append(f"  Follows: {tref(p['id'])} ({p['state']}, by {p['owner']}). "
-                         f"What was done: {p['what'] or '-'}. Output: {p['where_'] or '-'}.")
-            if p["check_note"]:
-                lines.append(f"  Why a follow-up: {p['check_note']}")
+                         f"What was done: {what or '-'}. Output: {p['where_'] or '-'}.")
+            if p["check_note"] and apart_task_person(t["id"]) is None:     # b5-privacy.md, R3: not in a person's
+                lines.append(f"  Why a follow-up: {p['check_note']}")          # session (warm_follows)
             if not closed:
                 lines.append(f'  Read {tref(p["id"])} in full with see_earlier_work(task="{tref(p["id"])}").')
     for qu in q("SELECT * FROM questions WHERE task=? ORDER BY id", (t["id"],)):
@@ -15352,31 +15388,42 @@ def tool_work_line(task_id, attempt, titles=True):
             (". The last of those: " + "; ".join(names[-3:]) if names and titles else "") + ".")
 
 
-def result_lines(p):
-    """What an earlier task actually did, in the words of its own agent and of whoever checked it."""
+def result_lines(p, reader=None):
+    """What an earlier task actually did, in the words of its own agent and of whoever checked it. reader: a person's
+    id (apart_task_person) for a session that a person's words drive, which reads no check note, the words of whoever
+    checked it, and of a canceled task no what (apart_what; b5-privacy.md, R3)."""
+    note, what = reader is None, apart_what(p, reader)
     out = [f"It is {p['state']}" + (f", delivered {when(p['delivered'])}" if p["delivered"] else "") + "."]
-    if p["what"]:
-        out.append(f"What was done: {clip(p['what'], 400)}")
+    if what:
+        out.append(f"What was done: {clip(what, 400)}")
     if p["where_"]:
         out.append(f"Output: {clip(p['where_'], 200)}")
     if p["how"]:
         out.append(f"Checked: {clip(p['how'], 200)}")
     if p["accepted"] is not None:
         out.append(("Its requester accepted it" if p["accepted"] else "Its requester did not accept it") +
-                   (f": {clip(p['check_note'], 300)}" if p["check_note"] else "."))
+                   (f": {clip(p['check_note'], 300)}" if p["check_note"] and note else "."))
     return out
 
 
-def warm_follows(follows, closed=False, scope=None, owner=None):
+def warm_follows(follows, closed=False, scope=None, owner=None, task_id=None):
     """The opening of a task that follows another: what the earlier task did, where its output is, how it was
     checked, why it fell short, and the last of what its agent wrote down while doing it. The requester no longer
     has to remember any of that, and no longer has to write it into the details. scope: the new task's own list
-    (task_scope's): a narrowed pair's task that is not its own gives it nothing (narrowed_from)."""
+    (task_scope's): a narrowed pair's task that is not its own gives it nothing (narrowed_from). task_id: the new
+    task. While people.apart is on, a session that a person's words drive gets nothing of a task that the person may
+    not read (task_read_label, person_reads), and of one that they may read no check note, which the session that
+    checked it wrote and which can name other people (b5-privacy.md, R3)."""
     p = read_row("SELECT * FROM tasks WHERE id=?", (follows,)) if follows else None
     if not p or narrowed_from(p, scope, owner):
         return ""
+    label = apart_task_person(task_id)
+    if label is not None:
+        followed, closed_mark = task_read_label(p["id"])
+        if not person_reads(label, followed, p["owner"], closed_mark):
+            return ""
     lines = [f"WHAT CAME BEFORE. Your task follows {tref(p['id'])} ({clip(p['title'], 120)}), which {p['owner']} did."]
-    lines += result_lines(p)
+    lines += result_lines(p, label)       # no check note and no cancel reason for a person (apart_what)
     notes = read_rows("SELECT * FROM notes WHERE task=? ORDER BY id", (p["id"],))
     if notes:
         lines.append(f"What its agent wrote down ({len(notes)} note(s), the last {min(len(notes), WARM_NOTES)}):")
@@ -15571,26 +15618,29 @@ def narrowed_from(p, scope, agent=None):
     return agent is not None and "owner" in p.keys() and p["owner"] != agent
 
 
-def earlier_chain(t, scope=None):
+def earlier_chain(t, scope=None, apart=None):
     """The tasks that this one follows, the nearest first: its own follows, then that task's, as far back as
     FOLLOWS_CHAIN. A worker reads the work its task continues, and nothing else: a narrowed pair's task in it reaches
-    only that pair's own session (narrowed_from), so the chain leaves it out and goes on behind it."""
+    only that pair's own session (narrowed_from), and a task that a person's session may not read none of it
+    (apart_from, with history_reader's `apart`), so the chain leaves it out and goes on behind it."""
     chain, seen, nxt = [], {t["id"]}, t["follows"]
     while nxt and nxt not in seen and len(seen) <= FOLLOWS_CHAIN:
         p = read_row("SELECT * FROM tasks WHERE id=?", (nxt,))
         if not p:
             break
-        if not narrowed_from(p, scope):
+        if not narrowed_from(p, scope) and not apart_from(p, apart):
             chain.append(p)
         seen.add(p["id"])
         nxt = p["follows"]
     return chain
 
 
-def earlier_short(p):
+def earlier_short(p, reader=None):
+    """One line of an earlier task. reader: a person's (history_reader's), which reads no cancel reason (apart_what)."""
+    hidden = reader is not None and apart_what(p, reader) is None and p["what"]
     return (f"  {tref(p['id'])} [{p['state']}] {clip(p['title'], 100)} -- {p['owner']}" +
-            (f", delivered {when(p['delivered'])}" if p["delivered"] else "") + ". " +
-            clip(p["what"] or "No result text.", 200))
+            (f", delivered {when(p['delivered'])}" if p["delivered"] else "") + "." +
+            ("" if hidden else " " + clip(p["what"] or "No result text.", 200)))
 
 
 def attempt_short(t, r):
@@ -15606,29 +15656,33 @@ def notes_block(rows, head, indent="    "):
     return out + [f"{indent}{when(n['ts'])}, {n['agent']}: {clip(n['text'], 300)}" for n in rows[-EARLIER_NOTES:]]
 
 
-def task_in_full(p, reader=None):
+def task_in_full(p, reader=None, apart=None):
     """One earlier task, with everything a session needs to not do its work again. reader: the agent that reads it; a
-    Shell-off task's calls reach another agent by their server and tool only (outcome_text closed)."""
+    Shell-off task's calls reach another agent by their server and tool only (outcome_text closed). apart: a person's
+    reader (history_reader's), which gets no words of another party: no check note, no answer to a question, and no
+    outcome note but the task's own agent's (b5-privacy.md P8)."""
     lines = [f"{tref(p['id'])} [{p['state']}] {p['title']}",
              f"  Owner: {p['owner']}; requester: {p['requester']}; done when: {clip(p['done_when'], 300)}"]
-    lines += [f"  {x}" for x in result_lines(p)]
+    lines += [f"  {x}" for x in result_lines(p, apart["reader"] if apart else None)]
     notes = read_rows("SELECT * FROM notes WHERE task=? ORDER BY id", (p["id"],))
     if notes:
         lines += ["  " + x for x in notes_block(notes, "Progress notes", "  ")]
     for qu in read_rows("SELECT * FROM questions WHERE task=? ORDER BY id", (p["id"],)):
         lines.append(f"  Q-{qu['id']}: {clip(qu['text'], 200)} -> " +
-                     (clip(qu["answer"], 200) if qu["answer"] is not None else "never answered"))
+                     ("never answered" if qu["answer"] is None else "answered" if apart else
+                      clip(qu["answer"], 200)))
     sent = outward_done(p["id"])
     if sent:
         lines.append(f"  What it sent outside ({len(sent)}):")
         lines += [f"    {outward_line(c)}" for c in sent]
-    found = outcome_text(p["id"], closed=shell_off(p["owner"]) and reader != p["owner"])
+    found = outcome_text(p["id"], closed=shell_off(p["owner"]) and reader != p["owner"],
+                         notes_of=p["owner"] if apart else None)
     if found:
         lines.append(f"  Actions whose effect was checked: {found}")
     return lines
 
 
-def attempt_in_full(t, attempt, page=None):
+def attempt_in_full(t, attempt, page=None, apart=None):
     """One earlier attempt of this task: what it wrote down, what its tools did, and what it sent outside, and then
     its session's own records in order (session_records), one page of ATTEMPT_PAGE_ROWS records: the last page when
     page is None, which is where the attempt stopped."""
@@ -15646,7 +15700,8 @@ def attempt_in_full(t, attempt, page=None):
         lines += [f"    {outward_line(c)}" for c in sent]
     found = [o for o in read_rows("SELECT * FROM outcomes WHERE task=? AND attempt=? ORDER BY id", (t["id"], attempt))]
     for o in found:
-        lines.append(f"  O-{o['id']} {o['title']}: {o['state']}" + (f" ({o['by']}: {o['note']})" if o["note"] else ""))
+        lines.append(f"  O-{o['id']} {o['title']}: {o['state']}" + (f" ({o['by']}: {o['note']})" if o["note"] and
+                                                                    (not apart or o["by"] == t["owner"]) else ""))
     return lines + attempt_records_page(t["id"], attempt, page)
 
 
@@ -15677,15 +15732,18 @@ def attempt_records_page(task_id, attempt, page):
         [f"    {text}" for rid, _, text in session_records(rows) if rid in own]
 
 
-def earlier_hits(t, chain, find):
+def earlier_hits(t, chain, find, reader=None):
     """A plain text search (no index, no model) over the work that came before this task: the result and the notes
-    of each task it follows, and the notes of each of its own earlier attempts."""
+    of each task it follows, and the notes of each of its own earlier attempts; and the check note of its requester.
+    A person's reader (history_reader's, b5-privacy.md P8) searches neither the check note nor a cancel reason
+    (apart_what), as no line of its answer shows them."""
     hits = []
     for p in chain:
-        text = "\n".join([p["title"], p["what"] or "", p["where_"] or "", p["how"] or "", p["check_note"] or ""] +
+        text = "\n".join([p["title"], apart_what(p, reader) or "", p["where_"] or "", p["how"] or "",
+                          (p["check_note"] or "") if reader is None else ""] +
                           [n["text"] for n in read_rows("SELECT text FROM notes WHERE task=?", (p["id"],))])
         if find in text.lower():
-            hits.append(earlier_short(p))
+            hits.append(earlier_short(p, reader))
     for r in read_rows("SELECT * FROM attempts WHERE task=? AND attempt<? ORDER BY attempt", (t["id"], t["attempt"])):
         if any(find in n["text"].lower() for n in attempt_notes(t["id"], r["attempt"])):
             hits.append(attempt_short(t, r))
@@ -15703,12 +15761,12 @@ MINE_REFUSALS = 8       # the refusals of one task, collapsed by tool and reason
 MINE_OUTCOMES = TERMINAL + ("not_accepted",)
 
 
-def follow_ups(task_id, scope, depth=FOLLOWS_CHAIN):
+def follow_ups(task_id, scope, depth=FOLLOWS_CHAIN, apart=None):
     """(the tasks that follow this one, how far the chain of follow-ups runs forward from it), for a session whose
     list is `scope` (session_scope's): a narrowed pair's follow-up that is not its own is neither a row nor a hop
-    (narrowed_from). The chain is the circle-breaker: one follow-up is a fix, three in a row is the same work being
-    tried again the same way."""
-    shown = lambda rows: [r for r in rows if not narrowed_from(r, scope)]
+    (narrowed_from), nor one that a person's session may not read (apart_from). The chain is the circle-breaker: one
+    follow-up is a fix, three in a row is the same work being tried again the same way."""
+    shown = lambda rows: [r for r in rows if not narrowed_from(r, scope) and not apart_from(r, apart)]
     rows = shown(read_rows("SELECT * FROM tasks WHERE follows=? ORDER BY id", (task_id,)))
     hops, seen, step = 0, {task_id}, rows
     while step and hops < depth:
@@ -15721,10 +15779,10 @@ def follow_ups(task_id, scope, depth=FOLLOWS_CHAIN):
     return rows, hops
 
 
-def follows_line(task_id, scope=None):
-    """One line on what followed a task, or none, for a session whose list is `scope` (session_scope's). A follow-up
-    that was itself followed says so."""
-    rows, hops = follow_ups(task_id, scope)
+def follows_line(task_id, scope=None, apart=None):
+    """One line on what followed a task, or none, for a session whose list is `scope` (session_scope's) and whose
+    reader is `apart` (history_reader's). A follow-up that was itself followed says so."""
+    rows, hops = follow_ups(task_id, scope, apart=apart)
     if not rows:
         return None
     said = "Followed by " + ", ".join(f"{tref(f['id'])} [{f['state']}] {clip(f['title'], 60)}" for f in rows)
@@ -15734,41 +15792,53 @@ def follows_line(task_id, scope=None):
     return said + "."
 
 
-def accepted_words(p):
-    """What whoever checked an agent's delivered task said about it, in one clause."""
+def accepted_words(p, checked=True):
+    """What whoever checked an agent's delivered task said about it, in one clause: without the checker's words when
+    not `checked` (a person's reader, b5-privacy.md P8)."""
+    note = p["check_note"] if checked else None
     if p["accepted"] is None:
         return " Its requester has not checked it." if p["state"] == "completed" else ""
     if p["accepted"]:
-        return " Its requester accepted it." + (f" {clip(p['check_note'], 160)}" if p["check_note"] else "")
-    return " Its requester did NOT accept it" + (f": {clip(p['check_note'], 200)}" if p["check_note"] else ".")
+        return " Its requester accepted it." + (f" {clip(note, 160)}" if note else "")
+    return " Its requester did NOT accept it" + (f": {clip(note, 200)}" if note else ".")
 
 
-def mine_line(p, scope=None):
+def mine_line(p, scope=None, apart=None):
     """One finished task of an agent's own: how it ended, whether it was accepted and why not, and what followed it.
     No progress note and no refusal: those are the session's own detail, which a lead reading its team must not get.
-    scope: the reading session's list (session_scope's), for what followed it."""
+    scope and apart: the reading session's list (session_scope's) and reader (history_reader's), for what followed
+    it."""
     said = (f"  {tref(p['id'])} [{p['state']}] {clip(p['title'], 100)}" +
-            (f", delivered {when(p['delivered'])}" if p["delivered"] else "") + "." + accepted_words(p))
-    if p["what"]:
-        said += f" What was done: {clip(p['what'], 160)}"
-    followed = follows_line(p["id"], scope)
+            (f", delivered {when(p['delivered'])}" if p["delivered"] else "") + "." + accepted_words(p, apart is None))
+    what = apart_what(p, apart and apart["reader"])        # b5-privacy.md P8: no cancel reason for a person
+    if what:
+        said += f" What was done: {clip(what, 160)}"
+    followed = follows_line(p["id"], scope, apart)
     return said + (" " + followed if followed else "")
 
 
-def mine_tasks(who, want, find, count, scope=None):
+def mine_tasks(who, want, find, count, scope=None, apart=None):
     """(the newest `count` of them, how many there are): the finished tasks of one agent, by how they ended and by a
     plain text search over their own words. task_owner_state is the index this reads by. scope: the reading session's
-    list (session_scope's): a narrowed pair's task that is not its own is no row and no count (narrowed_from)."""
+    list (session_scope's): a narrowed pair's task that is not its own is no row and no count (narrowed_from), and so
+    is a task that a person's reader (history_reader's `apart`) may not read, by task_label_sql in the read itself.
+    The search of such a reader does not look in the requester's check note, which its answer does not show either
+    (b5-privacy.md P8: a search would give the note back word by word)."""
     marks = ",".join("?" * len(TERMINAL))
-    rows = [p for p in read_rows(f"SELECT * FROM tasks WHERE owner=? AND state IN ({marks}) ORDER BY id DESC",
-                                 (who, *TERMINAL)) if not narrowed_from(p, scope)]
+    cond, args = apart["tasks"] if apart else ("", ())
+    rows = [p for p in read_rows(f"SELECT * FROM tasks t WHERE owner=? AND state IN ({marks})"
+                                 + (f" AND {cond}" if cond else "") + " ORDER BY id DESC", (who, *TERMINAL, *args))
+            if not narrowed_from(p, scope)]
     if want == "not_accepted":
         rows = [p for p in rows if p["accepted"] == 0]
     elif want:
         rows = [p for p in rows if p["state"] == want]
-    if find:
-        rows = [p for p in rows if find in " ".join(str(p[k] or "") for k in
-                                                    ("title", "done_when", "what", "where_", "how", "check_note")).lower()]
+    if find:            # a person's reader searches no check note and no cancel reason (apart_what)
+        reader = apart and apart["reader"]
+        rows = [p for p in rows if find in " ".join([str(p[k] or "") for k in ("title", "done_when")] +
+                                                    [apart_what(p, reader) or ""] +
+                                                    [str(p[k] or "") for k in ("where_", "how")] +
+                                                    ([str(p["check_note"] or "")] if apart is None else [])).lower()]
     return rows[:count], len(rows)
 
 
@@ -15791,9 +15861,9 @@ def refusal_lines(task_id, agent):
                   for (name, detail), n in list(kept.items())[:MINE_REFUSALS]]
 
 
-def mine_text(agent, who, want, find, count, scope=None):
+def mine_text(agent, who, want, find, count, scope=None, apart=None):
     """An agent's own finished work, or, for a lead, one of its team's: the list, and what it is filtered by, for a
-    session whose list is `scope` (session_scope's)."""
+    session whose list is `scope` (session_scope's) and whose reader is `apart` (history_reader's)."""
     mine = not who or who == agent
     if not mine:
         if role_of(agent) != "lead":
@@ -15812,7 +15882,7 @@ def mine_text(agent, who, want, find, count, scope=None):
         many = MINE_TASKS if count in (None, "") else max(1, min(MINE_MAX, int(count)))
     except (TypeError, ValueError):
         raise ToolError(f"count must be a whole number, at most {MINE_MAX}.") from None
-    rows, total = mine_tasks(who or agent, want, find, many, scope)
+    rows, total = mine_tasks(who or agent, want, find, many, scope, apart)
     whose = "Your own" if mine else f"{who}'s"
     said = whose + " finished tasks" + (f" that ended {want}" if want and want != "not_accepted" else
                                         " that were delivered and not accepted" if want == "not_accepted" else "") + \
@@ -15820,7 +15890,7 @@ def mine_text(agent, who, want, find, count, scope=None):
     if not rows:
         return (f"{said}: none. {whose} finished work is read here by how it ended (outcome=), by words "
                 f"(search=\"<words>\") or newest first (mine=true).")
-    out = [f"{said} ({len(rows)} of {total}, the newest first):"] + [mine_line(p, scope) for p in rows]
+    out = [f"{said} ({len(rows)} of {total}, the newest first):"] + [mine_line(p, scope, apart) for p in rows]
     if total > len(rows):
         out.append(f"({total - len(rows)} more: narrow it with outcome= or search=, or raise count up to {MINE_MAX}.)")
     out.append('task="T-<id>" gives one of your own in full, with what it sent outside and what was refused in it.'
@@ -15850,7 +15920,8 @@ def earlier_work_said(agent, a):
     """t_see_earlier_work's answer before its mask, made under the lock."""
     t = get_task(parse_task(a.get("task_id")), owner=agent)
     scope = session_scope(agent)        # a narrowed pair's task reaches only that pair's own session (narrowed_from)
-    chain = earlier_chain(t, scope)
+    apart = history_reader(agent)       # and, while people.apart is on, a person's session reads what is theirs
+    chain = earlier_chain(t, scope, apart)
     attempts = read_rows("SELECT * FROM attempts WHERE task=? AND attempt<? ORDER BY attempt", (t["id"], t["attempt"]))
     find = str(a.get("search") or "").strip().lower()
 
@@ -15858,7 +15929,7 @@ def earlier_work_said(agent, a):
     # outcome= and agent= only make sense here, so either of them means this list as plainly as mine=true does.
     who, want = str(a.get("agent") or "").strip(), str(a.get("outcome") or "").strip().lower()
     if who or want or str(a.get("mine")).lower() == "true":
-        return mine_text(agent, who, want, find, a.get("count"), scope)
+        return mine_text(agent, who, want, find, a.get("count"), scope, apart)
 
     # One task in full: the chain of this task, or one of your own, which also says what was refused in it.
     if a.get("task") not in (None, ""):
@@ -15868,14 +15939,14 @@ def earlier_work_said(agent, a):
         # for what is already over.
         p = next((x for x in chain if x["id"] == wanted), None) or \
             read_row(f"SELECT * FROM tasks WHERE id=? AND owner=? AND state IN ({marks})", (wanted, agent, *TERMINAL))
-        if not p or narrowed_from(p, scope):        # the words of one that does not exist: nothing says it does
+        if not p or narrowed_from(p, scope) or apart_from(p, apart):      # the words of one that does not exist
             raise ToolError(f"{tref(wanted)} is neither a task that {tref(t['id'])} follows nor a finished task of "
                             f"your own. " +
                             (f"It follows {', '.join(tref(x['id']) for x in chain)}. "
                              if chain else f"{tref(t['id'])} follows no task. ") +
                             "mine=true names your own finished tasks.")
-        lines = task_in_full(p, agent)
-        followed = follows_line(p["id"], scope)
+        lines = task_in_full(p, agent, apart)
+        followed = follows_line(p["id"], scope, apart)
         if followed:
             lines.append("  " + followed)
         if p["owner"] == agent:         # another agent's refusals are its own session's detail, never yours
@@ -15896,13 +15967,13 @@ def earlier_work_said(agent, a):
         page = a.get("page")
         if page not in (None, "") and (isinstance(page, bool) or not str(page).isdigit()):
             raise ToolError("page is a whole number from 1, with attempt.")
-        return "\n".join(attempt_in_full(t, n, None if page in (None, "") else int(page)))
+        return "\n".join(attempt_in_full(t, n, None if page in (None, "") else int(page), apart))
 
     # Looking over all of it, so that the whole history needs no room in the session.
     if find:
         if len(find) < 2:
             raise ToolError("Search for at least two characters.")
-        hits = earlier_hits(t, chain, find)
+        hits = earlier_hits(t, chain, find, apart and apart["reader"])
         if not hits:
             return (f'Nothing that came before {tref(t["id"])} says "{find}". The search is a plain text match over '
                     f'the result and the notes of each task it follows and of each of its earlier attempts. '
@@ -15914,7 +15985,7 @@ def earlier_work_said(agent, a):
     out = []
     if chain:
         out.append(f"{tref(t['id'])} follows {len(chain)} earlier task(s), the nearest first:")
-        out += [earlier_short(p) for p in chain]
+        out += [earlier_short(p, apart and apart["reader"]) for p in chain]
     else:
         out.append(f"{tref(t['id'])} follows no earlier task.")
     if attempts:
@@ -16239,12 +16310,13 @@ def t_ask_my_requester(agent, a):
                                "VALUES(?,?,?,?,?,?,?)", (tid, agent, t["requester"], question, t0, assumed, held),
                                pictures, t0)
             activity(tid, "ask_my_requester")
-            emit(t["requester"], "say",
+            mark, marked = line_mark(tid)          # b5-privacy.md, R6
+            emit(t["requester"], "say", mark +
                  f"[hub] Question Q-{qid} from {agent} on {tref(tid)} ({t['title']}): {question} "
                  f"-- {tref(tid)} is NOT paused: {agent} goes on with: {assumed} "
                  f"Answer with the fleet tool answer(question_id=\"Q-{qid}\", text=...) only if that is wrong. "
                  f"Its result will say that this was decided by its own reading and not by you." + with_them,
-                 task=tid)
+                 task=tid, extra=marked)
         return (f"Q-{qid} is with {t['requester']} and {tref(tid)} is NOT paused: go on with: {assumed} "
                 f"If {t['requester']} answers differently, the answer arrives as a message in this session; check "
                 f"what you already did on this reading before you continue (rule 9). Never a default for access, "
@@ -16259,10 +16331,12 @@ def t_ask_my_requester(agent, a):
                            pictures, t0)
         q("UPDATE tasks SET state='input-required', waiting_on=? WHERE id=?", (f"Q-{qid}", tid))
         activity(tid, "ask_my_requester")
-        emit(t["requester"], "say",
+        mark, marked = line_mark(tid)              # b5-privacy.md, R6
+        emit(t["requester"], "say", mark +
              f"[hub] Question Q-{qid} from {agent} on {tref(tid)} ({t['title']}): {question} " +
              (access_route(agent, rid, t["requester"], want) + " " if rid else "") +
-             f"-- Answer with the fleet tool answer(question_id=\"Q-{qid}\", text=...)." + with_them, task=tid)
+             f"-- Answer with the fleet tool answer(question_id=\"Q-{qid}\", text=...)." + with_them, task=tid,
+             extra=marked)
     return (f"Q-{qid} is with {t['requester']}, and {tref(tid)} is paused: the answer comes as a message in this "
             f"session. " +
             (f"It names {resource_phrase(*resource_parts(rid))} ({rid})" + (f" at {want}" if want else "") +
@@ -16294,6 +16368,8 @@ def work_was_hard(t):
         return "this task was restarted"
     before = q1("SELECT outcome, accepted, check_note FROM tasks WHERE id=?", (t["follows"],)) if t["follows"] else None
     if before and before["accepted"] == 0:
+        if apart_task_person(t["id"]) is not None:        # b5-privacy.md, R3: no check note in a person's session
+            return f"it follows {tref(t['follows'])}, which was not accepted"
         return f"it follows {tref(t['follows'])}, which was not accepted: {before['check_note'] or 'no reason given'}"
     if before and before["outcome"] in ("failed", "rejected"):
         return f"it follows {tref(t['follows'])}, which {before['outcome']}"
@@ -16833,12 +16909,14 @@ def deliver_result(agent, a, files_said=None):
     left = case_left_open_text(left) + " " if left else ""
     stopped = f"Still running in its session when it delivered, so stopped with it: {'; '.join(running)}. " \
         if running else ""
-    emit(t["requester"], "say", reading +       # the hub's reading first: before the title, an agent's first words
+    mark, marked = line_mark(tid)               # b5-privacy.md, R6: after the hub's reading, which comes first
+    emit(t["requester"], "say", reading + mark +    # the hub's reading first: before the title, an agent's words
          f"[hub] Result for {tref(tid)} ({t['title']}) from {agent}: {outcome}. Done: {what.rstrip('.')}. "
          f"Output: {(where or '-').rstrip('.')}. " + (files_said + " " if files_said else "") +
          f"Checked: {(how or '-').rstrip('.')}. " + stopped + dropped
          + went_on_with(tid) + step_stands_text(t["step"]) + left +
-         f"-- Check it, then call check_result(task_id=\"{tref(tid)}\", accepted=true or false).", task=tid)
+         f"-- Check it, then call check_result(task_id=\"{tref(tid)}\", accepted=true or false).", task=tid,
+         extra=marked)
     return f"Delivered. {tref(tid)} is {outcome}." + (" " + files_said if files_said else "") + \
         (f" Still running, and it stops with your session: {'; '.join(running)}; your requester is told." if running
          else "") + (f" {dropped.rstrip()} Your requester is told." if dropped else "") + \
@@ -16983,8 +17061,10 @@ def cancel_subtasks(task_id, reason):
           (f"Canceled with its parent {tref(task_id)}: {reason}", now(), sub["id"]))
         unfile_notices(sub["id"])
         end_waits(sub["id"])
-        emit(sub["owner"], "say", f"[hub] {tref(sub['id'])} was canceled because its parent {tref(task_id)} was canceled: "
-             f"{full_stop(reason)} Stop working on it now.", task=sub["id"])
+        # b5-privacy.md, R3: a session that a person's words drive reads no reason of the session that canceled it
+        said = f": {full_stop(reason)}" if apart_task_person(sub["id"]) is None else "."
+        emit(sub["owner"], "say", f"[hub] {tref(sub['id'])} was canceled because its parent {tref(task_id)} was "
+             f"canceled{said} Stop working on it now.", task=sub["id"])
         cancel_subtasks(sub["id"], reason)
 
 
@@ -17055,9 +17135,13 @@ def lead_overview(agent, parent):
                                               if d["marker_kind"] else "") for d in duties) if duties else ""))
     out += ["", f"SUBTASKS OF {tref(parent)}"]
     rows = q("SELECT * FROM tasks WHERE parent=? ORDER BY id", (parent,))
+    # b5-privacy.md, P21: a person's session of the lead, with people.apart on, reads no task of another label, no
+    # check note and no cancel reason (apart_hides, apart_what)
+    label = apart_person(agent)
     for t in rows:
         out.append(f"  {tref(t['id'])} [{t['state']}] {t['title']} -- owner {t['owner']}" +
-                   (f"; result to check: {t['what']}" if t["state"] in TERMINAL and t["accepted"] is None else "") +
+                   (f"; result to check: {t['what'] if label is None else apart_what(t, label) or t['state']}"
+                    if t["state"] in TERMINAL and t["accepted"] is None else "") +
                    (f"; NO LIVE PATH: {t['stalled_reason']}" if t["stalled_since"] else "") +
                    (f"; waits for {w['recipient']}'s answer to AM-{w['id']}"       # plan C8: a named wait
                     if t["state"] not in TERMINAL and (w := waits_on_message(t["id"])) else "") +
@@ -17066,15 +17150,18 @@ def lead_overview(agent, parent):
     # A lead's second task had no memory of its first, so it gave the same work out twice and asked a worker what
     # that worker had already answered. These are the tasks this lead requested, this session's subtasks apart.
     earlier = [t for t in q("SELECT * FROM tasks WHERE requester=? AND parent IS NOT ? AND created>? ORDER BY id DESC",
-                            (agent, parent, now() - LEAD_LOOK_BACK * 86400)) if not narrowed_from(t, scope, agent)]
+                            (agent, parent, now() - LEAD_LOOK_BACK * 86400)) if not narrowed_from(t, scope, agent)
+               and not (label is not None and apart_hides(label, t["id"], t["owner"]))]
     out += ["", f"WHAT YOU GAVE OUT IN THE LAST {LEAD_LOOK_BACK} DAYS, OUTSIDE THIS TASK"]
     for t in earlier[:LEAD_LOOK_ROWS]:
         out.append(f"  {tref(t['id'])} [{t['state']}] {clip(t['title'], 80)} -- {t['owner']}"
                    + (f", {t['outcome']}" if t["outcome"] else "")
-                   + (", accepted" if t["accepted"] == 1 else ", NOT accepted: " + (t["check_note"] or "no reason")
+                   + (", accepted" if t["accepted"] == 1 else
+                      # b5-privacy.md, R3: in a person's session, the state with no note of the session that checked
+                      (", NOT accepted" if label is not None else ", NOT accepted: " + (t["check_note"] or "no reason"))
                       if t["accepted"] == 0 else ", not checked" if t["state"] in TERMINAL else "")
                    + (f"; because: {clip(t['why'], 120)}" if t["why"] else "")
-                   + (f"; result: {clip(t['what'], 150)}" if t["what"] else ""))
+                   + (f"; result: {clip(apart_what(t, label), 150)}" if apart_what(t, label) else ""))
     if len(earlier) > LEAD_LOOK_ROWS:
         out.append(f"  and {len(earlier) - LEAD_LOOK_ROWS} more.")
     if not earlier:
@@ -17736,6 +17823,13 @@ def check_task(agent, a, by_goal=False):
         raise ToolError("A task needs a title and a done_when line.")
     if needs not in ("none", "browser", "screen"):
         raise ToolError("needs must be none, browser or screen.")
+    if apart_person(agent) is not None:         # b5-privacy.md, R3: a person's words make no case work, and no
+        if a.get("case_id") not in (None, ""):  # step on the agent's own browser or screen (R7b)
+            raise ToolError(APART_CASE.format(tool="create_task with case_id"))
+        if needs != "none":
+            raise ToolError("create_task with needs browser or screen is not for a session that a person's words "
+                            "drive, because that is the agent's own browser or screen: give the part needs none, or "
+                            "pass it up with report_up.")
     if needs != "none" and needs not in agents()[owner].get("can", []):
         able = [n for n, x in agents().items() if needs in x.get("can", []) and may_give(agent, n)]
         hint = " It has a screen: give it this task with needs screen." if needs == "browser" and \
@@ -17749,6 +17843,9 @@ def check_task(agent, a, by_goal=False):
         # A narrowed pair's task reaches only that pair's own session (narrowed_from): its words are no other task's
         # start (warm_follows), and its refusal is the one of a task that does not exist.
         raise ToolError(f"There is no task {tref(follows)} to follow.")
+    refused = apart_follows_refusal(agent, follows) if follows else None      # b5-privacy.md, P23
+    if refused:
+        raise ToolError(refused)
     if len(why) > 300:
         raise ToolError("why is at most 300 characters.")
     job_name = " ".join(str(a.get("job_name") or "").split())
@@ -17825,6 +17922,7 @@ def admit_task(requester, f, trigger_id=None, trigger_run=None):
     in_transaction("admit_task")
     generation = DB.execute("SELECT v FROM kv WHERE k='db_id'").fetchone()
     t0 = now()
+    label, closed = task_birth_label(f)         # b5-privacy.md, R1: who may read its rows, from its birth
     # source_conversation with the row itself: its start text and its waiting notes read it (start_text,
     # waiting_say_rows), and a task that a conversation opened reads no KPI (lanes/agent-kpis.md, spec 7.4)
     tid = DB.execute("INSERT INTO tasks(id,title,details,done_when,needs,goal,goal_id,parent,step,owner,requester,"
@@ -17836,6 +17934,7 @@ def admit_task(requester, f, trigger_id=None, trigger_run=None):
                       f["case_id"], trigger_id, trigger_run, f.get("why"), f.get("responsibility"),
                       f.get("duty_case"), f.get("ask"), f.get("job"), f.get("job_name"),
                       1 if f.get("peer") else None, f.get("source_conversation"))).lastrowid
+    DB.execute("INSERT INTO task_labels(task,label,closed) VALUES(?,?,?)", (tid, label, closed))
     if f.get("ask") and f.get("asked"):         # owner feature asks: the first task of a message names the ask
         ask_name_row(f["ask"], f["asked"])
     DB.execute("INSERT INTO attempts(task,attempt,created,reason) VALUES(?,1,?,'created')", (tid, t0))
@@ -17853,7 +17952,7 @@ def admit_task(requester, f, trigger_id=None, trigger_run=None):
     seen_start_row(tid)
     seen_notes_row(f["owner"], tid, start)
     waiting_say_rows(f["owner"], tid)
-    feedback_rows(f["owner"], t0)
+    feedback_rows(f["owner"], t0, tid)
     return tid
 
 
@@ -17950,8 +18049,8 @@ def t_cancel_task(agent, a):
     end_waits(tid)
     by = (f"{agent}, which you and {t['requester']} report to" if reports_to(t["owner"]) == agent else agent) \
         if boss else f"{agent}, in place of your requester {t['requester']}" if acting else "your requester"
-    emit(t["owner"], "say", f"[hub] {tref(tid)} was canceled by {by}: {full_stop(reason)} Stop working on it "
-                            f"now.", task=tid)
+    said = f": {full_stop(reason)}" if apart_task_person(tid) is None else "."     # b5-privacy.md, R3 (apart_what)
+    emit(t["owner"], "say", f"[hub] {tref(tid)} was canceled by {by}{said} Stop working on it now.", task=tid)
     if boss:
         emit(t["requester"], "say", f"[hub] {agent} canceled {tref(tid)}, which you gave your peer {t['owner']}: "
                                     f"{full_stop(reason)}", task=tid)
@@ -18240,7 +18339,8 @@ def pass_notice(qu, t, by, up, reader, passed, note):
     on it (lead_left). It carries the asker's words, the note of the one that passed it, the route of an ask for
     access, and what the reader can do with it."""
     qid, manager = qu["id"], role_of(reader) == "manager"
-    return (f"[hub] Question Q-{qid} from {qu['asker']} on {tref(t['id'])} ({t['title']}), passed up to " +
+    return (line_mark(t["id"])[0] +             # b5-privacy.md, R6: the mark goes up with it
+            f"[hub] Question Q-{qid} from {qu['asker']} on {tref(t['id'])} ({t['title']}), passed up to " +
             ("you" if reader == up else f"{up}, which cannot act on it now, so it is yours,") + f" by {by}" +
             (f", who adds: {full_stop(note)}" if note else ".") + f" It asks: {qu['text']} " +
             (access_route(qu["asker"], qu["access"], reader, qu["access_level"], restarter(t)) + " "
@@ -19282,21 +19382,34 @@ def stored_command(agent, tool, a):
     return (agent, rid, tool, digest), None
 
 
+def rule_saved_label(trigger_id):
+    """The label for reads (task_read_label) of the task whose session made the newest create or edit of wake-up rule
+    `trigger_id` (trigger_history.saved_by_task), or None when no task made it: the owner's screen, the owner chat,
+    the manager's standing session or the hub. read_row only."""
+    row = read_row("SELECT saved_by_task FROM trigger_history WHERE trigger_id=? AND action IN ('create','edit') ORDER "
+                   "BY id DESC LIMIT 1", (trigger_id,))
+    return task_read_label(row["saved_by_task"])[0] if row and row["saved_by_task"] is not None else None
+
+
 @wake_refused
 def t_see_triggers(agent, a):
     org, t0 = wake_org(), now()
+    label = apart_person(agent)     # b5-privacy.md, R3: a person's session reads no words of another label's rule
     if a.get("trigger_id") is not None:
         t = trigger_row(wakeups.trigger_ref(a["trigger_id"]))
         rule = trigger_view(t, t0) if t and t["state"] != "deleted" else None
-        if rule is None or not wakeups.may_read(org, agent, rule):
+        if rule is None or not wakeups.may_read(org, agent, rule) or \
+                (label is not None and rule_saved_label(t["id"]) != label):
             raise ToolError(f"There is no trigger {a['trigger_id']} that you may see.")
+        if label is not None:       # its runs are the agent's own work, and its pause reason can be the owner's words
+            rule = dict(rule, last_run=None, paused_reason=None)
         if reminder_rule(t) and contact_session(agent):     # WAKEUPS-INTERFACE.md 8: another person's words
             raise ToolError(f"There is no trigger {a['trigger_id']} that you may see.")
         runs = [run_view(r, lines=True) for r in q("SELECT * FROM trigger_runs WHERE trigger_id=? ORDER BY id DESC "
-                                                   "LIMIT 10", (t["id"],))]
+                                                   "LIMIT 10", (t["id"],))] if label is None else []
         history = [dict(h, detail=json.loads(h["detail"])) for h in
                    q("SELECT revision, ts, by, action, detail FROM trigger_history WHERE trigger_id=? ORDER BY id DESC "
-                     "LIMIT 10", (t["id"],))]
+                     "LIMIT 10", (t["id"],))] if label is None else []
         spec = rule["check"] or {}
         found = q1("SELECT source FROM trigger_code WHERE sha256=?", (spec.get("sha256"),)) \
             if spec.get("code") == "saved" else None
@@ -19307,6 +19420,9 @@ def t_see_triggers(agent, a):
     rules = [(t, trigger_view(t, t0)) for t in q("SELECT * FROM triggers WHERE state<>'deleted' ORDER BY id")]
     if contact_session(agent):         # WAKEUPS-INTERFACE.md 8: a person's reminders are their own
         rules = [(t, rule) for t, rule in rules if not reminder_rule(t)]
+    if label is not None:       # b5-privacy.md, R3: their own rules, with no run and no pause reason
+        rules = [(t, dict(rule, last_run=None, paused_reason=None)) for t, rule in rules
+                 if rule_saved_label(t["id"]) == label]
     shown = [wakeups.describe(rule, wake_when(t)) for t, rule in rules if wakeups.may_read(org, agent, rule)]
     return "\n\n".join(shown) or "No wake-up rules that you may see. Create one with save_trigger."
 
@@ -28303,7 +28419,8 @@ def t_start_task(agent, a):
             "SELECT 1 FROM tasks WHERE id=?", (message_about_task(about),)).fetchone() else None
         tid = admit_task(requester, {"owner": agent, "title": title, "details": details, "done_when": done_when,
                                      "needs": needs, "goal": "", "goal_id": None, "parent": parent, "step": None,
-                                     "follows": follows, "case_id": None, "why": why, "ask": ask, "asked": asked})
+                                     "follows": follows, "case_id": None, "why": why, "ask": ask, "asked": asked,
+                                     "label": "owner"})        # b5-privacy.md, R1 (task_birth_label)
         if first:
             ask_join_rows(ask, first)
         # **The sentence before the task becomes the reply now** (after_task_words; the chat's rules since 13
@@ -28583,7 +28700,7 @@ def chat_recap_text(agent):
     inside CONVERSATION_PROMPT_MAX, and never less than CHAT_RECAP_FLOOR: so the whole stays inside that cap while the
     items leave the floor, and passes it by what they take beyond that, and the owner's newest words are always in it
     (Fable's read of 22 November 2026, finding 3: a chat whose Shell box is off has no search_history to find them)."""
-    items = standing_start_text(agent, None, kpis=False, closed=True).strip("\n")
+    items = standing_start_text(agent, None, kpis=False, closed=True, reader="owner").strip("\n")
     rows = q("SELECT created, text, 'owner' AS side FROM ui_requests WHERE recipient=? AND kind='message' "
              "UNION ALL SELECT created, text, 'agent' AS side FROM owner_reports WHERE agent=? "
              "ORDER BY created DESC, side LIMIT ?", (agent, agent, CONVERSATION_RECAP))
@@ -32450,21 +32567,520 @@ def task_scope(t):
     return None if pid is None else {"person": pid, "grants": person_scope(pid, t["owner"]) or {}}
 
 
+def session_place(agent, context=None):
+    """(kind, id) of the session that calls, from its context: ("chat", None) for the owner chat of a worker or a
+    lead, ("conversation", the conversation's id) for a conversation window, ("task", the task's id) for a task
+    session, and (None, None) for each other session (the fleet manager's, or no context). The one reading of a
+    context for session_scope and session_person."""
+    context = context if context is not None else getattr(CALL, "context", None)
+    if chat_context(agent, context):
+        return "chat", None
+    if conversation_context(agent, context):
+        return "conversation", int(context[2])
+    if context and len(context) == 3 and TASK_CONTEXT.fullmatch(str(context[1])):
+        return "task", parse_task(context[1])
+    return None, None
+
+
 def session_scope(agent, context=None):
     """The list that holds for the session that calls, or None when no person's list narrows it: a conversation window
     of a narrowed pair, or a task born of one. read_row only."""
-    context = context if context is not None else getattr(CALL, "context", None)
-    if conversation_context(agent, context):
-        row = read_row("SELECT person FROM conversations WHERE id=? AND agent=?", (int(context[2]), agent))
+    kind, ref = session_place(agent, context)
+    if kind == "conversation":
+        row = read_row("SELECT person FROM conversations WHERE id=? AND agent=?", (ref, agent))
         grants = person_scope(row["person"], agent) if row else None
         return None if grants is None else {"person": row["person"], "grants": grants}
-    if not context or len(context) != 3 or not re.fullmatch(r"T-[1-9][0-9]{0,17}", str(context[1])):
+    if kind != "task":
         return None
     try:
         return task_scope(read_row("SELECT id, owner, scope_person, source_conversation FROM tasks WHERE id=?",
-                                   (parse_task(context[1]),)))
+                                   (ref,)))
     except sqlite3.OperationalError:        # a database from before the column: no list can exist there
         return None
+
+
+# ---------------------------------------------------------------- whose session it is (B5, R1)
+#
+# b5-privacy.md (the owner's yes of 25 November 2026, D145): each session of an agent has one label, the person whose
+# words drive it. "owner" for the owner's own chat and each task that it opened, with its parts; a person's id
+# (people.id) for a conversation window and each task that a conversation opened, with its parts; None for the agent's
+# own work. The label has two uses, and they differ in one link (the security reader of R1, M1):
+# - who drives a session, for the rules that cut what it can do (session_person): a follow-up of a person's task is
+#   that person's too, because its start carries that task's result (P22);
+# - who may read a row (task_person with reads=True, task_labels, task_label_sql): a follow-up is not, because the
+#   session that wrote it (the manager, a lead) puts in it what other people said.
+# session_person is the one source of the first, and the label that a task gets at its birth (task_birth_label) the
+# one source of the second; task_person walks the links only for a row that has no label written. The setting
+# people.apart (people_apart) turns on what the label changes. It is off by default, and no owner route writes it
+# before piece 6 of the design.
+PEOPLE_APART = "people.apart"
+TASK_WALK = 100             # the tasks that one label's walk reads at most, as conversation_opened's walk
+# The label of a person that no row names: a conversation window whose conversation is not its agent's, a task whose
+# conversation is gone, and a walk that its cap ends. Each cut holds for it, as for a person, and it reads nothing.
+# No people.id is 0.
+NO_PERSON = 0
+# task_labels.label, written when a task is born: a person's id, NO_PERSON, LABEL_OWNER or LABEL_OWN. A task with no
+# row there was born before the table, or in a release before it: task_person walks for it, and task_label_sql reads
+# it as no person's to read. task_labels.closed: 1 when that person's role had its tools off at the task's birth, 0
+# when it had them on, NULL when it is not known (the security reader of R1, M2).
+LABEL_OWNER = -1
+LABEL_OWN = -2
+# The look-up of the receipt that start_task keeps with the task that it opened (start_task_source), on the index
+# tool_commands_start_task: its statement exactly as the index has it, so that the plan uses it.
+START_TASK_RECEIPT = ("SELECT request_id FROM tool_commands WHERE agent=? AND tool='start_task' AND "
+                      "json_extract(receipt, '$.task')=? LIMIT 1")
+
+
+def people_apart():
+    """True when the fleet keeps the sessions of each person apart from those of the other people and the owner
+    (b5-privacy.md): the setting people.apart in team.json's settings is true. Off by default, and for each other
+    value. It is not in SETTINGS, so GET and POST /ui/settings and the owner's screens do not show it yet."""
+    stored = team_read().get("settings")
+    return isinstance(stored, dict) and stored.get(PEOPLE_APART) is True
+
+
+def conversation_person(cid, agent=None):
+    """The person (people.id) of conversation `cid`, or None when no such conversation is there (or, with agent, none
+    of that agent). The label's one source for a row of that conversation. read_row only."""
+    row = read_row("SELECT person, agent FROM conversations WHERE id=?", (cid,)) if cid is not None else None
+    return row["person"] if row and (agent is None or row["agent"] == agent) else None
+
+
+def owner_chat_task(tid, owner, details):
+    """True when task `tid` of agent `owner`, whose details begin with `details`, is one that its agent opened from the
+    owner's own message in its owner chat (start_task): its details begin with the owner's words, and start_task kept
+    its receipt with the task (START_TASK_RECEIPT). The receipt is the hub's own write, so the words that any agent
+    can give a task in its details make no task the owner's. read_row only."""
+    if not str(details or "").startswith((HISTORY_OWNER_TASK, HISTORY_OWNER_TASK_BEFORE)):
+        return False
+    return read_row(START_TASK_RECEIPT, (owner, tid)) is not None
+
+
+def label_value(label):
+    """task_labels.label for a label of task_person."""
+    return LABEL_OWNER if label == "owner" else LABEL_OWN if label is None else label
+
+
+def label_of(value):
+    """The label of task_person for a value of task_labels.label."""
+    return "owner" if value == LABEL_OWNER else None if value == LABEL_OWN else value
+
+
+def task_person(tid, reads=False):
+    """The label of task `tid`: "owner", a person's id (people.id, or NO_PERSON), or None for the agent's own work.
+    With reads, the label of its rows for the rules of who reads them, which task_labels holds from the task's birth;
+    without, the label of its session, which session_person gives.
+
+    The nearest mark decides, on the task and then on each task above it (tasks.parent): the label written at its
+    birth; else a narrowed pair's person (tasks.scope_person, as task_scope reads it), the person of the conversation
+    that opened it (tasks.source_conversation; NO_PERSON when that conversation is gone), or "owner" for a task that
+    the owner chat opened (owner_chat_task). Without reads, when no task on that chain has a mark, the task that one
+    of them follows (tasks.follows: a follow-up, as create_task's look at a conversation task's result) gives its own
+    label, from the nearest of them, because the start of a follow-up carries the result of the task that it follows
+    (warm_follows, P22). Its reads never take that step (M1): the session that wrote the follow-up put in it what other
+    people said. The label does not check what a follows link brings (P23 is a rule of the tools that write one). The
+    walk reads at most TASK_WALK tasks: at that cap the label is NO_PERSON; a ring of links ends it. A database from
+    before those columns: None; each other error of the database is raised. read_row only."""
+    seen = set()
+
+    def walk(start):
+        chain, at = [], start
+        while at and at not in seen:
+            if len(seen) >= TASK_WALK:
+                return NO_PERSON
+            seen.add(at)
+            row = read_row("SELECT t.id, t.owner, t.parent, t.follows, t.scope_person, t.source_conversation, "
+                           f"l.label, substr(t.details, 1, {len(HISTORY_OWNER_TASK)}) head FROM tasks t LEFT JOIN "
+                           f"task_labels l ON l.task=t.id WHERE t.id=?", (at,))
+            if row is None:
+                break
+            if row["label"] is not None and row["label"] != LABEL_OWN:
+                return label_of(row["label"])
+            if row["label"] is None:            # a row with no label written: its own marks
+                if row["scope_person"] is not None:
+                    return row["scope_person"]
+                if row["source_conversation"] is not None:
+                    person = conversation_person(row["source_conversation"])
+                    return NO_PERSON if person is None else person
+                if owner_chat_task(row["id"], row["owner"], row["head"]):
+                    return "owner"
+            chain.append(row)
+            if reads and row["label"] == LABEL_OWN:
+                break                           # the label of its birth: no mark above it
+            at = row["parent"]
+        for row in [] if reads else chain:
+            label = walk(row["follows"]) if row["follows"] else None
+            if label is not None:
+                return label
+        return None
+    try:
+        return walk(tid)
+    except sqlite3.OperationalError as e:
+        if "no such column" in str(e) or "no such table" in str(e):    # a database from before them: nobody's
+            return None
+        raise
+
+
+def task_birth_label(f):
+    """(task_labels.label, task_labels.closed) of a task that admit_task writes now from fields `f`: "owner" for one that
+    start_task opened (f label), the person of the conversation that opened it (f source_conversation), with the
+    mark of their role now, or else the label of the task above it (f parent), and the agent's own work for the rest.
+    Never from f follows (M1). Inside the caller's transaction: read_row only."""
+    if f.get("label") == "owner":
+        return LABEL_OWNER, None
+    if f.get("source_conversation") is not None:
+        person = read_row("SELECT p.* FROM conversations c JOIN people p ON p.id=c.person WHERE c.id=?",
+                          (f["source_conversation"],))
+        return (NO_PERSON, None) if person is None else (person["id"], person_closed(person))
+    if f.get("parent"):
+        above = read_row("SELECT label, closed FROM task_labels WHERE task=?", (f["parent"],))
+        if above:
+            return above["label"], above["closed"]
+        return label_value(task_person(f["parent"], reads=True)), None
+    return LABEL_OWN, None
+
+
+def person_closed(person):
+    """task_labels.closed for a task that person row `person` opens now: 1 when their role has its tools off, 0 when
+    it has them on, None for a role that the roles table does not hold (person_access reads it as the most limited,
+    which must not open their rows to colleagues). read_row only."""
+    if role_row(person["role"]) is None:
+        return None
+    return 0 if person_access(person)["tools"] else 1
+
+
+LABELS_FILLED = "labels_filled:"     # kv, with tasks or messages: the last id that the start's fill read
+MESSAGE_LABEL_NAME = "message_label_birth"
+# The label of each row of a conversation, written with the row by each of its writers, and the mark of the person's
+# role then, as person_closed reads it (NULL for a role that the table lacks). OR REPLACE: a row of a removed
+# conversation never gives its label to a new row of the same id. It names conversations.person, people.role,
+# roles.name and roles.tools, and SQLite refuses the drop of such a column: older_unwatch drops it first.
+MESSAGE_LABEL_TRIGGER = (
+    f"CREATE TRIGGER {MESSAGE_LABEL_NAME} AFTER INSERT ON conversation_messages BEGIN INSERT OR REPLACE INTO "
+    "message_labels(cm,person,closed) SELECT NEW.id, c.person, CASE WHEN r.name IS NULL THEN NULL WHEN r.tools THEN 0 "
+    "ELSE 1 END FROM conversations c JOIN people p ON p.id=c.person LEFT JOIN roles r ON r.name=p.role WHERE "
+    "c.id=NEW.conversation; END")
+
+
+def message_label_trigger(problems):
+    """At the end of migrate(): message_label_birth as MESSAGE_LABEL_TRIGGER says it, made when it is not there or its
+    words differ (a later rule reaches each database), and nothing at a start that changes nothing, as older_schema
+    makes its triggers. A refused step goes to `problems`."""
+    have = read_row("SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?", (MESSAGE_LABEL_NAME,))
+    if have and have["sql"] == MESSAGE_LABEL_TRIGGER:
+        return
+    if have:
+        sql_step(f"DROP TRIGGER IF EXISTS {MESSAGE_LABEL_NAME}", problems)
+    sql_step(MESSAGE_LABEL_TRIGGER, problems)
+
+
+def labels_filled(kind):
+    """The last id of `kind` (tasks or messages) that a start's fill read, or 0. read_row only."""
+    row = read_row("SELECT v FROM kv WHERE k=?", (LABELS_FILLED + kind,))
+    return int(row["v"]) if row and str(row["v"]).isdigit() else 0
+
+
+def task_labels_rows():
+    """At the hub's start (migrate): each task with no label written (born before task_labels, or in a release before
+    it, after a rollback) gets the label of task_person's walk for reads, in parts of 500, so that task_label_sql reads
+    every task. Its closed mark stays NULL: the role of its person at its birth is not known (M2), so staff do not read
+    the older rows of a customer. The oldest first, so that a part finds the label of the task above it written; each
+    part goes on from the last id of the one before it, and the next start from the last id of this one (kv
+    LABELS_FILLED). Returns how many it wrote."""
+    done, last = 0, labels_filled("tasks")
+    while True:
+        ids = [r["id"] for r in read_rows("SELECT t.id FROM tasks t WHERE t.id>? AND NOT EXISTS (SELECT 1 FROM "
+                                          "task_labels l WHERE l.task=t.id) ORDER BY t.id LIMIT 500", (last,))]
+        top = (read_row("SELECT MAX(id) n FROM tasks") or {"n": None})["n"] or 0
+        with transaction():
+            for tid in ids:
+                DB.execute("INSERT OR IGNORE INTO task_labels(task,label,closed) VALUES(?,?,NULL)",
+                           (tid, label_value(task_person(tid, reads=True))))
+            moved = ids[-1] if len(ids) == 500 else max([last, top] + ids)
+            if moved != last:           # a start that moves nothing commits nothing here
+                DB.execute("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                           (LABELS_FILLED + "tasks", str(moved)))
+            last = moved
+        done += len(ids)
+        if len(ids) < 500:
+            return done
+
+
+def message_labels_rows():
+    """At the hub's start (migrate): each row of a conversation with no label written (born before message_labels, or
+    in a release before it, or while older_unwatch had dropped the trigger) gets its conversation's person, with no
+    closed mark (M2), as one statement from the last id that a start read (kv LABELS_FILLED). Returns how many it
+    wrote."""
+    last = labels_filled("messages")
+    top = (read_row("SELECT MAX(id) n FROM conversation_messages") or {"n": None})["n"] or 0
+    if top <= last:
+        return 0
+    with transaction():
+        done = DB.execute("INSERT OR IGNORE INTO message_labels(cm,person,closed) SELECT m.id, c.person, NULL FROM "
+                          "conversation_messages m JOIN conversations c ON c.id=m.conversation WHERE m.id>? AND "
+                          "m.id<=?", (last, top)).rowcount
+        DB.execute("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                   (LABELS_FILLED + "messages", str(top)))
+    return done
+
+
+def session_person(agent, context=None):
+    """The label of the session that calls (b5-privacy.md, R1): "owner" for the agent's owner chat and each task that
+    it opened, with its parts; the person's id (people.id) for a conversation window of this agent, and NO_PERSON for
+    a window that no conversation of this agent matches; task_person (without reads: with the follow-ups of a person's
+    task, P22) for a task session; None for the agent's own work. The one source of the label of a session: each rule
+    that cuts what a person's session can do reads it here, and contact_session too. read_row only."""
+    kind, ref = session_place(agent, context)
+    if kind == "chat":
+        return "owner"
+    if kind == "conversation":
+        person = conversation_person(ref, agent)
+        return NO_PERSON if person is None else person
+    return task_person(ref) if kind == "task" else None
+
+
+def is_person(label):
+    """True when a label of session_person or task_person is a person's (a people.id, or NO_PERSON), and not "owner"
+    or None. A raw value of task_labels.label that is no person (LABEL_OWNER, LABEL_OWN) is not one either."""
+    return isinstance(label, int) and not isinstance(label, bool) and label >= 0
+
+
+def reader_staff(reader, agent):
+    """True when person `reader` reads the rows of the people whose role had its tools off (person_reads): their own
+    role is one that the roles table holds, with its tools on, `agent` is on their list, and no list narrows their
+    access to it (a narrowed pair reads only its own rows, as history_scope_sql keeps it). read_row only."""
+    row = read_row("SELECT * FROM people WHERE id=?", (reader,)) if is_person(reader) and reader != NO_PERSON else None
+    return bool(row and row["blocked"] is None and role_row(row["role"]) is not None and person_access(row)["tools"]
+                and read_row("SELECT 1 FROM person_agents WHERE person=? AND agent=?", (reader, agent))
+                and person_scope(reader, agent) is None)
+
+
+def person_reads(reader, row_person, row_agent, closed):
+    """For the session of person `reader` (its label): True when it may read a row of agent `row_agent` (a task's
+    owner, a conversation's agent) whose label is row_person (task_person with reads, task_labels.label,
+    message_labels.person) and whose closed mark is `closed` (task_labels.closed, message_labels.closed). That is a row
+    of its own person, and a row of a person whose role had its tools off when the row was born (a customer's, or a
+    colleague's in a closed role), which stays readable for the staff of that agent (b5-privacy.md, R3): a reader whose
+    own role has its tools on and who has that agent on their list (reader_staff). The mark of the row's birth, and
+    never the role of now (M2): no mark reads False. The mark of a task is the one of its birth also for the messages
+    that open_work later passes to it. False for "owner", None, NO_PERSON and every other person. task_label_sql and
+    conversation_label_sql are the same rule in SQL. read_row only."""
+    if not is_person(reader) or not is_person(row_person) or NO_PERSON in (reader, row_person):
+        return False
+    if row_person == reader:
+        return True
+    return closed == 1 and reader_staff(reader, row_agent)
+
+
+def task_label_sql(alias, reader, agent):
+    """(condition, args) on tasks rows `alias`: the tasks that person_reads lets the session of person `reader` read,
+    with `agent` as the agent of each row that is not its own person's (alias.owner), from the labels of their birth
+    (task_labels), so that a read can filter in SQL before its LIMIT. A task with no label written reads as no
+    person's to read. Never NULL, so that its negation lets no row through. read_row only."""
+    if not is_person(reader) or reader == NO_PERSON:
+        return "0", ()
+    if not reader_staff(reader, agent):     # the inner name is its own (lab_t), as conversation_label_sql's
+        return f"EXISTS (SELECT 1 FROM task_labels lab_t WHERE lab_t.task={alias}.id AND lab_t.label=?)", (reader,)
+    return (f"EXISTS (SELECT 1 FROM task_labels lab_t WHERE lab_t.task={alias}.id AND (lab_t.label=? OR "
+            f"(lab_t.label>0 AND lab_t.closed=1 AND {alias}.owner=?)))", (reader, agent))
+
+
+def message_label(cm):
+    """(person, agent, closed) of conversation row CM-<cm> for the rules of who reads it (person_reads): the person and
+    the mark of its birth (message_labels) and its conversation's agent, or None for a row with no label written or
+    with no conversation any more. read_row only."""
+    row = read_row("SELECT l.person, c.agent, l.closed FROM message_labels l JOIN conversation_messages m ON "
+                   "m.id=l.cm JOIN conversations c ON c.id=m.conversation WHERE l.cm=?", (cm,))
+    return (row["person"], row["agent"], row["closed"]) if row else None
+
+
+def conversation_label_sql(alias, reader, agent, column="id"):
+    """(condition, args) on rows `alias` whose `column` is the id of a conversation row (conversation_messages.id, or
+    src_id of history's rows, which is a conversation row's id only for the stream conversation: the caller ANDs
+    src='conversation'): the rows that person_reads lets the session of person `reader` read, with `agent` as the agent
+    of each row that is not its own person's (its conversation's), from the labels of their birth (message_labels). A
+    row with no label written, or with no conversation any more, reads as no person's to read. It does not take the
+    place of the narrowed pairs' marks (narrowed_rows_sql, history_scope_sql): a read ANDs both. Never NULL. read_row
+    only."""
+    if not is_person(reader) or reader == NO_PERSON:
+        return "0", ()
+    # the inner names are its own (lab_*), so that no alias of the caller's query is hidden by them
+    staff = " OR (lab_l.closed=1 AND lab_c.agent=?)" if reader_staff(reader, agent) else ""
+    return (f"EXISTS (SELECT 1 FROM message_labels lab_l JOIN conversation_messages lab_m ON lab_m.id=lab_l.cm JOIN "
+            f"conversations lab_c ON lab_c.id=lab_m.conversation WHERE lab_l.cm={alias}.{column} AND "
+            f"(lab_l.person=?{staff}))", (reader, agent) if staff else (reader,))
+
+
+def task_read_label(tid):
+    """(label, closed) of task `tid` for the rules of who reads its rows (person_reads): its row of task_labels, or,
+    for a task that has none, the walk for reads (task_person) with no closed mark. read_row only."""
+    row = read_row("SELECT label, closed FROM task_labels WHERE task=?", (tid,))
+    return (label_of(row["label"]), row["closed"]) if row else (task_person(tid, reads=True), None)
+
+
+def apart_task_person(tid):
+    """The person's id when people.apart is on and a person's words drive the session of task `tid` (task_person),
+    else None: a reader of that session's own start or list leaves out the notes that another session wrote. read_row
+    only."""
+    if not people_apart() or tid is None:
+        return None
+    label = task_person(tid)
+    return label if is_person(label) else None
+
+
+def apart_what(t, reader):
+    """What the session of person `reader` (apart_person, apart_task_person) may read of the result of task row `t`:
+    its what, or None for a canceled task, whose what holds the words of the session that canceled it (its requester,
+    or the manager in its place) and can name other people; such a reader reads only that it was canceled. For a
+    reader that is no person (None), its what, as before people.apart. The one rule for each place that shows a
+    person's session a task's result (b5-privacy.md, R3). read_row only."""
+    if reader is not None and (t["outcome"] == "canceled" or t["state"] == "canceled"):
+        return None
+    return t["what"]
+
+
+def apart_hides(reader, tid, agent):
+    """True when the session of person `reader` (apart_person) must not read task `tid` of `agent`: each task that
+    person_reads does not give it, the owner's, the agent's own work (a follow-up that a batch session wrote with
+    another person's words is one) and another person's. read_row only."""
+    label, closed = task_read_label(tid)
+    return not (is_person(label) and person_reads(reader, label, agent, closed))
+
+
+def apart_person(agent, context=None):
+    """The person's id when people.apart is on and a person's words drive the session that calls (session_person),
+    else None: the sessions whose tools R3 cuts and whose questions, reports and results R6 marks. Nothing is read
+    while the setting is off. read_row only."""
+    if not people_apart():
+        return None
+    label = session_person(agent, context)
+    return label if is_person(label) else None
+
+
+# R3 (b5-privacy.md): the tools of a session that a person's words drive, while people.apart is on. An allow list,
+# as SCOPE_TOOLS is, so that a tool that a later version adds is cut there until its author puts it here. Each tool
+# of a worker and a lead is here, but for the tools whose result a session of another label reads or runs
+# (APART_REFUSED). The owner chat's own tools (start_task, tell_owner, message_owner) are not offered to such a
+# session at all.
+APART_TOOLS = (
+    "read_messages", "reply", "ask_owner", "request_work", "remind", "ask_team", "open_work", "message_contact",
+    "read_attachment", "attach_file", "list_my_tasks", "report_progress", "ask_my_requester", "deliver_result",
+    "report_up", "resolve_outcome", "call_api", "see_earlier_work", "see_history", "see_team", "see_capacity",
+    "create_task", "cancel_task", "restart_task", "answer", "check_result", "decide_permission", "decide_report",
+    "search_knowledge", "read_knowledge", "see_triggers", "see_notes", "write_notes",
+    "remember", "recall", "forget", "search_history", "read_history", "keep_instruction", "end_standing",
+    "see_standing", "set_reminder", "request_secret", "note_secret", "post_to_chat", "drive_search", "drive_read",
+    "drive_write", "drive_sheet", "drive_move", "gmail_search", "gmail_read", "gmail_draft", "gmail_label",
+    "gmail_send") + REPO_CALLS
+# Not on it (the security reader of R3): the case tools (tell_tickets, report_defect, ask_reporter, answer_report),
+# set_agent_model (a person's words would change how the sessions of every label run, and the cost), sign_in (the
+# agent's own browser, which each later session of each label starts with, until piece 4 gives a person's step its own
+# context), request_takeover (a step on the agent's screen) and see_responsibilities (each case of the agent's duties
+# with every step record, which holds other people's data; the fit reader of R3, S2).
+# What such a session is told when it calls a tool that R3 refuses, and what it can do instead: one sentence for each
+# kind of tool. A tool that is not on the allow list and not here gets APART_OTHER.
+APART_STANDING = ("{tool} is not for a session that a person's words drive, because standing work runs for other "
+                  "people too: ask your line for it with report_up(kind=\"standing_request\", text=\"work=<report, "
+                  "watch, check or reminder>; schedule=<hourly, daily, weekdays, weekly, monthly or on_event>; "
+                  "tools=<the tool names that it needs, with commas>\").")
+APART_CASE = ("{tool} is not for a session that a person's words drive, because a case is the agent's own work: tell "
+              "your line what you found with report_up.")
+APART_SHARED = ("{tool} is not for a session that a person's words drive, because the sessions of other people read "
+                "it: keep this person's own wish with keep_instruction, which steers only their sessions.")
+APART_AGENT = ("{tool} is not for a session that a person's words drive, because the answer of another agent can "
+               "carry the words of other people: pass what you need up with report_up.")
+APART_ACCESS = ("{tool} is not for a session that a person's words drive, because the agent's logins and keys serve "
+                "other people too: ask your line for the access with report_up(kind=\"capacity\").")
+APART_OTHER = ("{tool} is not for a session that a person's words drive: do the work with the tools of this session, "
+               "or pass it up with report_up.")
+APART_NONE = ("{tool} is not for a session that a person's words drive, and this session has no other way to it: tell "
+              "the person that it is not possible here.")
+APART_REFUSED = dict(
+    {name: APART_STANDING for name in ("set_duty", "change_duty", "attach_watch", "save_trigger", "change_trigger",
+                                       "set_target", "set_kpi")},
+    **{name: APART_CASE for name in ("open_case", "record_step", "close_case", "join_report", "tell_tickets",
+                                     "report_defect", "ask_reporter", "answer_report")},
+    **{name: APART_SHARED for name in ("write_knowledge", "write_skill")},
+    message_agent=APART_AGENT,
+    **{name: APART_ACCESS for name in ("hand_over", "create_login", "save_key", "sign_in")})
+
+
+def apart_refusal(agent, name, context=None):
+    """The sentence that refuses tool `name` to the session that calls, when R3 cuts it there (a person's session,
+    with people.apart on) and the session would have it without the cut; else None. It names report_up or
+    keep_instruction only when this session has that tool (a customer's window, a narrowed window and a Shell-off
+    task have neither), and else APART_NONE, which names none."""
+    if name in APART_TOOLS or apart_person(agent, context) is None or \
+            not any(t["name"] == name for t in tools_for(agent, context, cut=False)):
+        return None
+    sentence = APART_REFUSED.get(name, APART_OTHER)
+    way = "keep_instruction" if sentence is APART_SHARED else "report_up"
+    if not any(t["name"] == way for t in tools_for(agent, context)):
+        sentence = APART_NONE
+    return sentence.format(tool=name)
+
+
+# R3: report_up kind standing_request, the one way for standing work that a person asks for (set_duty and the other
+# APART_STANDING tools are refused there). Typed values only, in the report's text: the line reads no free word of
+# the person, and the hub writes the person's id. The duty that the line sets asks the person for the details itself.
+STANDING_REQUEST = "standing_request"
+STANDING_REQUEST_WORK = ("report", "watch", "check", "reminder")
+STANDING_REQUEST_SCHEDULES = ("hourly", "daily", "weekdays", "weekly", "monthly", "on_event")
+STANDING_REQUEST_TOOLS = 8          # tool names of one request
+
+
+def standing_request_text(agent, text, about, label):
+    """The hub's own text of a standing_request from the session of person `label`: "work=...; schedule=...;
+    tools=..." read as typed values, or a ToolError that says the form."""
+    form = ('text is "work=<report, watch, check or reminder>; schedule=<hourly, daily, weekdays, weekly, monthly or '
+            'on_event>; tools=<the tool names that it needs, with commas>", and nothing else: no words of the person.')
+    if about:
+        raise ToolError("A standing_request has no about: " + form)
+    parts = {}
+    for part in text.split(";"):
+        key, eq, value = part.partition("=")
+        if not eq or key.strip().lower() in parts:
+            raise ToolError(form)
+        parts[key.strip().lower()] = value.strip().lower()
+    work, schedule = parts.get("work"), parts.get("schedule")
+    names = [n.strip() for n in parts.get("tools", "").split(",") if n.strip()]
+    known = {n for _r, n, _fn, _desc, _schema in TOOLS}
+    if set(parts) != {"work", "schedule", "tools"} or work not in STANDING_REQUEST_WORK or \
+            schedule not in STANDING_REQUEST_SCHEDULES or len(names) > STANDING_REQUEST_TOOLS or \
+            any(n not in known for n in names):
+        raise ToolError(form)
+    tools = ", ".join(dict.fromkeys(names)) or "no tool"
+    return (f"[hub] P-{label}, a person who writes to {agent}, asks for standing work: a {work} ({schedule}), with "
+            f"{tools}. Their words stay in their conversation: if you set it up as {agent}'s own work, its task asks "
+            f"them for the details with message_contact.")
+
+
+def line_mark(tid):
+    """b5-privacy.md, R6: (the hub's words, the event's extra field) that mark a question, a report or a result of
+    task `tid` for the line that reads it, when people.apart is on and a person's words drive that task
+    (task_person): the hub writes the person's id, never the session's own words. ("", {}) for every other task."""
+    label = task_person(tid) if people_apart() and tid else None
+    if not is_person(label):
+        return "", {}
+    return (f"[hub] The words of a person (P-{label}) drive {tref(tid)}: what you send back reaches that person, so "
+            f"put in it nothing that other people told you. ", {"person": label})
+
+
+
+
+def apart_follows_refusal(agent, follows):
+    """b5-privacy.md, P23: why the session that calls, a person's (apart_person) while people.apart is on, may not
+    name task `follows` in follows, or None. The start of a follow-up carries the result of the task that it follows
+    (warm_follows), so such a session names only a task that its person may read (person_reads). read_row only."""
+    label = apart_person(agent)
+    if label is None or follows is None:
+        return None
+    row = read_row("SELECT owner FROM tasks WHERE id=?", (follows,))
+    followed, closed = task_read_label(follows)
+    if row and person_reads(label, followed, row["owner"], closed):
+        return None
+    return (f"{tref(follows)} is not this person's to read: in a session that a person's words drive, follows names "
+            f"only a task of theirs.")
 
 
 # A mark on the rows of a narrowed pair (person access plan, section 5; ~/dev/founderizer-plans/
@@ -34313,7 +34929,7 @@ def conversation_prompt(agent, conv, person):
     # window with tools does in its brief, so that it follows a wish that its tasks kept. Before the recap, and with a
     # smaller limit, so that the recap keeps its room. A customer's window reads none.
     # A person with a list reads none (person access plan, section 5), as a task that their words drive.
-    items = standing_start_text(agent, CLOSED_STANDING_CHARS, kpis=False).strip("\n") \
+    items = standing_start_text(agent, CLOSED_STANDING_CHARS, kpis=False, reader=person["id"]).strip("\n") \
         if contacts_v2() and person_access(person)["tools"] and person_scope(person["id"], agent) is None else ""
     if items:
         text += f"\n\n{items}"
@@ -34970,6 +35586,8 @@ def person_remove(pid, t0):
             # sweep then removes the bytes that no row names. A copy that the owner kept as knowledge is his.
             DB.execute("DELETE FROM attachments WHERE cm IN (SELECT id FROM conversation_messages WHERE "
                        "conversation=? AND who='person')", (cid,))
+            DB.execute("DELETE FROM message_labels WHERE cm IN (SELECT id FROM conversation_messages WHERE "
+                       "conversation=?)", (cid,))         # b5-privacy.md, R1: their labels, in the same write
             DB.execute("DELETE FROM conversation_messages WHERE conversation=?", (cid,))
             DB.execute("DELETE FROM needs WHERE conversation=? AND answer IS NULL", (cid,))
             DB.execute("UPDATE session_credentials SET revoked=? WHERE kind='conversation' AND task=? AND "
@@ -36012,6 +36630,9 @@ def conversation_task_rows(conv, person, cm, t0):
              f"{agent_display(agent)} answered {person['name']} with reply.", "none", agent, task_giver(agent),
              "submitted", t0, t0, conv["id"], cm, f"{person['name']} wrote in C-{conv['id']}.",
              person["id"] if narrowed else None)).lastrowid
+        # b5-privacy.md, R1: the person's label and the mark of their role, from its birth
+        DB.execute("INSERT INTO task_labels(task,label,closed) VALUES(?,?,?)", (tid, person["id"],
+                                                                             person_closed(person)))
         DB.execute("INSERT INTO attempts(task,attempt,created,reason) VALUES(?,1,?,'created')", (tid, t0))
     DB.execute("UPDATE conversation_messages SET task=? WHERE id=?", (tid, cm))
     return tid
@@ -36081,7 +36702,12 @@ def conversation_result(task_id):
         # person access plan, section 7: open work from before the person's list says nothing in the narrowed thread
         log(conv["agent"], f"the result of {tref(task_id)} stays out of C-{conv['id']}, which is narrowed now")
         return
-    said = (f"{tref(task_id)} ({clip(t['title'] or '', 120)}) is {t['state']}: {clip(t['what'] or '', 3000)}"
+    # b5-privacy.md, R3: with people.apart on, the person reads that the task was canceled, and not the reason that
+    # the session that canceled it wrote (apart_what)
+    reader = conv["person"] if people_apart() else None
+    hidden = reader is not None and t["what"] is not None and apart_what(t, reader) is None
+    said = (f"{tref(task_id)} ({clip(t['title'] or '', 120)}) is {t['state']}"
+            + ("." if hidden else f": {clip(t['what'] or '', 3000)}")
             + (f" Where: {clip(t['where_'], 300)}" if t["where_"] else ""))
     # its session wrote to the person itself (message_contact): the conversation adds only what is new. A task and its
     # conversation told the same person the same thing twice on 19 November 2026.
@@ -36107,8 +36733,7 @@ def conversation_result(task_id):
 def start_task_source(t):
     """The request UUID of the owner's message that task row `t` was opened from in its agent's owner chat
     (start_task), or None: start_task keeps its receipt under that UUID, with the task."""
-    row = q1("SELECT request_id FROM tool_commands WHERE agent=? AND tool='start_task' AND "
-             "json_extract(receipt, '$.task')=?", (t["owner"], t["id"]))
+    row = read_row(START_TASK_RECEIPT, (t["owner"], t["id"]))
     return row["request_id"] if row else None
 
 
@@ -36567,6 +37192,9 @@ def t_open_work(agent, a):
                               (follows, agent, *TERMINAL, *([] if scope is None else [scope["person"]]))):
             raise ToolError(f"{tref(follows)} is not a finished task of yours. follows names your own earlier task "
                             f"whose work this fixes.")
+        refused = apart_follows_refusal(agent, follows)     # b5-privacy.md, P23
+        if refused:
+            raise ToolError(refused)
         same = q1(f"SELECT id FROM tasks WHERE source_conversation=? AND source_message IS NULL AND title=? AND "
                   f"{OPEN_TASK}", (conv["id"], title))
         if same:
@@ -36860,6 +37488,19 @@ def t_message_contact(agent, a):
                                     **({"files": list(ids)} if ids else {})})
         if old:
             return old["text"]
+        # b5-privacy.md, R3: a session that another person's words drive sends to them, and reads nothing of their
+        # conversation: no message of it here, no count of it, no wait that brings their answer here, and no word of
+        # their state (blocked, closed, narrowed, paused or with no chat) in a refusal
+        label = apart_person(agent)
+        other = label is not None and label != person["id"]
+        seen = contact_route(agent, person) if other else None
+        if other and (person["blocked"] is not None or not person_access(person)["tools"] or not seen or
+                      (seen[0] is not None and seen[0]["state"] != "open")):
+            raise ToolError(f"{person['name']} cannot get a message from this session now. Nothing was sent: tell the "
+                            f"person of this session that it did not go.")
+        if waits and other:
+            raise ToolError(f"Your session is another person's, so {person['name']}'s answer goes to their own "
+                            f"conversation and not here: send it without waits. Nothing was sent.")
         if person["blocked"] is not None:
             raise ToolError(f"The owner blocked {person['name']}. Nothing was sent.")
         if not person_access(person)["tools"]:
@@ -36889,7 +37530,7 @@ def t_message_contact(agent, a):
         # read gave: a message of its own must not move it past what other sessions said meanwhile
         own = bool(conv) and conversation_context(agent) and here["id"] == conv["id"]
         told = 0            # how many messages of other sessions a session whose Shell box is off is told of
-        if conv and key is not None and not own:
+        if conv and key is not None and not own and not other:
             mark, shell = conversation_mark(key, what), shell_off(agent)
             unread, more = conversation_since(conv["id"], mark, narrowed=person_scope(person["id"], agent) is not None,
                                               own_task=t["id"] if shell else None)
@@ -50474,10 +51115,38 @@ def history_who(*names):
     return out
 
 
-def history_rec(agent, kind, ref, text, at, person=None, task=None, owner_chat=False):
-    """One history row as a stream builds it."""
+def history_rec(agent, kind, ref, text, at, person=None, task=None, owner_chat=False, whose=None):
+    """One history row as a stream builds it. whose: where its label comes from (history_label)."""
     return {"agent": agent, "kind": kind, "ref": ref, "text": str(text or ""), "at": float(at or 0),
-            "person": person, "task": task, "owner_chat": 1 if owner_chat else 0}
+            "person": person, "task": task, "owner_chat": 1 if owner_chat else 0, "whose": whose}
+
+
+def history_label(whose, agent, cache):
+    """(history.label, history.closed) of a row of `agent`'s history: who may read it (b5-privacy.md R1), in the form
+    of task_labels, so that history_label_sql reads it by person_reads' rule. whose is the row's source, as its builder
+    names it: "owner" for the owner's own words (LABEL_OWNER); ("task", id) for a row of that task, its label of birth
+    from task_labels (or, for a task with no row there yet, task_person's walk for reads, as task_labels_rows writes
+    it at the next start); ("message", id) for a row of a conversation, or a person's standing item that its message
+    gave, the person and the mark of its birth from message_labels (none for a message with no label: nobody's); None
+    for the agent's own work (LABEL_OWN). The closed mark counts only in the history of the agent whose row it is (the
+    task's owner, the conversation's agent), as task_label_sql's and conversation_label_sql's: elsewhere it is NULL. A
+    row gets its label once, when history_insert makes it, and no read walks a chain of tasks. `cache` keeps the labels
+    of one indexing pass. read_row only: it runs inside history_step's transaction."""
+    if whose == "owner":
+        return LABEL_OWNER, None
+    if not whose or whose[1] is None:
+        return (None if whose and whose[0] == "message" else LABEL_OWN), None
+    key = ("history_label",) + tuple(whose)
+    if key not in cache:
+        if whose[0] == "message":           # (person, agent, closed)
+            cache[key] = message_label(whose[1]) or (None, None, None)
+        else:                               # (label, owner, closed)
+            t = read_row("SELECT t.owner, l.label, l.closed FROM tasks t LEFT JOIN task_labels l ON l.task=t.id WHERE "
+                         "t.id=?", (whose[1],))
+            cache[key] = (NO_PERSON, None, None) if t is None else (t["label"], t["owner"], t["closed"]) \
+                if t["label"] is not None else (label_value(task_person(whose[1], reads=True)), t["owner"], None)
+    label, owner, closed = cache[key]
+    return label, closed if owner == agent else None
 
 
 def history_pairs(one, two):
@@ -50496,7 +51165,9 @@ def history_conversation(m):
     ids = [int(i) for i in str(m["cm_files"] or "").split(",") if i.isdigit()]        # the files that came with it
     return [history_rec(a, "conversation", cm_ref(m["id"]), said + recap_said(m, m["text"] or "", ids), m["created"],
                         person=f"P-{m['c_person']}", task=m["task"] if "task" in m.keys() else None,
-                        owner_chat=m["who"] == "owner") for a in history_who(agent)]
+                        owner_chat=m["who"] == "owner",
+                        whose="owner" if m["who"] == "owner" else ("message", m["id"]))
+            for a in history_who(agent)]
 
 
 HISTORY_TOOL_WHO = "The owner (through their AI session)"     # request_hand "tool": the review of 20 November 2026
@@ -50526,16 +51197,16 @@ def history_owner_message(u):
         text = f"{who} answered N-{u['need_id']}" + (f" ({u['n_title']})" if u["n_title"] else "") + \
             f": {u['text'] or ''}"
         return [history_rec(a, "owner_chat", f"N-{u['need_id']}", text, u["created"], person="owner",
-                            owner_chat=True) for a in history_who(u["recipient"])]
+                            owner_chat=True, whose="owner") for a in history_who(u["recipient"])]
     return [history_rec(a, "owner_chat", f"OM-{u['_id']}", f"{who}: {u['text'] or ''}", u["created"],
-                        person="owner", owner_chat=True) for a in history_who(u["recipient"])]
+                        person="owner", owner_chat=True, whose="owner") for a in history_who(u["recipient"])]
 
 
 def history_owner_report(r):
     """An agent's own words to the owner: a reply in his chat, a message it wrote first, a grant's record."""
     text = f"{r['agent']} to the owner" + (f" ({r['about']})" if r["about"] else "") + f": {r['text'] or ''}"
-    return [history_rec(a, "owner_chat", f"OR-{r['id']}", text, r["created"], person="owner", owner_chat=True)
-            for a in history_who(r["agent"])]
+    return [history_rec(a, "owner_chat", f"OR-{r['id']}", text, r["created"], person="owner", owner_chat=True,
+                        whose="owner") for a in history_who(r["agent"])]
 
 
 def history_need(n):
@@ -50543,8 +51214,8 @@ def history_need(n):
     if n["conversation"] or n["kind"] == JOIN_KIND:
         return []               # a join item is the owner's own (decision D9), and its title names the person (D69)
     text = f"N-{n['id']} {n['title'] or ''}: {n['why'] or ''}" + (f" To do: {n['todo']}" if n["todo"] else "")
-    return [history_rec(a, "owner_chat", f"N-{n['id']}", text, n["raised"], person="owner", owner_chat=True)
-            for a in history_who(n["by"])]
+    return [history_rec(a, "owner_chat", f"N-{n['id']}", text, n["raised"], person="owner", owner_chat=True,
+                        whose="owner") for a in history_who(n["by"])]
 
 
 def history_steer(s):
@@ -50553,7 +51224,7 @@ def history_steer(s):
     (HISTORY_HEADS takes that head too); one that an AI session sent says so too (history_owner_who)."""
     who = history_owner_who(s)
     return [history_rec(a, "owner_chat", tref(s["task"]), f"{who}, on {tref(s['task'])}: {s['text'] or ''}",
-                        s["created"], person="owner", task=s["task"], owner_chat=True)
+                        s["created"], person="owner", task=s["task"], owner_chat=True, whose="owner")
             for a in history_who(s["t_owner"])]
 
 
@@ -50570,8 +51241,16 @@ def history_message(m):
     text = f"{m['sender']} to {m['recipient']}" + \
         (f" (answering {am_ref(m['in_reply_to'])})" if m["in_reply_to"] else "") + f": {said}"
     return [history_rec(a, "message", am_ref(m["id"]), text, m["created"], person=other,
-                        task=m["sender_task"] if a == m["sender"] else None)
+                        task=m["sender_task"] if a == m["sender"] else None, whose=("task", m["sender_task"]))
             for a, other in history_pairs(m["sender"], m["recipient"])]
+
+
+def standing_whose(r):
+    """Where the label of a standing item's history rows comes from (history_label): the owner's item is the owner's,
+    a person's item that of the message of their conversation that gave it (standing.message), and an agent's item
+    the agent's own."""
+    return "owner" if r["author_kind"] == "owner" else ("message", r["message"]) \
+        if r["author_kind"] == "person" else None
 
 
 def history_standing(r):
@@ -50585,8 +51264,8 @@ def history_standing(r):
         (f"\nMeasure: {r['measure']}" + (f", {item_number(r['number'])}" if r["number"] is not None else "") if r["measure"]
          else "") + (f"\nHow: {r['how']}" if r["how"] else "")
     return [history_rec(a, "standing", iref(r["id"]), text, r["created"],
-                        person=r["author"] if r["author"] != a else None, owner_chat=r["author_kind"] == "owner")
-            for a in history_who(r["agent"])]
+                        person=r["author"] if r["author"] != a else None, owner_chat=r["author_kind"] == "owner",
+                        whose=standing_whose(r)) for a in history_who(r["agent"])]
 
 
 def history_standing_end(r):
@@ -50597,7 +51276,10 @@ def history_standing_end(r):
         f" ({clip(r['words'], 160)})"
     return [history_rec(a, "standing", iref(r["id"]), text, r["ended"],
                         person=r["ended_by"] if r["ended_by"] != a else None,
-                        owner_chat="owner" in (r["author_kind"], r["ended_by"])) for a in history_who(r["agent"])]
+                        owner_chat="owner" in (r["author_kind"], r["ended_by"]),
+                        whose="owner" if "owner" in (r["author_kind"], r["ended_by"]) else
+                        standing_whose(r) if r["ended_by"] == r["author"] else None)
+            for a in history_who(r["agent"])]
 
 
 def history_task(t):
@@ -50607,15 +51289,17 @@ def history_task(t):
                                  f"Done when: {t['done_when']}" if t["done_when"] else "",
                                  f"Why: {t['why']}" if t["why"] else "") if x)
     owners = str(t["details"] or "").startswith((HISTORY_OWNER_TASK, HISTORY_OWNER_TASK_BEFORE))
-    return [history_rec(a, "task", tref(t["id"]), text, t["created"], person=other, task=t["id"], owner_chat=owners)
-            for a, other in history_pairs(t["owner"], t["requester"])]
+    return [history_rec(a, "task", tref(t["id"]), text, t["created"], person=other, task=t["id"], owner_chat=owners,
+                        whose=("task", t["id"])) for a, other in history_pairs(t["owner"], t["requester"])]
 
 
 def history_result(t):
-    """How a task ended: its result, or why it failed or was canceled."""
+    """How a task ended: its result, or why it failed or was canceled. A canceled task's result holds the words of the
+    session that canceled it, which no person reads (apart_what): it is nobody's (b5-privacy.md P8)."""
     text = f"{tref(t['id'])} {t['outcome'] or t['state']}: {t['what'] or ''}" + \
         (f"\nOutput: {t['where_']}" if t["where_"] else "") + (f"\nChecked: {t['how']}" if t["how"] else "")
-    return [history_rec(a, "result", tref(t["id"]), text, t["delivered"], person=other, task=t["id"])
+    whose = ("task", t["id"]) if apart_what(t, NO_PERSON) == t["what"] else None
+    return [history_rec(a, "result", tref(t["id"]), text, t["delivered"], person=other, task=t["id"], whose=whose)
             for a, other in history_pairs(t["owner"], t["requester"])]
 
 
@@ -50624,13 +51308,13 @@ def history_check(t):
     text = f"{t['requester']} {'accepted' if t['accepted'] else 'did not accept'} the result of {tref(t['id'])}" + \
         (f": {t['check_note']}" if t["check_note"] else ".")
     return [history_rec(a, "result", tref(t["id"]), text, t["checked_at"], person=other, task=t["id"])
-            for a, other in history_pairs(t["owner"], t["requester"])]
+            for a, other in history_pairs(t["owner"], t["requester"])]       # the requester's words: nobody's
 
 
 def history_progress(n):
     """A progress note, in the history of the agent that wrote it."""
     return [history_rec(a, "note", tref(n["task"]), f"{tref(n['task'])} progress: {n['text'] or ''}", n["ts"],
-                        task=n["task"]) for a in history_who(n["agent"])]
+                        task=n["task"], whose=("task", n["task"])) for a in history_who(n["agent"])]
 
 
 def history_question(qu):
@@ -50638,8 +51322,8 @@ def history_question(qu):
     text = f"Q-{qu['id']} on {tref(qu['task'])}, {qu['asker']} asked {qu['requester']}: {qu['text'] or ''}" + \
         (f"\nGoing on with: {qu['assumed']}" if qu["assumed"] else "") + \
         (f"\nIt needs: {qu['access']}" if qu["access"] else "")
-    return [history_rec(a, "question", f"Q-{qu['id']}", text, qu["asked"], person=other, task=qu["task"])
-            for a, other in history_pairs(qu["asker"], qu["requester"])]
+    return [history_rec(a, "question", f"Q-{qu['id']}", text, qu["asked"], person=other, task=qu["task"],
+                        whose=("task", qu["task"])) for a, other in history_pairs(qu["asker"], qu["requester"])]
 
 
 def history_answer(qu):
@@ -50647,7 +51331,8 @@ def history_answer(qu):
     level that passed it up, the manager for a lead that cannot, or the owner (answered_by)."""
     by = (qu["answered_by"] if "answered_by" in qu.keys() else None) or qu["requester"]
     return [history_rec(a, "question", f"Q-{qu['id']}", f"Q-{qu['id']} answered by {by}: "
-                        f"{qu['answer'] or ''}", qu["answered"], person=other, task=qu["task"])
+                        f"{qu['answer'] or ''}", qu["answered"], person=other, task=qu["task"],
+                        whose="owner" if by == "owner" else None)        # the words of whoever answered it
             for a, other in history_pairs(qu["asker"], by if by != "owner" else qu["requester"])]
 
 
@@ -50656,7 +51341,7 @@ def history_report(r):
     text = f"{upref(r['id'])} {r['from_agent']} to {r['to_agent']}, {r['kind']}" + \
         (f" about {r['about']}" if r["about"] else "") + f": {r['text'] or ''}"
     return [history_rec(a, "report", upref(r["id"]), text, r["created"], person=other,
-                        task=r["from_task"] if a == r["from_agent"] else None)
+                        task=r["from_task"] if a == r["from_agent"] else None, whose=("task", r["from_task"]))
             for a, other in history_pairs(r["from_agent"], r["to_agent"])]
 
 
@@ -50664,7 +51349,8 @@ def history_decision(r):
     """What became of a report: its receiver's decision."""
     text = f"{upref(r['id'])} decided by {r['decided_by']}: {r['decision'] or ''}" + \
         (f". {r['note']}" if r["note"] else "") + (f" It became {tref(r['became_task'])}." if r["became_task"] else "")
-    return [history_rec(a, "report", upref(r["id"]), text, r["decided"], person=other)
+    return [history_rec(a, "report", upref(r["id"]), text, r["decided"], person=other,
+                        whose="owner" if r["decided_by"] == "owner" else None)     # the receiver's words
             for a, other in history_pairs(r["from_agent"], r["to_agent"])]
 
 
@@ -50687,14 +51373,15 @@ def history_memory(m):
     text = f"{mref(m['id'])} {'dead end' if m['kind'] == 'dead_end' else 'lesson'} about {m['about']}: {m['text']}" + \
         (f"\nIt prevents: {m['prevents']}" if m["prevents"] else "") + \
         (f"\nTo check it again: {m['recheck']}" if m["recheck"] else "")
-    return [history_rec(a, "memory", mref(m["id"]), text, m["created"], task=m["by_task"])
-            for a in history_who(m["agent"])]
+    return [history_rec(a, "memory", mref(m["id"]), text, m["created"], task=m["by_task"],
+                        whose=("task", m["by_task"])) for a in history_who(m["agent"])]
 
 
 def history_forgotten(m):
     """A lesson that stopped standing, with why."""
     return [history_rec(a, "memory", mref(m["id"]), f"{mref(m['id'])} forgotten by {m['dropped_by']}: "
-                        f"{m['drop_reason'] or ''}", m["dropped"], task=m["by_task"])
+                        f"{m['drop_reason'] or ''}", m["dropped"], task=m["by_task"],
+                        whose="owner" if m["dropped_by"] == "owner" else None)      # the remover's words
             for a in history_who(m["agent"])]
 
 
@@ -50717,7 +51404,8 @@ def history_call(c):
     said = "; ".join(f"{k}: {history_flat(v)}" for k, v in (args if isinstance(args, dict) else {}).items()
                      if k not in ("request_id", "task_id"))
     text = c["name"] + (f" — {said}" if said else "") + (f"\nAnswer: {clip(c['detail'], 600)}" if c["detail"] else "")
-    return [history_rec(a, "tool", f"CR-{c['id']}", text, c["ts"], task=c["task"]) for a in history_who(c["agent"])]
+    return [history_rec(a, "tool", f"CR-{c['id']}", text, c["ts"], task=c["task"], whose=("task", c["task"]))
+            for a in history_who(c["agent"])]
 
 
 def history_call_cached(key, record):
@@ -50773,8 +51461,8 @@ def history_tool(e):
         text = f"{call.get('title') or ''} → {d['output']}"
     else:
         return []
-    return [history_rec(a, "tool", f"TR-{e['id']}", text, e["ts"] or e["created"], task=e["task"])
-            for a in history_who(e["t_owner"])] if text.strip() else []
+    return [history_rec(a, "tool", f"TR-{e['id']}", text, e["ts"] or e["created"], task=e["task"],
+                        whose=("task", e["task"])) for a in history_who(e["t_owner"])] if text.strip() else []
 
 
 class HistoryStream:
@@ -50867,16 +51555,18 @@ def history_masked(text):
 def history_insert(src, src_id, recs, keys, keep=False):
     """Inside the caller's transaction: the records of one source row into history and its index. The words are
     masked on the way in and kept in the row, except a tool record's on a machine with the index: those are read
-    back from their session record. `keys` caches the agents' index keys for the caller's step. Each row takes an id
-    that no row had before (unused_id), so the index holds no other record's words at it."""
+    back from their session record. `keys` caches the agents' index keys and the rows' labels (history_label) for the
+    caller's step. Each row takes an id that no row had before (unused_id), so the index holds no other record's words
+    at it."""
     in_transaction("history_insert")
     for r in recs:
         text = history_masked(r["text"])
-        hid = DB.execute("INSERT INTO history(id,agent,kind,ref,person,task,at,owner_chat,src,src_id,text) "
-                         "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        hid = DB.execute("INSERT INTO history(id,agent,kind,ref,person,task,at,owner_chat,src,src_id,text,label,"
+                         "closed) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                          (unused_id("history"), r["agent"], r["kind"], r["ref"], r["person"], r["task"], r["at"],
                           r["owner_chat"], src, src_id,
-                          text if keep or r["kind"] != "tool" or not HISTORY_FTS[0] else None)).lastrowid
+                          text if keep or r["kind"] != "tool" or not HISTORY_FTS[0] else None,
+                          *history_label(r.get("whose"), r["agent"], keys))).lastrowid
         if HISTORY_FTS[0]:
             if r["agent"] not in keys:
                 keys[r["agent"]] = history_key(r["agent"], create=True)
@@ -51076,7 +51766,8 @@ def history_note(agent, kind, ref, text, at=None, task=None, person=None, owner_
     if kind not in HISTORY_KINDS:
         raise ValueError(f"a history record's kind is one of {', '.join(HISTORY_KINDS)}")
     history_insert("note", None, [history_rec(agent, kind, ref, text, now() if at is None else at, person=person,
-                                              task=task, owner_chat=owner_chat)], {}, keep=True)
+                                              task=task, owner_chat=owner_chat,
+                                              whose="owner" if owner_chat else ("task", task))], {}, keep=True)
 
 
 # ids in one statement: under the 999 values of an old SQLite, also where a statement names each one twice
@@ -51450,13 +52141,17 @@ def conversation_opened(tid, row_of):
 
 def contact_session(agent, context=None):
     """True for a session that a contact drives (AUTONOMY.md P6): a conversation window, or a task that a
-    conversation opened (tasks.source_conversation, lane L2), or a part of one (conversation_opened). The history
+    conversation opened (tasks.source_conversation, lane L2), or a part of one (conversation_opened); while
+    people.apart is on, each session whose label is a person's (session_person), a follow-up of a person's task too
+    (b5-privacy.md, P22). The history
     tools of such a session never give the owner's chats. That is a limit of those tools and not of the session: one
     with the agent's own tools has the agent's shell, which reads that chat's records (decision 49). Before that
     column exists no task is a contact's, so this reads False there."""
     context = context if context is not None else getattr(CALL, "context", None)
     if conversation_context(agent, context):
         return True
+    if people_apart():      # b5-privacy.md, P22: the label of the session, with a follow-up of a person's task too
+        return is_person(session_person(agent, context))
     if not context or len(context) != 3 or not re.fullmatch(r"T-[1-9][0-9]{0,17}", str(context[1])):
         return False
     try:
@@ -51605,6 +52300,59 @@ def history_scope_sql(agent, scope):
              CONVERSATION_RECORD_SKEW, scope["person"]))
 
 
+# b5-privacy.md P8: while people.apart is on, a session that a person's words drive reads only the history rows and
+# the tasks that person_reads gives it: its own person's, and, for the staff of the agent, those of a person whose role
+# had its tools off when the row was born; never the owner's, the agent's own work, another colleague's, or a row
+# from before the label (history.label NULL, until history_heal makes the row again from its record). Each read
+# filters in its SQL, before its LIMIT, so a page is never short, and none walks a chain of tasks: a history row has
+# its label from its source, and a task from its birth.
+def history_reader(agent, context=None):
+    """The reader of the session that calls, while people.apart is on and session_person gives a person's label:
+    {"reader": that label, "agent": agent, "staff": reader_staff, "tasks": task_label_sql on a tasks row `t`}; None for
+    each other session (the switch off, the owner's chat and its tasks, the agent's own work), whose reads stay as
+    they were. read_row only."""
+    if not people_apart():
+        return None
+    reader = session_person(agent, context)
+    if not is_person(reader):
+        return None
+    return {"reader": reader, "agent": agent, "staff": reader_staff(reader, agent),
+            "tasks": task_label_sql("t", reader, agent)}
+
+
+def history_label_sql(apart):
+    """(condition, args) on history rows `h` for history_reader's reader, or none for None: person_reads' rule, as
+    task_label_sql has it, on the label and the closed mark that each row got at its source (history_label). Its own
+    person's label is an equality, which SQLite reads by history_of_label in the order of its time."""
+    if apart is None:
+        return "", ()
+    if apart["reader"] == NO_PERSON:
+        return "0", ()
+    if not apart["staff"]:
+        return "h.label=?", (apart["reader"],)
+    return "(h.label=? OR (h.label>0 AND h.closed=1 AND h.agent=?))", (apart["reader"], apart["agent"])
+
+
+def history_row_reads(src, src_id, r, apart):
+    """True when the reader `apart` (history_reader's, or None) reads the row of record (src, src_id) that `r` is a
+    build of: for a read that builds a tool's or a call's record again from its source, by the label of its history
+    row. False when the history has no such row yet."""
+    if apart is None:
+        return True
+    cond, args = history_label_sql(apart)
+    return r["task"] is not None and read_row(
+        f"SELECT 1 FROM history h WHERE h.task=? AND h.at=? AND h.src=? AND h.src_id=? AND h.agent=? AND {cond}",
+        (r["task"], r["at"], src, src_id, r["agent"], *args)) is not None
+
+
+def apart_from(p, apart):
+    """True when task row `p` is none of the reader's (history_reader's; None reads every task): task_label_sql."""
+    if apart is None:
+        return False
+    cond, args = apart["tasks"]
+    return read_row(f"SELECT 1 FROM tasks t WHERE t.id=? AND {cond}", (p["id"], *args)) is None
+
+
 def history_row_visible(agent, task_id, scope, at=None):
     """history_scope_sql for one record built outside the history table (a tool or a call record), of the time `at`."""
     if scope == OWNER_VIEW:
@@ -51630,15 +52378,16 @@ def history_damaged(e):
     print_fault()
 
 
-def history_query(agent, phrases, since, until, people, task, kinds, owner_chats, limit, scope=OWNER_VIEW):
+def history_query(agent, phrases, since, until, people, task, kinds, owner_chats, limit, scope=OWNER_VIEW,
+                  apart=None):
     """The history rows that match, best first, or the newest first when there are no words; at most limit + 1, so
     the caller knows whether there are more. agent None is every agent's (the owner's search). scope: the session's
-    list (session_scope), or OWNER_VIEW for a read of the owner's."""
+    list (session_scope), or OWNER_VIEW for a read of the owner's. apart: history_reader's reader, or None."""
     where, args = [], []
-    cond, cond_args = history_scope_sql(agent, scope)
-    if cond:
-        where.append(cond)
-        args += list(cond_args)
+    for cond, cond_args in (history_scope_sql(agent, scope), history_label_sql(apart)):
+        if cond:
+            where.append(cond)
+            args += list(cond_args)
     for sql, arg, on in (("h.agent=?", agent, agent), ("h.at>=?", since, since is not None),
                          ("h.at<?", until, until is not None), ("h.task=?", task, task)):
         if on:
@@ -51721,20 +52470,23 @@ def history_snippet(text, phrases, width=HISTORY_SNIPPET):
     return ("…" if start else "") + flat[start:start + width] + ("…" if start + width < len(flat) else "")
 
 
-def history_found(agent, a, owner_chats, limit, scope=OWNER_VIEW):
+def history_found(agent, a, owner_chats, limit, scope=OWNER_VIEW, apart=None):
     """(the rows, the words, the filters in words, whether more matched) of one search's arguments, for an agent's
-    search or the owner's (agent None). scope: as history_query's."""
+    search or the owner's (agent None). scope and apart: as history_query's."""
     phrases = history_terms(a.get("query"))
     since = history_when(a["from"], "from") if a.get("from") not in (None, "") else None
     until = history_when(a["to"], "to", end=True) if a.get("to") not in (None, "") else None
     people = history_people(a["person"]) if a.get("person") not in (None, "") else None
     if a.get("person") not in (None, "") and not people:
-        raise ToolError(f"Nobody is called {a['person']} here: give a person's name as it stands in their "
-                        f"conversation, an agent's name, or owner.")
+        if apart is not None:           # a person's reader learns from no answer who exists (b5-privacy.md P8)
+            people = [f"P-{NO_PERSON}"]
+        else:
+            raise ToolError(f"Nobody is called {a['person']} here: give a person's name as it stands in their "
+                            f"conversation, an agent's name, or owner.")
     task = parse_task(a["task"]) if a.get("task") not in (None, "") else None
     kinds = history_kinds(a.get("kind"))
     rows = history_healed(lambda: history_query(agent, phrases, since, until, people, task, kinds, owner_chats, limit,
-                                                scope))
+                                                scope, apart))
     said = [x for x in (f"from {a['from']}" if since is not None else "", f"to {a['to']}" if until is not None else "",
                         f"with {a['person']}" if people else "", f"in {tref(task)}" if task else "",
                         f"of kind {', '.join(kinds)}" if kinds else "") if x]
@@ -51744,8 +52496,8 @@ def history_found(agent, a, owner_chats, limit, scope=OWNER_VIEW):
 def t_search_history(agent, a):
     """search_history: the agent's own history, best first."""
     behind = not history_catch_up(HISTORY_SEARCH_STEP)
-    contact = contact_session(agent)
-    rows, phrases, said, more = history_found(agent, a, not contact, HISTORY_SHOWN, session_scope(agent))
+    contact, apart = contact_session(agent), history_reader(agent)
+    rows, phrases, said, more = history_found(agent, a, not contact, HISTORY_SHOWN, session_scope(agent), apart)
     history_outside_read(a, [h["kind"] for h in rows])
     zone = goal_settings()[2].key
     asked = (f'"{str(a.get("query")).strip()}"' if phrases else "your filters") + \
@@ -51771,16 +52523,18 @@ def t_search_history(agent, a):
         out.append(f'read_history ref="{rows[0]["ref"]}" opens one in full. Times are in {zone}.')
     if contact:
         out.append("A person drives this session, so the owner's chats are not searched from it.")
-    if behind:
-        out.append(f"The history is still taking in older records: up to {history_behind()} are not in it yet, so an "
-                   f"older one may be missing. Ask again in a few minutes for those.")
+    if behind:          # a person's reader gets no count of the records of all (b5-privacy.md P8)
+        out.append("The history is still taking in older records" + (
+            f": up to {history_behind()} are not in it yet, so an" if apart is None else ", so an") +
+            " older one may be missing. Ask again in a few minutes for those.")
     return "\n".join(out)
 
 
-def history_records(agent, ref, owner_chats=True, scope=OWNER_VIEW):
+def history_records(agent, ref, owner_chats=True, scope=OWNER_VIEW, apart=None):
     """The records of one ref as history holds them, oldest first: the agent's own (every agent's for the owner,
-    agent None). A tool record is read from its session record, which also opens one the index has not reached.
-    scope: as history_query's."""
+    agent None). A tool record is read from its session record, which also opens one the index has not reached, but
+    for a person's reader (history_reader's), which reads only a record whose history row it may read. scope and
+    apart: as history_query's."""
     prefix, _, number = ref.partition("-")
     if prefix in ("TR", "CR"):
         s = HISTORY_BY_NAME["tool" if prefix == "TR" else "call"]
@@ -51791,13 +52545,15 @@ def history_records(agent, ref, owner_chats=True, scope=OWNER_VIEW):
             return []
         return [dict(r, ref=ref, owner_chat=0) for r in (s.build(row) if row else [])
                 if (agent is None or r["agent"] == agent) and history_row_visible(agent, r["task"], scope, r["at"])
-                and not (prefix == "TR" and scope not in (OWNER_VIEW, None))]     # history_scope_sql: no session record
+                and not (prefix == "TR" and scope not in (OWNER_VIEW, None))      # history_scope_sql: no session record
+                and history_row_reads(s.name, row["_id"], r, apart)]
     cond, cond_args = history_scope_sql(agent, scope)
+    label, label_args = history_label_sql(apart)
     rows = history_healed(lambda: read_rows(
         "SELECT * FROM history h WHERE h.ref=? AND h.kind<>'tool'" + (" AND h.agent=?" if agent else "") +
         ("" if owner_chats else " AND h.owner_chat=0") + (f" AND {cond}" if cond else "") +
-        " ORDER BY h.at, h.id LIMIT ?",
-        (ref, *([agent] if agent else []), *cond_args, HISTORY_READ)))
+        (f" AND {label}" if label else "") + " ORDER BY h.at, h.id LIMIT ?",
+        (ref, *([agent] if agent else []), *cond_args, *label_args, HISTORY_READ)))
     return [dict(r, text=history_words(r)) for r in rows]
 
 
@@ -51805,9 +52561,10 @@ def t_read_history(agent, a):
     """read_history: one record of the agent's own history in full, or every record of one task or question."""
     ref = history_ref(a.get("ref"))
     behind = not history_catch_up(HISTORY_SEARCH_STEP)
-    recs = history_records(agent, ref, not contact_session(agent), session_scope(agent))
+    apart = history_reader(agent)
+    recs = history_records(agent, ref, not contact_session(agent), session_scope(agent), apart)
     history_outside_read(a, [r["kind"] for r in recs])
-    if not recs and ref.startswith("TR-") and raw_record_gone(int(ref[3:])):
+    if not recs and ref.startswith("TR-") and apart is None and raw_record_gone(int(ref[3:])):
         return (f"{ref} was a step of a session of a task that ended more than 90 days ago. The hub does not keep "
                 f"those. The task's result and its notes are in your history: search_history finds them.")
     if not recs:
@@ -56931,6 +57688,9 @@ STANDING_NOT_HIS_CHAT = ("M-{n} came from an AI session or an app that acts for 
 STANDING_NOT_HIS_END = ("M-{n} came from an AI session or an app that acts for the owner (request_hand), not from "
                         "the owner's own hand: only a message of the owner's own ends this item. Tell the owner so in "
                         "your reply.")
+# and of an item of the agent's own, which ends on its own word (standing_own)
+STANDING_NOT_HIS_OWN = ("M-{n} came from an AI session or an app that acts for the owner (request_hand), not from the "
+                        "owner's own hand. Leave asked_by out to end an item of your own.")
 
 
 # The one rule of the owner chat of an agent whose Shell box is off (standing_source's whole, standing_chat)
@@ -56965,7 +57725,8 @@ def standing_source(agent, source, words=None, whole=False, ending=False):
     lesson that a ticket shaped must not make that chat keep it. Three reviews found such a part in each rule of whole
     sentences (a list, a head line, "etc.", a colon, a quote), so the coordinator of the area closed it by construction
     on 22 November 2026: the whole message as one item, or nothing.
-    ending: the source is end_standing's asked_by, for the words of a chat's refusal (STANDING_NOT_HIS_END)."""
+    ending: the source is end_standing's asked_by, for the words of a chat's refusal (STANDING_NOT_HIS_END); "own"
+    for an item of the agent's own (STANDING_NOT_HIS_OWN)."""
     if source in (None, ""):
         return "agent", agent, None, None
     m = SOURCE_REF.match(str(source))
@@ -56984,7 +57745,8 @@ def standing_source(agent, source, words=None, whole=False, ending=False):
         if said["hand"] is None and said["connection"] is None:     # owner API 1.336: no hand has no owner's force
             raise ToolError(STANDING_NO_HAND.format(n=n))
         if not owner_force(said["hand"]) or said["connection"] is not None:
-            raise ToolError(STANDING_NOT_HIS.format(n=n) if not chat_context(agent) else
+            raise ToolError(STANDING_NOT_HIS_OWN.format(n=n) if ending == "own" else
+                            STANDING_NOT_HIS.format(n=n) if not chat_context(agent) else
                             STANDING_NOT_HIS_END.format(n=n) if ending else
                             STANDING_NOT_HIS_CHAT.format(n=n, route=chat_wish_route(agent)))
         found = ("owner", "owner", None, n, said["text"])
@@ -57077,15 +57839,34 @@ def standing_line(r, reader, t0):
             + (f" [{target_detail(r, t0)}]" if r["kind"] == "target" else ""))
 
 
-def steering_items(agent, kpis=True):
+STEER_ALL = object()        # the reader of steering_items when no session's label chooses the items
+
+
+def standing_steers(r, reader):
+    """b5-privacy.md, R3: True when item `r` steers a session whose label (session_person) is `reader`. While
+    people.apart is on, an item that a person gave (author P-<id>) steers only the sessions of that person; each other
+    item steers each session, and so does each item while the setting is off or for the reader STEER_ALL."""
+    if reader is STEER_ALL or r["author_kind"] != "person" or not people_apart():
+        return True
+    return is_person(reader) and r["author"] == f"P-{reader}"
+
+
+def steer_reader(label):
+    """The reader of steering_items for a session whose label `label()` gives: STEER_ALL while people.apart is off,
+    so that nothing reads a label then."""
+    return label() if people_apart() else STEER_ALL
+
+
+def steering_items(agent, kpis=True, reader=STEER_ALL):
     """The active items that steer `agent`, nearest first: its own, then the team items of each agent above it. A read
     that commits nothing: start_text runs inside admit_task's transaction. kpis False: without its KPIs, for what a
-    person's words drive or read (lanes/agent-kpis.md, spec 7.4)."""
+    person's words drive or read (lanes/agent-kpis.md, spec 7.4). reader: the label of the session that reads them
+    (standing_steers)."""
     above = line_above(agent)
     rows = read_rows(f"SELECT * FROM standing WHERE ended IS NULL AND (agent=? OR (scope='team' AND agent IN "
                      f"({','.join('?' * len(above)) or 'NULL'}))) ORDER BY id", (agent, *above))
     order = {name: i for i, name in enumerate([agent] + above)}
-    return sorted([r for r in rows if kpis or r["kind"] != "kpi"],
+    return sorted([r for r in rows if (kpis or r["kind"] != "kpi") and standing_steers(r, reader)],
                   key=lambda r: (order.get(r["agent"], len(order)), r["id"]))
 
 
@@ -57100,16 +57881,16 @@ def standing_crowded(agent, names):
     """The words of a keep's answer for the agents of `names` whose items now pass STANDING_MARK, or "": the
     keeper can put its own in order before a start of one of them names one by its id alone. A keeper whose Shell
     box is off keeps only a colleague's own wish, so its line keeps the rest in order (shell_tools), also for its
-    owner chat. Any other owner chat ends an item only on the owner's word (standing_chat), and no agent of its line
-    ends one of its items but the fleet manager (t_end_standing), so a task of its own puts them in order (Fable's
-    read of 22 November 2026, finding 5): its next task session, whose start says so above the mark
+    owner chat. Any other owner chat ends the owner's items only on the owner's word (standing_chat), and no agent of
+    its line ends one of its items but the fleet manager (t_end_standing), so a task of its own puts them in order
+    (Fable's read of 22 November 2026, finding 5): its next task session, whose start says so above the mark
     (standing_start_text, tidy). The chat no longer asks the owner to open that task: "This should happen
     autoamtically under the hood with no impact at all for the user" (the owner, 22 November 2026; F15, piece 4)."""
     crowded = [(n, fit) for n, fit in ((n, standing_fit(n)) for n in names) if fit > STANDING_MARK]
     if not crowded:
         return ""
     whose = "; ".join(f"{'you' if n == agent else shown_role(n)} {fit:,}" for n, fit in crowded)
-    if shell_off(agent) or chat_context(agent):     # a chat ends an item only on the owner's word (standing_chat)
+    if shell_off(agent) or chat_context(agent):     # a chat tidies no items: its next task session does
         head = (f" The items that steer you now take {crowded[0][1]:,} characters at each start."
                 if [n for n, _ in crowded] == [agent] else
                 f" The items that steer each of these agents now take more than {STANDING_MARK:,} characters at each "
@@ -57132,12 +57913,13 @@ def standing_crowded(agent, names):
             "write the rule of one duty into that duty's words, and end the item with that place in why.")
 
 
-def standing_start_text(agent, limit=None, kpis=True, closed=None, tidy=False):
+def standing_start_text(agent, limit=None, kpis=True, closed=None, tidy=False, reader=STEER_ALL):
     """L3's part of the per-task block (AUTONOMY.md 6.4): the active items that steer `agent`, each one whole, for
     every new session of it (start_text, manager_resume_text), for the closed conversation of a person whose role
     has its tools on (conversation_prompt, with a smaller limit), and for a new conversation of its owner chat
-    (chat_recap_text, closed: a chat has no see_standing, so it shows each item whole with no limit, and it ends an
-    item only on the owner's word, as its instructions say, so no sentence here names either). The nearest come
+    (chat_recap_text, closed: a chat has no see_standing, so it shows each item whole with no limit, and it ends the
+    owner's items only on the owner's word and its own on its own, as its instructions say, so no sentence here names
+    either). The nearest come
     first and the first always comes; one that does not fit is named, for see_standing. When an item came from a
     person, one sentence says whom it is for: an agent that kept "links for next time" for one colleague had asked
     for it for two (19 November 2026).
@@ -57151,8 +57933,9 @@ def standing_start_text(agent, limit=None, kpis=True, closed=None, tidy=False):
 
     tidy: a task's own session (start_text). When the items that steer the agent pass STANDING_MARK (standing_fit)
     and it keeps one itself that it may end, one sentence more tells it to put its own in order when its work is
-    done: the work that its owner chat leaves to its next task session (standing_crowded; F15, piece 4)."""
-    rows = steering_items(agent, kpis)
+    done: the work that its owner chat leaves to its next task session (standing_crowded; F15, piece 4). reader: the
+    label of the session that reads them (standing_steers)."""
+    rows = steering_items(agent, kpis, reader)
     if not rows:
         return ""
     if closed is None:              # support plan F1: no see_standing, and end_standing only for another's wish
@@ -57255,7 +58038,7 @@ def standing_news_rows(r, said, by_agent, by_task, t0):
     in_transaction("standing_news_rows")
     for name in [r["agent"]] + (team_below(r["agent"]) if r["scope"] == "team" else []):
         if role_of(name) == "manager":
-            if name != by_agent:
+            if name != by_agent and standing_steers(r, None):
                 DB.execute(EVENT, (name, "say", None, said(name), t0, "{}"))
             continue
         for t in DB.execute(f"SELECT id, owner, scope_person, source_conversation FROM tasks WHERE owner=? AND "
@@ -57263,8 +58046,10 @@ def standing_news_rows(r, said, by_agent, by_task, t0):
             if r["kind"] == "kpi" and conversation_opened(t["id"], lambda tid: DB.execute(
                     "SELECT source_conversation, parent FROM tasks WHERE id=?", (tid,)).fetchone()):
                 continue                # spec 7.4: what a person's words drive reads no KPI
-            # a task that a narrowed person's words drive reads no standing item (start_text), and so no news of one
-            if t["id"] != by_task and task_scope(t) is None:    # marked: it starts no session for a parked task
+            # a task that a narrowed person's words drive reads no standing item (start_text), and so no news of one;
+            # with people.apart on, nor reads a task of another label a person's item (standing_steers)
+            if t["id"] != by_task and task_scope(t) is None and \
+                    standing_steers(r, steer_reader(lambda: task_person(t["id"]))):    # marked: no session for a park
                 DB.execute(EVENT, (name, "say", t["id"], said(name), t0, json.dumps({"standing": r["id"]})))
 
 
@@ -57335,7 +58120,8 @@ def standing_pull(agent, cid, opening=None):
     no signal and no turn of its own. opening: True when this read is the window's brief, whose per-task block
     carries the active items; False for a brief with no block, which gets each of them here; None for a later read.
     A window from before this count starts it with no news."""
-    t0, active = now(), {r["id"]: r for r in steering_items(agent, kpis=False)}     # a window reads no KPI
+    t0, active = now(), {r["id"]: r for r in steering_items(agent, kpis=False, reader=steer_reader(
+        lambda: conversation_person(cid, agent)))}     # a window reads no KPI
     seen = {str(i): standing_digest(r) for i, r in active.items()}
     told = standing_told(cid) if opening is None else seen if opening else {}
     news = []
@@ -57362,7 +58148,8 @@ def standing_seen_here(agent, task, item):
     told = standing_told(t["source_conversation"]) if is_conversation_task(t) else None
     if told is None:
         return                  # not a conversation window's call, or its next read starts the count
-    r = next((x for x in steering_items(agent, kpis=False) if x["id"] == item), None)
+    r = next((x for x in steering_items(agent, kpis=False, reader=steer_reader(
+        lambda: conversation_person(t["source_conversation"]))) if x["id"] == item), None)
     if r:
         told[str(item)] = standing_digest(r)
     else:
@@ -59130,14 +59917,25 @@ def standing_asked(agent, a, field):
     return conv, person
 
 
-def standing_chat(agent, a, field):
+def standing_own(agent, r):
+    """True when the standing row r is an item of `agent`'s own, which it ends on its own word, in any session that
+    has end_standing (RULES.md, "Your memory": "change them yourself, in a session that has the tool, and ask
+    nobody"), its owner chat too: kept with no source, so also a colleague's wish that it keeps as its own. Not in the
+    chat of an agent whose Shell box is off, which keeps only the owner's whole message and whose line ends the rest
+    (shell_tools)."""
+    return r is not None and r["author_kind"] == "agent" and r["author"] == agent and r["agent"] == agent and \
+        not shell_off(agent)
+
+
+def standing_chat(agent, a, field, item=None):
     """For keep_instruction or end_standing in an owner chat (CHAT_TOOLS): `field` must name a message of the owner's
-    to this agent, M-<n>, or a ToolError. So a chat keeps and ends only the owner's own wish, on the owner's word
-    (the design "An agent keeps its own rules", decision 3), and never an item of its own: a chat's own words, or an
-    agent's words in it, would steer each later session as a rule. Nor a person's message, the owner's words to
-    another agent, a steer of a task, or an answer to a Needs-you item. standing_source then checks the hand that sent
-    the message and the words: that whole message in the chat of an agent whose Shell box is off. Returns the
-    message's number and its text."""
+    to this agent, M-<n>, or a ToolError. So a chat keeps only the owner's own wish, on the owner's word (the design
+    "An agent keeps its own rules", decision 3), and never an item of its own: a chat's own words, or an agent's words
+    in it, would steer each later session as a rule. Nor a person's message, the owner's words to another agent, a
+    steer of a task, or an answer to a Needs-you item. standing_source then checks the hand that sent the message and
+    the words: that whole message in the chat of an agent whose Shell box is off. An end of an item of the agent's own
+    needs no such message (t_end_standing): `item`, the row that end_standing ends, gives the refusal its route.
+    Returns the message's number and its text."""
     m = SOURCE_REF.match(str(a.get(field) or ""))
     said = q1("SELECT text FROM ui_requests WHERE event_id=? AND recipient=? AND kind='message'",
               (int(m.group(2)), agent)) if m and m.group(1).upper() == "M" else None
@@ -59146,7 +59944,14 @@ def standing_chat(agent, a, field):
                         f"as read_messages gives it. "
                         + (f"A chat keeps no item of its own: for a rule that no such message gives, "
                            f"{chat_wish_route(agent)}." if field == "source" else
-                           "A chat ends an item only when the owner asks."))
+                           "Leave asked_by out to end an item of your own." if standing_own(agent, item) else
+                           f"Your line ends it: tell {task_giver(agent)} with message_agent." if item is not None
+                           and item["author_kind"] == "agent" else
+                           f"{iref(item['id'])} is a wish of {person_name(item['author']) or 'a person'}'s: it ends "
+                           f"on their message (asked_by CM-<n>), in your next task session or in their conversation "
+                           f"with you." if item is not None and item["author_kind"] == "person" else
+                           "An item of the owner's ends here only on the owner's message to you. When it is done, "
+                           "your next task session ends it, which needs no message: ask the owner nothing."))
     return int(m.group(2)), said["text"] or ""
 
 
@@ -59164,7 +59969,7 @@ def t_keep_instruction(agent, a):
         raise ToolError(f"scope is agent: {'the owner' if chat else 'a colleague'}'s wish steers you, and a wish for "
                         f"the whole team goes with message_agent to {task_giver(agent)}, which gives you your tasks.")
     scope = item_scope(agent, a.get("scope"))
-    if chat:                        # the owner's own wish alone, before the branch of a colleague's question task
+    if chat:                        # a chat keeps the owner's own wish alone, before a colleague's question task
         task = None
         standing_chat(agent, a, "source")
     else:
@@ -59173,6 +59978,10 @@ def t_keep_instruction(agent, a):
             standing_asked(agent, a, "source")
     guard(agent, words)
     kind, author, conversation, message = standing_source(agent, a.get("source"), words, whole=whole)
+    label = apart_person(agent)         # b5-privacy.md, R3: a person's wish keeps their label (standing_steers)
+    if label is not None and (kind != "person" or author != f"P-{label}"):
+        raise ToolError("In a session that a person's words drive, keep_instruction keeps only that person's own "
+                        "wish: give the words of their message, and name it in source (CM-<number>).")
     return standing_keep(agent, task, {"scope": scope, "kind": "instruction", "words": words, "author_kind": kind,
                                        "author": author, "conversation": conversation, "message": message})
 
@@ -59314,6 +60123,10 @@ def t_end_standing(agent, a):
     r = read_row("SELECT * FROM standing WHERE id=?", (item,))
     if not r:
         raise ToolError(f"There is no standing item {iref(item)}.")
+    label = apart_person(agent)         # b5-privacy.md, R3: the item of another label steers other sessions
+    if label is not None and r["author"] != f"P-{label}":
+        raise ToolError(f"{iref(item)} is not this person's own wish: in a session that a person's words drive, "
+                        f"end_standing ends only their own wishes.")
     if r["kind"] == "kpi" and not r["ended"] and contact_session(agent):     # spec 7.4: no person's word ends one
         raise ToolError(f"{iref(item)} is a KPI: a session that a person's message drives does not end it.")
     # spec R3, 10, and KPIs version 2 (4.4): its parent ends it, and each agent above the parent
@@ -59338,8 +60151,11 @@ def t_end_standing(agent, a):
         refused = kpi_locked(agent, r, None, said)      # an end takes the highest rank of its fields
         if refused:
             raise ToolError(refused)
-    elif chat:                      # on the owner's own word alone, before the branch of a colleague's question task
-        standing_chat(agent, a, "asked_by")
+    elif chat and not (standing_own(agent, r) and a.get("asked_by") in (None, "")):
+        # on the owner's own word, before the branch of a colleague's question task; an item of the agent's own ends
+        # on its own word here as in a task session (the owner, 28 November 2026, of a chat that asked him for a yes
+        # to end its own item I-173: "who is he talking to? why can't he update an answer??")
+        standing_chat(agent, a, "asked_by", item=r)
     elif shell_off(agent):          # a colleague's question task alone has the tool (shell_tools)
         person = standing_asked(agent, a, "asked_by")[1]
         if r["author"] != f"P-{person['id']}":
@@ -59347,7 +60163,8 @@ def t_end_standing(agent, a):
     guard(agent, why)
     task = None if chat else session_task(agent, a)
     asked_by = ("owner" if said else agent) if kpi else \
-        standing_source(agent, a.get("asked_by"), ending=True)[1] if a.get("asked_by") not in (None, "") else agent
+        standing_source(agent, a.get("asked_by"), ending="own" if standing_own(agent, r) else True)[1] \
+        if a.get("asked_by") not in (None, "") else agent
     t0, reads = now(), save_provenance(agent)[1] if kpi else None    # it commits: before
     with transaction():
         standing_end_rows(r, agent, asked_by, why, t0, task)
@@ -59374,14 +60191,15 @@ def t_see_standing(agent, a):
                    "with that place in why: that agent ends only a colleague's own wish, when that colleague "
                    "asks it in their conversation.")
         return "\n".join(out)
-    rows = steering_items(agent, kpis=not person)
+    reader = steer_reader(lambda: session_person(agent))        # b5-privacy.md, R3: a person's items, theirs only
+    rows = steering_items(agent, kpis=not person, reader=reader)
     out.append(f"STANDING ITEMS THAT STEER YOU ({len(rows)}):")
     out += [f"  {standing_line(r, agent, t0)}" for r in rows] or ["  none"]
     team = team_below(agent)
     if team:
         held = [r for r in read_rows(f"SELECT * FROM standing WHERE ended IS NULL AND agent IN "
                                      f"({','.join('?' * len(team))}) ORDER BY agent, id", tuple(team))
-                if not (person and r["kind"] == "kpi")]
+                if not (person and r["kind"] == "kpi") and standing_steers(r, reader)]
         out.append(f"ITEMS THAT THE AGENTS OF YOUR TEAM HOLD ({len(held)}):")
         out += [f"  {r['agent']}: {standing_line(r, r['agent'], t0)}" for r in held] or ["  none"]
     out.append("A lasting wish (\"from now on ...\", \"reach ... by ...\") of yours, the owner's, a person's or another "
@@ -59607,7 +60425,8 @@ def report_line(r):
             # a server that it names and that the door holds: the hold, which the one who decides may have set itself.
             # Not on a proposal, whose list the owner's board shows too.
             + "".join(f" [hub] {note}" for note in (named_hold_notes(f"{r['about'] or ''} {r['text']}")
-                                                    if r["kind"] != "proposal" else [])))
+                                                    if r["kind"] != "proposal" else []))
+            + "".join(f" {mark.rstrip()}" for mark in [line_mark(r["from_task"])[0]] if mark))     # R6
 
 
 def open_reports(to_agent=None, kinds=True):
@@ -59648,12 +60467,33 @@ def managers_reports():
     return [r for r in open_reports() if r["to_agent"] == manager_name() or report_for_manager(r)]
 
 
-def report_feedback(agent):
+FEEDBACK_LOOK = 200         # the decisions that wait that one start of a person's task looks through (feedback_shown)
+
+
+def feedback_shown(agent, task_id):
+    """The decisions on reports of `agent` that the start of its task `task_id` shows (report_feedback) and marks shown
+    (feedback_rows): the oldest REPORT_FEEDBACK_SHOWN. While people.apart is on, the start of a task that a person's
+    words drive (task_person) shows only the decisions on reports of a task that that person may read (task_read_label,
+    person_reads): a report of another label and its note wait for a session that may read them. read_row only."""
+    label = task_person(task_id) if people_apart() and task_id is not None else None
+    if not is_person(label):
+        return read_rows(FEEDBACK_ROWS, (agent, REPORT_FEEDBACK_SHOWN))
+    out = []
+    for r in read_rows(FEEDBACK_ROWS, (agent, FEEDBACK_LOOK)):     # a bounded read: the oldest that wait
+        row_label, closed = task_read_label(r["from_task"]) if r["from_task"] is not None else (None, None)
+        if person_reads(label, row_label, agent, closed):
+            out.append(r)
+            if len(out) == REPORT_FEEDBACK_SHOWN:
+                break
+    return out
+
+
+def report_feedback(agent, task_id=None):
     """The decisions on this agent's own reports, for the tail of its next task start. This is the only thing that
     stops an agent filing noise: a report judged wrong comes back to the one who wrote it. Each decision shows until
     it was shown once (plan C10, with no window of days), the oldest first. A read: feedback_rows marks them shown,
-    in the transaction that writes the start."""
-    rows = read_rows(FEEDBACK_ROWS, (agent, REPORT_FEEDBACK_SHOWN))
+    in the transaction that writes the start. task_id: the task of that start (feedback_shown)."""
+    rows = feedback_shown(agent, task_id)
     if not rows:
         return ""
     said = "; ".join(f"{upref(r['id'])} ({clip(r['text'], 80)}) -> {r['decided_by']} says "
@@ -59668,11 +60508,11 @@ FEEDBACK_ROWS = ("SELECT * FROM reports WHERE from_agent=? AND decided IS NOT NU
                  "ORDER BY decided, id LIMIT ?")
 
 
-def feedback_rows(agent, t0):
-    """Inside the transaction that writes a task start of `agent`: the decisions that report_feedback put in it are
-    shown, so the next start gives the ones after them."""
+def feedback_rows(agent, t0, task_id=None):
+    """Inside the transaction that writes a start of task `task_id` of `agent`: the decisions that report_feedback put
+    in it are shown, so the next start gives the ones after them."""
     in_transaction("feedback_rows")
-    ids = [r["id"] for r in read_rows(FEEDBACK_ROWS, (agent, REPORT_FEEDBACK_SHOWN))]
+    ids = [r["id"] for r in feedback_shown(agent, task_id)]
     if ids:
         DB.execute(f"UPDATE reports SET feedback_shown=? WHERE id IN ({','.join('?' * len(ids))})", (t0, *ids))
 
@@ -59685,10 +60525,14 @@ def t_report_up(agent, a):
     text = str(a.get("text") or "").strip()
     about = str(a.get("about") or "").strip() or None
     severity = str(a.get("severity") or "note").strip().lower()
-    if kind not in REPORT_KINDS:
+    # b5-privacy.md, R3: standing work that a person asks for goes up typed, from that person's session only
+    label = apart_person(agent) if kind == STANDING_REQUEST else None
+    if kind not in REPORT_KINDS and label is None:
         raise ToolError("kind must be one of " + "; ".join(f"{k} ({v})" for k, v in REPORT_KINDS.items()) + ".")
     if not text or len(text) > REPORT_TEXT_MAX:
         raise ToolError(f"text must be 1 to {REPORT_TEXT_MAX} characters: what you found, in your own words.")
+    if label is not None:
+        text, about = standing_request_text(agent, text, about, label), None
     if about and len(about) > REPORT_ABOUT_MAX:
         raise ToolError(f"about is at most {REPORT_ABOUT_MAX} characters.")
     if severity not in REPORT_SEVERITY:
@@ -59722,14 +60566,15 @@ def t_report_up(agent, a):
         if head:
             DB.execute("UPDATE reports SET repeats=repeats+1 WHERE id=?", (head["id"],))
         elif delivered == "now":
-            event = DB.execute(EVENT, (to, "say", filed,
+            mark, marked = line_mark(tid)          # b5-privacy.md, R6 (it reads with read_row only)
+            event = DB.execute(EVENT, (to, "say", filed, mark +
                                        f"[hub] Report {upref(rid)} from {agent} on {tref(tid)} [{kind}]"
                                        + (f", about {about}" if about else "") + f": {text}"
                                        + "".join(f" [hub] {note}" for note in named_hold_notes(f"{about or ''} {text}"))
                                        + " -- Decide it with "
                                        f"decide_report(report_id=\"{upref(rid)}\", decision=...): "
                                        + "; ".join(f"{k} ({v})" for k, v in REPORT_DECISIONS.items()) + ".",
-                                       t0, "{}")).lastrowid
+                                       t0, json.dumps(marked))).lastrowid
             DB.execute("UPDATE reports SET event_id=? WHERE id=?", (event, rid))
         DB.execute("INSERT INTO log(ts,agent,what) VALUES(?,?,?)", (t0, agent, f"reported {upref(rid)} up to {to}"))
         answer = (f"{upref(rid)} is on {to}'s list of proposals, which it takes to the owner once a week. "
@@ -61241,7 +62086,7 @@ def manager_resume_text(parts=True):
                             + "\n".join(resume_lines(t0))
                             + team_start_text(manager_name())               # the team directory (P9.1)
                             + people_elsewhere_text(manager_name())         # the people of every list
-                            + standing_start_text(manager_name()).rstrip("\n")   # its standing items (L3, 6.4)
+                            + standing_start_text(manager_name(), reader=None).rstrip("\n")   # its items (L3, 6.4)
                             + kpi_parent_text(manager_name()).rstrip("\n")     # the KPI parent's line (spec 7.4)
                             # its skills, where its stable text does not list them (design v4 D3)
                             + skills_start_text(manager_name(), not parts).rstrip("\n")
@@ -62645,7 +63490,8 @@ TOOLS = [
      "inside your access and never gives access, money or a credential. Every new session of yours starts with it, "
      "and the owner reads one line about an item that a person gives. Your items are yours to keep in order: end "
      "one that is done, and one that you wrote whole into the place that its work reads (end_standing, with that "
-     "place in why). An item that somebody else gave keeps its author's words.",
+     "place in why). An item that somebody else gave keeps its author's words. An answer for one ticket or one task is "
+     "no lasting wish: reply to the message that asked; a fact that colleagues need later goes in a knowledge file.",
      S({"words": {"type": "string", "description": "The instruction in one sentence"},
         "scope": {"type": "string", "enum": list(STANDING_SCOPES),
                   "description": "agent: it steers you; team: it steers you and every agent of your team"},
@@ -62931,7 +63777,8 @@ TOOLS = [
 # the owner sends with a message, a picture or a text in its answer (the owner, 17 November 2026: "how come the agent
 # can't read attachments!"): a chat has no shell, so it reads nothing else. keep_instruction and end_standing keep and
 # end the owner's own lasting wish in the agent's own chat, with that message of the owner's as its source, and
-# nothing else (standing_chat): the design "An agent keeps its own rules", decision 3 ("A wish that you say in an
+# end_standing also ends an item of the agent's own (standing_own) on its own word, as a task session does (the owner,
+# 28 November 2026): the design "An agent keeps its own rules", decision 3 ("A wish that you say in an
 # agent's own chat is kept there, in your words, with no task"), slice 4, release two. Release one gave
 # fleet.CHAT_TOOLS the two names first, so that no helper refuses them.
 CHAT_TOOLS = ("read_messages", "tell_owner", "message_owner", "message_agent", "see_responsibilities", "recall",
@@ -63657,7 +64504,8 @@ def tool_contract(agent, context=None):
     return hashlib.sha256(json.dumps(shape).encode()).hexdigest()[:12]
 
 
-def tools_for(agent, context=None):
+def tools_for(agent, context=None, cut=True):
+    """The tools of the session that calls. cut False: as if people.apart were off, for apart_refusal's words only."""
     role = agents()[agent].get("role")
     read_only = ("list_my_tasks", "see_team", "see_goals", "see_capacity", "see_triggers", "search_knowledge",
                  "read_knowledge", "see_responsibilities", "see_earlier_work", "see_history", "recall", "see_standing",
@@ -63672,6 +64520,9 @@ def tools_for(agent, context=None):
     # not offer.
     scope = session_scope(agent, context)
     narrowed = scope is not None
+    # b5-privacy.md, R3: a session that a person's words drive, while people.apart is on, has APART_TOOLS and nothing
+    # else; call_tool refuses the others with apart_refusal's words
+    apart = cut and apart_person(agent, context) is not None
     repos = scope_effective(agent, scope["grants"])["repos"] if narrowed else {}
     door = set() if not repos else set(REPO_CALLS) if any(v in ("write", "deploy") for v in repos.values()) else \
         set(REPO_CALLS) - {"repo_change", "repo_pull_request"}
@@ -63683,7 +64534,8 @@ def tools_for(agent, context=None):
                              "idempotentHint": name in read_only, "openWorldHint": False}}
             for r, name, fn, desc, schema in TOOLS if
             role_offers(role, r, name) and (closed is None or name in closed) and
-            (not narrowed or name in SCOPE_TOOLS) and (name not in REPO_CALLS or name in door) and
+            (not narrowed or name in SCOPE_TOOLS) and (not apart or name in APART_TOOLS) and
+            (name not in REPO_CALLS or name in door) and
             (name != "report_defect" or closed is not None) and     # support plan F4: a Shell-off session's own
             (name != "answer_report" or closed is not None) and     # and so is the answer to its report's reader,
             # whose own task sessions ask (the handover design of 12 November 2026): an agent that a report reached
@@ -63982,7 +64834,7 @@ def call_tool(agent, name, args, context=None):
         if conversation:
             conv, person = conversation_fence(agent, context)   # a window that the owner closed says STOP, not "no such tool"
         if not any(t["name"] == name for t in tools_for(agent, context)):
-            raise ToolError(f"You have no tool named {name}.")
+            raise ToolError(apart_refusal(agent, name, context) or f"You have no tool named {name}.")
         if conversation and name not in CONVERSATION_WORK_TOOLS and conversation_works(person, agent):
             # AUTONOMY.md P2: in a conversation with the agent's tools, a task tool works for the open conversation
             # task, as in that task's own session: the same fence, gate and record, and a contact drives it
@@ -71662,7 +72514,8 @@ def name_check(value):
 # Each setting of the fleet: its default, the check of a value (it gives the value back, or raises ValueError with
 # what the value must be), and what it does, in one line. team.json "settings" holds only what the owner set, and
 # GET/POST /ui/settings and the admin MCP read and write it. A lane adds its key here in the commit that reads it,
-# and reads it with setting(key). A key that is not here is a later release's (plan P0): validate_team checks none of
+# and reads it with setting(key). people.apart (people_apart) stays out of here until piece 6 of b5-privacy.md gives
+# it the owner's own words: no route shows it before then. A key that is not here is a later release's (plan P0): validate_team checks none of
 # those, and every write keeps them as they are.
 SETTINGS = {
     "model_changes": (True, setting_bool, "The agent that gives an agent its tasks changes its model and effort "
@@ -78284,16 +79137,16 @@ def first_agent_after(n, team):
 
 def first_plan_access_refusal(given):
     """team_add's check (P5 3.4 and piece 2, the readers' M2 and R2-S3): while the first job runs and no plan has named
-    a first agent, the plan's new agent becomes the first agent (first_agent_after), and until its first result and
-    the owner's answer to "send by itself or show first" it holds only its first piece's access. No first piece needs
-    a Gmail, a Drive or an MCP server, so they are refused at any level, whatever the plan's title (the owner's own
-    words, or Spanish, name the job too); a repository is refused above read, which Fix the bug and Ship the small
-    thing need. A key is no access of a plan (team_add_access). So the owner's press gives the agent no mailbox and
-    no write before its first task reads strangers' mails or issues. A connection that the owner typed a request for
-    comes once the agent is there, by grant_access or a card (rules/manager.md, step 4), which this check leaves to
-    those words: a hold there would leave that request no route, because raise_needs_you refuses a card for what the
-    manager may give. given: the plan's own access list, before team_add_access checks its form. None, or the
-    refusal. read_rows only."""
+    a first agent, the plan's new agent becomes the first agent (first_agent_after), and until the fleet's first result
+    and the owner's answer to "send by itself or show first" it holds only its first piece's access. No first piece
+    needs a Gmail, a Drive or an MCP server, so they are refused at any level, whatever the plan's title (the owner's
+    own words, or Spanish, name the job too); a repository is refused above read, which Fix the bug and Ship the small
+    thing need. A key is no access of a plan (team_add_access). So the owner's press gives the agent no mailbox and no
+    write before its first task reads strangers' mails or issues. A connection that the owner typed a request for comes
+    once the agent is there, by grant_access or a card (rules/manager.md, step 4), which this check leaves to those
+    words: a hold there would leave that request no route, because raise_needs_you refuses a card for what the manager
+    may give. given: the plan's own access list, before team_add_access checks its form. None, or the refusal. read_rows
+    only."""
     if not isinstance(given, list) or not given or first_agent() is not None or not first_jobs_open():
         return None
     over = []
@@ -78307,7 +79160,7 @@ def first_plan_access_refusal(given):
     if not over:
         return None
     return (f"This plan's agent becomes the fleet's first agent, which holds no Gmail, Drive or MCP server and no "
-            f"repository above read until its first result and the owner's answer to \"send by itself or show "
+            f"repository above read until the fleet's first result and the owner's answer to \"send by itself or show "
             f"first\" (FIRST JOBS in see_capacity). Take {', '.join(over)} out of access: that access comes "
             f"after that result, at the level of that answer, or once the agent is there when the owner typed a "
             f"request for that connection.")
@@ -78391,11 +79244,11 @@ def first_task_refusal(agent, f, details):
         elif tone is None:
             why = "its details do not begin with the details of that piece, word for word"
         elif len(tone) > FIRST_TONE_CHARS:
-            why = f"the tone after the details has {len(tone)} characters"
+            why = f"the tone after the details has {len(tone)} characters, more than {FIRST_TONE_CHARS}"
         elif address(tone):
             why = "the tone after the details holds what reads as a web address"
         elif f["needs"] != "none":
-            why = f"it needs {f['needs']}"
+            why = f"it needs {f['needs']}, and a first piece needs none"
         elif address(" ".join(str(x or "") for x in [f["goal"], *(goal or ()), *(step or ())])):
             why = "its goal or its plan step holds what reads as a web address"
         else:
@@ -78405,13 +79258,15 @@ def first_task_refusal(agent, f, details):
         # a task to an agent of a lead that can act (authority): so the way is the piece's words, from the manager
         return (f"The fleet has no first result yet, and this task for {first} holds the owner's files, so the hub "
                 f"takes it only in the exact words of a first piece, from a list that you do not read. Give {first} a "
-                f"task whose ask holds no file, and the file after the first result, or ask the manager with "
-                f"ask_my_requester for the exact words of one first piece (its see_capacity lists them).")
-    return (f"{first} has no first result yet, and this task's ask holds the owner's files, so it takes the words of "
+                f"task whose ask holds no file, and the file after the first result, or ask your requester with "
+                f"ask_my_requester for the exact words of one first piece (the manager's see_capacity lists them). "
+                f"Here {why}.")
+    return (f"The fleet has no first result yet, and this task's ask holds the owner's files, so it takes the words of "
             f"one first piece of FIRST JOBS in see_capacity: its title, done_when and details word for word, with "
             f"needs none and at most {FIRST_TONE_CHARS} characters of your own tone after the details, and no web "
             f"address in them, in its goal or in its step. Here {why}. For a job in the owner's own words that no "
-            f"piece fits, give {first} first a task whose ask holds no file, and the file after its first result.")
+            f"piece fits, give {first} first a task whose ask holds no file, and the file after the fleet's first "
+            f"result.")
 
 
 def first_jobs_text():
