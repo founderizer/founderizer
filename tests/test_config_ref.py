@@ -7,20 +7,26 @@ moved. `test_the_one_branch_shape_refused_the_write` keeps that behaviour under 
 side by side.
 """
 import ast
+import http.server
 import inspect
 import json
 import os
 from pathlib import Path
+import re
 import shutil
+import signal
+import socket
 import sqlite3
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 import uuid
 
 import hub
+import lifecycle
 from test_ui_api import OwnerAPI
 from leftovers import ROOT
 
@@ -29,7 +35,7 @@ SCRIPT = Path(ROOT) / "config-ref.sh"
 
 def load_tests(loader, _tests, _pattern):
     suite = unittest.TestSuite()
-    for cls in (ConfigRef, Migration):
+    for cls in (ConfigRef, Migration, KeyedGit, HardenedGit, KeyedGitWithRealGit, OriginMove):
         suite.addTests(cls(name) for name in cls.__dict__ if name.startswith("test_"))
     return suite
 
@@ -782,6 +788,610 @@ class Migration(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("its own changes", said)
         self.assertEqual(self.branch_of(self.kit), hub.CODE_BRANCH)
+
+
+# A stand-in git on PATH: it appends its arguments and its environment to $SEEN, one block for each run, and answers as
+# $STAND_IN says: its version, a bare repository's own config, a fetch that brings both refs, or one that the hub
+# refused with its 403 and its one line (hub.py CODE_WORDS). With one of git's traces asked for, it prints its whole
+# environment on its error output, as a trace can print a request's headers.
+STAND_IN_GIT = r"""#!/bin/sh
+{ printf 'ARGV'; for a; do printf ' %s' "$a"; done; printf '\n'; env; printf 'END\n'; } >> "$SEEN"
+if [ -n "${GIT_TRACE:-}${GIT_TRACE_CURL:-}${GIT_CURL_VERBOSE:-}" ]; then env >&2; fi
+case "$*" in
+    --version) echo "git version ${STAND_IN_VERSION:-2.39.5}" ;;
+    *"config --local --list -z"*) printf 'core.repositoryformatversion\n0\000core.bare\ntrue\000' ;;
+    *fetch*)
+        case "${STAND_IN:-}" in
+            refused) echo "remote: This is not the agent key of vps from the address of its own machine, so the hub \
+gives this fetch no configuration." >&2
+                     echo "fatal: unable to access 'http://100.64.0.2:8765/code/fleet.git/': The requested URL \
+returned error: 403" >&2
+                     exit 128 ;;
+            hangs) sleep 30 & echo $! > "$SEEN.child"; wait ;;
+            *) printf ' * [new branch]      %s -> %s\n' config config main main >&2 ;;
+        esac ;;
+esac
+"""
+# The proxy variables that keyed_git must keep from git, written out here and not read from lifecycle
+PROXIES = ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY")
+URL = "http://100.64.0.2:8765/code/fleet.git"
+
+
+class StandInGit:
+    """A folder with the stand-in git first on PATH, a bare repository's folder for keyed_git, and what each run of
+    the stand-in saw."""
+
+    def __init__(self, case):
+        self.root = Path(tempfile.mkdtemp(prefix="fleet-keyed-git-"))
+        case.addCleanup(shutil.rmtree, str(self.root), True)
+        (self.root / "bin").mkdir()
+        (self.root / "bin" / "git").write_text(STAND_IN_GIT)
+        (self.root / "bin" / "git").chmod(0o755)
+        self.bare = self.root / "bare.git"
+        self.bare.mkdir(mode=0o700)
+        self.seen = self.root / "seen"
+        self.key = self.root / "agent-vps.key"
+        self.env = {"PATH": f"{self.root / 'bin'}{os.pathsep}{os.environ.get('PATH', '')}", "SEEN": str(self.seen)}
+
+    def runs(self):
+        """[(argv, {name: value})] of each run of the stand-in git, in order."""
+        found = []
+        for block in self.seen.read_text().split("END\n") if self.seen.exists() else []:
+            lines = block.splitlines()
+            if lines:
+                found.append((lines[0].split()[1:], dict(line.split("=", 1) for line in lines[1:] if "=" in line)))
+        return found
+
+    def fetches(self):
+        return [(argv, env) for argv, env in self.runs() if "fetch" in argv]
+
+
+class KeyedGit(unittest.TestCase):
+    """lifecycle.keyed_git: the one git command that carries a key of the fleet to the hub's code (the design "Only the
+    fleet's own machines read the configuration ref", R2, with the hardening of Door's readers). The hub serves that
+    ref only with a key, so each machine and the owner's computer read it through this function, and Release's
+    autopublish calls it with the owner key. A stand-in git records what each run got."""
+
+    KEY = "k3y-of-the-agent_vps-0123456789abcdefghijklm"
+    HUB = "100.64.0.2:8765"
+
+    def setUp(self):
+        self.git = StandInGit(self)
+
+    def keyed(self, args=None, key=True, hub=HUB, url=URL, caller="agent vps", **env):
+        if key:
+            self.git.key.write_text(self.KEY + "\n")
+        args = ["--git-dir", str(self.git.bare), "fetch", "-q", URL, "+config:refs/heads/config"] if args is None \
+            else args
+        with mock.patch.dict(os.environ, dict(self.git.env, **env)):
+            return lifecycle.keyed_git(args, str(self.git.key), caller, hub, url=url)
+
+    def test_a_fetch_with_no_key_file_stops_before_git_runs(self):
+        """A key file that is missing or holds no key stops the fetch, with words that name the file: a fetch that
+        went on without the key would get no configuration ref, and say nothing of it. An address that is not the
+        hub's code at the hub's own host and port gets no key either (another host, which would get the key, and a
+        call that names no hub), and a git older than 2.32, which reads the user's own settings, is said."""
+        code, _, said = self.keyed(key=False)
+        self.assertEqual(code, 2)
+        self.assertIn(f"there is no key file {self.git.key}", said)
+        self.git.key.write_text("Bearer what-this-file-holds\n")      # its text is never in the words
+        code, _, said = self.keyed(key=False)
+        self.assertEqual(code, 2)
+        self.assertIn("holds no key of the fleet's form", said)
+        self.assertNotIn("what-this-file-holds", said)
+        for url, words in (("https://github.com/example/fleet.git", "is not the fleet's code on the hub's own port"),
+                           ("http://198.51.100.9:8765/code/fleet.git", f"is not this fleet's hub ({self.HUB})"),
+                           ("http://100.64.0.2:9999/code/fleet.git", f"is not this fleet's hub ({self.HUB})")):
+            code, _, said = self.keyed(args=["--git-dir", str(self.git.bare), "fetch", url], url=url)
+            self.assertEqual(code, 2, url)
+            self.assertIn(words, said)
+        code, _, said = self.keyed(hub=None)
+        self.assertEqual((code, said), (2, "'None' is not the hub's host and port, so git does not run with the key"))
+        self.assertEqual(self.git.fetches(), [])                    # git fetched nothing
+        code, _, said = self.keyed(STAND_IN_VERSION="2.31.9")
+        self.assertEqual(code, 2)
+        self.assertIn("git 2.31 is older than 2.32", said)
+        self.assertEqual(self.git.fetches(), [])
+
+    def test_only_the_one_form_in_a_bare_folder_of_the_callers_runs(self):
+        """keyed_git runs `--git-dir <folder>`, then fetch or ls-remote with flags that run no program, the address
+        that the call names and refspecs; in a folder of this user's that only it writes, in a temporary folder or
+        in ~/.fleet. A bug that took any git command or flag would run a program with the key in its environment
+        (`--upload-pack`, a remote name whose own address is ext::), or one in a checkout, whose .git/config and hooks
+        a session writes."""
+        bare = str(self.git.bare)
+        other = self.git.root / "other.git"
+        other.mkdir(mode=0o770)
+        other.chmod(0o770)
+        link = self.git.root / "link.git"
+        link.symlink_to(self.git.bare)
+        for args in (["fetch", "-q", URL], ["--git-dir", bare, "config", "--list", URL],
+                     ["--git-dir", bare, "push", URL],
+                     ["--git-dir", bare, "fetch", "--upload-pack=touch /tmp/x", URL],
+                     ["--git-dir", bare, "fetch", "origin"], ["--git-dir", bare, "fetch", URL + "x"],
+                     ["--git-dir", bare, "fetch", URL, "--", "x"], ["--git-dir", bare, "fetch", URL, "a:b:c"],
+                     ["--git-dir", "relative.git", "fetch", URL], ["--git-dir", "/usr", "fetch", URL],
+                     ["--git-dir", str(other), "fetch", URL], ["--git-dir", str(link), "fetch", URL]):
+            with self.subTest(args=args):
+                code, _, said = self.keyed(args=args)
+                self.assertEqual(code, 2, said)
+        self.assertEqual(self.git.fetches(), [])
+        for args in (["--git-dir", bare, "ls-remote", "--refs", URL, "refs/heads/config"],
+                     ["--git-dir", bare, "fetch", "-q", "--prune", "--no-tags", URL, "+refs/heads/*:refs/heads/*"]):
+            self.assertEqual(self.keyed(args=args)[0], 0, args)
+
+    def test_a_bare_folder_under_a_folder_that_another_user_can_write_gets_no_key(self):
+        """Each folder above the bare repository is root's or this user's, with no other writer unless it has its
+        sticky bit (Door's read of 28 November 2026): a user who can write one of them can swap in another repository,
+        with a remote.<url>.proxy of its own, between the check of its settings and the fetch."""
+        shared = self.git.root / "shared"
+        shared.mkdir()
+        shared.chmod(0o777)
+        inner = shared / "bare.git"
+        inner.mkdir(mode=0o700)
+        code, _, said = self.keyed(args=["--git-dir", str(inner), "fetch", "-q", URL, "+config:refs/heads/config"])
+        self.assertEqual(code, 2, said)
+        self.assertIn("is not root's or this user's alone", said)
+        shared.chmod(0o1777)                    # sticky, as /tmp: only a file's owner moves it
+        self.assertEqual(self.keyed(args=["--git-dir", str(inner), "fetch", "-q", URL, "+config:refs/heads/config"])[0],
+                         0)
+        self.assertEqual(len(self.git.fetches()), 1)
+
+    def test_a_caller_that_the_hub_does_not_know_stops_before_git_runs(self):
+        """X-Fleet-Caller is one of the hub's readers (HUB_CALLER): a caller with a line break would add a header of
+        its own to each request, and another word would be refused by the hub only after the key went there."""
+        for caller in ("agent vps\r\nX-Other: 1", "agent vps\nAuthorization: Bearer x", "evil", "agent ../x", "", None):
+            with self.subTest(caller=caller):
+                code, _, said = self.keyed(caller=caller)
+                self.assertEqual(code, 2, said)
+                self.assertIn("is not a caller that the hub knows", said)
+        self.assertEqual(self.git.runs(), [])                       # git ran for nothing, not even its version
+
+    def test_the_key_reaches_git_in_its_environment_alone_and_for_the_hubs_code_alone(self):
+        """Both headers reach the one git process in its environment, scoped to exactly the hub's address, with no
+        credential helper, no redirect, no proxy and no other address for the host there, hardened_git's settings,
+        and none of the caller's own git variables or proxies. A bug that put the key in an argument (`git -c
+        http.extraHeader=...`) shows it to every user of the machine in `ps`; one with no address would send it to
+        GitHub; one that kept a proxy of the environment would show the bearer to that proxy over plain http; one
+        that kept the caller's GIT_CONFIG_* entries would let them name another protocol or a program."""
+        held = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "protocol.ext.allow", "GIT_CONFIG_VALUE_0": "always",
+                "GIT_CONFIG_PARAMETERS": "'core.sshcommand'='touch /tmp/x'", "LC_ALL": "de_DE.UTF-8"}
+        code, _, said = self.keyed(**held, **{name: "http://198.51.100.7:3128" for name in PROXIES})
+        self.assertEqual(code, 0, said)
+        runs = self.git.runs()
+        self.assertFalse([argv for argv, _ in runs if any(self.KEY in a for a in argv)], runs)
+        argv, env = self.git.fetches()[-1]
+        self.assertEqual(argv, ["--git-dir", str(self.git.bare), "fetch", "-q", URL, "+config:refs/heads/config"])
+        pairs = [(env[f"GIT_CONFIG_KEY_{n}"], env[f"GIT_CONFIG_VALUE_{n}"])
+                 for n in range(int(env["GIT_CONFIG_COUNT"]))]
+        # hardened_git's settings (HardenedGit holds their list), then the key's, for exactly the fetched address
+        self.assertEqual(pairs, list(lifecycle.HARDENED_CONFIG) + [
+            (f"http.{URL}.extraHeader", f"Authorization: Bearer {self.KEY}"),
+            (f"http.{URL}.extraHeader", "X-Fleet-Caller: agent vps"), (f"http.{URL}.followRedirects", "false"),
+            (f"http.{URL}.proxy", ""), (f"http.{URL}.curloptResolve", ""), (f"credential.{URL}.helper", ""),
+            (f"remote.{URL}.proxy", "")])
+        # LC_ALL=C: git's words in English, which keyed_git and its callers read, also on a machine in German
+        self.assertEqual([env.get(name) for name in ("GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL", "GIT_TRACE2",
+                                                     "GIT_TRACE2_EVENT", "GIT_TRACE2_PERF", "GIT_TERMINAL_PROMPT",
+                                                     "LC_ALL")],
+                         ["1", "/dev/null", "0", "0", "0", "0", "C"])
+        self.assertEqual([name for name in PROXIES + ("GIT_CONFIG_PARAMETERS",) if name in env], [])
+        # the git commands before it (the version, the bare repository's own config) carry no key at all
+        self.assertFalse([env for argv, env in runs
+                          if "fetch" not in argv and any(self.KEY in v for v in env.values())])
+
+    def test_a_trace_that_the_caller_asked_for_never_shows_the_key(self):
+        """A caller's environment that asks git for its traces (GIT_TRACE, GIT_TRACE_CURL, GIT_CURL_VERBOSE, and
+        GIT_TRACE_REDACT=0, which turns off git's own mask of a header) gives that one git process none of them: a
+        trace prints each request's headers, the bearer too, and keyed_git gives git's error words back to its
+        caller, who logs them."""
+        traces = {"GIT_TRACE": "1", "GIT_TRACE_CURL": "1", "GIT_CURL_VERBOSE": "1", "GIT_TRACE_REDACT": "0"}
+        for case in ("", "refused"):
+            code, out, said = self.keyed(STAND_IN=case, **traces)
+            self.assertEqual(code, 128 if case else 0, said)
+            self.assertNotIn(self.KEY, out + said, case)
+        self.assertEqual([env for _, env in self.git.fetches() if any(name in env for name in traces)], [])
+
+    def test_a_fetch_that_hangs_is_stopped_with_each_process_that_it_started(self):
+        """A hub that takes the connection and never answers: at the timeout, keyed_git stops git and each process that
+        git started, which holds the key in its environment too (git-remote-http; the coordinator's validator, CA-S2).
+        A bug that stopped git alone left them running with the key, one more at each round of each machine."""
+        self.git.key.write_text(self.KEY + "\n")
+        args = ["--git-dir", str(self.git.bare), "fetch", "-q", URL, "+config:refs/heads/config"]
+        with mock.patch.dict(os.environ, dict(self.git.env, STAND_IN="hangs")):
+            code, _, said = lifecycle.keyed_git(args, str(self.git.key), "agent vps", self.HUB, URL, timeout=2)
+        self.assertEqual(code, 1)
+        self.assertIn("took longer than 2 seconds", said)
+        self.gone(int(Path(str(self.git.seen) + ".child").read_text()), "the timeout")
+        # an interrupt while git runs (Ctrl-C, a helper's stop): the group ends with the call too
+        child, real, calls = Path(str(self.git.seen) + ".child"), subprocess.Popen.communicate, []
+        child.unlink()
+
+        def interrupted(proc, *args, **kw):
+            calls.append(kw)
+            if len(calls) > 1:
+                return real(proc, *args, **kw)
+            for _ in range(100):                # once the stand-in has started its child, as Ctrl-C comes then
+                if child.exists():
+                    break
+                time.sleep(0.05)
+            raise KeyboardInterrupt
+        with mock.patch.object(subprocess.Popen, "communicate", autospec=True, side_effect=interrupted), \
+                self.assertRaises(KeyboardInterrupt):
+            lifecycle.run_in_group(["git", "fetch", "-q", URL], timeout=30,
+                                   env=dict(os.environ, **self.git.env, STAND_IN="hangs"))
+        self.gone(int(child.read_text()), "an interrupt")
+
+    def gone(self, child, after):
+        for _ in range(50):
+            try:
+                os.kill(child, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.1)
+        os.kill(child, signal.SIGKILL)
+        self.fail(f"a process that git started still runs after {after}")
+
+    def test_a_refused_fetch_fails_with_the_hubs_own_words(self):
+        """The hub refuses a key that does not match with 403 and one line, which git prints as `remote: <line>`
+        before it stops (128): the fetch fails, and says that line. A bug that read the refusal as a fetch with no key
+        would keep the machine on an old configuration in silence."""
+        code, _, said = self.keyed(STAND_IN="refused")
+        self.assertEqual(code, 128)
+        self.assertEqual(said, lifecycle.HUB_REFUSED + "This is not the agent key of vps from the address of its own "
+                               "machine, so the hub gives this fetch no configuration.")
+        self.assertNotIn(self.KEY, said)
+
+
+class HardenedGit(unittest.TestCase):
+    """lifecycle.hardened_git: the settings and the environment of every git that a helper runs (Door's hardening),
+    which keyed_git and the helpers' follow of the configuration ref use. A setting that went missing would let a
+    repository that a session wrote run its hooks, a file system monitor, a submodule's fetch, a maintenance run or a
+    transport that runs a program (ext::), with the helper's environment."""
+
+    # The settings, in their order. A bug that loses one lets a repository or the environment set it again; a lost
+    # protocol.<name>.allow lets a repository's protocol.<name>.allow=always open that transport (its own setting wins
+    # over protocol.allow), and a lost gc.auto or maintenance.auto starts a detached process with the environment.
+    SETTINGS = [("core.hooksPath", "/dev/null"), ("core.fsmonitor", "false"), ("core.askPass", ""),
+                ("fetch.recurseSubmodules", "false"), ("submodule.recurse", "false"), ("maintenance.auto", "false"),
+                ("gc.auto", "0"), ("gc.autoDetach", "false"), ("http.lowSpeedLimit", "1"), ("http.lowSpeedTime", "600"),
+                ("protocol.allow", "never"), ("protocol.ext.allow", "never"), ("protocol.fd.allow", "never"),
+                ("protocol.ssh.allow", "never"), ("protocol.git.allow", "never"), ("protocol.file.allow", "never"),
+                ("protocol.http.allow", "always"), ("protocol.https.allow", "always")]
+    ENV = {"GIT_TRACE2": "0", "GIT_TRACE2_EVENT": "0", "GIT_TRACE2_PERF": "0", "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_NO_REPLACE_OBJECTS": "1"}
+
+    def test_its_settings_win_over_the_environment_and_a_repository(self):
+        """No variable of git's from the caller reaches git: GIT_ALLOW_PROTOCOL overrides each protocol.*.allow,
+        GIT_DIR names another repository, GIT_ASKPASS and SSH_ASKPASS a program for a refused request, and a caller's
+        GIT_CONFIG_* entries (multi-valued keys too) and GIT_CONFIG_PARAMETERS would stand beside or after these."""
+        given = dict({name: "http://198.51.100.7:3128" for name in PROXIES}, PATH="/usr/bin", GIT_TRACE="1",
+                     GIT_TRACE_CURL="1", GIT_CURL_VERBOSE="1", GIT_TRACE2_EVENT="/tmp/trace", GIT_CONFIG_COUNT="1",
+                     GIT_CONFIG_KEY_0="color.ui", GIT_CONFIG_VALUE_0="never", GIT_ALLOW_PROTOCOL="ext:file",
+                     GIT_DIR="/tmp/other.git", GIT_ASKPASS="/tmp/ask", SSH_ASKPASS="/tmp/ask",
+                     GIT_CONFIG_PARAMETERS="'protocol.ext.allow'='always'")
+        argv, env = lifecycle.hardened_git(["--git-dir", "/tmp/x.git", "fetch", "-q"], given)
+        self.assertEqual(argv, ["git", "--git-dir", "/tmp/x.git", "fetch", "-q"])
+        entries = dict(self.ENV, PATH="/usr/bin", GIT_CONFIG_COUNT=str(len(self.SETTINGS)))
+        for at, (key, value) in enumerate(self.SETTINGS):
+            entries[f"GIT_CONFIG_KEY_{at}"], entries[f"GIT_CONFIG_VALUE_{at}"] = key, value
+        self.assertEqual(env, entries)
+        self.assertEqual(lifecycle.hardened_git([], {})[1]["GIT_CONFIG_COUNT"], str(len(self.SETTINGS)))
+        with mock.patch.dict(os.environ, {"GIT_TRACE_CURL": "1"}):         # with no env: this process's environment
+            argv, env = lifecycle.hardened_git(["status"])
+        self.assertEqual((argv, env.get("PATH"), "GIT_TRACE_CURL" in env),
+                         (["git", "status"], os.environ["PATH"], False))
+
+    def test_through_another_user_the_settings_are_in_the_arguments(self):
+        """sudo passes none of the caller's environment to git (the Release area's measure of 28 November 2026), so a
+        git that runs as another user gets the settings and HARDENED_ENV in its arguments, through `env`, which also
+        takes out each proxy and GIT_CONFIG_PARAMETERS that sudo's env_keep may keep. A bug that put them in the
+        environment there would run that git with none of them."""
+        sudo = ["sudo", "-n", "-u", "fleet-vps"]
+        argv, env = lifecycle.hardened_git(["--git-dir", "/tmp/x.git", "fetch", "-q"], {"PATH": "/usr/bin",
+                                                                                         "https_proxy": "http://p:1"},
+                                           through=sudo)
+        start = sudo + ["env", "-i", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/",
+                        "LC_ALL=C"]
+        given = [f"{name}={value}" for name, value in self.ENV.items()] + [f"GIT_CONFIG_COUNT={len(self.SETTINGS)}"]
+        for at, (key, value) in enumerate(self.SETTINGS):
+            given += [f"GIT_CONFIG_KEY_{at}={key}", f"GIT_CONFIG_VALUE_{at}={value}"]
+        self.assertEqual(argv[:len(start)], start)      # env -i: sudo's env_keep keeps nothing of the caller's
+        self.assertEqual(sorted(argv[len(start):-5]), sorted(given))
+        self.assertEqual(argv[-5:], ["git", "--git-dir", "/tmp/x.git", "fetch", "-q"])
+        self.assertEqual(env, {"PATH": "/usr/bin"})
+
+
+class StandInHub:
+    """The hub's /code/ on 127.0.0.1, at a port of its own: git's smart HTTP protocol from `git http-backend` for the
+    one repository `served`, with no settings of this computer's user, keeping the headers of each request."""
+
+    def __init__(self, case, served, home):
+        self.seen = []
+        hub = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                self.backend()
+
+            def do_POST(self):
+                self.backend()
+
+            def backend(self):
+                hub.seen.append({name.lower(): value for name, value in self.headers.items()})
+                path, _, query = self.path.partition("?")
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0)) if self.command == "POST" else b""
+                env = {"PATH": os.environ.get("PATH", ""), "HOME": str(home), "GIT_CONFIG_NOSYSTEM": "1",
+                       "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_PROJECT_ROOT": str(served.parent),
+                       "GIT_HTTP_EXPORT_ALL": "1", "PATH_INFO": path[len("/code"):], "QUERY_STRING": query,
+                       "REQUEST_METHOD": self.command, "CONTENT_TYPE": self.headers.get("Content-Type", ""),
+                       "CONTENT_LENGTH": str(len(body))}
+                for header, name in (("Git-Protocol", "GIT_PROTOCOL"), ("Content-Encoding", "HTTP_CONTENT_ENCODING")):
+                    if self.headers.get(header):
+                        env[name] = self.headers[header]
+                done = subprocess.run(["git", "http-backend"], input=body, env=env, capture_output=True, timeout=60)
+                head, _, rest = done.stdout.partition(b"\r\n\r\n")
+                status, headers = 200, []
+                for line in head.decode("latin-1").split("\r\n"):
+                    name, _, value = line.partition(":")
+                    if name.lower() == "status":
+                        status = int(value.split()[0])
+                    elif name:
+                        headers.append((name, value.strip()))
+                self.send_response(status)
+                for name, value in headers:
+                    self.send_header(name, value)
+                self.send_header("Content-Length", str(len(rest)))
+                self.end_headers()
+                self.wfile.write(rest)
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        case.addCleanup(self.server.server_close)
+        case.addCleanup(self.server.shutdown)
+        self.port = self.server.server_address[1]
+
+    def keys(self):
+        return [seen.get("authorization") for seen in self.seen]
+
+
+class Listener:
+    """A TCP port that keeps every byte that it is sent: a proxy, or another address of the hub's host, that a
+    session's settings would send the fetch to."""
+
+    def __init__(self, case, host="127.0.0.1", port=0):
+        self.got = b""
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind((host, port))
+        self.sock.listen(8)
+        self.sock.settimeout(0.2)
+        self.port = self.sock.getsockname()[1]
+        self.open = True
+        case.addCleanup(self.close)
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        while self.open:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                continue
+            with conn:
+                conn.settimeout(2)
+                try:
+                    self.got += conn.recv(65536)
+                except OSError:
+                    pass
+
+    def close(self):
+        self.open = False
+        self.sock.close()
+
+
+class KeyedGitWithRealGit(unittest.TestCase):
+    """keyed_git with this computer's own git, against a stand-in of the hub's /code/ on 127.0.0.1, and with what a
+    session of the same user could plant (Door's readers, 28 November 2026, git 2.53): a proxy, an
+    http.curloptResolve, a remote of the fetch's own address whose URL is ext::, a reference-transaction hook, and
+    trace2 settings. Each sent the bearer elsewhere or ran a program with it; each must now get no key."""
+
+    KEY = "k3y-of-the-owner_0123456789abcdefghijklmnopq"
+
+    def setUp(self):
+        found = re.search(r"(\d+)\.(\d+)", subprocess.run(["git", "--version"], capture_output=True, text=True).stdout)
+        if not found or tuple(int(n) for n in found.groups()) < lifecycle.KEYED_GIT_LEAST:
+            self.skipTest("this computer's git is older than 2.32")
+        self.root = Path(tempfile.mkdtemp(prefix="fleet-keyed-real-"))
+        self.addCleanup(shutil.rmtree, str(self.root), True)
+        source = self.root / "source"
+        git("init", "-q", str(source))
+        git("commit", "-q", "--allow-empty", "-m", "code", cwd=source)
+        git("checkout", "-q", "-b", "config", cwd=source)
+        git("commit", "-q", "--allow-empty", "-m", "configuration", cwd=source)
+        self.config = git("rev-parse", "HEAD", cwd=source)
+        (self.root / "srv").mkdir()
+        git("clone", "-q", "--bare", str(source), str(self.root / "srv" / "fleet.git"))
+        (self.root / "hub-home").mkdir()
+        self.hub = StandInHub(self, self.root / "srv" / "fleet.git", self.root / "hub-home")
+        self.place = f"127.0.0.1:{self.hub.port}"
+        self.url = f"http://{self.place}/code/fleet.git"
+        self.key_file = self.root / "owner.key"
+        self.key_file.write_text(self.KEY + "\n")
+        self.home = self.root / "home"         # the user's own ~/.gitconfig, which a session can write
+        self.home.mkdir()
+        self.made = self.root / "made"         # a program that a planted setting would run writes here
+        patcher = mock.patch.dict(os.environ, HOME=str(self.home))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def bare(self):
+        folder = tempfile.mkdtemp(prefix="fleet-keyed-bare-")
+        self.addCleanup(shutil.rmtree, folder, True)
+        subprocess.run(["git", "init", "-q", "--bare", folder], check=True, capture_output=True,
+                       env=dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null"))
+        return folder
+
+    def fetch(self, folder, **env):
+        with mock.patch.dict(os.environ, env):
+            return lifecycle.keyed_git(["--git-dir", folder, "fetch", "-q", self.url, "+config:refs/heads/config"],
+                                       str(self.key_file), "owner", self.place, url=self.url)
+
+    def head(self, folder):
+        done = subprocess.run(["git", "--git-dir", folder, "rev-parse", "--verify", "-q", "refs/heads/config"],
+                              capture_output=True, text=True,
+                              env=dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null"))
+        return done.stdout.strip()
+
+    def test_the_call_form_of_autopublish_fetches_the_configuration_ref_with_the_key(self):
+        """Release's call (autopublish, and its follow of the ref): a fresh bare repository of tempfile.mkdtemp and
+        `git init --bare`, the address on the command line, the owner key."""
+        folder = self.bare()
+        code, _, said = lifecycle.keyed_git(["--git-dir", folder, "fetch", "-q", self.url, "+config:refs/heads/config"],
+                                            str(self.key_file), "owner", self.place, url=self.url)
+        self.assertEqual(code, 0, said)
+        self.assertEqual(self.head(folder), self.config)
+        self.assertTrue(self.hub.seen)
+        self.assertEqual({(seen.get("authorization"), seen.get("x-fleet-caller")) for seen in self.hub.seen},
+                         {(f"Bearer {self.KEY}", "owner")})
+
+    def test_a_remote_proxy_written_after_the_check_gets_no_key(self):
+        """A process that writes `[remote "<url>"] proxy = ...` into the bare repository's config between keyed_git's
+        check of that config and its fetch: git reads remote.<url>.proxy after every http.* setting, so the key went
+        to that proxy (the coordinator's validator, CA-S5, with real git) until key_config gave that remote an empty
+        proxy too. Here the write comes right after the check, through the call's own run."""
+        proxy, folder = Listener(self), self.bare()
+
+        def run(argv, timeout=20, cwd=None, env=None):
+            done = lifecycle.run_in_group(argv, timeout=timeout, cwd=cwd, env=env)
+            if "--list" in argv:                # the check of the bare repository's own settings has run
+                with open(Path(folder) / "config", "a", encoding="utf-8") as f:
+                    f.write(f'[remote "{self.url}"]\n\tproxy = http://127.0.0.1:{proxy.port}\n')
+            return done
+        code, _, said = lifecycle.keyed_git(["--git-dir", folder, "fetch", "-q", self.url, "+config:refs/heads/config"],
+                                            str(self.key_file), "owner", self.place, url=self.url, run=run)
+        self.assertEqual(code, 0, said)
+        self.assertNotIn(self.KEY.encode(), proxy.got)
+        self.assertIn(f"Bearer {self.KEY}", self.hub.keys())
+
+    def test_what_a_session_can_plant_gets_no_key(self):
+        key = self.KEY.encode()
+        proxy = Listener(self)
+        gitconfig = self.home / ".gitconfig"
+        cases = {
+            # the user's own settings, and the environment: git leaves them out, and the fetch reaches the hub alone
+            "a proxy": (f"[http]\n\tproxy = http://127.0.0.1:{proxy.port}\n"
+                        f"[http \"{self.url}\"]\n\tproxy = http://127.0.0.1:{proxy.port}\n", None,
+                        {name: f"http://127.0.0.1:{proxy.port}" for name in PROXIES}),
+            "http.curloptResolve": (f"[http]\n\tcurloptResolve = {self.place}:127.0.0.2\n"
+                                    f"[http \"{self.url}\"]\n\tcurloptResolve = {self.place}:127.0.0.2\n", None, {}),
+            "a remote whose URL is ext::": (f"[protocol \"ext\"]\n\tallow = always\n[remote \"{self.url}\"]\n"
+                                            f"\turl = ext::sh -c touch% {self.made}\n", None, {}),
+            "a reference-transaction hook": (f"[core]\n\thooksPath = {self.root / 'hooks'}\n", "hook", {}),
+            "trace2 settings": (f"[trace2]\n\teventTarget = {self.made}\n\tconfigParams = http.*\n"
+                                f"\tenvVars = GIT_CONFIG_VALUE_8\n", None,
+                                {"GIT_TRACE2_EVENT": str(self.made), "GIT_TRACE2": str(self.made)}),
+        }
+        for name, (settings, hook, env) in cases.items():
+            with self.subTest(planted=name):
+                self.hub.seen.clear()
+                proxy.got = b""
+                other = None
+                if name == "http.curloptResolve":
+                    try:
+                        other = Listener(self, "127.0.0.2", self.hub.port)
+                    except OSError:
+                        self.skipTest("this computer has no 127.0.0.2")
+                gitconfig.write_text(settings)
+                folder = self.bare()
+                if hook:            # in the repository's own hooks folder, and in the one that ~/.gitconfig names
+                    for hooks in (Path(folder) / "hooks", self.root / "hooks"):
+                        hooks.mkdir(exist_ok=True)
+                        (hooks / "reference-transaction").write_text(f'#!/bin/sh\nenv >> "{self.made}"\n')
+                        (hooks / "reference-transaction").chmod(0o755)
+                code, _, said = self.fetch(folder, **env)
+                self.assertEqual(code, 0, said)
+                self.assertEqual(self.head(folder), self.config)
+                self.assertIn(f"Bearer {self.KEY}", self.hub.keys())          # the hub got it, and no one else
+                self.assertNotIn(key, proxy.got)
+                self.assertNotIn(key, other.got if other else b"")
+                self.assertNotIn(key, self.made.read_bytes() if self.made.exists() else b"")
+                self.assertFalse(self.made.exists(), name)          # no program ran, no hook, no trace
+        gitconfig.unlink()
+        # The same settings in the bare repository's own config: it is no repository of git's own few settings, and
+        # git does not run with the key at all.
+        for name, (settings, _hook, _env) in cases.items():
+            with self.subTest(in_the_repository=name):
+                self.hub.seen.clear()
+                folder = self.bare()
+                with open(Path(folder) / "config", "a", encoding="utf-8") as f:
+                    f.write(settings)
+                code, _, said = self.fetch(folder)
+                self.assertEqual(code, 2, said)
+                self.assertIn("is no bare repository of git's own few settings", said)
+                self.assertEqual((self.hub.seen, self.head(folder), self.made.exists()), ([], "", False))
+        # and an address of ext:: in place of the hub's is refused before git runs
+        folder = self.bare()
+        ext = f"ext::sh -c touch% {self.made}"
+        code, _, said = lifecycle.keyed_git(["--git-dir", folder, "fetch", ext], str(self.key_file), "owner",
+                                            self.place, url=ext)
+        self.assertEqual((code, self.made.exists()), (2, False), said)
+
+
+class OriginMove(unittest.TestCase):
+    """lifecycle.move_origin, which the helper's release step (Lifecycle.apply) runs: once every machine reads the
+    configuration ref with a key, the hub's git:// serves no code (its step (c)), so a checkout whose origin is still
+    the hub's git:// address, of a helper that slept through that step, would reach the hub no more."""
+
+    HUB = "http://100.64.0.2:8765"
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="fleet-origin-move-"))
+        self.addCleanup(shutil.rmtree, str(self.root), True)
+        self.kit = self.root / "kit"
+        git("init", "-q", str(self.kit))
+
+    def origin(self, url=None):
+        if url:
+            if "origin" in git("remote", cwd=self.kit).split():
+                git("remote", "remove", "origin", cwd=self.kit)
+            git("remote", "add", "origin", url, cwd=self.kit)
+        return git("config", "--get-all", "remote.origin.url", cwd=self.kit).splitlines()
+
+    def test_the_hubs_git_origin_moves_to_its_own_port_and_no_other_does(self):
+        """The hub's git:// address moves to the same repository on the hub's port, and a second run changes nothing.
+        An origin of another host, of GitHub, of a folder, or of the hub's port already stays as it is, and so does
+        one with two addresses: a bug there would point an agent's checkout at a place that nobody chose."""
+        self.origin("git://100.64.0.2/fleet.git")
+        for _ in range(2):
+            self.assertIsNone(lifecycle.move_origin(str(self.kit), self.HUB))
+            self.assertEqual(self.origin(), ["http://100.64.0.2:8765/code/fleet.git"])
+        for other in ("git://198.51.100.9/fleet.git", "https://github.com/example/fleet.git", str(self.root),
+                      "http://100.64.0.2:8800/code/fleet.git"):
+            self.origin(other)
+            self.assertIsNone(lifecycle.move_origin(str(self.kit), self.HUB))
+            self.assertEqual(self.origin(), [other])
+        self.origin("git://100.64.0.2/fleet.git")
+        git("config", "--add", "remote.origin.url", "git://100.64.0.2/other.git", cwd=self.kit)
+        self.assertEqual(lifecycle.move_origin(str(self.kit), self.HUB),
+                         "the checkout's origin has 2 addresses, so it stays as it is")
+        self.assertEqual(self.origin(), ["git://100.64.0.2/fleet.git", "git://100.64.0.2/other.git"])
+
+    def test_the_helpers_release_step_moves_the_origin_first(self):
+        """Lifecycle.apply, the helper's update to a release, moves the origin once before its fetch, also when the
+        fetch then fails: the step that every helper runs after each release is where a helper that slept through
+        the hub's step (c) gets its new origin."""
+        self.origin("git://100.64.0.2/fleet.git")
+        life = lifecycle.Lifecycle(str(self.kit), "vps", {"role": "worker", "runtime": "codex"}, None, lambda: False,
+                                   restart=lambda: True, hub=self.HUB,
+                                   run=lambda argv, timeout=20, cwd=None, env=None:
+                                   (1, "", "no network here") if "fetch" in argv else
+                                   lifecycle._run(argv, timeout=timeout, cwd=cwd, env=env))
+        life.report = lambda *args, **kwargs: None
+        self.assertFalse(life.apply("a" * 40))
+        self.assertEqual(self.origin(), ["http://100.64.0.2:8765/code/fleet.git"])
 
 
 if __name__ == "__main__":

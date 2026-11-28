@@ -11797,7 +11797,8 @@ def cmd_run(args):
                             floor=os.path.join(HOME, FLOOR_FILE),     # DevOps plan 0.1: every move under may_take
                             read_key=lambda: account_key(agent, conf),    # the key of a model account, for its check
                             places=lambda: h.browser_places,    # D6: its server's browser places, by the hub
-                            ended=collector.sign_in_ended)      # a sign-in that the provider ended is none
+                            ended=collector.sign_in_ended,      # a sign-in that the provider ended is none
+                            hub=HUB)            # its update moves a git:// origin to the hub's own port first
     collector.over_changed = h.lifecycle.report_soon    # and the account read's new word on it is reported at once
     threading.Thread(target=h.lifecycle.run_forever, name="machine-status", daemon=True).start()
     threading.Thread(target=h.tailer.run, name="thread-records", daemon=True).start()

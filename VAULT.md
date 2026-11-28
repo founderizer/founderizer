@@ -1550,6 +1550,23 @@ host.
       (limit 1). The core's checker of a route clears the header with the key before the request goes on, and sends
       nothing of it back.
 
+36. **Give on a card signs what the hub's card names.** Since owner API 1.368 a card's Give can give a key that stays
+    the owner's (a key that moves money, or their "Only you"). At the press, the owner's Mac signs the grant of the key
+    to the agent and the machine that the hub's card and the hub's team name (`Sources/Founderizer/GrantSigning.swift`
+    `cardGive`), as the Secrets page signs what the hub's list names, and the hub gives the key only while the central
+    vault holds that grant of that agent on that machine. The Mac does not compare the option's words with what it
+    signs, so a hub that is broken into can show one key and one agent on the card and have the Mac sign the grant of
+    another key (a key of the door's too) or of another agent; the vault then seals that key only to a machine whose key
+    the owner pinned, as for every grant. A press that the hub refuses after the Mac signed (a card whose facts changed
+    between the signature and the press) leaves a signed grant that `team.json` does not give. Nothing ends it: the
+    Secrets page shows only the grants that `team.json` holds, so it cannot take that one back. It is the hub, not the
+    vault, that asks for no copy of it for a machine where no agent holds the key, so a hub that is broken into can use
+    it. No later press of a card uses it: the hub gives a key only with a grant statement that it passed on after the
+    card went up (`hub.py` `GRANTS_HEARD`, in the memory of the process). The statement names no level, as on the
+    Secrets page, so it is the hub that holds whether the agent gets the use or the read. Only the Mac app's own press
+    gives a key (`request_hand`): a program on the Mac that sends the app's label passes that check, but such a program
+    can already give a key on the Secrets page's route (`POST /ui/secrets/grant`, OWNER-MCP-BOUNDARY.md).
+
 37. **A customer action.** A customer action is the hub's way for the task of a customer (a person outside the
     company who writes to an agent on a chat app) to use a key of its agent while no session reads the key
     (`customer_actions.py`; `hub.py` `action_live`, `action_job`, `action_answered`). It becomes the one way only when

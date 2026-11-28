@@ -2154,6 +2154,9 @@ UI_FEATURES = ["direct_chat", "corrections", "thread_events", "task_controls", "
                "text_files",        # the owner, 26 November 2026 ("we need to improve this UI"): POST /ui/attachments
                                     # takes a text file of any name under that name, and a file that the owner
                                     # did not send has a name that runs nothing (owner API 1.361)
+               "zip_files",         # owner API 1.399: the search for logins reads each file of a ZIP, so an app sends a
+                                    # file that passes no check of its type, and is no UTF-8 text, in a ZIP of its own
+                                    # to this hub only
                "drive_folders",     # the owner, 20 November 2026 ("Yes, as drawn"): Drive access to some folders only
                                     # (POST /ui/team/google with folder, a Drive resource's folders; owner API 1.255)
                "mobile_ended",      # owner API 1.166: GET /ui/mobile/ended and the ended_mark of GET /ui/mobile
@@ -3204,7 +3207,9 @@ def keep_owner_computer(digest, kind, can):
 # The hub keeps what each app said in app_draws, with the key that the read came with and the generation, and asks
 # apps_draw(name) before it takes what only such an app shows. No word of this goes to the owner.
 DRAWS_HEADER = "X-Fleet-Draws"
-APP_DRAWS = {"need_pictures": "pictures as the options of a Needs-you item"}     # name -> what such an app draws
+APP_DRAWS = {"need_pictures": "pictures as the options of a Needs-you item",     # name -> what such an app draws
+             # the Mac only, and a word of readiness that opens nothing: the press still needs the signed grant itself
+             "key_give": "the owner key's signature of the grant that a card's Give of a key gives"}
 DRAWS_NAME = re.compile(r"[a-z_]{1,40}")
 DRAWS_NAMES_MOST = 16           # names in one header
 DRAWS_CHARS = 512               # characters of one header
@@ -3316,6 +3321,18 @@ def apps_draw(name):
     """True only while the app on the owner's computer and the app on each owner device said that it draws `name`
     (app_not_drawing)."""
     return app_not_drawing(name) is None
+
+
+def computer_draws(name):
+    """True only while the app on the owner's computer said that it draws `name`, with its key of now and in this
+    generation (app_not_drawing, for the computer alone): what only the Mac does, such as the owner key's signature at
+    the press of a key's Give (need_give_key_refusal). read_rows only."""
+    held = owner_key()
+    key = "" if held is None else (held["sha256"] or None)
+    generation = read_row("SELECT v FROM kv WHERE k='db_id'")
+    row = read_row("SELECT key, db, names FROM app_draws WHERE app=?", (DRAWS_COMPUTER,))
+    said = draws_row(row) if row else None
+    return bool(said and key is not None and generation and said[:2] == (key, generation["v"]) and name in said[2])
 
 
 def save_recovery_copy(device, sealed):
@@ -22171,9 +22188,35 @@ NEED_GIVE_OPEN = 10             # open items with Give at once: each rings the o
 # the one thing of another kind than a repository that a Give gives, in the owner's words (resource_title)
 # (a Drive is the whole account: an agent that the owner limited to some folders of it gets all of them). A change of
 # these words closes each open Give card of that form, at its press and at the sweep (need_give_stale).
-NEED_GIVE_SAID = {"gmail": "the Gmail mailbox {}", "drive": "the whole Drive of {}", "tool": "the MCP server {}"}
-NEED_GIVE_KINDS = {"gmail": "Gmail", "drive": "a whole Drive", "tool": "an MCP server"}    # the option's kind, when the
-# thing does not fit in NEED_OPTION_CHARS
+NEED_GIVE_SAID = {"gmail": "the Gmail mailbox {}", "drive": "the whole Drive of {}", "tool": "the MCP server {}",
+                  "secret": "the key {}"}
+NEED_GIVE_KINDS = {"gmail": "Gmail", "drive": "a whole Drive", "tool": "an MCP server",
+                   "secret": "a key"}           # the option's kind, when the thing does not fit in NEED_OPTION_CHARS
+# A key that stays the owner's (their "Only you", or a key that moves money; the supervisor's item of 25 November 2026,
+# card-give-owner-key-design.md): Give gives one secret:<ref> of the catalog, at use, or at read for an API key that
+# moves no money (need_give_key_refusal). The central vault seals a key only for a grant that the owner signed, so the
+# owner's Mac signs the grant at the press, before it sends the press, as the Secrets page does (GrantSigning.grant),
+# and the hub takes the press only from the Mac app's own hand (request_hand), and only while the vault's status, read
+# for this press, holds that grant of that agent on its server now, from a statement that this hub passed on after the
+# card went up and that no other press used (need_give_unsigned): a client that signs nothing (a phone, a program, a PC
+# today) gives nothing, also when the owner signed an older grant or the grant of another card.
+NEED_GIVE_KEY_UNSIGNED = "Give of a key needs a signature that only Founderizer on your Mac makes: press Give there."
+# a press from the Mac's own address with no signed grant: an app from before the Mac signed a key's Give, or a program
+# of the Mac (founderizer-cli); an app of today signs first, or sends no press (GrantSigning.cardGive)
+NEED_GIVE_KEY_NO_SIGNATURE = ("This press came with no signed grant of the key, so Give gave nothing. Update "
+                              "Founderizer on your Mac, then press Give again.")
+# a program's press (an AI session through the owner tools, a script): only the Mac app's own hand presses a key's
+# Give, as only it presses Run (request_hand)
+NEED_GIVE_KEY_PROGRAM = ("Give of a key needs the owner's own press in Founderizer on the Mac, which signs its grant: "
+                         "this press came from a program, so Give gave nothing.")
+# the Mac app's press with no grant that matches the card now: its agent moved to another server after the signature,
+# or the hub started again between them (GRANTS_HEARD)
+NEED_GIVE_KEY_AGAIN = ("The grant of the key that Founderizer on your Mac signed does not match this card now, so Give "
+                       "gave nothing. Press Give again.")
+NEED_GIVE_KEY_VAULT = ("Give of a key waits for the central vault, which does not answer now. Press Give again once it "
+                       "does.")
+NEED_GIVE_KEY_WHERE = ("Open this card in Founderizer on your Mac: only the Mac signs the grant of a key. A press here "
+                       "changes nothing.")
 GIVE_TURN = threading.local()   # on: this thread's press of Give runs in its turn of the hub's writes (phone_submit)
 
 
@@ -22188,14 +22231,14 @@ def need_give_things(a):
 def need_give(a):
     """{agent, level, repos, resources} of a raise_needs_you that names the agent that needs the access (needs_agent):
     the grant that its first option gives, of 1 to NEED_GIVE_MOST repositories, or of one Gmail mailbox, one Drive or
-    one MCP server (resources, F6 piece 2). None when it names none. A ToolError for a grant that one press cannot
-    give: an agent that is not an active worker or lead (the manager holds none: validate_team), a level that the thing
-    does not take, a thing of another kind, one of the product's own repositories, which the door refuses in every
-    fleet, a repository whose commits the door checks (need_give_door), a repository that the hub does not read in
-    what its GitHub App reaches (need_give_reach), a key or a login, whose grant the owner's Mac signs, or what
-    need_give_refusal refuses. card_reason checks each thing against the fleet's record after this
-    (card_access): no agent holds it at that level, and the manager may not give it to that agent (resource_standing,
-    grant_check)."""
+    one MCP server (resources, F6 piece 2), or of one key that stays the owner's (need_give_key_refusal). None when it
+    names none. A ToolError for a grant that one press cannot give: an agent that is not an active worker or lead (the
+    manager holds none: validate_team), a level that the thing does not take, a thing of another kind, one of the
+    product's own repositories, which the door refuses in every fleet, a repository whose commits the door checks
+    (need_give_door), a repository that the hub does not read in what its GitHub App reaches (need_give_reach), or what
+    need_give_refusal refuses. card_reason checks each thing against the fleet's record after this (card_access; a key
+    here too, before its own checks): no agent holds it at that level, and the manager may not give it to that agent
+    (resource_standing, grant_check)."""
     things = need_give_things(a)
     if things is None:
         return None
@@ -22210,36 +22253,29 @@ def need_give(a):
         raise ToolError("needs_agent goes with reason access, and needs_access names what Give gives.")
     level = str(a.get("needs_level") or "").strip().lower()
     kind, what = resource_parts(things[0]) if len(things) == 1 else (None, None)
-    if kind in NEED_GIVE_SAID:      # F6 piece 2: one mailbox, one Drive or one MCP server
-        level = level or ("use" if kind == "tool" else "")
+    if kind in NEED_GIVE_SAID:      # F6 piece 2: one mailbox, one Drive or one MCP server; or one key
+        level = level or ("use" if kind in ("tool", "secret") else "")
         if level not in RESOURCE_LEVELS[kind]:
             raise ToolError(f"With needs_agent, needs_level is the level that Give gives on "
                             f"{resource_phrase(kind, what)}: {', '.join(RESOURCE_LEVELS[kind])}.")
+        # a key: the manager's own grant, or the agent that holds it, comes before the Give's own checks, so that no
+        # refusal sends the manager to write the owner's steps for a key that it gives itself (N-300, N-313)
+        held = card_access(things[0], level, agent) if kind == "secret" else None
+        if held:
+            raise ToolError(held)
         refused = need_give_refusal(TEAM, kind, what, agent, level)     # TeamPassing while it cannot read
         if refused:
             raise ToolError(refused)
         return {"agent": agent, "level": level, "repos": [], "resources": [f"{kind}:{what}"]}
-    if kind == "secret":
-        # A key or a login (owner feature pool_default, the Needs-you area): the central vault seals one only by the
-        # owner's signed grant or pool, which the owner's Mac signs on the Secrets page and in its vault round, and a
-        # press of Give signs nothing. So the manager's own grant, or the agent that holds it, comes first, in
-        # card_access's words; one that stays the owner's is a card with the owner's steps, and never a Give that would
-        # give nothing.
-        refused = card_access(things[0], level, agent)
-        if refused:
-            raise ToolError(refused)
-        phrase = resource_phrase(kind, what)
-        raise ToolError(f"{phrase[0].upper() + phrase[1:]} is a key or a login, whose grant the owner's Mac signs, so "
-                        f"Give does not give it: leave needs_agent out.")
     mixed = next((t for t in things if resource_parts(t)[0] in NEED_GIVE_SAID), None)
     if mixed:
-        raise ToolError(f"With needs_agent, a gmail:, drive: or tool: goes alone in needs_access: give {mixed} in an "
-                        f"item of its own.")
+        raise ToolError(f"With needs_agent, a gmail:, drive:, tool: or secret: goes alone in needs_access: give "
+                        f"{mixed} in an item of its own.")
     other = next((t for t in things if resource_parts(t)[0] != "repo"), None)   # its kind before the level of a repo
     if other:
-        raise ToolError(f"With needs_agent, needs_access names repositories, or one gmail:, drive: or tool: alone, and "
-                        f"{other} is not one of those. For another thing, leave needs_agent out and write the owner's "
-                        f"steps in what_to_do.")
+        raise ToolError(f"With needs_agent, needs_access names repositories, or one gmail:, drive:, tool: or secret: "
+                        f"alone, and {other} is not one of those. For another thing, leave needs_agent out and write "
+                        f"the owner's steps in what_to_do.")
     if level not in REPO_ACCESS:
         raise ToolError(f"With needs_agent, needs_level is the level that Give gives on the repositories: "
                         f"{', '.join(REPO_ACCESS)}.")
@@ -22269,7 +22305,10 @@ def need_give_refusal(team, kind, what, agent, level):
     4). TeamPassing while the hub cannot read its Google file or its MCP connections now. And Give only adds: it never
     takes the place of the agent's mailbox or Drive of another account, as a write of that service would
     (resource_hold_set). Nor Gmail at write or send, or a Drive, for an agent whose Shell box is off: no session of it
-    has the tools of Gmail or Drive (SHELL_OFF_TOOLS), and only a wake-up rule reads its mail (gmail_label_read)."""
+    has the tools of Gmail or Drive (SHELL_OFF_TOOLS), and only a wake-up rule reads its mail (gmail_label_read). A
+    key has its own checks (need_give_key_refusal)."""
+    if kind == "secret":
+        return need_give_key_refusal(team, what, agent, level)
     refused = team_access_refusal(team, kind, what)
     if refused and kind == "tool" and resource_known(kind, what, team):
         # a plan's own words name a plan's next step; a known MCP server is refused for a key or for no connection
@@ -22293,10 +22332,123 @@ def need_give_refusal(team, kind, what, agent, level):
     return None
 
 
+def need_give_key_refusal(team, ref, agent, level, at_raise=True):
+    """Why Give cannot give `agent` the key `ref` at `level` on this team.json, in words for the manager, or None: the
+    raise checks it, and the press and the sweep check it again. A key of the catalog, and never one that the fleet runs
+    on (resource_kept "fleet"), whose Give stays on the Secrets page; read only of an API key that moves no money (read
+    of a key that moves money stays on the Secrets page), and never a second key of one name that the agent reads
+    (read_twice); nor to an agent whose Shell box is off, which no session of gets a key. At the raise only (at_raise):
+    the hub has a fresh status of the central vault (the money list and the pins come from it), the owner pinned the
+    agent's server there, and the vault of that server takes a copy now (vault_grant); at the press the grant waits for
+    them, as a grant of the Secrets page does, and the manager's line says so. A key that the manager may give itself
+    makes no card (need_is_yours)."""
+    entry = (team.get("logins") or {}).get(ref)
+    if entry is None:
+        return f"The fleet's list of keys has no {ref}, so Give gives nothing: leave needs_agent out."
+    name, role, a = entry.get("env") or entry.get("title") or ref, shown_role(agent), team["agents"].get(agent) or {}
+    if resource_kept(f"secret:{ref}", team) == "fleet":
+        return f"The fleet runs on {name}, so only the owner gives it, on the Secrets page: leave needs_agent out."
+    if level == "read" and entry.get("kind") != "api_key":
+        return f"{name} is a login, which an agent uses without seeing its value: needs_level is use."
+    if level == "read" and ref.lower() in money_secrets():
+        return f"{name} moves money, so Give gives only its use: needs_level is use."
+    if level == "read" and read_twice(team, agent, ref):
+        return f"{role} reads another key named {entry.get('env')} already, and a session has one value for one name."
+    if isinstance(a.get("can"), list) and "shell" not in a["can"]:
+        return (f"{role}'s Shell box is off, so no session of it gets a key: give the work to an agent whose Shell box "
+                f"is on.")
+    if not at_raise:
+        return None
+    if not computer_draws("key_give"):      # its press signs the grant: a Mac app of before would give nothing
+        return ("Founderizer on the owner's Mac does not sign the grant of a key's Give yet, so Give would give "
+                "nothing: leave needs_agent out.")
+    if sum(1 for e in (team.get("logins") or {}).values() if (e.get("env") or e.get("title")) == name) > 1:
+        return (f"The list has another key or login with the name {name}, so a card cannot name one of them: leave "
+                f"needs_agent out.")
+    if not central_ok():        # money_secrets and the pins come from its status: with none, no check is true
+        return ("The central vault has not answered the hub lately, so the hub cannot check this key: raise the card "
+                "once it answers.")
+    with CENTRAL_LOCK:
+        pins = central_pins(CENTRAL["status"])
+    if a.get("machine") not in pins:        # central_plan seals nothing for a server whose key the owner has not pinned
+        return (f"The owner has not pinned the vault key of {role}'s server, so the central vault seals no key for it: "
+                f"leave needs_agent out.")
+    vault = vault_grant(agent, team) if a else None
+    if vault and not vault["ready"]:
+        return (f"The vault of {role}'s server cannot take a copy of a key yet ({', '.join(vault['missing'])}), so "
+                f"Give would give nothing that works: leave needs_agent out.")
+    return None
+
+
+def need_give_unsigned(ref, agent, machine, status, since):
+    """Why the owner's press of Give may not give the key `ref` to `agent` on `machine` yet, in the owner's words, or
+    None: the central vault's status that phone_submit read for this press before LOCK holds the owner's signed grant of
+    it to that agent on that machine, and this hub passed that statement on after the card went up (`since`;
+    GRANTS_HEARD), and no other press used it. The owner's Mac signs it at the press (GrantSigning.grant), so a press
+    that signed nothing, a grant of another agent of the same server, an older grant (of a card that was refused, or of
+    the use of a key that this card raises to read), the signature of another card's press, or a vault that does not
+    answer gives nothing, and the card stays."""
+    if not isinstance(status, dict):
+        return NEED_GIVE_KEY_VAULT
+    signed = {(str(g.get("login")).lower(), g.get("agent"), g.get("machine")) for g in status.get("grants") or []
+              if isinstance(g, dict)} if isinstance(status.get("grants"), list) else set()
+    # a PC's press and a program's stopped before this (need_give_press), so this press is the Mac app's: one that signs
+    # (a grant that no longer matches) or one from before the Mac signed a key's Give. A press that passes takes its
+    # statement, so one signature gives one card
+    with CENTRAL_LOCK:
+        heard = GRANTS_HEARD.get((ref.lower(), agent))
+        if (ref.lower(), agent, machine) in signed and heard is not None and heard[0] == machine and \
+                heard[1] >= since:
+            del GRANTS_HEARD[(ref.lower(), agent)]
+            return None
+    return NEED_GIVE_KEY_AGAIN if computer_draws("key_give") else NEED_GIVE_KEY_NO_SIGNATURE
+
+
+def need_gives_key(need_id):
+    """True when open item `need_id` gives a key: its press reads the central vault's status first (phone_submit)."""
+    row = q1("SELECT give_resource FROM needs WHERE id=? AND give_agent IS NOT NULL AND answer IS NULL", (need_id,))
+    return row is not None and resource_parts(row["give_resource"])[0] == "secret"
+
+
+def need_give_key(need, give, refused, raised, given_before):
+    """need_give_press's grant of one key, in its turn of the hub's writes: need_give_key_refusal again on team.json as
+    it is now (its words go into `refused`, and the card closes); a level that the agent holds already stays (never
+    lowered); else the owner's signed grant (need_give_unsigned), or (409, words) and nothing changes; then the owner's
+    own grant, save_grant (POST /ui/secrets/grant), whose commit names the card. Its receipt, else {"revision"}."""
+    agent, level, rid = give["agent"], give["level"], give["resources"][0]
+    ref = resource_parts(rid)[1]
+    rev = kit_revision(fresh=True)
+    team = team_view(rev)[0]
+    known_agents(team, [agent])
+    why = need_give_key_refusal(team, ref, agent, level, at_raise=False)
+    if why:
+        refused.append(why)
+        return None
+    given_before[0] = secret_grants(agent, team).get(ref)
+    if level_at_least("secret", given_before[0], level):
+        return {"revision": rev}
+    unsigned = need_give_unsigned(ref, agent, team["agents"][agent].get("machine"), getattr(GIVE_TURN, "vault", None),
+                                  need["raised"])
+    if unsigned:
+        return (409, {"error": unsigned})
+    raised[:] = [rid]
+    return save_grant({"login": ref, "agent": agent, "grant": level}, card=need["id"])
+
+
 def need_give_thing(rid, team=None):
-    """The one thing of another kind than a repository that a Give gives, in the owner's words (NEED_GIVE_SAID)."""
+    """The one thing of another kind than a repository that a Give gives, in the owner's words (NEED_GIVE_SAID): a
+    secret of the catalog as "the key <name>", or "the login <title>" for a login (need_give_noun)."""
     kind, what = resource_parts(rid)
+    if kind == "secret":
+        return f"the {need_give_noun(what, team)} {resource_title(kind, what, team)}"
     return NEED_GIVE_SAID[kind].format(resource_title(kind, what, team))
+
+
+def need_give_noun(ref, team=None):
+    """What a Give of a secret of the catalog calls it in the owner's words: "login" for a login, which an agent uses
+    and never reads, and "key" for an API key (the Needs-you area's read of 25 November 2026)."""
+    entry = ((team or TEAM).get("logins") or {}).get(ref) or {}
+    return "login" if entry.get("kind") == "login" else "key"
 
 
 def need_give_access(level, thing):
@@ -22313,6 +22465,11 @@ def need_give_words(give):
     to Gmail"). A change of these words, or of NEED_OPTION_CHARS, closes each open Give card of that form, at its press
     and at the sweep (need_give_stale)."""
     role, level, count = shown_role(give["agent"]), give["level"], len(give["repos"])
+    if give["resources"] and resource_parts(give["resources"][0])[0] == "secret":
+        # a key: the agreed sentence, which no app's card shows elsewhere at the press (it hides a Give card's step)
+        noun = need_give_noun(resource_parts(give["resources"][0])[1])
+        whole = need_give_key_words(role, level, need_give_thing(give["resources"][0]))
+        return whole if len(whole) <= NEED_OPTION_CHARS else need_give_key_words(role, level, f"a {noun}")
     if give["resources"]:
         rid = give["resources"][0]
         whole = f"Give {role} {need_give_access(level, need_give_thing(rid))}"
@@ -22324,8 +22481,16 @@ def need_give_words(give):
 def need_give_step(give):
     """The hub's step of a card that gives a mailbox, a Drive or an MCP server: the thing whole, also when the first
     option names the kind alone (need_give_words)."""
-    rid = give["resources"][0]
-    return f"Press Give: it gives {shown_role(give['agent'])} {need_give_access(give['level'], need_give_thing(rid))}."
+    rid, role = give["resources"][0], shown_role(give["agent"])
+    if resource_parts(rid)[0] == "secret":      # the words agreed with the Needs-you area (25 November 2026)
+        return need_give_key_words(role, give["level"], need_give_thing(rid)) + "."
+    return f"Press Give: it gives {role} {need_give_access(give['level'], need_give_thing(rid))}."
+
+
+def need_give_key_words(role, level, key):
+    """The words of a Give of a key, agreed with the Needs-you area (25 November 2026): "Give <agent> use of <key>", or
+    "Give <agent> read of <key>: <agent> sees its value"."""
+    return f"Give {role} use of {key}" if level == "use" else f"Give {role} read of {key}: {role} sees its value"
 
 
 def need_give_stale(r, give):
@@ -22441,14 +22606,14 @@ def need_give_reach(repo, sure=False):
 
 def need_give_gone(give):
     """The words that close an item whose Give has nobody to give to any more: an item of a kind that this hub cannot
-    read (no repository and no thing that it knows: a secret of a later code, or a row of this piece after a revert of
+    read (no repository and no thing that it knows: a kind of a later code, or a row of this piece after a revert of
     it), its agent left the fleet, or holds no repositories now (it is no worker or lead), or the item names one of the
     product's own repositories, which no grant gives (a card from before it was one: need_give refuses a new one), or
     a repository that the hub knows does not exist, or a fleet with no GitHub App (need_give_reach, sure); else None.
     An agent that is paused or in setup keeps its card: a grant to it still works."""
     import door_targets
     agent = give["agent"]
-    # a kind that this code does not read (a secret, of a later or an earlier code): its press would give nothing
+    # a kind that this code does not read (of a later or an earlier code): its press would give nothing
     if not give["repos"] and not give["resources"]:
         return "Closed by the hub: this hub cannot give what this card gives, so Give gives nothing."
     vendor = [r for r in give["repos"] if door_targets.vendor(r)]
@@ -22483,7 +22648,7 @@ def need_give_close_rows(r, words, t0):
     return True, asker
 
 
-def need_give_press(need_id, request_id, db, connection, address, signed, device):
+def need_give_press(need_id, request_id, db, connection, address, signed, device, hand=None):
     """The owner's press of Give (phone_submit, in the turn of the hub's writes that it took for this press, before the
     answer's own checks): the item's grant, made through the path of the owner's own grants before his answer is
     written, so that the answer that the manager reads says what is true, and no other write comes between its read of
@@ -22515,8 +22680,14 @@ def need_give_press(need_id, request_id, db, connection, address, signed, device
         return None
     if address and owner_device_at(address) != device:     # first: a removed device's row is gone, so its class reads
         return (403, refusal_words.answer("not_owner_device", address=address))    # "iPhone" whatever it was
-    if connection is not None or owner_device_class(device) not in TEAM_PRESS_CLIENTS:
-        return (409, {"error": TEAM_PRESS_WHERE})
+    kind = owner_device_class(device)
+    key = bool(give["resources"]) and resource_parts(give["resources"][0])[0] == "secret"
+    if connection is not None or kind not in TEAM_PRESS_CLIENTS:
+        return (409, {"error": NEED_GIVE_KEY_WHERE if key else TEAM_PRESS_WHERE})
+    if key and kind is not None:        # a PC signs no grant today: the Mac's press does (need_give_unsigned)
+        return (409, {"error": NEED_GIVE_KEY_UNSIGNED})
+    if key and hand != "app":           # a program (request_hand) signs no grant: the owner's own press, as for Run
+        return (409, {"error": NEED_GIVE_KEY_PROGRAM})
     gone = need_give_gone(give)
     if gone:
         t0 = now()
@@ -22564,8 +22735,15 @@ def need_give_press(need_id, request_id, db, connection, address, signed, device
     if stale:
         refused.append(stale)
     try:
-        result = None if refused else save_integration(
-            None, give_levels, f"Owner gave {agent} {level} access to {what} with Give on N-{need_id}")
+        if refused:
+            result = None
+        elif kind == "secret":      # a key that stays the owner's: its signed grant first
+            result = need_give_key(need, give, refused, raised, given_before)
+            if isinstance(result, tuple):
+                return result       # nothing changed, and the card stays for a press that signs
+        else:
+            result = save_integration(
+                None, give_levels, f"Owner gave {agent} {level} access to {what} with Give on N-{need_id}")
     except TeamPassing as e:
         return (409, {"error": TEAM_PRESS_LATER.format(why=e.owner)})
     except Refusal as e:
@@ -22582,9 +22760,11 @@ def need_give_press(need_id, request_id, db, connection, address, signed, device
     if raised and rid:
         with transaction():
             resource_record(rid, agent, level, "owner", result["revision"])
+        missing = (result.get("vault") or {}).get("missing") or []      # a key's grant waits for the vault (save_grant)
         emit(manager_name(), "say", f"[hub] The owner pressed Give on N-{need_id} ({need['title']}): {agent} has "
              f"{level} access to {need_give_thing(rid)} ({rid}) now. An agent gets the change in its next task "
-             f"session.")
+             f"session." + (f" The vault of its server is not ready for the key yet ({', '.join(missing)}): tell the "
+                            f"owner if it stays that way." if missing else ""))
         return {"repos": [], "resources": [rid]}
     if rid and given_before[0] == level and (not level_at_least(kind, resource_recorded(rid, agent), level) or
                                              kind == "tool" and mcp_hold_kept(agent, thing)):
@@ -22649,7 +22829,8 @@ def need_give_closes(r):
     if give["resources"]:       # F6 piece 2: a mailbox, a whole Drive or an MCP server
         kind, what = resource_parts(give["resources"][0])
         # what its press would refuse and close: words that are no longer its change, a Shell box that is off
-        if need_give_stale(r, give) or need_give_shell_off(agents().get(give["agent"]) or {}, kind, give["level"]):
+        if need_give_stale(r, give) or need_give_shell_off(agents().get(give["agent"]) or {}, kind, give["level"]) or \
+                kind == "secret" and need_give_key_refusal(TEAM, what, give["agent"], give["level"], at_raise=False):
             return TEAM_CLOSED_WORDS
         got = next((h["level"] for h in resource_holders(kind, what) if h["agent"] == give["agent"]), None)
         if not level_at_least(kind, got, give["level"]):
@@ -23010,10 +23191,27 @@ def t_raise_needs_you(agent, a):
         if give["resources"]:       # F6 piece 2: one mailbox, one Drive or one MCP server, which the card names
             kind, what = resource_parts(give["resources"][0])
             thing = need_give_thing(give["resources"][0])
-            if not any(need_give_named(n, title, why) for n in {what, resource_title(kind, what)}):
+            names = {resource_title(kind, what)} if kind == "secret" else {what, resource_title(kind, what)}
+            if not any(need_give_named(n, title, why) for n in names):
                 raise ToolError(f"The title or the why names {thing}, which Give gives, so that the owner reads what "
                                 f"the press gives.")
             todo = need_give_step(give)
+            if kind == "secret":        # by its name, and why the owner keeps it (the Needs-you area's words)
+                noun = need_give_noun(what)
+                if len(need_give_key_words(role, give["level"], thing)) > NEED_OPTION_CHARS:
+                    # the option is the only text at the press: it names the key
+                    raise ToolError(f"The option of this Give would name no {noun}: {role} and the name "
+                                    f"{resource_title(kind, what)} are too long for one row. Leave needs_agent out.")
+                words = f"{title}\n{why}\n{details}\n{options}".lower()       # options: the manager's No too
+                if what.lower() in words or what.lower().rpartition("/")[2] in words:     # also the bare uuid
+                    raise ToolError(f"Name the {noun} {resource_title(kind, what)} by its name, and never by its "
+                                    f"reference: the owner reads the card.")
+                kept = f"Only you give this {noun}: it moves money." if what.lower() in money_secrets() else \
+                    f"Only you give this {noun}."
+                if len(details) + len(kept) + 2 > NEED_DETAILS_CHARS:
+                    raise ToolError(f"Details end with \"{kept}\", and with your details they would be longer than "
+                                    f"{NEED_DETAILS_CHARS} characters: shorten your details.")
+                details = (details + "\n\n" if details else "") + kept
         elif len(repos) == 1 and not need_give_named(repos[0], title, why):
             raise ToolError(f"The title or the why names the repository that Give gives as {repos[0]}, owner and "
                             f"name, so that the owner reads what the press gives.")
@@ -23285,6 +23483,12 @@ def t_raise_needs_you(agent, a):
             shown = need_quote_words(each, agent)
             if shown is not None and not words_held(details, shown):
                 words = clip_lines(shown, 1000)
+                if give and give["resources"] and resource_parts(give["resources"][0])[0] == "secret":
+                    # a key's card names the key by its name, never its reference, also in the asker's own words
+                    ref = resource_parts(give["resources"][0])[1]
+                    for code in (ref, ref.rpartition("/")[2]):
+                        words = re.sub(re.escape(code), lambda _: resource_title("secret", ref), words,
+                                       flags=re.IGNORECASE)
                 gap = "\n" if "\n" in words else " "    # a question of several lines starts on a line of its own
                 details = (details + "\n\n" if details else "") + \
                     f"{shown_role(each['asker'])}'s question, in its own words:{gap}\"{words}\""
@@ -26577,6 +26781,10 @@ CENTRAL_NEVER = {"misses": 0}
 CENTRAL_DOWN = "central_down"   # kv: {since, told} while the central vault that answered once does not answer
 CENTRAL = dict(CENTRAL_START)   # what the timers last read, in this process only; CENTRAL_LOCK guards it
 CENTRAL_LOCK = threading.Lock()     # held only to read or write CENTRAL: nothing that takes LOCK runs under it
+# {(reference, agent): (machine, time)}: the owner's newest grant statement of that secret to that agent that this
+# process passed on and the central vault took as new (central_statement), for the press of a key's Give
+# (need_give_unsigned). A process that starts again holds none, so a press then needs the Mac to sign once more.
+GRANTS_HEARD = {}
 
 
 def central_call(op, fields=None):
@@ -27513,6 +27721,12 @@ def central_statement(body):
             with CENTRAL_LOCK:
                 CENTRAL.update(signing=CENTRAL["signing"] - 1, signed_at=now())
     machine = answer.get("machine")
+    if kind in ("grant", "ungrant") and answer.get("saved") != "same":      # the same statement again signs nothing new
+        with CENTRAL_LOCK:
+            heard = (str(answer.get("login")).lower(), str(answer.get("agent")))
+            GRANTS_HEARD.pop(heard, None)
+            if kind == "grant":
+                GRANTS_HEARD[heard] = (machine, now())
     if kind in ("pin", "unpin") and isinstance(machine, str) and re.fullmatch(r"[a-z][a-z0-9-]{0,62}", machine):
         with LOCK:
             kv_set(f"owner_pin:{machine}", json.dumps({"statement": body["statement"], "signature": body["signature"]})
@@ -29943,28 +30157,32 @@ def chat_file_welcome(account, acc, sender, sender_alt, t0):
 
 def chat_file_in_check(data, mime):
     """The checks of a file that a person or the owner sent through a chat app (POST /bridge/files): a type that the
-    owner's own uploads take keeps their checks (attachment_check: its first bytes; a text type, UTF-8 with no NUL);
-    any other type is data, which the hub keeps as it came and never opens or runs, under the same size; and every
-    file, whatever its type, holds no registered login in any text that its bytes give, the rule of a message's
-    words (inbound_bytes_checked): the texts of its reader, chosen by its first bytes whatever type its sender names
-    (a PNG, a JPEG, a PDF, an Office file: inbound_reader, which also reads the text that they pack), and the texts of
-    its bytes as bytes_texts gives them, of all of them or of those that the reader did not read. Any type comes (the
-    owner, 20 November 2026: "does it accept multiple files, images etc? it should"). The search for a login costs at
-    most CHAT_FILE_HASHES and CHAT_FILE_READS (inbound_texts_searched), and a reader unpacks at most CHAT_FILE_UNPACK:
-    a person's file never holds the hub. A file whose search would cost more is refused, never searched in part, so
-    some files that hold no login are refused: Adobe's own icons.pdf with 167 saved logins (its runs alone cost 34
-    million hashes, 21 November 2026), and a spreadsheet that packs more than CHAT_FILE_UNPACK of XML (413).
+    owner's own uploads take keeps their checks (attachment_check: its first bytes; a text type, UTF-8 with no NUL); any
+    other type is data, which the hub keeps as it came and never opens or runs, under the same size; and every file,
+    whatever its type, holds no registered login in any text that its bytes give, the rule of a message's words
+    (inbound_bytes_checked): the texts of its reader, chosen by its first bytes whatever type its sender names (a PNG, a
+    JPEG, a PDF: inbound_reader, which also reads the text that they pack; a ZIP, a Word, Excel or PowerPoint file among
+    them, each of whose files is read as a file of its own bytes: zip_pieces), and the texts of its bytes as bytes_texts
+    gives them, of all of them or of those that the reader did not read. Any type comes (the owner, 20 November 2026:
+    "does it accept multiple files, images etc? it should"). The search for a login costs at most CHAT_FILE_HASHES and
+    CHAT_FILE_READS (inbound_texts_searched), and the readers of one file unpack at most what its FileBudget holds: a
+    person's file never holds the hub. A file whose search would cost more is refused, never searched in part, so some
+    files that hold no login are refused: Adobe's own icons.pdf with 167 saved logins (its runs alone cost 34 million
+    hashes, 21 November 2026), and a spreadsheet that packs more than CHAT_FILE_UNPACK of XML (413).
 
-    Not found, besides what bytes_texts does not find: a login in a ZIP that is no Office package (its text is
-    packed, and the hub reads no archive), or in another packed or coded form (a GIF's or a WebP's packed data,
-    base64); a login in a picture's pixels or a font's program; the words of an encrypted PDF, which only its password
-    reads; and a login written as the hex digits of a PDF's hex string, in a place where the PDF's syntax can hide it
-    from the search: a string that a page shows (an operand of Tj, TJ, ' or "), which the hub reads as the letters
-    that it draws, not as hex digits (pdf_glyph_codes_out), or a crafted page whose syntax the hub reads otherwise
-    than a PDF's reader does. A printed key is in a page's drawn text, which the hub reads (pdf_drawn_texts). A
-    stretch with no space of more than CHAT_FILE_STRETCH characters of ASCII, or a quarter of that of any other text
-    or of one with a JSON escape \\u, is refused, whatever the logins. The file name is searched too, by its route
-    (POST /bridge/files)."""
+    A file of a ZIP that the hub cannot read, a ZIP in a ZIP of two files or more (a ZIP of one file counts as level
+    zero) and a ZIP past its bounds are refused here (zip_pieces): only the owner's own upload from his apps, POST
+    /ui/attachments, is taken then.
+
+    Not found, besides what bytes_texts does not find: a login in another packed or coded form (a GIF's or a WebP's
+    packed data, a tarball, base64); a login in a picture's pixels or a font's program; the words of an encrypted PDF,
+    which only its password reads; and a login written as the hex digits of a PDF's hex string, in a place where the
+    PDF's syntax can hide it from the search: a string that a page shows (an operand of Tj, TJ, ' or "), which the hub
+    reads as the letters that it draws, not as hex digits (pdf_glyph_codes_out), or a crafted page whose syntax the hub
+    reads otherwise than a PDF's reader does. A printed key is in a page's drawn text, which the hub reads
+    (pdf_drawn_texts). A stretch with no space of more than CHAT_FILE_STRETCH characters of ASCII, or a quarter of that
+    of any other text or of one with a JSON escape \\u, is refused, whatever the logins. The file name is searched too,
+    by its route (POST /bridge/files)."""
     text_type = mime.startswith("text/") or mime == "application/json"
     if (mime in ATTACH_TYPES or mime in ATTACH_OFFICE) and not text_type:
         attachment_check(data, mime)
@@ -29995,15 +30213,19 @@ OWNER_FILE_WAIT = 2        # seconds that the owner's upload waits for another f
 
 def owner_file_checked(data):
     """The owner's own file from his apps (POST /ui/attachments): no registered login in any text that its bytes give,
-    searched as a chat app's file is (inbound_texts_searched). Unlike a person's file, a file whose search would cost
-    more than its bounds is taken, searched up to them, and not refused (TooCostly): it is his own work, and a refusal
-    that he cannot act on (a large PDF on a hub with many saved logins) would stop it, while the bounds are there so
-    that a stranger's file never holds the hub. For the same reason his check waits at most OWNER_FILE_WAIT seconds for
-    another file's check (CHAT_FILE_CHECKS) and is skipped after that: his app's upload ends after 10 seconds."""
+    searched as a chat app's file is (inbound_texts_searched), the entries of a ZIP included: his apps send a file whose
+    bytes pass no check of its type, and are no UTF-8 text, in a ZIP of their own (zip_pieces, owner API 1.399).
+    Unlike a person's file, a file whose search would cost more than its bounds, or whose reader meets one of its own
+    (ReaderBound: what a PDF, an Office file, a PNG or a ZIP unpacks), is taken, searched up to them, and not refused
+    (TooCostly): it is his own work, and a refusal that he cannot act on (a large PDF on a hub with many saved logins,
+    a spreadsheet of 10 MB with 100 MB of sheets) would stop it, while the bounds are there so that a stranger's file
+    never holds the hub. For the same reason his check waits at most OWNER_FILE_WAIT
+    seconds for another file's check (CHAT_FILE_CHECKS) and is skipped after that: his app's upload ends after 10
+    seconds."""
     if not CHAT_FILE_CHECKS.acquire(timeout=OWNER_FILE_WAIT):
         return
     try:
-        inbound_texts_searched(inbound_pieces(data), take_costly=True)
+        inbound_texts_searched(inbound_pieces(data, taken=True), take_costly=True)
     except TooCostly:
         return                      # searched up to the bounds, with no login found there
     finally:
@@ -30021,7 +30243,7 @@ def inbound_bytes_checked(data):
         inbound_texts_searched(inbound_pieces(data))
 
 
-def inbound_reader(data):
+def inbound_reader(data, budget=None):
     """(texts, rest) of a chat app's file by its first bytes, never by the type that its sender named: the texts of its
     reader, as an agent's file of its kind gives them (chat_file_texts), with none of the refusals of an agent's file
     (inbound), and the bytes that the search also reads as bytes (bytes_pieces), for what the reader does not read.
@@ -30031,30 +30253,61 @@ def inbound_reader(data):
       rest is None. The segments are not read twice: as bytes, the thumbnail of a photo's XMP would cost twice.
     - A PDF: its text streams (inflated) and drawn words, and all its bytes, without the hex strings of its streams
       (pdf_inbound_bytes): its syntax, and a stream that the reader passes over (4 KB of binary, and a login).
-    - An Office package: its XML parts (unpacked), and all its bytes, for a part that is no XML and is not packed.
-    - Any other bytes: no texts, and all the bytes.
+    - Any other bytes: no texts, and all the bytes. A ZIP, a Word, Excel or PowerPoint file among them, is one of them
+      here, and inbound_pieces reads its files (zip_pieces).
+
+    budget: the file's FileBudget, which the readers of a PNG and a PDF take from.
 
     Each text is a text, or bytes that the search reads as it reads any bytes (bytes_pieces): a picture's EXIF and ICC
     profile and a PDF's streams hold binary data, whose every byte the text of an agent's file reads as a letter."""
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
-        return png_texts(data, inbound=True), None
+        return png_texts(data, inbound=True, budget=budget), None
     if data.startswith(b"\xff\xd8\xff"):
         return jpeg_texts(data, inbound=True), None
     if data.startswith(b"%PDF-"):
-        return pdf_texts(data, inbound=True), pdf_inbound_bytes(data)
-    if data.startswith(b"PK\x03\x04"):
-        for mime in OOXML_MAIN:
-            if office_package(data, mime):
-                return ooxml_texts(data, mime, CHAT_FILE_KINDS[mime], inbound=True), data
+        return pdf_texts(data, inbound=True, budget=budget), pdf_inbound_bytes(data)
     return None, data
 
 
-def inbound_pieces(data):
+def inbound_pieces(data, taken=False, budget=None):
     """(text, zero) for each text of a chat app's bytes that the search reads (inbound_texts_searched): the texts of
-    its reader, each bytes of them read by bytes_pieces, then the rest of inbound_reader by bytes_pieces. Bytes that
-    their reader cannot parse are the file's, never a fault of the hub nor a refusal: their reader's texts end there,
-    and all the bytes are read as bytes."""
-    texts, rest = inbound_reader(data)
+    its reader, each bytes of them read by bytes_pieces, then the rest of inbound_reader by bytes_pieces; and for a
+    ZIP, a Word, Excel or PowerPoint file among them, its own bytes, then each of its files as a file of its own bytes
+    (zip_pieces). A ZIP is told by its first bytes, or by its end record after any others (a self-extracting program,
+    a picture with a ZIP after its end: zip_tail), which unzip, bsdtar and zipfile all read. Bytes that their reader
+    cannot parse are the file's, never a fault of the hub nor a refusal: their reader's texts end there, and all the
+    bytes are read as bytes. budget: one FileBudget for the file, which every reader in it takes from.
+
+    taken: the owner's own upload from his apps, which is taken past the bounds (owner_file_checked, a skill that he
+    gives): at a reader's bound (ReaderBound) or a part that the search cannot read, the rest of the file is still
+    read, and the TooCostly comes at its end. A chat app's file, the owner's own from a chat app too, stops at the
+    first one."""
+    budget = budget or FileBudget()
+    if data.startswith(ZIP_HEAD):
+        yield from zip_pieces(data, taken, budget)
+        return
+    texts, rest = inbound_reader(data, budget)
+    unread = None
+    try:
+        yield from reader_pieces(data, texts, rest, taken)
+    except TooCostly as e:
+        if not taken:
+            raise
+        unread = e
+    if zip_tail(data):
+        try:
+            yield from zip_pieces(data, taken, budget, own=False)
+        except TooCostly as e:
+            if not taken:
+                raise
+            unread = unread or e
+    if unread:
+        raise unread
+
+
+def reader_pieces(data, texts, rest, taken=False):
+    """inbound_pieces of bytes that are no ZIP, from what inbound_reader gave for them."""
+    unread = None
     if texts is not None:
         try:
             for text in texts:
@@ -30062,6 +30315,10 @@ def inbound_pieces(data):
                     yield from bytes_pieces(text)
                 else:
                     yield text, False
+        except TooCostly as e:      # a reader's bound: the owner's file is read on as bytes, and is costly at the end
+            if not taken:
+                raise
+            unread, rest = e, data if rest is None else rest
         except Refusal:
             raise
         except Exception as e:      # noqa: BLE001 -- bytes that do not parse as their first bytes say
@@ -30069,6 +30326,397 @@ def inbound_pieces(data):
             rest = data
     if rest is not None:
         yield from bytes_pieces(rest)
+    if unread:
+        raise unread
+
+
+# A ZIP: a person's archive, a Word, Excel or PowerPoint file (a ZIP of its parts), and the ZIP of its own that each
+# app of the owner's puts a file in when its bytes pass no check of the hub's for their type and are no UTF-8 text (a
+# binary, a UTF-16 or Windows-1252 text, a mislabelled file, a .docx on the PC). Until owner API 1.399 the search read
+# a ZIP that is no Office package only as its packed bytes, and an Office package only by its XML parts, so a login in
+# any other file of either passed the check, and a session with a shell unzips it in one command (zip_pieces).
+ZIP_HEAD = b"PK\x03\x04"
+ZIP_ENTRIES_READ = 5000         # entries of a central directory that zipfile reads: some 500 bytes of memory each
+ZIP_OFFICE_DEPTH = 3            # Office packages in Office packages that the search opens: a chart's workbook in a deck
+ZIP_FLAGS_SAME = 0x69           # the flags that the two headers of a file must share: encrypted (bit 0), sizes after
+#                                 the data (bit 3), patched (bit 5) and strong encryption (bit 6)
+ZIP_UNREAD = "the hub's check for saved keys cannot read this ZIP"
+ZIP_SEALED = "a file in the ZIP is encrypted, or packed in a way that the hub's check for saved keys does not read"
+ZIP_IN_ZIP = "the ZIP holds another ZIP, which the hub's check for saved keys does not open"
+ZIP_MANY = f"the ZIP holds more than {ZIP_ENTRIES_READ:,} files, more than the hub's check for saved keys reads"
+
+
+class FileBudget:
+    """What the readers of one file may unpack and do, all of them together, whatever the file holds (owner API 1.399):
+    the files of its ZIPs to CHAT_FILE_UNPACK in all (entries), what its readers unpack beside them (a PNG's packed
+    text, a PDF's streams and pages) to twice that (unpack), and the steps of the reader of a PDF's pages to
+    CHAT_FILE_WORK (work). Each reader keeps its own bound too. Until then each file in a ZIP had a reader with a budget
+    of its own: a ZIP of 25 MiB with 426 PNGs, each with 60 MiB of packed text, held CHAT_FILE_CHECKS some 190 s."""
+
+    def __init__(self):
+        self.entries, self.unpack, self.work = [CHAT_FILE_UNPACK], [2 * CHAT_FILE_UNPACK], [CHAT_FILE_WORK]
+
+    def take(self, size):
+        """Count `size` bytes that a reader unpacked against the file's budget."""
+        self.unpack[0] -= size
+        if self.unpack[0] < 0:
+            raise ReaderBound(413, f"the file unpacks to more than {2 * CHAT_FILE_UNPACK >> 20} MB, more than the "
+                                   f"hub's check for saved keys reads")
+
+
+def zip_local_start(data, info):
+    """Where the bytes of the file `info` start in the ZIP `data`, after its local header, or None when there is no
+    local header there or when it says otherwise than the central directory: its method, the flags of ZIP_FLAGS_SAME,
+    and, when its sizes are not after the data, its CRC-32 and its sizes (a Zip64 field's, where the header names
+    one). unzip and bsdtar read a file by its local header and zipfile by the central directory, so two headers that
+    differ give a login to one of them and other bytes to the other: central stored and local deflate was the packed
+    bytes to the hub and the login to both tools (the attack reader of 28 November 2026)."""
+    at = info.header_offset
+    if not 0 <= at <= len(data) - 30 or data[at:at + 4] != ZIP_HEAD:
+        return None
+    flags, method = int.from_bytes(data[at + 6:at + 8], "little"), int.from_bytes(data[at + 8:at + 10], "little")
+    crc, packed, size = (int.from_bytes(data[at + n:at + n + 4], "little") for n in (14, 18, 22))
+    name, extra = int.from_bytes(data[at + 26:at + 28], "little"), int.from_bytes(data[at + 28:at + 30], "little")
+    if method != info.compress_type or (flags ^ info.flag_bits) & ZIP_FLAGS_SAME:
+        return None
+    if not flags & 0x08:
+        field, wide = data[at + 30 + name:at + 30 + name + extra], 0xFFFFFFFF
+        while len(field) >= 4:
+            kind, length = int.from_bytes(field[:2], "little"), int.from_bytes(field[2:4], "little")
+            if kind == 1:               # Zip64: the sizes that the header gives as 0xFFFFFFFF, in this order
+                values = field[4:4 + length]
+                if size == wide and len(values) >= 8:
+                    size, values = int.from_bytes(values[:8], "little"), values[8:]
+                if packed == wide and len(values) >= 8:
+                    packed = int.from_bytes(values[:8], "little")
+            field = field[4 + length:]
+        if (crc, packed, size) != (info.CRC, info.compress_size, info.file_size):
+            return None
+    return at + 30 + name + extra
+
+
+def zip_tail(data):
+    """True when the end of these bytes holds an end record of a ZIP that a reader of ZIPs would take, whatever their
+    first bytes: an end record's signature in the last ZIP_SEARCH and 22 bytes whose central directory starts with its
+    signature where the record says, counted from the file's start or back from the record (zipfile and unzip try
+    both), or one with a Zip64 locator before it. A self-extracting program and a picture with a ZIP after its end are
+    ZIPs to unzip, bsdtar and zipfile alike; random bytes that hold the record's four bytes (one picture in some
+    65,000) are not, as no directory starts where such a record says. Any such record counts, not only the last: a
+    fake one after the real one made the hub read none, while unzip read the real one (the attack reader, 28 November
+    2026). Whether the ZIP may be read is zip_layout's."""
+    window = max(0, len(data) - ZIP_SEARCH - 22)
+    at = data.find(b"PK\x05\x06", window)
+    while 0 <= at <= len(data) - 22:
+        size, offset = int.from_bytes(data[at + 12:at + 16], "little"), int.from_bytes(data[at + 16:at + 20], "little")
+        if (at >= 20 and data[at - 20:at - 16] == b"PK\x06\x07") or \
+                b"PK\x01\x02" in (data[offset:offset + 4], data[max(0, at - size):max(0, at - size) + 4]):
+            return True
+        at = data.find(b"PK\x05\x06", at + 1)
+    return False
+
+
+def zip_layout(data):
+    """(its files in the order of their bytes, its comment, the bytes before its first file, each file's name as the
+    bytes of its directory record and of its Unicode path field, by the place of its local header) of the ZIP `data`
+    when it is laid out canonically, so that every reader of ZIPs (zipfile, unzip, bsdtar from a file and from a pipe)
+    reads the same files from the same bytes; else None, a ZIP that the hub cannot read (owner API 1.399). Canonical:
+
+    (a) one end record: the last signature of one in the last ZIP_SEARCH and 22 bytes, whose comment ends at the
+        file's last byte, and no other signature from its directory's start on (a fake record after it or in its
+        comment sent zipfile to one directory and unzip to another). A signature inside a file's bytes, before the
+        directory (a ZIP that zip stores, as it stores each .zip), misleads no reader: each takes the last;
+    (b) a Zip64 locator and record whose record names what the end record's fields do, where they are not full
+        (0xFFFF, 0xFFFFFFFF): else the end record names one directory and the Zip64 record another. zip from stdin
+        writes one with no full field (the flows reader of 28 November 2026);
+    (c) the directory, where the end record says, counted from the file's start, ends where the end record (or the
+        Zip64 record) begins, with no bytes between: zipfile counts the offsets back from the record where they do not
+        fit;
+    (d) the files, each its local header (zip_local_start: the same as the directory's, its name too), its bytes
+        and, when its flags name one, its data descriptor (zip_descriptor), follow each other with no gap and no overlap
+        from the first file to the directory, but for one APK Signing Block right before the directory (zip_apk_block),
+        which each APK signed with scheme v2 or later holds: a local header that no file of the directory holds is a
+        file that bsdtar from a pipe unpacks and zipfile does not list, and two files of the same bytes are read twice;
+    (e) each deflate stream ends exactly at its packed size (zip_entry_bytes): a stream that ended early, with a
+        descriptor and a local header after it in the same bytes, gave bsdtar from a pipe a second file;
+    (f) a stored file with its sizes after its data (bit 3) only when the descriptor at its packed size, with its
+        signature, writes the directory's CRC-32 and sizes (zip_descriptor; a reader of local headers finds a stored
+        file's end by the signature alone) and no descriptor inside it gives the CRC-32 of the bytes before it or its
+        own place as the size (zip_fake_descriptor): a reader of local headers ends such a file at the first descriptor
+        whose CRC-32 or size fits, a fake one inside it. Go's archive/zip with Store, Python's zipfile to a pipe and tar
+        -a for an empty file write such files;
+    (g) bytes before the first file only where the end record's offsets count them (a self-extracting program made
+        so): the third value; a chat app's file with any is not read (zip_pieces), as no honest one has them."""
+    import io
+    import zipfile
+    window = max(0, len(data) - ZIP_SEARCH - 22)
+    end = data.rfind(b"PK\x05\x06", window)
+    if end < 0 or end + 22 > len(data):
+        return None                                                                         # (a)
+    disk, first, here, total = (int.from_bytes(data[end + n:end + n + 2], "little") for n in (4, 6, 8, 10))
+    size, at = int.from_bytes(data[end + 12:end + 16], "little"), int.from_bytes(data[end + 16:end + 20], "little")
+    comment = data[end + 22:]
+    if len(comment) != int.from_bytes(data[end + 20:end + 22], "little") or disk or first or here != total:
+        return None                                                                         # (a), one disk
+    stop, wide = end, total == 0xFFFF or 0xFFFFFFFF in (size, at)
+    if end >= 20 and data[end - 20:end - 16] == b"PK\x06\x07":                             # (b)
+        record = int.from_bytes(data[end - 12:end - 4], "little")
+        if data[record:record + 4] != b"PK\x06\x06" or \
+                record + 12 + int.from_bytes(data[record + 4:record + 12], "little") != end - 20:
+            return None
+        values = [int.from_bytes(data[record + n:record + n + 8], "little") for n in (24, 32, 40, 48)]
+        for short, long, top in ((here, values[0], 0xFFFF), (total, values[1], 0xFFFF), (size, values[2], 0xFFFFFFFF),
+                                 (at, values[3], 0xFFFFFFFF)):
+            if short != top and short != long:
+                return None
+        total, size, at, stop = values[1], values[2], values[3], record
+    elif wide:
+        return None
+    directory = stop - size             # where the directory is, back from the end record, as zipfile reads it
+    if at != directory:
+        return None                                                                         # (c)
+    if directory < 0 or (total and data[directory:directory + 4] != b"PK\x01\x02") or \
+            data.find(b"PK\x05\x06", directory, end) >= 0:
+        return None                                                                         # (a)
+    try:
+        infos = zipfile.ZipFile(io.BytesIO(data)).infolist()        # in the directory's order
+    except Exception:       # noqa: BLE001 -- bytes that start as a ZIP and do not read as one are the file's
+        return None
+    if len(infos) != total:
+        return None
+    names, record = [], directory       # each file's name as its directory record writes it, in the same order
+    for _ in range(total):
+        if data[record:record + 4] != b"PK\x01\x02":
+            return None
+        length, extra, note = (int.from_bytes(data[record + n:record + n + 2], "little") for n in (28, 30, 32))
+        name = data[record + 46:record + 46 + length]
+        field, shown = data[record + 46 + length:record + 46 + length + extra], name
+        while len(field) >= 4:          # a Unicode path (0x7075, Info-ZIP's zip): its version, a CRC-32, then UTF-8
+            kind, size = int.from_bytes(field[:2], "little"), int.from_bytes(field[2:4], "little")
+            if kind == 0x7075 and size > 5:
+                shown += b"\n" + field[9:4 + size]
+            field = field[4 + size:]
+        names.append((name, shown))
+        record += 46 + length + extra + note
+    files = sorted(zip(infos, names), key=lambda pair: pair[0].header_offset)
+    place = files[0][0].header_offset if files else directory
+    for info, (name, _) in files:                                                           # (d), (f)
+        start, local = zip_local_start(data, info), info.header_offset
+        length = int.from_bytes(data[local + 26:local + 28], "little")
+        if local != place or start is None or data[local + 30:local + 30 + length] != name:
+            return None
+        place = start + info.compress_size
+        if info.flag_bits & 0x08:
+            told = zip_descriptor(data, place, info)
+            # a stored one ends only at a signed descriptor: bsdtar from a pipe finds its end by the signature alone,
+            # passes an unsigned one, and stops at a later signature whose CRC-32 fits, in another file's bytes
+            if info.compress_type == zipfile.ZIP_STORED and (told not in (16, 24) or
+                                                             zip_fake_descriptor(data, start, place)):
+                return None                                                                 # (f)
+            place += told or (16 if data[place:place + 4] == b"PK\x07\x08" else 12)
+    if (place != directory and not zip_apk_block(data, place, directory)) or record != stop:
+        return None
+    return [info for info, _ in files], comment, files[0][0].header_offset if files else 0, \
+        {info.header_offset: shown for info, (_, shown) in files}
+
+
+def zip_descriptor(data, at, info):
+    """The length of the data descriptor at `at`, after the bytes of the file `info` whose flags put its sizes after
+    them, when it writes the directory's CRC-32 and sizes: 16 bytes with its signature, 24 with it and sizes of eight
+    bytes (Zip64), 12 and 20 without it; else None."""
+    sizes = (info.CRC, info.compress_size, info.file_size)
+    for length, mark, wide in ((16, True, 4), (24, True, 8), (12, False, 4), (20, False, 8)):
+        if mark and data[at:at + 4] != b"PK\x07\x08":
+            continue
+        at_crc = at + 4 * mark
+        told = (int.from_bytes(data[at_crc:at_crc + 4], "little"),
+                int.from_bytes(data[at_crc + 4:at_crc + 4 + wide], "little"),
+                int.from_bytes(data[at_crc + 4 + wide:at_crc + 4 + 2 * wide], "little"))
+        if at + length <= len(data) and told == sizes:
+            return length
+    return None
+
+
+def zip_fake_descriptor(data, start, stop):
+    """True when the stored bytes from `start` to `stop` hold a data descriptor's signature where a reader of local
+    headers (bsdtar from a pipe) ends a stored file with its sizes after it, and reads what follows as more files (the
+    attack reader of 28 November 2026): one whose CRC-32 is that of the bytes before it (bsdtar 3.7.7 takes that one,
+    whatever sizes it writes), or whose packed size (of four bytes, or of eight) is its own place. The CRC runs on in
+    one pass over the bytes. An inner ZIP's own descriptors write the CRC-32 of its own files, not of what comes before
+    them in the outer file, so a stored ZIP with its sizes after its files still passes."""
+    view, crc, done = memoryview(data), 0, start
+    at = data.find(b"PK\x07\x08", start, stop)
+    while at >= 0:
+        crc, done = zlib.crc32(view[done:at], crc), at
+        if int.from_bytes(data[at + 4:at + 8], "little") == crc or \
+                (at - start) in (int.from_bytes(data[at + 8:at + 12], "little"),
+                                 int.from_bytes(data[at + 8:at + 16], "little")):
+            return True
+        at = data.find(b"PK\x07\x08", at + 1, stop)
+    return False
+
+
+def zip_apk_block(data, start, stop):
+    """True when the bytes from `start` to `stop`, between a ZIP's last file and its directory, are exactly one APK
+    Signing Block, as each APK signed with scheme v2 or later holds: its size, its pairs (a length, then an id and a
+    value of that length), its size again, then "APK Sig Block 42", and no local header's signature inside it."""
+    size = stop - start
+    if size < 32 or data[stop - 16:stop] != b"APK Sig Block 42" or data.find(ZIP_HEAD, start, stop) >= 0:
+        return False
+    told = int.from_bytes(data[start:start + 8], "little")
+    if told != size - 8 or int.from_bytes(data[stop - 24:stop - 16], "little") != told:
+        return False
+    at = start + 8
+    while at < stop - 24:
+        length = int.from_bytes(data[at:at + 8], "little")
+        if length < 4:
+            return False
+        at += 8 + length
+    return at == stop - 24
+
+
+def zip_pieces(data, taken=False, budget=None, levels=None, own=True):
+    """(text, zero) of a ZIP, for the search (inbound_pieces): first the ZIP's own bytes (bytes_pieces), as before,
+    which hold its names, its stored files and its comments and cost little for packed ones; then, from the smallest to
+    the largest, each file of its central directory: its name (a text that an agent's unzip shows, of any path, ../
+    too: nothing is written anywhere, and its bytes too where they are no ASCII, which zipfile reads as cp437 with no
+    UTF-8 flag), its comment, and the texts of its bytes as a bare file of the same bytes gives them (inbound_reader by
+    their own first bytes: UTF-8, UTF-16 or UTF-32 with its byte order mark and Windows-1252 text, a binary's runs of
+    printable ASCII, a picture's text, a PDF). A Word, Excel or PowerPoint file is a ZIP too: its XML parts give the
+    words between their tags (ooxml_texts), and each other file of it is read as any file of a ZIP is (an .env beside
+    the parts that a name says are Word's was never unpacked before). No CRC-32 is checked: unzip writes a file with a
+    wrong one.
+
+    Levels (levels: what is left of them, None for the outermost ZIP of a file): a ZIP in a ZIP is read as its own
+    packed bytes, and the file counts as costly (TooCostly, ZIP_IN_ZIP), since no level of ZIPs that the hub opens is
+    the last one that an agent opens. But a ZIP of exactly one file (folders and Finder's __MACOSX/ left out) counts as
+    level zero, once in a file: its file is read as a bare file of the same bytes is, so a ZIP in it has its own files
+    read one level deep. That is the ZIP that each app of the owner's puts a file in, and an .odt, an .epub or a .jar in
+    it would else be read as packed bytes only. A crafted ZIP of one file gains one more level and nothing more: the ZIP
+    in it is read with the same caps and the same budget, and a ZIP in that one is costly. An Office package uses no
+    level, up to ZIP_OFFICE_DEPTH of them, one in another. Costly too: a ZIP whose layout is not canonical (zip_layout:
+    one that two readers of ZIPs would read otherwise, a chat app's file with bytes before its first file among them), a
+    file that the hub cannot read (encrypted, packed in a way other than stored or deflate, a broken stream), and more
+    than ZIP_ENTRIES_READ files. A chat app's file is refused at the first of them, never searched in part, as every
+    chat app's file whose search costs more; the owner's own upload from his apps (taken) is read on to its end, and
+    taken: past a bound, what is left of it is read only as the packed bytes of the ZIP, read first.
+
+    The bounds, so that no ZIP bomb holds the hub (budget, FileBudget: one for the file, which every reader in it
+    shares): at most ZIP_ENTRIES_READ files, counted before zipfile opens it; each file's packed bytes once (a canonical
+    layout has no two files of the same bytes); each file unpacked to at most ATTACH_MAX, an Office package's XML part
+    to CHAT_FILE_UNPACK, and all of them to CHAT_FILE_UNPACK, counted by the larger of the stated and the real size of
+    each (ReaderBound, 413 past either). A person's file stops at a stated size past a bound before a byte of the file
+    is unpacked; of the owner's, each file is searched up to the bound (his apps put a file in their ZIP only when it is
+    at most ATTACH_MAX, so a larger one is a ZIP of his own). A file is unpacked from the ZIP's own bytes with a hard
+    cap of the bytes that the stream gives (zip_entry_bytes), never to the size that its directory states, so one that
+    states 1 KB and unpacks to 1 GB holds the hub ATTACH_MAX and one byte. The texts count against CHAT_FILE_READS and
+    CHAT_FILE_HASHES as every text of the file (inbound_texts_searched). own: False for a ZIP after other bytes, which
+    their reader read whole."""
+    import zipfile
+    budget = budget or FileBudget()
+    large = f"a file in the ZIP is larger than {ATTACH_MAX >> 20} MiB unpacked"
+    packs = f"the ZIP unpacks to more than {CHAT_FILE_UNPACK >> 20} MB, more than the hub's check for saved keys reads"
+    unread, infos, comment, names = None, [], b"", {}
+
+    def costly(e):
+        """A person's file stops at its first part past the search; the owner's is read on, and costly at its end."""
+        if not taken:
+            raise e
+        return unread or e
+    if own:
+        yield from bytes_pieces(data)
+    if zip_entries(data) > ZIP_ENTRIES_READ:
+        unread = costly(TooCostly(422, ZIP_MANY))
+    else:
+        layout = zip_layout(data)
+        if layout is None or (layout[2] and not taken):     # (g): bytes before its first file, in a chat app's file
+            unread = costly(TooCostly(422, ZIP_UNREAD))
+        else:
+            infos, comment, names = layout[0], layout[1], layout[3]
+    listed = {i.filename for i in infos}
+    office = "[Content_Types].xml" in listed and any(part in listed for part in OOXML_MAIN.values())
+    files = [i for i in infos if not i.is_dir() and not i.filename.startswith("__MACOSX/")]
+    deeper, offices = (1 if len(files) == 1 and not office else 0, ZIP_OFFICE_DEPTH) if levels is None else levels
+    if levels is not None and not (offices if office else deeper):
+        unread, infos = costly(TooCostly(422, ZIP_IN_ZIP)), []      # a level too deep: its packed bytes, read above
+    if levels is not None:          # this ZIP is one level, or one Office package, of those that were left
+        deeper, offices = (deeper, offices - 1) if office else (deeper - 1, offices)
+    if comment and not comment.isascii():
+        yield from bytes_pieces(comment)
+    left = budget.entries
+    for info in sorted(infos, key=lambda i: (i.file_size, i.header_offset)):
+        yield info.filename, False
+        # its name's own bytes, which zipfile reads as cp437 with no UTF-8 flag (unzip shows UTF-8), or takes from a
+        # Unicode path field (0x7075) that Info-ZIP's zip writes: an encode of that name to cp437 raised, a 500
+        for text in (names.get(info.header_offset, b""), info.comment):
+            if text and not text.isascii():
+                yield from bytes_pieces(text)
+        if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED) or info.flag_bits & ZIP_FLAGS_UNREAD:
+            unread = costly(TooCostly(422, ZIP_SEALED))
+            continue
+        xml = office and info.filename.lower().endswith((".xml", ".rels", ".vml"))
+        cap = CHAT_FILE_UNPACK if xml else ATTACH_MAX
+        most = min(cap, left[0])
+        if not most:
+            unread = costly(ReaderBound(413, packs))
+            break
+        if info.file_size > most:
+            unread = costly(ReaderBound(413, large if info.file_size > cap and not xml else packs))
+        raw = zip_entry_bytes(data, info, most)
+        if raw is None:
+            unread = costly(TooCostly(422, ZIP_UNREAD))
+            continue
+        if len(raw) > most:
+            unread = costly(ReaderBound(413, large if most == cap and not xml else packs))
+            raw = raw[:most]
+        left[0] -= max(len(raw), min(info.file_size, most))
+        try:
+            if xml:
+                for piece in space_pieces(raw.translate(OOXML_SPACES)):
+                    yield html.unescape(piece.decode("utf-8", "replace")), False
+            if not xml or not raw.lstrip(b"\xef\xbb\xbf \t\r\n").startswith(b"<"):     # a part that is no XML
+                yield from entry_pieces(raw, taken, budget, (deeper, offices))
+        except TooCostly as e:          # a bound of the file's own reader, or of a ZIP in it: the owner's is read on
+            unread = costly(e)
+        del raw
+    if unread:
+        raise unread
+
+
+def entry_pieces(raw, taken, budget, levels):
+    """(text, zero) of the bytes of one file of a ZIP (zip_pieces), as a bare file of the same bytes gives them: a ZIP
+    in it by zip_pieces with what is left of the levels; any other bytes by their reader (inbound_reader), and a ZIP
+    after them as one."""
+    if raw.startswith(ZIP_HEAD):
+        yield from zip_pieces(raw, taken, budget, levels)
+        return
+    texts, rest = inbound_reader(raw, budget)
+    yield from reader_pieces(raw, texts, rest, taken)
+    if zip_tail(raw):
+        yield from zip_pieces(raw, taken, budget, levels, own=False)
+
+
+def zip_entry_bytes(data, info, most):
+    """The bytes of one stored or deflate file of a ZIP (zip_pieces), unpacked from the ZIP's own bytes after its local
+    header, as unzip writes them: at most `most` and one byte, whatever its directory states, so that more than `most`
+    is told by the length. None for a file that another reader may read otherwise: no local header there or one that
+    says otherwise (zip_local_start), a stored file whose packed and unpacked sizes differ, a broken deflate stream, or
+    one that does not end exactly at its packed size (zip_layout (e)). The CRC-32 is not checked: unzip writes a file
+    with a wrong one, and the search reads what it writes."""
+    import zipfile
+    start = zip_local_start(data, info)
+    if start is None:
+        return None
+    packed = memoryview(data)[start:start + info.compress_size]
+    if info.compress_type == zipfile.ZIP_STORED:
+        return bytes(packed[:most + 1]) if len(packed) == info.compress_size == info.file_size else None
+    if not info.compress_size and not info.file_size:
+        return b""                  # a deflate file of no packed bytes that states none: empty, as zipfile reads it
+    unpack = zlib.decompressobj(-15)
+    try:
+        raw = unpack.decompress(packed, most + 1)
+    except zlib.error:
+        return None
+    return raw if (unpack.eof and not unpack.unused_data) or len(raw) > most else None
 
 
 def utf8_bytes(data):
@@ -41935,9 +42583,11 @@ def attachment_disk_name(sha256, mime):
 
 
 def attachment_check(data, mime):
-    """The bytes are of the type that the request names, and no registered login is inside them. An empty file is
-    "the file is empty" whatever its type (owner API 1.361: before, an empty file of a type that the hub does not
-    check was "this type cannot be attached")."""
+    """The bytes are of the type that the request names, and a text holds no registered login. Every other type's
+    texts, a ZIP's files included, are searched for one after this check: the owner's own upload by owner_file_checked,
+    a chat app's file by inbound_bytes_checked (chat_file_in_check). An empty file is "the file is empty" whatever its
+    type (owner API 1.361: before, an empty file of a type that the hub does not check was "this type cannot be
+    attached")."""
     if not data:
         raise Refusal(400, "the file is empty")
     if mime not in ATTACH_TYPES and mime not in ATTACH_OFFICE:
@@ -42512,8 +43162,9 @@ def zip_file_shape(f):
 
 def office_package(data, mime):
     """True when these bytes are a package of this Office type: a ZIP that holds its content types and its type's main
-    part (OOXML_MAIN), the first check of an agent's Office file (ooxml_texts). Nothing inside is unpacked: the owner's
-    own file goes to his agents, who open it with their own tools, as a ZIP of his does."""
+    part (OOXML_MAIN), the first check of an agent's Office file (ooxml_texts). Nothing inside is unpacked here: the
+    type is told by the names alone, and the search for logins of the owner's own file reads its parts
+    (owner_file_checked), as it reads the entries of a ZIP of his."""
     import io
     import zipfile
     if zip_entries(data) > 5000:             # each entry of the central directory: zipfile would read all of them
@@ -42663,12 +43314,17 @@ def space_pieces(data, size=None):
         at = end
 
 
-def inflate_pieces(data, size=None):
+def inflate_pieces(data, size=None, budget=None):
     """What a FlateDecode stream inflates to, in pieces that end after a space or a line break, read a piece at a time:
     a stream of many megabytes is never held whole. A break in the middle ends it there, and so does the end of its zlib
     data: a PDF's stream keeps the line break before its endstream, and zlib gives that byte back as an unconsumed tail
     at every call after the end, so a stream of more than one piece never ended (until 16 November 2026, with
-    CHAT_FILE_CHECKS held for every later file)."""
+    CHAT_FILE_CHECKS held for every later file). A piece with no space or line break ends past CHAT_FILE_STRETCH
+    bytes, a stretch longer than the search reads (it refuses one, or takes the owner's own file), after its last byte
+    that is no printable ASCII, as printable_pieces cuts, so that no login of ASCII lies across two pieces (a cut at
+    the block's end split a login after 13 MiB of 0xFF in two runs of 10, the attack reader): until owner API
+    1.399 such a stream was held whole and copied at each step, 32 MiB of "A" in 1.24 s with twice that in memory, and
+    a PNG of 25 MiB unpacked to many GiB. budget: the file's FileBudget, which each step's bytes count against."""
     size, inflate, rest, tail = size or CHAT_FILE_CHUNK, zlib.decompressobj(), data, b""
     while True:
         try:
@@ -42677,13 +43333,19 @@ def inflate_pieces(data, size=None):
             out, rest = b"", b""
         else:
             rest = b"" if inflate.eof else inflate.unconsumed_tail
+        if budget is not None:
+            budget.take(len(out))
         block = tail + out
         if not rest and not out:
             if block:
                 yield block
             return
         cut = max(block.rfind(bytes([b])) for b in SPACES)
-        if cut < 0:
+        if cut < 0 and len(block) > CHAT_FILE_STRETCH:
+            cut = block.translate(BYTES_PRINTABLE).rfind(b" ")     # after its last byte that is no printable ASCII
+            yield block if cut < 0 else block[:cut + 1]
+            tail = b"" if cut < 0 else block[cut + 1:]
+        elif cut < 0:
             tail = block
         else:
             yield block[:cut + 1]
@@ -42763,7 +43425,7 @@ def pdf_stream_spans(data):
         at = end
 
 
-def pdf_texts(data, inbound=False):
+def pdf_texts(data, inbound=False, budget=None):
     """The texts of a PDF that the search reads: its syntax outside the streams (the dictionaries, the strings and the
     metadata), each stream whose bytes are text, inflated when it inflates and decoded from ASCII85 or hex first
     when it is written so (reportlab writes [/ASCII85Decode /FlateDecode]), where a stream's first 64 KB decide; and
@@ -42776,8 +43438,8 @@ def pdf_texts(data, inbound=False):
     same texts, with no refusal of its kind, and those of its syntax and its streams as bytes without their hex
     strings (pdf_inbound_bytes), for the search to read as bytes (bytes_pieces). An object stream that cannot be read
     as text is passed over, and of an encrypted PDF only the syntax and the streams that read as text are read, not
-    the pages. CHAT_FILE_UNPACK and the limits of pdf_drawn_texts stay refusals: they keep the hub's own time and
-    memory."""
+    the pages. CHAT_FILE_UNPACK and the limits of pdf_drawn_texts stop the reader (ReaderBound): they keep the hub's
+    own time and memory, and refuse a person's file; the owner's own is taken, searched up to them."""
     shown = pdf_glyph_codes_out if inbound else (lambda piece: piece.decode("latin-1"))
     outside, risky, left, at = [], False, CHAT_FILE_UNPACK, 0
     for start, begin, end in pdf_stream_spans(data):
@@ -42795,7 +43457,7 @@ def pdf_texts(data, inbound=False):
         source = raw if source is None else source
         head = inflated_head(source)
         if head is not None and (objects or text_like(head)):
-            pieces = inflate_pieces(source)
+            pieces = inflate_pieces(source, budget=budget)
         elif head is None and (objects or text_like(source[:4096])):
             if objects and not text_like(source[:4096]):
                 if inbound:
@@ -42807,7 +43469,7 @@ def pdf_texts(data, inbound=False):
         for piece in pieces:
             left -= len(piece)
             if left < 0:
-                raise Refusal(413, f"the PDF packs more than {CHAT_FILE_UNPACK >> 20} MB")
+                raise ReaderBound(413, f"the PDF packs more than {CHAT_FILE_UNPACK >> 20} MB")
             risky = risky or (objects and bool(PDF_RISKS.search(piece)))
             yield shown(piece)
     outside.append(data[at:])
@@ -42820,7 +43482,7 @@ def pdf_texts(data, inbound=False):
     for piece in () if inbound else space_pieces(syntax):     # a person's PDF: its bytes are read (inbound_reader)
         yield shown(piece)
     if not encrypted:                               # the pages of an encrypted PDF draw what only its password reads
-        yield from pdf_drawn_texts(data)
+        yield from pdf_drawn_texts(data, budget)
 
 
 PDF_HEX_STRING = re.compile(rb"<[0-9A-Fa-f \t\r\n\x0c\x00]*>")
@@ -43009,7 +43671,7 @@ def pdf_take(budget, size):
     may still take of CHAT_FILE_UNPACK."""
     budget[0] -= size
     if budget[0] < 0:
-        raise Refusal(413, f"the PDF packs more than {CHAT_FILE_UNPACK >> 20} MB")
+        raise ReaderBound(413, f"the PDF packs more than {CHAT_FILE_UNPACK >> 20} MB")
 
 
 def pdf_kept(glyphs, count):
@@ -43017,7 +43679,7 @@ def pdf_kept(glyphs, count):
     entries that it may still keep, of fonts' maps and of the letters of codes that it has read."""
     glyphs[0] -= count
     if glyphs[0] < 0:
-        raise Refusal(413, "the fonts of the PDF map more codes than the hub's check reads: send a smaller file")
+        raise ReaderBound(413, "the fonts of the PDF map more codes than the hub's check reads: send a smaller file")
 
 
 def pdf_steps(work, count):
@@ -43025,7 +43687,7 @@ def pdf_steps(work, count):
     take of CHAT_FILE_WORK; past them the PDF is refused, never read in part."""
     work[0] -= count
     if work[0] < 0:
-        raise Refusal(413, PDF_TOO_MUCH)
+        raise ReaderBound(413, PDF_TOO_MUCH)
 
 
 def pdf_literal(data, at, work):
@@ -43035,7 +43697,7 @@ def pdf_literal(data, at, work):
     for m in PDF_LITERAL_PART.finditer(data, at):
         work[0] -= 1
         if work[0] < 0:
-            raise Refusal(413, PDF_TOO_MUCH)
+            raise ReaderBound(413, PDF_TOO_MUCH)
         part = m.group()
         if part == b"(":
             depth += 1
@@ -43085,7 +43747,7 @@ def pdf_value(data, start, stop, work):
             break
         work[0] -= 1
         if work[0] < 0:
-            raise Refusal(413, PDF_TOO_MUCH)
+            raise ReaderBound(413, PDF_TOO_MUCH)
         pos, kind = m.end(), m.lastgroup
         token = m.group(kind)
         if kind == "numop":                         # numbers, then a keyword: 12 0 R, or a number before endobj
@@ -43146,7 +43808,7 @@ def pdf_cmap(text, glyphs, work):
     for m in PDF_CMAP_TOKEN.finditer(text):
         work[0] -= 1
         if work[0] < 0:
-            raise Refusal(413, PDF_TOO_MUCH)
+            raise ReaderBound(413, PDF_TOO_MUCH)
         digits, opened, closed, name, word = m.groups()
         if word is not None:
             if word in (b"begincodespacerange", b"beginbfchar", b"beginbfrange"):
@@ -43267,7 +43929,7 @@ def pdf_joined(blocks, budget):
         if not block.isascii():
             kind = max(kind, pdf_kind(block))
         if kind * size > budget[0]:
-            raise Refusal(413, f"the PDF packs more than {CHAT_FILE_UNPACK >> 20} MB")
+            raise ReaderBound(413, f"the PDF packs more than {CHAT_FILE_UNPACK >> 20} MB")
     return "".join(made)
 
 
@@ -43508,7 +44170,7 @@ class PdfFile:
 
     def count(self):
         if len(self.where) > CHAT_FILE_OBJECTS:
-            raise Refusal(413, "the PDF holds more objects than the hub's check reads: send a smaller file")
+            raise ReaderBound(413, "the PDF holds more objects than the hub's check reads: send a smaller file")
 
     def unpack(self, num):
         """Take in the objects of the object stream `num`, unless the file has a later object of the same number."""
@@ -43692,7 +44354,7 @@ class PdfFile:
                 break
             work[0] -= 1                            # a step for each token (CHAT_FILE_WORK)
             if work[0] < 0:
-                raise Refusal(413, PDF_TOO_MUCH)
+                raise ReaderBound(413, PDF_TOO_MUCH)
             pos, group = m.end(), m.lastindex      # the groups of PDF_TOKEN
             if group == 1:
                 if m.group(2) not in PDF_TEXT_OPS:
@@ -43815,7 +44477,7 @@ def pdf_trim(stack, nested, outer):
     if not nested:
         del stack[:-64]
     elif len(stack) + outer > PDF_ARRAY_MOST:
-        raise Refusal(413, PDF_TOO_MUCH)
+        raise ReaderBound(413, PDF_TOO_MUCH)
 
 
 def pdf_numbers(items, count):
@@ -43839,7 +44501,7 @@ def pdf_inflate(raw, budget):
         inflate = zlib.decompressobj(-15)
     else:
         if len(whole) >= left or inflate.unconsumed_tail:
-            raise Refusal(413, f"the PDF packs more than {CHAT_FILE_UNPACK >> 20} MB")
+            raise ReaderBound(413, f"the PDF packs more than {CHAT_FILE_UNPACK >> 20} MB")
         return whole
     for at in range(2, len(raw), 1024):
         try:
@@ -43849,17 +44511,27 @@ def pdf_inflate(raw, budget):
         out.append(block)
         left -= len(block)
         if left <= 0 or inflate.unconsumed_tail:
-            raise Refusal(413, f"the PDF packs more than {CHAT_FILE_UNPACK >> 20} MB")
+            raise ReaderBound(413, f"the PDF packs more than {CHAT_FILE_UNPACK >> 20} MB")
         if inflate.eof:
             break
     return b"".join(out)
 
 
-def pdf_drawn_texts(data):
+def pdf_drawn_texts(data, budget=None):
     """The text that the pages of a PDF draw (PdfFile.words), in pieces for the search, with limits of its own:
     CHAT_FILE_UNPACK of bytes that it unpacks and of the bytes of the letters that it writes (PdfWords.add),
-    CHAT_FILE_GLYPHS of entries of fonts' maps, CHAT_FILE_OBJECTS of objects and CHAT_FILE_WORK of steps."""
-    yield from PdfFile(data, [CHAT_FILE_UNPACK], [CHAT_FILE_GLYPHS], [CHAT_FILE_WORK]).words()
+    CHAT_FILE_GLYPHS of entries of fonts' maps, CHAT_FILE_OBJECTS of objects and CHAT_FILE_WORK of steps. budget: the
+    file's FileBudget (a PDF in a ZIP), whose steps it takes, and whose unpacked bytes it counts what it unpacks
+    against, at most what is left of them."""
+    if budget is None:
+        yield from PdfFile(data, [CHAT_FILE_UNPACK], [CHAT_FILE_GLYPHS], [CHAT_FILE_WORK]).words()
+        return
+    own = [min(CHAT_FILE_UNPACK, budget.unpack[0])]
+    first = own[0]
+    try:
+        yield from PdfFile(data, own, [CHAT_FILE_GLYPHS], budget.work).words()
+    finally:
+        budget.unpack[0] -= first - max(own[0], 0)
 
 
 # What an Office file must not hold: code that runs. A macro (its parts and its content types), an ActiveX control,
@@ -43911,10 +44583,9 @@ def ooxml_part(data, info, kind):
     part of 139 bytes packs to 229), and a limit on the packed size refused real parts. A part that does not unpack (no
     local header, a broken stream, a wrong CRC-32) raises zipfile.BadZipFile."""
     import zipfile
-    at = info.header_offset
-    if not 0 <= at <= len(data) - 30 or data[at:at + 4] != b"PK\x03\x04":
-        raise zipfile.BadZipFile(f"no local header for {info.filename!r}")
-    start = at + 30 + int.from_bytes(data[at + 26:at + 28], "little") + int.from_bytes(data[at + 28:at + 30], "little")
+    start = zip_local_start(data, info)
+    if start is None:               # no local header there, or one that says otherwise than the central directory
+        raise zipfile.BadZipFile(f"no local header for {info.filename!r} that the central directory names")
     packed = memoryview(data)[start:start + info.compress_size]
     # stored bytes, or a deflate part of no packed bytes that states none: empty, as zipfile reads it
     if info.compress_type == zipfile.ZIP_STORED or not info.compress_size and not info.file_size:
@@ -43932,15 +44603,12 @@ def ooxml_part(data, info, kind):
     return raw
 
 
-def ooxml_texts(data, mime, kind, inbound=False):
-    """The XML parts of an Office file, for the search, after its checks (the OOXML rules above). A part's markup
-    goes (< and > are never inside a value) and its entities are read as the characters that they write (&amp; is
-    &), so the search reads the values that the person sees.
-
-    inbound: a person's Office file from a chat app (inbound_reader), which the hub keeps as data and never opens or
-    runs: the same parts, with none of the OOXML rules above, so a file with a macro or a DDE field still comes, and a
-    part that does not unpack is passed over. The binary parts (a macro's project, an embedded object) are not read,
-    as in every Office file. CHAT_FILE_UNPACK stays a refusal."""
+def ooxml_texts(data, mime, kind):
+    """The XML parts of an agent's Office file, for the search, after its checks (the OOXML rules above). A part's
+    markup goes (< and > are never inside a value) and its entities are read as the characters that they write (&amp;
+    is &), so the search reads the values that the person sees. A person's Office file from a chat app, and the
+    owner's own, is read as the ZIP that it is, each of its files, its XML parts in these same words (zip_pieces);
+    until owner API 1.399 it was read here, and only its XML parts, so an .env beside them was never unpacked."""
     import io
     import zipfile
     if zip_entries(data) > 5000:            # before the open, as office_package: an agent's file has none before it
@@ -43954,7 +44622,7 @@ def ooxml_texts(data, mime, kind, inbound=False):
         raise Refusal(415, f"these bytes are not a {kind}")
     code = Refusal(415, f"a {kind} with a macro, an ActiveX control, an OLE object, a template from another computer "
                         f"or a DDE field cannot go to a chat")
-    if not inbound and any("vbaproject" in n.lower() or "/activex/" in "/" + n.lower() for n in names):
+    if any("vbaproject" in n.lower() or "/activex/" in "/" + n.lower() for n in names):
         raise code
     left, room = CHAT_FILE_UNPACK, len(data)
     for info in package.infolist():
@@ -43965,7 +44633,7 @@ def ooxml_texts(data, mime, kind, inbound=False):
             # Python's zipfile gives its unpacker a limit only for deflate: a part of bzip2 or LZMA is unpacked whole at
             # its first read, and a few kilobytes of it held gigabytes, past CHAT_FILE_UNPACK (a review of 22 November
             # 2026: 308 bytes, 192 MiB of zeros, 195 MiB more memory). An Office app packs its parts in neither way,
-            # so such a part is a file that is not of the kind, for a person's file and an agent's alike. An encrypted
+            # so such a part is a file that is not of the kind. An encrypted
             # part is one too: ooxml_part, which does not call zipfile's open, would read its bytes as plain deflate.
             raise Refusal(415, f"these bytes are not a {kind}")
         # The budget counts each part's size as the directory states it, before the part is unpacked, and the part is
@@ -43977,27 +44645,21 @@ def ooxml_texts(data, mime, kind, inbound=False):
             raise Refusal(415, f"these bytes are not a {kind}")
         left -= info.file_size
         if left < 0:
-            raise Refusal(413, f"the {kind} packs more than {CHAT_FILE_UNPACK >> 20} MB of text")
+            raise ReaderBound(413, f"the {kind} packs more than {CHAT_FILE_UNPACK >> 20} MB of text")
         # Each part's packed bytes lie in the file once: 5,000 entries that name the same 25 MB of empty deflate blocks
         # would make the hub read those bytes 5,000 times (zipfile's own test of entries that overlap is in its open,
         # which ooxml_part does not call).
         room -= info.compress_size
         if room < 0:
             raise Refusal(415, f"these bytes are not a {kind}")
-        try:
-            raw = ooxml_part(data, info, kind)
-        except zipfile.BadZipFile:  # a part that does not unpack: the bytes' fault, never the hub's
-            if not inbound:
-                raise
-            continue            # a person's file: its other parts are read (a wrong CRC of one part hid the next)
-        if not inbound:                             # the OOXML rules, for an agent's own file
-            if name == "[content_types].xml" and OOXML_RISKY_TYPES.search(raw):
+        raw = ooxml_part(data, info, kind)          # a part that does not unpack: BadZipFile, the bytes' fault
+        if name == "[content_types].xml" and OOXML_RISKY_TYPES.search(raw):
+            raise code
+        for tag in ooxml_relations(raw):
+            if OOXML_RISKY_RELATION.search(tag) or (OOXML_TEMPLATE.search(tag) and OOXML_REMOTE.search(tag)):
                 raise code
-            for tag in ooxml_relations(raw):
-                if OOXML_RISKY_RELATION.search(tag) or (OOXML_TEMPLATE.search(tag) and OOXML_REMOTE.search(tag)):
-                    raise code
-            if b"<ddeLink" in raw or OOXML_DDE.search(ooxml_fields(raw)):
-                raise code
+        if b"<ddeLink" in raw or OOXML_DDE.search(ooxml_fields(raw)):
+            raise code
         for piece in space_pieces(raw.translate(OOXML_SPACES)):
             yield html.unescape(piece.decode("utf-8", "replace"))
 
@@ -44023,7 +44685,7 @@ def text_like(data):
     return bool(sample) and sum(32 <= b < 127 or b in (9, 10, 13) for b in sample) >= 0.85 * len(sample)
 
 
-def png_texts(data, inbound=False):
+def png_texts(data, inbound=False, budget=None):
     """The text chunks of a PNG (tEXt, zTXt, iTXt and eXIf): what a picture can carry besides its pixels. A chunk that
     does not parse is read as it stands. inbound (a person's PNG, inbound_reader): their bytes, with a keyword apart
     from its text and without a zTXt's packed bytes, and between them, in order, every byte that they do not hold (the
@@ -44058,10 +44720,10 @@ def png_texts(data, inbound=False):
         for piece in space_pieces(body):
             yield piece if inbound else piece.decode("latin-1")
         if packed is not None:
-            for piece in inflate_pieces(packed):
+            for piece in inflate_pieces(packed, budget=budget):
                 left -= len(piece)
                 if left < 0:
-                    raise Refusal(413, f"the PNG picture packs more than {CHAT_FILE_UNPACK >> 20} MB of text")
+                    raise ReaderBound(413, f"the PNG picture packs more than {CHAT_FILE_UNPACK >> 20} MB of text")
                 yield piece if inbound else piece.decode("latin-1")
     if inbound:
         yield data[last:]
@@ -52075,13 +52737,22 @@ def skill_gift_pieces(files):
     """The texts that the search for registered logins reads in a given skill (inbound_texts_searched), in this order:
     its paths, its SKILL.md, its other UTF-8 files from the smallest to the largest, then its other files from the
     smallest to the largest. Each file's texts are those of the owner's own upload (inbound_pieces: a text file, a
-    picture's text chunks, a PDF's words, an Office file's parts, and any other bytes as bytes). The order is what the
-    search reads first: its bound ends it for the whole skill (skill_gift_logins)."""
+    picture's text chunks, a PDF's words, an Office file's parts, a ZIP's entries, and any other bytes as bytes). The
+    order is what the search reads first: its bound ends it for the whole skill (skill_gift_logins). A file at a
+    reader's bound (ReaderBound) or with a part that the search cannot read (a ZIP inside a ZIP, an encrypted entry:
+    zip_pieces) ends no search: the other files are read, and the skill is costly at the end. All of them take from
+    one FileBudget, as the files of one ZIP do."""
     def text_first(path):
         return (path != "SKILL.md", not utf8_bytes(files[path]), len(files[path]), path)
     yield "\n".join(sorted(files)), False
+    unread, budget = None, FileBudget()
     for path in sorted(files, key=text_first):
-        yield from inbound_pieces(files[path])
+        try:
+            yield from inbound_pieces(files[path], taken=True, budget=budget)
+        except TooCostly as e:          # raised by the file's own reader after its other texts, never by the search
+            unread = unread or e
+    if unread:
+        raise unread
 
 
 def skill_gift_logins(files):
@@ -52093,7 +52764,8 @@ def skill_gift_logins(files):
     owner's own upload is. So the texts come in skill_gift_pieces' order, the paths and the text files first. Unlike the
     upload, the search is never skipped: it waits at most SKILL_GIFT_WAIT seconds for another file's check, and then
     refuses, because a given skill goes onto the configuration ref, which every machine clones, and the upload's own
-    check read the ZIP's packed bytes only. Not under LOCK: the search takes seconds."""
+    check of the ZIP's entries may have been skipped or stopped at its bounds (owner_file_checked). Not under LOCK: the
+    search takes seconds."""
     if not secret_key():
         return
     if not CHAT_FILE_CHECKS.acquire(timeout=SKILL_GIFT_WAIT):
@@ -61212,7 +61884,7 @@ TOOLS = [
                          "record does not name it (a role in a cloud account, a database login, a new agent). The hub "
                          "refuses it when an agent holds it or you can grant it, unless no holder can use it now (a "
                          "Google account that its tools refuse, an MCP server whose access ended). With needs_agent: "
-                         "repositories separated by commas, or one gmail:, drive: or tool:."},
+                         "repositories separated by commas, or one gmail:, drive:, tool: or secret:."},
         "needs_agent": {"type": "string", "description": "With reason access: the agent that needs it, by its name or "
                         "its role: an active worker or lead. The card then carries the grant: its first option is "
                         "Give <role> <needs_level>, which gives that level at the owner's press on their Mac or a "
@@ -69186,9 +69858,18 @@ class Refusal(ArtifactError):
 
 
 class TooCostly(Refusal):
-    """The 422 of a file whose search for registered logins would cost more than its bounds (CHAT_FILE_TOO_MUCH): a
-    person's file is refused whole, never searched in part (inbound_texts_searched); the owner's own file is taken
-    (owner_file_checked)."""
+    """A file whose search for registered logins would cost more than its bounds (422, CHAT_FILE_TOO_MUCH), or that
+    holds a part that the search cannot read (422, zip_pieces), or whose reader meets its own bound (413, ReaderBound):
+    a chat app's file, the owner's own through a chat app too, is refused whole, never searched in part
+    (inbound_texts_searched); the owner's own upload from his apps is taken (owner_file_checked)."""
+
+
+class ReaderBound(TooCostly):
+    """The 413 of a reader's bound of a file's bytes: CHAT_FILE_UNPACK of what a PDF, an Office file, a PNG or a ZIP
+    unpacks, ATTACH_MAX of a file in a ZIP, and the limits of a PDF's drawn text (pdf_drawn_texts). The reader stops
+    there, so the hub's memory and time stay bounded. A person's file and an agent's are refused, as before; the owner's
+    own file is taken, searched up to the bound, as one whose search costs more (owner_file_checked): until owner API
+    1.399 his 10 MB spreadsheet with 100 MB of sheets was refused, with nothing that he could do."""
 
 
 class Conflict(Refusal):
@@ -78102,12 +78783,13 @@ def save_secrets(body):
     return dict(result, revision=commit, sha256=hashlib.sha256(data).hexdigest(), changed=True)
 
 
-def save_grant(body, by="owner"):
+def save_grant(body, by="owner", card=None):
     """One agent's grant of one secret (owner feature secrets): use, read (an API key only) or None, which removes it.
     It changes one entry of the current team.json, so it needs no base: two clicks on two chips never undo each other.
     A grant to a worker or lead without credential access also gives it broker access, when its machine's vault is
     ready (the rules of save_vault); else the grant waits for that, and the receipt says why. by: who the hub names in
-    the commit and logs it under, the owner or the manager (grant_access)."""
+    the commit and logs it under, the owner or the manager (grant_access). card: the Needs-you item whose Give this
+    is (need_give_key), which the commit names."""
     rev = kit_revision(fresh=True)
     team, current, _ = team_view(rev)
     ref, agent, grant = body["login"], body["agent"], body["grant"]
@@ -78152,7 +78834,8 @@ def save_grant(body, by="owner"):
     data = (json.dumps(team, indent=2) + "\n").encode()
     done = {"use": f"gave {entry['title']} to {agent}", "read": f"let {agent} read {entry['title']}",
             None: f"took {entry['title']} back from {agent}"}[grant]
-    commit = commit_kit_file("team.json", data, by.capitalize() + " " + done)
+    commit = commit_kit_file("team.json", data, by.capitalize() + " " + done + (f" with Give on N-{card}" if card else
+                                                                                   ""))
     apply_team(team)
     # A worker's or lead's helper starts sessions with the variables of its read grants, and needs its new broker access.
     updates = [agent] if a.get("role") in ("worker", "lead") and (
@@ -89953,14 +90636,18 @@ def phone_submit(data, client, need_id=None, address=None, connection=None, sess
         # what the App reaches, for the press's check of its repositories (need_give_gone), before LOCK
         if (need_give_view(q1("SELECT * FROM needs WHERE id=?", (need_id,))) or {}).get("repos"):
             github_reach(GITHUB_REACH_WAIT)     # no list: the sweep closes a card whose repository was deleted since
-        GIVE_TURN.on = True
+        # a key's Give: the central vault's status of this press, read before LOCK, as each read of it is
+        # (need_give_key); a connected app's press gives nothing (TEAM_PRESS_WHERE), so it reads none
+        vault = central_read() if connection is None and not (address and owner_device_at(address)) and \
+            not LOCK._is_owned() and need_gives_key(need_id) else None     # only a press from the Mac's address
+        GIVE_TURN.on, GIVE_TURN.vault = True, vault
         try:
             with kit_lock():
                 return phone_submit(data, client, need_id, address, connection, session, device=device)
         finally:
-            GIVE_TURN.on = False
+            GIVE_TURN.on, GIVE_TURN.vault = False, None
     gave = need_give_press(need_id, request_id, data.get("db"), connection, address,
-                           yes is not None or signed is not None, device) \
+                           yes is not None or signed is not None, device, hand) \
         if need_id is not None and choice == 0 and getattr(GIVE_TURN, "on", False) else None
     if isinstance(gave, tuple):
         return gave
@@ -99623,7 +100310,10 @@ class Handler(BaseHTTPRequestHandler):
                                "DO UPDATE SET sha256=excluded.sha256, created=excluded.created, source='owner'",
                                (agent, body["sha256"], t0))
                 revoke_sessions(agent, t0)
-            log("owner", f"{'removed' if deleting else 'registered'} the agent key of {agent}")
+            # the hand that did it, so that the doctor and the owner see a tool's change of a key (Door's ruling of 28
+            # November 2026: the tool's replace and removal stay open, and the stop of an agent is a written limit)
+            log("owner", f"{'removed' if deleting else 'registered'} the agent key of {agent} "
+                         f"(hand {CALL.hand or 'none'})")
             return {"agent": agent, "key": not deleting, "since": None if deleting else t0}
         return self.ui_command(f"team/agents/{agent}/key", read, act)
 

@@ -2271,9 +2271,38 @@ class Updating(Exception):
     """No session may start: this helper is updating Fleet. The event stays pending for the new process."""
 
 
-def _run(argv, timeout=20, cwd=None):
+def run_in_group(argv, timeout=20, cwd=None, env=None):
+    """_run, with the command in a process group of its own, which ends whole on each way out of this call: a
+    timeout, and also an interrupt or any other error here. The children of a keyed git (git-remote-http) hold the key
+    in their environment, and a kill of git alone left them running with it, with no end (the coordinator's validator,
+    CA-S2); and a group of its own gets no Ctrl-C and no group kill of a helper that stops (Door's read of 28 November
+    2026), so this call ends it itself, as the file's other group kills do."""
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, cwd=cwd, stdin=subprocess.DEVNULL)
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, cwd=cwd, env=env, start_new_session=True)
+    except OSError as e:
+        return 1, "", str(e)
+    stopped = False
+    try:
+        out, err = proc.communicate(timeout=timeout)
+        return proc.returncode, out, err
+    except subprocess.TimeoutExpired:
+        stopped = True
+        return 1, "", f"{argv[0]} took longer than {timeout} seconds, so it was stopped"
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        if stopped or proc.poll() is None:
+            with contextlib.suppress(subprocess.TimeoutExpired, OSError, ValueError):
+                proc.communicate(timeout=10)
+
+
+def _run(argv, timeout=20, cwd=None, env=None):
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, cwd=cwd, stdin=subprocess.DEVNULL,
+                           env=env)
         return r.returncode, r.stdout, r.stderr
     except (OSError, subprocess.TimeoutExpired) as e:
         return 1, "", str(e)
@@ -2873,6 +2902,317 @@ def take(kit, target, run=None, floor=None, room=False, starts=None):
         return "git merge failed: " + (err or out.strip())[-200:]
     keep_floor(kit, floor, run)
     return None
+
+
+# ---------------------------------------------------------------- the fleet's code, fetched with a key of this fleet
+#
+# The hub serves its configuration ref (every profile, knowledge/owner/, each task's outputs) only to a machine of the
+# fleet: on its own port, at /code/<repo>, with that machine's key (the design "Only the fleet's own machines read the
+# configuration ref", 28 November 2026). A request with no key gets `main`, the public code, alone, and git:// gets
+# nothing once every machine reads with a key. So each fetch of the ref goes through keyed_git: one git process in a
+# bare repository of the caller's own, which gets the two headers for the hub's exact address alone, in its
+# environment (GIT_CONFIG_COUNT), and never in its arguments, which `ps` shows to every user of the machine, nor in a
+# git config file. The key is read from its file at that moment, by the user that runs git. A key file that is missing
+# or that cannot be read stops the fetch before git runs, because a fetch with no key gets no configuration ref and
+# says nothing about it. The owner's computer calls keyed_git with the owner key (autopublish), so this needs no hub,
+# no team.json and no state of a machine.
+#
+# What runs as the same user as a session can be steered by what a session writes: a checkout's .git/config, its hooks,
+# the user's ~/.gitconfig (Door's readers, 28 November 2026, measured with git 2.53: a proxy of the checkout's remote,
+# an http.curloptResolve, an ext:: URL, a reference-transaction hook and trace2 settings each sent the bearer
+# elsewhere or ran a program with it). So keyed_git never runs in a checkout: only in a bare repository that its caller
+# made in a temporary folder or in ~/.fleet, whose own config holds nothing but git's own few settings, with git's
+# settings of the machine and of the user left out, and with hardened_git's settings over everything else.
+CODE_PLACE = "/code/"               # the hub's own port serves the fleet's code under this path (hub.py, code)
+KEYED_GIT_LEAST = (2, 32)           # the first git that reads GIT_CONFIG_GLOBAL (GIT_CONFIG_COUNT came with 2.31)
+HUB_CALLER = r"agent [a-z][a-z0-9-]{1,30}|server|owner|join"      # X-Fleet-Caller: who sends the key
+HUB_KEY = r"[A-Za-z0-9_-]{12,128}"  # an agent's, a server's or the owner's key, or a join code (hub.JOIN_CODE)
+# The hub refuses a fetch whose key does not match with 403 and one line of its own words (hub.py CODE_WORDS), 429
+# after too many wrong keys from one address, and 503 when its copy of the code is behind: git prints that line as
+# `remote: <line>` and stops with 128. keyed_git says those words, after these.
+HUB_REFUSED = "the hub did not give the fleet's code: "
+# A proxy of the machine's environment never sees the key: the request goes over plain http on the fleet's network.
+PROXY_VARIABLES = ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY")
+# The settings of every git that a helper runs (hardened_git): no hook, no file system monitor, no program that asks
+# for a password, no submodule, no maintenance or housekeeping after a fetch (a detached one kept the key in its
+# environment after the call: the coordinator's validator, CA-S1; a repository that stays is packed by its owner's own
+# git gc in the foreground, with no key), an end of a transfer that stalls for 10 minutes (CA-S2; fleet.py's own rule
+# for a first clone, which a large repository needs), and no transport but http and https, whatever a repository or
+# the environment says. Each other transport is refused by its own name too, because its own setting wins over
+# protocol.allow (measured by the Release area with git 2.53).
+HARDENED_CONFIG = (("core.hooksPath", "/dev/null"), ("core.fsmonitor", "false"), ("core.askPass", ""),
+                   ("fetch.recurseSubmodules", "false"), ("submodule.recurse", "false"), ("maintenance.auto", "false"),
+                   ("gc.auto", "0"), ("gc.autoDetach", "false"), ("http.lowSpeedLimit", "1"),
+                   ("http.lowSpeedTime", "600"),
+                   ("protocol.allow", "never"), ("protocol.ext.allow", "never"), ("protocol.fd.allow", "never"),
+                   ("protocol.ssh.allow", "never"), ("protocol.git.allow", "never"), ("protocol.file.allow", "never"),
+                   ("protocol.http.allow", "always"), ("protocol.https.allow", "always"))
+# ... and its environment: no trace, which can print a header, no settings of the machine or of the user, and no
+# replace ref, with which a session's refs/replace/<commit> in a repository that stays gives a commit a tree of its
+# own for read-tree, checkout and merge-base (the Release area's readers of 28 November 2026)
+SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"   # hardened_git's PATH through sudo
+HARDENED_ENV = (("GIT_TRACE2", "0"), ("GIT_TRACE2_EVENT", "0"), ("GIT_TRACE2_PERF", "0"), ("GIT_CONFIG_NOSYSTEM", "1"),
+                ("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_NO_REPLACE_OBJECTS", "1"))
+# The settings that a bare repository of keyed_git may hold in its own config: the ones that `git init --bare` writes.
+BARE_CONFIG = ("core.repositoryformatversion", "core.filemode", "core.bare", "core.ignorecase",
+               "core.precomposeunicode", "core.logallrefupdates", "core.symlinks")
+# The words that keyed_git takes after `--git-dir <folder>`: the command, and its flags that run no program
+KEYED_FLAGS = {"fetch": ("-q", "--quiet", "-v", "--verbose", "--prune", "--no-tags", "--no-write-fetch-head"),
+               "ls-remote": ("-q", "--quiet", "--heads", "--branches", "--refs", "--exit-code")}
+REFSPEC = r"\+?[A-Za-z0-9_./*-]+(?::[A-Za-z0-9_./*-]+)?"    # a refspec or a pattern of ls-remote, which names refs
+
+
+def code_scope(url):
+    """The address of the hub's code that a fetch from `url` reaches, as git matches its http.<url>.* settings
+    (http://<host>:<port>/code/), or None for an address that is not the hub's own port: a folder, git://, GitHub."""
+    import urllib.parse
+    try:
+        parts = urllib.parse.urlsplit(url or "")
+    except ValueError:
+        return None
+    if parts.scheme not in ("http", "https") or not parts.hostname or "@" in parts.netloc or \
+            not parts.path.startswith(CODE_PLACE):
+        return None
+    return f"{parts.scheme}://{parts.netloc}{CODE_PLACE}"
+
+
+def git_config_env(env, pairs):
+    """The GIT_CONFIG_* variables that add `pairs` [(key, value)] after the entries that `env` holds already (git's
+    GIT_CONFIG_COUNT, GIT_CONFIG_KEY_<n> and GIT_CONFIG_VALUE_<n>), so that both hold, and the later wins a tie."""
+    held = str((env or {}).get("GIT_CONFIG_COUNT") or "0")
+    first = int(held) if held.isdigit() else 0
+    values = {"GIT_CONFIG_COUNT": str(first + len(pairs))}
+    for at, (key, value) in enumerate(pairs, first):
+        values[f"GIT_CONFIG_KEY_{at}"], values[f"GIT_CONFIG_VALUE_{at}"] = key, value
+    return values
+
+
+def hardened_git(args, env=None, through=()):
+    """(argv, environment) of one git command that a helper runs, with Door's hardening, which needs no key and no
+    address: git as PATH finds it, with `args`; the settings of HARDENED_CONFIG as the only GIT_CONFIG_* entries, so
+    that they win over a repository's own; and the environment of `env` (default: this process's) with no variable of
+    git's at all, HARDENED_ENV in their place, and no proxy and no SSH_ASKPASS. A variable of git's that a caller's
+    environment holds can open what the settings close: GIT_ALLOW_PROTOCOL overrides each protocol.*.allow,
+    GIT_CONFIG_PARAMETERS (from a `git -c` above this process) and GIT_CONFIG_* come after or beside these entries,
+    GIT_DIR, GIT_OBJECT_DIRECTORY and GIT_ALTERNATE_OBJECT_DIRECTORIES name other repositories, GIT_EXEC_PATH other
+    programs, GIT_ASKPASS a program for a refused request (the coordinator's CA-S3 and Door's read of 28 November
+    2026). keyed_git adds the settings of the hub's exact address to it.
+
+    A fetch from a folder of this machine takes no settings from here (protocol.file.allow is never here): its caller
+    adds its own later protocol.file.allow entry, or runs it with another command.
+
+    `through`: the start of a command that runs git as another user, as ["sudo", "-n", "-u", "<user>"], which passes
+    none of this environment. Then git runs through `env -i`, with only a PATH of the system's folders, HOME "/", LC_ALL
+    C, HARDENED_ENV and the settings in its arguments (sudo's env_keep could keep any other variable), and the
+    environment that comes back is the one of that command, with no variable of git's. They hold no secret, so `ps`
+    shows nothing that it may not: a key goes only through keyed_git, which never runs through another user."""
+    held = {name: value for name, value in (os.environ if env is None else env).items()
+            if not name.startswith("GIT_") and name not in PROXY_VARIABLES + ("SSH_ASKPASS",)}
+    given = dict(HARDENED_ENV, **git_config_env({}, HARDENED_CONFIG))
+    if through:
+        return [*through, "env", "-i", f"PATH={SYSTEM_PATH}", "HOME=/", "LC_ALL=C",
+                *(f"{name}={value}" for name, value in given.items()), "git", *args], held
+    held.update(given)
+    return ["git", *args], held
+
+
+def key_config(url, key, caller):
+    """git's settings that send the key to the hub's code at exactly `url` and nowhere else: the two headers that the
+    hub reads, no redirect, no proxy and no other address for the host (an empty http.<url>.proxy and an empty
+    http.<url>.curloptResolve are git's words for none), no credential helper, which would ask a keychain, and no proxy
+    of a remote of that address, which git reads after every http.* setting: a process that wrote one into the bare
+    repository's config between the check of that config and the fetch got the key at its proxy (the coordinator's
+    validator, CA-S5, with real git)."""
+    return [(f"http.{url}.extraHeader", "Authorization: Bearer " + key),
+            (f"http.{url}.extraHeader", "X-Fleet-Caller: " + caller),
+            (f"http.{url}.followRedirects", "false"),
+            (f"http.{url}.proxy", ""),
+            (f"http.{url}.curloptResolve", ""),
+            (f"credential.{url}.helper", ""),
+            (f"remote.{url}.proxy", "")]
+
+
+def hub_place(hub):
+    """The hub's own host and port as a fetch's address names them ("100.64.0.2:8765"), from that form or from the
+    hub's address (http://100.64.0.2:8765); None for another value."""
+    import urllib.parse
+    text = str(hub or "").strip().lower().rstrip("/")
+    try:
+        parts = urllib.parse.urlsplit(text if "://" in text else "http://" + text)
+        if parts.hostname and parts.port and not parts.path and "@" not in parts.netloc:
+            return parts.netloc
+    except ValueError:
+        pass
+    return None
+
+
+def read_hub_key(path):
+    """The key in a key file of this user, read now. ValueError, with plain words, when the file is missing, cannot be
+    read or holds no key of the fleet's form. The words name the file and never its text."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            key = f.read(256).strip()
+    except FileNotFoundError:
+        raise ValueError(f"there is no key file {path}, so Founderizer does not fetch the fleet's configuration "
+                         f"(a fetch with no key gets none)") from None
+    except (OSError, UnicodeDecodeError) as e:
+        raise ValueError(f"the key file {path} cannot be read ({getattr(e, 'strerror', None) or type(e).__name__}), "
+                         f"so Founderizer does not fetch the fleet's configuration") from None
+    if not re.fullmatch(HUB_KEY, key):
+        raise ValueError(f"the key file {path} holds no key of the fleet's form, so Founderizer does not fetch the "
+                         f"fleet's configuration")
+    return key
+
+
+def keyed_folder(folder):
+    """None when `folder` may be the bare repository of keyed_git: a folder (no link) of this user that no other user
+    can write, in a temporary folder or in this user's ~/.fleet, and no linked work tree's git folder (commondir);
+    else why not, in plain words. Its own config is read after this (keyed_git)."""
+    import stat
+    import tempfile
+    if not isinstance(folder, str) or not os.path.isabs(folder):
+        return f"{str(folder)[:120]!r} is not the whole path of a folder"
+    real = os.path.realpath(folder)
+    roots = [os.path.realpath(tempfile.gettempdir()), os.path.realpath(os.path.join(os.path.expanduser("~"), ".fleet"))]
+    if not any(real != root and os.path.commonpath([real, root]) == root for root in roots):
+        return f"{folder} is in no temporary folder and not in this user's ~/.fleet"
+    try:
+        held = os.lstat(folder)
+    except OSError as e:
+        return f"{folder} cannot be read ({e.strerror})"
+    if not stat.S_ISDIR(held.st_mode) or held.st_uid != os.getuid() or held.st_mode & 0o022:
+        return f"{folder} is not a folder of this user's that only this user can write"
+    # Each folder above it too: a user who can write one of them can put another repository in its place between the
+    # check of its settings and the fetch (Door's read of 28 November 2026). A folder that others can write counts only
+    # with its sticky bit, as /tmp, where only a file's owner moves it.
+    above = os.path.dirname(real)
+    while True:
+        try:
+            info = os.stat(above)
+        except OSError as e:
+            return f"{above} cannot be read ({e.strerror})"
+        if info.st_uid not in (0, os.getuid()) or info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX:
+            return f"{above}, a folder above {folder}, is not root's or this user's alone"
+        if above == os.path.dirname(above):
+            break
+        above = os.path.dirname(above)
+    if os.path.lexists(os.path.join(folder, "commondir")):
+        return f"{folder} is the git folder of a work tree"
+    return None
+
+
+def keyed_git(args, key_file, caller, hub, url, run=None, timeout=3600):
+    """(exit status, output, error words) of one git command whose requests to the hub's code carry a key of this fleet:
+    `Authorization: Bearer <key>` and `X-Fleet-Caller: <caller>` (one of HUB_CALLER: "agent <name>", "server",
+    "owner" or "join"). Its one form:
+
+        keyed_git(["--git-dir", folder, "fetch", "-q", url, "+config:refs/heads/config"], key_file, caller, hub, url)
+
+    folder: a bare repository of the caller's own (keyed_folder, and its config holds BARE_CONFIG alone, core.bare
+    true); then `fetch` or `ls-remote` with their flags of KEYED_FLAGS, the address `url` exactly, and refspecs. hub:
+    the hub's own host and port ("100.64.0.2:8765", or the hub's address; hub_place), the one place that the key may
+    go: `url` must be the hub's code there. key_file is read now, by the user that runs this. The headers reach that
+    one git process in its environment, for exactly `url`, with hardened_git's settings and environment, with no
+    proxy, no other address for the host, no redirect, and none of the caller's git variables; never in its arguments
+    or in a file. Anything else (a caller that the hub does not know, another host, another form, another folder, a
+    key file that is missing or that cannot be read, a git older than 2.32) stops it with status 2 before git runs
+    with the key. A fetch that the hub refused says the hub's own words (HUB_REFUSED), and git's code. git runs in a
+    process group of its own, which a timeout ends whole (run_in_group).
+
+    The bare repository, the HOME of the user and the key file belong to the user that runs this: a user who can write
+    one of them can send the key elsewhere (the coordinator's validator, CA-S3)."""
+    run = run or run_in_group
+    if not isinstance(caller, str) or not re.fullmatch(HUB_CALLER, caller):
+        return 2, "", f"{str(caller)[:40]!r} is not a caller that the hub knows, so git does not run"
+    place = hub_place(hub)
+    if not place:
+        return 2, "", f"{str(hub)[:80]!r} is not the hub's host and port, so git does not run with the key"
+    scope = code_scope(url) if isinstance(url, str) else None
+    if not scope:
+        return 2, "", (f"{str(url)[:120] or 'no address'} is not the fleet's code on the hub's own port, so the key "
+                       f"does not go there")
+    if scope.split("://", 1)[1][:-len(CODE_PLACE)].lower() != place:
+        return 2, "", f"{url} is not this fleet's hub ({place}), so the key does not go there"
+    args = list(args) if isinstance(args, (list, tuple)) else []
+    if len(args) < 4 or args[0] != "--git-dir" or args[2] not in KEYED_FLAGS:
+        return 2, "", "keyed git takes --git-dir <folder>, then fetch or ls-remote, so git does not run"
+    folder, command, words = args[1], args[2], [str(word) for word in args[3:]]
+    named = [word for word in words if word not in KEYED_FLAGS[command]]
+    if not named or named[0] != url or any(word.startswith("-") or not re.fullmatch(REFSPEC, word)
+                                           for word in named[1:]):
+        return 2, "", (f"keyed git {command} takes its flags of {', '.join(KEYED_FLAGS[command])}, the address {url} "
+                       f"and refspecs, and nothing else, so git does not run")
+    problem = keyed_folder(folder)
+    if problem:
+        return 2, "", problem + ", so git does not run with the key"
+    try:
+        key = read_hub_key(key_file)
+    except ValueError as e:
+        return 2, "", str(e)
+    plain = dict(os.environ, LC_ALL="C")                    # git's own words in English, which a caller reads
+
+    def hardened(words):
+        """hardened_git, and no prompt for a password on a terminal: a refused key gets git's words, never a wait."""
+        argv, env = hardened_git(words, plain)
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        return argv, env
+    # The version too, with the hardening: a git with the caller's environment reads the user's trace2 settings and
+    # GIT_TRACE2_* (Door's readers: a trace2 target that a session set got a file of this run)
+    argv, env = hardened(["--version"])
+    code, out, _ = run(argv, timeout=30, env=env)
+    found = re.search(r"(\d+)\.(\d+)", out or "") if code == 0 else None
+    if not found or tuple(int(n) for n in found.groups()) < KEYED_GIT_LEAST:
+        return 2, "", (f"git {found.group(0) if found else 'of this machine'} is older than 2.32, the first git "
+                       f"that leaves the user's own settings out. Update git, then try again.")
+    argv, env = hardened(["--git-dir", folder, "config", "--local", "--list", "-z"])
+    code, out, _ = run(argv, timeout=30, env=env)
+    held = [entry.split("\n", 1) for entry in (out or "").split("\0") if entry] if code == 0 else []
+    other = sorted({entry[0] for entry in held if entry[0].lower() not in BARE_CONFIG})
+    if code != 0 or other or [entry[1:] for entry in held if entry[0].lower() == "core.bare"] != [["true"]]:
+        return 2, "", (f"{folder} is no bare repository of git's own few settings" +
+                       (f" (it sets {', '.join(other[:3])})" if other else "") + ", so git does not run with the key")
+    argv, env = hardened(args)
+    env.update(git_config_env(env, key_config(url, key, caller)))
+    code, out, err = run(argv, timeout=timeout, env=env)
+    said = [line[len("remote:"):].strip() for line in (err or "").splitlines() if line.startswith("remote:")]
+    if code != 0 and any(said):
+        err = HUB_REFUSED + " ".join(line for line in said if line)
+    return code, out or "", (err or "").strip()
+
+
+def move_origin(checkout, hub, run=None):
+    """Move this checkout's origin from the hub's own git:// address to the same repository on the hub's own port,
+    http://<host>:<port>/code/<repo>, with no key: git:// serves the fleet's code no more once every machine reads it
+    with a key (the hub's step (c)), and a helper that slept through that step must still reach the hub. Nothing else
+    changes: an origin of another host or kind (a folder, GitHub, the hub's port already) stays as it is. hub: the
+    hub's own address or host and port (hub_place). The origin is read with --get-all, and a checkout with more than
+    one origin address is left as it is. Each git runs through hardened_git. None, or why the origin did not move."""
+    import urllib.parse
+    run = run or _run
+    place = hub_place(hub)
+    if not place:
+        return f"{str(hub)[:80]!r} is not the hub's host and port, so the origin stays as it is"
+    argv, env = hardened_git(["-C", checkout, "config", "--get-all", "remote.origin.url"])
+    code, out, err = run(argv, timeout=30, env=env)
+    found = [line.strip() for line in (out or "").splitlines() if line.strip()] if code == 0 else []
+    if len(found) > 1:
+        return f"the checkout's origin has {len(found)} addresses, so it stays as it is"
+    if code not in (0, 1):          # 1: the checkout has no origin, which has nothing to move
+        return "git could not read the checkout's origin: " + (err or "").strip()[-200:]
+    try:
+        parts = urllib.parse.urlsplit(found[0] if found else "")
+        name = parts.path.rstrip("/").rsplit("/", 1)[-1]
+        ours = parts.scheme == "git" and bool(parts.hostname) and \
+            parts.hostname.lower() == urllib.parse.urlsplit("http://" + place).hostname and \
+            bool(re.fullmatch(r"[A-Za-z0-9._-]+", name))
+    except ValueError:
+        ours = False
+    if not ours:
+        return None
+    argv, env = hardened_git(["-C", checkout, "remote", "set-url", "origin", f"http://{place}{CODE_PLACE}{name}"])
+    code, out, err = run(argv, timeout=30, env=env)
+    return None if code == 0 else \
+        "the origin could not move to the hub's own port: " + (err or out or "").strip()[-200:]
 
 
 def follow_config_ref(kit, run=None, floor=None, starts=None):
@@ -4488,8 +4828,9 @@ class Lifecycle:
     def __init__(self, kit, agent, conf, post, busy, restart=None, run=_run, clock=time.time,
                  platform_name=sys.platform, home=None, vault=None, probe=None, models=codex_model_list, legacy=None,
                  switch=None, which=None, monotonic=time.monotonic, runtimes_busy=None, say=print, slow_file=None,
-                 floor=None, read_key=None, ended=None, releases=None, places=None):
+                 floor=None, read_key=None, ended=None, releases=None, places=None, hub=None):
         self.kit, self.agent, self.conf, self.post, self.busy = kit, agent, conf, post, busy
+        self.hub = hub                  # the hub's own address: its release step moves a git:// origin there
         # () -> the vendor's own record of Codex's newest releases (codex_releases): its update takes the newest that is
         # onboard.RELEASE_AGE_DAYS old
         self.releases = releases or (lambda: codex_releases(self.home, self.clock()))
@@ -5448,6 +5789,11 @@ class Lifecycle:
                 self.account_done.wait()
         self.report()
         target = desired or self.upstream()
+        # The origin moves from the hub's git:// address to its own port first (move_origin), once for each update: a
+        # helper that slept through the hub's step (c), after which git:// serves no code, reaches the hub there.
+        moved = move_origin(self.kit, self.hub, self.run) if self.hub else None
+        if moved:
+            self.say("the checkout's origin did not move to the hub's own port: " + moved)
         # A checkout that has the requested commit already needs no fetch or merge: on the hub machine the checkout is
         # also the hub's, whose own git work a fetch here could disturb.
         if not (desired and self.has(desired)):

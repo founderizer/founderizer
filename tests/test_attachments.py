@@ -23,6 +23,8 @@ from unittest.mock import patch
 import hub
 import test_ui_api
 from leftovers import ROOT
+from test_chat_apps import (archive, crafted_zip, entry_says, office as office_parts, office_packed, opendocument,
+                            pdf as pdf_streams, stored_entry, zip64_hidden)
 
 PNG = b"\x89PNG\r\n\x1a\n" + bytes(range(64))
 JPEG = b"\xff\xd8\xff" + bytes(range(64))
@@ -223,9 +225,32 @@ class Attachments(test_ui_api.OwnerAPI):
         with zipfile.ZipFile(words, "w", zipfile.ZIP_DEFLATED) as package:
             package.writestr("[Content_Types].xml", "<x/>")
             package.writestr("word/document.xml", f"<w:t>the login is {token}</w:t>")
+        # and in each file of a ZIP, as a file of the entry's own bytes (owner API 1.399): his apps send a file whose
+        # bytes pass no check of its type, and are no UTF-8 text, in a ZIP of their own, where its text is packed, to
+        # a hub that names zip_files only
+        self.assertIn("zip_files", self.request()[1]["ui_features"])
+        line = f"KEY={token}\n" + "and words that the packer packs " * 20
+        zips = (("env.zip", archive({".env": line.encode()})),
+                ("wide.zip", archive({"wide.env": line.encode("utf-16")})),
+                ("dump.zip", archive({"dump.bin": bytes(range(256)) * 16 + token.encode() + bytes(range(256)) * 16})),
+                ("word.zip", archive({"notes.docx": words.getvalue()})),
+                ("odt.zip", archive({"notes.odt": opendocument(f"KEY={token}")})),   # a ZIP of one file: level zero
+                # as Finder packs one file, with its __MACOSX/ resource file: still one file to the count of level zero
+                ("finder.zip", archive({"notes.odt": opendocument(f"KEY={token}"), "__MACOSX/": b"",
+                                        "__MACOSX/._notes.odt": b"\0\x05\x16\x07\0\x02\0\0Mac OS X"})))
+        for name, data in zips:
+            self.assertNotIn(token.encode(), data.replace(b"\0", b""), name)
         for data, mime, name in ((PNG + b"tEXtComment\x00the login is " + token.encode(), "image/png", "shot.png"),
                                  (PDF + f"\n% the login is {token}\n".encode(), "application/pdf", "page.pdf"),
-                                 (words.getvalue(), DOCX, "notes.docx")):
+                                 (words.getvalue(), DOCX, "notes.docx"),
+                                 *((data, "application/zip", name) for name, data in zips),
+                                 # each file of a Word file is read, not only its XML parts, and a ZIP after a PNG's end
+                                 (archive({"[Content_Types].xml": b"<Types/>", "word/document.xml": b"<w:document/>",
+                                           "secret.env": line.encode()}), DOCX, "disguise.docx"),
+                                 # and a self-extracting file of his, whose offsets count its program, which may hold
+                                 # a local header's four bytes: a ZIP after a PNG's end so
+                                 (crafted_zip([stored_entry(b"a.txt", b"x"), stored_entry(b".env", line.encode())],
+                                              prefix=PNG + b"PK\x03\x04 in a program"), "image/png", "sfx.png")):
             code, body, _ = self.send_bytes(data, mime=mime, name=name)
             self.assertEqual((code, json.loads(body).get("code")), (422, "login_as_file"), name)
         self.assertEqual(self.count("attachments"), 0)
@@ -239,6 +264,46 @@ class Attachments(test_ui_api.OwnerAPI):
         with patch.object(hub, "CHAT_FILE_HASHES", 200):
             code, body, _ = self.send_bytes(PDF + f"\n% the login is {token}\n".encode() + b"x" * 5000 + b"\n",
                                             mime="application/pdf", name="first.pdf")
+        self.assertEqual((code, json.loads(body).get("code")), (422, "login_as_file"))
+        # and so is his file whose reader meets its own bound (owner API 1.399): a spreadsheet, a PDF or a file in a ZIP
+        # that unpacks to more than the reader reads, which a person's file is refused at (413). Until then a 10 MB
+        # spreadsheet of his with 100 MB of sheets was refused, with nothing that he could do; what came before the
+        # bound is still searched
+        sheet = {"xl/sharedStrings.xml": "<sst>" + "<si><t>a total</t></si>" * 400 + "</sst>"}
+        with patch.object(hub, "CHAT_FILE_UNPACK", 2000), patch.object(hub, "ATTACH_MAX", 4000):
+            for name, data, mime in (("big.xlsx", office_parts(sheet), XLSX),
+                                     ("big.pdf", pdf_streams((b"", b"BT (a total) Tj ET " * 200)), "application/pdf"),
+                                     ("big.zip", archive({"big.log": b"a total " * 1000}), "application/zip")):
+                self.upload(data, mime=mime, name=name)
+            for name, data, mime in (("first.xlsx", office_parts({"xl/a.xml": f"<t>{token}</t>" + "<t>a total</t>" * 20,
+                                                                  **sheet}), XLSX),
+                                     ("first.zip", archive({"big.log": line.encode() + b"a total " * 1000}),
+                                      "application/zip")):
+                self.assertNotIn(token.encode(), data, name)            # the login is only packed
+                code, body, _ = self.send_bytes(data, mime=mime, name=name)
+                self.assertEqual((code, json.loads(body).get("code")), (422, "login_as_file"), name)
+            # and the rest of the file is read as bytes past its reader's bound: a PDF's title after a large stream
+            titled = pdf_streams((b"", b"BT (a total) Tj ET " * 200), extra=b"2 0 obj << /Title (" + token.encode() +
+                                 b") >> endobj\n")
+            code, body, _ = self.send_bytes(titled, mime="application/pdf", name="titled.pdf")
+            self.assertEqual((code, json.loads(body).get("code")), (422, "login_as_file"))
+        # so is his ZIP with a file that the search cannot read (a ZIP inside a ZIP of two files, an encrypted file, no
+        # central directory), whose other files are all read first: a login after such a file is refused
+        flat = archive({"notes.txt": b"nothing secret here\n"})
+        for name, data in (("inner.zip", archive({"in.zip": flat, "notes.txt": b"x\n"})),
+                           ("sealed.zip", entry_says(flat, "notes.txt", flags=1)),
+                           ("cut.zip", flat[:flat.find(b"PK\x01\x02")]),
+                           # two headers that differ, a Zip64 record that names another directory, and a Word file
+                           # with a part of bzip2 in his ZIP, which the Office reader refused (415) before
+                           ("two.zip", crafted_zip([dict(stored_entry(b"s.env", b"x" * 40), lmethod=8)])),
+                           ("zip64.zip", zip64_hidden((b"s.env", b"nothing\n"), (b"a.txt", b"x"))),
+                           ("packed.zip", archive({"packed.xlsx": office_packed(zipfile.ZIP_BZIP2), "a.txt": b"x"})),
+                           # a ZIP after a PNG's end whose offsets count from the ZIP's start: no canonical layout
+                           # (zip_layout (c)), as zipfile and unzip find its files by different counts
+                           ("counted.png", PNG + archive({".env": line.encode()}))):
+            self.upload(data, mime="image/png" if name.endswith(".png") else "application/zip", name=name)
+        code, body, _ = self.send_bytes(archive({"in.zip": flat, "z.env": line.encode()}), mime="application/zip",
+                                        name="after.zip")
         self.assertEqual((code, json.loads(body).get("code")), (422, "login_as_file"))
         # and a check that waits for another file's check too long is skipped: his app's upload ends after 10 s
         with patch.object(hub, "OWNER_FILE_WAIT", 0.05):

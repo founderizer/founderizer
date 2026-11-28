@@ -1070,7 +1070,11 @@ class Resources(OwnerAPI):
         self.assertEqual(self.request(f"/ui/needs/{third}", self.command(choice=0))[0], 200)
         self.assertEqual(self.committed()["agents"]["lead"]["repos"], {"acme/docs": "deploy"})
         # what one press cannot give is refused before it reaches the owner
-        for fields, words in ((dict(needs_access=f"secret:{KEY}"), "needs_level must be one of use, read"),
+        for fields, words in ((dict(needs_access=f"secret:{KEY}"),     # a key has no level write
+                               "the level that Give gives on the secret DEPLOY_KEY: use, read"),
+                              (dict(needs_access=f"repo:acme/web, secret:{KEY}"), "goes alone in needs_access"),
+                              (dict(needs_access="server:box", needs_level="use"),      # its kind before its level
+                               "or one gmail:, drive:, tool: or secret: alone"),
                               (dict(needs_agent="nobody"), "there is no agent nobody"),
                               (dict(needs_agent="manager"), "manager is not one now"),
                               (dict(needs_level="admin"), "the level that Give gives"),
@@ -1092,12 +1096,6 @@ class Resources(OwnerAPI):
         # sends the manager to write the owner's steps, also for a key that it gives itself (N-300, N-313).
         self.assertIn(f'is yours to give: grant_access(agent="dev", resource="secret:{LOGIN}", level="use")',
                       raw(needs_access=f"secret:{LOGIN}", needs_level="use"))
-        # A key that the owner keeps (give_card kept DEPLOY_KEY above): the central vault seals it only by the owner's
-        # Mac's signed grant, and a press of Give signs nothing. Bug: a Give of a key that answers as given while no session of the
-        # agent gets it.
-        self.assertIn("The secret DEPLOY_KEY is a key or a login, whose grant the owner's Mac signs, so Give does not "
-                      "give it: leave needs_agent out.",
-                      self.give_card(needs_access=f"secret:{KEY}", needs_level="read"))
         # The owner's own level, write, keeps deploy theirs: a Give card for deploy, whose press gives exactly that
         # level.
         self.stand("repo:acme/web", {"max": "write"})
@@ -1583,6 +1581,196 @@ class Resources(OwnerAPI):
             self.assertIn("1 items with Give wait for the owner already", self.give_card())
             self.assertIsInstance(self.give_card(replaces=f"N-{first}"), int)
 
+    def test_give_on_a_card_gives_a_key_that_stays_the_owners_only_with_its_signed_grant(self):
+        """The supervisor's item of 25 November 2026: Give on a card gives a key that stays the owner's (a key that
+        moves money, their "Only you") at the owner's press on the Mac, through their own grant (save_grant), only while
+        the central vault's status of the press holds the owner's signed grant of it to that agent on its server, which
+        the owner's Mac signs before the press (GrantSigning.cardGive). Believable bugs: a press from a client that
+        signs nothing (a phone, a PC, a program that presses with the owner's fresh signature), with a grant that the
+        owner signed before the card, or with one of another server or of another agent of the same server, that gives
+        the key (team.json would give what the vault never seals, or a hub that is broken into names the machine); a
+        press that a vault that does not answer lets through; a phone's line that sends the owner to a PC that cannot
+        give it; a card whose option, the only words at the press, does not say that a read shows the value; a card that
+        names the key by its reference or its bare uuid, that reads a key that moves money, or that drops "it moves
+        money" for a money key that the owner also marked "Only you"; a card for a key that the fleet runs on, for an
+        agent whose Shell box is off or whose server's vault takes no copy or is not pinned, or while the hub has no
+        fresh status of the central vault; a card that stays open after its agent's Shell box went off."""
+        spend = dict(title="Let Dev refund with STRIPE_KEY", why="Its refund run needs STRIPE_KEY.",
+                     needs_access=f"secret:{SPEND}", needs_level=None, options=None)
+        pin = {"recipient": "age1" + "q" * 58}
+        status = {"money": [SPEND], "grants": [], "pins": {"box": pin}}
+        signed = {"login": SPEND, "agent": "dev", "machine": "box"}
+        fresh = dict(status=status, read_at=hub.now(), error=None)
+        ready = patch.object(hub, "vault_grant", lambda name, team, t0=None: None)
+
+        def mac_signs(saved="new", **fields):
+            """The Mac's signed grant on its way through the hub (POST /ui/vault/grant), which the vault took."""
+            said = dict({"v": 1, "kind": "grant", "fleet": "f", "at": 1}, **dict(signed, **fields))
+            with patch.object(hub, "central_call", lambda op, body=None: dict(said, ok=True, saved=saved)):
+                hub.central_statement({"statement": json.dumps(said), "signature": "c2lnbmVk"})
+
+        def mac_says(*names):
+            """One read of the state by the owner's Mac app, with what it says that it does (X-Fleet-Draws)."""
+            code, said = self.request("/ui/state?head=1", headers={"X-Fleet-Client": "founderizer-swift/1/test",
+                                                                   "X-Fleet-Draws": ",".join(names)})
+            self.assertEqual(code, 200, said)
+        mac_says("need_pictures", "key_give")
+        with patch.dict(hub.CENTRAL, fresh), ready:
+            # a key of the default is the manager's to give, in card_access's words, before any check of a Give
+            said, error = hub.call_tool("manager", "raise_needs_you", dict(
+                spend, reason="access", needs_agent="lead", needs_access=f"secret:{KEY}",
+                title="Let Lead use DEPLOY_KEY", why="Its deploy uses DEPLOY_KEY."))
+            self.assertTrue(error, said)
+            self.assertIn("is yours to give", said)
+            self.keep(f"secret:{SPEND}")        # the owner's own "Only you" on a key that moves money too
+            # what one press cannot give makes no card, before Dev holds the key
+            uuid_only = SPEND.rpartition("/")[2]
+            for fields, words in (
+                    (dict(needs_level="read"), "STRIPE_KEY moves money, so Give gives only its use"),
+                    (dict(why=f"Its refund run needs STRIPE_KEY ({SPEND})."), "Name the key STRIPE_KEY by its name"),
+                    (dict(why=f"Its refund run needs STRIPE_KEY, {uuid_only}."), "Name the key STRIPE_KEY by its name"),
+                    (dict(options=[f"No: {SPEND}"]), "Name the key STRIPE_KEY by its name"),      # within the 50 of an option
+                    (dict(needs_access="secret:bws://91111111-2222-4333-8444-55555555555b"),
+                     "is not one thing that the fleet's record names"),
+                    (dict(title="Let Dev refund orders", why="Its refund run needs the payment key."),
+                     "The title or the why names the key STRIPE_KEY"),
+                    (dict(needs_access=f"secret:{LOGIN}", needs_level="read", title="Let Dev read shop.test · admin",
+                          why="It reads shop.test · admin."), "is a login, which an agent uses without seeing")):
+                with self.subTest(fields=fields):
+                    said = self.give_card(**dict(spend, **fields))
+                    self.assertIsInstance(said, str)
+                    self.assertIn(words, said)
+            # nor does a Mac app that does not sign, a vault that does not answer, a server that the owner has not
+            # pinned, or one whose vault takes no copy
+            for central, vault, says, words in (
+                    (fresh, None, ("need_pictures",),
+                     "Founderizer on the owner's Mac does not sign the grant of a key's Give"),
+                    (dict(fresh, read_at=hub.now() - hub.CENTRAL_FRESH - 1), None, ("key_give",),
+                     "The central vault has not answered the hub lately, so the hub cannot check this key"),
+                    (dict(fresh, status=dict(status, pins={})), None, ("key_give",),
+                     "The owner has not pinned the vault key of Dev's server, so the central vault seals no key for "
+                     "it"),
+                    (fresh, {"ready": False, "missing": ["no_vault_store"]}, ("key_give",),
+                     "The vault of Dev's server cannot take a copy of a key yet (no_vault_store)")):
+                mac_says(*says)
+                with self.subTest(words=words), patch.dict(hub.CENTRAL, central), \
+                        patch.object(hub, "vault_grant", lambda name, team, t0=None, vault=vault: vault):
+                    self.assertIn(words, self.give_card(**spend))
+            mac_says("need_pictures", "key_give")
+            self.addCleanup(hub.GRANTS_HEARD.clear)
+            mac_signs()             # an older grant of the same key to the same agent, before the card
+            nid = self.give_card(**spend)
+            self.assertIsInstance(nid, int, nid)
+            need = hub.need_view(hub.q1("SELECT * FROM needs WHERE id=?", (nid,)))
+            self.assertEqual((need["options"], need["todo"], need["give"]),
+                             (["Give Dev use of the key STRIPE_KEY", "No"], "Give Dev use of the key STRIPE_KEY.",
+                              {"agent": "dev", "level": "use", "repos": [], "resources": [f"secret:{SPEND}"]}))
+            self.assertTrue(need["details"].endswith("Only you give this key: it moves money."), need["details"])
+            before = self.commits()
+            # a phone's and a PC's press: neither signs, so the Mac alone is named, and no vault is read for them
+            with patch.object(hub, "owner_device_at", lambda address: {"100.64.0.9": "phone", "100.64.0.8": "pc"}.get(
+                    address)), patch.object(hub, "owner_device_class", lambda device: {"phone": "iPhone",
+                                                                                       "pc": "Windows"}.get(device)), \
+                    patch.object(hub, "central_read", lambda t0=None: self.fail("a press that gives nothing read it")):
+                for address, error in (("100.64.0.9", hub.NEED_GIVE_KEY_WHERE),
+                                       ("100.64.0.8", hub.NEED_GIVE_KEY_UNSIGNED)):
+                    with self.subTest(address=address):
+                        code, said = hub.phone_submit(self.command(choice=0), "a device", nid, address=address,
+                                                      device=hub.owner_device_at(address))
+                        self.assertEqual((code, said["error"]), (409, error))
+            # the Mac app's press with no signed grant of that agent on its server that is newer than the card: a grant
+            # that no longer matches, while the Mac app signs, else a Mac app of before
+            program = hub.NEED_GIVE_KEY_AGAIN
+            held = dict(status, grants=[signed])
+            for read, heard, error in (
+                    (held, None, program), (None, {}, hub.NEED_GIVE_KEY_VAULT),     # None: the older grant alone
+                    (held, dict(saved="same"), program), (held, dict(machine="shopbox"), program),
+                    (held, dict(agent="lead"), program), (status, {}, program),
+                    (dict(status, grants=[dict(signed, machine="shopbox")]), {}, program),
+                    (dict(status, grants=[dict(signed, agent="lead")]), {}, program)):
+                if heard is not None:
+                    hub.GRANTS_HEARD.clear()
+                    mac_signs(**heard)
+                with self.subTest(read=read, heard=heard), \
+                        patch.object(hub, "central_read", lambda t0=None, read=read: read):
+                    code, said = self.request(f"/ui/needs/{nid}", self.command(choice=0))
+                    self.assertEqual((code, said.get("error")), (409, error))
+            mac_says("need_pictures")
+            with patch.object(hub, "central_read", lambda t0=None: status):
+                code, said = self.request(f"/ui/needs/{nid}", self.command(choice=0))
+            self.assertEqual((code, said.get("error")), (409, hub.NEED_GIVE_KEY_NO_SIGNATURE))
+            mac_says("need_pictures", "key_give")
+            self.assertEqual((self.commits(), hub.q1("SELECT answer FROM needs WHERE id=?", (nid,))["answer"]),
+                             (before, None))
+            mac_signs(saved="replaced")
+            with patch.object(hub, "central_read", lambda t0=None: dict(status, grants=[signed])):
+                # a program's press (an AI session through the owner tools) gives nothing, also with the owner's fresh
+                # signature in the vault: only the Mac app's own hand presses a key's Give, as Run
+                code, said = self.request(f"/ui/needs/{nid}", self.command(choice=0), headers={
+                    "Content-Type": "application/json", "X-Fleet-Client": "founderizer-mcp/1/test",
+                    "X-Fleet-Session": "claude-code/test-session"})
+                self.assertEqual((code, said.get("error"), self.commits()), (409, hub.NEED_GIVE_KEY_PROGRAM, before))
+                code, receipt = self.request(f"/ui/needs/{nid}", self.command(choice=0))
+            self.assertEqual(code, 200, receipt)
+            self.assertNotIn((SPEND, "dev"), hub.GRANTS_HEARD)      # one signature gives one card
+            self.assertEqual((self.committed()["agents"]["dev"]["secrets"], self.commits()),
+                             ({SPEND: "use"}, before + 1))
+            self.assertIn(f"with Give on N-{nid}", git("log", "-1", "--format=%s", cwd=self.root / "kit"))
+            self.assertEqual([tuple(r) for r in hub.q("SELECT agent, level, by FROM resource_grants WHERE resource=?",
+                                                      (f"secret:{SPEND}",))], [("dev", "use", "owner")])
+            self.assertIn(f"N-{nid} (Let Dev refund with STRIPE_KEY): dev has use access to the key STRIPE_KEY",
+                          hub.q1("SELECT text FROM events WHERE agent='manager' AND text LIKE '[hub] The owner "
+                                 "pressed%' ORDER BY id DESC LIMIT 1")["text"])
+            card = self.give_card(**dict(spend, title="Let Lead read DEPLOY_KEY", why="Its deploy reads DEPLOY_KEY.",
+                                         needs_agent="lead", needs_access=f"secret:{KEY}", needs_level="read"))
+            self.assertIsInstance(card, int, card)
+            need = hub.need_view(hub.q1("SELECT * FROM needs WHERE id=?", (card,)))
+            self.assertEqual((need["options"][0], need["todo"], need["details"].rsplit("\n", 1)[-1]),
+                             ("Give Lead read of the key DEPLOY_KEY: Lead sees its value",
+                              "Give Lead read of the key DEPLOY_KEY: Lead sees its value.", "Only you give this key."))
+            # a login is "the login", never "the key" (the Needs-you area's read)
+            login = self.give_card(**dict(spend, title="Let Dev sign in to shop.test · admin",
+                                          why="Its order check signs in to shop.test · admin.",
+                                          needs_access=f"secret:{LOGIN}"))
+            self.assertIsInstance(login, int, login)
+            need = hub.need_view(hub.q1("SELECT * FROM needs WHERE id=?", (login,)))
+            self.assertEqual((need["options"][0], need["todo"], need["details"].rsplit("\n", 1)[-1]),
+                             ("Give Dev use of the login shop.test · admin",
+                              "Give Dev use of the login shop.test · admin.", "Only you give this login."))
+            # two keys of one name, in a list from before 13 November: a card cannot name one of them
+            twins = dict(self.committed(), logins=dict(TEAM["logins"], **{
+                "bws://51111111-2222-4333-8444-55555555555b": {"title": "DEPLOY_KEY", "kind": "api_key",
+                                                               "env": "DEPLOY_KEY"}}))
+            self.assertIn("The list has another key or login with the name DEPLOY_KEY",
+                          hub.need_give_key_refusal(twins, KEY, "lead", "use"))
+            # the agent's Shell box goes off: the sweep closes the card, as its press would
+            row = hub.q1("SELECT * FROM needs WHERE id=?", (card,))
+            self.assertIsNone(hub.need_give_closes(row))
+            with patch.dict(hub.TEAM["agents"]["lead"], can=[]):
+                self.assertEqual(hub.need_give_closes(row), hub.TEAM_CLOSED_WORDS)
+            # the press reads team.json again: a key that the door holds now is the fleet's, and a signed grant of it
+            # gives nothing (the one refusal before save_grant)
+            kit = self.root / "kit"
+            changed = dict(self.committed(), door={"secrets": [KEY]})
+            (kit / "team.json").write_text(json.dumps(changed, indent=2) + "\n")
+            git("commit", "-q", "-am", "the door holds DEPLOY_KEY", cwd=kit)
+            before = self.commits()
+            lead = {"login": KEY, "agent": "lead", "machine": "box"}
+            with patch.object(hub, "central_read", lambda t0=None: dict(status, grants=[lead])):
+                code, said = self.request(f"/ui/needs/{card}", self.command(choice=0))
+            self.assertEqual((code, said.get("error")),
+                             (409, hub.TEAM_PRESS_CHANGED.format(by=hub.shown_role("manager"))))
+            self.assertEqual((hub.q1("SELECT answer FROM needs WHERE id=?", (card,))["answer"], self.commits()),
+                             (hub.TEAM_CLOSED_WORDS, before))
+            self.assertNotIn("secrets", self.committed()["agents"]["lead"])
+        team = dict(json.loads(json.dumps(TEAM)), logins=dict(TEAM["logins"], **{
+            "bws://41111111-2222-4333-8444-55555555555b": {"title": "GH_TOKEN", "kind": "api_key", "env": "GH_TOKEN"}}))
+        self.assertIn("The fleet runs on GH_TOKEN, so only the owner gives it, on the Secrets page",
+                      hub.need_give_key_refusal(team, "bws://41111111-2222-4333-8444-55555555555b", "dev", "use"))
+        team["agents"]["dev"]["can"] = []
+        self.assertIn("Dev's Shell box is off, so no session of it gets a key",
+                      hub.need_give_key_refusal(team, KEY, "dev", "use", at_raise=False))
+
     def test_a_give_card_closes_at_the_press_when_its_words_its_kind_or_the_shell_box_no_longer_hold(self):
         """F6 piece 2: the press checks the card again. Believable bugs: a press that gives under words that name
         another agent or thing now (the owner reads "Give Dev", and the press gives the agent that is now called
@@ -1646,8 +1834,8 @@ class Resources(OwnerAPI):
         # a card of a kind that this code does not read closes, and its press gives nothing
         other = hub.ins("INSERT INTO needs(title,why,todo,raised,by,options,give_agent,give_level,give_repos,"
                         "give_resource) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                        ("Let Lead use the key", "Its deploy needs it.", "Press Give.", hub.now(), "manager",
-                         json.dumps(["Give Lead use", "No"]), "lead", "use", "[]", f"secret:{KEY}"))
+                        ("Let Lead fix box", "Its deploy needs it.", "Press Give.", hub.now(), "manager",
+                         json.dumps(["Give Lead fix", "No"]), "lead", "fix", "[]", "server:box"))
         words = "Closed by the hub: this hub cannot give what this card gives, so Give gives nothing."
         self.assertEqual(hub.need_give_closes(hub.q1("SELECT * FROM needs WHERE id=?", (other,))), words)
         before = self.commits()

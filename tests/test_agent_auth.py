@@ -317,6 +317,9 @@ class Routes(OwnerAPI):
         self.assertEqual(hub.q1("SELECT COUNT(*) n FROM session_credentials")["n"], 0)
 
     def test_the_owner_key_route(self):
+        """POST /ui/team/agents/<agent>/key, and its log line names the hand, so that the doctor and the owner see
+        that a tool replaced a key (Door's ruling of 28 November 2026: the tool's replace stays open). A bug here: a
+        log line with no hand, or the owner's own hand for a tool's change."""
         body = {"request_id": str(uuid.uuid4()), "db": "test-generation", "sha256": sha("x" * 43)}
         code, first = self.request("/ui/team/agents/newcomer/key", body)          # not in team.json yet
         self.assertEqual((code, first["agent"], first["key"]), (200, "newcomer", True))
@@ -327,6 +330,13 @@ class Routes(OwnerAPI):
         self.assertEqual(self.request("/ui/team/agents/newcomer/key", dict(body, request_id=str(uuid.uuid4())),
                                       source=BOX)[0], 403)            # only the owner
         self.assertEqual(hub.agent_key("newcomer")["sha256"], sha("x" * 43))
+        tool = {"Content-Type": "application/json", "X-Fleet-Client": "founderizer-mcp/1/test"}
+        code, _ = self.request("/ui/team/agents/newcomer/key", dict(body, request_id=str(uuid.uuid4()),
+                                                                    sha256=sha("w" * 43)), headers=tool)
+        self.assertEqual(code, 200)                                         # a tool may replace it
+        lines = [r["what"] for r in hub.q("SELECT what FROM log WHERE what LIKE '%the agent key of newcomer%'")]
+        self.assertEqual(lines, ["registered the agent key of newcomer (hand app)",
+                                 "registered the agent key of newcomer (hand tool)"])
 
     def test_enrollment_is_once_address_only_and_only_alone(self):
         digest = sha(KEYS["solo"])

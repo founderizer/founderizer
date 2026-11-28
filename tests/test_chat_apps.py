@@ -576,9 +576,7 @@ class ChatApps(OwnerAPI):
         # what follows a picture's end
         line = f"KEY={value}\n"
         broken = office_file(f"KEY={value}", stored=True).replace(b"<w:document>", b"<w:documenX>", 1)
-        crc = office_file(f"KEY={value}", [("a.xml", "<a>first part</a>")])
-        entry = crc.find(b"a.xml", crc.find(b"a.xml") + 1) - 46          # a.xml's entry in the central directory
-        crc = crc[:entry + 16] + bytes(4) + crc[entry + 20:]              # a wrong CRC-32 of a.xml
+        crc = entry_says(office_file(f"KEY={value}"), "word/document.xml", crc=0)     # a wrong CRC-32, in both headers
         moved = office_file(f"KEY={value}", [("a.xml", "<a>first part</a>")])
         entry = central_entry(moved, "a.xml")                             # a.xml's entry names no local header
         moved = moved[:entry + 42] + (int.from_bytes(moved[entry + 42:entry + 46], "little") + 1).to_bytes(4, "little") + \
@@ -614,7 +612,61 @@ class ChatApps(OwnerAPI):
         self.assertLess(time.monotonic() - began, 5)
         photo = (b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xda\x00\x08" +
                  bytes(range(256)) * 4 + b"\xff\xd9")
-        for mime, name, data in (("text/plain", "notes.txt", line.encode()),
+        # and in each file of a ZIP, read as a file of the entry's own bytes (owner API 1.399), where the ZIP's own
+        # bytes hold the login only packed: a text, a UTF-16 text with its byte order mark, a binary's run and a Word
+        # file; and in the ZIP's comment, which no entry holds
+        padded = line + "and words that the packer packs " * 20
+        # the UTF-16 file holds a login of letters beyond Latin-1 (a Cyrillic password), which only the text of its
+        # byte order mark's code holds: a login of ASCII is found in UTF-16 without it too, where the skeleton drops
+        # the zero bytes between its letters
+        cyrillic = "".join(map(chr, range(0x430, 0x440))) + "4471"
+        hub.ins("INSERT INTO secrets(label,salt,hash,len) VALUES(?,?,?,?)",
+                ("Cyrillic", salt, hashlib.sha256((salt + cyrillic).encode()).hexdigest(), len(cyrillic)))
+        wide = (f"KEY={cyrillic}\n" + "and words that the packer packs " * 20).encode("utf-16")
+        zips = (("application/zip", "env.zip", archive({".env": padded.encode()})),
+                ("application/zip", "wide.zip", archive({"wide.env": wide})),
+                ("application/octet-stream", "dump.zip",
+                 archive({"dump.bin": bytes(range(256)) * 16 + value.encode() + bytes(range(256)) * 16})),
+                ("application/zip", "word.zip", archive({"notes.docx": office_file(f"KEY={value}")})),
+                # an .odt in a ZIP of one file, as an app of the owner's sends one: that ZIP is level zero, and the
+                # .odt's own content.xml is read
+                ("application/zip", "odt.zip", archive({"notes.odt": opendocument(f"KEY={value}")})))
+        for _, name, data in zips:
+            self.assertNotIn(value.encode(), data.replace(b"\0", b""), name)
+        # and in each file of a Word file, not only its XML parts: an .env beside the two parts that make the ZIP a
+        # Word file to the hub (the attack reader of 28 November 2026); in a name of UTF-8 bytes with no UTF-8 flag,
+        # which zipfile reads as cp437 (unzip shows its letters), in a ZIP whose own bytes are no text; and in a name
+        # that Info-ZIP's zip writes in a Unicode path field (0x7075) beside a name of other bytes, which zipfile takes
+        # (an encode of it to cp437 raised: a 500)
+        disguise = archive({"[Content_Types].xml": b"<Types/>", "word/document.xml": b"<w:document/>",
+                            "secret.env": padded.encode()})
+        noise = b"".join(hashlib.sha256(b"%d" % n).digest() for n in range(2000))
+        named = crafted_zip([stored_entry(f"{cyrillic}.txt".encode(), b"x"), stored_entry(b"n.bin", noise)])
+        path = f"{cyrillic}.txt".encode()
+        path = b"\x75\x70" + (len(path) + 5).to_bytes(2, "little") + b"\x01" + \
+            zlib.crc32(b"KEY.txt").to_bytes(4, "little") + path
+        unicode = crafted_zip([dict(stored_entry(b"KEY.txt", b"x"), extra=path), stored_entry(b"n.bin", noise)])
+        zips += ((hub.DOCX, "disguise.docx", disguise),
+                 ("application/zip", "disguise.zip", archive({"x.docx": disguise})),
+                 ("application/zip", "named.zip", named), ("application/zip", "unicode.zip", unicode),
+                 # and in the ZIPs of honest writers that a canonical layout takes (the flows reader of 28 November
+                 # 2026): stored files with their sizes after them (Go's Store, zipfile to a pipe), a folder with an
+                 # empty file and a packed one as tar -a writes it, a Zip64 record with no full field (zip from
+                 # stdin), and an APK Signing Block before the directory
+                 ("application/zip", "go.zip", piped({"a.txt": b"x\n", ".env": padded.encode()})),
+                 ("application/zip", "tar.zip", piped({"folder/": b"", "folder/empty.txt": b"",
+                                                       "folder/.env": padded.encode()}, zipfile.ZIP_DEFLATED)),
+                 ("application/zip", "stdin.zip", with_zip64(archive({".env": padded.encode()}))),
+                 ("application/zip", "app.apk", with_apk_block(archive({".env": padded.encode()}))),
+                 # a stored file with its sizes after it that holds a ZIP with descriptors of its own: their CRC-32s are
+                 # of the inner files, not of the outer bytes before them, so no stream reader ends the outer file there
+                 ("application/zip", "pipes.zip",
+                  piped({"inner.zip": piped({".env": padded.encode()}, zipfile.ZIP_DEFLATED)})))
+        for _, name, data in zips[-9:-7]:
+            self.assertNotIn(value.encode(), data, name)        # packed: the ZIP's own bytes do not hold it
+        self.assertNotIn(cyrillic, " ".join(t for t, _ in hub.bytes_pieces(named)))     # nor do they as text
+        zips += (("application/zip", "comment.zip", archive({"a.txt": b"x\n"}, comment=line.encode())),)
+        for mime, name, data in zips + (("text/plain", "notes.txt", line.encode()),
                                  ("application/octet-stream", ".env", line.encode()),
                                  ("application/octet-stream", "wide.env", line.encode("utf-16")),
                                  ("application/octet-stream", "old.env", f"# café\n{line}".encode("cp1252")),
@@ -632,7 +684,6 @@ class ChatApps(OwnerAPI):
                                  (hub.DOCX, "broken.docx", broken),
                                  (hub.DOCX, "stored.docx", stored),
                                  (hub.DOCX, "crc.docx", crc),
-                                 (hub.DOCX, "moved.docx", moved),
                                  ("application/pdf", "raw.pdf", raw),
                                  ("image/png", "private.png", private),
                                  ("image/png", "after.png", png_with((b"tEXt", b"Comment\x00a")) + line.encode()),
@@ -653,7 +704,7 @@ class ChatApps(OwnerAPI):
             for mime in (hub.XLSX, "application/octet-stream"):
                 code, refused = self.bridge_upload(office_packed(method), f"m-packed-{method}-{mime[-4:]}", mime=mime,
                                                    name="packed.xlsx")
-                self.assertEqual((code, refused.get("error")), (415, "these bytes are not a spreadsheet"), (method, mime))
+                self.assertEqual((code, refused.get("error")), (422, hub.ZIP_SEALED), (method, mime))
         # a piece of a file's text ends at a space or a line break, never inside a login: here pieces of 16 bytes, where
         # pieces of a fixed size would cut the login in two
         with patch.object(hub, "CHAT_FILE_CHUNK", 16), patch.object(hub, "BYTES_CHUNK", 16):
@@ -690,10 +741,113 @@ class ChatApps(OwnerAPI):
         for mime, name, data in ((hub.DOCX, "macro.docx", macro), ("application/pdf", "locked.pdf", secret),
                                  (hub.DOCX, "torn.docx", torn)):
             self.assertEqual(self.bridge_upload(data, f"m-{name}", mime=mime, name=name)[0], 200, name)
+        # but a chat app's ZIP whose search cannot read one of its files is refused, never searched in part, as a file
+        # whose search costs more (owner API 1.399): a ZIP inside it, which an agent unzips in turn, an encrypted file,
+        # and a ZIP with no central directory, whose files bsdtar unpacks from their local headers
+        flat = archive({"notes.txt": b"nothing secret\n"})
+        # and the readers that would read another file than the hub's (the attack reader of 28 November 2026): two
+        # headers that differ (the central directory says stored, the local header deflate, which unzip and bsdtar
+        # inflate), a Zip64 record that names another directory than the end record (zipfile reads one, unzip the
+        # other), a local header that no file of the directory holds (bsdtar from a pipe reads it), a part that names
+        # no local header; and a ZIP of one file in a ZIP of one file, which spends level zero once in a file
+        secret = zlib.compressobj(9, zlib.DEFLATED, -15)
+        secret = secret.compress(padded.encode()) + secret.flush()
+        two = crafted_zip([dict(stored_entry(b"s.env", secret), lmethod=8, lusize=len(padded))])
+        hidden = crafted_zip([stored_entry(b"a.txt", b"nothing\n")],
+                             extra=crafted_zip([stored_entry(b"s.env", padded.encode())])[:30 + 5 + len(padded)])
+        # and each layout that is not canonical, where readers of ZIPs read other files (the attack reader, 28 November
+        # 2026; zip_layout): (a) bytes after the end record, a fake end record after it or in its comment; (b) a
+        # Zip64 record that names another directory than the end record, whose one stored file holds the other's local
+        # header; (d) a local header that no file holds; (e) a deflate stream that ends before its packed size, with a
+        # descriptor and a local header after it, which bsdtar from a pipe writes; (f) a stored file with its sizes
+        # after it, and a fake descriptor inside; (g) a chat app's file with bytes before its first file, the offsets
+        # counted from the file's start or from the ZIP's (one byte, a PNG's end)
+        plain, spot = archive({".env": padded.encode()}), png_with((b"tEXt", b"Comment\x00a"))
+        a = local_header(b"s.env", 8, secret, zlib.crc32(padded.encode()), len(secret), len(padded))
+        held = b"X" + a                     # B's one stored file holds A's local header and A's directory too
+        directory_a = central_header(b"s.env", 8, len(secret), zlib.crc32(padded.encode()), len(padded), 30 + 5 + 1)
+        held += directory_a
+        b = local_header(b"b.bin", 0, held, zlib.crc32(held), len(held), len(held))
+        directory_b = central_header(b"b.bin", 0, len(held), zlib.crc32(held), len(held), 0)
+        inside = b + directory_b
+        inside += struct.pack("<IQHHIIQQQQ", 0x06064b50, 44, 45, 45, 0, 0, 1, 1, len(directory_b), len(b))
+        inside += struct.pack("<IIQI", 0x07064b50, 0, len(inside) - 56, 1) + \
+            end_record(1, len(directory_a), 30 + 5 + 1 + len(a))
+        hello = zlib.compressobj(9, zlib.DEFLATED, -15)
+        hello = hello.compress(b"hello\n") + hello.flush()
+        early = hello + struct.pack("<IIII", 0x08074b50, zlib.crc32(b"hello\n"), len(hello), 6) + a
+        early = crafted_zip([dict(stored_entry(b"a.txt", early), lmethod=8, cmethod=8, crc=zlib.crc32(b"hello\n"),
+                                  lusize=6, cusize=6)])
+        fake = b"hello\n" + struct.pack("<IIII", 0x08074b50, zlib.crc32(b"hello\n"), 6, 6) + a
+        sized = local_header(b"a.txt", 0, fake, 0, 0, 0, flags=8) + \
+            struct.pack("<IIII", 0x08074b50, zlib.crc32(fake), len(fake), len(fake))
+        directory = central_header(b"a.txt", 0, len(fake), zlib.crc32(fake), len(fake), 0, flags=8)
+        sized += directory + end_record(1, len(directory), len(sized))
+        ends = plain.rfind(b"PK\x05\x06")
+        mismatch = bytearray(piped({".env": padded.encode()}))
+        told = mismatch.find(b"PK\x07\x08")
+        mismatch[told + 8:told + 12] = (len(padded) + 1).to_bytes(4, "little")     # its packed size, written wrong
+        signed = with_apk_block(archive({"a.txt": b"x"}), value=crafted_zip([stored_entry(b".env", padded.encode())]))
+        # a stored file with its sizes after it, and inside it a descriptor with the CRC-32 of the bytes before it and
+        # sizes of 999: bsdtar 3.7.7 from a pipe ends the file there, whatever sizes it writes (the attack reader)
+        fooled = b"hello\n" + struct.pack("<IIII", 0x08074b50, zlib.crc32(b"hello\n"), 999, 999) + a
+        crc_fake = local_header(b"a.txt", 0, fooled, 0, 0, 0, flags=8) + \
+            struct.pack("<IIII", 0x08074b50, zlib.crc32(fooled), len(fooled), len(fooled))
+        last = central_header(b"a.txt", 0, len(fooled), zlib.crc32(fooled), len(fooled), 0, flags=8)
+        crc_fake += last + end_record(1, len(last), len(crc_fake))
+        # a stored file with its sizes after it whose descriptor has no signature: bsdtar from a pipe passes it, and
+        # stops at a later signature whose CRC-32 fits, here in the next file's bytes (the attack reader, probe 12)
+        hello, lead = local_header(b"a.txt", 0, b"hello\n", 0, 0, 0, flags=8), struct.pack(
+            "<III", zlib.crc32(b"hello\n"), 6, 6)
+        then = local_header(b"b.bin", 0, b"", 0, 0, 0, flags=8)
+        kept = b"X" + struct.pack("<IIII", 0x08074b50, zlib.crc32((hello + lead + then + b"X")[len(hello) - 6:]),
+                                  999, 999) + a
+        unsigned = hello + lead + then + kept + struct.pack("<IIII", 0x08074b50, zlib.crc32(kept), len(kept), len(kept))
+        last = central_header(b"a.txt", 0, 6, zlib.crc32(b"hello\n"), 6, 0, flags=8) + \
+            central_header(b"b.bin", 0, len(kept), zlib.crc32(kept), len(kept), len(hello) + len(lead), flags=8)
+        unsigned += last + end_record(2, len(last), len(unsigned))
+        for name, data, words in (("inner.zip", archive({"notes.txt": b"nothing\n", "in.zip": flat}), hub.ZIP_IN_ZIP),
+                                  ("once.zip", archive({"a.zip": archive({"b.zip": flat})}), hub.ZIP_IN_ZIP),
+                                  ("sealed.zip", entry_says(flat, "notes.txt", flags=1), hub.ZIP_SEALED),
+                                  ("cut.zip", flat[:flat.find(b"PK\x01\x02")], hub.ZIP_UNREAD),
+                                  ("two.zip", two, hub.ZIP_UNREAD),
+                                  ("zip64.zip", zip64_hidden((b"s.env", padded.encode()), (b"a.txt", b"x")),
+                                   hub.ZIP_UNREAD),
+                                  ("hidden.zip", hidden, hub.ZIP_UNREAD), ("moved.docx", moved, hub.ZIP_UNREAD),
+                                  ("trailing.zip", plain + b"\0" * 8, hub.ZIP_UNREAD),
+                                  ("fake.zip", plain + plain[ends:ends + 16] + (7).to_bytes(4, "little") + bytes(2),
+                                   hub.ZIP_UNREAD),
+                                  ("noted.zip", plain[:ends + 20] + (22).to_bytes(2, "little") + plain[ends:],
+                                   hub.ZIP_UNREAD),
+                                  ("inside.zip", inside, hub.ZIP_UNREAD), ("early.zip", early, hub.ZIP_UNREAD),
+                                  ("sized.zip", sized, hub.ZIP_UNREAD), ("prefix.zip", b"X" + plain, hub.ZIP_UNREAD),
+                                  ("counted.zip", crafted_zip([stored_entry(b".env", padded.encode())], prefix=b"X"),
+                                   hub.ZIP_UNREAD), ("after.png", spot + plain, hub.ZIP_UNREAD),
+                                  ("mismatch.zip", bytes(mismatch), hub.ZIP_UNREAD),
+                                  ("crc.zip", crc_fake, hub.ZIP_UNREAD), ("unsigned.zip", unsigned, hub.ZIP_UNREAD),
+                                  ("signed.apk", signed, hub.ZIP_UNREAD)):
+            mime = "image/png" if name.endswith(".png") else "application/zip" if data[:2] == b"PK" else \
+                "application/octet-stream"
+            code, refused = self.bridge_upload(data, f"m-{name}", mime=mime, name=name)
+            self.assertEqual((code, refused.get("error")), (422, words), name)
+        self.assertEqual(self.bridge_upload(flat, "m-flat.zip", mime="application/zip", name="flat.zip")[0], 200)
+        for name, data in HONEST_ZIPS.items():                  # the bytes of honest writers on a Mac come in
+            self.assertEqual(self.bridge_upload(data, f"m-{name}", mime="application/zip", name=f"{name}.zip")[0], 200,
+                             name)
+        # and a reader's bound stays a refusal of a chat app's file (413), the owner's own here from Discord, where
+        # his upload from his apps is taken (owner API 1.399): a spreadsheet, a PDF and a file in a ZIP that unpack
+        # to more than the reader reads
+        with patch.object(hub, "CHAT_FILE_UNPACK", 2000), patch.object(hub, "ATTACH_MAX", 4000):
+            for name, data, mime in (("big.xlsx", office({"xl/sharedStrings.xml": "<sst>" + "<si><t>a total</t></si>" *
+                                                          400 + "</sst>"}), hub.XLSX),
+                                     ("big.pdf", pdf((b"", b"BT (a total) Tj ET " * 200)), "application/pdf"),
+                                     ("big.zip", archive({"big.log": b"a total " * 1000}), "application/zip")):
+                code, refused = self.bridge_upload(data, f"m-{name}", mime=mime, name=name)
+                self.assertEqual(code, 413, (name, refused))
         # the bridge's question before it fetches a byte: a stranger's answer is the 403, the owner's a welcome
         self.assertEqual(self.bridge_upload(b"", "m-x", sender="999000111", check=1)[0], 403)
         self.assertEqual(self.bridge_upload(b"", "m-c", check=1), (200, {"db": "test-generation", "welcome": True}))
-        self.assertEqual(self.count("attachments"), 8)          # the big picture, two of odd types and five clean ones
+        self.assertEqual(self.count("attachments"), 13)     # the big picture, two of odd types and ten clean ones
         self.assertEqual(self.inbound("Why does it stop here?", kind="image", id="m-up")[0], "stored")
         req = self.last_request()
         self.assertEqual(hub.q1("SELECT message FROM attachments WHERE id=?", (first["id"],))["message"],
@@ -1862,6 +2016,164 @@ def office(parts=None, main="xl/workbook.xml"):
     return buf.getvalue()
 
 
+def opendocument(text):
+    """An OpenDocument text (.odt) whose paragraph is `text`: a ZIP of its own that is no Office package."""
+    return archive({"mimetype": b"application/vnd.oasis.opendocument.text",
+                    "content.xml": (f"<office:document-content><text:p>{text}</text:p>" +
+                                    "<text:p>and words that the packer packs</text:p>" * 20).encode()})
+
+
+def archive(entries, comment=b""):
+    """A ZIP that is no Office file, of these entries {name: bytes} packed with deflate, as the owner's apps pack a
+    file into one (owner API 1.399) and as zip -r packs a folder."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as package:
+        for name, data in entries.items():
+            package.writestr(name, data)
+        package.comment = comment
+    return buf.getvalue()
+
+
+# ZIPs that honest writers made on a Mac (28 November 2026), as their bytes: zip from stdin (a Zip64 record with no
+# full field), tar -a of a folder with an empty file, Python's zipfile writing stored files to a pipe, and Go's
+# archive/zip with Store (stored files with their sizes after them). Each holds no login.
+HONEST_ZIPS = {
+    "zip from stdin": base64.b64decode(
+        "UEsDBC0AAAAIAJeIfF2L1/R1//////////8BABQALQEAEAASAAAAAAAAABEAAAAAAAAAy8nMS1XIz0vlygExSsrzuQBQSwECHgMtAAAA"
+        "CACXiHxdi9f0dREAAAASAAAAAQAAAAAAAAABAAAAsBEAAAAALVBLBgYsAAAAAAAAAB4DLQAAAAAAAAAAAAEAAAAAAAAAAQAAAAAAAAAv"
+        "AAAAAAAAAEQAAAAAAAAAUEsGBwAAAABzAAAAAAAAAAEAAABQSwUGAAAAAAEAAQAvAAAARAAAAAAA"),
+    "tar -a": base64.b64decode(
+        "UEsDBBQAAAAAAJaIfF0AAAAAAAAAAAAAAAAHACAAZm9sZGVyL3V4CwABBPUBAAAEAAAAAFVUDQAHnfsKa537Cmud+wprUEsDBAoACAAA"
+        "AJaIfF0AAAAAAAAAAAAAAAAQACAAZm9sZGVyL2VtcHR5LnR4dHV4CwABBPUBAAAEAAAAAFVUDQAHnfsKa537Cmud+wprUEsHCAAAAAAA"
+        "AAAAAAAAAFBLAwQUAAgACACWiHxdAAAAAAAAAAAAAAAADAAgAGZvbGRlci9hLnR4dHV4CwABBPUBAAAEAAAAAFVUDQAHnfsKa537Cmud"
+        "+wpry0jNycnnAgBQSwcIIDA6NggAAAAGAAAAUEsBAhQDFAAAAAAAloh8XQAAAAAAAAAAAAAAAAcAGAAAAAAAAAAAAO1BAAAAAGZvbGRl"
+        "ci91eAsAAQT1AQAABAAAAABVVAUAAZ37CmtQSwECCgMKAAgAAACWiHxdAAAAAAAAAAAAAAAAEAAYAAAAAAAAAAAApIFFAAAAZm9sZGVy"
+        "L2VtcHR5LnR4dHV4CwABBPUBAAAEAAAAAFVUBQABnfsKa1BLAQIUAxQACAAIAJaIfF0gMDo2CAAAAAYAAAAMABgAAAAAAAAAAACkgaMA"
+        "AABmb2xkZXIvYS50eHR1eAsAAQT1AQAABAAAAABVVAUAAZ37CmtQSwUGAAAAAAMAAwD1AAAABQEAAAAA"),
+    "zipfile to a pipe": base64.b64decode(
+        "UEsDBBQACAAAAJaIfF0AAAAAAAAAAAAAAAAFAAAAYS50eHRoZWxsbwpQSwcIIDA6NgYAAAAGAAAAUEsDBBQACAAAAJaIfF0AAAAAAAAA"
+        "AAAAAAAJAAAAZW1wdHkudHh0UEsHCAAAAAAAAAAAAAAAAFBLAQIUAxQACAAAAJaIfF0gMDo2BgAAAAYAAAAFAAAAAAAAAAAAAACAAQAA"
+        "AABhLnR4dFBLAQIUAxQACAAAAJaIfF0AAAAAAAAAAAAAAAAJAAAAAAAAAAAAAACAATkAAABlbXB0eS50eHRQSwUGAAAAAAIAAgBqAAAA"
+        "cAAAAAAA"),
+    "Go Store": base64.b64decode(
+        "UEsDBBQACAAAAAAAAAAAAAAAAAAAAAAAAAAFAAAAYS50eHRoZWxsbwpQSwcIIDA6NgYAAAAGAAAAUEsDBBQACAAAAAAAAAAAAAAAAAAA"
+        "AAAAAAAJAAAAZW1wdHkudHh0UEsHCAAAAAAAAAAAAAAAAFBLAQIUABQACAAAAAAAAAAgMDo2BgAAAAYAAAAFAAAAAAAAAAAAAAAAAAAA"
+        "AABhLnR4dFBLAQIUABQACAAAAAAAAAAAAAAAAAAAAAAAAAAJAAAAAAAAAAAAAAAAADkAAABlbXB0eS50eHRQSwUGAAAAAAIAAgBqAAAA"
+        "cAAAAAAA"),
+}
+
+
+class Pipe(io.RawIOBase):
+    """A stream that zipfile cannot seek in, as a pipe: it writes each file's sizes after its bytes."""
+
+    def __init__(self):
+        super().__init__()
+        self.written = bytearray()
+
+    def writable(self):
+        return True
+
+    def write(self, data):
+        self.written += data
+        return len(data)
+
+
+def piped(entries, method=zipfile.ZIP_STORED):
+    """A ZIP of these entries {name: bytes} as zipfile writes it to a pipe: each file with its sizes after it (bit 3)
+    and a data descriptor, as Go's archive/zip with Store and tar -a for an empty file write them."""
+    pipe = Pipe()
+    with zipfile.ZipFile(pipe, "w", method) as package:
+        for name, data in entries.items():
+            package.writestr(name, data)
+    return bytes(pipe.written)
+
+
+def with_zip64(data):
+    """The ZIP `data` with a Zip64 record and locator before its end record, which name what it does, as zip writes
+    from stdin, though no field of the end record is full."""
+    end = data.rfind(b"PK\x05\x06")
+    count, size, at = struct.unpack_from("<HII", data, end + 10)
+    return data[:end] + struct.pack("<IQHHIIQQQQ", 0x06064b50, 44, 45, 45, 0, 0, count, count, size, at) + \
+        struct.pack("<IIQI", 0x07064b50, 0, end, 1) + data[end:]
+
+
+def with_apk_block(data, value=b"a signature, and its certificates"):
+    """The ZIP `data` with an APK Signing Block before its central directory, as each APK signed with scheme v2 or later
+    holds: its size, one pair (a length, an id, a value), its size again, its magic."""
+    end = data.rfind(b"PK\x05\x06")
+    at = struct.unpack_from("<I", data, end + 16)[0]
+    pairs = struct.pack("<QI", 4 + len(value), 0x7109871A) + value
+    block = struct.pack("<Q", len(pairs) + 24) + pairs + struct.pack("<Q", len(pairs) + 24) + b"APK Sig Block 42"
+    return data[:at] + block + data[at:end + 16] + struct.pack("<I", at + len(block)) + data[end + 20:]
+
+
+def local_header(name, method, data, crc, csize, usize, flags=0, extra=b""):
+    """A ZIP's local header of one file, with its bytes after it."""
+    return struct.pack("<IHHHHHIIIHH", 0x04034b50, 20, flags, method, 0, 0, crc, csize, usize, len(name),
+                       len(extra)) + name + extra + data
+
+
+def central_header(name, method, csize, crc, usize, at, flags=0, extra=b""):
+    """A ZIP's central directory record of one file whose local header is at `at`."""
+    return struct.pack("<IHHHHHHIIIHHHHHII", 0x02014b50, 20, 20, flags, method, 0, 0, crc, csize, usize, len(name),
+                       len(extra), 0, 0, 0, 0, at) + name + extra
+
+
+def end_record(count, size, at, comment=b""):
+    """A ZIP's end record: `count` files in a directory of `size` bytes at `at`."""
+    return struct.pack("<IHHHHIIH", 0x06054b50, 0, 0, count, count, size, at, len(comment)) + comment
+
+
+def crafted_zip(entries, extra=b"", prefix=b""):
+    """A ZIP written by hand, as an attacker writes one: each entry a dict of name and data (its packed bytes), method
+    and sizes for its local header (l...) and for the central directory (c...), crc, flags and an extra field; `extra`
+    lies between the files and the central directory (a local header that the directory does not name); `prefix`
+    before the first file, counted by the offsets (a self-extracting program made so)."""
+    out, central = prefix, b""
+    for e in entries:
+        at, name = len(out), e["name"]
+        out += local_header(name, e["lmethod"], e["data"], e["crc"], e["lcsize"], e["lusize"], e.get("lflags", 0),
+                            e.get("extra", b""))
+        central += central_header(name, e["cmethod"], e["ccsize"], e["crc"], e["cusize"], at, e.get("cflags", 0),
+                                  e.get("extra", b""))
+    out += extra
+    return out + central + end_record(len(entries), len(central), len(out))
+
+
+def stored_entry(name, data, **fields):
+    """One stored entry of crafted_zip whose two headers agree, with these fields changed."""
+    return dict(dict(name=name, data=data, lmethod=0, cmethod=0, lcsize=len(data), ccsize=len(data),
+                     lusize=len(data), cusize=len(data), crc=zlib.crc32(data)), **fields)
+
+
+def zip64_hidden(hidden, shown):
+    """A ZIP whose end record names a directory of one file, `hidden`, and whose Zip64 locator and record name another
+    of one file, `shown` (name, bytes each, stored): zipfile reads the second, unzip the first."""
+    def local(name, data):
+        return struct.pack("<IHHHHHIIIHH", 0x04034b50, 45, 0, 0, 0, 0, zlib.crc32(data), len(data), len(data),
+                           len(name), 0) + name + data
+
+    def central(name, data, at):
+        return struct.pack("<IHHHHHHIIIHHHHHII", 0x02014b50, 45, 45, 0, 0, 0, 0, zlib.crc32(data), len(data),
+                           len(data), len(name), 0, 0, 0, 0, 0, at) + name
+    first = local(*hidden)
+    body = first + local(*shown)
+    at_a, body = len(body), body + central(*hidden, 0)
+    at_b = len(body)
+    body += central(*shown, len(first))
+    record = len(body)
+    body += struct.pack("<IQHHIIQQQQ", 0x06064b50, 44, 45, 45, 0, 0, 1, 1, len(body) - at_b, at_b)
+    body += struct.pack("<IIQI", 0x07064b50, 0, record, 1)
+    return body + struct.pack("<IHHHHIIH", 0x06054b50, 0, 0, 1, 1, at_b - at_a, at_a, 0)
+
+
+def png_ztxt(size, fill=b" "):
+    """A PNG whose zTXt chunk packs `size` bytes of `fill`: small to keep, large to unpack."""
+    pack = zlib.compressobj(9)
+    packed = b"".join(pack.compress(fill * (1 << 16)) for _ in range(size >> 16)) + pack.flush()
+    return png_with((b"zTXt", b"Comment\x00\x00" + packed))
+
+
 ZSTANDARD = 93      # Python 3.14's zipfile unpacks it whole too; an older one cannot write it
 
 
@@ -2141,20 +2453,19 @@ class AgentFiles(ChatApps):
                 **{f"flags {bit:#x}": entry_says(honest, name, flags=bit) for bit in (0x01, 0x20, 0x40)}}
         for lie, data in lies.items():
             mime, kind = (hub.DOCX, "Word document") if lie.startswith("stored") else (hub.XLSX, "spreadsheet")
-            for inbound in (False, True):
-                tracemalloc.start()
-                try:
-                    with self.assertRaises(hub.Refusal, msg=(lie, inbound)) as refused:
-                        list(hub.ooxml_texts(data, mime, kind, inbound=inbound))
-                    peak = tracemalloc.get_traced_memory()[1]
-                finally:
-                    tracemalloc.stop()
-                self.assertEqual((refused.exception.status, str(refused.exception)),
-                                 (415, f"these bytes are not a {kind}"), (lie, inbound))
-                self.assertLess(peak, 1 << 20, (lie, inbound))        # 4 MiB unpacked would be the budget's read
+            tracemalloc.start()
+            try:
+                with self.assertRaises(hub.Refusal, msg=lie) as refused:
+                    list(hub.ooxml_texts(data, mime, kind))
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+            self.assertEqual((refused.exception.status, str(refused.exception)), (415, f"these bytes are not a {kind}"),
+                             lie)
+            self.assertLess(peak, 1 << 20, lie)                     # 4 MiB unpacked would be the budget's read
         with patch.object(hub, "CHAT_FILE_UNPACK", 1000):           # a part that states more than is left
             with self.assertRaises(hub.Refusal) as refused:
-                list(hub.ooxml_texts(file, hub.XLSX, "spreadsheet", inbound=True))
+                list(hub.ooxml_texts(file, hub.XLSX, "spreadsheet"))
         self.assertEqual(refused.exception.status, 413)
 
     def test_an_office_part_that_packs_larger_than_it_states_is_read(self):
@@ -2179,8 +2490,105 @@ class AgentFiles(ChatApps):
         file = entry_says(file, "xl/empty.xml", method=zipfile.ZIP_DEFLATED)
         self.assertEqual(zipfile.ZipFile(io.BytesIO(file)).read("xl/theme/themeManager.xml"), xml)
         self.assertEqual(zipfile.ZipFile(io.BytesIO(file)).read("xl/empty.xml"), b"")
-        for inbound in (False, True):
-            self.assertIn("a:themeManager", " ".join(hub.ooxml_texts(file, hub.XLSX, "spreadsheet", inbound=inbound)))
+        self.assertIn("a:themeManager", " ".join(hub.ooxml_texts(file, hub.XLSX, "spreadsheet")))
+
+    def test_a_zip_s_files_are_unpacked_within_bounds_and_never_by_their_stated_sizes(self):
+        """The search of a ZIP's files (owner API 1.399). A file is unpacked from the ZIP's own bytes with a hard cap,
+        never to the size that its directory states: one that states 1,000 bytes and unpacks to 64 MiB is unpacked to
+        ATTACH_MAX and one byte, and a person's ZIP is refused there (413), as one that states more is, before a byte
+        of it is unpacked. All of a ZIP's files unpack to at most CHAT_FILE_UNPACK, by their stated sizes too, and
+        their packed bytes are read once. Past a bound a person's ZIP is refused, and the owner's is taken, each file
+        searched up to the bound: a login in the first bytes of his file that unpacks past it is found. Bugs: a ZIP of
+        64 KB that holds the hub's memory and time (a bomb), a directory that lies about a size, entries that name the
+        same packed bytes again and again, the owner's ZIP refused at a bound or its large file not searched."""
+        self.canary()
+        honest = archive({"bomb.txt": b" " * (64 << 20)})
+        lying = entry_says(honest, "bomb.txt", usize=1000)
+        noise = b"".join(hashlib.sha256(b"%d" % n).digest() for n in range(500))       # packs to its own size
+        line = f"KEY={CANARY}\n".encode() + b"and words that the packer packs " * 20
+
+        def peak_of(check, data):
+            tracemalloc.start()
+            try:
+                return check(data), tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+        with patch.object(hub, "ATTACH_MAX", 1 << 20):
+            # a person's stated size past the bound unpacks nothing; a lie, and the owner's file, unpack no more than
+            # the bound and one byte (64 MiB unpacked would be the stated size's)
+            for name, data, most in (("states 1,000 bytes", lying, 4 << 20), ("states 64 MiB", honest, 3 << 19)):
+                tracemalloc.start()
+                try:
+                    with self.assertRaises(hub.ReaderBound, msg=name) as refused:
+                        hub.inbound_bytes_checked(data)
+                    peak = tracemalloc.get_traced_memory()[1]
+                finally:
+                    tracemalloc.stop()
+                self.assertEqual((refused.exception.status, str(refused.exception), peak < most),
+                                 (413, "a file in the ZIP is larger than 1 MiB unpacked", True), (name, peak))
+                taken, peak = peak_of(hub.owner_file_checked, data)
+                self.assertEqual((taken, peak < 4 << 20), (None, True), (name, peak))
+            first = archive({"big.log": line + b" " * (2 << 20)})
+            self.assertNotIn(CANARY.encode(), first)
+            with self.assertRaises(hub.Refusal) as found:
+                hub.owner_file_checked(first)
+            self.assertEqual((getattr(found.exception, "extra", None) or {}).get("code"), "login_as_file")
+        parts = {f"part{n}.txt": b"words " * 100_000 for n in range(4)}     # 600,000 bytes each, past 2 MiB in all
+        with patch.object(hub, "CHAT_FILE_UNPACK", 2 << 20):
+            for name, data, status, words in (
+                    ("unpacks past the bound", archive(parts), 413,
+                     "the ZIP unpacks to more than 2 MB, more than the hub's check for saved keys reads"),
+                    ("names its packed bytes twice", entry_again(archive({"a.bin": noise}), "a.bin"), 422,
+                     hub.ZIP_UNREAD),
+                    ("has 5,001 entries", entry_again(archive({"a": b""}), "a", 5000), 422, hub.ZIP_MANY)):
+                with self.assertRaises(hub.TooCostly, msg=name) as refused:
+                    hub.inbound_bytes_checked(data)
+                self.assertEqual((refused.exception.status, str(refused.exception)), (status, words), name)
+                self.assertIsNone(hub.owner_file_checked(data), name)
+            first = archive({"a.env": line, **parts})          # a login before the bound: the owner's ZIP is refused
+            self.assertNotIn(CANARY.encode(), first)
+            with self.assertRaises(hub.Refusal) as found:
+                hub.owner_file_checked(first)
+            self.assertEqual((getattr(found.exception, "extra", None) or {}).get("code"), "login_as_file")
+        # One budget for the file, which the reader of each file in it shares (the attack reader of 28 November 2026: a
+        # ZIP of 426 PNGs, each with 60 MiB of packed text under its own reader's bound, held the check some 190 s): the
+        # PNGs' packed text, twice CHAT_FILE_UNPACK in all, and the steps of the reader of a PDF's pages
+        pdf = pdf_page(b"BT (a total) Tj ET " * 200)
+        steps = [1 << 30]
+        list(hub.PdfFile(pdf, [1 << 30], [1 << 20], steps).words())
+        steps = (1 << 30) - steps[0]
+        self.assertGreater(steps, 100)
+        with patch.object(hub, "CHAT_FILE_UNPACK", 1 << 20), patch.object(hub, "CHAT_FILE_WORK", steps * 3 // 2):
+            pictures = archive({f"p{n}.png": png_ztxt(900 << 10) for n in range(3)})     # 0.9 MiB each, 2 MiB in all
+            for name, data, words in (("PNGs", pictures, "the file unpacks to more than 2 MB, more than the hub's "
+                                                         "check for saved keys reads"),
+                                      ("PDFs", archive({"a.pdf": pdf, "b.pdf": pdf}), hub.PDF_TOO_MUCH)):
+                with self.assertRaises(hub.ReaderBound, msg=name) as refused:
+                    hub.inbound_bytes_checked(data)
+                self.assertEqual((refused.exception.status, str(refused.exception)), (413, words), name)
+                self.assertIsNone(hub.owner_file_checked(data), name)
+            hub.inbound_bytes_checked(png_ztxt(900 << 10))      # one of each passes its own reader's bound
+            hub.inbound_bytes_checked(pdf)
+        # and a packed text with no space is cut past the longest stretch that the search reads, which it then refuses:
+        # until then the whole of it was held and copied at each step (32 MiB of "A": 1.24 s, twice that in memory)
+        with patch.object(hub, "CHAT_FILE_STRETCH", 1 << 20):
+            tracemalloc.start()
+            try:
+                with self.assertRaises(hub.TooCostly) as refused:
+                    hub.inbound_bytes_checked(png_ztxt(16 << 20, b"A"))
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+        self.assertEqual((str(refused.exception), peak < 12 << 20), (hub.CHAT_FILE_TOO_MUCH, True), peak)
+        # after its last byte that is no printable ASCII, so that no login lies across two pieces: a cut at the end of
+        # a block split a login after 13 MiB of 0xFF into two runs of 10, and the file passed (the attack reader)
+        across = b"\xff" * ((2 << 20) - 10) + CANARY.encode() + b"\xff" * 1000
+        pack = zlib.compressobj(9)
+        across = png_with((b"zTXt", b"Comment\x00\x00" + pack.compress(across) + pack.flush()))
+        with patch.object(hub, "CHAT_FILE_STRETCH", 1 << 20):
+            with self.assertRaises(hub.Refusal) as found:
+                hub.inbound_bytes_checked(across)
+        self.assertEqual((getattr(found.exception, "extra", None) or {}).get("code"), "login_as_file")
 
     def test_the_upload_checks_the_bytes_before_the_hub_keeps_them(self):
         self.canary()
