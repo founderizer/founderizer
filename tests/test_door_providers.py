@@ -8,6 +8,7 @@ import calendar
 import json
 import time
 import unittest
+import urllib.parse
 from unittest.mock import patch
 
 import door_providers
@@ -199,6 +200,171 @@ class Cloudflare(Provider):
             self.run_plan(d, answers)
         self.assertEqual(self.decide("change", "PATCH", f"/zones/{ZONE}/dns_records/{'f' * 32}",
                                      content=b'{"content": "x"}').kind, "own")
+
+    REC, TXT = "c" * 32, "d" * 32
+    VALUE = "Ab_-" + "x" * 38 + "A"      # 43 characters of base64url, as an ACME DNS-01 value (its last one of 16)
+
+    def zone_answers(self, below=(), wildcard=(), zone="example.com", rows=None, record=None, pages=1):
+        """Cloudflare's stand-in for the rules of a name of the tailnet, in the order that the Stub matches: the name's
+        own record, the reads below the name and of a wildcard above it, the other reads of the zone's records, then
+        the zone itself (its URL starts each other one, so it goes last)."""
+        records = f"{self.BASE}/zones/{ZONE}/dns_records"
+        listed = lambda rows: list(rows) if isinstance(rows, (list, tuple)) else rows   # noqa: E731 (a dict: no list)
+        own = dict({"id": self.REC, "type": "A", "name": "t1.example.com", "content": "100.88.1.2",
+                    "proxied": False}, **(record or {}))
+        return [(("GET", f"{records}/{self.REC}"), (200, {"result": own})),
+                (("GET", f"{records}?name.endswith="),
+                 (200, {"result": listed(below), "result_info": {"page": 1, "total_pages": pages}})),
+                (("GET", f"{records}?name.exact=%2A."), (200, {"result": listed(wildcard)})),
+                (("GET", records), (200, {"result": [{"id": self.REC}] if rows is None else rows})),
+                (("POST", records), (200, {"result": {"id": self.TXT}})),
+                (("GET", f"{self.BASE}/zones/{ZONE}"), (200, {"result": {"id": ZONE, "name": zone}}))]
+
+    def test_a_name_of_the_tailnet_is_a_new_record_of_the_zone_that_is_never_proxied(self):
+        """A name for a server of the tailnet, with no Cloudflare key on that server: only a name inside the zone (not
+        its own name) that has no record yet, none below it and no wildcard above it, only for an address of the
+        tailnet, and never proxied."""
+        for address, kind in (("100.88.1.2", "A"), ("fd7a:115c:a1e0::5", "AAAA")):
+            with self.subTest(address=address):
+                d = self.decide("host-record", ZONE, "t1.example.com", address)
+                self.assertEqual(d.kind, "rule")
+                stub, out = self.run_plan(d, self.zone_answers(rows=[]))
+                self.assertEqual([(c["method"], urllib.parse.unquote(c["url"].removeprefix(self.BASE)))
+                                  for c in stub.calls],
+                                 [("GET", f"/zones/{ZONE}"),
+                                  ("GET", f"/zones/{ZONE}/dns_records?name.exact=t1.example.com"),
+                                  ("GET", f"/zones/{ZONE}/dns_records?name.endswith=.t1.example.com"),
+                                  ("GET", f"/zones/{ZONE}/dns_records?name.exact=*.example.com"),
+                                  ("POST", f"/zones/{ZONE}/dns_records")])
+                self.assertEqual(json.loads(stub.calls[-1]["body"]),
+                                 {"type": kind, "name": "t1.example.com", "content": address, "proxied": False,
+                                  "ttl": 60, "comment": "the door: a name of the tailnet"})
+                self.no_secret_in(stub, out, "token-of-the-door")
+        for address in ("192.0.2.1", "100.63.255.255", "100.128.0.0", "10.0.0.1", "fd7a:115c:a1e1::5", "::1",
+                        "100.88.1.2/32", "fd7a:115c:a1e0::5%eth0", "x"):
+            with self.subTest(address=address):
+                self.assertEqual(self.decide("host-record", ZONE, "t1.example.com", address).kind, "refused")
+        self.assertEqual(self.decide("host-record", "z" * 32, "t1.example.com", "100.88.1.2").kind, "refused")
+        for name in ("_acme-challenge.t1.example.com", "*.example.com", "T1.example.com", "t1.example.com."):
+            with self.subTest(name=name):
+                self.assertEqual(self.decide("host-record", ZONE, name, "100.88.1.2").kind, "refused")
+        cases = (("www.example.com", {"rows": [{"id": "x"}]}, "a change of it goes through change"),
+                 ("dev.example.com", {"rows": [], "below": [{"id": "x"}]}, "names below that name have records"),
+                 ("t1.example.com", {"rows": [], "below": [{"id": "x", "type": "TXT",
+                                                            "name": "_acme-challenge.t1.example.com"}]},
+                  "names below that name have records"),
+                 ("t1.example.com", {"rows": {}}, "holds no list of records"),
+                 ("t1.example.com", {"rows": [], "wildcard": {}}, "holds no list of records"),
+                 ("t1.example.com", {"rows": [], "wildcard": [{"id": "x"}]}, "a wildcard record serves that name"),
+                 ("example.com", {"rows": []}, "not inside the zone, or it is the zone's own name"),
+                 ("t1.example.org", {"rows": []}, "not inside the zone, or it is the zone's own name"),
+                 ("api.dev", {"rows": []}, "not inside the zone, or it is the zone's own name"))
+        for name, answers, words in cases:
+            with self.subTest(name=name):
+                d = self.decide("host-record", ZONE, name, "100.88.1.2")
+                with self.assertRaisesRegex(door_providers.Stop, words):
+                    self.run_plan(d, self.zone_answers(**answers))
+
+    def test_an_acme_challenge_goes_only_to_a_name_whose_one_record_the_door_made(self):
+        """A certificate's DNS-01 challenge, set by the door: only for a name inside the zone whose record the door
+        made, which is that name's only record, of the tailnet and not proxied, with no record below it but its own
+        challenge. So neither the name's certificate nor its wildcard one covers a name that was there before, and an
+        order of the name with its wildcard, or a renewal, sets a second value where the first one still is."""
+        made = {"made": lambda key: key == f"/zones/{ZONE}/dns_records/{self.REC}"}
+        self.assertEqual(self.decide("acme-challenge", ZONE, self.REC, "t1.example.com", self.VALUE).kind,
+                         "refused")                                     # the door made no record: no lookup says so
+        d = self.decide("acme-challenge", ZONE, self.REC, "t1.example.com", self.VALUE, lookups=made)
+        self.assertEqual(d.kind, "rule")
+        stub, out = self.run_plan(d, self.zone_answers())
+        self.assertEqual([(c["method"], urllib.parse.unquote(c["url"].removeprefix(self.BASE))) for c in stub.calls],
+                         [("GET", f"/zones/{ZONE}"), ("GET", f"/zones/{ZONE}/dns_records/{self.REC}"),
+                          ("GET", f"/zones/{ZONE}/dns_records?name.exact=t1.example.com"),
+                          ("GET", f"/zones/{ZONE}/dns_records?name.endswith=.t1.example.com"),
+                          ("POST", f"/zones/{ZONE}/dns_records")])
+        self.assertEqual(json.loads(stub.calls[-1]["body"]),
+                         {"type": "TXT", "name": "_acme-challenge.t1.example.com", "content": f'"{self.VALUE}"',
+                          "ttl": 60, "comment": "the door: an ACME challenge"})
+        self.no_secret_in(stub, out, "token-of-the-door")
+        challenge = {"id": self.TXT, "type": "TXT", "name": "_acme-challenge.t1.example.com"}
+        stub, _ = self.run_plan(d, self.zone_answers(below=[challenge]))
+        self.assertEqual(stub.calls[-1]["method"], "POST")
+        for answers, words in (
+                ({"below": [challenge, {"id": "e" * 32, "name": "www.t1.example.com"}]},
+                 "names below that name have records"),
+                ({"below": [{"id": "e" * 32, "name": "x._acme-challenge.t1.example.com"}]},
+                 "names below that name have records"),
+                ({"below": [{"id": "e" * 32, "name": "_acme-challenge.www.t1.example.com"}]},
+                 "names below that name have records"),
+                ({"below": [{"id": "e" * 32}]}, "names below that name have records"),
+                ({"below": ["_acme-challenge.t1.example.com"]}, "names below that name have records"),
+                ({"below": [dict(challenge, type="CNAME")]}, "names below that name have records"),
+                ({"below": [challenge], "pages": 2}, "names below that name have records"),
+                ({"below": {}}, "holds no list of records"),
+                ({"record": {"proxied": True}}, "no record of that name, not proxied"),
+                ({"record": {"type": "CNAME"}}, "no record of that name, not proxied"),
+                ({"record": {"content": "192.0.2.1"}}, "no record of that name, not proxied"),
+                ({"record": {"name": "www.example.com"}}, "no record of that name, not proxied"),
+                ({"record": {"proxied": None}}, "no record of that name, not proxied"),
+                ({"rows": [{"id": self.REC}, {"id": "e" * 32}]}, "holds other records too"),
+                ({"rows": [{"id": "e" * 32}]}, "holds other records too"),
+                ({"rows": []}, "holds other records too"),
+                ({"zone": "example.org"}, "not inside the zone")):
+            with self.subTest(answers=answers):
+                with self.assertRaisesRegex(door_providers.Stop, words):
+                    self.run_plan(d, self.zone_answers(**answers))
+        for args in ((ZONE, self.REC, "t1.example.com", self.VALUE[:-1]),
+                     (ZONE, self.REC, "t1.example.com", self.VALUE + "x"),
+                     (ZONE, self.REC, "t1.example.com", "+" + self.VALUE[1:]),
+                     (ZONE, "r1", "t1.example.com", self.VALUE),
+                     (ZONE, self.REC, "T1.example.com", self.VALUE)):
+            with self.subTest(args=args):
+                self.assertEqual(self.decide("acme-challenge", *args, lookups=made).kind, "refused")
+
+    def test_the_end_of_a_challenge_goes_only_to_a_challenge_that_the_door_made(self):
+        record = f"/zones/{ZONE}/dns_records/{self.TXT}"
+        made = {"made": lambda key: key == record}
+        self.assertEqual(self.decide("acme-clear", ZONE, self.TXT).kind, "refused")
+        d = self.decide("acme-clear", ZONE, self.TXT, lookups=made)
+        self.assertEqual(d.kind, "rule")
+        txt = {"id": self.TXT, "type": "TXT", "name": "_acme-challenge.t1.example.com", "content": self.VALUE}
+        answers = [(("GET", f"{self.BASE}{record}"), (200, {"result": txt})),
+                   (("DELETE", f"{self.BASE}{record}"), (200, {"result": {"id": self.TXT}}))]
+        stub, _ = self.run_plan(d, answers)
+        self.assertEqual([(c["method"], c["url"]) for c in stub.calls],
+                         [("GET", f"{self.BASE}{record}"), ("DELETE", f"{self.BASE}{record}")])
+        for other in ({"type": "A"}, {"name": "t1.example.com"}, {"name": "x._acme-challenge.example.com"}):
+            with self.subTest(other=other):
+                with self.assertRaisesRegex(door_providers.Stop, "no ACME challenge"):
+                    self.run_plan(d, [(("GET", f"{self.BASE}{record}"), (200, {"result": dict(txt, **other)})),
+                                      (("DELETE", f"{self.BASE}{record}"), (200, {}))])
+
+    def test_the_three_rules_run_one_after_the_other_by_what_the_door_made(self):
+        """The name, its challenge and the challenge's end, one after the other, with what each write made kept as the
+        door keeps it (made_keys): the key that host-record's answer gives is the one that acme-challenge asks for, and
+        the challenge's is the one that acme-clear asks for."""
+        kept = set()
+        lookups = {"made": kept.__contains__}
+
+        def run(d, answers):
+            stub = Stub(answers)
+            ctx = dict(stub.ctx(d.target), made=kept.add)
+            return stub, door_providers.execute(d.plan, ctx)
+
+        run(self.decide("host-record", ZONE, "t1.example.com", "100.88.1.2"),
+            [(("POST", f"{self.BASE}/zones/{ZONE}/dns_records"), (200, {"result": {"id": self.REC}})),
+             *[a for a in self.zone_answers(rows=[]) if a[0][0] == "GET"]])
+        self.assertEqual(kept, {f"/zones/{ZONE}/dns_records/{self.REC}"})
+        d = self.decide("acme-challenge", ZONE, self.REC, "t1.example.com", self.VALUE, lookups=lookups)
+        self.assertEqual(d.kind, "rule")
+        run(d, self.zone_answers())
+        self.assertIn(f"/zones/{ZONE}/dns_records/{self.TXT}", kept)
+        d = self.decide("acme-clear", ZONE, self.TXT, lookups=lookups)
+        self.assertEqual(d.kind, "rule")
+        stub, _ = run(d, [(("GET", f"{self.BASE}/zones/{ZONE}/dns_records/{self.TXT}"),
+                           (200, {"result": {"id": self.TXT, "type": "TXT",
+                                             "name": "_acme-challenge.t1.example.com"}})),
+                          (("DELETE", f"{self.BASE}/zones/{ZONE}/dns_records/{self.TXT}"), (200, {}))])
+        self.assertEqual(stub.calls[-1]["method"], "DELETE")
 
     def test_a_new_tunnel_hostname_goes_before_the_catch_all(self):
         d = self.decide("tunnel-route", TUNNEL, "app.example.com", "3000")

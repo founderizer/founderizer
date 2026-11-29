@@ -5570,6 +5570,17 @@ class MadeDeletes(DoorCase):
         self.assertEqual(self.stubs.model_calls(), [])
         self.assertEqual(door.read_json(door.MADE_FILE, {})["hetzner:one"].keys(), {"/servers/42"})
 
+    def test_the_door_s_lookups_say_what_a_write_made_at_that_target(self):
+        """A Cloudflare record that a write through the door made at one account takes an ACME challenge there as a
+        rule (door_providers.cloudflare's acme-challenge and acme-clear ask lookups' `made`), and in no other account,
+        and no other record does."""
+        key = f"/zones/{ZONE}/dns_records/{'c' * 32}"
+        self.door.keep_made("cloudflare:one", key)
+        access = self.door.access()
+        self.assertTrue(self.door.lookups(access, "cloudflare:one")["made"](key))
+        self.assertFalse(self.door.lookups(access, "cloudflare:two")["made"](key))
+        self.assertFalse(self.door.lookups(access, "cloudflare:one")["made"](key[:-1] + "d"))
+
     def test_what_one_account_made_is_not_made_in_another(self):
         self.assertTrue(self.call(ONE, "cloudflare:one", "change", "POST", f"/zones/{ZONE}/dns_records",
                                   content=b'{"type": "A"}')["ok"])

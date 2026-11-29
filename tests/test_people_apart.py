@@ -34,7 +34,8 @@ def setUpModule():
 def load_tests(loader, _tests, _pattern):
     """Only the tests of this file: the fixture that it borrows from test_ui_api.py carries its own."""
     suite = unittest.TestSuite()
-    for cls in (SessionPerson, BirthLabel, Feedback, P22, R3, R6, P10, P13, P14, P21, P23, P9, HistoryApart, Switch):
+    for cls in (SessionPerson, BirthLabel, Feedback, P22, R3, R6, P10, P13, P14, P21, ApartDirectory, P23, P9,
+                HistoryApart, Switch):
         suite.addTests(cls(name) for name in cls.__dict__ if name.startswith("test_"))
     return suite
 
@@ -553,13 +554,21 @@ class R3(Apart):
                          hub.APART_ACCESS.format(tool="sign_in"))
 
     def test_a_refusal_names_no_tool_that_the_session_lacks(self):
-        """A customer's closed window that calls set_duty reads "You have no tool named set_duty.", as today: it never
-        had the tool, and it has no report_up to ask with. The bug: the refusal tells a window with five tools to use
-        report_up, which it does not have (the fit reader of R3, S1)."""
+        """A customer's closed window that calls set_duty reads APART_NONE, which names no tool: it has no report_up
+        to ask with. Every person's session reads the same refusal of a tool of APART_REFUSED, whether it would have
+        it or not. The bugs: the refusal tells a window with five tools to use report_up, which it does not have (the
+        fit reader of R3, S1); or "You have no tool named create_login" tells a person that the owner did not allow
+        the agent that tool (Door's read, NIT)."""
         bea = self.person("Bea", "customer", test_contacts_v2.BEA)["id"]
         _, here, _ = self.window(test_contacts_v2.BEA, "Where is my parcel?")
         self.assertEqual(hub.session_person("studio", here), bea)
-        self.assertEqual(self.refused("set_duty", here, request_id=str(uuid.uuid4())), "You have no tool named set_duty.")
+        self.assertEqual(self.refused("set_duty", here, request_id=str(uuid.uuid4())),
+                         hub.APART_NONE.format(tool="set_duty"))
+        lcid, _, _ = self.window(LUIS_WA, "Make me a login.")
+        _, work = self.opened_work(lcid)
+        for on in (False, True):            # the owner's vault_create switch of the agent does not show
+            hub.TEAM["agents"]["studio"]["vault_create"] = on
+            self.assertEqual(self.refused("create_login", work), hub.APART_ACCESS.format(tool="create_login"))
 
     def test_a_shell_off_tasks_refusal_names_no_tool_that_it_lacks(self):
         """The task that Luis's question opened with an agent whose Shell box is off has no report_up, so its refused
@@ -818,16 +827,15 @@ class P14(Apart):
                                                             text="And at eleven?", request_id=str(uuid.uuid4())))
 
     def test_a_refusal_says_nothing_of_another_persons_state(self):
-        """When the owner paused Ana's conversation, Luis's window reads only that she cannot get a message now; with
-        the switch off it reads that the owner paused her conversation, as today. The bug: a refusal tells Luis that
-        Ana is blocked, closed or paused, and which conversation she has (the security reader of R3, N3)."""
+        """When the owner paused Ana's conversation, Luis's window reads only that the person cannot get a message
+        now, in the one refusal of a person that it cannot reach (APART_UNREACHED); with the switch off it reads that
+        the owner paused her conversation, as today. The bug: a refusal tells Luis that Ana is blocked, closed or
+        paused, and which conversation she has (the security reader of R3, N3)."""
         acid, _, _ = self.window(ANA_WA, "Hello.")
         _, here, _ = self.window(LUIS_WA, "Ask Ana if the meeting is at ten.")
         hub.q("UPDATE conversations SET state='paused' WHERE id=?", (acid,))
         self.assertEqual(self.refused("message_contact", here, person="Ana", text="Is the meeting at ten?",
-                                      request_id=str(uuid.uuid4())),
-                         "Ana cannot get a message from this session now. Nothing was sent: tell the person of this "
-                         "session that it did not go.")
+                                      request_id=str(uuid.uuid4())), hub.APART_UNREACHED)
         self.apart(False)
         self.assertIn(f"The owner paused C-{acid}", self.refused("message_contact", here, person="Ana",
                                                                  text="Is the meeting at ten?",
@@ -931,6 +939,614 @@ class P21(Apart):
         for more, cut in (({"case_id": "R-1/C-1"}, "case_id"), ({"needs": "browser"}, "needs browser")):
             text, _ = hub.call_tool("studio", "create_task", dict(part, **more), work)
             self.assertNotIn(f"create_task with {cut}", text)
+
+
+class ApartDirectory(Apart):
+    """The follow-up of piece 1: a person's session reads the other agents by name and role, with no duty of theirs,
+    and a target that steers it with no check and no progress (b5-privacy.md, R3 and L4). studio is a lead, and vps,
+    of its team, holds a duty that is not in order, an item of its own and a repository; studio has a target with a
+    check and a progress. The planted words: "plumtree" (vps's standing work and holdings), "wake-up rule 9417" and
+    "progress 41.5"."""
+
+    CHECK, PROGRESS = "wake-up rule 9417", "progress 41.5"
+
+    def setUp(self):
+        super().setUp()
+        hub.TEAM["agents"]["studio"]["role"] = "lead"
+        hub.TEAM["agents"]["vps"].update(reports_to="studio", repos={"acme/plumtree-web": "read"})
+        t0 = hub.now()
+        self.duty = hub.ins("INSERT INTO responsibilities(agent,text,state,revision,created,updated,created_by,"
+                            "request_id,marker_kind) VALUES('vps','Watch the plumtree refunds of each customer.',"
+                            "'active',1,?,?,'manager',?,'no_watch')", (t0, t0, str(uuid.uuid4())))
+        hub.q("INSERT INTO standing(agent,scope,kind,words,author_kind,author,created) VALUES('vps','agent',"
+              "'instruction','Keep the plumtree log short.','owner','owner',?)", (t0,))
+        self.target = hub.ins("INSERT INTO standing(agent,scope,kind,words,measure,number,how,\"check\",progress,"
+                              "author_kind,author,created) VALUES('studio','agent','target','Answer each customer "
+                              "within a day.','replies within a day',95,'count the replies of each day',9417,41.5,"
+                              "'agent','studio',?)", (t0,))
+
+    def no_duty(self, text, where):
+        for word in ("plumtree", "NOT IN ORDER", "no watch", f"{hub.rref(self.duty)} "):
+            self.assertNotIn(word, text, where)
+
+    def has_duty(self, text, where):
+        self.assertIn("Watch the plumtree refunds of each customer", text, where)
+
+    def test_a_persons_start_see_team_and_see_capacity_name_no_duty_of_another_agent(self):
+        """In Ana's window of the lead, the team directory of the start, see_team and see_capacity name vps by name
+        and role, with no duty of vps, nor its state, its repository, its tools or when its helper was seen; the
+        lead's own task and its owner chat read them, as before. The bug: a person's session reads the other agents'
+        standing work and holdings (team_start_text, colleague_line, lead_overview, t_see_capacity), which are the
+        agents' own work and can name other people (the privacy reader of Tasks and board; Door's read, M1)."""
+        acid, here, _ = self.window(ANA_WA, "Who works on what?")
+        start = hub.start_text("studio", self.conversation_task(acid)["id"])
+        self.assertIn("(VPS) [worker] -- you give it tasks", start)         # no runtime and no holdings
+        self.assertNotIn("(VPS) [worker, ", start)
+        seen = self.ok("see_team", here)
+        self.assertIn("  vps: worker (VPS)\n", seen)
+        for where, text in (("start", start), ("see_team", seen), ("see_capacity", self.ok("see_capacity", here))):
+            self.assertIn("vps", text, where)
+            self.no_duty(text, where)
+        for word in ("can: shell", "helper seen"):
+            self.assertNotIn(word, seen)
+        own_tid, own = self.normal_task()
+        mine = hub.start_text("studio", own_tid)
+        self.assertIn("Duties: Watch the plumtree refunds of each customer", mine)
+        self.assertIn("GitHub acme/plumtree-web (read)", mine)
+        self.assertIn("helper seen", self.ok("see_team", own))
+        self.assertIn("NOT IN ORDER: no watch", self.ok("see_team", own))
+        self.has_duty(self.ok("see_capacity", own), "the agent's own task")
+        self.has_duty(hub.chat_team_once("studio"), "the owner chat")
+
+    def test_a_target_reaches_a_persons_session_with_no_check_and_no_progress(self):
+        """In Ana's window, the target's line keeps its words and its measure, and has no check and no progress: in
+        the start, in see_standing, in a closed window's brief and in the news of a change of its check; see_standing
+        there has no item of vps. The agent's own task and the owner chat read the check and the progress. The bug:
+        "its check is the one of wake-up rule 9417; progress 41.5" reaches a colleague, who reads the target by
+        design (L4) but not the agent's own work on it (standing_line, target_detail)."""
+        acid, here, _ = self.window(ANA_WA, "How fast do you answer?")
+        brief = hub.conversation_prompt("studio", hub.q1("SELECT * FROM conversations WHERE id=?", (acid,)),
+                                        hub.q1("SELECT * FROM people WHERE id=?", (self.ana,)))
+        for where, text in (("start", hub.start_text("studio", self.conversation_task(acid)["id"])),
+                            ("see_standing", self.ok("see_standing", here)), ("brief", brief)):
+            self.assertIn("Answer each customer within a day. [measure: replies within a day; reach 95", text, where)
+            self.assertNotIn(self.CHECK, text, where)
+            self.assertNotIn(self.PROGRESS, text, where)
+        self.assertNotIn("plumtree", self.ok("see_standing", here))
+        own_tid, own = self.normal_task()
+        for where, text in (("own start", hub.start_text("studio", own_tid)), ("own see_standing",
+                                                                                 self.ok("see_standing", own)),
+                            ("owner chat", hub.chat_recap_text("studio"))):
+            self.assertIn(f"{self.CHECK}; {self.PROGRESS}", text, where)
+        self.assertIn("Keep the plumtree log short.", self.ok("see_standing", own))
+        with hub.LOCK:          # the agent's own change of its own target, from no session of a person's
+            hub.target_update("studio", self.target, {"how": "count the replies of each hour"}, None)
+        self.says(ANA_WA, "And today?")
+        news = self.ok("read_messages", here)
+        self.assertIn("Standing item changed", news)
+        self.assertIn("count the replies of each hour", news)
+        self.assertNotIn(self.PROGRESS, news)
+        mine = " ".join(e["text"] for e in hub.q("SELECT text FROM events WHERE task=? AND kind='say'", (own_tid,)))
+        self.assertIn(f"count the replies of each hour; its check is the one of {self.CHECK}; {self.PROGRESS}", mine)
+
+    def test_with_the_switch_off_a_persons_session_reads_the_duties_and_the_targets_check_as_before(self):
+        """With people.apart off, Ana's start, see_team and see_capacity name vps's duty and its repository, and her
+        start and see_standing give the target's check and progress and vps's item, as before piece 1 (each of them
+        a substring of what each part gives). The bug: the label cuts what a person reads before the owner turns the
+        switch on."""
+        self.apart(False)
+        acid, here, _ = self.window(ANA_WA, "Who works on what?")
+        start = hub.start_text("studio", self.conversation_task(acid)["id"])
+        self.assertIn("Duties: Watch the plumtree refunds of each customer", start)
+        self.assertIn("GitHub acme/plumtree-web (read)", start)
+        self.assertIn("NOT IN ORDER: no watch", self.ok("see_team", here))
+        self.assertIn("[no watch]", self.ok("see_capacity", here))
+        standing = self.ok("see_standing", here)
+        for text in (start, standing):
+            self.assertIn(f"{self.CHECK}; {self.PROGRESS}", text)
+        self.assertIn("Keep the plumtree log short.", standing)
+
+    def test_a_persons_see_capacity_names_each_agent_of_the_team_by_name_and_role_only(self):
+        """In Ana's window of the lead, see_capacity names vps by name and role, with no secret that it may use, no
+        knowledge file, no repository, no account, no server and no open task, also with filters; the lead's own task
+        and the switch off read all of them, as before. The bug: a person learns through the lead which logins and
+        files a colleague holds, how much its account has left and how much work it has (capacity_text)."""
+        ref = "bws://11111111-2222-4333-8444-555555555555"
+        hub.TEAM.setdefault("logins", {})[ref] = {"title": "Plumtree shop admin"}
+        hub.TEAM["agents"]["vps"].update(secrets={ref: "use"}, repos={"acme/plumtree-web": "read"})
+        self.normal_task(owner="vps", title="Count the boxes")
+        _, here, _ = self.window(ANA_WA, "Who can help me?")
+        _, own = self.normal_task()
+        files = lambda agent, rev, strict=False: ["knowledge/plumtree-prices.md"] if agent == "vps" else []
+        with patch.object(hub, "profile_knowledge_files", files):
+            for args in ({}, {"expertise": "seo", "login": ref}):
+                seen = self.ok("see_capacity", here, **args)
+                self.assertIn("vps (VPS) [worker]", seen)
+                for word in ("lumtree", ref, "ACCOUNTS", "SERVERS", "Open tasks", "secrets"):
+                    self.assertNotIn(word, seen, args)
+            mine = self.ok("see_capacity", own)
+            self.apart(False)
+            off = self.ok("see_capacity", here)
+        for text in (mine, off):
+            for word in ("Plumtree shop admin", "knowledge/plumtree-prices.md", "acme/plumtree-web", "ACCOUNTS",
+                         "SERVERS", "Open tasks: "):
+                self.assertIn(word, text)
+
+    def test_a_persons_see_team_shows_no_report_and_the_session_decides_none(self):
+        """In the work that Luis's window opened with the lead, see_team shows neither the report of its own part nor
+        a report with no task, and decide_report is refused with APART_REPORT and decides nothing; with the switch off
+        see_team shows both and the session has decide_report. The bug: a person reads what the team reports, which
+        can name other people, and their words decide it (lead_overview, APART_TOOLS)."""
+        lcid, _, _ = self.window(LUIS_WA, "Is my refund on its way?")
+        work_tid, work = self.opened_work(lcid)
+        with hub.LOCK, hub.transaction():
+            part = hub.admit_task("studio", {"owner": "vps", "title": "Find the refund", "details": "",
+                                             "done_when": "found", "needs": "none", "goal": None, "goal_id": None,
+                                             "parent": work_tid, "follows": None, "case_id": None})
+        t0 = hub.now()
+        loose = hub.ins("INSERT INTO reports(from_agent,from_task,to_agent,kind,text,severity,delivered,created,"
+                        "request_id) VALUES('vps',NULL,'studio','outside_task','Ana asked for a refund twice.',"
+                        "'info','delivered',?,'r-loose')", (t0,))
+        hub.ins("INSERT INTO reports(from_agent,from_task,to_agent,kind,text,severity,delivered,created,request_id) "
+                "VALUES('vps',?,'studio','outside_task','The refund of Luis waits for the bank.','info','delivered',?,"
+                "'r-part')", (part, t0))
+        seen = self.ok("see_team", work)
+        self.assertIn("Find the refund", seen)
+        for word in ("REPORTS WAITING", "Ana asked", "waits for the bank", "decide_report"):
+            self.assertNotIn(word, seen)
+        self.assertNotIn("decide_report", self.names(work))
+        self.assertEqual(self.refused("decide_report", work, report_id=hub.upref(loose), decision="noted"),
+                         hub.APART_REPORT.format(tool="decide_report"))
+        self.assertIsNone(hub.q1("SELECT decided FROM reports WHERE id=?", (loose,))["decided"])
+        self.apart(False)
+        seen = self.ok("see_team", work)
+        self.assertIn("Ana asked for a refund twice.", seen)
+        self.assertIn("The refund of Luis waits for the bank.", seen)
+        self.assertIn("decide_report", self.names(work))
+
+    def test_a_persons_start_names_no_person_of_another_agents_list(self):
+        """Quilla is on vps's list only. The start of Ana's conversation task does not name her; the start of the
+        agent's own task does, and so does Ana's start with the switch off. The bug: a person learns who else talks
+        to the company's agents (people_elsewhere_text)."""
+        self.person("Quilla Marsh", "peer", "34600789789@s.whatsapp.net", agents=("vps",))
+        acid, _, _ = self.window(ANA_WA, "Who else do you work for?")
+        anas = self.conversation_task(acid)["id"]
+        self.assertNotIn("Quilla", hub.start_text("studio", anas))
+        own_tid, _ = self.normal_task()
+        self.assertIn("PEOPLE ON A COLLEAGUE'S LIST", hub.start_text("studio", own_tid))
+        self.assertIn("Quilla Marsh (P-", hub.start_text("studio", own_tid))
+        self.apart(False)
+        self.assertIn("Quilla Marsh (P-", hub.start_text("studio", anas))
+
+    def part_of_luis_work(self):
+        """(the task that Luis's window opened with the lead, its part with vps, working)."""
+        lcid, _, _ = self.window(LUIS_WA, "Is my refund on its way?")
+        work_tid, _ = self.opened_work(lcid)
+        with hub.LOCK, hub.transaction():
+            part = hub.admit_task("studio", {"owner": "vps", "title": "Find the refund", "details": "",
+                                             "done_when": "found", "needs": "none", "goal": None, "goal_id": None,
+                                             "parent": work_tid, "follows": None, "case_id": None})
+        hub.q("UPDATE tasks SET state='working', started=? WHERE id=?", (hub.now(), part))
+        return work_tid, part
+
+    def report_of_part(self, part, text):
+        """vps's report_up from the session of `part`, at once, and the line that it filed for studio."""
+        self.ok("report_up", ("test-generation", hub.tref(part), "1"), agent="vps", request_id=str(uuid.uuid4()),
+                task_id=hub.tref(part), kind="outside_task", text=text, about=hub.tref(part), severity="now")
+        return hub.q1("SELECT text FROM events WHERE agent='studio' AND kind='say' ORDER BY id DESC LIMIT 1")["text"]
+
+    def test_a_report_of_a_persons_work_names_no_tool_that_its_session_lacks(self):
+        """The report of a part of Luis's work reaches the lead's session of that work with "Your line decides it"
+        and no decide_report, and requester_chase does not chase that session for it; with the switch off the line
+        names decide_report and the chase names the report, as before. The bug: a person's session is told to call a
+        tool that it does not have, and is chased again for a report that only the line can decide."""
+        work_tid, part = self.part_of_luis_work()
+        line = self.report_of_part(part, "The bank holds the plumtree refund.")
+        self.assertIn("The bank holds the plumtree refund.", line)
+        self.assertIn(hub.REPORT_LINE_DECIDES.strip(), line)
+        self.assertNotIn("decide_report", line)
+        work = hub.q1("SELECT * FROM tasks WHERE id=?", (work_tid,))
+        self.assertIsNone(hub.requester_chase("studio", hub.now(), work))
+        self.apart(False)
+        line = self.report_of_part(part, "The bank asks for the plumtree form.")
+        self.assertIn("Decide it with decide_report(", line)
+        chase = hub.requester_chase("studio", hub.now(), work)
+        self.assertIsNotNone(chase)
+        self.assertIn("waits for decide_report", chase[0])
+
+    def test_the_manager_decides_at_once_a_report_of_a_part_of_a_persons_work(self):
+        """A "now" report of a part of Luis's work, while that work is open, is on the manager's list and the
+        manager's decide_report decides it at once; with the switch off it waits for the lead and the manager is
+        refused it, as before. The bug: no session can decide the report until Luis's task ends (APART_REPORT cuts
+        his session's decide_report, and report_for_manager waited for lead_left)."""
+        work_tid, part = self.part_of_luis_work()
+        for text, apart in (("The bank holds the plumtree refund.", True), ("The bank asks for a form.", False)):
+            self.apart(apart)
+            self.report_of_part(part, text)
+            rid = hub.q1("SELECT id FROM reports ORDER BY id DESC LIMIT 1")["id"]
+            self.assertNotIn(hub.q1("SELECT state FROM tasks WHERE id=?", (work_tid,))["state"], hub.TERMINAL)
+            self.assertEqual(rid in [r["id"] for r in hub.managers_reports()], apart)
+            said, error = hub.call_tool("manager", "decide_report", {"report_id": hub.upref(rid), "decision": "noted"})
+            self.assertEqual(not error, apart, said)
+            self.assertEqual(hub.q1("SELECT decided FROM reports WHERE id=?", (rid,))["decided"] is not None, apart)
+        self.assertIn("was reported to studio, not to you", said)
+
+    def test_message_contact_to_a_person_whom_the_session_cannot_reach_names_nobody(self):
+        """From Ana's window, message_contact to the P-<id> of a customer and of a colleague with no route answers
+        APART_UNREACHED, with no name, and sends nothing; with the switch off the refusals name them, as before. The
+        bug: Ana tries P-1, P-2 and so on and reads the names that her start does not give her (t_message_contact)."""
+        bea = self.person("Bea Plumtree", "customer", test_contacts_v2.BEA)["id"]
+        rosa = self.person("Rosa Plumtree", "peer", "34600999888@s.whatsapp.net")["id"]
+        _, here, _ = self.window(ANA_WA, "Can you tell the others?")
+        for apart in (True, False):
+            self.apart(apart)
+            for pid in (bea, rosa):
+                said = self.refused("message_contact", here, person=f"P-{pid}", text="Hello from Ana's chat.",
+                                    request_id=str(uuid.uuid4()))
+                if apart:
+                    self.assertEqual(said, hub.APART_UNREACHED)
+                else:
+                    self.assertIn("Plumtree", said)
+        self.assertEqual(hub.q("SELECT id FROM conversations WHERE person IN (?,?)", (bea, rosa)), [])   # none sent
+
+    def test_a_reused_request_id_tells_nothing_of_who_is_on_the_list(self):
+        """Ana's window writes to Luis with request_id R, then calls again with R, and with no request_id, for Rosa,
+        who is on the agent's list and cannot be reached, and for a P-<id> on no list: each answers APART_UNREACHED,
+        and the exact repeat of the first call gives its first answer; with the switch off R with Rosa is "already
+        used" and no request_id is refused for itself, as before. The bug: "already used for another call", or the
+        refusal of a missing request_id, comes only for a person on the list, so the session confirms names and counts
+        the P-ids (Door's read, round 6, M1)."""
+        rosa = self.person("Rosa Plumtree", "peer", "34600999888@s.whatsapp.net")["id"]
+        self.window(LUIS_WA, "Hello")
+        _, here, _ = self.window(ANA_WA, "Tell Luis that the meeting moved.")
+        call = {"person": f"P-{self.luis}", "text": "The meeting moved.", "request_id": str(uuid.uuid4())}
+        first, error = hub.call_tool("studio", "message_contact", call, here)
+        self.assertFalse(error, first)
+        bare = {"text": call["text"]}         # call_tool does not hold the schema's `required`
+        for who in ("Rosa Plumtree", f"P-{rosa}", "P-99999"):
+            self.assertEqual(self.refused("message_contact", here, **dict(call, person=who)), hub.APART_UNREACHED, who)
+            self.assertEqual(self.refused("message_contact", here, **dict(bare, person=who)), hub.APART_UNREACHED, who)
+        again, error = hub.call_tool("studio", "message_contact", call, here)
+        self.assertEqual((again, bool(error)), (first, False))         # the exact repeat sends nothing again
+        self.apart(False)
+        self.assertIn("already used for another call",
+                      self.refused("message_contact", here, **dict(call, person="Rosa Plumtree")))
+        self.assertNotEqual(self.refused("message_contact", here, **dict(bare, person="Rosa Plumtree")),
+                            hub.APART_UNREACHED)
+
+    def test_the_exact_repeat_of_a_persons_own_send_gets_its_first_answer(self):
+        """The agent's own task and Luis's window each write to Ana, and then the owner pauses her conversation. The
+        exact repeat from Luis's window gives back its "Sent as" and sends nothing again; the same request_id and
+        text from Rosa's window, and the exact repeat of the agent's own call from Luis's window, give
+        APART_UNREACHED; with the switch off that last one gives the first answer, as before. The bugs: a lost answer
+        is followed by a false "Nothing was sent", and a new request_id sends the message again (rule 9); or a
+        repeat of another label's call tells a session that Ana is on the list (Door's read of round 6, MUST)."""
+        acid, _, _ = self.window(ANA_WA, "Hello.")
+        self.person("Rosa Plumtree", "peer", "34600999888@s.whatsapp.net")
+        _, rosa, _ = self.window("34600999888@s.whatsapp.net", "Hello too.")
+        _, luis, _ = self.window(LUIS_WA, "Tell Ana that the meeting moved.")
+        _, own = self.normal_task()
+        self.reads(own, f"P-{self.ana}")
+        mine = {"person": f"P-{self.ana}", "text": "The meeting is at ten.", "request_id": str(uuid.uuid4())}
+        his = {"person": f"P-{self.ana}", "text": "The meeting moved.", "request_id": str(uuid.uuid4())}
+        firsts = {}
+        for name, context, call in (("own", own, mine), ("luis", luis, his)):
+            firsts[name], error = hub.call_tool("studio", "message_contact", call, context)
+            self.assertFalse(error, firsts[name])
+            self.assertTrue(firsts[name].startswith("Sent as"), firsts[name])
+        sent = lambda: hub.q1("SELECT COUNT(*) n FROM conversation_messages WHERE conversation=? AND who='agent'",
+                              (acid,))["n"]
+        before = sent()
+        hub.q("UPDATE conversations SET state='paused' WHERE id=?", (acid,))
+        again, error = hub.call_tool("studio", "message_contact", his, luis)
+        self.assertEqual((again, bool(error)), (firsts["luis"], False))
+        self.assertEqual(sent(), before)                            # nothing went again
+        self.assertEqual(self.refused("message_contact", rosa, **his), hub.APART_UNREACHED)
+        self.assertEqual(self.refused("message_contact", luis, **mine), hub.APART_UNREACHED)
+        self.apart(False)
+        again, error = hub.call_tool("studio", "message_contact", mine, luis)
+        self.assertEqual((again, bool(error)), (firsts["own"], False))
+
+    def test_no_person_is_no_label_of_a_repeat(self):
+        """Two task sessions whose conversation is gone are both NO_PERSON. The first writes to Ana, and its receipt
+        keeps no label; after the owner pauses her conversation, the second's exact repeat answers APART_UNREACHED.
+        The bug: NO_PERSON is one label of many sessions, so "P-0" in a receipt gives one such session the answer of
+        another's call, and tells it that Ana is on the list (Door's read of round 7, SHOULD)."""
+        acid, _, _ = self.window(ANA_WA, "Hello.")
+        gone = []
+        for _ in range(2):
+            tid = hub.ins("INSERT INTO tasks(title,details,done_when,needs,owner,requester,state,created,attempt,"
+                          "source_conversation) VALUES('A task','','done','none','studio','manager','working',?,1,"
+                          "99999)", (hub.now(),))
+            self.assertEqual(hub.apart_task_person(tid), hub.NO_PERSON)
+            gone.append((hub.tref(tid), ("test-generation", hub.tref(tid), "1")))
+        call = {"person": f"P-{self.ana}", "text": "The meeting moved.", "request_id": str(uuid.uuid4())}
+        first, error = hub.call_tool("studio", "message_contact", dict(call, task_id=gone[0][0]), gone[0][1])
+        self.assertFalse(error, first)
+        self.assertTrue(first.startswith("Sent as"), first)
+        receipt = hub.q1("SELECT receipt FROM tool_commands WHERE agent='studio' AND request_id=?",
+                         (hub.request_ref(call),))["receipt"]
+        self.assertNotIn("label", json.loads(receipt))
+        hub.q("UPDATE conversations SET state='paused' WHERE id=?", (acid,))
+        self.assertEqual(self.refused("message_contact", gone[1][1], **dict(call, task_id=gone[1][0])),
+                         hub.APART_UNREACHED)
+
+    def test_the_managers_line_of_a_report_of_a_persons_work_names_decide_report(self):
+        """Luis's work with the lead has the manager as its requester, so its report goes to the manager with "Decide
+        it with decide_report", and not with REPORT_LINE_DECIDES, while people.apart is on too: the manager's session
+        is no person's, and the manager decides it. The bug: the line is chosen by the label of the reporting task,
+        which filed_under gives back for a receiver with no subtasks (Door's read, M4)."""
+        lcid, _, _ = self.window(LUIS_WA, "Is my refund on its way?")
+        work_tid, work = self.opened_work(lcid)
+        self.assertEqual(hub.q1("SELECT requester FROM tasks WHERE id=?", (work_tid,))["requester"], "manager")
+        self.ok("report_up", work, request_id=str(uuid.uuid4()), task_id=hub.tref(work_tid), kind="outside_task",
+                text="The bank holds the refund.", about=hub.tref(work_tid), severity="now")
+        line = hub.q1("SELECT text FROM events WHERE agent='manager' AND kind='say' ORDER BY id DESC LIMIT 1")["text"]
+        self.assertIn("The bank holds the refund.", line)
+        self.assertIn("Decide it with decide_report(", line)
+        self.assertNotIn(hub.REPORT_LINE_DECIDES.strip(), line)
+
+    def test_message_contact_gives_one_answer_for_each_person_that_a_persons_session_cannot_reach(self):
+        """From Ana's window, message_contact to a P-<id> that is on no list, to a colleague whom it cannot reach,
+        by name, to a name of two people and to a bad id gives one answer, APART_UNREACHED; with the switch off they
+        say which is which, as before. The bug: "person must be P-<id>", "2 people on your list are called ..." and
+        a refusal with a name tell Ana who is on the agent's list (Door's read, M5)."""
+        for n, name in enumerate(("Sam Plumtree", "Sam Plumtree", "Rosa Plumtree")):
+            self.person(name, "peer", f"3460077700{n}@s.whatsapp.net")
+        _, here, _ = self.window(ANA_WA, "Can you tell the others?")
+        asks = ("P-99999", "Rosa Plumtree", "Sam Plumtree", "P-x7")
+        for apart in (True, False):
+            self.apart(apart)
+            said = [self.refused("message_contact", here, person=who, text="Hello.", request_id=str(uuid.uuid4()))
+                    for who in asks]
+            if apart:
+                self.assertEqual(set(said), {hub.APART_UNREACHED})
+        self.assertTrue(said[0].startswith("person must be P-<id>"), said[0])
+        self.assertIn("There is no chat to Rosa Plumtree", said[1])
+        self.assertIn("2 people on your list are called Sam Plumtree", said[2])
+
+    def test_a_persons_lead_session_reads_no_holder_of_the_access_that_a_part_needs(self):
+        """vps's part of Luis's work asks for repo:acme/shop, which grok holds. The question's line in the lead's
+        session of that work and see_team there name the access, and no holder and no level of it; with the switch
+        off see_team says "Held now by grok (read)", as before. The bug: a person learns through the lead who in the
+        fleet holds what (access_route; Door's read, SHOULD 1)."""
+        hub.TEAM["agents"]["grok"]["repos"] = {"acme/shop": "read"}
+        work_tid, part = self.part_of_luis_work()
+        self.ok("ask_my_requester", ("test-generation", hub.tref(part), "1"), agent="vps", task_id=hub.tref(part),
+                question="Which shop is it?", needs_access="repo:acme/shop")
+        line = hub.q1("SELECT text FROM events WHERE agent='studio' AND kind='say' ORDER BY id DESC LIMIT 1")["text"]
+        work = ("test-generation", hub.tref(work_tid), "1")
+        for text in (line, self.ok("see_team", work)):
+            self.assertIn("ACCESS NEEDED: vps needs", text)
+            self.assertIn("pass_up=true", text)
+            self.assertNotIn("grok", text)
+        self.apart(False)
+        self.assertIn("Held now by grok (read)", self.ok("see_team", work))
+
+    def test_a_report_of_a_persons_work_says_the_same_as_no_report_of_another_label(self):
+        """Two parts that report the same words to the lead, one of Luis's work and one of the lead's own, stay two
+        reports while people.apart is on; with the switch off a third one says the same as the first, as before. The
+        bug: "UP-2 says the same as UP-1" ties a person's report to another label's, and the decision on one comes
+        back to the other with its note (report_head; Door's read, SHOULD 3)."""
+        _, luis_part = self.part_of_luis_work()
+        own_tid, _ = self.normal_task()
+        with hub.LOCK, hub.transaction():
+            own_part = hub.admit_task("studio", {"owner": "vps", "title": "Check the bank", "details": "",
+                                                 "done_when": "checked", "needs": "none", "goal": None,
+                                                 "goal_id": None, "parent": own_tid, "follows": None, "case_id": None})
+        hub.q("UPDATE tasks SET state='working', started=? WHERE id=?", (hub.now(), own_part))
+
+        def report(part):
+            self.ok("report_up", ("test-generation", hub.tref(part), "1"), agent="vps", request_id=str(uuid.uuid4()),
+                    task_id=hub.tref(part), kind="outside_task", text="The bank is down.")
+            return hub.q1("SELECT id, collapsed_into FROM reports ORDER BY id DESC LIMIT 1")
+        first = report(luis_part)
+        self.assertIsNone(report(own_part)["collapsed_into"])
+        self.apart(False)
+        self.assertEqual(report(own_part)["collapsed_into"], first["id"])
+
+    def test_a_persons_lead_session_reads_no_requester_or_task_of_another_label(self):
+        """In Luis's work with the lead, restart_task of a part of the lead's own work is refused with no word of who
+        acts on it and no id of the task above it; with the switch off the refusal says which session acts, as
+        before. The bug: probing task ids gives a person the tasks and the names of other labels' work
+        (acting_session_words; Door's read, NIT)."""
+        work_tid, _ = self.part_of_luis_work()
+        own_tid, _ = self.normal_task()
+        with hub.LOCK, hub.transaction():
+            other = hub.admit_task("studio", {"owner": "vps", "title": "Check the bank", "details": "",
+                                              "done_when": "checked", "needs": "none", "goal": None, "goal_id": None,
+                                              "parent": own_tid, "follows": None, "case_id": None})
+        work = ("test-generation", hub.tref(work_tid), "1")
+        args = {"task_id": hub.tref(other), "expected_attempt": 1, "reason": "It stopped."}
+        said = self.refused("restart_task", work, request_id=str(uuid.uuid4()), **args)
+        self.assertIn("is not a subtask of", said)
+        self.assertNotIn("acts on it", said)
+        self.assertNotIn(f"{hub.tref(own_tid)} ", said + " ")
+        self.apart(False)
+        self.assertIn(f"Your session of {hub.tref(own_tid)} acts on it.",
+                      self.refused("restart_task", work, request_id=str(uuid.uuid4()), **args))
+
+    def test_a_question_passed_up_to_a_persons_lead_session_names_no_holder(self):
+        """grok, a lead under studio, passes up vps's question for repo:acme/shop, which studio holds, from its part of
+        Luis's work. The notice in studio's session of that work names the access and no holder; with the switch off
+        the same notice says "Held now by", as before. The bug: pass_notice gives a person who in the team holds what
+        (access_route; Door's read of round 5, SHOULD 2)."""
+        hub.TEAM["agents"]["grok"].update(role="lead", reports_to="studio")
+        hub.TEAM["agents"]["vps"]["reports_to"] = "grok"
+        hub.TEAM["agents"]["studio"]["repos"] = {"acme/shop": "read"}
+        lcid, _, _ = self.window(LUIS_WA, "Which shop is it?")
+        work_tid, _ = self.opened_work(lcid)
+        parts = []
+        for giver, owner, parent in (("studio", "grok", work_tid), ("grok", "vps", None)):
+            with hub.LOCK, hub.transaction():
+                parts.append(hub.admit_task(giver, {"owner": owner, "title": "Find the shop", "details": "",
+                                                    "done_when": "found", "needs": "none", "goal": None,
+                                                    "goal_id": None, "parent": parent or parts[-1], "follows": None,
+                                                    "case_id": None}))
+            hub.q("UPDATE tasks SET state='working', started=? WHERE id=?", (hub.now(), parts[-1]))
+        mid, sub = parts
+        self.ok("ask_my_requester", ("test-generation", hub.tref(sub), "1"), agent="vps", task_id=hub.tref(sub),
+                question="Which shop is it?", needs_access="repo:acme/shop")
+        qid = hub.q1("SELECT id FROM questions ORDER BY id DESC LIMIT 1")["id"]
+        self.ok("answer", ("test-generation", hub.tref(mid), "1"), agent="grok", question_id=f"Q-{qid}", pass_up=True)
+        line = hub.q1("SELECT text FROM events WHERE agent='studio' AND kind='say' ORDER BY id DESC LIMIT 1")["text"]
+        self.assertIn(f"Question Q-{qid} from vps", line)
+        self.assertIn("ACCESS NEEDED: vps needs", line)
+        self.assertNotIn("Held now by", line)
+        self.apart(False)
+        notice = hub.pass_notice(hub.q1("SELECT * FROM questions WHERE id=?", (qid,)),
+                                 hub.q1("SELECT * FROM tasks WHERE id=?", (sub,)), "grok", "studio", "studio", ["grok"],
+                                 "")
+        self.assertIn("Held now by studio (read)", notice)
+
+    def test_the_line_of_a_report_in_a_persons_session_has_no_hold_of_the_door(self):
+        """The door holds plum-host, with the manager's reason in the hub's log. The report of a part of Luis's work
+        that names plum-host reaches the lead's session of that work with no word of that hold; with the switch off
+        the line carries the hold and its reason, as before. The bug: named_hold_notes puts the manager's reason into a
+        person's session (Door's read of round 5, SHOULD 2)."""
+        hub.TEAM["door"] = dict(hub.TEAM.get("door") or {}, holds={"plum-host": "parts"})
+        hub.ins("INSERT INTO log(ts,agent,what) VALUES(?,'manager',?)",
+                (hub.now(), "the door holds plum-host: parts (the manager's plumtree reason)"))
+        _, part = self.part_of_luis_work()
+        for apart, text in ((True, "plum-host does not answer."), (False, "plum-host does not answer at all.")):
+            self.apart(apart)
+            line = self.report_of_part(part, text)
+            self.assertIn(text, line)
+            self.assertEqual("The door holds plum-host" in line, not apart, line)
+            self.assertEqual("plumtree reason" in line, not apart, line)
+
+    def test_a_persons_start_names_no_agent_that_spent_its_allowance(self):
+        """vps's session reached the limit of the provider account that studio shares. The start of Luis's work says
+        that the allowance is used up, and names no other agent; the agent's own task and the switch off name vps, as
+        before. The bug: the allowance line tells a person which other agent works on the same account
+        (allowance_start_text; Door's read of round 5, NIT)."""
+        t0 = hub.now()
+        cause = hub.ins("INSERT INTO agent_limits(agent,since,until,reset_known,route) VALUES('vps',?,?,1,'primary')",
+                        (t0, t0 + 3600))
+        hub.ins("INSERT INTO agent_limits(agent,since,until,reset_known,route,cause) VALUES('studio',?,?,1,'primary',?)",
+                (t0, t0 + 3600, cause))
+        lcid, _, _ = self.window(LUIS_WA, "Is my refund on its way?")
+        work_tid, _ = self.opened_work(lcid)
+        own_tid, _ = self.normal_task()
+        start = hub.allowance_start_text("studio", work_tid)
+        self.assertIn("YOUR ALLOWANCE is used up.", start)
+        self.assertNotIn("vps", start)
+        self.assertIn("YOUR ALLOWANCE is used up: a session of vps", hub.allowance_start_text("studio", own_tid))
+        self.apart(False)
+        self.assertIn("YOUR ALLOWANCE is used up: a session of vps", hub.allowance_start_text("studio", work_tid))
+
+    def test_the_news_of_a_target_reaches_a_persons_sessions_with_no_check_and_no_progress(self):
+        """A change of the target reaches the session of Luis's work (standing_news_rows) and Ana's window
+        (standing_pull) with no check and no progress, and Ana's closed brief has neither; with the switch off each
+        of them has both, as before. The bug: one reader of a target's line reads it with no label, as the gate of
+        standing_news_rows could be False and no test failed (Door's read, SHOULD 6)."""
+        work_tid, _ = self.part_of_luis_work()
+        acid, here, _ = self.window(ANA_WA, "How fast do you answer?")
+        for apart, how in ((True, "count the replies of each hour"), (False, "count the replies of each week")):
+            self.apart(apart)
+            with hub.LOCK:
+                hub.target_update("studio", self.target, {"how": how}, None)
+            line = hub.q1("SELECT text FROM events WHERE task=? AND kind='say' AND json_extract(extra, "
+                          "'$.standing') IS NOT NULL ORDER BY id DESC LIMIT 1", (work_tid,))["text"]
+            self.says(ANA_WA, f"And now? {apart}")
+            news = self.ok("read_messages", here)
+            brief = hub.conversation_prompt("studio", hub.q1("SELECT * FROM conversations WHERE id=?", (acid,)),
+                                            hub.q1("SELECT * FROM people WHERE id=?", (self.ana,)))
+            for where, text in (("news of the work", line), ("window", news), ("brief", brief)):
+                self.assertIn(how, text, where)
+                self.assertEqual(self.CHECK in text, not apart, where)
+                self.assertEqual(self.PROGRESS in text, not apart, where)
+
+
+    def test_a_persons_start_names_no_tool_that_apart_tools_does_not_give(self):
+        """The resumed start of Luis's work with the lead has each part that named such a tool: the lead's line,
+        saved logins and create_login, a Telegram group, a part of a goal's step and a read message of vps that waits
+        for its answer. It names no tool outside APART_TOOLS; with the switch off it names set_duty, change_duty,
+        sign_in, create_login, save_key, save_trigger and message_agent, as before. The bug: a person's session is
+        told to use a tool that call_tool refuses there (the lead's set_duty, the team's message_agent)."""
+        lcid, _, _ = self.window(LUIS_WA, "Count my invoices, please.")
+        work_tid, _ = self.opened_work(lcid)
+        t0, ref = hub.now(), "bws://11111111-2222-4333-8444-555555555555"
+        hub.TEAM.setdefault("logins", {})[ref] = {"title": "Shop admin"}
+        hub.TEAM["agents"]["studio"].update(vault_create=True, secrets={ref: "use"})
+        hub.TEAM["chat_apps"]["telegram-studio"] = {"app": "telegram", "label": "Studio TG", "agents": ["studio"],
+                                                     "unknown": "ignore"}
+        hub.q("INSERT INTO owner_handles(app,id,linked) VALUES('telegram','777001',?)", (t0,))
+        hub.q("INSERT INTO chat_places(account,chat,kind,title,status,can_post,added_by,updated) VALUES("
+              "'telegram-studio','-100123','group','Shop news','member',1,'777001',?)", (t0,))
+        step = hub.ins("INSERT INTO goal_steps(goal,n,text,state,created,updated) VALUES(1,1,'Count the invoices',"
+                       "'open',?,?)", (t0, t0))
+        other, _ = self.normal_task(owner="vps", title="Count the invoices of April")
+        with hub.LOCK, hub.transaction():           # Luis's session label, and not his to read (P22, apart_hides)
+            followed = hub.admit_task("manager", {"owner": "vps", "title": "Look again at the invoices of May",
+                                                  "details": "", "done_when": "looked", "needs": "none", "goal": None,
+                                                  "goal_id": None, "parent": None, "follows": work_tid,
+                                                  "case_id": None})
+        hub.q("UPDATE tasks SET step=? WHERE id IN (?,?,?)", (step, work_tid, other, followed))
+        event = hub.ins("INSERT INTO events(agent,kind,task,text,created,extra,read_at) VALUES('studio','say',?,"
+                        "'AM from vps',?,'{}',?)", (work_tid, t0, t0))
+        hub.q("INSERT INTO agent_messages(sender,sender_task,recipient,text,created,read_at,request_id,event_id,waits) "
+              "VALUES('vps',?,'studio','Which month?',?,?,'am-1',?,1)", (other, t0, t0, event))
+        cut = {t[1] for t in hub.TOOLS} - set(hub.APART_TOOLS)
+
+        def named(tid, resume=True):
+            text = hub.start_text("studio", tid, resume=resume, row=hub.q1("SELECT * FROM tasks WHERE id=?", (tid,)))
+            return {n for n in cut if re.search(rf"(?<![A-Za-z0-9_]){n}(?![A-Za-z0-9_])", text)}
+        self.assertEqual(named(work_tid), set())
+        self.assertEqual(named(self.conversation_task(lcid)["id"], resume=False), set())      # his window's start
+        for title in ("Count the invoices of April", "Look again at the invoices of May"):    # parts of other labels
+            self.assertNotIn(title, hub.start_text("studio", work_tid))
+        self.apart(False)
+        for title in ("Count the invoices of April", "Look again at the invoices of May"):
+            self.assertIn(title, hub.start_text("studio", work_tid))
+        self.assertLessEqual({"set_duty", "change_duty", "sign_in", "create_login", "save_key", "save_trigger",
+                              "message_agent"}, named(work_tid))
+
+    def test_a_persons_start_of_a_shell_off_agent_names_no_case_tool_and_no_line(self):
+        """With studio's Shell box off, the start of the task that Luis's question opened, its details too, names no
+        record_step, close_case or message_agent and no line of agents, and says that a person's words drive it; with
+        the switch off it has SHELL_OFF_RULE and YOUR LINE, as before. The bug: the session is told to record a case's
+        steps and to write to its line with tools that it does not have (SHELL_OFF_RULE, shell_line_text, the details
+        that t_ask_team writes)."""
+        hub.TEAM["agents"]["studio"]["can"] = []        # its Shell box off: each conversation of it is closed
+        lcid, here, said = self.window(LUIS_WA, "Is my invoice paid?")
+        self.ok("ask_team", here, question="Is the invoice of Luis paid?", messages=[f"CM-{said['id']}"])
+        tid = hub.q1("SELECT id FROM tasks WHERE source_conversation=? AND source_message IS NULL ORDER BY id DESC "
+                     "LIMIT 1", (lcid,))["id"]
+        start = hub.start_text("studio", tid)
+        self.assertIn(hub.SHELL_OFF_APART, start)
+        for word in ("record_step", "close_case", "message_agent", "YOUR LINE"):
+            self.assertNotIn(word, start)
+        self.apart(False)
+        start = hub.start_text("studio", tid)
+        self.assertIn(hub.SHELL_OFF_RULE, start)
+        self.assertIn("YOUR LINE", start)
+        self.ok("ask_team", here, question="Is the invoice of June paid?", messages=[f"CM-{said['id']}"])
+        later = hub.q1("SELECT id FROM tasks WHERE source_conversation=? AND source_message IS NULL ORDER BY id DESC "
+                       "LIMIT 1", (lcid,))["id"]
+        self.assertIn("ask with message_agent and waits=true", hub.start_text("studio", later))
+
+    def test_a_persons_start_names_only_the_people_whom_its_message_contact_reaches(self):
+        """Luis has a conversation with studio, and Rosa, a peer on its list, has none and no other route. The start of
+        Ana's conversation task names Ana and Luis and not Rosa, and no message_agent; the agent's own task and Ana's
+        start with the switch off name Rosa too. The bug: a person learns the name of a colleague whom their session
+        cannot write to (contacts_start_text, apart_reaches)."""
+        self.person("Rosa Plumtree", "peer", "34600999888@s.whatsapp.net")
+        self.window(LUIS_WA, "Hello")
+        acid, _, _ = self.window(ANA_WA, "Who else is on your list?")
+        anas = self.conversation_task(acid)["id"]
+        start = hub.start_text("studio", anas)
+        self.assertIn("PEOPLE ON YOUR LIST", start)
+        self.assertIn(f"Ana (P-{self.ana}, peer)", start)
+        self.assertIn(f"Luis (P-{self.luis}, peer)", start)
+        self.assertNotIn("Rosa", start)
+        self.assertNotIn("message_agent reaches only", start)
+        own_tid, _ = self.normal_task()
+        self.assertIn("Rosa Plumtree (P-", hub.start_text("studio", own_tid))
+        self.apart(False)
+        start = hub.start_text("studio", anas)
+        self.assertIn("Rosa Plumtree (P-", start)
+        self.assertIn("message_agent reaches only the agents of your team", start)
 
 
 class P23(Apart):

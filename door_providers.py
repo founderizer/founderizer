@@ -20,6 +20,14 @@ with the rights that these forms need, which Cloudflare ends after a day, and no
     ops backblaze:<account> change <b2 call>                       own call (D25), its body as content
     ops cloudflare:<account> zones | records <zone> | tunnels | rulesets <zone>
     ops cloudflare:<account> cname <zone> <name> <tunnel-id>       rule: a new CNAME to a tunnel of that account
+    ops cloudflare:<account> host-record <zone> <name> <address>   rule: a new name of the zone, with nothing below it
+                                                                   and no wildcard above, not proxied, for an address
+                                                                   of the tailnet (100.64.0.0/10, fd7a:115c:a1e0::/48)
+    ops cloudflare:<account> acme-challenge <zone> <record-id> <name> <value>
+                                                                   rule: _acme-challenge.<name>, for a name whose one
+                                                                   record the door made, with nothing below it but
+                                                                   its own challenge
+    ops cloudflare:<account> acme-clear <zone> <record-id>         rule: the end of a challenge that the door made
     ops cloudflare:<account> tunnel-route <tunnel-id> <hostname> <port>   rule: a new hostname, the host's own origin
     ops cloudflare:<account> purge <zone> <host or url> ...        rule
     ops cloudflare:<account> change <METHOD> <path>                own call (D25), its body as content
@@ -56,6 +64,7 @@ import contextlib
 import datetime
 import hashlib
 import hmac
+import ipaddress
 import json
 import re
 import subprocess
@@ -185,6 +194,52 @@ def key_place(access, agent, provider, account, args, lookups):
 
 # ---------------------------------------------------------------- Cloudflare
 
+# A name for a server of the tailnet, and the DNS-01 challenge of a certificate for it, with no Cloudflare key on
+# that server or in any session (Door's answer of 29 November 2026 to the supervisor: a key of a zone can change every
+# record of the zone, and Cloudflare limits none to a name). host-record makes a name inside the zone, never its own
+# name, that has no record yet, no record below it and no wildcard record above it, for an address of Tailscale's
+# ranges (100.64.0.0/10 is shared address space too, and a public record shows the address), never through
+# Cloudflare's proxy. acme-challenge sets a challenge only for such a name whose one record the door made, with no
+# record below it but its own challenge, so neither its certificate nor its wildcard one (RFC 8555, section 7.1.3:
+# *.<name> is proved at the same _acme-challenge.<name>) covers a name that was there before.
+# What these rules do not stop, written: they are the narrow route for a rig that asks for a certificate, not a wall
+# around the grant. The agent that holds this account's grant can still write any record by its own call, as the
+# owner's D25 lets it (a challenge for a name that was there before, or a record for a web challenge), and it answers
+# for that. The boundary against a server and a session is that the door's key never leaves the door.
+TAILNET = (ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fd7a:115c:a1e0::/48"))
+CF_ID = re.compile(r"[0-9a-f]{32}")
+ACME_VALUE = re.compile(r"[A-Za-z0-9_-]{43}")       # base64url of a SHA-256 (RFC 8555, section 8.4)
+ACME_LABEL = "_acme-challenge."
+
+
+def name_checks(zone, name):
+    """The reads before a new name of host-record: the name is inside the zone and is not the zone's own name, it has
+    no record of any kind, and no name below it has one (a certificate for *.<name> would cover those)."""
+    records = f"/zones/{zone}/dns_records"
+    return [step("GET", f"/zones/{zone}", keep="check", need="inside_zone"),
+            step("GET", records, query={"name.exact": name}, need="none"),
+            step("GET", records, query={"name.endswith": f".{name}"}, keep="check", need="none_below")]
+
+
+def parents(name):
+    """The names above `name` that a wildcard record could serve it from (*.<parent>), down to two labels."""
+    labels = name.split(".")
+    return [".".join(labels[i:]) for i in range(1, len(labels) - 1)]
+
+
+def tailnet_address(text):
+    """(the address as Cloudflare writes it, its record's type) for an address of the tailnet, or None."""
+    try:
+        address = ipaddress.ip_address(str(text))
+    except ValueError:
+        return None
+    if getattr(address, "scope_id", None):          # fd7a:…%eth0: an interface's index is no address of a record
+        return None
+    if any(address.version == net.version and address in net for net in TAILNET):
+        return str(address), ("A" if address.version == 4 else "AAAA")
+    return None
+
+
 def cloudflare(access, agent, account, op, args, content, lookups):
     zone = args[0] if args else ""
     if op == "zones" and not args:
@@ -210,6 +265,56 @@ def cloudflare(access, agent, account, op, args, content, lookups):
                             step("POST", f"/zones/{zone}/dns_records", {
                                 "type": "CNAME", "name": args[1], "content": f"{args[2]}.cfargotunnel.com",
                                 "proxied": True, "comment": "the door"})]})
+    made = lookups.get("made") or (lambda key: False)
+    records = f"/zones/{zone}/dns_records"
+    if op == "host-record":
+        address = tailnet_address(args[2]) if len(args) == 3 else None
+        if len(args) != 3 or not CF_ID.fullmatch(zone) or not HOSTNAME.fullmatch(args[1]) or address is None:
+            return refused("host-record takes the zone's id, the full name and an address of the tailnet "
+                           "(100.64.0.0/10 or fd7a:115c:a1e0::/48)")
+        value, kind = address
+        return Decision("rule", "a new name, not proxied, for an address of the tailnet",
+                        target=f"cloudflare:{account}",
+                        plan={"provider": "cloudflare", "account": account, "host_name": args[1], "steps": [
+                            *name_checks(zone, args[1]),
+                            *[step("GET", records, query={"name.exact": f"*.{above}"}, need="no_wildcard")
+                              for above in parents(args[1])],
+                            step("POST", records, {
+                                "type": kind, "name": args[1], "content": value, "proxied": False, "ttl": 60,
+                                "comment": "the door: a name of the tailnet"})]})
+    if op == "acme-challenge":
+        if len(args) != 4 or not CF_ID.fullmatch(zone) or not CF_ID.fullmatch(args[1]) or \
+                not HOSTNAME.fullmatch(args[2]) or not ACME_VALUE.fullmatch(args[3]):
+            return refused("acme-challenge takes the zone's id, the id of the name's record, the full name and the "
+                           "challenge's value (43 characters of base64url)")
+        record = f"/zones/{zone}/dns_records/{args[1]}"
+        if not made(record):
+            return refused("the door did not make that record, so its name takes no challenge here: a certificate for "
+                           "a name that the door did not make is the owner's")
+        return Decision("rule", "an ACME challenge for a name of the tailnet that the door made",
+                        target=f"cloudflare:{account}",
+                        plan={"provider": "cloudflare", "account": account, "host_name": args[2],
+                              "host_record": args[1], "steps": [
+                                  step("GET", f"/zones/{zone}", keep="check", need="inside_zone"),
+                                  step("GET", record, keep="check", need="door_host"),
+                                  step("GET", records, query={"name.exact": args[2]}, keep="check", need="only_one"),
+                                  step("GET", records, query={"name.endswith": f".{args[2]}"}, keep="check",
+                                       need="none_below"),
+                                  # Cloudflare's API asks for a TXT record's content in quotes (it adds them to
+                                  # one that has none); the CA reads the value inside them either way
+                                  step("POST", records, {
+                                      "type": "TXT", "name": ACME_LABEL + args[2], "content": f'"{args[3]}"',
+                                      "ttl": 60, "comment": "the door: an ACME challenge"})]})
+    if op == "acme-clear":
+        if len(args) != 2 or not CF_ID.fullmatch(zone) or not CF_ID.fullmatch(args[1]):
+            return refused("acme-clear takes the zone's id and the id of the challenge's record")
+        record = f"/zones/{zone}/dns_records/{args[1]}"
+        if not made(record):
+            return refused("the door did not make that record: its delete goes through change, and is the owner's")
+        return Decision("rule", "the end of an ACME challenge that the door made", target=f"cloudflare:{account}",
+                        plan={"provider": "cloudflare", "account": account, "steps": [
+                            step("GET", record, keep="check", need="acme_txt"),
+                            step("DELETE", record)]})
     if op == "tunnel-route":
         if len(args) != 3 or not re.fullmatch(r"[0-9a-f-]{36}", args[0]) or not HOSTNAME.fullmatch(args[1]) or \
                 not re.fullmatch(r"[1-9][0-9]{0,4}", args[2]):
@@ -1182,9 +1287,48 @@ def execute(plan, ctx):
     return "\n".join(said) or "done"
 
 
+def cf_rows(answer):
+    """The records of a Cloudflare list answer: a 2xx answer without a list proves nothing about what is there."""
+    rows = answer.get("result")
+    if not isinstance(rows, list):
+        raise Stop("Cloudflare's answer holds no list of records: the door writes nothing")
+    return rows
+
+
 def check_need(need, answer, plan, kept):
-    if need == "none" and (answer.get("result") or []):
+    if need == "none" and cf_rows(answer):
         raise Stop("a record of that name exists: a change of it goes through change")
+    one = answer.get("result") if isinstance(answer.get("result"), dict) else {}
+    if need == "inside_zone":
+        zone_name = str(one.get("name") or "").lower()
+        if not zone_name or not str(plan.get("host_name") or "").endswith(f".{zone_name}"):
+            raise Stop("that name is not inside the zone, or it is the zone's own name: the door makes no record and "
+                       "no challenge there")
+    if need == "none_below":
+        # acme-challenge only (its plan names the door's record): the name's own challenge TXT is no name below it
+        # that a certificate covers (no certificate names an underscore), and an order of <name> and *.<name>, or a
+        # renewal, sets a second value there. host-record skips nothing: an old challenge at a new name is a name in
+        # use. A second page is refused, as its rows are not read.
+        own = ACME_LABEL + str(plan.get("host_name") or "") if plan.get("host_record") else None
+        rows = cf_rows(answer)
+        info = answer.get("result_info")
+        pages = info.get("total_pages", 1) if isinstance(info, dict) else 1
+        if not isinstance(pages, int) or pages > 1 or any(
+                own is None or not isinstance(r, dict) or r.get("type") != "TXT" or
+                str(r.get("name") or "").lower() != own for r in rows):
+            raise Stop("names below that name have records: a challenge for it would cover them too (*.<name>)")
+    if need == "no_wildcard" and cf_rows(answer):
+        raise Stop("a wildcard record serves that name now: a record of its own would take it from that wildcard")
+    if need == "door_host" and (one.get("type") not in ("A", "AAAA") or one.get("name") != plan.get("host_name") or
+                                one.get("proxied") is not False or tailnet_address(one.get("content")) is None):
+        raise Stop("that record is no record of that name, not proxied, for an address of the tailnet")
+    if need == "only_one":
+        rows = answer.get("result") if isinstance(answer.get("result"), list) else None
+        if rows is None or len(rows) != 1 or not isinstance(rows[0], dict) or rows[0].get("id") != plan.get(
+                "host_record"):
+            raise Stop("that name holds other records too: a certificate for it is the owner's")
+    if need == "acme_txt" and (one.get("type") != "TXT" or not str(one.get("name") or "").startswith(ACME_LABEL)):
+        raise Stop("that record is no ACME challenge")
     if need == "one_server" and len(answer.get("servers") or []) != 1:
         raise Stop("no one server has that name in this project")
     if need == "held_server" and (answer.get("server") or {}).get("name") not in (plan.get("held") or []):

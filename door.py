@@ -1891,6 +1891,9 @@ class Door:
         state of the default branch, a repository's default branch."""
         kind, _, repo = target.partition(":") if isinstance(target, str) else ("", "", "")
         facts = {"minted": self.minted, "default_branch": lambda name: GitHub(self, access, name).branch(),
+                 # what a write through the door made at this target (made_keys): a Cloudflare record of its own
+                 # takes an ACME challenge, and its challenge's end, as a rule (door_providers.cloudflare)
+                 "made": lambda key: isinstance(target, str) and self.made(target, key),
                  # hub, door or fleet for a host whose root opens keys of the whole fleet (own_server), else None
                  "own_server": lambda h: own_server(own_servers(access), h),
                  "made_repo": lambda name: self.repo_record("made", name),
