@@ -86,7 +86,7 @@ def load_tests(loader, _tests, _pattern):
     """Only the tests of this file: the fixture it borrows carries its own."""
     suite = unittest.TestSuite()
     for cls in (Signature, SecondOpinion, Manifest, Entitlement, Channel, Updates, Causes, HubRoutes, HubUpdates,
-                TeamsCode):
+                TeamsCode, ApartPass):
         suite.addTests(cls(name) for name in cls.__dict__ if name.startswith("test_"))
     return suite
 
@@ -408,6 +408,50 @@ class Manifest(unittest.TestCase):
 
 
 # ---------------------------------------------------------------- the entitlement
+
+class ApartPass(unittest.TestCase):
+    """The word that a revision passed B5's run (releases.apart_pass_revision), which piece 6's switch asks before
+    people.apart turns on (Vault's B5, 29 November 2026)."""
+
+    R = "0123456789abcdef0123456789abcdef01234567"
+
+    def test_a_word_that_a_release_key_signed_names_its_revision_and_every_other_word_is_none(self):
+        """Bugs: a word that no release key signed, or one signed for another revision, turns the switch on in a
+        fleet whose code never passed; a key rotation refuses a good word."""
+        self.assertEqual(releases.apart_pass_revision(releases.sign_apart(SEED, self.R), KEY), self.R)
+        for signer in (SEED, NEXT_SEED):            # a key is replaced here as it is for a release (4.3)
+            self.assertEqual(releases.apart_pass_revision(releases.sign_apart(signer, self.R), (KEY, NEXT_KEY)), self.R)
+        self.assertIsNone(releases.apart_pass_revision(releases.sign_apart(OTHER_SEED, self.R), KEY))
+        moved = dict(releases.sign_apart(SEED, self.R), revision="f" * 40)
+        self.assertIsNone(releases.apart_pass_revision(moved, KEY))
+        self.assertIsNone(releases.apart_pass_revision(releases.sign_apart(SEED, self.R), None))
+        self.assertIsNone(releases.apart_pass_revision(releases.sign_apart(SEED, self.R), ()))
+
+    def test_a_signature_of_another_text_of_ours_is_no_word(self):
+        """Bug: the signature of a release manifest, or of the word that a licence ended, both made with the same
+        kind of key, is taken as the word that a revision passed."""
+        manifest = {"revision": self.R, "version": "2026.11.900", "notes": None, "minimum": None, "hold": False}
+        for text in (releases.signed_text(manifest), self.R.encode(), releases.APART_PREFIX + b"\n" + self.R.encode()):
+            word = {"revision": self.R, "signature": base64.b64encode(releases.sign(SEED, text)).decode()}
+            self.assertIsNone(releases.apart_pass_revision(word, KEY), text[:30])
+
+    def test_a_word_of_the_wrong_form_is_none_never_an_error(self):
+        """Bug: a bad member in a channel's answer raises in piece 6's switch, so the owner's settings page fails."""
+        good = releases.sign_apart(SEED, self.R)
+        for word in [None, "x", [], {}, {"revision": self.R}, {"signature": good["signature"]},
+                     dict(good, revision=self.R[:12]), dict(good, revision=self.R.upper()),
+                     dict(good, revision=1), dict(good, signature=""), dict(good, signature="!!!"),
+                     dict(good, signature="A" * 201), dict(good, signature=7)]:
+            self.assertIsNone(releases.apart_pass_revision(word, KEY), repr(word)[:40])
+        # A revision of another form whose text a good key really signed is no word either (the form's own check,
+        # not only the signature's): a short id, upper case, a line end inside.
+        for revision in (self.R[:12], self.R.upper(), self.R + "\n"):
+            signed = releases.sign(SEED, releases.APART_PREFIX + b"\n" + revision.encode() + b"\n")
+            word = {"revision": revision, "signature": base64.b64encode(signed).decode()}
+            self.assertIsNone(releases.apart_pass_revision(word, KEY), repr(revision)[:20])
+        with self.assertRaises(ValueError):
+            releases.sign_apart(SEED, "abc")
+
 
 class Entitlement(unittest.TestCase):
     def token(self, seed=SEED, **change):

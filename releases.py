@@ -478,6 +478,49 @@ def check(raw, keys):
     return manifest
 
 
+# ---------------------------------------------------------------- the word that a revision passed B5's run
+
+# The word that the release job signs when piece 7 of B5 (b5-privacy.md section 8, the run on the rig) passed for one
+# revision: the member `apart_passed` = {"revision": R, "signature": S} beside a manifest, where S is a release key's
+# signature over apart_text(R). Its own first line, so that no release text and no other word of ours can be taken for
+# it. A hub before 29 November 2026 reads named fields only (read_manifest) and ignores it; a newer hub checks it with
+# its release keys, keeps it with the release that it took, and piece 6's switch (people.apart) turns on only while the
+# revision that runs descends from a revision of a checked word (git merge-base --is-ancestor, R itself included).
+APART_PREFIX = b"founderizer-apart-1"
+
+
+def apart_text(revision):
+    """The exact bytes that the signature of the word "revision R passed B5's run" covers."""
+    return APART_PREFIX + b"\n" + revision.encode() + b"\n"
+
+
+def apart_pass_revision(word, keys):
+    """The revision R of the word `apart_passed` when one of `keys` (the fleet's release keys, as read_keys gives
+    them) signed apart_text(R), else None: a word that is missing, of the wrong form, with a revision that is no full
+    commit id, a signature that is not base64 or that no key gave, is None, never an error, so that piece 6's switch
+    reads a bad word as no word."""
+    if not isinstance(word, dict):
+        return None
+    revision, signature = word.get("revision"), word.get("signature")
+    if not (isinstance(revision, str) and REVISION.fullmatch(revision)):
+        return None
+    if not (isinstance(signature, str) and 0 < len(signature) <= 200):
+        return None
+    try:
+        raw = base64.b64decode(signature + "=" * (-len(signature) % 4), validate=True)
+    except (ValueError, TypeError):
+        return None
+    return revision if signed_by_any(keys, apart_text(revision), raw) else None
+
+
+def sign_apart(secret, revision):
+    """The other half of apart_pass_revision, for the release job and the tests: the member for `revision`. Never
+    called on a hub."""
+    if not (isinstance(revision, str) and REVISION.fullmatch(revision)):
+        raise ValueError("a revision is a full commit id")
+    return {"revision": revision, "signature": base64.b64encode(sign(secret, apart_text(revision))).decode()}
+
+
 # ---------------------------------------------------------------- the entitlement (PRODUCT.md 4.2)
 
 def new_fleet_id():
