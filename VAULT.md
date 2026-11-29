@@ -1650,6 +1650,54 @@ host.
     - **A weak second fact.** The form takes an `also` fill that accepts 100 values or more. So a person who has a
       recycled phone number of a customer, and who knows or guesses that value, can read the earlier customer's records.
 
+38. **An outside account bound to the fleet.** Three kinds of host or program outside the fleet that an agent's work
+    reaches are added only from the owner's own app (`hub.py` `binding_host_refusal`, `binding_mcp_refusal`,
+    `binding_team_refusal`, `Handler.binding_connect_hand`; Door's finding of 28 November 2026, rows A6 to A12): a
+    model server's address, which gets every prompt of its agents and their key; a key's site, where a machine that
+    swaps keys puts the real key into each request; an MCP server, which gets the agents' tool calls, or a program
+    server, which runs on each machine of its agents. From an AI session through the owner tools (the hand "tool") and
+    from any other program ("other"), a write that names something new is refused with 409 (a 403 would read as a route
+    that the hand may not use, and the owner tools would add the advice of a claim), also in a whole team.json that
+    `reload_team` takes in, and what the fleet knows already passes with no question:
+    - a key's site: a host of the hub's tables of well-known services and providers, a provider's sign-in or key
+      site, or the site of a key of team.json;
+    - a model server's address: a host of those tables, the address of an account of team.json, or the fleet's own
+      network (an address of team.json "addresses", a machine of it by its name, alone or in the hub machine's own
+      tailnet, and loopback);
+    - an MCP server: one that team.json has, as it is but its title and runtimes (a url server's address with its
+      port and path, its sign-in, its key and its mint; a program server's command or package, arguments, settings
+      and env).
+
+    A new key's site for a service outside the hub's tables waits for the owner's word: the app has no field for a
+    key's site yet (Door's question 1 to the owner: its card, or a field on the Secrets page).
+
+    A host is known for its own kind only. An MCP server's Connect and its finish take the owner's app only; a Google
+    Connect and its finish take the app and the owner MCP's `connect_google`, which opens Google's page in the Mac's
+    browser and takes the code on its own listener. Where it stops:
+    - **A rule by hand stops only an honest tool.** The hand is the client's own label (`hub.request_hand`; UI-API.md,
+      "The hand"). A program of the owner's user that reads the owner key file (`~/.founderizer/owner-keys/`) sends the
+      app's label and passes as the owner's app. What holds against such a program is a statement that only a press on
+      the app's screen signs.
+    - **The app's program is the app.** The five tools that go through the app (`save_secret`, `save_bot_token`,
+      `grant_secret`, `share_secret`, `answer_secret_request`) reach the hub with the app's label, so the hub cannot
+      tell a session's call of them from the owner's press (row A12): a stranger's credential that a steered session
+      saves through `save_secret` is a fleet secret. A model account with such a key and a provider's own address
+      sends every prompt of its agents to the stranger's account, and it has no address to check (row A9's harm, open
+      with A12). The proof is the app's own: its program's calls carry the session's mark.
+    - **Other hosts.** An agent's host list for web pages (`web_hosts`) and the hosts of other records are no part of
+      this rule: a tool can set them.
+    - **What the fleet knows.** A host that team.json had before this rule, also one that a tool wrote, passes as
+      known. A restore brings back the hosts of its copy (`ui_restore`), which the owner's own copy holds.
+    - **The fleet's own network for a model server.** On a Linux server with several agents, `http://127.0.0.1:<port>`
+      reaches whichever user listens on that port, and an agent that listens at a fleet machine's address gets the
+      prompts and the key of the other agents of that account.
+    - **The configuration ref.** This rule holds at the hub's routes and at `reload_team`. A release's catch-up takes
+      a pushed team.json as data, and each agent's helper follows a data-only commit of the configuration ref before
+      each task and reads a model account's address and each MCP server from its own checkout (Door's read of 28
+      November 2026, round 2). So a push to the configuration ref, by a shell or an agent that may write the fleet's
+      repository, changes them under a name that an agent holds already. The fix is a record of the hub's own, which
+      only these checked writes fill, for the hub's start, apply_team and the helper (a later piece).
+
 ## What the owner must do
 
 1. **Protect the Mac.** The owner key and the recovery code are in its login Keychain, and the app uses the owner key

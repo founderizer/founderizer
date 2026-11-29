@@ -124,6 +124,34 @@ class Machines(test_ui_api.OwnerAPI):
         return self.request("/ui/team/reload", {"request_id": request_id or str(uuid.uuid4()), "db": "test-generation",
                                                 "revision": revision})
 
+    def test_a_reload_from_a_tool_takes_no_host_that_the_fleet_does_not_know(self):
+        """Door's read of the binding rows (S3, 28 November 2026): a revision pushed to the configuration ref carried a
+        key's site, a model server's address or an MCP server at any host, and a steered session reloaded it. From an
+        AI session and from any other program, a reload of a team with such a thing is refused, and the owner's app
+        reloads it; a known thing reloads from any hand. Bug: reload_team takes any host from any hand, or refuses a
+        reload whose hosts the fleet knows."""
+        crm = {"title": "CRM", "url": "https://mcp.example.org/", "auth": "oauth"}
+        rev = self.push_team(lambda team: team.setdefault("mcp", {}).update(crm=crm))
+
+        def as_hand(client, revision):
+            return self.request("/ui/team/reload", {"request_id": str(uuid.uuid4()), "db": "test-generation",
+                                                    "revision": revision},
+                                headers={"Content-Type": "application/json", "X-Fleet-Client": client})
+        for client in ("founderizer-mcp/1/test", "curl/8.7.1"):
+            code, data = as_hand(client, rev)
+            self.assertEqual(code, 409, data)
+            self.assertIn("mcp.example.org is new to this fleet", data["error"])
+        self.assertNotIn("mcp", hub.TEAM)
+        code, data = self.reload(rev)                           # the owner's app
+        self.assertEqual(code, 200, data)
+        again = self.push_team(lambda team: team["mcp"]["crm"].update(title="The CRM"))
+        code, data = as_hand("founderizer-mcp/1/test", again)
+        self.assertEqual(code, 200, data)                       # a server that the fleet has, with a new title
+        joined = self.push_team(lambda team: team["addresses"].update(stranger="203.0.113.7"))
+        code, data = as_hand("founderizer-mcp/1/test", joined)  # else the next write counts it as the fleet's own
+        self.assertEqual(code, 409, data)
+        self.assertIn("A machine's address at 203.0.113.7 is new to this fleet", data["error"])
+
     # ---- read
     def test_state_lists_the_machines_feature(self):
         code, state = self.request()

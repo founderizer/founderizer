@@ -595,6 +595,22 @@ class GoogleHub(OwnerAPI):
         self.assertEqual(self.fake.calls, [])
         for port in (1024, 65535):
             self.assertEqual(self.owner("/ui/google/connect", redirect_uri=f"http://127.0.0.1:{port}/")[0], 200)
+        # Door's row A6 (28 November 2026): a Connect and its finish take the owner's app and the owner MCP's
+        # connect_google, which opens Google's page in the Mac's browser and takes the code on its own listener; any
+        # other program is refused, so it cannot send Google's page to a stranger and post the stranger's code
+        for client, want in (("curl/8.7.1", 409), ("founderizer-mcp/1/test", 200)):
+            headers = {"Content-Type": "application/json", "X-Fleet-Client": client}
+            code, data = self.request("/ui/google/connect", dict(request_id=str(uuid.uuid4()), db="test-generation",
+                                                                 redirect_uri=REDIRECT), headers=headers)
+            self.assertEqual(code, want, data)
+        code, data = self.request("/ui/google/finish", dict(request_id=str(uuid.uuid4()), db="test-generation",
+                                                            state="s" * 43, code=CODE),
+                                  headers={"Content-Type": "application/json", "X-Fleet-Client": "curl/8.7.1"})
+        self.assertEqual((code, data.get("error")), (409, "Only the owner's app starts and ends a Google sign-in."))
+        code, data = self.request("/ui/google/finish", dict(request_id=str(uuid.uuid4()), db="test-generation",
+                                                            state="s" * 43, code=CODE),
+                                  headers={"Content-Type": "application/json", "X-Fleet-Client": "founderizer-mcp/1/x"})
+        self.assertNotEqual(data.get("error"), "Only the owner's app starts and ends a Google sign-in.")    # its tool
 
         t0 = time.time()
         code, first = self.begin()

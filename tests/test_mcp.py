@@ -232,6 +232,70 @@ class HubSide(OwnerAPI):
         self.assertNotIn("crm", self.view()["tools"])
         self.assertEqual(self.save("/ui/team/mcp", name="crm", delete=True)[0], 404)
 
+    def test_a_server_at_a_new_host_or_with_a_new_program_comes_only_from_the_owners_app(self):
+        """Door's rows A7 and A8 (28 November 2026): a session that the owner tools serve, steered by words that it
+        read, saved an MCP server at any host, which then got the agents' tool calls and put words into their context,
+        or a program that runs on each machine of its agents. From an AI session and from any other program, a host or
+        a program that the fleet does not know is refused, and its check asks nothing of it; one that the fleet knows
+        passes with no question; an MCP server's Connect and its finish are the owner's app's only. Bugs: the hub takes
+        a new server from any hand; or it refuses a host or a program that the fleet uses already, so the owner's
+        setup through an AI session breaks; or a tool's check of a new server sends it a request; or a known program
+        with new settings or keys, or a known host with another key, passes (Door's read of the binding rows, M2, S5);
+        or a server of loopback passes by itself."""
+        tool = {"Content-Type": "application/json", "X-Fleet-Client": "founderizer-mcp/1/test",
+                "X-Fleet-Session": "claude-code/test"}
+        program = {"Content-Type": "application/json", "X-Fleet-Client": "curl/8.7.1"}
+
+        def sent(route, headers, base=True, **fields):
+            body = dict(request_id=str(uuid.uuid4()), db="test-generation", **fields)
+            return self.request(route, dict(body, base_sha256=self.sha()) if base else body, headers=headers)
+        for headers in (tool, program):
+            code, data = sent("/ui/team/mcp", headers, name="crm", server=CRM)
+            self.assertEqual(code, 409, data)
+            self.assertIn("mcp.example.org is new to this fleet", data["error"])
+            code, data = sent("/ui/mcp/check", headers, base=False, name="crm", server=CRM)
+            self.assertEqual(code, 409, data)
+            code, data = sent("/ui/team/mcp", headers, name="notes", server=LOCAL)
+            self.assertEqual(code, 409, data)
+            self.assertIn("runs a program that is new to this fleet", data["error"])
+        self.assertNotIn("mcp", self.origin_team())
+        here = {"title": "Here", "url": self.stand.url + "/mcp", "auth": "oauth"}
+        code, data = sent("/ui/mcp/check", tool, base=False, name="here", server=here)
+        self.assertEqual((code, self.stand.requests), (409, []), data)     # loopback is no fleet server by itself
+        self.assertEqual(self.save("/ui/team/mcp", name="crm", server=CRM)[0], 200)        # the owner's app
+        self.assertEqual(self.save("/ui/team/mcp", name="notes", server=LOCAL)[0], 200)
+        code, data = sent("/ui/team/mcp", tool, name="crm", server=dict(CRM, title="CRM"))     # a host it knows
+        self.assertEqual((code, data.get("changed")), (200, True), data)
+        code, data = sent("/ui/team/mcp", tool, name="notes-2", server=dict(LOCAL, title="Notes 2"))
+        self.assertEqual(code, 200, data)                       # a program that a server runs already
+        code, data = sent("/ui/team/mcp", tool, name="notes-3", server=dict(LOCAL, command="other-mcp"))
+        self.assertEqual(code, 409, data)                       # another command is new
+        for server in (dict(LOCAL, settings={"NOTES_URL": "https://notes.example.net"}),
+                       dict(LOCAL, env={"NOTES_TOKEN": "NOTES_KEY"})):
+            code, data = sent("/ui/team/mcp", tool, name="notes", server=server)
+            self.assertEqual(code, 409, data)                   # the same program with new settings or keys is new
+        code, data = sent("/ui/team/mcp", tool, name="crm-2", server=dict(CRM, auth="key", key="CRM_KEY"))
+        self.assertEqual(code, 409, data)                       # a known host with another key is new
+        for url in ("https://mcp.example.org/s/another-account/mcp", "https://mcp.example.org:8443/"):
+            code, data = sent("/ui/team/mcp", tool, name="crm-3", server=dict(CRM, url=url))
+            self.assertEqual(code, 409, data)                   # the same host at another path or port is new
+        code, data = sent("/ui/team/mcp", tool, name="notes-4", server=dict(LOCAL, title="Notes 4", args=[]))
+        self.assertEqual(code, 200, data)                       # an empty field is no field
+        cases = {"title": "Cases", "url": "https://cases.example.com/mcp", "auth": "mint", "key": "CASES_KEY",
+                 "mint": "/token"}
+        self.assertEqual(self.save("/ui/team/mcp", name="cases", server=cases)[0], 200)
+        code, data = sent("/ui/team/mcp", tool, name="cases", server=dict(cases, mint_field="case"))
+        self.assertEqual(code, 200, data)                       # an absent mint_field is "case"
+        code, data = sent("/ui/team/mcp", tool, name="cases", server=dict(cases, mint_field=""))
+        self.assertEqual(code, 409, data)                       # "" is an empty body: a token that no case limits
+        for headers in (tool, program):
+            code, data = sent("/ui/mcp/connect", headers, base=False, name="crm",
+                              redirect_uri="http://127.0.0.1:53111/")
+            self.assertEqual(code, 409, data)
+            code, data = sent("/ui/mcp/finish", headers, base=False, state="s" * 24, code="c" * 24)
+            self.assertEqual(code, 409, data)
+            self.assertIn("Only the owner's app starts and ends an MCP server's sign-in", data["error"])
+
     def test_a_server_named_opencode_is_refused_at_the_owners_write_and_read_as_before_from_team_json(self):
         """D33 (the review's H1): OpenCode names each tool of a server `<server>_<tool>`, and its sessions deny the
         pattern `opencode_*` (D32), so a server named opencode would give an OpenCode session none of its tools. The

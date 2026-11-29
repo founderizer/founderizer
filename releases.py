@@ -489,9 +489,13 @@ def read_entitlement(token, keys=None):
 
     The counts are read as the token gives them, each None when it has none: `machines`; `users`, the count of the
     fleet's users that our side signed (the coordinator's D81, 25 November 2026; who is a user, D85 and D92:
-    hub.licence_users); and `agents`, the count of a token that our side signed before D81. Neither name is needed,
-    so a token of either form keeps its licence: since its release for D81 the platform signs only `users`, and it
-    still verifies a token with `agents` that it signed before that release."""
+    hub.licence_users), since W1 the licences bought, the owner counted (D154); `next_users`, the number that new joins
+    may reach while a fall waits for the end of its period (the platform's token since 664eafb; hub.licence_bought
+    reads both, and licence_room takes the lower one for a write that raises the count); and `agents`, the count of a
+    token that our side signed before D81. No name is needed, so a token of each form keeps its licence: since its
+    release for D81 the platform signs `users`, and it still verifies a token with `agents` that it signed before that
+    release. Until 28 November 2026 `next_users` was not read, so the hub's cap on new joins never acted (the readers
+    of Hub core's licence_room)."""
     if not (isinstance(token, str) and TOKEN.fullmatch(token)):
         raise Untrusted("an entitlement is <claims>.<signature>, both base64url")
     body, _, signature = token.partition(".")
@@ -503,7 +507,7 @@ def read_entitlement(token, keys=None):
     if not isinstance(claims, dict):
         raise Untrusted("the entitlement's claims are not an object")
     fleet, plan, until = claims.get("fleet"), claims.get("plan"), claims.get("until")
-    counts = {name: claims.get(name) for name in ("machines", "agents", "users")}
+    counts = {name: claims.get(name) for name in ("machines", "agents", "users", "next_users")}
     if not (isinstance(fleet, str) and re.fullmatch(r"[0-9a-f]{16}", fleet)):
         raise Untrusted("the entitlement names no fleet")
     if not (isinstance(plan, str) and VERSION.fullmatch(plan)):

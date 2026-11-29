@@ -3143,6 +3143,14 @@ class McpServers(WithServer):
 
     URL = {"title": "The CRM", "url": "https://admin.example.com/mcp", "auth": "oauth"}
 
+    def setUp(self):
+        super().setUp()
+        # These tests read the tool's own flow. The hub's rule of a host or a program that the fleet does not know
+        # (Door's rows A7 and A8) is test_mcp's: here a tool's hand counts as the owner's app.
+        trusted = patch.object(hub, "BINDING_OWNER_HANDS", hub.BINDING_OWNER_HANDS + ("tool",))
+        trusted.start()
+        self.addCleanup(trusted.stop)
+
     def saved(self):
         return json.loads((self.kit / "team.json").read_text()).get("mcp") or {}
 
@@ -3163,6 +3171,10 @@ class McpServers(WithServer):
 
     def test_it_saves_a_server_changes_it_and_removes_it_from_the_fleet(self):
         client = self.started()
+        with patch.object(hub, "BINDING_OWNER_HANDS", ("app", "device")), self.assertRaises(Refused) as refused:
+            client.call("save_mcp_server", name="crm", server=self.URL)         # the hub's rule, in its own words
+        self.assertIn("An MCP server at admin.example.com is new to this fleet", str(refused.exception))
+        self.assertEqual(self.saved(), {})
         receipt = client.call("save_mcp_server", name="crm", server=self.URL)     # a new one: no base is needed
         self.assertEqual(receipt["name"], "crm")
         self.assertEqual(self.saved()["crm"]["url"], self.URL["url"])
@@ -3447,6 +3459,14 @@ class Boundary(WithServer):
     # A command server takes no args (plan 0.2), and no interpreter is a command (lifecycle.MCP_RUNNERS, 15 November
     # 2026), so the stand-in is a launcher program of this server, as a person would put one on the PATH.
     ADMIN = {"title": "Founderizer admin", "command": "founderizer-admin"}
+
+    def setUp(self):
+        super().setUp()
+        # These tests read the tool's own flow. The hub's rule of a host or a program that the fleet does not know
+        # (Door's rows A7 and A8) is test_mcp's: here a tool's hand counts as the owner's app.
+        trusted = patch.object(hub, "BINDING_OWNER_HANDS", hub.BINDING_OWNER_HANDS + ("tool",))
+        trusted.start()
+        self.addCleanup(trusted.stop)
 
     def live(self):
         """The team.json the hub has now, which validates as it stands: then one changed field is the whole cause of

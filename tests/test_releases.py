@@ -411,8 +411,14 @@ class Entitlement(unittest.TestCase):
         after = releases.sign_entitlement(SEED, {"fleet": "0123456789abcdef", "plan": "teams", "until": 2000000000,
                                                  "machines": 0, "users": 3})
         read = releases.read_entitlement(after, KEY)
-        self.assertEqual((read["plan"], read["machines"], read["agents"], read["users"], read["verified"]),
-                         ("teams", 0, None, 3, True))
+        self.assertEqual((read["plan"], read["machines"], read["agents"], read["users"], read["next_users"],
+                          read["verified"]), ("teams", 0, None, 3, None, True))
+        # A fall that waits for the end of its period: `next_users` caps new joins, and it is read as a count. Bug:
+        # the hub reads no `next_users`, so its cap on new joins never acts.
+        falling = releases.sign_entitlement(SEED, {"fleet": "0123456789abcdef", "plan": "teams", "until": 2000000000,
+                                                   "machines": 0, "users": 5, "next_users": 3})
+        read = releases.read_entitlement(falling, KEY)
+        self.assertEqual((read["users"], read["next_users"], read["verified"]), (5, 3, True))
         self.assertFalse(releases.read_entitlement(self.token(seed=OTHER_SEED), KEY)["verified"])
         self.assertFalse(releases.read_entitlement(self.token(), None)["verified"])
         self.assertFalse(releases.read_entitlement(self.token(), ())["verified"])
@@ -430,7 +436,8 @@ class Entitlement(unittest.TestCase):
     def test_a_token_that_cannot_be_read_is_refused(self):
         for wrong in ["", "nodot", "a.b.c", "!!!.!!!", base64.urlsafe_b64encode(b"[]").decode() + ".x",
                       self.token(fleet="nothex"), self.token(plan=""), self.token(until=0),
-                      self.token(machines="many"), self.token(users="2")]:
+                      self.token(machines="many"), self.token(users="2"), self.token(next_users=True),
+                      self.token(next_users=-1), self.token(next_users=10001)]:
             with self.assertRaises(releases.Untrusted, msg=wrong[:30]):
                 releases.read_entitlement(wrong, KEY)
 

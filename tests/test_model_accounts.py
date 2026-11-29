@@ -214,6 +214,59 @@ class ModelAccounts(OwnerAPI):
         self.assertEqual(self.account("box", provider="own", title="Box", kind="server",
                                       address="https://models.example.com/api/v1", secret=FREE_KEY)[0], 200)
 
+    def test_a_new_outside_host_of_an_account_or_a_login_comes_only_from_the_owners_app(self):
+        """Door's rows A9, A10 and A11 (28 November 2026): a session that the owner tools serve, steered by words that
+        it read, changed a model server's address, which then got every prompt of its agents and their key, or a key's
+        site, which gets the real key where a machine swaps keys. From an AI session and from any other program, a
+        host that the fleet does not know is refused; one that it knows passes with no question (the fleet's own
+        network, a host of the hub's tables, a host that team.json uses), and a host that the owner's app added is one
+        that it knows, for its own kind only. Bugs: the hub takes a new host from any hand; or another tailnet's name
+        (a Tailscale Funnel host is public), an address of 100.64.0.0/10 that team.json does not name, or loopback for a
+        key's site, where an agent of a fleet machine can listen; or a host of another kind; or it refuses a known one,
+        so the owner's setup through an AI session breaks for the services that the fleet has."""
+        tool = {"Content-Type": "application/json", "X-Fleet-Client": "founderizer-mcp/1/test",
+                "X-Fleet-Session": "claude-code/test"}
+        program = {"Content-Type": "application/json", "X-Fleet-Client": "curl/8.7.1"}
+        spark = {"provider": "own", "title": "Spark", "kind": "server", "secret": SERVER_KEY}
+
+        def sent(route, headers, **fields):
+            return self.request(route, dict(request_id=str(uuid.uuid4()), db="test-generation",
+                                            base_sha256=self.sha(), **fields), headers=headers)
+        for headers in (tool, program):
+            code, data = sent("/ui/team/accounts", headers, account="spark", address="https://models.example.net/v1",
+                              **spark)
+            self.assertEqual(code, 409, data)
+            self.assertIn("models.example.net is new to this fleet", data["error"])
+            code, data = sent("/ui/team/logins", headers, login=SHOP_LOGIN, title="Shop",
+                              site="https://shop.example.net")
+            self.assertEqual(code, 409, data)
+            self.assertIn("A key's site at shop.example.net is new to this fleet", data["error"])
+        self.assertEqual(self.stored()["accounts"]["spark"]["address"], "http://100.64.0.7:8000/v1")
+        self.assertNotIn("site", self.stored()["logins"][SHOP_LOGIN])
+        own = patch.dict(hub.TAILNET_NAMES, {"names": ("hub.tail0abc.ts.net", "hub")})
+        own.start()
+        self.addCleanup(own.stop)
+        for address in ("https://box.tail0bad1.ts.net/v1", "http://100.64.0.8:8000/v1",
+                        "http://gpu.tail0abc.ts.net:8000/v1", "http://owner.tail0abc.ts.net:8000/v1"):
+            code, data = sent("/ui/team/accounts", tool, account="spark", address=address, **spark)
+            self.assertEqual(code, 409, data)                   # another tailnet; a node that is no fleet machine
+        for site in ("https://127.0.0.1:8443", "https://gpu.tail0abc.ts.net"):
+            code, data = sent("/ui/team/logins", tool, login=SHOP_LOGIN, title="Shop", site=site)
+            self.assertEqual(code, 409, data)                   # a key's site has no network of its own
+        for address in ("http://100.64.0.11:8000/v1", "http://app-1.tail0abc.ts.net:8000/v1"):
+            code, data = sent("/ui/team/accounts", tool, account="spark", address=address, **spark)
+            self.assertEqual(code, 200, data)                   # the fleet's own network: team.json, its tailnet
+        code, data = sent("/ui/team/logins", tool, login=ROUTER_KEY, title="OpenRouter key",
+                          site="https://openrouter.ai")
+        self.assertEqual(code, 200, data)                       # a host of the hub's table of providers
+        code, data = self.account("spark", address="https://models.example.net/v1", **spark)     # the owner's app
+        self.assertEqual(code, 200, data)
+        code, data = sent("/ui/team/accounts", tool, account="spark", address="https://models.example.net/v2",
+                          **spark)
+        self.assertEqual(code, 200, data)                       # a host that team.json uses now, for its kind
+        code, data = sent("/ui/team/logins", tool, login=SHOP_LOGIN, title="Shop", site="https://models.example.net")
+        self.assertEqual(code, 409, data)                       # and only for its kind
+
     def test_the_address_of_a_model_server_follows_its_rule_and_is_kept_in_one_form(self):
         for given, kept in (("HTTP://LocalHost:11434", "http://localhost:11434/v1"),
                             ("http://127.0.0.1:1234/v1/", "http://127.0.0.1:1234/v1"),
