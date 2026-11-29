@@ -215,21 +215,11 @@ RELEASE_CHECK = VAULT_LIB + "/releases.py"          # this checkout's releases.p
 RELEASE_KEYS = VAULT_LIB + "/release-key.pub"       # the release keys that this machine pinned
 EARLY_KEYS = VAULT_LIB + "/early-key.pub"           # and the early ones: a fleet that takes releases early took one
 VAULT_FLOOR = VAULT_LIB + "/release-floor"          # the newest release whose vault.py the broker took
+VAULT_LOCK = "/run/fleet-vault-program"             # vault.PROGRAM_LOCK: the folder of the program's lock
 RESERVED_USERS = (VAULT_USER, CENTRAL_USER)         # this machine's own users, which never become an agent's
 # The check itself, run by root as python3 -I -S with the root-owned copy first on its path: the revision of a
 # release.json that a pinned key of either file signed, and nothing for one that is held or that no such key signed.
-VAULT_CHECK = ("import json, sys\n"
-               "sys.path.insert(0, sys.argv[1])\n"
-               "import releases\n"
-               "try:\n"
-               "    with open(sys.argv[2], encoding='utf-8') as f:\n"
-               "        m = releases.check(json.load(f), releases.read_keys(sys.argv[1])\n"
-               "                           + releases.read_keys(sys.argv[1], 'early-key.pub'))\n"
-               "except (ValueError, releases.Untrusted) as e:\n"
-               "    sys.exit('fleet-vault-program: the release on the configuration ref is refused: ' + str(e))\n"
-               "if m['hold']:\n"
-               "    sys.exit('fleet-vault-program: release ' + m['version'] + ' is held')\n"
-               "print(m['revision'])\n")
+VAULT_CHECK = vault.PROGRAM_CHECK                  # its text is the vault program's own, as hubsetup writes it
 FLEET_ID = re.compile(r"[0-9a-f]{16}")              # hub.fleet_id(): sixteen lowercase hex characters
 # Root's own clone of the published repository on the hub's machine, at the revision of a signed release (kit_clone).
 # The owner's app runs central-vault as root from here and from nowhere else, so it never runs a program that the
@@ -686,95 +676,14 @@ def vault_program_script(repo, branch=lifecycle.CONFIG_BRANCH):
 
     `repo` is the address of the fleet's configuration ref, as the hub serves it to this machine. Without one the
     command refuses and says to run the join line again, because a source read from anywhere else on this machine
-    is a source somebody else can write."""
-    return ("#!/bin/sh\n"
-            "# Founderizer: bring this machine's vault broker onto the vault.py of the fleet's configuration ref,\n"
-            "# and nothing else. hubsetup.py writes this file.\n"
-            "#\n"
-            "# It is one of the two root commands that this machine's service user may run (%(sudoers)s), and it\n"
-            "# takes no argument. A release updates every checkout here and never the broker, which runs the\n"
-            "# root-owned copy of vault.py at %(lib)s outside all of them, so without this a release that changed\n"
-            "# that file left the broker behind and the owner pasted one root command per machine after every one.\n"
-            "#\n"
-            "# What the service user gains is exactly this: it can ask root to replace the broker's program with\n"
-            "# the vault.py on the configuration ref and restart the broker. It names no file, no source, no\n"
-            "# destination and no service, and it passes no bytes: they are fetched here, as root, from the\n"
-            "# address this machine already takes all of its code from, into a bare repository only root can\n"
-            "# write. Nothing is checked out and nothing fetched is ever run, so no hook of it runs as root. The\n"
-            "# broker's user, its store, its store key and its handover key are not read here, and the handover\n"
-            "# key is never remade. A broker that does not come up gets back the program that was serving.\n"
-            "set -eu\n"
-            # Root's own PATH and not the caller's, so that none of the commands below can be chosen by whoever
-            # ran this. sudo already resets it on a stock Debian or Ubuntu; this does not depend on that.
-            "PATH=%(path)s\n"
-            "export PATH\n"
-            'test "$(id -u)" = 0 || { echo "fleet-vault-program: this command needs root" >&2; exit 1; }\n'
-            'test "$#" = 0 || { echo "fleet-vault-program: this command takes no argument" >&2; exit 2; }\n'
-            "# A machine with no broker is not behind: there is nothing here to bring up to date.\n"
-            'test -s %(conf)s && test -s %(program)s || { echo "fleet-vault-program: this machine has no vault'
-            ' broker"; exit 0; }\n'
-            "repo=%(repo)s\n"
-            'test -n "$repo" || { echo "fleet-vault-program: this machine has no address for the fleet\'s'
-            ' configuration ref. Run the join line again." >&2; exit 3; }\n'
-            "umask 077\n"
-            'new=$(mktemp); old=$(mktemp); manifest=$(mktemp)\n'
-            "trap 'rm -f \"$new\" \"$old\" \"$manifest\"' EXIT\n"
-            "test -d %(source)s || git init -q --bare %(source)s\n"
-            # Into a ref of its own and not FETCH_HEAD: what a fetch leaves unreachable is what the next
-            # housekeeping run throws away, and then every catch-up downloads the whole repository again.
-            'git -C %(source)s fetch -q --no-tags "$repo" %(refspec)s\n'
-            # DevOps plan 0.3: the release that the ref carries, checked with this machine's own root-owned copy of
-            # the check and of the release keys, after the floor of the releases this broker took, and vault.py from
-            # that signed revision and from nowhere else.
-            "git -C %(source)s cat-file blob %(local)s:release.json > \"$manifest\" 2>/dev/null || {"
-            ' echo "fleet-vault-program: the configuration ref carries no signed release, so the broker keeps its'
-            ' program" >&2; exit 4; }\n'
-            'revision=$(python3 -I -S -c %(check)s %(lib)s "$manifest") || exit 6\n'
-            "floor=$(cat %(floor)s 2>/dev/null || true)\n"
-            'if [ -n "$floor" ] && ! git -C %(source)s merge-base --is-ancestor "$floor" "$revision" 2>/dev/null\n'
-            "then\n"
-            '    echo "fleet-vault-program: release $revision does not come after the release this broker took'
-            ' ($floor)" >&2\n'
-            "    exit 7\n"
-            "fi\n"
-            'git -C %(source)s cat-file blob "$revision:vault.py" > "$new" 2>/dev/null || :\n'
-            'test -s "$new" || { echo "fleet-vault-program: the signed release carries no vault.py" >&2; exit 4; }\n'
-            'want=$(sha256sum "$new" | cut -d\' \' -f1)\n'
-            "have=$(sha256sum %(program)s | cut -d' ' -f1)\n"
-            # The floor moves only to a release whose vault.py the broker runs: a broker that does not come up on
-            # the new one gets the old one back, and keeps its floor.
-            'if [ "$want" = "$have" ]; then\n'
-            "    printf '%%s\\n' \"$revision\" > %(floor)s\n"
-            '    echo "fleet-vault-program: the broker already runs this vault.py ($want)"\n'
-            "    exit 0\n"
-            "fi\n"
-            "cp -p %(program)s \"$old\"\n"
-            'install -o root -g root -m 644 "$new" %(program)s\n'
-            "systemctl reset-failed fleet-vault >/dev/null 2>&1 || true\n"
-            "systemctl restart fleet-vault || true\n"
-            "sleep %(settle)d\n"
-            "active=$(systemctl is-active fleet-vault 2>/dev/null || true)\n"
-            "# As the installer reads it: a broker that crashes on its own program is active for an instant and\n"
-            "# then gone, so the restarts since the reset are what say whether it stayed up. An older systemd that\n"
-            "# does not answer the property says nothing either way.\n"
-            "crashes=$(systemctl show -p NRestarts --value fleet-vault 2>/dev/null || true)\n"
-            'if [ "$active" = active ] && { [ -z "$crashes" ] || [ "$crashes" = 0 ] ||'
-            ' [ "$crashes" = unknown ]; }; then\n'
-            "    printf '%%s\\n' \"$revision\" > %(floor)s\n"
-            '    echo "fleet-vault-program: the broker runs the vault.py of the configuration ref ($want)"\n'
-            "    exit 0\n"
-            "fi\n"
-            'install -o root -g root -m 644 "$old" %(program)s\n'
-            "systemctl reset-failed fleet-vault >/dev/null 2>&1 || true\n"
-            "systemctl restart fleet-vault || true\n"
-            'echo "fleet-vault-program: the broker did not come up on the new vault.py, so this machine keeps the'
-            ' one that was serving. Read: journalctl -u fleet-vault -n 30" >&2\n'
-            "exit 5\n") % {
-                "sudoers": SUDOERS, "lib": VAULT_LIB, "conf": VAULT_CONF, "program": VAULT_LIB + "/vault.py",
-                "source": VAULT_SOURCE, "repo": shlex.quote(repo or ""), "path": ROOT_PATH,
-                "refspec": shlex.quote(f"+{branch}:refs/heads/{branch}"),
-                "local": shlex.quote(f"refs/heads/{branch}"), "settle": VAULT_SETTLE,
-                "check": shlex.quote(VAULT_CHECK), "floor": VAULT_FLOOR}
+    is a source somebody else can write.
+
+    The text is vault.program_text's, which also writes the keyed and the local source of the same program
+    (`vault.py configure --source`, the root step that the keyed configuration ref needs on each machine installed
+    before it): one implementation, because only vault.py is root's own program on a joined server."""
+    return vault.program_text({"kind": "git", "repo": repo}, sudoers=SUDOERS, lib=VAULT_LIB, conf=VAULT_CONF,
+                              git_source=VAULT_SOURCE, path=ROOT_PATH, branch=branch, settle=VAULT_SETTLE,
+                              check=VAULT_CHECK, floor=VAULT_FLOOR, lock=VAULT_LOCK)
 
 
 def sudoers_text(service_user):
@@ -848,13 +757,21 @@ def agent_helper(service_user="fleet", repo=None, check=False, run=None, read=No
     Returns "made", "there" or "would make"."""
     run = run or _shell
     read = read or (lambda path: pathlib.Path(path).read_text(encoding="utf-8"))
-    helper, vault, sudoers = helper_script(), vault_program_script(repo), sudoers_text(service_user)
+    helper, program, sudoers = helper_script(), vault_program_script(repo), sudoers_text(service_user)
+    # A program of the keyed or the local source (`vault.py configure --source`, which the install runs after the
+    # vault) stays: this git:// form in its place would fetch nothing once the hub serves git:// no more.
+    try:
+        held = read(VAULT_UPDATE)
+    except OSError:
+        held = ""
+    if vault.PROGRAM_SOURCE_MARK in held:
+        program = held
     # DevOps plan 0.3: the vault program checks a release with root's own copies of this checkout's check and keys
     release_check = pathlib.Path(kit, "releases.py").read_text(encoding="utf-8")
     release_keys = pathlib.Path(kit, "release-key.pub").read_text(encoding="utf-8")
     early_keys = pathlib.Path(kit, releases.EARLY_KEY_FILE).read_text(encoding="utf-8")
     try:
-        there = read(HELPER) == helper and read(VAULT_UPDATE) == vault and read(SUDOERS) == sudoers and \
+        there = read(HELPER) == helper and read(VAULT_UPDATE) == program and read(SUDOERS) == sudoers and \
             read(RELEASE_CHECK) == release_check and read(RELEASE_KEYS) == release_keys and read(EARLY_KEYS) == early_keys
     except OSError:
         there = False
@@ -873,7 +790,7 @@ def agent_helper(service_user="fleet", repo=None, check=False, run=None, read=No
         one, two = os.path.join(folder, "fleet-agent-user"), os.path.join(folder, "fleet-vault-program")
         three, four, five, six = (os.path.join(folder, name) for name in ("sudoers", "releases.py", "release-key.pub",
                                                                           releases.EARLY_KEY_FILE))
-        for path, text in ((one, helper), (two, vault), (three, sudoers), (four, release_check), (five, release_keys),
+        for path, text in ((one, helper), (two, program), (three, sudoers), (four, release_check), (five, release_keys),
                            (six, early_keys)):
             with open(path, "w", encoding="utf-8") as f:
                 f.write(text)
@@ -2444,6 +2361,39 @@ def egress_install(check=False, run=None):
     return state
 
 
+def vault_source_install(source, check=False, run=None):
+    """The source of this machine's vault program (`vault.py configure --source`; the keyed configuration ref): on a
+    joined server ("keyed") the fleet's code on the hub's own port with this server's key, which the step copies to a
+    file of root's alone; on the hub's own machine ("local") the repository that the hub serves, read as the hub's user.
+    join.sh and hub.sh run it after the vault (`hubsetup.py vault-source`), and the owner's Mac runs the same command on
+    a live machine: one implementation, root's own program, and no value from the hub. The check of the signed release
+    stays as it is in each form. Safe to run again. Returns "made", "there" or "would make"."""
+    run = run or _shell
+    try:
+        # the step runs the vault program once at its end (at most 300 s, its fetch at most 240 s): more than that
+        code, out, err = run(f"python3 -I {VAULT_LIB}/vault.py configure --config {VAULT_CONF} --source {source}"
+                             + (" --check" if check else ""), timeout=420)
+    except subprocess.TimeoutExpired:
+        raise Stop("the step that sets the vault program's source did not end in 7 minutes. Read: journalctl -u "
+                   "fleet-vault -n 30, and run this step again.") from None
+    answer = json_line(out)
+    if answer is None and check:
+        say("  would give this machine's vault program its source, after its vault broker is in place")
+        return "would make"
+    if answer is None:
+        raise Stop(f"the vault program of this machine does not know this step, so nothing changed: "
+                   f"{(err or out).strip()[-300:]}. Run `hubsetup.py vault` from a checkout at the release first.")
+    if answer.get("ok") is not True:
+        raise Stop(str(answer.get("reason") or "the vault program's source did not change, and the program said no "
+                                               "reason."))
+    state = answer.get("state")
+    where = ("the fleet's code on the hub's own port, with this server's key" if source == "keyed" else
+             "the repository that this hub serves, read as the hub's own user")
+    say(f"  would fetch this machine's vault program from {where}" if state == "would make" else
+        f"this machine's vault program fetches from {where}")
+    return state
+
+
 def ports_install(hub_user="fleet", kit=None, check=False, run=None, hub_port=8765):
     """The hub's ports answer only as their own users (ports.py; VAULT.md limit 29): a kernel rule of root's, its
     units, and the one root command that ends another user's listener on them. hub.sh runs it in its firewall step,
@@ -2726,7 +2676,8 @@ def hub_server(team_path, db=None, repo=None):
     return digest
 
 
-def one_server(hub_user="fleet", kit=None, run=None, account=None, vault=None, known=None, swap=None, gate=None):
+def one_server(hub_user="fleet", kit=None, run=None, account=None, vault=None, known=None, swap=None, gate=None,
+               source_step=None):
     """The root part of one server for a hub that runs (owner feature hub_shared_later), as root on the hub's server,
     from root's own clone: what a first install with FLEET_HUB_SERVER=shared makes in its two steps, for a hub whose
     owner chose that step afterwards (hub.set_shape wrote `"hub": {"shared": true}` into team.json).
@@ -2796,6 +2747,12 @@ def one_server(hub_user="fleet", kit=None, run=None, account=None, vault=None, k
         except (Stop, subprocess.TimeoutExpired, OSError) as e:     # _shell's time-out too: hub.sh goes on after it
             say(f"{words} is not switched on: {str(e).rstrip('. ')}. The step goes on, and {after}.")
             parts[part] = "stopped"
+    # The vault program's source, as hub.sh gives it: the repository that this hub serves, read as the hub's user.
+    try:
+        (source_step or vault_source_install)("local", run=run)
+    except (Stop, subprocess.TimeoutExpired, OSError) as e:
+        say(f"this server's vault program keeps its source: {str(e).rstrip('. ')}. The step goes on, and the program "
+            f"keeps the source that it has.")
     had = (known or server_known)(os.path.join(info["home"], ".fleet", "pilot.db"), name)
     as_user = ("runuser -u %(u)s -- env HOME=%(home)s XDG_RUNTIME_DIR=/run/user/%(uid)d "
                "PATH=%(home)s/.local/bin:/usr/local/bin:/usr/bin:/bin " % {
@@ -4974,6 +4931,19 @@ def cmd_key_swap(args):
         raise SystemExit(1) from None
 
 
+def cmd_vault_source(args):
+    """vault-source: the source of this machine's vault program, alone (vault_source_install). join.sh runs it with
+    keyed and hub.sh with local, after the vault; an install goes on when it stops, and its line says why (exit 1)."""
+    if platform.system() != "Linux":
+        say("the vault program is for a Linux server: nothing changed on this machine")
+        return
+    try:
+        vault_source_install(args.source, check=args.check)
+    except Stop as e:
+        say(f"this machine's vault program keeps its source: {e}")
+        raise SystemExit(1) from None
+
+
 def cmd_egress(args):
     """egress: this machine's outgoing gate on, alone (egress_install). join.sh and hub.sh run it after the key swap,
     and an install goes on when it stops: its line says only that the gate is not switched on, and why (exit 1)."""
@@ -5193,6 +5163,12 @@ def main(argv=None):
                                          "configure --swap on); an install goes on when it stops")
     ks.add_argument("--check", action="store_true", help="say what it would do, change nothing")
     ks.set_defaults(fn=cmd_key_swap)
+    vs = sub.add_parser("vault-source", help="the source of this machine's vault program, from the installed vault "
+                                             "program (vault.py configure --source); an install goes on when it stops")
+    vs.add_argument("--source", choices=("keyed", "local"), required=True,
+                    help="keyed on a joined server, local on the hub's own machine")
+    vs.add_argument("--check", action="store_true", help="say what it would do, change nothing")
+    vs.set_defaults(fn=cmd_vault_source)
     eg = sub.add_parser("egress", help="this machine's outgoing gate on, from the installed vault program (vault.py "
                                        "configure --egress on); an install goes on when it stops")
     eg.add_argument("--check", action="store_true", help="say what it would do, change nothing")

@@ -129,6 +129,14 @@ PROOF_LISTENER = ("import fcntl, os, select, socket, sys, time\n"
 # (hubsetup.VAULT_UPDATE). A release reaches every checkout here and never that copy, so this service asks for it.
 VAULT_PROGRAM = "/usr/local/lib/fleet-vault/vault.py"
 VAULT_HELPER = "/usr/local/sbin/fleet-vault-program"
+# The marks of a vault program of the keyed and of the local source (vault.PROGRAM_SOURCE_MARK + "keyed)" or "local)"),
+# and how often this service runs such a program while nothing else does: the hub's last step of the keyed
+# configuration ref waits for a read of each server's from its new source within 7 days (the coordinator's validator,
+# VS-S2), so 3 days leaves a missed run. The local source too, so that a hub machine with this service tries a failed
+# first run again (the Vault area's read of 28 November 2026, nit a).
+VAULT_KEYED_MARK = "# Its source (vault.py configure --source keyed)"
+VAULT_READ_MARKS = (VAULT_KEYED_MARK, "# Its source (vault.py configure --source local)")
+VAULT_READ_EVERY = 3 * 24 * 3600
 VAULT_EVERY = 600               # seconds before a try that did not settle it is made again
 EGRESS_CONTROL = "/run/founderizer-egress/control.sock"     # vault.EGRESS_CONTROL: the outgoing gate's control socket
 EGRESS_RULES = "/etc/founderizer-egress/rules.nft"          # vault.EGRESS_RULES: root's, there while the gate is on
@@ -521,6 +529,7 @@ class Service:
         self.lock_path, self.lock_wait = lifecycle.BROWSER_PORTS_LOCK, 10.0     # browser_now
         self.proof_path = lifecycle.BROWSER_PROOF
         self.vault_tried = None         # when the vault broker was last asked to catch up (vault_program)
+        self.vault_read = None          # when the program of the keyed source last ran (vault_program)
         self.egress, self.egress_kept = egress, []      # the gate's control socket, and its rows that wait for the hub
         self.egress_rules = egress_rules                # root's rules file: this machine has the gate
         self.egress_on = True           # the hub may hold this machine's gate from before: a machine with none says so
@@ -1793,11 +1802,25 @@ class Service:
             return                      # a Mac's vault is the signed app, which Founderizer updates itself
         here = program_sha256(os.path.join(self.kit, "vault.py"))
         there = program_sha256(VAULT_PROGRAM)
-        if not here or not there or here == there:
-            return                      # no broker on this machine, or it runs this vault.py already
-        if self.vault_tried is not None and self.clock() - self.vault_tried < VAULT_EVERY:
+        if not there:
+            return                      # no broker on this machine
+        # A program of the keyed or the local source runs at VAULT_READ_EVERY also when vault.py did not change: its
+        # read is how the hub knows that this machine fetches from its new source (the program is world-readable, as
+        # the vault.py is). Two runs at once are the program's own lock's to stop.
+        try:
+            with open(VAULT_HELPER, encoding="utf-8") as f:
+                head = f.read(65536)
+            keyed = any(mark in head for mark in VAULT_READ_MARKS)
+        except (OSError, UnicodeError):
+            keyed = False
+        read_due = keyed and (self.vault_read is None or self.clock() - self.vault_read >= VAULT_READ_EVERY)
+        if (not here or here == there) and not read_due:
+            return                      # it runs this vault.py already, and no read of its source is due
+        if not read_due and self.vault_tried is not None and self.clock() - self.vault_tried < VAULT_EVERY:
             return
         self.vault_tried = self.clock()
+        if keyed:
+            self.vault_read = self.clock()
         code, out, err = self.run(["sudo", "-n", VAULT_HELPER], timeout=300)
         said = tail(err or out, 300)
         if code == 0:

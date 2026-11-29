@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -711,9 +712,13 @@ class VaultProgram(unittest.TestCase):
                         'cp "$b" "$c"\n'),
             "systemctl": (f'case "$1" in is-active) cat {self.active};; '
                           f'show) cat {self.crashes};; esac\n'),
+            # flock answers from a file that this test writes (touched: another run holds the lock); timeout runs
+            # its command at once
+            "flock": f'test ! -e {self.tmp / "held"} || exit 1\n',
+            "timeout": 'shift; exec "$@"\n',
         }
 
-    def script(self, repo=None, tools=()):
+    def script(self, repo=None, tools=(), source=None):
         """The script this version writes, with its paths inside this test's folder, the stubs and this Python on
         the PATH it sets for itself, and no settle to wait. It sets that PATH so that none of the commands it runs can
         be chosen by its caller, which is why the stubs go in there and not into the environment."""
@@ -724,7 +729,14 @@ class VaultProgram(unittest.TestCase):
                 patch.object(hubsetup, "VAULT_FLOOR", str(self.floor)), \
                 patch.object(hubsetup, "VAULT_SOURCE", str(self.tmp / "source.git")), \
                 patch.object(hubsetup, "ROOT_PATH", path), \
+                patch.object(hubsetup, "VAULT_LOCK", str(self.tmp / "program-lock")), \
                 patch.object(hubsetup, "VAULT_SETTLE", 0):
+            if source is not None:          # the keyed or the local form (vault.py configure --source)
+                return vault.program_text(source, sudoers=hubsetup.SUDOERS, lib=hubsetup.VAULT_LIB,
+                                          conf=hubsetup.VAULT_CONF, git_source=hubsetup.VAULT_SOURCE,
+                                          path=hubsetup.ROOT_PATH, settle=hubsetup.VAULT_SETTLE,
+                                          check=hubsetup.VAULT_CHECK, floor=hubsetup.VAULT_FLOOR,
+                                          key=str(self.tmp / "server.key"), lock=hubsetup.VAULT_LOCK)
             return hubsetup.vault_program_script(str(self.repo) if repo is None else repo)
 
     def not_root(self):
@@ -736,10 +748,10 @@ class VaultProgram(unittest.TestCase):
         (folder / "id").chmod(0o755)
         return folder
 
-    def run_it(self, *args, repo=None, root=True):
+    def run_it(self, *args, repo=None, root=True, source=None, tools=(), env=None):
         one = self.tmp / "fleet-vault-program"
-        one.write_text(self.script(repo, () if root else (self.not_root(),)), encoding="utf-8")
-        done = subprocess.run(["sh", str(one), *args], capture_output=True, text=True)
+        one.write_text(self.script(repo, (*tools, *(() if root else (self.not_root(),))), source), encoding="utf-8")
+        done = subprocess.run(["sh", str(one), *args], capture_output=True, text=True, env=env)
         return done.returncode, done.stdout + done.stderr
 
     def lines(self):
@@ -805,11 +817,68 @@ class VaultProgram(unittest.TestCase):
     # ---- what it decides
 
     def test_a_broker_that_already_runs_this_vault_py_is_left_alone(self):
-        self.release(self.program.read_text(encoding="utf-8"))
+        """The same vault.py moves the floor only while the broker is up on it (the Vault area's read of 28 November
+        2026): a run that stopped after its install leaves a vault.py that may crash the broker, and a floor moved past
+        the good release then keeps the broker down until a newer one."""
+        revision = self.release(self.program.read_text(encoding="utf-8"))
+        for active, crashes in (("failed\n", "0\n"), ("active\n", "2\n")):
+            with self.subTest(active=active, crashes=crashes):
+                self.active.write_text(active)
+                self.crashes.write_text(crashes)
+                self.log.unlink(missing_ok=True)
+                code, said = self.run_it()
+                self.assertEqual(code, 9, said)
+                self.assertIn("is not up on it, so its floor stays", said)
+                self.assertFalse(self.floor.exists())
+                # an active broker with old restarts gets one reset and a second look (the Vault area's nit 3)
+                self.assertEqual("systemctl reset-failed fleet-vault" in self.lines(), active == "active\n")
+        self.active.write_text("active\n")
+        self.crashes.write_text("0\n")
+        self.log.unlink(missing_ok=True)
         code, said = self.run_it()
         self.assertEqual(code, 0, said)
         self.assertIn("already runs this vault.py", said)
+        self.assertEqual(self.floor.read_text().strip(), revision)
         self.assertEqual(self.changes(), [])
+
+    def test_a_second_run_while_one_works_changes_nothing(self):
+        """One run at a time (the Vault area's read of 28 November 2026): the server service, the step that sets the
+        source and the owner can start it at once, and two runs between the install and the check of the broker leave
+        a vault.py that no run checked. A run that finds the lock held ends with its words and changes nothing; the
+        lock is a file of root's /run, and each fetch has a time limit."""
+        (self.tmp / "held").touch()
+        code, said = self.run_it()
+        self.assertEqual(code, 8, said)
+        self.assertEqual(stat.S_IMODE(os.stat(self.tmp / "program-lock").st_mode), 0o700)   # no other user opens it
+        self.assertIn("another run of this program is at work", said)
+        self.assertEqual(self.changes(), [])
+        self.assertEqual(self.program.read_text(encoding="utf-8"), "# the vault, one\n")
+        self.assertFalse(any(one.startswith("git ") and " fetch " in one for one in self.lines()))
+        text = vault.program_text({"kind": "git", "repo": "git://h/fleet"})
+        self.assertIn("mkdir -m 700 /run/fleet-vault-program 2>/dev/null || true\nchmod 700 /run/fleet-vault-program\n"
+                      "exec 9>/run/fleet-vault-program/lock\nflock -n 9 ||", text)
+        self.assertEqual(hubsetup.VAULT_LOCK, vault.PROGRAM_LOCK)
+        for source in ({"kind": "git", "repo": "git://h/fleet"}, {"kind": "keyed", "url": "http://h:8765/code/fleet"},
+                       vault.local_source("/srv/fleet/fleet", "fleet")):
+            fetches = [line for line in vault.program_text(source).splitlines() if " fetch " in line]
+            self.assertEqual(len(fetches), 1, source)
+            self.assertIn(f"timeout {vault.PROGRAM_FETCH_LIMIT} git -C ", fetches[0])
+            self.assertTrue(fetches[0].endswith(" 9>&-"), fetches[0])     # the hub user's upload-pack gets no fd 9
+
+    def test_a_lock_file_that_a_stopped_run_left_in_roots_repository_stops_no_fetch(self):
+        """Under the program's own lock, every lock file of git in root's repository is one that a stopped run left
+        (an OOM kill or a power loss during a ref update): it goes, so the next fetch works (the Vault area's nit 4). A
+        bug here makes every later fetch fail for ever, and the broker stays on its vault.py."""
+        code, said = self.run_it()
+        self.assertEqual(code, 0, said)
+        stale = self.tmp / "source.git" / "refs" / "heads" / (lifecycle.CONFIG_BRANCH + ".lock")
+        stale.parent.mkdir(parents=True, exist_ok=True)
+        stale.touch()
+        self.release("# the vault, three\n")
+        code, said = self.run_it()
+        self.assertEqual(code, 0, said)
+        self.assertFalse(stale.exists())
+        self.assertEqual(self.program.read_text(encoding="utf-8"), "# the vault, three\n")
 
     def test_a_release_that_changed_vault_py_is_installed_and_the_broker_restarted(self):
         code, said = self.run_it()
@@ -959,6 +1028,88 @@ class VaultProgram(unittest.TestCase):
         text = hubsetup.vault_program_script(REPO)
         for never in (hubsetup.VAULT_STATE, "age-keygen", "age.key", "store.key", "store-init", "bws"):
             self.assertNotIn(never, text)
+
+    # ---- its source (vault.py configure --source): the transport changes, the proof does not
+
+    KEY = "k3y-of-this-server_0123456789abcdefghijk"
+    URL = HUB + "/code/fleet-pilot.git"
+
+    def tool(self, name, body):
+        """A folder with one command of this test, first on the program's own PATH."""
+        folder = self.tmp / f"tool-{name}"
+        folder.mkdir(exist_ok=True)
+        (folder / name).write_text("#!/bin/sh\n" + body)
+        (folder / name).chmod(0o755)
+        return folder
+
+    def test_the_keyed_form_sends_the_server_key_in_root_gits_environment_alone(self):
+        """On a joined server the program fetches the hub's code with the copy of this server's key that only root
+        reads: the key reaches git in its environment, for exactly the hub's address, with the fixed words of the
+        caller and the reader, and no proxy of the caller's; it is in no argument and in no line of the program. A
+        key file that is missing or of another form fetches nothing. A bug that put the key on git's command line shows
+        it to each user of the server in `ps`; one that kept a proxy shows it to that proxy over plain http."""
+        seen = self.tmp / "seen"
+        real_git = shutil.which("git")
+        git = self.tool("git", f'case " $* " in *" fetch "*) {{ echo "ARGV $*"; env; }} > {seen}; exit 128;; esac\n'
+                               f'exec {shlex.quote(real_git)} "$@"\n')
+        source = {"kind": "keyed", "url": self.URL}
+        self.assertNotIn(self.KEY, self.script(source=source))
+        (self.tmp / "server.key").write_text(self.KEY + "\n")
+        code, said = self.run_it(source=source, tools=(git,),
+                                 env=dict(os.environ, http_proxy="http://198.51.100.7:3128",
+                                          GIT_CONFIG_PARAMETERS="'http.proxy'='http://198.51.100.7:3128'"))
+        self.assertNotEqual(code, 0, said)
+        lines = seen.read_text().splitlines()
+        self.assertNotIn(self.KEY, lines[0])                                # not in git's arguments
+        self.assertIn(f" fetch -q --no-tags {self.URL} ", lines[0] + " ")
+        env = dict(line.split("=", 1) for line in lines[1:] if "=" in line)
+        pairs = {(env[f"GIT_CONFIG_KEY_{n}"], env[f"GIT_CONFIG_VALUE_{n}"])
+                 for n in range(int(env["GIT_CONFIG_COUNT"]))}
+        for header in (f"Authorization: Bearer {self.KEY}", "X-Fleet-Caller: server", "X-Fleet-Reader: vault"):
+            self.assertIn((f"http.{self.URL}.extraHeader", header), pairs)
+        self.assertLessEqual({(f"http.{self.URL}.proxy", ""), (f"http.{self.URL}.followRedirects", "false"),
+                              ("protocol.allow", "never"), ("core.hooksPath", "/dev/null")}, pairs)
+        self.assertEqual([name for name in ("http_proxy", "GIT_CONFIG_PARAMETERS") if name in env], [])
+        self.assertEqual(self.changes(), [])
+        for text in ("", "not a key!\n", "short\n"):
+            with self.subTest(key=text):
+                seen.unlink(missing_ok=True)
+                (self.tmp / "server.key").write_text(text)
+                code, said = self.run_it(source=source, tools=(git,))
+                self.assertEqual(code, 3, said)
+                self.assertIn("has no copy of its server key", said)
+                self.assertFalse(seen.exists(), "git fetched with no key")
+
+    def test_the_local_form_reads_the_hubs_repository_as_the_hubs_user_and_checks_the_same_release(self):
+        """On the hub's own machine the program fetches the repository that the hub serves, by its path, through
+        git-upload-pack as the hub's user (runuser), and takes vault.py only from the signed release, as in the other
+        forms: the text after the fetch is the same in each form, so the source changes the transport and never the
+        proof (Door's decision of 28 November 2026). A bug that ran upload-pack as root runs a program of the hub
+        user's repository as root; one that changed the check in one form takes an unsigned program there."""
+        real_git = shutil.which("git")
+        runuser = self.tool("runuser", f'echo "runuser $*" >> {self.log}\n'
+                                       f'[ "$1" = -u ] && [ "$3" = -- ] && [ "$4" = git-upload-pack ] || exit 9\n'
+                                       f'shift 4; exec {shlex.quote(real_git)} upload-pack "$@"\n')
+        # setsid: a session of its own, so that upload-pack has no terminal of root's (Vault's S1)
+        (runuser / "setsid").write_text(f'#!/bin/sh\necho "setsid $*" >> {self.log}\n'
+                                        '[ "$1" = -w ] || exit 9\nshift; exec "$@"\n')
+        (runuser / "setsid").chmod(0o755)
+        source = {"kind": "local", "repo": str(self.repo), "user": "fleet"}
+        code, said = self.run_it(source=source, tools=(runuser,))
+        self.assertEqual(code, 0, said)
+        self.assertEqual(self.program.read_text(encoding="utf-8"), "# the vault, two\n")
+        self.assertEqual(self.floor.read_text().strip(), self.released)
+        self.assertTrue([one for one in self.lines()
+                         if one.startswith("setsid -w runuser -u fleet -- git-upload-pack")])
+        self.assertTrue([one for one in self.lines() if one.startswith("runuser -u fleet -- git-upload-pack")])
+        texts = [self.script(source=one) for one in (source, {"kind": "keyed", "url": self.URL}, None)]
+        tails = {text.split(" +config:refs/heads/config 9>&-\n", 1)[1] for text in texts}
+        heads = {text.split("\nset -eu\n", 1)[0] for text in texts}
+        self.assertEqual((len(tails), len(heads)), (1, 1), "a form with a check or a header of its own")
+        self.release("# forged\n", seed=self.OTHER_SEED)
+        code, said = self.run_it(source=source, tools=(runuser,))
+        self.assertEqual(code, 6, said)
+        self.assertEqual(self.program.read_text(encoding="utf-8"), "# the vault, two\n")
 
     def test_it_says_in_the_file_why_a_second_root_right_is_not_a_way_out_of_this_user(self):
         """The next reader meets this decision in the file itself, on the machine it is installed on."""

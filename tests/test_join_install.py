@@ -25,7 +25,7 @@ SCRIPT = KIT / "join.sh"
 TEXT = SCRIPT.read_text()
 # The calls of the Linux join, in its order, as `Shape` runs it with a stand-in for each step and for the system.
 LINUX = ["reach", "checkout", "join", "hub_time", "firewall", "harden", "updates", "current", "agent_helper",
-         "agent_users", "vault_broker", "key_swap", "egress", "verify_step"]
+         "agent_users", "vault_broker", "vault_source", "key_swap", "egress", "verify_step"]
 
 
 # The lines of join.sh that make REPO_GIT and REPO_HTTP from HUB and REPO, as the script runs them.

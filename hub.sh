@@ -1109,6 +1109,8 @@ vault_broker() { # only where the owner chose one server for all (FLEET_HUB_SERV
 handover key and the fleet's own store on this server, and start fleet-vault.service: the store's key and the \
 handover key belong to fleet-vault alone, and no agent of this server can read them"
         plan "read and change nothing of the owner's: no account, no token and no password"
+        plan "run: python3 $kit/hubsetup.py vault-source --source local, which makes this server's vault program \
+fetch a release from the repository that this hub serves, read as $HUB_USER. An install goes on when it stops"
         plan "run: python3 $kit/hubsetup.py key-swap, which switches on the key swap of this server's vault: an API \
 key that has a site stays out of the agents' sessions. An install goes on when it stops"
         plan "run: python3 $kit/hubsetup.py egress, which switches on this server's outgoing gate: each connection \
@@ -1118,6 +1120,11 @@ and DNS question of an agent is recorded, and no host is refused. An install goe
     python3 "$kit/hubsetup.py" vault --hub "http://$address:$port" --kit "$kit" </dev/null \
         || stop "The vault of this server could not be set up: the line above says why. Nothing of the owner's was \
 read or changed. Run the line again."
+    # The source of the vault program (vault.py configure --source local): the repository that this hub serves, read
+    # as the hub's user, so that a release reaches the broker once the hub serves git:// no more. The install goes on
+    # when it stops, and the program then keeps the source that it has.
+    python3 "$kit/hubsetup.py" vault-source --source local </dev/null \
+        || say "the install goes on, and this server's vault program keeps the source that it has."
     # The key swap (VAULT.md), from the installed vault program, as join.sh switches it on: the install goes on when
     # it stops, and this server then gives each API key to a session as a value.
     python3 "$kit/hubsetup.py" key-swap </dev/null \

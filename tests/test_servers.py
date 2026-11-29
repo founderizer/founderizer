@@ -29,6 +29,7 @@ from unittest.mock import patch
 import fleet
 import hub
 import hubsetup
+import vault
 from test_ui_api import OwnerAPI, parent_pipe
 from leftovers import ROOT
 
@@ -2272,6 +2273,37 @@ class ServerService(Servers):
         # The whole command, with no argument: root fetches the program itself, so a wrong reading here can cost
         # root one fetch that finds nothing to do, and nothing else.
         self.assertEqual(self.asked(), [["sudo", "-n", self.mod.VAULT_HELPER]])
+
+    def test_a_program_of_the_keyed_source_runs_every_few_days_also_with_the_same_vault_py(self):
+        """A machine whose vault program fetches with its key (vault.py configure --source keyed), or from the hub's
+        own repository (local), runs it at VAULT_READ_EVERY even while its vault.py is the release's: the hub's last
+        step of the keyed configuration ref waits for each server's read from that source within 7 days (the
+        coordinator's validator, VS-S2), and a hub machine tries a failed first run again (the Vault area's nit a). A
+        program of the git:// source still runs only when vault.py changed. A bug here makes that last step wait for
+        weeks."""
+        self.join_by_script(self.code()["code"])
+        svc = self.service()
+        self.broker(installed="# the same\n", checkout="# the same\n")
+        program = self.root / "fleet-vault-program"
+        program.write_text("#!/bin/sh\n# Founderizer\n" + vault.PROGRAM_SOURCE_MARK + "git)\n")
+        with patch.object(self.mod, "VAULT_HELPER", str(program)):
+            svc.vault_program()
+            self.assertEqual(self.asked(), [])                      # another source: as before
+            program.write_text("#!/bin/sh\n# Founderizer\n" + self.mod.VAULT_KEYED_MARK + ": the hub's code\n")
+            svc.vault_program()
+            svc.vault_program()
+            self.assertEqual(len(self.asked()), 1)                  # once, then not again within the days
+            start = svc.clock()
+            svc.clock = lambda: start + self.mod.VAULT_READ_EVERY
+            svc.vault_program()
+            self.assertEqual(len(self.asked()), 2)
+        self.assertEqual(self.mod.VAULT_READ_MARKS, (vault.PROGRAM_SOURCE_MARK + "keyed)",
+                                                     vault.PROGRAM_SOURCE_MARK + "local)"))
+        local = self.service()
+        program.write_text("#!/bin/sh\n# Founderizer\n" + self.mod.VAULT_READ_MARKS[1] + ": the hub's own repository\n")
+        with patch.object(self.mod, "VAULT_HELPER", str(program)):
+            local.vault_program()
+            self.assertEqual(len(self.asked()), 3)              # asked() reads VAULT_HELPER: inside the patch
 
     def test_a_machine_with_no_broker_and_a_mac_are_never_asked(self):
         """A Mac's vault is the signed app, which Founderizer updates itself, and a server the owner gave no broker

@@ -900,6 +900,25 @@ host.
   only a release that comes after the floor of the releases that this broker took (`server.py`, `hubsetup.py`). A
   limit: a server with no floor yet takes any signed release at its first update. The program that its install put
   in place serves until then.
+- Where that root step fetches the release from is its source (`vault.py configure --source`). On a joined server it
+  is the fleet's code on the hub's own port, fetched with this server's key. The step copies the key to a file that
+  only root can read (`/etc/fleet-vault/server.key`). The key is in no argument and in no other file, and the request
+  names itself with fixed words (`X-Fleet-Caller: server`, `X-Fleet-Reader: vault`). On the hub's own machine it is
+  the repository that the hub serves, by its real path, read through `git-upload-pack` as the hub's user, so root runs
+  nothing of that user's repository. The step takes each value from the machine's own install: the program that it
+  rewrites, `vault.json` and the sudoers file. It takes none from the hub. join.sh, hub.sh and the owner's Mac app run
+  it. The source changes only the transport: the check of the signature and of the floor stay the same. A machine that
+  the step did not reach yet keeps the hub's git:// address. The hub's last step of the keyed configuration ref,
+  which serves git:// no more, comes later and waits for each machine's new source. The step runs the program once
+  at its end, so the hub sees the machine's read from the new source at once: that run can replace the broker's
+  `vault.py` and restart it, also in the owner's Mac round, between its keys step and this step. The server's own
+  service runs a program of the keyed or the local source again every 3 days and at each start of the service. One
+  run at a time: a second run while one works ends at once and changes nothing (a lock in a folder of `/run` that
+  only root opens), and each fetch stops after 240 seconds. The floor moves only while the broker is up on the release's `vault.py`. A release that
+  changes the program's text reaches a machine of the keyed or the local source only at its next
+  `configure --source` (the Mac's round, a join, `hub.sh`), because an install keeps such a program; until then the
+  hub's check of that program (a later change of `hub.py`) says that it is not ready. A hub machine with no server
+  service tries a failed first run of the local program again only at `hub.sh` or the Mac's round.
 - The owner's Mac app brings the central vault to the `vault.py` of the hub's release by itself. It runs the root step
   of the install over the owner's SSH connection. That step takes only a release that a key in root's own clone
   accepts, and that comes after the clone's revision (`hub.py`, `hubsetup.py`, `Sources/FleetCore/CentralVaultPlan.swift`).

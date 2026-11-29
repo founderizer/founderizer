@@ -19,7 +19,9 @@ import json
 import os
 from pathlib import Path
 import pwd
+import shlex
 import shutil
+import stat
 import socket
 import ssl
 import subprocess
@@ -50,7 +52,7 @@ OPENSSL = shutil.which("openssl") or "/usr/bin/openssl"
 
 def load_tests(loader, _tests, _pattern):
     suite = unittest.TestSuite()
-    for case in (Reading, Rule, Proxy, Start, Configure, Installer, Helper, HubSilence):
+    for case in (Reading, Rule, Proxy, Start, Configure, ProgramSource, Installer, Helper, HubSilence):
         suite.addTests(loader.loadTestsFromTestCase(case))
     suite.addTests(Configuration(name) for name in Configuration.__dict__ if name.startswith("test_"))
     suite.addTests(BrokerPart(name) for name in BrokerPart.__dict__ if name.startswith("test_"))
@@ -3676,6 +3678,200 @@ class AnswerLines(Configure):
             self.assertEqual(json.load(f)["answers"], answers)
 
 
+class ProgramSource(unittest.TestCase):
+    """The vault program's source (vault.configure_source, `vault.py configure --source`; the keyed configuration ref,
+    Door's decision of 28 November 2026): the root step that rewrites /usr/local/sbin/fleet-vault-program once the hub
+    serves git:// no more, from this machine's own files and from none of the hub's. Real files in a folder of this
+    test take the places of the machine's."""
+
+    KEY = "k3y-of-this-server_0123456789abcdefghijk"
+    CONF = {"hub": "http://100.80.1.2:8765", "worker_group": "fleet-agents"}
+    GIT = vault.program_text({"kind": "git", "repo": "git://100.80.1.2/fleet.git"})
+    PLACES = (vault.PROGRAM_PATH, vault.PROGRAM_SUDOERS)          # before setUp moves them into this test's folder
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="fleet-program-source-"))
+        self.addCleanup(shutil.rmtree, str(self.tmp), True)
+        self.program, self.sudoers = self.tmp / "fleet-vault-program", self.tmp / "sudoers"
+        (self.tmp / "etc").mkdir()
+        self.copy, self.home = self.tmp / "etc" / "server.key", self.tmp / "home"
+        (self.home / ".fleet").mkdir(parents=True)
+        self.program.write_text(self.GIT)
+        self.program.chmod(0o755)
+        self.sudoers.write_text(f"fleet ALL=(root) NOPASSWD: /usr/local/sbin/fleet-agent-user\n"
+                                f'fleet ALL=(root) NOPASSWD: {self.program} ""\n'
+                                f"fleet ALL=(%fleet-agents) NOPASSWD: ALL\n")
+        self.key = self.home / ".fleet" / "server.key"
+        self.key.write_text(self.KEY + "\n")
+        self.key.chmod(0o600)
+        for name, value in (("PROGRAM_PATH", str(self.program)), ("PROGRAM_SUDOERS", str(self.sudoers)),
+                            ("PROGRAM_KEY", str(self.copy))):
+            patcher = patch.object(vault, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        homes = {"fleet": (str(self.home), os.getuid(), os.getgid())}
+        patcher = patch.object(vault, "service_home", homes.get)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def source(self, kind, conf=None, check=False):
+        self.ran = []
+        return vault.configure_source(kind, dict(self.CONF) if conf is None else conf, check,
+                                      lambda path: Path(path).read_text(),
+                                      lambda script, timeout=120: (self.ran.append(script), (0, "", ""))[1])
+
+    def test_a_joined_server_fetches_the_hubs_code_with_a_copy_of_its_key_that_only_root_reads(self):
+        """keyed: the address is vault.json's hub with /code/ and the name of the repository that the installed program
+        names; the key goes to a file of mode 600 with the program's owner, and into no line of the program; the
+        program keeps its mode. A second run writes nothing. A bug here writes the key into the program (which each
+        user can read), takes an address from elsewhere, or rewrites the root files at each run of the Mac's round."""
+        self.assertEqual(self.source("keyed"), (["the vault program's key", "the vault program's source"],
+                                                {"source": "keyed", "fetched": True}))
+        self.assertEqual(self.ran, [str(self.program)])     # run once at once: the hub sees the new source
+        text = self.program.read_text()
+        self.assertEqual(text, vault.program_text({"kind": "keyed", "url": "http://100.80.1.2:8765/code/fleet.git"},
+                                                  key=str(self.copy)))
+        self.assertNotIn(self.KEY, text)
+        self.assertEqual((self.copy.read_text(), stat.S_IMODE(self.copy.stat().st_mode)), (self.KEY + "\n", 0o600))
+        self.assertEqual(stat.S_IMODE(self.program.stat().st_mode), 0o755)
+        before = (self.program.stat().st_mtime_ns, self.copy.stat().st_mtime_ns, sorted(os.listdir(self.tmp)))
+        self.assertEqual(self.source("keyed"), ([], {"source": "keyed"}))
+        self.assertEqual(self.ran, [])                      # a second run changes nothing and runs nothing
+        self.assertEqual((self.program.stat().st_mtime_ns, self.copy.stat().st_mtime_ns, sorted(os.listdir(self.tmp))),
+                         before)
+        self.key.write_text("k3y-that-came-with-a-new-join_0123456789\n")        # a server that joined again
+        self.assertEqual(self.source("keyed")[0], ["the vault program's key"])
+        self.assertEqual(self.copy.read_text(), "k3y-that-came-with-a-new-join_0123456789\n")
+        # the same machine as the hub's own later: no copy of a key stays (Vault's N6)
+        (self.home / "fleet.git").mkdir()
+        (self.home / "fleet.git" / "HEAD").write_text("ref: refs/heads/main\n")
+        self.source("local")
+        self.assertFalse(self.copy.exists())
+
+    def test_the_hubs_machine_fetches_the_real_path_of_the_served_repository_as_the_hubs_user(self):
+        """local: repo= is the real path of the repository in the hub user's home (a link there is resolved), and
+        git-upload-pack runs through runuser as that user; no key is copied. A bug here keeps the link, whose target the
+        hub's user can change, or runs upload-pack as root in that user's repository."""
+        (self.tmp / "repos" / "fleet.git").mkdir(parents=True)
+        (self.tmp / "repos" / "fleet.git" / "HEAD").write_text("ref: refs/heads/main\n")
+        (self.home / "fleet.git").symlink_to(self.tmp / "repos" / "fleet.git")
+        self.assertEqual(self.source("local"), (["the vault program's source"],
+                                                {"source": "local", "fetched": True}))
+        real = os.path.realpath(self.tmp / "repos" / "fleet.git")
+        self.assertEqual(self.program.read_text(), vault.program_text({"kind": "local", "repo": real, "user": "fleet"},
+                                                                      key=str(self.copy)))
+        self.assertIn("--upload-pack 'setsid -w runuser -u fleet -- git-upload-pack' \"file://$repo\"",
+                      self.program.read_text())
+        self.assertFalse(self.copy.exists())
+        self.assertEqual(self.source("local"), ([], {"source": "local"}))
+
+    def test_the_local_form_names_the_served_repository_in_one_quoted_line(self):
+        """The hub's own machine: exactly one `repo=` line, "repo=" + shlex.quote(the real path), also for a path with a
+        space (a served folder that is a link to /srv/fleet data/fleet.git), which the shell reads back as that one
+        path,
+        and the source comes from local_source, the one function that the hub's check calls too (Hub core's reader of
+        28 November 2026). A bug here makes the shell run `data/x.git` as a command, or makes every Linux hub with a
+        broker wait for ever at the keyed configuration ref's last step, because the hub compares the exact bytes."""
+        spaced = self.tmp / "srv" / "fleet data" / "fleet.git"     # the served name, in a folder with a space
+        spaced.mkdir(parents=True)
+        (spaced / "HEAD").write_text("ref: refs/heads/main\n")
+        (self.home / "fleet.git").symlink_to(spaced)
+        self.assertEqual(self.source("local")[0], ["the vault program's source"])
+        real = os.path.realpath(spaced)
+        text = self.program.read_text()
+        self.assertEqual(text, vault.program_text(vault.local_source(str(self.home / "fleet.git"), "fleet"),
+                                                  key=str(self.copy)))
+        self.assertEqual([line for line in text.splitlines() if "repo=" in line], ["repo=" + shlex.quote(real)])
+        self.assertEqual(text.count("repo="), 1)        # the hub's check takes no second one, also not in a comment
+        line = "repo=" + shlex.quote(real)
+        said = subprocess.run(["sh", "-c", f'{line}\nprintf %s "$repo"'], capture_output=True, text=True)
+        self.assertEqual((said.returncode, said.stdout), (0, real))
+
+    def test_each_value_comes_from_the_machine_and_a_missing_one_changes_nothing(self):
+        """The step refuses, and changes nothing, when a value is missing or not of its form: a key file that is a
+        link (whatever it points at), of another form or missing; a hub address with a path, of https or none; a
+        sudoers file that names no user or two; a program with no source of the served repository. A bug here reads a
+        file that a link names as root and sends it as the key, or writes a program that fetches from nowhere."""
+        other = self.tmp / "elsewhere"
+        other.write_text(self.KEY + "\n")
+        cases = {
+            "a key file that is a link": lambda: (self.key.unlink(), self.key.symlink_to(other)),
+            "a key of another form": lambda: self.key.write_text("not a key!\n"),
+            "no key file": lambda: self.key.unlink(),
+            "a hub with a path": lambda: None, "a hub over https": lambda: None, "no hub": lambda: None,
+            "a sudoers file with no user": lambda: self.sudoers.write_text("# nothing\n"),
+            "a sudoers file with two users": lambda: self.sudoers.write_text(
+                f'fleet ALL=(root) NOPASSWD: {self.program} ""\nother ALL=(root) NOPASSWD: {self.program} ""\n'),
+            "a program with no source": lambda: self.program.write_text(self.GIT.replace("repo=", "nothing=")),
+        }
+        hubs = {"a hub with a path": "http://100.80.1.2:8765/x", "a hub over https": "https://100.80.1.2:8765",
+                "no hub": ""}
+        for words, change in cases.items():
+            with self.subTest(words):
+                self.setUp()
+                change()
+                program = self.program.read_bytes()
+                with self.assertRaises(vault.ConfigureStop) as stopped:
+                    self.source("keyed", dict(self.CONF, hub=hubs[words]) if words in hubs else None)
+                self.assertIn("The vault program and its key did not change", str(stopped.exception))
+                self.assertNotIn(self.KEY, str(stopped.exception))
+                self.assertEqual((self.program.read_bytes(), self.copy.exists()), (program, False))
+        with self.assertRaises(vault.ConfigureStop):          # the hub's machine with no served repository in the home
+            self.source("local")
+        # a key file of another user's (the owner check), and a pipe at its place, which a read would wait on
+        self.setUp()
+        with patch.object(vault, "service_home", lambda user: (str(self.home), os.getuid() + 1, os.getgid())), \
+                self.assertRaises(vault.ConfigureStop):
+            self.source("keyed")
+        self.setUp()
+        self.key.unlink()
+        os.mkfifo(self.key)
+        with self.assertRaises(vault.ConfigureStop) as stopped:
+            self.source("keyed")
+        self.assertIn("no server key of the fleet's form", str(stopped.exception))
+        self.assertFalse(self.copy.exists())
+        # a served folder that is a link to a folder of another name: the next run would read that name back
+        self.setUp()
+        (self.tmp / "srv" / "other.git").mkdir(parents=True)
+        (self.tmp / "srv" / "other.git" / "HEAD").write_text("ref: refs/heads/main\n")
+        (self.home / "fleet.git").symlink_to(self.tmp / "srv" / "other.git")
+        with self.assertRaises(vault.ConfigureStop) as stopped:
+            self.source("local")
+        self.assertIn("a link to a folder of another name", str(stopped.exception))
+        # a served path with a %: git decodes %xx in a file:// address and would fetch another path (Vault's nit e)
+        self.setUp()
+        (self.tmp / "srv" / "a%2fb" / "fleet.git").mkdir(parents=True)
+        (self.tmp / "srv" / "a%2fb" / "fleet.git" / "HEAD").write_text("ref: refs/heads/main\n")
+        (self.home / "fleet.git").symlink_to(self.tmp / "srv" / "a%2fb" / "fleet.git")
+        program = self.program.read_bytes()
+        with self.assertRaises(vault.ConfigureStop) as stopped:
+            self.source("local")
+        self.assertIn("holds a %", str(stopped.exception))
+        self.assertEqual(self.program.read_bytes(), program)
+
+    def test_the_step_runs_inside_configure_and_a_check_writes_nothing(self):
+        """`vault.py configure --source`: the answer says the source and what changed, after the rest of the step,
+        and --check reads and writes nothing. Its git settings hold each of lifecycle.HARDENED_CONFIG, and its places
+        are hubsetup's, so the install and the root step write one program."""
+        machine = Machine(dict(Configure.BROKER))
+        read = lambda path: machine.read(path) if path == vault.VAULT_CONF_PATH else Path(path).read_text()
+        answer = vault.configure(vault.VAULT_CONF_PATH, run=machine.run, read=read, settle=0, lock=None,
+                                 source="keyed", check=True)
+        self.assertEqual((answer["state"], answer["source"], self.program.read_text(), self.copy.exists()),
+                         ("would make", "keyed", self.GIT, False))
+        answer = vault.configure(vault.VAULT_CONF_PATH, run=machine.run, read=read, settle=0, lock=None, source="keyed")
+        self.assertEqual((answer["ok"], answer["state"], answer["changed"]),
+                         (True, "made", ["the vault program's key", "the vault program's source"]))
+        # lifecycle.HARDENED_CONFIG comes with the keyed fetch's piece (A), which may land before or after this one
+        self.assertLessEqual(set(getattr(lifecycle, "HARDENED_CONFIG", ())),
+                             set(vault.PROGRAM_SETTINGS) | set(vault.PROGRAM_TRANSPORTS["keyed"]))
+        self.assertEqual((vault.PROGRAM_SOURCE, vault.PROGRAM_FLOOR, vault.PROGRAM_BRANCH,
+                          os.path.dirname(vault.INSTALLED), vault.CONFIGURE_SETTLE, vault.PROGRAM_CHECK),
+                         (hubsetup.VAULT_SOURCE, hubsetup.VAULT_FLOOR, lifecycle.CONFIG_BRANCH, hubsetup.VAULT_LIB,
+                          hubsetup.VAULT_SETTLE, hubsetup.VAULT_CHECK))
+        self.assertEqual(self.PLACES, (hubsetup.VAULT_UPDATE, hubsetup.SUDOERS))
+
+
 class Installer(unittest.TestCase):
     """The install's swap step (hubsetup.swap_install): the installed program's own configure, and its answer."""
     BROKER, PART = Configure.BROKER, Configure.PART
@@ -3731,11 +3927,15 @@ class Installer(unittest.TestCase):
         self.assertIn("the key swap is for a Linux server", out.getvalue())
 
     def test_both_installers_switch_it_on_after_the_vault_and_go_on_when_it_stops(self):
+        """The key swap and the vault program's source (keyed on a joined server, local on the hub's machine) come
+        right after the vault, and an install goes on when either stops."""
         join, hub_sh = (Path(hubsetup.KIT, name).read_text() for name in ("join.sh", "hub.sh"))
-        self.assertIn('    vault_broker "/home/$WORKER/fleet-server"\n    key_swap "/home/$WORKER/fleet-server"\n',
-                      join)
-        for text in (join, hub_sh):
+        self.assertIn('    vault_broker "/home/$WORKER/fleet-server"\n    vault_source "/home/$WORKER/fleet-server"\n'
+                      '    key_swap "/home/$WORKER/fleet-server"\n', join)
+        for text, source in ((join, "keyed"), (hub_sh, "local")):
             self.assertIn('hubsetup.py" key-swap </dev/null \\\n        || say "the install goes on, and this', text)
+            self.assertIn(f'hubsetup.py" vault-source --source {source} </dev/null \\\n        || say "the install '
+                          f'goes on, and this', text)
 
     def test_a_key_swap_that_stops_says_so_and_is_no_stop_of_the_install(self):
         """key-swap's own line, and exit 1 for the installer's ||: never "install stopped", because it goes on."""

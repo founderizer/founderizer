@@ -5762,12 +5762,14 @@ class CheckMode(unittest.TestCase):
         code, out = run_shell(body, extra=real + "hub_shared=yes\n")
         self.assertEqual(code, 0, out)
         steps = [f"ROOT: python3 {tmp}/hubsetup.py vault --hub http://100.80.1.2:8765 --kit {tmp}",
+                 f"ROOT: python3 {tmp}/hubsetup.py vault-source --source local",   # the vault program's source
                  f"ROOT: python3 {tmp}/hubsetup.py key-swap",      # Part B of the key swap: on at the install
                  f"ROOT: python3 {tmp}/hubsetup.py egress"]        # the outgoing gate: on at the install, records only
         self.assertEqual([line for line in out.splitlines() if line.startswith(("RAN: ", "ROOT: "))], steps)
         self.assertIn("Founderizer step 1: this server's vault, kept by its own user", out)
         # a key swap or a gate that stops does not stop the install: the line says why, and the other step still runs
-        for step, words in (("key-swap", "this server gives each API key to a session as a value"),
+        for step, words in (("--source local", "this server's vault program keeps the source that it has"),
+                            ("key-swap", "this server gives each API key to a session as a value"),
                             ("egress", "the agents of this server connect with no record of their hosts")):
             stopped = real.replace("python3() { printf 'ROOT: python3 %s\\n' \"$*\"; }",
                                    "python3() { case \"$*\" in *' " + step + "') return 1 ;; *) "

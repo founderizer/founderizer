@@ -146,6 +146,7 @@ fail for a moment: run the line again."
     agent_helper "/home/$WORKER/fleet-server"
     agent_users "/home/$WORKER/fleet-server"
     vault_broker "/home/$WORKER/fleet-server"
+    vault_source "/home/$WORKER/fleet-server"
     key_swap "/home/$WORKER/fleet-server"
     egress "/home/$WORKER/fleet-server"
     if [ "${FLEET_VERIFY:-}" = caller ]; then
@@ -330,6 +331,16 @@ vault_broker() { # $1: the checkout. This machine's vault broker: its own user k
     say "this machine's vault, kept by its own user"
     python3 "$1/hubsetup.py" vault --hub "$HUB" --kit "$1" </dev/null \
         || stop "The vault of this machine could not be set up. Nothing of the owner's was read or changed."
+}
+
+vault_source() { # $1: the checkout. The source of this machine's vault program: the fleet's code on the hub's own
+                 # port, with this server's key in a file of root's alone (vault.py configure --source keyed), so that a
+                 # release that changed vault.py still reaches the broker once the hub serves git:// no more. The step
+                 # is the installed vault program's own, which the owner's app also runs on a live server. An install
+                 # goes on when it stops: the program then keeps the source that it has.
+    say "the source of this machine's vault program: the hub's code, with this server's key"
+    python3 "$1/hubsetup.py" vault-source --source keyed </dev/null \
+        || say "the install goes on, and this machine's vault program keeps the source that it has."
 }
 
 key_swap() {     # $1: the checkout. The key swap (VAULT.md): an API key that an agent reads and that has a site stays

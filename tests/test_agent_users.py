@@ -19,6 +19,7 @@ import unittest
 
 import hub
 import hubsetup
+import vault
 import server
 import verify
 from leftovers import ROOT
@@ -285,6 +286,34 @@ class InPlace(unittest.TestCase):
                                    # PRODUCT.md 4.3 "Two tracks": and the early keys, which a fleet that takes
                                    # releases early took a release by
                                    hubsetup.EARLY_KEYS: (KIT / "early-key.pub").read_text()})
+
+    def test_an_install_over_a_keyed_or_local_vault_program_keeps_it(self):
+        """A vault program of the keyed or the local source (`vault.py configure --source`) stays when the install runs
+        again (a repair, a join line run again): its git:// form in that place would fetch nothing once the hub serves
+        git:// no more, and that machine's broker would stop taking releases with nobody seeing it (the Vault area's
+        read of 28 November 2026). A program of the git:// form for another address is replaced, as before."""
+        for kind, source in (("keyed", {"kind": "keyed", "url": "http://100.80.1.2:8765/code/fleet-pilot.git"}),
+                             ("local", {"kind": "local", "repo": "/home/fleet/fleet-pilot.git", "user": "fleet"})):
+            with self.subTest(kind):
+                written, program = {}, vault.program_text(source)
+
+                def shell(script):
+                    for _mode, source_file, target in re.findall(r"install -o root -g root -m (\d+) (\S+) (\S+)",
+                                                                 script):
+                        written[target] = Path(source_file).read_text()
+                    return 0, "", ""
+                self.there()
+                self.files[hubsetup.VAULT_UPDATE] = program
+                self.files[hubsetup.HELPER] = "an older helper\n"         # so that the install writes again
+                hubsetup.agent_helper("fleet", repo=REPO, run=shell, read=self.read)
+                self.assertEqual(written[hubsetup.VAULT_UPDATE], program)
+        self.there()
+        self.files[hubsetup.VAULT_UPDATE] = hubsetup.vault_program_script("git://100.80.9.9/other.git")
+        written = {}
+        hubsetup.agent_helper("fleet", repo=REPO, run=lambda script: (written.update(
+            {target: Path(source).read_text() for _m, source, target in
+             re.findall(r"install -o root -g root -m (\d+) (\S+) (\S+)", script)}), (0, "", ""))[1], read=self.read)
+        self.assertEqual(written[hubsetup.VAULT_UPDATE], hubsetup.vault_program_script(REPO))
 
     def test_a_second_run_with_both_files_in_place_changes_nothing(self):
         self.there()
