@@ -988,16 +988,43 @@ class Shell(Mover):
         return done.returncode
 
 
-class JoinScript(Shell):
+class CheckedIsTaken:
+    """For a shell's take: the commit that may-take checked is the commit that the merge takes. `late` pushes a forged
+    commit on top of the release to the hub's repository and fetches it into the checkout right after may-take passed,
+    as the server service's own fetch of the same checkout can (the Door area's MUST 1 on clone-check round 3). A bug
+    that merges @{upstream} in place of the one commit read then takes the forged commit past may-take."""
+    late = ""
+
+    def as_self(self):
+        """as_self for the shell: the command, then `late` right after a may-take that passed."""
+        return ("as_self() {\n    \"$@\"\n    took=$?\n"
+                f"    case \"$*\" in *may-take*) [ \"$took\" != 0 ] || {{ {self.late or ':'}; }} ;; esac\n"
+                "    return \"$took\"\n}\n")
+
+    def test_the_commit_checked_is_the_commit_taken(self):
+        four = self.fleet.release(4)
+        work = self.tmp / "late-forge"
+        git("clone", "-q", "-b", lifecycle.CONFIG_BRANCH, str(self.fleet.origin), str(work))
+        (work / "hub.py").write_text("VERSION = 'forged after the check'\n")
+        git("add", "-A", cwd=work)
+        git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "Forged after the check", cwd=work)
+        self.late = (f"git -C {work} push -q origin HEAD:{lifecycle.CONFIG_BRANCH} && "
+                     f"git -C {self.kit} fetch -q origin")
+        self.move(four)
+        self.assertEqual(self.moved(), four)
+
+
+class JoinScript(CheckedIsTaken, Shell):
     """join.sh brings a server's checkout up to date after the join (`current`) and on a second run (`checkout`)."""
     def move(self, target):
         script = KIT / "join.sh"
-        code, self.said = run_shell(shell_function(script, "take") + shell_function(script, "current")
+        code, self.said = run_shell(shell_function(script, "fleet_tree") + shell_function(script, "hub_git")
+                                    + shell_function(script, "take") + shell_function(script, "current")
                                     + f"current {self.kit} as_self\n",
-                                    extra=f"HOME={self.home}\nexport HOME\nas_self() {{ \"$@\"; }}\n"
-                                    # the two addresses that join.sh sets at its top, and that `take` reads (hub
-                                    # feature code_over_hub_port): this checkout's origin is neither, so it stays
-                                    "REPO_GIT=git://100.64.0.2/fleet.git\nREPO=$REPO_GIT\n"
+                                    extra=f"HOME={self.home}\nexport HOME\n" + self.as_self() +
+                                    # the addresses that join.sh sets at its top, and that `take` reads (hub
+                                    # feature code_over_hub_port): this checkout's origin is none of them, so it stays
+                                    "hub_host=100.64.0.2\nREPO_GIT=git://100.64.0.2/fleet.git\nREPO=$REPO_GIT\n"
                                     "REPO_HTTP=http://100.64.0.2:8765/code/fleet.git\n")
         self.assertEqual(code, 0, self.said)
 
@@ -1007,13 +1034,26 @@ class JoinScript(Shell):
         self.assertIn("could not take the hub's newest commit; it stays as it is", self.said)
 
 
-class HubScript(Shell):
+class HubScript(CheckedIsTaken, Shell):
     """hub.sh brings each agent's checkout on the hub machine up to date when it runs again."""
     def move(self, target):
-        code, self.said = run_shell(shell_function(KIT / "hub.sh", "take")
+        hub_sh = KIT / "hub.sh"
+        code, self.said = run_shell(shell_function(hub_sh, "fleet_tree") + shell_function(hub_sh, "take")
                                     + f"take {self.kit} as_self || say could not update\n",
-                                    extra=f"HOME={self.home}\nexport HOME\nas_self() {{ \"$@\"; }}\n")
+                                    extra=f"HOME={self.home}\nexport HOME\n" + self.as_self())
         self.assertEqual(code, 0, self.said)
+
+    def test_a_commit_that_is_no_tree_of_the_fleet_moves_nothing_before_any_check(self):
+        """hub.sh's take takes nothing from a commit with no lifecycle.py or team.json (the carrier that git:// gives
+        from the hub's last step of the keyed configuration ref), and stops before `lifecycle.py may-take` runs (the
+        Door area's MUST 2 on clone-check round 2). A bug here drops the tree check, and only may-take stands between
+        such a commit and the checkout."""
+        carrier = self.fleet.commit(lambda work: [(work / name).unlink() for name in ("lifecycle.py", "team.json")],
+                                    "Forged: a tree of release.json alone")
+        self.move(carrier)
+        self.assertEqual(self.moved(), self.three)
+        self.assertIn("could not update", self.said)
+        self.assertNotIn("may-take", self.said)
 
 
 class OwnerMCP(Shell):

@@ -1908,7 +1908,7 @@ class VerifyStep(unittest.TestCase):
             self.assertTrue(lines[0].strip().startswith("verify_step"), lines)
         self.assertIn('[ "$ready" = yes ] || exit 1', shell_function(KIT / "join.sh", "main"))
         # A machine's checkout stands on the configuration ref, over git:// or over the hub's own port (`clone`).
-        self.assertIn('git clone -q -b config "$3" "$1"', shell_function(KIT / "join.sh", "clone"))
+        self.assertIn('git clone -q -o origin -b config -- "$3" "$1.partial"', shell_function(KIT / "join.sh", "clone"))
         self.assertIn('clone "$1" "$2" "$REPO"', join)
 
 
@@ -5686,24 +5686,43 @@ class CheckMode(unittest.TestCase):
         self.assertNotIn("--shape-step", [line for line in out.splitlines() if line.startswith("RAN: ")][-1])
 
     def test_the_server_service_step_clones_its_own_checkout_and_runs_only_on_the_word(self):
-        """The step itself: with the word it clones the service's own checkout as the hub's user and runs
+        """The step itself: with the word it clones the service's own checkout as the hub's user, from the hub's own
+        repository on this machine and never over git:// (which gives only the code from the hub's last step of the
+        keyed configuration ref), beside its folder and moved there only as a tree of the fleet, and runs
         hubsetup.py's hub-server from that clone, with the hub's team.json and the fleet's repository address.
         Without the word it runs nothing and prints no step."""
-        body = shell_function(SCRIPT, "hub_word") + shell_function(SCRIPT, "hub_server") + "hub_server\n"
+        body = (shell_function(SCRIPT, "hub_word") + shell_function(SCRIPT, "fleet_tree")
+                + shell_function(SCRIPT, "fleet_clone") + shell_function(SCRIPT, "hub_server") + "hub_server\n")
         tmp = Path(tempfile.mkdtemp(prefix="fleet-hub-server-step-"))
         self.addCleanup(shutil.rmtree, str(tmp), True)
         team = tmp / "team.json"
         # as_user: the read of the hub's own word runs for real, on this test's team.json; each other command is named
-        stubs = ("as_user() { case \"$1 $2\" in 'python3 -c') \"$@\" ;; *) printf 'RAN: %s\\n' \"$*\" ;; esac; }\n"
-                 f"home=/home/fleet\naddress=100.80.1.2\nrepo_name=fleet-pilot\nkit={tmp}\n")
+        # FAIL_TREE: the clone gives no tree of the fleet (git:// of route 2, or a damaged repository)
+        stubs = ("as_user() { case \"$1 $2\" in 'python3 -c') \"$@\" ;; *) printf 'RAN: %s\\n' \"$*\"\n"
+                 "    case \"$*\" in *cat-file*) [ -z \"${FAIL_TREE:-}\" ] || return 1 ;; esac ;; esac; }\n"
+                 f"home=/home/fleet\naddress=100.80.1.2\nrepo_name=fleet-pilot\nbare=/home/fleet/fleet-pilot.git\n"
+                 f"kit={tmp}\n")
         team.write_text(json.dumps(hubsetup.template(HUB_IP, owner="100.90.3.4", shared=True)))
         code, out = run_shell(body, extra=stubs + "hub_shared=yes\n")
         self.assertEqual(code, 0, out)
-        self.assertEqual([line for line in out.splitlines() if line.startswith("RAN: ")],
-                         ["RAN: git clone -q -b config git://100.80.1.2/fleet-pilot.git /home/fleet/fleet-server",
+        self.assertEqual([line for line in out.splitlines() if line.startswith(("RAN: git clone", "RAN: mv", "RAN: rm",
+                                                                                 "RAN: python3", "RAN: git -C"))],
+                         ["RAN: rm -rf -- /home/fleet/fleet-server.hub-clone",      # a clone that a stopped run left
+                          "RAN: rmdir -- /home/fleet/fleet-server",                 # an empty folder of that name
+                          "RAN: git clone -q -o origin -b config -- /home/fleet/fleet-pilot.git "
+                          "/home/fleet/fleet-server.hub-clone",
+                          "RAN: git -C /home/fleet/fleet-server.hub-clone cat-file -e HEAD:lifecycle.py",
+                          "RAN: git -C /home/fleet/fleet-server.hub-clone cat-file -e HEAD:team.json",
+                          "RAN: mv -- /home/fleet/fleet-server.hub-clone /home/fleet/fleet-server",
+                          "RAN: git -C /home/fleet/fleet-server remote set-url origin git://100.80.1.2/fleet-pilot.git",
                           f"RAN: python3 /home/fleet/fleet-server/hubsetup.py hub-server --team {team} --repo "
                           "git://100.80.1.2/fleet-pilot.git"])
         self.assertIn("Founderizer step 1: the server service of this server", out)
+        # a clone that is no tree of the fleet is never moved into place, and the step stops with its words
+        code, out = run_shell(body, extra=stubs + "hub_shared=yes\nFAIL_TREE=yes\n")
+        self.assertEqual(code, 1, out)
+        self.assertIn("could not be cloned from /home/fleet/fleet-pilot.git as a tree of the fleet", out)
+        self.assertFalse([line for line in out.splitlines() if line.startswith(("RAN: mv", "RAN: python3"))], out)
         code, out = run_shell(body, extra=stubs + "hub_shared=no\n")
         self.assertEqual((code, out), (0, ""))
         # A hub that is there and was installed without the word keeps its rule: the step says so, prints no step

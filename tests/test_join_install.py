@@ -26,6 +26,11 @@ LINUX = ["reach", "checkout", "join", "hub_time", "firewall", "harden", "updates
          "agent_users", "vault_broker", "key_swap", "egress", "verify_step"]
 
 
+# The lines of join.sh that make REPO_GIT and REPO_HTTP from HUB and REPO, as the script runs them.
+ADDRESSES = TEXT[TEXT.index("hub_host=${HUB#*://}"):TEXT.index('REPO_HTTP="$HUB/code/${REPO##*/}"')
+                 + len('REPO_HTTP="$HUB/code/${REPO##*/}"')]
+
+
 def run_step(name, call, stubs):
     """One function of join.sh with stubs of its own: (exit code, output)."""
     return run_shell(shell_function(SCRIPT, name) + "\n" + call + "\n", extra=stubs)
@@ -77,8 +82,8 @@ class Shape(unittest.TestCase):
         """The hub writes the owner's team.json on that ref, and the join itself put this machine in it, so verify
         reads the fleet as it now is. A hub from before the split has no such ref and keeps the old clone."""
         body = shell_function(SCRIPT, "clone")
-        self.assertIn('git clone -q -b config "$3" "$1"', body)
-        self.assertIn('|| "$2" git clone -q "$3" "$1"', body)
+        self.assertIn('git clone -q -o origin -b config -- "$3" "$1.partial"', body)
+        self.assertIn('"$2" git clone -q -o origin -- "$3" "$1.partial"', body)
         self.assertIn('clone "$1" "$2" "$REPO"', shell_function(SCRIPT, "checkout"))
         self.assertIn('take "$1" "$2"', shell_function(SCRIPT, "current"))
         self.assertIn('lifecycle.py" may-take "$1"', shell_function(SCRIPT, "take"))      # DevOps plan 0.1
@@ -936,8 +941,83 @@ class CodeReach(unittest.TestCase):
         # The one stop is the clone's, after both ways, and an app reads it as the same cause as before (InstallCause's
         # row "could not get the founderizer repository").
         self.assertNotIn("stop ", shell_function(SCRIPT, "code_reach"))
-        self.assertIn('stop "Could not get the Founderizer repository from $REPO_GIT or from $REPO_HTTP. ',
-                      shell_function(SCRIPT, "checkout"))
+        self.assertIn('stop "Could not get the Founderizer repository from $tried. ', shell_function(SCRIPT, "checkout"))
+
+
+class CodeOnlyRepository(unittest.TestCase):
+    """A real repository in the form of the hub's code-only repository (route 2 of the keyed configuration ref): main
+    holds the code with lifecycle.py and the published placeholder team.json, and config is a commit of release.json
+    alone on top of it; HEAD is main. The clone of config gives no fleet tree; the clone with no ref, when the clone of
+    config failed once, gives main, which is no checkout of a hub that has a configuration ref (the Door area's MUST 2
+    on 460daac35). A bug here takes the release code with the placeholder team.json as a fleet tree, and every later
+    run stands on main, for good. A hub from before the split, with no config at all, still clones its main."""
+
+    def repository(self, folder, config=True):
+        bare, work = Path(folder) / "code.git", Path(folder) / "work"
+        def git(*args, at=work):
+            subprocess.run(["git", "-C", str(at), "-c", "user.name=t", "-c", "user.email=t@t", *args], check=True,
+                           capture_output=True)
+        work.mkdir()
+        git("init", "-q", "-b", "main")
+        (work / "lifecycle.py").write_text("# the code\n")
+        (work / "team.json").write_text('{"name": "placeholder"}\n')
+        git("add", "-A")
+        git("commit", "-q", "-m", "a release")
+        if config:
+            git("checkout", "-q", "-b", "config")
+            git("rm", "-q", "lifecycle.py", "team.json")
+            (work / "release.json").write_text("{}\n")
+            git("add", "-A")
+            git("commit", "-q", "-m", "the carrier")
+            git("checkout", "-q", "main")
+        subprocess.run(["git", "clone", "-q", "--bare", str(work), str(bare)], check=True, capture_output=True)
+        return bare
+
+    def clone(self, config, config_clone_fails):
+        with tempfile.TemporaryDirectory() as folder:
+            bare = self.repository(folder, config)
+            refused = Path(folder) / "refused"
+            stubs = ("as_self() { \"$@\"; }\n"
+                     + (f"git() {{ case \"$*\" in clone*\"-b config\"*) echo it >> {refused}; return 128 ;; esac; "
+                        "command git \"$@\"; }\n" if config_clone_fails else ""))
+            code, out = run_step("clone", f'clone "{folder}/kit" as_self "{bare}" && echo cloned || echo none',
+                                 stubs + shell_function(SCRIPT, "fleet_tree"))
+            if config_clone_fails:
+                self.assertTrue(refused.exists(), "the clone of config was not the one that failed")
+                refused.unlink()
+            said = "cloned" if "cloned" in out.split() else "none" if "none" in out.split() else out  # git's words too
+            return said, sorted(p.name for p in Path(folder).iterdir())
+
+    def test_the_old_worker_install_takes_no_code_only_tree(self):
+        """install-worker.sh (the old path with --repo) clones as join.sh does: the configuration ref, a clone with no ref
+        only from a repository with no configuration ref, and only a tree of the fleet; else it removes what it cloned
+        and stops (Door's list of the readers of route 2's carrier, item 4). A bug here starts a worker on the release
+        code with the placeholder team.json."""
+        real_git = shutil.which("git")
+        for config, config_fails, went in ((True, False, False), (True, True, False), (False, False, True)):
+            with self.subTest(config=config, config_fails=config_fails), tempfile.TemporaryDirectory() as folder:
+                bare, stubs = self.repository(folder, config), Path(folder) / "bin"
+                stubs.mkdir()
+                (stubs / "python3").write_text("#!/bin/sh\necho would-run-the-worker\n")
+                (stubs / "python3").chmod(0o755)
+                refused = Path(folder) / "refused"
+                if config_fails:            # the clone of config fails once: the plain clone then gives main
+                    (stubs / "git").write_text(f'#!/bin/sh\ncase "$*" in clone*"-b config"*) echo it >> {refused}; '
+                                               f'exit 128 ;; esac\nexec {real_git} "$@"\n')
+                    (stubs / "git").chmod(0o755)
+                done = subprocess.run(["sh", str(KIT / "install-worker.sh"), "--agent", "w", "--repo", str(bare),
+                                       "--directory", f"{folder}/worker"], capture_output=True, text=True,
+                                      env={"PATH": f"{stubs}:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
+                                           "HOME": folder})
+                self.assertEqual(done.returncode == 0, went, done.stdout + done.stderr)
+                self.assertEqual((Path(folder) / "worker").exists(), went)
+                self.assertEqual("would-run-the-worker" in done.stdout, went)
+                self.assertEqual(refused.exists(), config_fails)        # the config clone was the one that failed
+
+    def test_a_clone_of_the_code_only_repository_is_no_checkout(self):
+        self.assertEqual(self.clone(config=True, config_clone_fails=False), ("none", ["code.git", "work"]))
+        self.assertEqual(self.clone(config=True, config_clone_fails=True), ("none", ["code.git", "work"]))
+        self.assertEqual(self.clone(config=False, config_clone_fails=False), ("cloned", ["code.git", "kit", "work"]))
 
 
 class CodeOverTheHubsPort(unittest.TestCase):
@@ -949,12 +1029,18 @@ class CodeOverTheHubsPort(unittest.TestCase):
     GIT = "git://100.64.0.2/fleet.git"
     HTTP = "http://100.64.0.2:8765/code/fleet.git"
 
-    def run_with(self, name, call, works, repo=None, origin=None):
-        """`works`: the addresses whose clone and fetch work. `origin`: the origin of the checkout that `take` reads."""
+    def run_with(self, name, call, works, repo=None, origin=None, carrier=(), folders=None, leftover=False):
+        """`works`: the addresses whose clone and fetch work. `origin`: the origin of the checkout that `take` reads.
+        `carrier`: the addresses whose clone or fetch gives only the code (route 2 of the keyed configuration ref).
+        `folders`: a list that gets the names in the work folder after the call. `leftover`: a clone folder that a
+        stopped run left is there first. REPO_GIT and REPO_HTTP are made by the script's own lines (ADDRESSES)."""
         with tempfile.TemporaryDirectory() as folder:
             ran = Path(folder) / "ran"
-            stubs = (f"REPO={repo or self.GIT}\nREPO_GIT={self.GIT}\nREPO_HTTP={self.HTTP}\nRAN={ran}\n"
+            if leftover:
+                (Path(folder) / "fleet-server.partial" / "half").mkdir(parents=True)
+            stubs = (f"HUB=http://100.64.0.2:8765\nREPO={repo or self.GIT}\n{ADDRESSES}\nRAN={ran}\n"
                      f"ORIGIN={origin or self.GIT}\nWORKS='{' '.join(works)}'\nHERE={folder}\n"
+                     f"CARRIER='{' '.join(carrier)}'\nCLONED=\n"
                      "as_self() { \"$@\"; }\n"
                      "python3() { return 0; }\n"
                      "git() {\n"
@@ -964,23 +1050,98 @@ class CodeOverTheHubsPort(unittest.TestCase):
                      '        *"remote set-url origin "*) for a; do ORIGIN=$a; done ;;\n'
                      '        *"fetch -q origin"*) case " $WORKS " in *" $ORIGIN "*) return 0 ;; esac; return 128 ;;\n'
                      '        *"rev-parse"*) printf "%s\\n" 0123456789abcdef0123456789abcdef01234567 ;;\n'
-                     '        *clone*) for a in $WORKS; do case "$*" in *" $a "*) return 0 ;; esac; done; return 128 ;;\n'
+                     '        *"cat-file -e HEAD:"*) case " $CARRIER " in *" $CLONED "*) return 1 ;; esac ;;\n'
+                     '        *"cat-file -e "*) case " $CARRIER " in *" $ORIGIN "*) return 1 ;; esac ;;\n'
+                     '        *clone*) for b; do last=$b; done; [ ! -e "$last" ] || return 128\n'
+                     '            for a in $WORKS; do case "$*" in *" $a "*) CLONED=$a\n'
+                     '            mkdir -p "$last"; return 0 ;; esac; done; return 128 ;;\n'
                      "    esac\n"
                      "}\n")
             code, out = run_step(name, call, stubs + shell_function(SCRIPT, "clone")
+                                 + shell_function(SCRIPT, "fleet_tree") + shell_function(SCRIPT, "hub_git")
                                  + (shell_function(SCRIPT, "take") if name == "checkout" else ""))
-            return code, out, ran.read_text().splitlines() if ran.exists() else []
+            if folders is not None:
+                folders.extend(sorted(p.name for p in Path(folder).iterdir() if p.name != "ran"))
+            return code, out, [line for line in ran.read_text().splitlines() if " cat-file " not in line] \
+                if ran.exists() else []
 
     def test_a_clone_that_git_does_not_give_comes_from_the_hubs_own_port(self):
         call = 'checkout "$HERE/fleet-server" as_self\necho "repo=$REPO"'
         code, out, ran = self.run_with("checkout", call, [self.HTTP])
         self.assertEqual(code, 0, out)
         self.assertIn(f"repo={self.HTTP}", out)
-        self.assertEqual([line.split()[-2] for line in ran], [self.GIT, self.GIT, self.HTTP])
+        self.assertEqual([line.split()[-2] for line in ran if " clone " in line], [self.GIT, self.GIT, self.HTTP])
         # git:// that gives it: the address stays, and the hub's port is not asked
         code, out, ran = self.run_with("checkout", call, [self.GIT])
-        self.assertEqual((code, len(ran)), (0, 1), out)
+        self.assertEqual((code, len([line for line in ran if " clone " in line])), (0, 1), out)
         self.assertIn(f"repo={self.GIT}", out)
+
+    def test_a_git_address_that_gives_only_the_code_leaves_no_checkout(self):
+        """From the hub's last step of the keyed configuration ref (route 2), its git:// address gives only the code,
+        or a commit of release.json alone: a clone of it leaves no folder and the hub's own port gives the checkout; a
+        checkout whose fetch gives it moves to the hub's port and takes nothing of git://; with the hub's port the
+        same, the join stops with both addresses (the Door area's MUST on route 2). A bug here leaves a folder with no
+        lifecycle.py, on which the next step stops, and each later run of the line takes it and stops for good."""
+        call = 'checkout "$HERE/fleet-server" as_self\necho "repo=$REPO"'
+        folders = []
+        code, out, ran = self.run_with("checkout", call, [self.GIT, self.HTTP], carrier=[self.GIT], folders=folders)
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"repo={self.HTTP}", out)
+        self.assertEqual([line.split()[-2] for line in ran if " clone " in line], [self.GIT, self.HTTP])
+        self.assertEqual(folders, ["fleet-server"])                 # no .partial folder stays
+        folders = []
+        code, out, ran = self.run_with("checkout", call, [self.GIT], carrier=[self.GIT], folders=folders)
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"Could not get the Founderizer repository from {self.GIT} or from {self.HTTP}.", out)
+        self.assertEqual(folders, [])                               # nothing that a later run would take
+        call = 'take "$HERE" as_self && echo "took from $ORIGIN, repo=$REPO" || echo "kept $ORIGIN, repo=$REPO"'
+        code, out, ran = self.run_with("take", call, [self.GIT, self.HTTP], carrier=[self.GIT])
+        self.assertIn(f"took from {self.HTTP}, repo={self.HTTP}", out)
+        self.assertEqual([line.split()[-1] for line in ran if " merge " in line],
+                         ["0123456789abcdef0123456789abcdef01234567"])      # the commit that rev-parse gave
+        code, out, ran = self.run_with("take", call, [self.GIT], carrier=[self.GIT])
+        self.assertIn(f"kept {self.GIT}, repo={self.GIT}", out)
+        self.assertFalse([line for line in ran if " merge " in line], ran)
+
+    def test_after_the_keyed_ref_a_git_checkout_moves_to_the_hubs_port(self):
+        """From the last step of the keyed configuration ref, the hub gives REPO on its own port, and REPO_GIT is still
+        its git:// address, made from HUB: a checkout of that address, whose fetch gives only the code, moves to the
+        port (the Door area's MUST 1 on 460daac35). A bug here makes REPO_GIT the port too, so the checkout stays on
+        git:// at its last commit, and the server service fetches the carrier on every run, for good. And a clone
+        folder that a stopped run left is made again, not a stop at both addresses."""
+        call = 'take "$HERE" as_self && echo "took from $ORIGIN, repo=$REPO" || echo "kept $ORIGIN, repo=$REPO"'
+        code, out, ran = self.run_with("take", call, [self.GIT, self.HTTP], repo=self.HTTP, carrier=[self.GIT])
+        self.assertIn(f"took from {self.HTTP}, repo={self.HTTP}", out)
+        code, out = run_shell("HUB=http://100.64.0.2:8765\nREPO=http://100.64.0.2:8765/code/founderizer.git\n"
+                              + ADDRESSES + '\necho "$REPO_GIT $REPO_HTTP"\n')
+        self.assertEqual(out.split(), ["git://100.64.0.2/founderizer.git",
+                                       "http://100.64.0.2:8765/code/founderizer.git"])
+        code, out = run_shell("HUB=http://[fd7a:115c:a1e0::5]\nREPO=http://[fd7a:115c:a1e0::5]/code/founderizer.git\n"
+                              + ADDRESSES + '\necho "$REPO_GIT"\n')
+        self.assertEqual(out.split(), ["git://[fd7a:115c:a1e0::5]/founderizer.git"])     # IPv6 with no port
+        call = 'checkout "$HERE/fleet-server" as_self\necho "repo=$REPO"'
+        folders = []
+        code, out, ran = self.run_with("checkout", call, [self.GIT], leftover=True, folders=folders)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(folders, ["fleet-server"])
+
+    def test_a_checkout_of_an_older_name_of_the_hubs_repository_moves_too(self):
+        """The hub serves its older names too (fleet-pilot.git), and route 2 gives only the code under each: a checkout
+        whose origin is such a name on the hub's host moves to the port as the current name does (the Door area's
+        SHOULD 5 on clone-check round 2). And a port that gives only the code too moves nothing, and the old address
+        goes back (the tree check after the move)."""
+        old = "git://100.64.0.2/fleet-pilot.git"
+        call = 'take "$HERE" as_self && echo "took from $ORIGIN, repo=$REPO" || echo "kept $ORIGIN, repo=$REPO"'
+        code, out, ran = self.run_with("take", call, [old, self.HTTP], origin=old, carrier=[old])
+        self.assertIn(f"took from {self.HTTP}, repo={self.HTTP}", out)
+        code, out, ran = self.run_with("take", call, [self.GIT, self.HTTP], carrier=[self.GIT, self.HTTP])
+        self.assertIn(f"kept {self.GIT}, repo={self.GIT}", out)
+        self.assertEqual([line.split()[-1] for line in ran if "set-url" in line], [self.HTTP, self.GIT])
+        # another hub whose number starts with this hub's (100.64.0.20 after 100.64.0.2) is no address of this hub
+        near = "git://100.64.0.20/fleet.git"
+        code, out, ran = self.run_with("take", call, [self.HTTP], origin=near)
+        self.assertIn(f"kept {near}, repo={self.GIT}", out)
+        self.assertFalse([line for line in ran if "set-url" in line], ran)
 
     def test_both_ways_refused_stop_the_join_with_both_addresses(self):
         call = 'checkout "$HERE/fleet-server" as_self\necho went-on'
@@ -992,13 +1153,13 @@ class CodeOverTheHubsPort(unittest.TestCase):
         # The first check moved the code already: the hub's port is tried, and once.
         code, out, ran = self.run_with("checkout", call, [], repo=self.HTTP)
         self.assertEqual(code, 1, out)
-        self.assertEqual([line.split()[-2] for line in ran], [self.HTTP, self.HTTP])
+        self.assertEqual([line.split()[-2] for line in ran if " clone " in line], [self.HTTP, self.HTTP])
 
     def test_a_checkout_of_this_hub_that_cannot_fetch_takes_the_hubs_own_port(self):
         call = 'take "$HERE" as_self && echo "took from $ORIGIN, repo=$REPO" || echo "kept $ORIGIN, repo=$REPO"'
         code, out, _ = self.run_with("take", call, [self.HTTP])
         self.assertEqual(code, 0, out)
-        self.assertIn("takes its code over the hub's port 8765 from now on", out)
+        self.assertIn("takes its code over the hub's own port (http://100.64.0.2:8765) from now on", out)
         self.assertIn(f"took from {self.HTTP}, repo={self.HTTP}", out)
         # The hub's port does not give it either: the origin goes back, and the checkout stays as it is.
         code, out, _ = self.run_with("take", call, [])
@@ -1038,9 +1199,7 @@ class CodeOverTheHubsPort(unittest.TestCase):
         self.assertTrue(moves[0].endswith(f"remote set-url origin {self.HTTP}"), ran)
 
     def test_the_address_that_worked_goes_on_to_the_service_and_the_root_helper(self):
-        top = [line for line in TEXT.splitlines() if line.startswith(("REPO_GIT=", "REPO_HTTP="))]
-        self.assertEqual(top, ["REPO_GIT=$REPO", 'REPO_HTTP="$HUB/code/${REPO##*/}"'])
-        code, out = run_shell("HUB=http://100.64.0.2:8765\nREPO=git://100.64.0.2/founderizer.git\n" + "\n".join(top)
+        code, out = run_shell("HUB=http://100.64.0.2:8765\nREPO=git://100.64.0.2/founderizer.git\n" + ADDRESSES
                               + '\necho "$REPO_GIT $REPO_HTTP"\n')
         self.assertEqual(out.split(), ["git://100.64.0.2/founderizer.git",
                                        "http://100.64.0.2:8765/code/founderizer.git"])

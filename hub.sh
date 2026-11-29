@@ -275,6 +275,34 @@ as_user() {     # the command as the user of the services, from its home folder,
         PATH="$home/.local/bin:/usr/local/bin:/usr/bin:/bin" sh -c 'cd "$HOME" && exec "$@"' sh "$@"
 }
 
+fleet_tree() {  # $1: a checkout; $2: a commit; the rest: how to run a command as its user. Whether that commit holds
+                # the fleet's own files (lifecycle.py and team.json): from the hub's last step of the keyed
+                # configuration ref, its git:// address gives only the code, which no clone and no fetch may take.
+    tree_at=$1
+    tree_commit=$2
+    shift 2
+    "$@" git -C "$tree_at" cat-file -e "$tree_commit:lifecycle.py" </dev/null 2>/dev/null \
+        && "$@" git -C "$tree_at" cat-file -e "$tree_commit:team.json" </dev/null 2>/dev/null
+}
+
+fleet_clone() { # $1: the address; $2: the folder; the rest: how to run a command as its user. A clone on the
+                # configuration ref beside the folder, moved into its place only when it is a fleet tree (fleet_tree),
+                # so that a clone that gives only the code leaves no folder that each later run would stop on.
+    clone_from=$1
+    clone_into=$2
+    shift 2
+    # .hub-clone, not .partial: the server service makes an agent's checkout beside it as .partial (server.py)
+    "$@" rm -rf -- "$clone_into.hub-clone" </dev/null
+    "$@" rmdir -- "$clone_into" </dev/null 2>/dev/null || true    # an empty folder of that name, which git clone took
+    if "$@" git clone -q -o origin -b config -- "$clone_from" "$clone_into.hub-clone" </dev/null \
+            && fleet_tree "$clone_into.hub-clone" HEAD "$@" && [ ! -e "$clone_into" ] \
+            && "$@" mv -- "$clone_into.hub-clone" "$clone_into" </dev/null; then
+        return 0
+    fi
+    "$@" rm -rf -- "$clone_into.hub-clone" </dev/null
+    return 1
+}
+
 take() {        # $1: a checkout; the rest: how to run a command as its user. The checkout's own ref, fetched, and taken
                 # only where `lifecycle.py may-take` lets it (DevOps plan 0.1): the data that the hub writes, or a
                 # release that a release key signed. A refusal leaves the checkout where it is, and says why.
@@ -283,6 +311,7 @@ take() {        # $1: a checkout; the rest: how to run a command as its user. Th
     "$@" git -C "$taking" fetch -q origin </dev/null || return 1
     # the ref read once, as one commit: the commit checked is the commit taken
     target=$("$@" git -C "$taking" rev-parse --verify -q "@{upstream}^{commit}" </dev/null) || return 1
+    fleet_tree "$taking" "$target" "$@" || return 1            # git:// that gives only the code: nothing is taken
     "$@" python3 "$taking/lifecycle.py" may-take "$taking" "$target" </dev/null || return 1
     "$@" git -C "$taking" merge -q --ff-only "$target" </dev/null
 }
@@ -867,9 +896,10 @@ lingering: loginctl show-user $user -p Linger"
         if [ -d "$folder/.git" ]; then
             take "$folder" as_agent "$user" || say "  $folder could not update; it stays as it is"
         else
-            as_agent "$user" git clone -q -b config "git://$address/$repo_name.git" "$folder" </dev/null \
-                || stop "The checkout of $agent could not be cloned from git://$address/$repo_name.git. Check that \
-fleet-git runs: runuser -u $HUB_USER -- systemctl --user status fleet-git"
+            fleet_clone "git://$address/$repo_name.git" "$folder" as_agent "$user" \
+                || stop "The checkout of $agent could not be cloned from git://$address/$repo_name.git as a tree of \
+the fleet. Check that fleet-git runs: runuser -u $HUB_USER -- systemctl --user status fleet-git. From the hub's last \
+step of the keyed configuration ref, git:// gives only the code."
         fi
         as_agent "$user" python3 "$folder/hubsetup.py" runtime --runtime "$agent_runtime" </dev/null \
             || stop "$agent_runtime did not install for $agent. Install it as $user, then run the line again."
@@ -1121,8 +1151,9 @@ hub_server() {  # only where the owner chose one server for all (FLEET_HUB_SERVE
     server_kit="$home/fleet-server"
     heading "the server service of this server: it installs the agents that you add here"
     if [ "$check" = yes ]; then
-        plan "clone git://$address/$repo_name.git on the configuration ref into $server_kit, the service's own \
-checkout: the service brings it up to date by itself, and the hub's checkout stays the hub's to move"
+        plan "clone $bare, the hub's own repository on this machine, on the configuration ref into $server_kit, the \
+service's own checkout, with git://$address/$repo_name.git as its origin: the service brings it up to date by itself, \
+and the hub's checkout stays the hub's to move"
         plan "run: python3 $server_kit/hubsetup.py hub-server --team $kit/team.json --repo \
 git://$address/$repo_name.git, as $HUB_USER: make the service's key (mode 600, in that user's ~/.fleet), put its \
 SHA-256 in the hub's records, and write and start fleet-server.service"
@@ -1132,9 +1163,17 @@ SHA-256 in the hub's records, and write and start fleet-server.service"
     if [ -d "$server_kit/.git" ]; then
         take "$server_kit" as_user || say "  $server_kit could not update; it stays as it is"
     else
-        as_user git clone -q -b config "git://$address/$repo_name.git" "$server_kit" </dev/null \
-            || stop "The checkout of the server service could not be cloned from git://$address/$repo_name.git. \
-Check that fleet-git runs: runuser -u $HUB_USER -- systemctl --user status fleet-git"
+        # From the hub's own repository on this machine, never over git://, which proves no server and gives only the
+        # code from the hub's last step of the keyed configuration ref (route 2). Then origin is the git:// address,
+        # which the service fetches from as on a joined server, as hubsetup.py one_server makes it (MUST 3 of the
+        # read "F1 P8" of the area "Vault, keys and access").
+        fleet_clone "$bare" "$server_kit" as_user \
+            || stop "The checkout of the server service could not be cloned from $bare as a tree of the fleet. Run \
+the line again; if it stops here again, read: runuser -u $HUB_USER -- git -C $bare log -1 config"
+        as_user git -C "$server_kit" remote set-url origin "git://$address/$repo_name.git" </dev/null \
+            || stop "The checkout of the server service could not take git://$address/$repo_name.git as its origin. \
+Run: runuser -u $HUB_USER -- git -C $server_kit remote set-url origin git://$address/$repo_name.git, then run the line \
+again."
     fi
     as_user python3 "$server_kit/hubsetup.py" hub-server --team "$kit/team.json" \
         --repo "git://$address/$repo_name.git" </dev/null \

@@ -18,7 +18,23 @@ command -v python3 >/dev/null || { printf '%s\n' 'Install Python 3.10 or later f
 if [ -n "$fleet_source" ]; then
     [ -n "$fleet_directory" ] || fleet_directory="$HOME/fleet-worker-$fleet_agent"
     [ ! -e "$fleet_directory" ] || { printf '%s\n' 'Target directory already exists. Update it with worker_install.py.'; exit 1; }
-    git clone -- "$fleet_source" "$fleet_directory"
+    # On the configuration ref, as join.sh clones a machine's checkout; with no ref named only from a repository that
+    # has no configuration ref; and kept only as a tree of the fleet (lifecycle.py and team.json): from the hub's last
+    # step of its keyed configuration ref, its git:// address gives only the code, with a placeholder team.json.
+    if ! git clone -q -o origin -b config -- "$fleet_source" "$fleet_directory"; then
+        git clone -q -o origin -- "$fleet_source" "$fleet_directory"
+        if git -C "$fleet_directory" rev-parse -q --verify refs/remotes/origin/config >/dev/null; then
+            rm -rf -- "$fleet_directory"
+            printf '%s\n' 'The repository has a configuration ref that could not be cloned. Try again.'
+            exit 1
+        fi
+    fi
+    if ! git -C "$fleet_directory" cat-file -e HEAD:lifecycle.py 2>/dev/null \
+            || ! git -C "$fleet_directory" cat-file -e HEAD:team.json 2>/dev/null; then
+        rm -rf -- "$fleet_directory"
+        printf '%s\n' 'The repository gave no tree of the fleet. Use the join line from the Founderizer app.'
+        exit 1
+    fi
 else
     fleet_directory=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 fi

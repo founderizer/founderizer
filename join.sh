@@ -33,7 +33,17 @@ REPO="__FLEET_REPO__"
 # The same repository over the hub's own port (hub feature code_over_hub_port), for a machine whose way to the hub's
 # port 9418 a Tailscale rule drops: the hub that serves this script serves its code there too. REPO is the address that
 # works, which the checkout, the server service (FLEET_REPO_USED) and the root helper keep.
-REPO_GIT=$REPO
+# REPO_GIT: this hub's git:// address, also when the hub gives REPO on its own port (from the last step of its keyed
+# configuration ref): a checkout of the git:// address then moves to the hub's port (take).
+hub_host=${HUB#*://}
+case "$hub_host" in
+    *\]) ;;                     # an IPv6 address in brackets with no port: nothing to cut
+    *) hub_host=${hub_host%:*} ;;
+esac
+case "$REPO" in
+    git://*) REPO_GIT=$REPO ;;
+    *) REPO_GIT="git://$hub_host/${REPO##*/}" ;;
+esac
 REPO_HTTP="$HUB/code/${REPO##*/}"
 FLEET="__FLEET_ID__"            # the fleet's id at its release channel, where a Mac takes its signed vault
 CHANNEL="__FLEET_CHANNEL__"
@@ -192,6 +202,23 @@ code_reach() {  # The fleet's code comes from the hub's port 9418 (git). A Tails
     esac
 }
 
+fleet_tree() {  # $1: a checkout; $2: how to run a command as its user; $3: a commit. Whether that commit holds the
+                # fleet's own files (lifecycle.py and team.json). From the hub's last step of the keyed configuration
+                # ref, its git:// address gives only the code, or a commit of release.json alone, which no clone and no
+                # fetch may take: the next step would stop on a missing file, and each run after it too.
+    "$2" git -C "$1" cat-file -e "$3:lifecycle.py" </dev/null 2>/dev/null \
+        && "$2" git -C "$1" cat-file -e "$3:team.json" </dev/null 2>/dev/null
+}
+
+hub_git() {     # $1: an origin. Whether it is this hub's git:// address: REPO_GIT, or any repository name on HUB's
+                # host, as the hub serves its older names too (fleet-pilot.git)
+    [ "$1" = "$REPO_GIT" ] && return 0
+    case "$1" in
+        "git://$hub_host/"*) return 0 ;;
+    esac
+    return 1
+}
+
 take() {        # $1: the checkout; $2: how to run a command as the user of the service. The checkout's own ref, fetched,
                 # and taken only where `lifecycle.py may-take` lets it (DevOps plan 0.1): the data that the hub writes,
                 # or a release that a release key signed. A refusal leaves the checkout where it is, and says why.
@@ -200,19 +227,30 @@ take() {        # $1: the checkout; $2: how to run a command as the user of the 
                 # hub's own port from then on (REPO_HTTP), when that port gives it: a Tailscale rule drops port 9418.
                 # At once, with no wait for git's own time-out, when the first check found that port dropped. A
                 # checkout that an earlier run moved keeps it, and so do the server service and the root helper (REPO).
+                # A fetch that gives no fleet tree (fleet_tree) counts as one that failed. From the hub's last step of
+                # its keyed configuration ref, git:// gives only the code and the port refuses a fetch with no key, so
+                # the move works only on a machine that the hub serves with no key (a stranded one) or with this
+                # area's keyed fetch; else the old address is set back, and the checkout stays as it is.
     was=$("$2" git -C "$1" remote get-url origin </dev/null) || return 1
     [ "$was" != "$REPO_HTTP" ] || REPO=$REPO_HTTP
-    if { [ "$was" = "$REPO_GIT" ] && [ "$REPO" = "$REPO_HTTP" ]; } || ! "$2" git -C "$1" fetch -q origin </dev/null; then
-        [ "$was" = "$REPO_GIT" ] || return 1
+    target=
+    if ! { [ "$REPO" = "$REPO_HTTP" ] && hub_git "$was"; } && "$2" git -C "$1" fetch -q origin </dev/null; then
+        target=$("$2" git -C "$1" rev-parse --verify -q "@{upstream}^{commit}" </dev/null) || return 1
+        fleet_tree "$1" "$2" "$target" || target=
+    fi
+    if [ -z "$target" ]; then
+        hub_git "$was" || return 1
         "$2" git -C "$1" remote set-url origin "$REPO_HTTP" </dev/null || return 1
-        if ! "$2" git -C "$1" fetch -q origin </dev/null; then
+        if "$2" git -C "$1" fetch -q origin </dev/null \
+                && target=$("$2" git -C "$1" rev-parse --verify -q "@{upstream}^{commit}" </dev/null) \
+                && fleet_tree "$1" "$2" "$target"; then
+            say "$1 takes its code over the hub's own port ($HUB) from now on"
+            REPO=$REPO_HTTP
+        else
             "$2" git -C "$1" remote set-url origin "$was" </dev/null || true
             return 1
         fi
-        say "$1 takes its code over the hub's port 8765 from now on"
-        REPO=$REPO_HTTP
     fi
-    target=$("$2" git -C "$1" rev-parse --verify -q "@{upstream}^{commit}" </dev/null) || return 1
     "$2" python3 "$1/lifecycle.py" may-take "$1" "$target" </dev/null || return 1
     "$2" git -C "$1" merge -q --ff-only "$target" </dev/null
 }
@@ -224,16 +262,35 @@ checkout() {    # $1: the folder; $2: how to run a command as the user of the se
     else
         say "the Founderizer repository in $1"
         # The address that works (REPO), then the hub's own port when that was git:// (REPO_HTTP).
+        tried=$REPO
+        [ "$REPO" = "$REPO_HTTP" ] || tried="$REPO or from $REPO_HTTP"
         clone "$1" "$2" "$REPO" || { [ "$REPO" != "$REPO_HTTP" ] && clone "$1" "$2" "$REPO_HTTP" && REPO=$REPO_HTTP; } \
-            || stop "Could not get the Founderizer repository from $REPO_GIT or from $REPO_HTTP. Check the Tailscale \
-access rules for the hub's ports 8765 and 9418."
+            || stop "Could not get the Founderizer repository from $tried. Check the Tailscale access rules for the \
+hub's ports 8765 and 9418."
     fi
 }
 
 clone() {       # $1: the folder; $2: how to run a command as the user of the service; $3: the address. On the
                 # configuration ref, which is the branch the hub writes and every machine's checkout stands on. A hub
                 # from before the split of 2026-10-17 has no such ref, and its checkout starts where it always did.
-    "$2" git clone -q -b config "$3" "$1" </dev/null || "$2" git clone -q "$3" "$1" </dev/null
+                # Beside the folder first, and moved into its place only when it is a fleet tree (fleet_tree): a clone
+                # that gives only the code leaves no folder, so the next address is tried and a rerun clones again.
+    # The clone with no ref named counts only for a hub that has no configuration ref: else it is the hub's code alone
+    # (the code-only repository of the last step of its keyed configuration ref has the release at HEAD).
+    "$2" rm -rf -- "$1.partial" </dev/null
+    "$2" rmdir -- "$1" </dev/null 2>/dev/null || true        # an empty folder of that name, which git clone took too
+    if "$2" git clone -q -o origin -b config -- "$3" "$1.partial" </dev/null; then
+        :
+    elif ! "$2" git clone -q -o origin -- "$3" "$1.partial" </dev/null \
+            || "$2" git -C "$1.partial" rev-parse -q --verify refs/remotes/origin/config >/dev/null </dev/null; then
+        "$2" rm -rf -- "$1.partial" </dev/null
+        return 1
+    fi
+    if fleet_tree "$1.partial" "$2" HEAD && [ ! -e "$1" ] && "$2" mv -- "$1.partial" "$1" </dev/null; then
+        return 0
+    fi
+    "$2" rm -rf -- "$1.partial" </dev/null
+    return 1
 }
 
 current() {     # $1: the checkout; $2: how to run a command as the user of the service. The join put this machine in
