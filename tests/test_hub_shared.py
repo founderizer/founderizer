@@ -12,6 +12,7 @@ import json
 import os
 import subprocess
 import unittest
+import uuid
 from unittest.mock import patch
 
 import hub
@@ -21,6 +22,13 @@ from test_servers import HUB, NEW, OWNER, Servers, git, sha
 
 REPO = "git://127.0.0.2/fleet-pilot.git"        # the address that the hub's git service gives its machines
 LINUX = "Ubuntu 24.04.1 LTS"
+
+
+def p8(test):
+    """A test of the code of F1 P8, which is held (hub.HUB_MOVE_HELD): it runs with P8 on, so that P8's piece starts
+    from code that its tests still hold. test_while_p8_is_held_no_path_offers_or_takes_the_hubs_own_server holds the
+    hold itself."""
+    return patch.object(hub, "HUB_MOVE_HELD", False)(test)
 
 
 def load_tests(loader, _tests, _pattern):
@@ -452,6 +460,31 @@ class Shared(HubService, Servers):
                          [{"id": answer["job"], "kind": "install", "agent": "scout", "runtime": "codex",
                            "state": "queued"}])
 
+    def test_an_agent_that_holds_servers_through_the_door_is_on_no_hubs_server_also_alone_there(self):
+        """The door counts the hub's address as the hub's own (door.validate_access) and takes no caller there, and the
+        owner's Mac gives such an agent nothing. So an agent alone on the hub's server gets no server through the door,
+        and an agent that holds one does not move there, also when no other agent runs there (F1 of the owner's
+        feedback, 22 November 2026: both passed)."""
+        self.hub_reads()
+        status, refused = self.owner("/ui/servers/grant", agent="manager", server="app-1", level="read")
+        self.assertEqual((status, refused.get("why")), (409, ["shares_server"]), refused)
+        self.assertEqual(refused["error"], "Manager runs on the hub's server, and the door takes no caller at the hub's "
+                                           "own address: an agent that holds servers through the door runs alone on "
+                                           "a server of its own.")
+        self.assertNotIn("servers", self.origin_team()["agents"]["manager"])
+        self.joined("spare", "linux", source=NEW, user="fleet")
+        team = self.origin_team()
+        team["agents"]["manager"]["machine"] = "spare"          # the hub's server has no agent now
+        team["agents"]["scout"] = {"role": "worker", "runtime": "codex", "machine": "spare", "can": ["shell"],
+                                   "servers": {"app-1": "read"}}
+        self.write_team(team)
+        status, refused = self.owner("/ui/team/agents/scout/move", base_sha256=self.team_sha(), server="hub")
+        self.assertEqual((status, refused.get("why")), (409, ["shares_server"]), refused)
+        self.assertEqual(refused["error"], "Scout holds servers through the door, and the door takes no caller at the "
+                                           "hub's own address: an agent that holds servers through the door runs alone "
+                                           "on a server of its own.")
+        self.assertEqual(self.origin_team()["agents"]["scout"]["machine"], "spare")
+
 
 class Later(HubService, Servers):
     """The owner chooses the fleet's servers for a fleet that runs (owner features fleet_shape, hub_shared_later and
@@ -639,6 +672,361 @@ class Later(HubService, Servers):
         status, answer = self.shape("one")
         self.assertEqual((status, answer["hub_shared"], answer["root_step"]), (200, True, False))
 
+    def scout_on_spare(self):
+        """A hub whose own server takes no agents, with its manager there (its helper has its key), the fleet's step
+        two kept, and scout on spare, a Linux server that joined."""
+        self.fresh_fleet()
+        self.manager_has_its_key()
+        self.manager_runs_as(os.getuid() + 1)           # its own user there, not the hub's
+        self.joined("spare", "linux", source=NEW, user="fleet")
+        team = self.origin_team()
+        team["agents"]["scout"] = {"role": "worker", "runtime": "codex", "machine": "spare", "can": ["shell"]}
+        team["shape"] = {"step": "two"}
+        self.write_team(team)
+
+    @staticmethod
+    def manager_runs_as(uid):
+        """The manager's helper reported the user that it runs as on the hub's server, by its uid."""
+        hub.q("INSERT OR REPLACE INTO machine_status(agent,data,reported) VALUES('manager',?,?)",
+              (json.dumps({"os": {"name": LINUX}, "access": {"uid": uid}}), hub.now()))
+
+    def move_to_hub(self, **extra):
+        return self.owner("/ui/team/agents/scout/move", base_sha256=self.team_sha(), server="hub", **extra)
+
+    def hub_target(self):
+        """The hub's own row of the read of where scout can move (F1 P7)."""
+        status, read = self.request("/ui/team/agents/scout/move?db=test-generation", source=OWNER)
+        self.assertEqual(status, 200, read)
+        return {s["name"]: s for s in read["servers"]}["hub"]
+
+    def commits(self):
+        return int(git("--git-dir", str(self.root / "origin.git"), "rev-list", "--count", "main"))
+
+    @p8
+    def test_a_move_onto_the_hubs_own_server_takes_the_owners_confirmation_and_roots_step(self):
+        """F1 P8 of the owner's feedback (22 November 2026, his "Yes, with that one confirmation"): the own server of a
+        hub that takes no agents takes a moved agent with his confirmation, share_hub, from his route alone. Without
+        it the answer stays "No agent runs on the hub's server.". With it the hub runs the step one's checks with
+        their codes before it writes anything, then writes the word as the step one does and keeps the fleet's step;
+        while that server has no server service, nothing moves and the answer says root_step. After root's step and
+        the service's first reading, the same move runs there, beside the manager."""
+        self.scout_on_spare()
+        status, answer = self.move_to_hub()
+        self.assertEqual((status, answer["error"], answer["why"]),
+                         (409, "No agent runs on the hub's server.", ["hub_machine"]))
+        # the manager, which runs on the hub's server already, hears that, and not that the server has no service
+        status, answer = self.owner("/ui/team/agents/manager/move", base_sha256=self.team_sha(), server="hub")
+        self.assertEqual(status, 409, answer)
+        self.assertTrue(answer["error"].endswith(" runs on hub already."), answer)
+        pressed_on_the_mac = ("The move onto the hub's own server is confirmed in Founderizer on the Mac, which runs "
+                              "its step there.")
+        with self.assertRaises(hub.Refusal) as refused:        # the manager's tool calls move_agent so
+            hub.move_agent("scout", {"server": "hub", "base_sha256": self.team_sha(), "share_hub": True,
+                                     "pressed": True}, by="manager")
+        self.assertEqual(str(refused.exception), pressed_on_the_mac)
+        for wrong in (False, "yes", 1):
+            self.assertEqual(self.move_to_hub(share_hub=wrong)[0], 400, wrong)
+        # the confirmation is his press in the app: an AI session (also with the app's label), a program with the
+        # owner's key and the owner's tools get the refusal of a Run card's press, and nothing is written
+        before = self.commits()
+        for client, session in (("founderizer-cli/1", None), ("curl/8.7.1", None),
+                                ("founderizer-swift/1/test", "claude-code/a-session")):
+            status, refused = self.request("/ui/team/agents/scout/move", dict(
+                request_id=str(uuid.uuid4()), db="test-generation", base_sha256=self.team_sha(), server="hub",
+                share_hub=True), headers={"Content-Type": "application/json", "X-Fleet-Client": client,
+                                          **({"X-Fleet-Session": session} if session else {})}, source=OWNER)
+            self.assertEqual((status, refused.get("error")), (409, pressed_on_the_mac), client)
+        # a phone reaches no such route (device_may), and its own label is never the hand `app` (request_hand)
+        self.assertFalse(hub.device_may("/ui/team/agents/scout/move", "POST"))
+        self.assertEqual(hub.request_hand("founderizer-swift/1/test", "phone-1"), "device")
+        with patch.object(hub, "owner_computer", lambda: {"kind": "windows", "label": "PC", "can": []}):   # a PC
+            self.assertEqual(self.move_to_hub(share_hub=True)[1].get("error"), pressed_on_the_mac)
+        self.assertEqual(self.commits(), before)
+        # what the hub can see now is refused before the word: a turn of the agent (no move waits yet, F1 P3), and an
+        # agent that holds servers through the door (the door takes no caller at the hub's address)
+        with patch.object(hub, "running_turns", lambda owner=None, t0=None: [7] if owner == "scout" else []):
+            status, refused = self.move_to_hub(share_hub=True)
+        self.assertEqual((status, refused.get("code"), self.commits()), (409, "agent_mid_turn", before))
+        team = self.origin_team()
+        team["agents"]["scout"]["servers"] = {"web-1": "fix"}
+        self.write_team(team)
+        self.assertEqual({k: self.hub_target()[k] for k in ("to", "share_hub", "why")},
+                         {"to": False, "share_hub": False, "why": ["shares_server"]})
+        status, refused = self.move_to_hub(share_hub=True)
+        self.assertEqual((status, refused.get("why"), self.commits()), (409, ["shares_server"], before + 1))
+        del team["agents"]["scout"]["servers"]
+        self.write_team(team)
+        # the read offers that server, with the confirmation, and a wait for its service
+        row = self.hub_target()
+        self.assertEqual({k: row[k] for k in ("hub", "to", "share_hub", "why", "waits")},
+                         {"hub": True, "to": True, "share_hub": True, "why": [], "waits": ["service"]})
+        # a refusal of the step one keeps its code, in the read and in the move, and writes nothing
+        team = self.origin_team()
+        team["door"] = {"address": HUB}
+        self.write_team(team)
+        before = self.commits()
+        self.assertEqual({k: self.hub_target()[k] for k in ("to", "share_hub", "why")},
+                         {"to": False, "share_hub": False, "why": ["door_at_hub"]})
+        status, refused = self.move_to_hub(share_hub=True)
+        self.assertEqual((status, refused["why"]), (409, ["door_at_hub"]))
+        self.assertEqual((self.commits(), "shared" in self.origin_team()["hub"]), (before, False))
+        del team["door"]
+        self.write_team(team)
+        # with the field: the word alone, as the step one writes it, the fleet's step kept, no move and no job
+        before = self.commits()
+        status, answer = self.move_to_hub(share_hub=True)
+        self.assertEqual(status, 200, answer)
+        self.assertEqual({k: answer.get(k) for k in ("server", "was", "hub_shared", "root_step", "job")},
+                         {"server": "hub", "was": "spare", "hub_shared": True, "root_step": True, "job": None})
+        team = self.origin_team()
+        self.assertEqual((team["hub"].get("shared"), team["servers"]["hub"]["kind"], team["shape"]),
+                         (True, "linux", {"step": "two"}))
+        self.assertEqual((team["agents"]["scout"]["machine"], self.commits()), ("spare", before + 1))
+        self.assertEqual(hub.q("SELECT id FROM server_jobs WHERE server='hub'"), [])
+        # the read's row after the word: no confirmation any more, and the step to come, which a press runs with no card
+        row = self.hub_target()
+        self.assertEqual({k: row[k] for k in ("to", "share_hub", "why", "waits")},
+                         {"to": True, "share_hub": False, "why": [], "waits": ["service"]})
+        # the manager's tool names the hub's own server only once it has its service (only the Mac's step makes it)
+        self.assertNotIn("hub", hub.os_user_targets({"machine": "elsewhere", "agents": ["scout"]}))
+        # the step one's checks again before the word's answer again: an agent that holds Fix there since
+        team = self.origin_team()
+        team["agents"]["ops"] = {"role": "worker", "runtime": "codex", "machine": "spare", "can": ["shell"],
+                                 "servers": {"hub": "fix"}}
+        self.write_team(team)
+        status, refused = self.move_to_hub(share_hub=True)
+        self.assertEqual((status, refused.get("why")), (409, ["fix_holder"]))
+        del team["agents"]["ops"]
+        self.write_team(team)
+        # Root's step stopped (its SSH, its sudo): the confirmation again gets the word's answer again, with no commit,
+        # so that the app runs that step again; it never meets "did not join with a join code". Without the
+        # confirmation, such a move answers as onto each server with no service.
+        before = self.commits()
+        status, again = self.move_to_hub(share_hub=True)
+        self.assertEqual(status, 200, again)
+        self.assertEqual({k: again.get(k) for k in ("server", "was", "hub_shared", "root_step", "job", "sha256")},
+                         {"server": "hub", "was": "spare", "hub_shared": True, "root_step": True, "job": None,
+                          "sha256": self.team_sha()})
+        self.assertEqual(self.commits(), before)
+        # the same answer when the first answer was lost (the hub restarted after its commit), and to a second Mac's
+        # press on its own card
+        status, other = self.request("/ui/team/agents/scout/move", dict(
+            request_id=str(uuid.uuid4()), db="test-generation", base_sha256=self.team_sha(), server="hub",
+            share_hub=True), headers={"Content-Type": "application/json",
+                                      "X-Fleet-Client": "founderizer-swift/1/another-mac"}, source=OWNER)
+        self.assertEqual((status, other.get("root_step"), other.get("job"), self.commits()), (200, True, None, before))
+        status, answer = self.move_to_hub()
+        self.assertEqual((status, answer.get("why")), (409, ["no_service"]))
+        self.assertEqual(answer["error"], "hub is the hub's own server, and its server service is not made yet: "
+                                          "Founderizer on the Mac makes it at the move from the agent's Runs on.")
+        # an agent with a name that the hub uses itself on its own server: the read does not offer it, and the
+        # confirmation is refused before a step runs (validate_team's rule, which refused it only after root's step)
+        team = self.origin_team()
+        team["agents"]["git"] = {"role": "worker", "runtime": "codex", "machine": "spare", "can": ["shell"]}
+        self.write_team(team)
+        status, read = self.request("/ui/team/agents/git/move?db=test-generation", source=OWNER)
+        row = {r["name"]: r for r in read["servers"]}["hub"]
+        self.assertEqual((row["to"], row["why"]), (False, ["hub_own_name"]))
+        status, refused = self.owner("/ui/team/agents/git/move", base_sha256=self.team_sha(), server="hub",
+                                     share_hub=True)
+        self.assertEqual((status, refused.get("why")), (409, ["hub_own_name"]))
+        del team["agents"]["git"]
+        self.write_team(team)
+        # root's step makes the service, and after its first reading the same move runs, beside the manager. Between
+        # the step and that reading the server waits for the reading: its features are not known yet, so no "older
+        # Founderizer", and the move answers that the server sent no reading yet
+        key = self.hub_service()
+        row = self.hub_target()
+        self.assertEqual({k: row[k] for k in ("to", "why", "waits")}, {"to": False, "why": ["no_reading"], "waits": []})
+        status, answer = self.move_to_hub()
+        self.assertEqual((status, answer.get("code")), (409, "server_silent"))
+        self.assertEqual(self.reading("hub", key=key, source=HUB, os_name=LINUX, features=[hub.INSTALL_KEY])[0], 200)
+        self.assertIn("hub", hub.os_user_targets({"machine": "elsewhere", "agents": ["scout"]}))
+        row = self.hub_target()
+        self.assertEqual((row["to"], row["share_hub"], row["waits"]), (True, False, []))
+        status, moved = self.move_to_hub()
+        self.assertEqual(status, 200, moved)
+        self.assertEqual((moved["was"], self.origin_team()["agents"]["scout"]["machine"]), ("spare", "hub"))
+        self.assertEqual(self.service("/server/hub/jobs", key=key, source=HUB)[1]["jobs"],
+                         [{"id": moved["job"], "kind": "install", "agent": "scout", "runtime": "codex",
+                           "state": "queued"}])
+
+    @p8
+    def test_with_its_service_there_the_word_and_the_move_are_one_commit(self):
+        """The hub's own server has its server service from before (the word was given and taken away, and the
+        service stays): the owner's confirmation writes the word and moves the agent in one commit. A refusal of the
+        move writes neither. A Fix of the agent itself on the hub's server stops nothing: the move ends it."""
+        self.scout_on_spare()
+        team = self.origin_team()
+        team["agents"]["scout"]["servers"] = {"hub": "fix"}
+        self.write_team(team)
+        hub.q("INSERT INTO server_keys(server,sha256,created) VALUES('hub',?,0)", (sha("a-key"),))
+        self.assertEqual(self.reading("hub", key="a-key", source=HUB, os_name=LINUX, features=[hub.INSTALL_KEY])[0], 200)
+        row = self.hub_target()
+        self.assertEqual((row["to"], row["share_hub"], row["waits"]), (True, True, []))
+        before = self.commits()
+        with patch.object(hub, "running_turns", lambda owner=None, t0=None: [7] if owner == "scout" else []):
+            status, refused = self.move_to_hub(share_hub=True)
+        self.assertEqual((status, refused.get("code"), self.commits()), (409, "agent_mid_turn", before))
+        self.assertNotIn("shared", self.origin_team()["hub"])
+        status, moved = self.move_to_hub(share_hub=True)
+        self.assertEqual(status, 200, moved)
+        self.assertEqual((moved["hub_shared"], moved["was"], self.commits()), (True, "spare", before + 1))
+        team = self.origin_team()
+        self.assertEqual((team["hub"].get("shared"), team["agents"]["scout"]["machine"], team["shape"]),
+                         (True, "hub", {"step": "two"}))
+        self.assertNotIn("servers", team["agents"]["scout"])
+        self.assertEqual(dict(hub.q1("SELECT kind, agent, state FROM server_jobs WHERE id=?", (moved["job"],))),
+                         {"kind": "install", "agent": "scout", "state": "queued"})
+
+    @p8
+    def test_a_manager_that_runs_as_the_hubs_own_user_keeps_the_hubs_server_for_itself(self):
+        """A fleet from before the per-agent move: the manager runs as the hub's own user on the hub's server. A server
+        service there would run as that same user, and its first reading would make the server take no second agent
+        for good, while the word could not go back with the manager there. So the read does not offer the server, and
+        the confirmation and the step one are refused before anything is written (the validator's M2)."""
+        self.scout_on_spare()
+        hub.q("INSERT OR REPLACE INTO machine_status(agent,data,reported) VALUES('manager',?,?)",
+              (json.dumps({"os": {"name": LINUX}, "access": {"uid": os.getuid()}}), hub.now()))
+        self.assertIs(hub.manager_hub_user(), True)
+        before = self.commits()
+        row = self.hub_target()
+        self.assertEqual((row["to"], row["why"], row["share_hub"]), (False, ["manager_hub_user"], False))
+        status, refused = self.move_to_hub(share_hub=True)
+        self.assertEqual((status, refused.get("why")), (409, ["manager_hub_user"]))
+        status, refused = self.shape("one")
+        self.assertEqual((status, refused.get("why")), (409, ["manager_hub_user"]))
+        self.assertEqual((self.commits(), "shared" in self.origin_team()["hub"]), (before, False))
+        # and while the hub has no reading of the user that the manager runs as: it can be the hub's own
+        hub.q("DELETE FROM machine_status WHERE agent='manager'")
+        self.assertIs(hub.manager_hub_user(), False)
+        row = self.hub_target()
+        self.assertEqual((row["to"], row["why"]), (False, ["manager_hub_user"]))
+        status, refused = self.move_to_hub(share_hub=True)
+        self.assertEqual((status, refused.get("why"), self.commits()), (409, ["manager_hub_user"], before))
+        # a hub that took the word before this check (an older release, the slider), with no service: no menu row,
+        # so no press runs root's step there with no card
+        team = self.origin_team()
+        team["hub"]["shared"] = True
+        team.setdefault("servers", {})["hub"] = {"kind": "linux", "user": "fleet"}
+        self.write_team(team)
+        row = self.hub_target()
+        self.assertEqual((row["to"], row["why"]), (False, ["manager_hub_user"]))
+
+    @p8
+    def test_on_the_hubs_server_with_no_service_only_what_its_service_says_waits(self):
+        """Before root's step, the hub's own server cannot say its features: for an account with a key or a model
+        server, an older service there (`older`) is a wait, and every other refusal of that account stays one. The
+        hub's own server runs no agent's browser, with a service or not: a Browser box is refused before a word. A
+        browser that the Linux default gave goes with the move, in the read too, and the word alone keeps it in
+        team.json, which only the move changes."""
+        self.scout_on_spare()
+        team = self.origin_team()
+        team["agents"]["scout"]["account"] = "key-1"            # its account's kind comes from the patch below
+        self.write_team(team)
+        older = patch.object(hub, "account_placement_refusal",
+                             lambda team, account, server: hub.account_refusal(409, "older", server=server))
+        placement = patch.object(hub, "account_placement_refusal",
+                                 lambda team, account, server: hub.account_refusal(409, "placement"))
+        with patch.object(hub.lifecycle, "model_account", lambda team, a: {"runtime": "codex"}):
+            with older:
+                row = self.hub_target()
+            self.assertEqual((row["to"], row["why"], row["waits"]), (True, [], ["service"]))
+            with placement:
+                row = self.hub_target()
+            self.assertEqual((row["to"], row["why"]), (False, ["account"]))
+        team = self.origin_team()
+        del team["agents"]["scout"]["account"]
+        team["agents"]["scout"]["can"] = ["shell", "browser"]
+        self.write_team(team)
+        before = self.commits()
+        row = self.hub_target()
+        self.assertEqual((row["to"], row["why"], row["share_hub"]), (False, ["browser"], False))
+        status, refused = self.move_to_hub(share_hub=True)
+        self.assertEqual((status, refused.get("code"), self.commits()), (409, "browser_server", before))
+        hub.kv_set(hub.BROWSER_DEFAULT + "scout", "1")      # the Linux default gave it
+        row = self.hub_target()
+        self.assertEqual((row["to"], row["share_hub"]), (True, True))
+        status, answer = self.move_to_hub(share_hub=True)
+        self.assertEqual((status, answer.get("root_step")), (200, True), answer)
+        team = self.origin_team()
+        self.assertEqual((team["hub"].get("shared"), team["agents"]["scout"]["can"]), (True, ["shell", "browser"]))
+
+    def test_while_p8_is_held_no_path_offers_or_takes_the_hubs_own_server(self):
+        """F1 P8 is held (the reads of the areas "Vault, keys and access" and "Door and security", 23 November 2026)
+        until its piece closes their musts: no path offers or takes the own server of a hub that takes no agents as a
+        move's target. The read gives it as hub_machine alone, as GET /ui/servers does, so no row of the Server menu
+        shows it, and the hub lists no feature agent_move_share_hub. The move refuses it with and without share_hub,
+        from the owner's app, an AI session, the owner's tools and the manager's tool, and writes nothing; the
+        manager's options do not name it; a phone has no move. The step one of the slider writes the word only at the
+        owner's own press in the app on a computer that runs commands (the Door area's M3): an AI session, the
+        owner's tools, a program, a phone and a PC get 409, and nothing is written. After that word, while the
+        server has no server service, it is a server with no service, as before P8: nothing waits for root's step,
+        which only the slider runs, and share_hub is still refused."""
+        self.assertIs(hub.HUB_MOVE_HELD, True)
+        self.assertNotIn("agent_move_share_hub", hub.UI_FEATURES)
+        self.scout_on_spare()
+        before = self.commits()
+        row = self.hub_target()
+        self.assertEqual({k: row[k] for k in ("hub", "to", "why", "waits", "share_hub")},
+                         {"hub": True, "to": False, "why": ["hub_machine"], "waits": [], "share_hub": False})
+        status, refused = self.move_to_hub()
+        self.assertEqual((status, refused.get("error"), refused.get("why")),
+                         (409, "No agent runs on the hub's server.", ["hub_machine"]))
+
+        def send(path, client, session=None, **body):
+            return self.request(path, dict(request_id=str(uuid.uuid4()), db="test-generation",
+                                           base_sha256=self.team_sha(), **body),
+                                headers={"Content-Type": "application/json", "X-Fleet-Client": client,
+                                         **({"X-Fleet-Session": session} if session else {})}, source=OWNER)
+        # share_hub is no field of this version: the owner's app, an AI session and the owner's tools get 400
+        for client, session in (("founderizer-swift/1/test", None), ("founderizer-swift/1/test", "claude-code/a"),
+                                ("founderizer-mcp/1", None)):
+            status, refused = send("/ui/team/agents/scout/move", client, session, server="hub", share_hub=True)
+            self.assertEqual((status, refused.get("error")), (400, "unknown field share_hub"), (client, session))
+        # move_agent itself, as the route and the manager's tool (t_move_agent) call it, takes no confirmation
+        for by in ("owner", "manager"):
+            with self.assertRaises(hub.Refusal) as caught:
+                hub.move_agent("scout", {"server": "hub", "base_sha256": self.team_sha(), "share_hub": True,
+                                         "pressed": True}, by=by)
+            self.assertEqual((str(caught.exception), getattr(caught.exception, "extra", {}).get("why")),
+                             ("No agent runs on the hub's server.", ["hub_machine"]), by)
+        self.assertNotIn("hub", hub.os_user_targets({"machine": "elsewhere", "agents": ["scout"]}))
+        self.assertFalse(hub.device_may("/ui/team/agents/scout/move", "POST"))     # a phone has no move
+        self.assertEqual(self.commits(), before)
+        # the step one of the slider: the owner's own press in the app, on a computer that runs commands
+        only = ("Only the owner chooses one server for the fleet, in Founderizer on the Mac: that app runs the step on "
+                "the hub's server.")
+        for client, session in (("founderizer-swift/1/test", "claude-code/a"), ("founderizer-mcp/1", None),
+                                ("founderizer-cli/1", None), ("curl/8.7.1", None)):
+            status, refused = send("/ui/servers/shape", client, session, step="one")
+            self.assertEqual((status, refused.get("error")), (409, only), (client, session))
+        self.assertFalse(hub.device_may("/ui/servers/shape", "POST"))                  # a phone has no such route
+        with patch.object(hub, "owner_computer", lambda: {"kind": "windows", "label": "PC", "can": []}):   # a PC
+            self.assertEqual(self.shape("one")[1].get("error"), only)
+        self.assertEqual((self.commits(), "shared" in self.origin_team()["hub"]), (before, False))
+        status, answer = self.shape("one")
+        self.assertEqual((status, answer.get("hub_shared"), answer.get("root_step")), (200, True, True), answer)
+        self.assertEqual(send("/ui/servers/shape", "founderizer-mcp/1", step="one")[0], 200)    # it is there now
+        # after the word, with no service there: a server with no service, as before P8, and no wait for root's step
+        row = self.hub_target()
+        self.assertEqual({k: row[k] for k in ("to", "why", "waits", "share_hub")},
+                         {"to": False, "why": ["no_service"], "waits": [], "share_hub": False})
+        status, refused = self.move_to_hub()
+        self.assertEqual((status, refused.get("code")), (409, "server_no_service"))
+        self.assertEqual(self.move_to_hub(share_hub=True)[0], 400)
+        self.assertNotIn("hub", hub.os_user_targets({"machine": "elsewhere", "agents": ["scout"]}))
+        self.assertEqual(self.commits(), before + 1)
+        # what only the new service's first reading says (an account's `older`) is a refusal there, no wait
+        team = self.origin_team()
+        team["agents"]["scout"]["account"] = "key-1"
+        self.write_team(team)
+        with patch.object(hub.lifecycle, "model_account", lambda team, a: {"runtime": "codex"}), \
+                patch.object(hub, "account_placement_refusal",
+                             lambda team, account, server: hub.account_refusal(409, "older", server=server)):
+            row = self.hub_target()
+        self.assertEqual((row["to"], row["why"], row["waits"]), (False, ["no_service", "account"], []))
+
     def test_a_manager_with_no_server_takes_a_new_name(self):
         """The first run's page "Name your manager" for a fleet that exists. Nothing of such a manager is on a
         server, so its rename is one commit and one move of its records, with no job. Its name has the installer's
@@ -825,9 +1213,41 @@ class Later(HubService, Servers):
             ended, last = last_line()
             self.assertEqual(ended, 1)
             self.assertIn("only from root's own clone", last["error"])
+        import fcntl
+        import tempfile
+        lock = os.path.join(tempfile.mkdtemp(prefix="one-server-"), "one-server.lock")
+        self.addCleanup(__import__("shutil").rmtree, os.path.dirname(lock), True)
+        with linux, patch.object(hubsetup.os, "geteuid", lambda: 0):
             ended, last = last_line(ROOT_KIT=os.path.realpath(hubsetup.KIT), root_owned=lambda path: True,
+                                    ONE_SERVER_LOCK=lock,
                                     one_server=lambda hub_user: {"server": "hub", "vault": "made", "service": "made"})
         self.assertEqual((ended, last), (0, {"ok": True, "server": "hub", "vault": "made", "service": "made"}))
+        # One run at a time (the validator's read of 23 November 2026): a second Mac's run while one runs changes
+        # nothing and says why, and the lock ends with the run that holds it. The lock is root's own file in /run, a
+        # folder that only root writes: in /run/lock or /tmp (mode 1777) another user of the server could make it
+        # first and block root's step; a symbolic link at its path is refused.
+        self.assertEqual(hubsetup.ONE_SERVER_LOCK, "/run/founderizer-one-server.lock")
+        link = os.path.join(os.path.dirname(lock), "planted.lock")
+        os.symlink(os.path.join(os.path.dirname(lock), "chosen-by-another-user"), link)
+        with linux, patch.object(hubsetup.os, "geteuid", lambda: 0):
+            ended, last = last_line(ROOT_KIT=os.path.realpath(hubsetup.KIT), root_owned=lambda path: True,
+                                    ONE_SERVER_LOCK=link, one_server=lambda hub_user: {})
+        self.assertEqual(ended, 1)
+        self.assertIn("could not be opened as root's own file", last["error"])
+        self.assertFalse(os.path.exists(os.path.join(os.path.dirname(lock), "chosen-by-another-user")))
+        ran = []
+        holder = os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        with linux, patch.object(hubsetup.os, "geteuid", lambda: 0):
+            ended, last = last_line(ROOT_KIT=os.path.realpath(hubsetup.KIT), root_owned=lambda path: True,
+                                    ONE_SERVER_LOCK=lock, one_server=lambda hub_user: ran.append(hub_user) or {})
+        self.assertEqual((ended, ran), (1, []))
+        self.assertIn("this step runs on this server already", last["error"])
+        os.close(holder)
+        with linux, patch.object(hubsetup.os, "geteuid", lambda: 0):
+            ended, last = last_line(ROOT_KIT=os.path.realpath(hubsetup.KIT), root_owned=lambda path: True,
+                                    ONE_SERVER_LOCK=lock, one_server=lambda hub_user: ran.append(hub_user) or {})
+        self.assertEqual((ended, ran), (0, ["fleet"]))
 
 
 if __name__ == "__main__":

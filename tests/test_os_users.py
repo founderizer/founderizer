@@ -186,9 +186,14 @@ class Rule(unittest.TestCase):
             # not base, the manager's own
             self.assertIn("Linux servers that can take them: box.", hub.os_user_targets(group))
             t["hub"]["shared"] = True
-            self.assertIn("Linux servers that can take them: box, hub.", hub.os_user_targets(group))
-            t["agents"]["manager"]["machine"] = "hub"
-            self.assertIn("Linux servers that can take them: base, box, hub.", hub.os_user_targets(group))
+            # and only once that server has its service (a key in server_keys): before it, only the Mac's root step
+            # makes it (F1 P7), so a card does not offer a move that cannot end there
+            with patch.object(hub, "q1", lambda sql, args=(): None):
+                self.assertIn("Linux servers that can take them: box.", hub.os_user_targets(group))
+            with patch.object(hub, "q1", lambda sql, args=(): 1 if "server_keys" in sql else None):
+                self.assertIn("Linux servers that can take them: box, hub.", hub.os_user_targets(group))
+                t["agents"]["manager"]["machine"] = "hub"
+                self.assertIn("Linux servers that can take them: base, box, hub.", hub.os_user_targets(group))
 
 
 class Routes(Servers):

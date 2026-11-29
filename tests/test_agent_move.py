@@ -46,10 +46,94 @@ class Move(Servers):
     def head(self):
         return git("--git-dir", str(self.root / "origin.git"), "rev-parse", "main")
 
+    def targets(self, agent="scout"):
+        """GET /ui/team/agents/<agent>/move: the read, and its rows by server."""
+        status, read = self.request(f"/ui/team/agents/{agent}/move?db=test-generation", source=OWNER)
+        self.assertEqual(status, 200, read)
+        return read, {s["name"]: s for s in read["servers"]}
+
+    def test_the_read_offers_each_server_that_the_move_takes_and_no_other(self):
+        """F1 P7 of the owner's feedback (22 November 2026: "The Server row becomes a menu"): the menu of an agent's
+        Server row lists the servers of this read with `to` true. The read runs the move's own checks with no write
+        (move_findings), so each server that it offers takes the move, and the move refuses each server that it does
+        not offer: a menu with a server that the move refuses gives the owner a press that only says no. A turn and an
+        open job are waits (F1 P3) and leave a server in the menu; a silent server is not in it (his approved picture);
+        an open sign-in is a wait too, so a refusal's line stays while it is open."""
+        head = self.head()
+        with patch.object(hub, "HUB_KIND", "mac"):      # this hub's own server can take no agent at all
+            read, rows = self.targets()
+        self.assertEqual((read["agent"], read["server"], read["db"]), ("scout", "box", "test-generation"))
+        # the own server of a hub that takes no agents: hub_machine alone while F1 P8 is held (test_hub_shared.Later)
+        self.assertEqual({n: (r["to"], r["why"], r["waits"]) for n, r in rows.items()},
+                         {"hub": (False, ["hub_machine"], []),
+                          "vps": (False, ["no_service", "one_os_user"], []),
+                          "mac-studio": (False, ["no_service"], []),
+                          "box": (False, ["runs_here"], []),
+                          "spare": (True, [], [])})
+        self.assertEqual({k: rows["spare"][k] for k in ("kind", "hub", "agents", "share_hub")},
+                         {"kind": "linux", "hub": False, "agents": 0, "share_hub": False})
+        self.assertEqual((rows["hub"]["hub"], rows["box"]["agents"]), (True, 1))
+        # waits leave the server in the menu (an open sign-in too), and a silent server goes
+        with patch.object(hub, "running_turns", lambda owner=None, t0=None: [7] if owner == "scout" else []):
+            self.assertEqual(self.targets()[1]["spare"]["waits"], ["turn"])
+        t0 = hub.now()
+        job = hub.ins("INSERT INTO server_jobs(server,kind,agent,runtime,state,created,updated) VALUES(?,?,?,?,?,?,?)",
+                      ("spare", "prepare", "other", "claude", "running", t0, t0))
+        self.assertEqual((self.targets()[1]["spare"]["to"], self.targets()[1]["spare"]["waits"]), (True, ["job"]))
+        self.assertEqual(self.move()[0], 409)                  # with no wait (F1 P3), a wait is still a refusal
+        hub.q("UPDATE server_jobs SET state='done' WHERE id=?", (job,))
+        with patch.object(hub, "open_login", lambda agent: {"runtime": "codex"} if agent == "scout" else None):
+            spare = self.targets()[1]["spare"]          # a wait: the move refuses it until F1 P3, whose move ends it
+            self.assertEqual((spare["to"], spare["waits"]), (True, ["signin"]))
+        hub.q("UPDATE server_status SET reported=0 WHERE server='spare'")
+        self.assertEqual((self.targets()[1]["spare"]["to"], self.targets()[1]["spare"]["why"]), (False, ["offline"]))
+        status, answer = self.move()
+        self.assertEqual((status, answer["code"]), (409, "server_silent"))
+        self.assertEqual(self.reading("spare", source=SPARE, os_name="Ubuntu 24.04.1 LTS")[0], 200)
+        # each server that the read does not offer refuses the move, and writes nothing
+        with patch.object(hub, "HUB_KIND", "mac"):
+            for name, row in sorted(rows.items()):
+                if not row["to"]:
+                    status, answer = self.move(server=name)
+                    self.assertEqual(status, 409, (name, answer))
+        self.assertEqual(self.head(), head)
+        # the one that it offers takes it, and then the read says so: the old server is free now
+        status, receipt = self.move()
+        self.assertEqual(status, 200, receipt)
+        read, rows = self.targets()
+        self.assertEqual((read["server"], rows["spare"]["why"], rows["box"]["to"]), ("spare", ["runs_here"], True))
+        # a read for an agent that the hub does not list, and for another generation of the hub
+        self.assertEqual(self.request("/ui/team/agents/nobody/move?db=test-generation", source=OWNER)[0], 404)
+        status, answer = self.request("/ui/team/agents/scout/move?db=another", source=OWNER)
+        self.assertEqual((status, answer.get("code")), (409, "hub_changed"))
+        self.assertIn("agent_move_targets", self.request(source=OWNER)[1]["ui_features"])
+
     def test_the_feature_is_offered(self):
         features = self.request(source=OWNER)[1]["ui_features"]
         self.assertIn("agent_move", features)
         self.assertIn("agent_move_beside", features)     # 1.192: to the other kind, and beside other agents
+
+    def test_the_read_names_an_agent_whose_logins_a_move_would_drop(self):
+        """The validator's M4 (23 November 2026): until the logins follow a move (F1 P5), the Server menu offers no move
+        of an agent that a move would leave without them, so one press drops nothing with no word. `logins`: the owner
+        signed a grant of one of its secrets for its server, which reaches no other server; a secret of the grantable
+        pool reaches each one; while the hub cannot read the central vault's record, each agent with a secret.
+        `manager_vault`: the Fleet Manager with a vault, which a move sets to none."""
+        ref = "bws://00000000-0000-4000-8000-000000000001"
+        self.assertEqual(self.targets()[0]["stays"], [])
+        team = self.origin_team()
+        team["agents"]["scout"]["secrets"] = {ref: "use"}
+        team["agents"]["manager"]["vault"] = "broker"
+        self.write_team(team)
+        with patch.dict(hub.CENTRAL, status=None):
+            self.assertEqual(self.targets()[0]["stays"], ["logins"])
+        with patch.dict(hub.CENTRAL, status={"grants": [{"login": ref, "machine": "box"}], "pool": []}):
+            self.assertEqual(self.targets()[0]["stays"], ["logins"])
+        with patch.dict(hub.CENTRAL, status={"grants": [{"login": ref, "machine": "box"}], "pool": [ref]}):
+            self.assertEqual(self.targets()[0]["stays"], [])
+        with patch.dict(hub.CENTRAL, status={"grants": [{"login": ref, "machine": "vps"}], "pool": []}):
+            self.assertEqual(self.targets()[0]["stays"], [])
+        self.assertEqual(self.targets("manager")[0]["stays"], ["manager_vault"])
 
     def test_a_move_is_one_commit_an_install_job_and_the_end_of_the_old_records(self):
         team = self.origin_team()
@@ -155,10 +239,12 @@ class Move(Servers):
         self.assertIsNone(hub.kv_get("moved_from:scout"))
 
     def test_not_to_the_hubs_own_server_or_one_with_an_open_job(self):
-        hub.q("INSERT INTO server_keys(server,sha256,created) VALUES('hub',?,0)", ("d" * 64,))
-        hub.q("INSERT OR REPLACE INTO server_status(server,data,reported) VALUES('hub','{}',?)", (hub.now(),))
+        # The hub's server of a hub that takes no agents has no server service, and its address cannot join with a
+        # code: the true reason comes first, never "hub has no server service: it did not join with a join code" (F1
+        # of the owner's feedback, 22 November 2026). With a service there: test_hub_shared, test_manager_server.
         status, answer = self.move("vps", server="hub")
-        self.assertEqual((status, answer["error"]), (409, "No agent runs on the hub's server."))
+        self.assertEqual((status, answer["error"], answer.get("why")),
+                         (409, "No agent runs on the hub's server.", ["hub_machine"]))
         status, receipt = self.move()
         self.assertEqual(status, 200, receipt)
         status, answer = self.move("vps", server="spare")
@@ -173,6 +259,63 @@ class Move(Servers):
                 ("box", "prepare", "scout", "claude", "running", t0, t0))
         status, answer = self.move()
         self.assertEqual((status, answer["error"]), (409, "box prepares a provider for scout now"))
+
+    def door_on_box(self, holder, servers):
+        """`holder` holds `servers` through the door; box's service gives a new agent its key, and scout has its own
+        (test_os_users.Moves), so that only the door's rule is left to refuse a move onto box."""
+        self.assertEqual(self.reading("box", source=OTHER, os_name="Ubuntu 24.04.1 LTS",
+                                      features=[hub.INSTALL_KEY])[0], 200)
+        hub.q("INSERT OR REPLACE INTO agent_keys(agent,sha256,created,source) VALUES('scout',?,0,'server')",
+              ("e" * 64,))
+        team = self.origin_team()
+        team["agents"][holder]["servers"] = servers
+        self.write_team(team)
+
+    def test_no_agent_moves_onto_the_server_of_an_agent_that_holds_servers_through_the_door(self):
+        """The door knows a caller by its server's address alone (door.py): an agent beside scout would call the door
+        as scout, with scout's servers. Add agent refuses such a server with door_caller, and since F1 of the owner's
+        feedback (22 November 2026) a move does too."""
+        self.door_on_box("scout", {"web-1": "fix"})
+        head = self.head()
+        status, answer = self.move("vps", server="box")
+        self.assertEqual((status, answer.get("why"), answer.get("agents")), (409, ["door_caller"], ["scout"]), answer)
+        self.assertEqual(answer["error"], "Scout holds servers through the door and runs alone on box, by which the "
+                                          "door knows it: an agent goes to another server.")     # not "a new agent"
+        self.assertEqual((self.head(), self.origin_team()["agents"]["vps"]["machine"]), (head, "vps"))
+        # and the read of where vps can move (F1 P7) does not offer box: the same check
+        box = self.targets("vps")[1]["box"]
+        self.assertEqual((box["to"], box["why"]), (False, ["door_caller"]))
+
+    def test_an_agent_that_holds_servers_through_the_door_moves_only_to_a_server_of_its_own(self):
+        """The same rule from the side of the agent that moves (grant_server's shares_server): beside scout it would be
+        the one caller of the door at box's address, and scout would call the door as it."""
+        self.door_on_box("vps", {"web-1": "fix"})
+        head = self.head()
+        status, answer = self.move("vps", server="box")
+        self.assertEqual((status, answer.get("why"), answer.get("agents")), (409, ["shares_server"], ["scout"]), answer)
+        self.assertEqual((self.head(), self.origin_team()["agents"]["vps"]["machine"]), (head, "vps"))
+        rows = self.targets("vps")[1]           # the read of where vps can move (F1 P7): the same check
+        self.assertEqual({n: (rows[n]["to"], rows[n]["why"]) for n in ("box", "spare")},
+                         {"box": (False, ["shares_server"]), "spare": (True, [])})
+        status, receipt = self.move("vps", server="spare")      # an empty server: it runs alone there
+        self.assertEqual(status, 200, receipt)
+        self.assertEqual(self.origin_team()["agents"]["vps"]["servers"], {"web-1": "fix"})
+        # A holding of the target at patch stays with the move (the agent's own server takes patch), so it still counts
+        team = self.origin_team()
+        team["agents"]["lead"]["servers"] = {"box": "patch"}
+        self.write_team(team)
+        status, answer = self.move("lead", server="box")
+        self.assertEqual((status, answer.get("why")), (409, ["shares_server"]), answer)
+        # One at read or fix ends with the move (it is the agent's own server then), so it stops nothing, and the record
+        # of the grant ends with it, as a take-back's does
+        del team["agents"]["lead"]["servers"]
+        self.write_team(team)
+        status, receipt = self.owner("/ui/servers/grant", agent="lead", server="box", level="read")
+        self.assertEqual((status, hub.resource_recorded("server:box", "lead")), (200, "read"), receipt)
+        status, receipt = self.move("lead", server="box")
+        self.assertEqual(status, 200, receipt)
+        self.assertNotIn("servers", self.origin_team()["agents"]["lead"])
+        self.assertIsNone(hub.resource_recorded("server:box", "lead"))
 
 
 class OldHelper(unittest.TestCase):

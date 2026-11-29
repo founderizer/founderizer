@@ -94,6 +94,7 @@ import argparse
 import base64
 import contextlib
 import errno
+import fcntl
 import fnmatch
 import glob
 import hashlib
@@ -234,6 +235,11 @@ FLEET_ID = re.compile(r"[0-9a-f]{16}")              # hub.fleet_id(): sixteen lo
 # The owner's app runs central-vault as root from here and from nowhere else, so it never runs a program that the
 # hub's user can change, or a path that the hub names (DevOps plan V2).
 ROOT_KIT = "/usr/local/lib/founderizer-kit"
+# one-server's own lock: two Macs that run the step at once on one hub's server (each confirmation gives root's step
+# again until the service is there) would each make a key of the service, and the hub would keep one. Root's own file
+# in /run, a folder that only root writes (as CENTRAL_LOCK and the vault's configure_lock): never /run/lock or /tmp,
+# where another user of the server could make the file first and block the step
+ONE_SERVER_LOCK = "/run/founderizer-one-server.lock"
 RELEASE_FILE = "release.json"                       # the signed manifest of the release a checkout runs (plan 0.1)
 # The gate of the remote MCP address (connected apps, `connect on|off`): its own user, which cannot read the hub's or
 # the vault's folders, its root-owned program, the folder of the hub's socket, and its service. Not a fleet-* name,
@@ -4959,6 +4965,27 @@ def cmd_connect(args):
     print(json.dumps(dict({"ok": True}, **done)), flush=True)
 
 
+@contextlib.contextmanager
+def one_run(path):
+    """One run of a step at a time on this machine: an exclusive lock of `path`, which a second run does not wait for.
+    The lock ends with the process, so a run that was killed leaves none. A symbolic link at `path` is refused
+    (O_NOFOLLOW): root opens no file that another user chose."""
+    try:
+        descriptor = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    except OSError as e:
+        raise Stop(f"the lock of this step, {path}, could not be opened as root's own file ({e.strerror}). Nothing "
+                   f"changed.") from None
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Stop("this step runs on this server already, from another Mac: try again when it has ended. Nothing "
+                       "changed.") from None
+        yield
+    finally:
+        os.close(descriptor)
+
+
 def cmd_one_server(args):
     """one-server, as root on the hub's Linux machine, from root's own clone. The owner's app runs it over its root
     connection and reads its last line on standard output, which is always one JSON object: {"ok": true, "server",
@@ -4972,7 +4999,8 @@ def cmd_one_server(args):
         if os.path.realpath(KIT) != ROOT_KIT or not root_owned(ROOT_KIT):
             raise Stop(f"this step runs only from root's own clone, {ROOT_KIT}, which kit-clone makes: never from a "
                        f"folder that the hub's user can change")
-        done = one_server(hub_user=args.hub_user)
+        with one_run(ONE_SERVER_LOCK):
+            done = one_server(hub_user=args.hub_user)
     except Stop as e:
         print(json.dumps({"ok": False, "error": str(e)}), flush=True)
         raise

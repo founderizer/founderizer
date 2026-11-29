@@ -206,8 +206,10 @@ SITES = {
     'mcp_registry_find': {'mcp_registry_away': 1, 'mcp_registry_no_list': 1},
     'message_about_held': {'about_unreadable': 1},         # phone_submit's check, before a gift too
     'message_gifts': {'hub_changed_sending': 1},           # a gift of a stale client commits nothing
-    'move_agent': {'agent_mid_turn': 1, 'agent_open_signin': 1, 'no_such_agent': 1, 'no_such_server': 1,
-                   'server_no_service': 1, 'server_silent': 1, 'team_changed': 1},
+    'move_agent': {'no_such_agent': 1, 'no_such_server': 1, 'team_changed': 1},
+    # F1 P7 of the owner's feedback (22 November 2026): the move's checks went into one function with the read of
+    # where an agent can move
+    'move_findings': {'agent_mid_turn': 1, 'agent_open_signin': 1, 'server_no_service': 1, 'server_silent': 1},
     'need_give_press': {'request_answered': 1},  # the lane "Give on a card": a Give whose agent left the fleet
     'need_teams': {'teams_off': 1, 'teams_part_missing': 1},     # a Teams part (teams-design-1, 3.8)
     'new_invite_code': {'agent_no_telegram_bot': 1, 'bot_name_unknown': 1, 'no_such_person': 1, 'person_blocked': 1,

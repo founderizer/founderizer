@@ -1407,6 +1407,13 @@ def unplaced(name, team=None):
 # The names that the hub's own user uses on the hub's server, as fleet-<name>: its git service, its chat bridge, the
 # server service of a hub server that takes agents, and the hub's checkout (hubsetup.py FLEET_OWN_NAMES has them too).
 HUB_OWN_NAMES = ("channels", "git", "pilot", "server")
+# F1 P8 of the owner's feedback of 22 November 2026 (a move onto the own server of a hub that takes no agents, with
+# the owner's confirmation, share_hub) is held: the reads of the areas "Vault, keys and access" and "Door and security"
+# of 23 November 2026 found musts that its piece fixes first (an agent there can take the hub's ports, root's step
+# makes no key swap and no outgoing gate, root's step clones from the git port). Until then no path offers or takes
+# that server as a move's target: the read gives it as hub_machine, as before P8, the move refuses share_hub, and the
+# hub lists no feature agent_move_share_hub. P8's code stays, off: its piece sets this to False.
+HUB_MOVE_HELD = True
 # The names that the fleet uses itself on a server, as fleet-<name>, so that no new agent gets one (fleet_own_name):
 # the user of the vault broker (vault), the group of the agents' users (agents), the services that `fleet.py service`
 # makes under these names and not as an agent's helper (git, channels, and watch on a Mac), the folders of the hub's
@@ -2205,6 +2212,12 @@ UI_FEATURES = ["direct_chat", "corrections", "thread_events", "task_controls", "
                "agent_move",        # DevOps plan C7, 2 November 2026: an agent moves to an empty server
                "agent_move_beside", # one OS user for each agent, 10 November 2026: a move also goes to the other
                                     # kind, and to a Linux server with agents, each as its own user (UI-API.md 1.192)
+               "agent_move_targets",    # F1 of the owner's feedback, 22 November 2026 ("The Server row becomes a
+                                        # menu"): GET /ui/team/agents/<agent>/move, where an agent can move
+               *([] if HUB_MOVE_HELD else ["agent_move_share_hub"]),
+                                        # the same feedback ("Yes, with that one confirmation"): a move onto the own
+                                        # server of a hub that takes no agents, with share_hub, writes the word too;
+                                        # held with F1 P8 (HUB_MOVE_HELD)
                "server_access",     # DevOps plan C4: Read or Fix on a server, through the door
                "servers_for_apps",  # the owner, 11 November 2026: a server for apps, the door on the hub's server,
                                     # the manager as a holder, /ui/servers "apps" (UI-API.md 1.122)
@@ -32740,10 +32753,9 @@ CLOSED_STANDING_CHARS = 4000    # the most that standing items add to a colleagu
 CONVERSATION_ID = re.compile(r"[1-9][0-9]{0,11}")
 CONVERSATION_WINDOW = re.compile(r"C-[1-9][0-9]{0,11}")     # the window of a conversation's session (fleet.py)
 CM_REF = re.compile(r"(?i)^\s*CM-?(\d+)\s*$")
-# EU AI Act article 50, and the owner's own rule: a person learns at the first message that they write to an AI agent
-# and that the owner reads it.
-CONVERSATION_NOTICE = ("You are talking to {agent}, an AI assistant. It is not a person, and the owner of this fleet "
-                       "can read this conversation.")
+# EU AI Act article 50: a person learns at the first message that they write to an AI agent. The owner's order of 28
+# November 2026: this one line, and no other warning.
+CONVERSATION_NOTICE = "You are talking to {agent}, an AI assistant."
 
 
 def cm_ref(n):
@@ -73340,13 +73352,14 @@ def manager_beside_ok(team, server):
     return len(here) > 1 and any(((team.get("agents") or {}).get(n) or {}).get("role") == "manager" for n in here)
 
 
-def move_refusal(team, agent, a, server):
+def move_refusal(team, agent, a, server, read=True):
     """Why `agent` (its entry `a`) may not move to `server`, in one sentence, or None (one OS user for each agent). A
     move between kinds is allowed: what decides is what runs on the target. A Mac target takes it only when empty; a
     Linux target beside other agents needs what Add agent there needs (an agent key from the install, a vault for
     both, nobody that can become it); an agent with a Mac's screen stays on a Mac (one with the Browser box gets a browser
     of its own on a Linux server with a place for it, browser_move_refusal); and on Linux its own user, fleet-<name> or
-    the one it kept, must be a user name that Linux takes."""
+    the one it kept, must be a user name that Linux takes. `read` False: the server's service has sent no reading yet
+    (the hub's own server before root's step there), so its features say nothing, and that check waits for them."""
     here = [n for n in server_agents(server, team) if n != agent]
     refused = placement_refusal(team, server, agent, here)
     if refused:
@@ -73359,7 +73372,7 @@ def move_refusal(team, agent, a, server):
     if not AGENT_OS_USER.fullmatch(a.get("user") or f"fleet-{agent}"):
         return (f"{shown_role(agent)}'s name is too long for a user account of its own on {server}: give it a name of "
                 f"at most 26 characters first.")
-    if here and INSTALL_KEY not in server_features(server):
+    if here and read and INSTALL_KEY not in server_features(server):
         return f"{server} runs an older Founderizer that cannot take a second agent: update Founderizer there first."
     if here and not_shareable(team, here):
         return (f"{', '.join(shown_role(n) for n in not_shareable(team, here))} on {server} cannot share it yet: an "
@@ -73710,6 +73723,8 @@ def os_user_targets(group):
     for name, server in sorted((TEAM.get("servers") or {}).items()):
         if name == group.get("machine") or (name == hub_machine and not hub_shared(TEAM)):
             continue                # the own server of a hub that takes agents (hub_shared) takes them as any other
+        if name == hub_machine and not q1("SELECT 1 FROM server_keys WHERE server=?", (name,)):
+            continue                # once it has its service: before it, only the Mac's root step makes it (F1 P8)
         here = server_agents(name)
         if manager_alone_on(TEAM, name):
             continue                # the manager runs alone on its server: a move there is refused (placement_refusal)
@@ -77663,7 +77678,9 @@ def set_shape(body):
       calls from it), the hub runs on a Mac, an agent on the hub's server has a name that the fleet uses itself
       there, an agent holds Fix on the hub's server, or an agent of the hub's server holds servers through the door.
       A server that has agents already gets its vault broker after their first sessions, so its first key is the
-      one that its helpers report then (VAULT.md, limit 21).
+      one that its helpers report then (VAULT.md, limit 21). The step is the owner's own press in the app on a
+      computer that runs commands (`pressed`, Handler.owner_press; the Door area's M3 of 23 November 2026): from
+      any other hand it is refused with nothing written, as the word is lasting and the Mac runs root's step.
     - **two** or **each**, on a hub whose own server takes agents: the way back. When no agent runs there, the word
       goes, so that no new agent comes onto the hub's server and a door can run there again. While an agent runs
       there, the word stays and the answer says so: the same command again takes it away after the agents left. The
@@ -77679,32 +77696,13 @@ def set_shape(body):
     machine, shared = conf["machine"], hub_shared(team)
     here = server_agents(machine, team)
     if step == "one" and not shared:
-        if HUB_KIND != "linux":
-            raise refusal_why("This hub runs on a Mac, and a Mac's agents share one user: its own server takes no "
-                              "agent.", ["hub_on_mac"])
-        if (team.get("door") or {}).get("address") == team["addresses"][machine]:
-            raise refusal_why("The door runs on the hub's server, and the hub knows the door by that address: an agent "
-                              "there would be the door to the hub. A fleet on one server has no door.", ["door_at_hub"])
-        named = [n for n in here if fleet_own_name(n)]         # the hub's own names, and the vault's and the group's
-        if named:
-            raise refusal_why(f"Founderizer uses the name {named[0]} itself on the hub's server. Rename "
-                              f"{shown_role(named[0])} first.", ["hub_own_name"], agents=named)
-        # A server takes a second agent only where no agent has root through the door, and where no agent of it holds
-        # servers through the door (add_server_agent): the step is refused here, and not one press later.
-        holders = fix_holders(team, machine)
-        if holders:
-            raise refusal_why(f"{', '.join(shown_role(n) for n in holders)} holds Fix on the hub's server through the "
-                              f"door: an agent goes to a server where no other agent has root.", ["fix_holder"],
-                              agents=holders)
-        callers = door_callers_at(team, machine)
-        if callers:
-            raise refusal_why(f"{', '.join(shown_role(n) for n in callers)} holds servers through the door and runs "
-                              f"alone on its server, by which the door knows it: the hub's server would take no "
-                              f"second agent.", ["door_caller"], agents=callers)
-        import pwd                      # the user that the hub runs as: its server service runs as that user too
-        team["hub"] = dict(conf, shared=True)
-        team.setdefault("servers", {}).setdefault(machine, {"kind": "linux",
-                                                            "user": pwd.getpwuid(os.getuid()).pw_name})
+        if body.get("pressed") is not True:     # an AI session, the owner's tools, a program, a phone, a PC
+            raise Refusal(409, "Only the owner chooses one server for the fleet, in Founderizer on the Mac: that app "
+                               "runs the step on the hub's server.")
+        refused = hub_share_refusal(team)
+        if refused:
+            raise refused
+        share_hub_word(team)
     elif step != "one" and shared and not here:
         team["hub"] = {k: v for k, v in conf.items() if k != "shared"}
     team["shape"] = {"step": step}
@@ -77724,6 +77722,60 @@ def set_shape(body):
     return {"step": step, "hub_shared": hub_shared(team),
             "root_step": hub_shared(team) and not q1("SELECT 1 FROM server_keys WHERE server=?", (machine,)),
             "revision": commit, "sha256": digest}
+
+
+def hub_share_refusal(team, mover=None):
+    """Why the own server of this hub may not take agents, as a Refusal with its code in `why`, or None: the checks of
+    the step one of set_shape, in their order. `mover`: the agent of a move onto that server, whose own Fix there the
+    move ends (move_agent), so it counts as no Fix holder. A move onto that server with the owner's confirmation (move_agent's
+    share_hub, F1 of the owner's feedback, 22 November 2026) runs the same checks, before it writes anything: the
+    door runs at the hub's address (validate_door: the hub knows the door by its address, and each agent there calls
+    from it), the hub runs on a Mac, an agent on the hub's server has a name that the fleet uses itself there, an agent
+    holds Fix on the hub's server, or an agent of the hub's server holds servers through the door. The check of a
+    manager that runs as the hub's own user (manager_hub_user) is P8's, and off while P8 is held (HUB_MOVE_HELD): the
+    step one is then as before P8."""
+    machine = team["hub"]["machine"]
+    here = server_agents(machine, team)
+    if HUB_KIND != "linux":
+        return refusal_why("This hub runs on a Mac, and a Mac's agents share one user: its own server takes no agent.",
+                           ["hub_on_mac"])
+    if not HUB_MOVE_HELD and hub_manager_refusal(team):
+        # a fleet from before the per-agent move: the server service there would run as the manager's own user, and
+        # its first reading would make the server take no second agent for good (os_user_sweep, placement_refusal),
+        # while the word could not go back with the manager there (set_shape)
+        return hub_manager_refusal(team)
+    if (team.get("door") or {}).get("address") == team["addresses"][machine]:
+        return refusal_why("The door runs on the hub's server, and the hub knows the door by that address: an agent "
+                           "there would be the door to the hub. A fleet on one server has no door.", ["door_at_hub"])
+    named = [n for n in here if fleet_own_name(n)]         # the hub's own names, and the vault's and the group's
+    if named:
+        return refusal_why(f"Founderizer uses the name {named[0]} itself on the hub's server. Rename "
+                           f"{shown_role(named[0])} first.", ["hub_own_name"], agents=named)
+    # A server takes a second agent only where no agent has root through the door, and where no agent of it holds
+    # servers through the door (add_server_agent): the step is refused here, and not one press later.
+    holders = [n for n in fix_holders(team, machine) if n != mover]
+    if holders:
+        return refusal_why(f"{', '.join(shown_role(n) for n in holders)} holds Fix on the hub's server through the "
+                           f"door: an agent goes to a server where no other agent has root.", ["fix_holder"],
+                           agents=holders)
+    callers = door_callers_at(team, machine)
+    if callers:
+        return refusal_why(f"{', '.join(shown_role(n) for n in callers)} holds servers through the door and runs "
+                           f"alone on its server, by which the door knows it: the hub's server would take no "
+                           f"second agent.", ["door_caller"], agents=callers)
+    return None
+
+
+def share_hub_word(team):
+    """The word of a hub whose own server takes agents, into this team.json: `"hub": {"shared": true}` and that
+    server's entry in "servers", as the installer writes them at a first install with FLEET_HUB_SERVER=shared
+    (hubsetup.template). An entry that the server has already (the word was given before and taken away) stays. The
+    fleet's `shape` stays as it is: set_shape writes its own step beside it."""
+    import pwd                      # the user that the hub runs as: its server service runs as that user too
+    conf = team["hub"]
+    team["hub"] = dict(conf, shared=True)
+    team.setdefault("servers", {}).setdefault(conf["machine"], {"kind": "linux",
+                                                                "user": pwd.getpwuid(os.getuid()).pw_name})
 
 
 def job_busy(server, last):
@@ -78683,6 +78735,140 @@ def moved_away(who, src):
     return bool(old) and old != agents()[who].get("machine") and address_of_machine(old) == src
 
 
+def where_from(a, placing):
+    """The machine that an agent leaves at a move: none for an agent with no server yet."""
+    return None if placing else a.get("machine")
+
+
+def hub_manager_refusal(team):
+    """The refusal of a second agent on the hub's own server while the manager runs there as the hub's own user (a
+    fleet from before the per-agent move; manager_hub_user), or while the hub has no reading yet of the user that the
+    manager runs as there, which can be that one; else None. A server service there would run as the hub's user, and
+    its first reading would make that server take no second agent for good, while the word could not go back with the
+    manager there (set_shape)."""
+    mgr = manager_name()
+    a = (team.get("agents") or {}).get(mgr) or {}
+    if a.get("placed") is False or a.get("machine") != (team.get("hub") or {}).get("machine"):
+        return None
+    if manager_hub_user(team):
+        return refusal_why(f"{shown_role(mgr)} runs as the hub's own user on the hub's server: that server takes no "
+                           f"second agent until {shown_role(mgr)} moves to a server of its own.", ["manager_hub_user"])
+    uid = (row_data("machine_status", "agent", mgr).get("access") or {}).get("uid")
+    if not isinstance(uid, int) or isinstance(uid, bool):
+        return refusal_why(f"{shown_role(mgr)} runs on the hub's server, and the hub has no reading yet of the user "
+                           f"that it runs as there: that server takes no second agent until the hub has that reading.",
+                           ["manager_hub_user"])
+    return None
+
+
+def hub_takes_none(team, agent, a, server, placing):
+    """True for a move of `agent` (its entry `a`) onto the own server of a hub that takes no agents: the hub's server
+    of every fleet that was not set up as one server (hub_shared). Its manager, which may run there, is on it already."""
+    return server == (team.get("hub") or {}).get("machine") and not hub_shared(team) and \
+        (placing or a.get("machine") != server)
+
+
+def move_findings(team, agent, a, server, placing, t0):
+    """**The checks of a move of `agent` (its entry `a`) onto `server`**, with no write, in the order in which
+    move_agent answers them: one finding (code, wait, refusal) for each check that fails. `code` names the case, with
+    the code that GET /ui/servers gives the same case where it has one. `wait` is the event that ends the case by
+    itself, which a move that waits (F1 P3 of the owner's feedback) waits for: "service" (the own server of a hub that
+    takes agents has no server service yet; P8's, never while P8 is held), "job" (an open job on the target or on the
+    agent's own server), "reading" (no reading of the target in the last 10 minutes), "turn" (a turn of the agent
+    runs) and "signin" (an open sign-in of the agent, which such a move ends); None for a refusal that stays.
+    move_agent answers the first finding, and the read of where an agent can move (move_targets) takes them all: one
+    function for both, so that the read offers no server that the move refuses for a reason that stays."""
+    hub_machine = (team.get("hub") or {}).get("machine")
+    if hub_takes_none(team, agent, a, server, placing):
+        # before the check of its server service, which such a hub's server does not have (its address cannot join
+        # with a join code): the true reason, with the code that GET /ui/servers gives that server
+        yield "hub_machine", None, refusal_why("No agent runs on the hub's server.", ["hub_machine"])
+        if HUB_MOVE_HELD:       # F1 P8 held: that reason alone, as before P8, in the read too (move_targets)
+            return
+    serviced = bool(q1("SELECT 1 FROM server_keys WHERE server=?", (server,)))
+    reading = server_reading(server, []) if serviced else None
+    # The hub's own server gets its server service from root's step there, every other server at its join. Until the
+    # hub's own one has it and its first reading came, what only that reading says (its features: for a second agent,
+    # for an account with a key or a model server) waits for it, and the move again after that reading checks it. In
+    # the seconds between root's step and the first reading it said "an older Founderizer" (the readers of round 2).
+    early = server == hub_machine and (not serviced or reading is None)
+    if server == hub_machine and where_from(a, placing) == server and not serviced:
+        # an agent that runs on the hub's own server already (its manager): the true answer comes before the service's
+        yield "runs_here", None, Refusal(409, f"{shown_role(agent)} runs on {server} already.")
+    # The word is there (else hub_machine above): root's step makes the service. While P8 is held only the slider's
+    # Continue runs that step, so the server is one with no service, as before P8, and nothing waits for it.
+    if not serviced and server == hub_machine and not HUB_MOVE_HELD:
+        yield "no_service", "service", refusal_why(f"{server} is the hub's own server, and its server service is not "
+                                                   f"made yet: Founderizer on the Mac makes it at the move from the "
+                                                   f"agent's Runs on.", ["no_service"])
+    elif not serviced:
+        yield "no_service", None, Refusal(409, code="server_no_service", names={"server": server})
+    elif early:                 # its new service has sent no first reading yet: that is the reason, and it passes
+        yield "no_reading", "reading", Refusal(409, code="server_silent", names={"server": server})
+    if not HUB_MOVE_HELD and early and where_from(a, placing) != server and hub_manager_refusal(team):
+        # a hub that took the word before this check (an older release, the slider): no step there, and no move
+        yield "manager_hub_user", None, hub_manager_refusal(team)
+    if lifecycle.model_account(team, a) and account_placement_refusal(team, a["account"], server):   # AI providers
+        refused = account_placement_refusal(team, a["account"], server)
+        yield "account", "service" if not HUB_MOVE_HELD and early and refused.extra.get("code") == "older" else \
+            None, refused
+    expire_server_jobs(t0)
+    last = q1("SELECT * FROM server_jobs WHERE server=? ORDER BY id DESC LIMIT 1", (server,))
+    if last and last["state"] in JOB_OPEN:
+        yield "busy", "job", job_busy(server, last)
+    where = None if placing else a.get("machine")       # the machine it leaves: none for an agent with no server
+    # Nor while its own server works on a job: an install there would still give it that server's key (install_key).
+    here = q1("SELECT * FROM server_jobs WHERE server=? ORDER BY id DESC LIMIT 1", (where,)) if where else None
+    if where != server and here and here["state"] in JOB_OPEN:
+        yield "busy", "job", job_busy(where, here)
+    # The door knows a caller by its server's address alone (door_callers_at), as Add agent and a grant know too: so
+    # no agent moves onto the server of an agent that holds servers through the door, and an agent that still holds
+    # servers after the move (a holding of the target at read or fix goes with it, in move_agent) goes to no server
+    # that has another agent, and not to the hub's own server, whose address the door takes from no caller. F1 of the
+    # owner's feedback, 22 November 2026: before it, a move passed all three.
+    callers = [n for n in door_callers_at(team, server) if n != agent]
+    mates = [n for n in server_agents(server, team) if n != agent]
+    held = [h for h, v in (a.get("servers") or {}).items() if h != server or v == "patch"]
+    # the hub's own server runs no agent's browser (browser_box_refusal), with a service there or not: no wait
+    browser = "browser" in (a.get("can") or []) and where != server and browser_move_refusal(team, agent, server)
+    if where == server:
+        if not last or last["kind"] != "install" or last["agent"] != agent or last["state"] != "failed":
+            yield "runs_here", None, Refusal(409, f"{shown_role(agent)} runs on {server} already.")
+    elif move_refusal(team, agent, a, server, read=not early):          # one OS user for each agent
+        yield "one_per_mac" if mates and server_kind_of(team, server) == "mac" else "one_os_user", None, \
+            Refusal(409, move_refusal(team, agent, a, server, read=not early))
+    elif browser:                                       # build plan 04, S3
+        yield "browser", None, browser
+    elif [n for n in fix_holders(team, server) if n != agent]:
+        yield "fix_holder", None, Refusal(409, f"{', '.join(n for n in fix_holders(team, server) if n != agent)} "
+                                               f"holds Fix on {server}: an agent goes to a server where no other "
+                                               f"agent has root.")
+    elif callers:           # new_agent_refusal's code, and its words in the form of a move
+        yield "door_caller", None, refusal_why(f"{', '.join(shown_role(n) for n in callers)} holds servers through the "
+                                               f"door and runs alone on {server}, by which the door knows it: an "
+                                               f"agent goes to another server.", ["door_caller"], agents=callers)
+    elif held and mates:    # grant_server's rule and code, for the server that the agent goes to
+        yield "shares_server", None, refusal_why(f"{server} runs {', '.join(shown_role(n) for n in mates)}, and "
+                                                 f"{shown_role(agent)} holds servers through the door: the door knows "
+                                                 f"a caller by its server's address, so an agent that holds servers "
+                                                 f"through the door runs alone on its server.", ["shares_server"],
+                                                 agents=mates)
+    elif held and server == hub_machine and hub_shared(team):      # the door takes no caller at the hub's address
+        yield "shares_server", None, hub_address_refusal(agent, moves=True)
+    if server == hub_machine and hub_shared(team) and agent in HUB_OWN_NAMES and where != server:
+        # validate_team's rule (the server service there runs as the hub's user, whose services have these names): said
+        # here, so that the read offers no such move and the confirmation writes no word for it
+        yield "hub_own_name", None, refusal_why(f"The hub uses the name {agent} itself on its own server. Choose "
+                                                f"another name.", ["hub_own_name"])
+    if serviced and not early and (reading is None or reading["stale"]):   # a server with no service sends none
+        yield "no_reading" if reading is None else "offline", "reading", \
+            Refusal(409, code="server_silent", names={"server": server})
+    if running_turns(owner=agent, t0=t0):
+        yield "turn", "turn", Refusal(409, code="agent_mid_turn", names={"agent": shown_role(agent)})
+    if open_login(agent):
+        yield "signin", "signin", Refusal(409, code="agent_open_signin", names={"agent": shown_role(agent)})
+
+
 def move_agent(agent, body, by="owner"):
     """POST /ui/team/agents/<agent>/move, and the manager's move_agent tool (by: the manager): the agent on a server
     that runs a server service and sent a reading in the last ten minutes, with one OS user for each agent: a Mac
@@ -78694,7 +78880,17 @@ def move_agent(agent, body, by="owner"):
     It is also how a new fleet's manager gets its first server (owner feature manager_server): an agent with no server
     yet (unplaced) left no machine, so nothing of the move's old side applies to it, any kind of server takes it, and
     `runtime` gives it the provider that the owner chose on its setup page, in the same commit, because nothing ever
-    ran on the one that its entry named. Every other agent keeps its runtime: a switch is a command of its own."""
+    ran on the one that its entry named. Every other agent keeps its runtime: a switch is a command of its own.
+
+    `share_hub` (the owner's route alone; F1 of the owner's feedback, 22 November 2026, his "Yes, with that one
+    confirmation"): his confirmation that the own server of a hub that takes no agents takes them from now on, for a
+    move onto that server. The hub runs the checks of set_shape's step one (hub_share_refusal) and every check of the
+    move that is no wait (move_findings), before it writes anything. When that server has its server service, the
+    word and the move go in one commit. Else the word goes alone, and the answer says root_step: this Mac's root step
+    on the hub's server makes the service (hubsetup.py one-server, as set_shape's step one), and the same move again
+    after the service's first reading runs it. Without the field, such a server answers "No agent runs on the hub's
+    server." as before. On a hub that takes agents the field changes nothing. Held with P8 (HUB_MOVE_HELD): until its
+    piece the field confirms nothing, and the route answers 400 to it."""
     server, t0 = body["server"], now()
     rev = kit_revision(fresh=True)
     team, current, _ = team_view(rev)
@@ -78704,6 +78900,7 @@ def move_agent(agent, body, by="owner"):
     if a is None:
         raise Refusal(404, code="no_such_agent")
     placing = unplaced(agent, team)
+    before = json.loads(json.dumps(team))       # team.json as it is: the word alone goes into it (share_hub)
     if a.get("machine") != server and "browser" in (a.get("can") or []) and kv_get(BROWSER_DEFAULT + agent):
         # build plan 04 (D1, S3b): a browser that the Linux default gave goes with the move, which keeps its mark, and
         # the default gives it again on a server with room: a default browser never blocks a move that he did not block
@@ -78713,43 +78910,52 @@ def move_agent(agent, body, by="owner"):
         raise Refusal(409, f"A move keeps {shown_role(agent)}'s AI provider. Switch it with a command of its own.")
     if server not in server_names(team):
         raise Refusal(404, code="no_such_server")
-    if not q1("SELECT 1 FROM server_keys WHERE server=?", (server,)):
-        raise Refusal(409, code="server_no_service", names={"server": server})
-    if lifecycle.model_account(team, a) and account_placement_refusal(team, a["account"], server):   # AI providers
-        raise account_placement_refusal(team, a["account"], server)
-    expire_server_jobs(t0)
-    last = q1("SELECT * FROM server_jobs WHERE server=? ORDER BY id DESC LIMIT 1", (server,))
-    if last and last["state"] in JOB_OPEN:
-        raise job_busy(server, last)
+    # The owner's confirmation for the hub's own server: it writes the word where the hub takes no agents yet, and it
+    # gives the word's answer again where the hub shares and its server has no service yet (root's step stopped after
+    # the word went), so that the app runs that step again and never meets "did not join with a join code".
+    # While P8 is held (HUB_MOVE_HELD) the field confirms nothing, from any caller: the route refuses it, and here the
+    # move's checks answer, so such a server gives "No agent runs on the hub's server." (move_findings).
+    if not HUB_MOVE_HELD and body.get("share_hub") is True and not (by == "owner" and body.get("pressed") is True):
+        raise Refusal(409, "The move onto the hub's own server is confirmed in Founderizer on the Mac, which runs its "
+                           "step there.")
+    confirmed = not HUB_MOVE_HELD and by == "owner" and body.get("share_hub") is True and \
+        server == (team.get("hub") or {}).get("machine") and (placing or a.get("machine") != server)
+    sharing = confirmed and not hub_shared(team)
+    serviced = bool(q1("SELECT 1 FROM server_keys WHERE server=?", (server,)))
+    if sharing or (confirmed and not serviced):
+        refused = hub_share_refusal(team, agent)
+        if refused:
+            raise refused
+    if sharing:
+        share_hub_word(team)                    # in this command's team.json: its commit writes it
+    for _code, wait, refused in move_findings(team, agent, a, server, placing, t0):
+        if confirmed and not serviced and wait == "service":    # no move now: only the word goes, below. A turn, a
+            continue                                            # job or a sign-in is a refusal before the word (no P3)
+        raise refused
+    if confirmed and not serviced and not sharing:  # the word is there already: its answer again, and no commit
+        return {"agent": agent, "server": server, "was": None if placing else a.get("machine"), "runtime": runtime,
+                "hub_shared": True, "root_step": True, "revision": rev, "sha256": current}
+    if sharing and not serviced:
+        share_hub_word(before)
+        try:
+            validate_team(before)
+        except ValueError as e:
+            raise Refusal(400, str(e), extra=getattr(e, "extra", None)) from None
+        data = (json.dumps(before, indent=2) + "\n").encode()
+        commit = commit_kit_file("team.json", data, f"Owner let the hub's own server take agents, to move agent "
+                                                    f"{agent} there")
+        apply_team(before)
+        log("owner", f"let the hub's own server take agents, to move agent {agent} there, in {commit[:12]}: the "
+                     f"server service there is still to make")
+        return {"agent": agent, "server": server, "was": None if placing else a.get("machine"), "runtime": runtime,
+                "hub_shared": True, "root_step": True, "revision": commit, "sha256": hashlib.sha256(data).hexdigest()}
     where = None if placing else a.get("machine")       # the machine it leaves: none for an agent with no server
-    # Nor while its own server works on a job: an install there would still give it that server's key (install_key).
-    here = q1("SELECT * FROM server_jobs WHERE server=? ORDER BY id DESC LIMIT 1", (where,)) if where else None
-    if where != server and here and here["state"] in JOB_OPEN:
-        raise job_busy(where, here)
-    if where == server:
-        if not last or last["kind"] != "install" or last["agent"] != agent or last["state"] != "failed":
-            raise Refusal(409, f"{shown_role(agent)} runs on {server} already.")
-    elif server == (team.get("hub") or {}).get("machine") and not hub_shared(team):
-        raise Refusal(409, "No agent runs on the hub's server.")
-    elif move_refusal(team, agent, a, server):           # one OS user for each agent
-        raise Refusal(409, move_refusal(team, agent, a, server))
-    elif "browser" in (a.get("can") or []) and browser_move_refusal(team, agent, server):     # build plan 04, S3
-        raise browser_move_refusal(team, agent, server)
-    elif [n for n in fix_holders(team, server) if n != agent]:
-        raise Refusal(409, f"{', '.join(n for n in fix_holders(team, server) if n != agent)} holds Fix on {server}: "
-                           f"an agent goes to a server where no other agent has root.")
-    reading = server_reading(server, [])
-    if reading is None or reading["stale"]:
-        raise Refusal(409, code="server_silent", names={"server": server})
     old = where
-    if running_turns(owner=agent, t0=t0):
-        raise Refusal(409, code="agent_mid_turn", names={"agent": shown_role(agent)})
-    if open_login(agent):
-        raise Refusal(409, code="agent_open_signin", names={"agent": shown_role(agent)})
-    commit, digest = rev, current
+    commit, digest, unheld = rev, current, False
     if old != server:
         a["machine"] = server
         if (a.get("servers") or {}).get(server, "patch") != "patch":    # its own server now: no Read or Fix there
+            unheld = True                   # and its record says so, as a take-back does (resource_record)
             a["servers"] = {h: v for h, v in a["servers"].items() if h != server}
             if not a["servers"]:
                 del a["servers"]
@@ -78772,8 +78978,10 @@ def move_agent(agent, body, by="owner"):
             raise Refusal(400, str(e), extra=getattr(e, "extra", None)) from None
         data = (json.dumps(team, indent=2) + "\n").encode()
         actor = "Owner" if by == "owner" else agent_name(by)
-        commit = commit_kit_file("team.json", data, f"Owner gave agent {agent} its server {server}, with {runtime}"
-                                 if placing else f"{actor} moved agent {agent} from {old} to server {server}")
+        commit = commit_kit_file("team.json", data, (f"Owner gave agent {agent} its server {server}, with {runtime}"
+                                                     if placing else f"{actor} moved agent {agent} from {old} to server "
+                                                                     f"{server}")
+                                 + ("; the hub's own server takes agents now" if sharing else ""))
         digest = hashlib.sha256(data).hexdigest()
     linux = server_kind_of(team, server) == "linux"     # read before the transaction: server_reading's q1 commits
     with transaction():
@@ -78790,6 +78998,8 @@ def move_agent(agent, body, by="owner"):
             if not linux:                       # only the Mac's own default applies there
                 DB.execute("DELETE FROM kv WHERE k=?", (BROWSER_DEFAULT + agent,))
             os_user_drop(agent, old, left)  # it leaves any group of the old machine that readings made (os_user_kept)
+            if unheld:
+                resource_record(f"server:{server}", agent, None, by, commit, t0)
         if old not in (None, server):       # an agent with no server left no machine whose calls get `moved`
             DB.execute("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
                        (MOVED + agent, old))
@@ -78808,14 +79018,85 @@ def move_agent(agent, body, by="owner"):
                                                          f"Its tasks, memory and duties stay with it. Its session "
                                                          f"there starts when {server} has installed it and it is "
                                                          f"signed in."), None)], t0)
-        log_row(by, f"gave agent {agent} its server {server} with {a['runtime']} in {commit[:12]}: job {job}"
-                if placing else f"moved agent {agent} from {old} to server {server} in {commit[:12]}: job {job}"
-                if old != server else f"asked server {server} again to install {agent}: job {job}")
+        log_row(by, (f"gave agent {agent} its server {server} with {a['runtime']} in {commit[:12]}: job {job}"
+                     if placing else f"moved agent {agent} from {old} to server {server} in {commit[:12]}: job {job}"
+                     if old != server else f"asked server {server} again to install {agent}: job {job}")
+                + ("; the hub's own server takes agents now" if sharing else ""))
     if old != server:
         apply_team(team)
         move_account_check(agent, server)   # the AI providers build, D21 and D25: its account's check ran there
     return {"agent": agent, "server": server, "was": old, "runtime": a["runtime"], "job": job, "revision": commit,
-            "sha256": digest}
+            "sha256": digest, **({"hub_shared": True} if sharing else {})}
+
+
+def move_stays(team, agent, a):
+    """**Why the Server menu offers no move of this agent yet**, as codes (F1 of the owner's feedback, the validator's
+    M4 of 23 November 2026): a move drops what only a later piece carries to the new server (F1 P5, held for F17), so
+    one press must not drop it with no word. `logins`: the owner signed a grant of one of its secrets for the server
+    where it runs, which reaches no other server (a secret of the grantable pool reaches each one); while the hub
+    cannot read the central vault's record, each agent with a secret. `manager_vault`: the Fleet Manager with a vault,
+    which a move sets to none and no sweep gives back to a manager. The move itself still takes such an agent from
+    the owner's other routes."""
+    stays = []
+    refs = [ref.lower() for ref in secret_grants(agent, team)]
+    if refs:
+        status = CENTRAL.get("status")          # a read of one value: no lock, as LOCK is held here
+        granted, pooled = central_signatures(status) if status is not None else (None, set())
+        if granted is None or any((ref, a.get("machine")) in granted and ref not in pooled for ref in refs):
+            stays.append("logins")
+    if a.get("role") == "manager" and a.get("vault", "none") != "none":
+        stays.append("manager_vault")
+    return stays
+
+
+def move_targets(agent):
+    """GET /ui/team/agents/<agent>/move (owner feature agent_move_targets; F1 of the owner's feedback, piece P7, 22
+    November 2026): each server of the fleet, and whether this agent can go there (`to`), by move_findings, the checks
+    of move_agent with no write. The menu of the Server row of the agent's Runs on lists the servers with `to` true.
+
+    - `why`: the codes of the refusals that stay. A server with no fresh reading is no place to go either (no_reading
+      or offline, as GET /ui/servers names them): the menu of the owner's approved picture shows no silent server.
+    - `waits`: what a move there waits for before it can run ("service", P8's, "job", "turn", "signin"); the server
+      stays a place to go. An open sign-in is one until F1 P3, whose move ends it: today a move refuses it.
+    - `share_hub`: the own server of a hub that takes no agents, where the step one of set_shape could go now
+      (hub_share_refusal) and the move's checks pass with the word: a move there needs the owner's confirmation, the
+      move's share_hub. Where the step could not go, its codes are the row's `why`. While P8 is held (HUB_MOVE_HELD)
+      it is false on each row, and such a server's `why` is hub_machine alone, as before P8.
+    - The agent's own server is no place to go (runs_here), unless its install there failed: the same command gives
+      it again.
+    - `stays`: why the menu offers no move of this agent yet (move_stays); empty when it offers them.
+
+    A read changes nothing but the jobs that it finds ended (expire_server_jobs, as GET /ui/servers does)."""
+    t0, team = now(), json.loads(json.dumps(TEAM))
+    a = (team.get("agents") or {}).get(agent)
+    if a is None:
+        raise Refusal(404, code="no_such_agent")
+    placing, hub_machine = unplaced(agent, team), (team.get("hub") or {}).get("machine")
+    default_browser = bool(kv_get(BROWSER_DEFAULT + agent))
+    rows = []
+    for name in server_names(team):
+        view = json.loads(json.dumps(team))
+        mover = view["agents"][agent]
+        if mover.get("machine") != name and "browser" in (mover.get("can") or []) and default_browser:
+            mover["can"] = [c for c in mover["can"] if c != "browser"]      # as move_agent does
+        # while P8 is held the own server of a hub that takes no agents is hub_machine alone (move_findings)
+        share, why, waits = hub_takes_none(view, agent, mover, name, placing) and not HUB_MOVE_HELD, [], []
+        if share:
+            refused = hub_share_refusal(view, agent)
+            if refused:
+                why = list(refused.extra["why"])
+            else:
+                share_hub_word(view)
+        for code, wait, _refused in ([] if why else move_findings(view, agent, mover, name, placing, t0)):
+            if wait in (None, "reading"):
+                why += [code] if code not in why else []
+            else:
+                waits += [wait] if wait not in waits else []
+        rows.append({"name": name, "kind": server_kind_of(team, name), "hub": name == hub_machine,
+                     "agents": len(server_agents(name, team)), "to": not why, "why": why, "waits": waits,
+                     "share_hub": share and not why})
+    return {"agent": agent, "server": None if placing else a.get("machine"), "servers": rows,
+            "stays": move_stays(team, agent, a)}
 
 
 # ---- an agent leaves the fleet (owner feature agent_remove)
@@ -82844,6 +83125,16 @@ def door_callers_at(team, server):
     return [n for n, a in (team.get("agents") or {}).items() if a.get("machine") == server and a.get("servers")]
 
 
+def hub_address_refusal(agent, moves=False):
+    """The refusal for an agent that holds servers through the door on the hub's own server, of a hub whose server
+    takes agents (hub_shared): the door counts the hub's address as the hub's own (door.validate_access), so it takes
+    no caller there, and the owner's Mac gives such an agent nothing (DoorAccess). As fleet_holder_refusal says for the
+    fleet's own servers. Its code is shares_server, grant_server's: the agent would share its address, with the hub."""
+    where = "holds servers through the door" if moves else "runs on the hub's server"
+    return refusal_why(f"{shown_role(agent)} {where}, and the door takes no caller at the hub's own address: an agent "
+                       f"that holds servers through the door runs alone on a server of its own.", ["shares_server"])
+
+
 def server_mode(team, server):
     """rule-only on a machine of the fleet (the hub's server among them), fix elsewhere: code decides it, so it needs
     no control. A CI host that two businesses share is rule-only too, which the app's access file says."""
@@ -82878,6 +83169,8 @@ def grant_server(body):
                           f"{', '.join(shown_role(n) for n in mates)}: the door knows a caller by its server's "
                           f"address, so an agent that holds servers through the door runs alone on its server.",
                           ["shares_server"], agents=mates)
+    if level and a.get("machine") == (TEAM.get("hub") or {}).get("machine") and hub_shared(TEAM):
+        raise hub_address_refusal(agent)        # alone there too (F1 of the owner's feedback, 22 November 2026)
     rid = f"server:{server}"
     phrase = resource_phrase("server", server)
     result = grant_resource("owner", rid, agent, level, phrase)
@@ -94974,7 +95267,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def ui_servers_shape(self):
         """POST /ui/servers/shape (owner features fleet_shape and hub_shared_later): the step of the slider that the
-        owner chose for a fleet that runs."""
+        owner chose for a fleet that runs. `pressed`: the owner's own press in the app (owner_press), which the step one
+        of a hub that takes no agents needs (set_shape)."""
+        pressed = self.owner_press()
+
         def read(data):
             extra = sorted(set(data) - {"request_id", "db", "base_sha256", "step"})
             if extra:
@@ -94984,7 +95280,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("base_sha256 must be the SHA-256 of team.json")
             if step not in SHAPE_STEPS:
                 raise ValueError("step must be one, two or each")
-            return {"base_sha256": base, "step": step}
+            return {"base_sha256": base, "step": step, "pressed": pressed}
         return self.ui_command("servers/shape", read, set_shape, kit=True)
 
     def ui_servers_made(self):
@@ -99651,6 +99947,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.ui_servers(query)
         if parts == ["ui", "servers", "made"]:       # feature server_made (F17's SP1)
             return self.ui_servers_made_read(query)
+        if len(parts) == 5 and parts[:3] == ["ui", "team", "agents"] and parts[4] == "move" and AGENT_NAME.fullmatch(parts[3]):
+            return self.ui_agent_move_targets(parts[3], query)      # F1 P7 of the owner's feedback
         if parts == ["join"]:
             return self.join_script()
         if len(parts) >= 2 and parts[0] == "code":         # owner feature code_over_hub_port
@@ -101668,13 +101966,35 @@ class Handler(BaseHTTPRequestHandler):
             return {"agent": agent, "base_sha256": base, "name": name, "spelling": spelling_read(data, name)}
         return self.ui_command(f"team/agents/{agent}/rename", read, lambda body: rename_agent(agent, body), kit=True)
 
+    def owner_press(self):
+        """True for the owner's own press in the app on a computer that runs commands, as a Run card's press (Fable's
+        check of 20 November 2026): the hand `app` (request_hand), from no enrolled device, and an owner's computer
+        with `run`. Never an AI session (also one with the app's label), the owner's tools, a program, a phone, a
+        connected app or a PC, whose word would change the owner's rule of 2 November 2026 (no agent on the hub's
+        server) for them. The confirmation of a move onto the hub's own server (share_hub) and the step one of the
+        fleet's servers (set_shape, the Door area's M3 of 23 November 2026) take it: the word that they write is
+        lasting, and the Mac runs root's step for it. The label is the client's own claim: this stops an honest AI
+        session, not a program that lies."""
+        client = self.headers.get("X-Fleet-Client", "").strip()
+        session = (self.headers.get("X-Fleet-Session") or "").strip() or None
+        device = owner_device_at(self.client_address[0])
+        return request_hand(client, device, None, None, session) == "app" and not device and \
+            "run" in owner_computer()["can"]
+
     def ui_agent_move(self, agent):
         """POST /ui/team/agents/<agent>/move (owner feature agent_move): the agent on an empty server. runtime (owner
-        feature manager_server): the AI provider of an agent that gets its first server, which the owner chose."""
+        feature manager_server): the AI provider of an agent that gets its first server, which the owner chose.
+        share_hub (owner feature agent_move_share_hub): the owner's confirmation that the own server of a hub that
+        takes no agents takes them, for this move onto it (move_agent), from the owner's app alone. Held with F1 P8
+        (HUB_MOVE_HELD): until its piece the field is unknown here, 400, as before P8."""
+        pressed = self.owner_press()
+
         def read(data):
-            extra = sorted(set(data) - {"request_id", "db", "base_sha256", "server", "runtime"})
+            extra = sorted(set(data) - {"request_id", "db", "base_sha256", "server", "runtime", "share_hub"})
             if extra:
                 raise ValueError(f"unknown field {extra[0]}")
+            if "share_hub" in data and HUB_MOVE_HELD:      # F1 P8 held: no field of this version, as before P8
+                raise ValueError("unknown field share_hub")
             base, server, runtime = data.get("base_sha256"), data.get("server"), data.get("runtime")
             if not (isinstance(base, str) and re.fullmatch(r"[0-9a-f]{64}", base)):
                 raise ValueError("base_sha256 must be the SHA-256 of team.json")
@@ -101682,8 +102002,25 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("server must be the name of a server")
             if runtime is not None and runtime not in SWITCH_RUNTIMES:
                 raise ValueError("runtime must be codex or claude")
-            return {"agent": agent, "base_sha256": base, "server": server, "runtime": runtime}
+            if "share_hub" in data and data["share_hub"] is not True:
+                raise ValueError("share_hub must be true, or absent")
+            return {"agent": agent, "base_sha256": base, "server": server, "runtime": runtime,
+                    **({"share_hub": True, "pressed": pressed} if "share_hub" in data else {})}
         return self.ui_command(f"team/agents/{agent}/move", read, lambda body: move_agent(agent, body), kit=True)
+
+    def ui_agent_move_targets(self, agent, query):
+        """GET /ui/team/agents/<agent>/move (owner feature agent_move_targets): each server, and whether the agent can
+        move there now or after a wait (move_targets). A read changes nothing."""
+        if not self.ui_allowed():
+            return
+        generation = kv_get("db_id")
+        if query.get("db") != generation:
+            return self.json(409, refusal_words.answer("hub_changed"))
+        with LOCK:
+            if agent not in agents():
+                return self.json(404, refusal_words.answer("no_such_agent"))
+            result = dict(move_targets(agent), db=generation, time=now())
+        return self.json(200, scrub(result), {"Cache-Control": "no-store"})
 
     def ui_agent_remove(self, agent):
         """POST /ui/team/agents/<agent>/remove (owner feature agent_remove): the agent leaves the fleet, with all that

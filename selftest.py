@@ -624,6 +624,10 @@ try:
             dropped[route] = sorted(missing)
     check("every field an owner route takes can be sent by one of its tools",
           not dropped, f"a tool would drop these in silence: {dropped}")
+    stale = sorted(f"{r} {f}" for r, fields in owner_mcp.APP_FIELDS.items() for f in fields
+                   if f not in API.get(r, (None, set()))[1])
+    check("every field the owner's MCP server leaves out is still a field of its route", not stale,
+          f"APP_FIELDS names fields their routes no longer take: {stale}")
 
     stale = []
     for name, repeated in owner_mcp.FROM_THE_HUB.items():

@@ -403,10 +403,16 @@ NOT_TOOLS = {
 }
 
 # The fields of an owner route that only the owner's own app sends, which no tool here sends, each with its reason:
-# the hub refuses such a field from a program. `selftest.py` takes them out of its check that no tool drops a field.
+# the hub refuses such a field from a program, or it asks for a step that this server cannot take. `selftest.py` takes
+# them out of its check that no tool drops a field.
 APP_FIELDS = {
     "/ui/knowledge": {"key_kept": "the owner's own Keep it, which the hub takes only from the owner's app and refuses "
                                   "from a program (UI-API 1.335)"},
+    "/ui/team/agents/{}/move": {
+        "share_hub": "the owner's confirmation, on the card of their app, that the own server of a hub that takes no "
+                     "agents takes them (F1 of the owner's feedback of 22 November 2026): their Mac then runs root's "
+                     "step on that server over their own SSH, which this server cannot run. Held with F1 P8: until its "
+                     "piece the hub refuses the field"},
 }
 
 # What this file repeats from the hub because it cannot import it: this server runs on the owner's Mac with the

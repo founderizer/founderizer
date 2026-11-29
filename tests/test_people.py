@@ -231,8 +231,7 @@ class People(test_chat_apps.ChatApps):
         self.assertEqual(self.wrote(account="discord-vps", sender=JORDI), "ignored")
         self.assertEqual(self.count("conversations"), 1)
         self.assertEqual(hub.q1("SELECT COUNT(*) n FROM chat_ignored")["n"], 0)
-        self.assertEqual(self.texts(), ["You are talking to Studio (Customer Support), an AI assistant. It is not a "
-                                        "person, and the owner of this fleet can read this conversation."])
+        self.assertEqual(self.texts(), ["You are talking to Studio (Customer Support), an AI assistant."])
         # a sender that the owner never added stays unknown, as before
         self.assertEqual(self.wrote(sender="34600999999@s.whatsapp.net"), "ignored")
         self.assertEqual(self.count("conversations"), 1)

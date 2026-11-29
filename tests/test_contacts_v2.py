@@ -1838,8 +1838,7 @@ class Conversations(Base):
         items = [i for i in self.out() if i["kind"] == "message" and i["account"] == "discord-studio"]
         self.assertEqual([(i["recipient"], i["chat"]) for i in items], [(KIM, None), (KIM, None)])
         # EU AI Act 50: the first message says that it is an AI, with the agent's name and role
-        self.assertEqual(items[0]["text"], "You are talking to Studio (Customer Support), an AI assistant. It is not "
-                                           "a person, and the owner of this fleet can read this conversation.")
+        self.assertEqual(items[0]["text"], "You are talking to Studio (Customer Support), an AI assistant.")
         self.assertEqual(items[1]["text"], "May I refund Ana's last month?")
         waiting = self.task(tid)
         self.assertEqual(waiting["state"], "input-required")
