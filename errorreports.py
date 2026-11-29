@@ -38,11 +38,12 @@ words (hub.WARNING_CODES).
 
 **The funnel** (the SMB audit's Q8, the owner's "Go ahead" of 25 November 2026: "Five funnel counts under the
 existing usage switch"): the day of four first steps of the fleet, each once (funnel); the Mac's report carries the
-fifth, the first page of the setup. Only a day, made from a time, and never a word. It waits until our side takes it
-(FUNNEL). The design: ~/dev/founderizer-plans/smb-x100-audit-2026-11-25/q8-funnel-design.md.
+fifth, the first page of the setup. Only a day, made from a time, and never a word. On since 28 November 2026
+(FUNNEL): our side takes it. The design: ~/dev/founderizer-plans/smb-x100-audit-2026-11-25/q8-funnel-design.md.
 
 Python standard library only.
 """
+import calendar
 import hashlib
 import http.client
 import json
@@ -68,6 +69,12 @@ MOST = 20               # faults, and refused calls, in one report (diagnostics.
 LIMIT = 65536           # bytes of one report, as our side takes it
 COUNT_MOST = 100_000    # agents, and servers
 EPOCH = (1.6e9, 4e9)    # the times that a report may carry
+# The funnel's first day: our side refuses the whole block for a step of an earlier day (founderizer-web,
+# docs/CONTRACTS.md, "The funnel": FUNNEL_FIRST_DAY). Founderizer's code began on 9 October 2026, so such a day
+# comes only from a wrong clock: funnel() leaves that step out, and it waits. FUNNEL_FIRST_TIME is 00:00 UTC of that
+# day, from which the hub reads the first time of a step (hub.FIRST_STEPS).
+FUNNEL_FIRST_DAY = "2026-10-01"
+FUNNEL_FIRST_TIME = calendar.timegm(time.strptime(FUNNEL_FIRST_DAY, "%Y-%m-%d"))
 
 HOST = re.compile(r"(?:[a-z0-9-]+\.)*founderizer\.com")
 CHANNEL_PATH = re.compile(r"(?:/[A-Za-z0-9._~-]+)*")
@@ -141,10 +148,10 @@ MEMINFO, VMSTAT, BOOT_ID = "/proc/meminfo", "/proc/vmstat", "/proc/sys/kernel/ra
 # person other than the owner.
 FUNNEL_STEPS = ("built", "message", "job", "person")
 DAY_FORM = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")    # a UTC day as our side takes it: day_of
-# **Our side takes the block.** False until it does: founderizer-web refuses a report with a key that it does not know,
-# and counts each refusal. The website area's change goes live first, with the privacy page's sentences that the owner
-# saw, then this is True, in a commit of its own (the design note's "Dormant until our site takes it").
-FUNNEL = False
+# **Our side takes the block**, since 28 November 2026: founderizer-web 9e30fb0 is live, with the privacy page's
+# sentences that the owner gave ("Use these words", 27 November 2026), and this is True in a commit of its own (the
+# design note's "Dormant until our site takes it", step 3). False holds the whole block, and no record is read for it.
+FUNNEL = True
 
 
 class ReportError(Exception):
@@ -430,9 +437,11 @@ def day_of(t):
 
 def funnel(firsts, taken, t0):
     """The report's `funnel` block: {step: day} for each step of FUNNEL_STEPS whose first time `firsts` gives
-    ({step: seconds}), that no report that our side took carried (a key of `taken`), and whose time is at most a DAY
-    ahead of `t0` (a step of a clock that ran ahead waits). A key that is not a step, and a time out of shape, are
-    left out. None when no step waits: the report then has no block."""
+    ({step: seconds}), that no report that our side took carried (a key of `taken`), whose time is at most a DAY
+    ahead of `t0` (a step of a clock that ran ahead waits), and whose day is FUNNEL_FIRST_DAY or later (a step of an
+    earlier day waits: our side would refuse the whole block for it, so only that step is left out, and the block's
+    other steps go). A key that is not a step, and a time out of shape, are left out. None when no step goes: the
+    report then has no block."""
     if not isinstance(firsts, dict):
         return None
     taken = taken if isinstance(taken, dict) else {}
@@ -440,7 +449,7 @@ def funnel(firsts, taken, t0):
     for step in FUNNEL_STEPS:
         first = firsts.get(step)
         day = day_of(first) if step not in taken and _time(first) is not None and first <= t0 + DAY else None
-        if day is not None:
+        if day is not None and day >= FUNNEL_FIRST_DAY:
             block[step] = day
     return block or None
 

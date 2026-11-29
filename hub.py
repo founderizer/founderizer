@@ -8331,24 +8331,29 @@ def error_report_body(since, version=None, taken=None, restarting=False):
 # report carries the first page. Design: ~/dev/founderizer-plans/smb-x100-audit-2026-11-25/q8-funnel-design.md.
 
 # The first time of three steps, from the hub's own records, each by an index (ui_request_owner_message,
-# task_delivered). The owner's first message is one of his own words (OWNER_FORCE_HANDS: an app's screen, an enrolled
-# device, a chat app), with no Needs-you item: never a connected app's (ChatGPT that tells the manager something), an AI
-# session's or a program's (the validator of 26 November 2026, M2). A row of before the hand was kept (21 November 2026)
-# is his by the marks that request_hand reads for those hands (a chat app's origin, the labels of his devices' apps).
+# task_delivered), at or after 00:00 UTC of our side's first day (errorreports.FUNNEL_FIRST_TIME): one record of a
+# wrong clock from before it keeps no step out for good (the validator's N1). The owner's first message is one of his
+# own words (OWNER_FORCE_HANDS: an app's screen, an enrolled device, a chat app), with no Needs-you item: never a
+# connected app's (ChatGPT that tells the manager something), an AI session's or a program's (the validator of 26
+# November 2026, M2). A row of before the hand was kept (21 November 2026) is his by the marks that request_hand reads
+# for those hands (a chat app's origin, the labels of his devices' apps).
 FIRST_STEPS = {"message": "SELECT MIN(created) AS t FROM ui_requests WHERE kind='message' AND need_id IS NULL AND "
+                          f"created >= {errorreports.FUNNEL_FIRST_TIME} AND "
                           f"(hand IN ({', '.join(repr(hand) for hand in OWNER_FORCE_HANDS)}) OR (hand IS NULL AND "
                           "(origin != '' OR "
                           + " OR ".join(f"client GLOB '{label}*'" for label in OWNER_DEVICE_LABELS) + ")))",
-               "job": "SELECT MIN(delivered) AS t FROM tasks WHERE state='completed' AND delivered IS NOT NULL",
-               "person": "SELECT MIN(added) AS t FROM people"}
+               "job": "SELECT MIN(delivered) AS t FROM tasks WHERE state='completed' AND delivered IS NOT NULL AND "
+                      f"delivered >= {errorreports.FUNNEL_FIRST_TIME}",
+               "person": f"SELECT MIN(added) AS t FROM people WHERE added >= {errorreports.FUNNEL_FIRST_TIME}"}
 
 
 def error_report_funnel(t0, taken=None):
-    """Inside LOCK: the report's `funnel` block (errorreports.funnel), or None: until our side takes it
-    (errorreports.FUNNEL), for a DAY after our side refused a report with it (error_report_send), and when no step
-    waits. A step that a report that our side took carried (error_reports_funnel) goes no more, and its record is not
-    read again. `built` is the owner's Mac's claim of this hub (hub_claimed), which ends the setup's build. `taken`,
-    when given, gets the steps of the block ("funnel"), which error_report_send keeps once our side took them."""
+    """Inside LOCK: the report's `funnel` block (errorreports.funnel), or None: while errorreports.FUNNEL is False
+    (True since 28 November 2026, when our side took it), for a DAY after our side refused a report with it
+    (error_report_send), and when no step goes. A step that a report that our side took carried (error_reports_funnel)
+    goes no more, and its record is not read again. `built` is the owner's Mac's claim of this hub (hub_claimed), which
+    ends the setup's build. `taken`, when given, gets the steps of the block ("funnel"), which error_report_send keeps
+    once our side took them."""
     if not errorreports.FUNNEL:
         return None
     hold = kv_time("error_reports_funnel_hold")

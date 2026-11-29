@@ -390,6 +390,12 @@ def utc_day(t):
     return time.strftime("%Y-%m-%d", time.gmtime(t))
 
 
+# Our side's first day of the funnel (founderizer-web, docs/CONTRACTS.md, "The funnel": FUNNEL_FIRST_DAY of
+# src/lib/errors.ts): it refuses the whole block when one step's day is earlier. 00:00 UTC of that day.
+FIRST_DAY = "2026-10-01"
+FIRST_DAY_START = 1_790_812_800
+
+
 class FunnelBlock(unittest.TestCase):
     def test_the_block_is_a_day_of_each_known_step_and_nothing_else(self):
         """The SMB audit's Q8 ("Five funnel counts"; the owner's rule: only that a step happened and its day, no name,
@@ -409,6 +415,17 @@ class FunnelBlock(unittest.TestCase):
         body = report({"faults": []}, funnel=block)
         self.assertEqual(body["funnel"], block)
         self.assertNotIn("funnel", report({"faults": []}, funnel=errorreports.funnel({}, {}, NOW)))
+
+    def test_a_step_of_a_day_before_our_sides_first_day_is_left_out_alone(self):
+        """Our side refuses the WHOLE block with a 400 when one step's day is before its first day (the contract's "The
+        funnel"), so a hub whose records or clock give such a day would have no step of its fleet counted, each day.
+        Only that step is left out; the block's other steps go, and a step at 00:00 UTC of the first day goes."""
+        self.assertEqual((errorreports.FUNNEL_FIRST_DAY, errorreports.FUNNEL_FIRST_TIME), (FIRST_DAY, FIRST_DAY_START))
+        self.assertEqual((utc_day(FIRST_DAY_START - 1), utc_day(FIRST_DAY_START)), ("2026-09-30", FIRST_DAY))
+        early = FIRST_DAY_START - 1
+        self.assertEqual(errorreports.funnel({"built": early, "message": FIRST_DAY_START, "job": NOW}, {}, NOW),
+                         {"message": FIRST_DAY, "job": utc_day(NOW)})
+        self.assertIsNone(errorreports.funnel({"built": early, "person": errorreports.EPOCH[0]}, {}, NOW))
 
 
 def warning_kinds():
@@ -2157,18 +2174,18 @@ class FunnelOnTheHub(OnTheHub):
     def funnels(self):
         return [body.get("funnel") for _, body in self.sent]
 
-    def test_no_funnel_goes_until_our_side_takes_it(self):
-        """Our side refuses a report with a key that it does not know, and counts each refusal of a released version.
-        Until the website area's change is live, with the privacy page's sentences, the block stays in this code:
-        a hub that sent it before would have each day's report refused once, at each fleet. The flip to True, in a
-        commit of its own, replaces this test (the design note's "Dormant until our site takes it")."""
+    def test_the_funnel_ships_on_and_its_switch_holds_the_block(self):
+        """The release order (the design note's "Dormant until our site takes it"): our side takes the block since
+        founderizer-web 9e30fb0, with the privacy page's sentences that the owner gave, so the hub ships with it on
+        (28 November 2026). A merge that brought the dormant value back would stop each fleet's steps from counting,
+        with no fault to see. FUNNEL off still holds the whole block: a site that went back gets no step."""
+        with open(errorreports.__file__) as f:      # the value that ships: this class turns it on for its own tests
+            self.assertIn("\nFUNNEL = True\n", f.read())
         self.steps(hub.now() - 86400)
         self.switch(True)
         with unittest.mock.patch.object(errorreports, "FUNNEL", False):
             self.sweep(hub.now())
         self.assertEqual(self.funnels(), [None])
-        with open(errorreports.__file__) as f:      # the value that ships: this class turned it on for its own tests
-            self.assertIn("\nFUNNEL = False\n", f.read())
 
     def test_nothing_goes_while_reports_are_off_and_a_step_from_before_the_yes_goes_once_after_it(self):
         """The owner's rule for the funnel: nothing goes while the switch is off. His switch decides when, not what
@@ -2322,6 +2339,36 @@ class FunnelOnTheHub(OnTheHub):
             hub.kv_set("error_reports_funnel_hold", repr(hub.now() - 1))
         self.sweep(t0 + 60 + errorreports.DAY)      # the next day's report: the funnel goes again, each step that waited
         self.assertEqual(set(self.funnels()[0]), set(errorreports.FUNNEL_STEPS))
+
+    def test_a_step_before_our_sides_first_day_waits_and_the_others_go(self):
+        """A step whose day is before our side's first day (a hub whose clock was wrong when it wrote the record) would
+        make our side refuse the whole block each day, and no step of the fleet would count. The report leaves out only
+        that step, and with no other step it has no block. A step that was left out is not marked as gone, and a later
+        record of it, from 00:00 UTC of the first day on, makes it go with that record's day: one record of a wrong
+        clock keeps no step out for good (the validator's N1)."""
+        self.steps(FIRST_DAY_START - 3900)              # each of the four steps before the first day
+        self.switch(True)
+        t0 = hub.now()
+        self.sweep(t0)
+        self.assertEqual(self.funnels(), [None])
+        with hub.LOCK:
+            self.assertIsNone(hub.kv_get("error_reports_funnel"))
+            hub.q("INSERT INTO people(name,role,note,added) VALUES('Bea','member','',?)", (FIRST_DAY_START,))
+        self.sweep(t0 + errorreports.DAY + 1)
+        self.assertEqual(self.funnels()[1], {"person": FIRST_DAY})
+        with hub.LOCK:
+            self.assertEqual(hub.kv_json("error_reports_funnel", dict), {"person": FIRST_DAY})
+            hub.kv_set(hub.HUB_CLAIM, json.dumps({"owner": hub.address_of_machine("owner"), "at": t0 - 60}))
+            # a later message, and a later finished task, each at 00:00 UTC of the first day
+            hub.q("INSERT INTO ui_requests(request_id,kind,text,event_id,created,client,hand) "
+                  "VALUES(?,'message','',0,?,'founderizer-swift/1/test','app')", (str(uuid.uuid4()), FIRST_DAY_START))
+            hub.q("INSERT INTO tasks(title,owner,requester,state,outcome,what,created,delivered) "
+                  "VALUES('','manager','manager','completed','completed','',?,?)",
+                  (FIRST_DAY_START - 86400, FIRST_DAY_START))
+        self.sweep(t0 + 2 * errorreports.DAY + 2)
+        self.assertEqual(self.funnels()[2], {"built": utc_day(t0 - 60), "message": FIRST_DAY, "job": FIRST_DAY})
+        with hub.LOCK:
+            self.assertEqual(set(hub.kv_json("error_reports_funnel", dict)), set(errorreports.FUNNEL_STEPS))
 
 
 class StartAndStop(unittest.TestCase):
