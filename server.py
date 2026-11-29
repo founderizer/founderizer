@@ -631,6 +631,11 @@ class Service:
                 # heard of it yet (autopublish.fleet_took); a new process knows none yet, and names its own revision,
                 # which does not have a release that it has not taken
                 **({"heard": self.desired or self.loaded} if self.desired or self.loaded else {}),
+                # the address that this server takes its code from (server.json's repo, as its vault program and its
+                # agents' checkouts have it): the hub's last step of the keyed configuration ref waits for a vault read
+                # of this server only while it names git:// (Hub core's route 2)
+                **({"repo": re.sub(r"^([A-Za-z][A-Za-z0-9+.-]*://)[^/]*@", r"\1", self.repo)}   # no user:token@ part
+                   if isinstance(self.repo, str) and self.repo else {}),
                 "revision": self.loaded, "os": life.os_info(), "security": life.security(),
                 "runtimes": self.runtimes(), "load": lifecycle.machine_load(self.platform),
                 "access": dict(life.access(), user=pwd.getpwuid(os.getuid()).pw_name, uid=os.getuid()),

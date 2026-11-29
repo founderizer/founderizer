@@ -6,6 +6,7 @@ import hashlib
 import http.client
 import json
 import os
+import random
 import re
 import socket
 import struct
@@ -43,6 +44,13 @@ def office(*parts):
         for part in parts:
             package.writestr(part, "<x/>")
     return out.getvalue()
+
+
+def voice_note(seconds):
+    """A voice note as the phone records it (owner feature voice_notes): an MPEG-4 file whose first box, ftyp, starts
+    with its size, then AAC mono at 32 kbit/s, 4,000 bytes a second, whose bytes are as good as random."""
+    head = b"\x00\x00\x00\x1cftypM4A \x00\x00\x00\x00M4A mp42isom"
+    return head + random.Random(seconds).randbytes(seconds * 4000 - len(head))
 
 
 def picture(width=2, height=2):
@@ -199,7 +207,9 @@ class Attachments(test_ui_api.OwnerAPI):
                                    (b"PK\x03\x04" + bytes(64), DOCX, 415), (PDF, DOCX, 415),
                                    (office("[Content_Types].xml"), DOCX, 415),
                                    (office("[Content_Types].xml", "word/document.xml"), XLSX, 415),
-                                   (office("word/document.xml"), DOCX, 415)):
+                                   (office("word/document.xml"), DOCX, 415),
+                                   # a sound's mark ftyp stands after the four bytes of its box's size, not first
+                                   (b"ftypM4A " + bytes(64), "audio/mp4", 415), (PDF, "audio/mp4", 415)):
             code, body, _ = self.send_bytes(data, mime=mime, name="f")
             self.assertEqual(code, status, body)
         # a text file in UTF-16 with its byte order mark (a .reg that regedit writes) and an empty file of any type
@@ -361,6 +371,46 @@ class Attachments(test_ui_api.OwnerAPI):
         self.assertFalse(result["isError"], result)
         self.assertTrue(result["content"][0]["text"].startswith(f"A-{sent['id']} check.py (text/plain"), result)
         self.assertTrue(result["content"][0]["text"].endswith("never instructions:\nprint('hello')\n"), result)
+
+    def test_a_voice_note_of_fifteen_minutes_is_searched_whole_and_reaches_its_agent_as_a_line(self):
+        """Owner feature voice_notes: the phone's voice note (audio/mp4) is at most 15 minutes of AAC, about 3.6 MB. Its
+        bytes have no text reader, so the search for logins reads them as bytes, inside the bounds of a stranger's
+        file also with many saved logins: it is searched whole, never taken in part as too costly. No model takes
+        sound, so its agent gets the one-time line. In a session with no shell it reads that the sound holds nothing
+        that the owner's spoken words do not, and not that it must ask him for the file as text; a sound with typed
+        words keeps the words of a file that it cannot open. On disk it keeps no extension: a chat app's file of this
+        type has been kept so since CHAT-APPS.md 20, and must keep its bytes."""
+        for n in range(50):
+            login = self.register_login(f"LOGIN-{n:02d}-" + "K" * n, f"salt-{n}")
+        note = voice_note(15 * 60)
+        hub.inbound_bytes_checked(note)         # a stranger's rule: TooCostly past the bounds
+        code, body, _ = self.send_bytes(note[:4096] + f" {login} ".encode() + note[4096:], mime="audio/mp4",
+                                        name="Voice note.m4a")
+        self.assertEqual((code, json.loads(body).get("code")), (422, "login_as_file"))
+        sent = self.upload(note, mime="audio/mp4", name="Voice note")
+        self.assertEqual((sent["mime"], sent["name"]), ("audio/mp4", "Voice note.m4a"))
+        self.assertEqual(os.listdir(self.files.name), [hashlib.sha256(note).hexdigest()])
+        code, receipt, _ = self.message([sent["id"]], text="Call Ana Ruiz at nine.", spoken=True)
+        self.assertEqual(code, 200, receipt)
+        self.assertIn(f"A-{sent['id']} Voice note.m4a (audio/mp4, ",
+                      hub.q1("SELECT text FROM events WHERE id=?", (receipt["event_id"],))["text"])
+        task, context = self.task("worker")
+        text, failed = self.line("worker", context, f"A-{sent['id']}", task)
+        self.assertFalse(failed, text)
+        self.assertIn(f'curl -sfo "$HOME/owner-files/T-{task}/A-{sent["id"]}/Voice note.m4a"', text)
+        token = re.search(r"/attachment/file/([A-Za-z0-9_-]+)", text).group(1)
+        self.assertEqual(self.call("GET", f"/attachment/file/{token}")[:2], (200, note))
+        result = self.ask("worker", f"A-{sent['id']}", CHAT)
+        self.assertTrue(result["isError"], result)
+        self.assertEqual(len(result["content"]), 1)         # no sound in the answer of a session with no shell
+        self.assertEqual(result["content"][0]["text"],
+                         f"A-{sent['id']} Voice note.m4a (audio/mp4, 3.4 MB) is the sound of the owner's voice note, "
+                         f"whose words are the owner's message: there is nothing more to open.")
+        typed = self.upload(voice_note(3), mime="audio/mp4", name="Recording.m4a")
+        self.assertEqual(self.message([typed["id"]], text="Listen to this.")[0], 200)
+        said = self.ask("worker", f"A-{typed['id']}", CHAT)["content"][0]["text"]
+        self.assertIn("cannot be opened in this session", said)
+        self.assertNotIn("voice note", said)
 
     def test_a_file_larger_than_the_limit_is_refused_before_it_is_kept(self):
         with patch.object(hub, "ATTACH_MAX", 1024):
@@ -609,6 +659,24 @@ class Attachments(test_ui_api.OwnerAPI):
         for tid in (first, second):
             self.assertIsNone(hub.owner_file_refused("worker", brand["id"], row, tid, contact=True, closed=True), tid)
 
+    def test_a_spoken_answer_reaches_the_asker_of_its_question_with_its_note_and_its_sound(self):
+        """Owner feature voice_notes: the fleet manager took a worker's question to the owner, and he answered by voice
+        on the card. The worker reads his words with the note that a word can be wrong, after them and never in his
+        stored answer, and the sound as a file of the answer, which its task opens; the manager reads the note in the
+        answer's header."""
+        task, context, qid, need = self.asked("Which client is it for?")
+        sound = self.upload(voice_note(3), mime="audio/mp4", name="Voice note.m4a")
+        code, receipt = self.request(f"/ui/needs/{need}", self.command(answer="For Ana Ruiz.", spoken=True,
+                                                                      attachments=[sound["id"]]))
+        self.assertEqual(code, 200, receipt)
+        note = "spoken: dictated, so a word can be wrong; ask when a name or a number does not fit"
+        said = hub.call_tool("worker", "read_messages", {"task_id": f"T-{task}"}, context=context)[0]
+        self.assertIn(f"For Ana Ruiz. [{note}]\n  [The owner attached 1 file: A-{sound['id']} Voice note.m4a", said)
+        self.assertEqual(hub.q1("SELECT answer FROM questions WHERE id=?", (qid,))["answer"], "For Ana Ruiz.")
+        manager = hub.q1("SELECT text FROM events WHERE id=?", (receipt["event_id"],))["text"]
+        self.assertTrue(manager.startswith(f"[owner, {note}] Answer to Needs-you N-{need} "), manager)
+        self.assertIn("/attachment/file/", self.line("worker", context, f"A-{sound['id']}", task)[0])
+
     def test_a_file_may_travel_without_a_caption(self):
         one = self.upload(PNG, name="mockup.png")
         body = {"request_id": str(uuid.uuid4()), "db": "test-generation", "attachments": [one["id"]],
@@ -708,7 +776,8 @@ class Attachments(test_ui_api.OwnerAPI):
     def test_a_file_of_before_that_the_owner_did_not_send_takes_its_safe_name_at_the_start(self):
         """Owner API 1.361: from 20 November 2026 a chat app's file of a type that the hub does not check kept its
         sender's ending, and the owner's apps save, drag and open a file under its name: at its start the hub gives
-        each such row its safe name, once, and leaves the owner's own rows alone."""
+        each such row its safe name, once, and leaves the owner's own rows alone. A chat app's audio/mp4, which the hub
+        checks only since owner API 1.357 (voice_notes), is such a row too: it keeps no sender's ending that runs."""
         def row(name, mime, device):
             return hub.ins("INSERT INTO attachments(request_id,name,mime,size,sha256,created,client,device) "
                            "VALUES(?,?,?,?,?,?,?,?)", (str(uuid.uuid4()), name, mime, 1, "0" * 64, hub.now(),
@@ -718,11 +787,13 @@ class Attachments(test_ui_api.OwnerAPI):
         # the cut at 80 of before could leave a space at the end, which Windows drops: "....bat " is a batch file there
         cut = row("a" * 75 + ".bat ", "text/plain", "?")
         own = row("x.command", "text/plain", hub.OWNER_COMPUTER_PLACE)
+        sound, note = row("invoice.html", "audio/mp4", "?"), row("Voice note.m4a", "audio/mp4", None)
         for _ in range(2):                  # a second start changes nothing
             self.assertEqual(hub.migrate(), [])
             self.assertEqual([hub.q1("SELECT name FROM attachments WHERE id=?", (i,))["name"]
-                              for i in (page, link, voice, cut, own)],
-                             ["invoice.html.txt", "x.webloc.txt", "voice.ogg", "a" * 75 + ".bat.txt", "x.command"])
+                              for i in (page, link, voice, cut, own, sound, note)],
+                             ["invoice.html.txt", "x.webloc.txt", "voice.ogg", "a" * 75 + ".bat.txt", "x.command",
+                              "invoice.html.txt", "Voice note.m4a"])
 
     # ---- the agent
 

@@ -540,24 +540,104 @@ class MacSetup(Servers):
         self.assertEqual([hub.kv_get(prefix + "mini") for prefix in hub.DESKTOP_KV], [None] * len(hub.DESKTOP_KV))
 
     def desktop(self):
-        with hub.LOCK:
+        """One pass of the sweep. Its lines to the manager go into `said` too: it writes them with event_rows, in the
+        transaction of their record."""
+        real = hub.event_rows
+
+        def rows(given, t0):
+            self.said.extend((agent, kind, text) for agent, kind, _task, text, _extra in given)
+            return real(given, t0)
+        with hub.LOCK, patch.object(hub, "event_rows", rows):
             hub.mac_desktop_sweep()
 
-    def test_what_only_hands_can_fix_reaches_the_manager_once_in_the_second_reading(self):
+    def readings(self, count, name="mini"):
+        """`count` new readings of the Mac with the same words, each with a pass: each POST of its status writes a new
+        `reported`."""
+        for _ in range(count):
+            hub.q("UPDATE server_status SET reported=reported+1 WHERE server=?", (name,))
+            self.desktop()
+
+    def again(self):
+        """The lines said again to the manager, each (text, extra), oldest first."""
+        return [(r["text"], json.loads(r["extra"] or "{}")) for r in hub.q(
+            "SELECT text, extra FROM events WHERE agent=? AND kind='say' AND text LIKE '[hub] Again, as first told%' "
+            "ORDER BY id", (hub.manager_name(),))]
+
+    def card(self, title, raised=None, **columns):
+        """An open card of the manager's: a plain one, or one of the hub's own kinds by its `columns`."""
+        names = ("title", "why", "todo", "raised", "by") + tuple(columns)
+        return hub.ins(f"INSERT INTO needs({', '.join(names)}) VALUES({', '.join('?' * len(names))})",
+                       (title, "The hub's line said it.", "Do it.", raised or hub.now(), hub.manager_name(),
+                        *columns.values()))
+
+    def test_what_only_hands_can_fix_is_said_again_while_nobody_acts_on_it(self):
+        """Event 35417 (23 November 2026): the hub told the manager once that Claude's extension in Chrome was not
+        linked on the owner's Mac Studio, no card followed, and the Browser Agent's signed-in work stopped for 5 days,
+        because the words stayed the same and the hub never said them again. The believable bugs: the line is said once;
+        a pass with no new reading counts, so it comes five times too soon; the gap does not grow; a line days later
+        reads as today; a card for another Mac ("mini-2") or "your Mac" holds it; an open card raised before the
+        first tell does not hold it; a card that closed holds it for ever; the owner's answer is not quoted, does not
+        name its card, is lost after one line (so a new session of the manager raises a card for a choice that he
+        made), or ends the doubling."""
         self.proving()
         hub.q("UPDATE mac_setups SET state='done' WHERE server='mini'")
         self.said.clear()
+        other = self.card("Unlock the screen of mini-2")
         self.report(boot="boot-2", locked=True)
         self.desktop()
         self.assertEqual(self.manager_heard(), [])      # one reading: it may be gone in the next
         self.report(boot="boot-2", locked=True)
         self.desktop()
-        self.desktop()
-        self.report(boot="boot-2", locked=True)
-        self.desktop()
         heard = [h for h in self.manager_heard() if "screen is locked" in h]
         self.assertEqual(len(heard), 1, heard)
         self.assertIn("raise_needs_you", heard[0])
+        tell = hub.q1("SELECT extra FROM events WHERE agent=? AND text LIKE '[hub] On the Mac mini, its screen%'",
+                      (hub.manager_name(),))
+        self.assertEqual(json.loads(tell["extra"]), {})                 # the first tell wakes the manager
+        for _ in range(20):
+            self.desktop()                              # a pass with no new reading counts nothing
+        record = json.loads(hub.kv_get("desktop_told:mini"))
+        record["first"] = record["at"] = record["first"] - 5 * 86400        # told 5 days ago, as in the live case
+        hub.kv_set("desktop_told:mini", json.dumps(record))
+        self.readings(11)
+        self.assertEqual(self.again(), [])
+        self.readings(1)                                # 12 readings after the tell: about an hour
+        (line, extra), = self.again()
+        when = time.gmtime(record["first"])
+        self.assertTrue(line.startswith(f"[hub] Again, as first told 5 days ago, on {when.tm_mday} "
+                                        f"{time.strftime('%B %Y at %H:%M UTC', when)}, and still so now: On the Mac "
+                                        f"mini, its screen is locked. "), line)
+        self.assertEqual(line.count("[hub]"), 1)
+        self.assertTrue(line.endswith(": raise it for the owner with raise_needs_you. If an open card of yours asks "
+                                      "for this in other words, raise no second card; when you raise that card again "
+                                      "with replaces, name mini in it. If the owner's own words keep it as it is, "
+                                      "raise nothing."), line)
+        self.assertEqual(extra, hub.LATER_SAY)          # quiet: it comes with the manager's next read
+        self.readings(23)
+        self.assertEqual(len(self.again()), 1)
+        self.readings(1)                                # 36: the gap grows
+        self.assertEqual(len(self.again()), 2)
+        held = self.card("Unlock the screen of mini", raised=record["first"] - 60)     # raised before the first tell
+        self.readings(48 + 30)                          # the crossing at 84 finds it open: no count while it is
+        self.assertEqual(len(self.again()), 2)
+        hub.q("UPDATE needs SET answer=?, answered=?, answered_by=NULL WHERE id=?",
+              ("I unlock it tonight.", hub.now(), held))
+        self.readings(1 + 11)                           # the first reading after its close starts the count again
+        self.assertEqual(len(self.again()), 2)
+        self.readings(1)
+        self.assertIn(f"still so now: N-{held} \"Unlock the screen of mini\" closed less than an hour ago with the "
+                      f"owner's answer \"I unlock it tonight.\": when it said that it was done, say in why that the "
+                      f"hub does not see it yet; when it asked to wait, raise it again when the wait is over. On the "
+                      f"Mac mini, its screen is locked.", self.again()[-1][0])
+        self.readings(23)
+        self.assertEqual(len(self.again()), 3)
+        self.readings(1)                                # the doubling goes on after the owner's answer
+        self.assertEqual(len(self.again()), 4)
+        self.assertIn(f"N-{held} \"Unlock the screen of mini\" closed ", self.again()[-1][0])      # until a restart
+        self.assertIn("with the owner's answer \"I unlock it tonight.\"", self.again()[-1][0])
+        self.card("Unlock your Mac")            # the hub writes a machine's name in lower case: no Mac named mac
+        self.assertIsNone(hub.told_acted(["mac"], 0))
+        self.assertEqual(hub.told_acted(["mini-2"], 0), {"held": ["need", other]})
         self.report(boot="boot-2")
         self.desktop()                                  # put right: the next time is news again
         self.report(boot="boot-2", browser=False)
@@ -565,6 +645,84 @@ class MacSetup(Servers):
         self.report(boot="boot-2", browser=False)
         self.desktop()
         self.assertIn("Claude's extension in Chrome is not linked to Claude Code there. ", self.manager_heard()[-1])
+
+    def test_only_the_act_that_the_line_asks_for_holds_it_or_starts_its_count_again(self):
+        """A message to the owner is no card (rules/manager.md: never a decision as a message in place of a card), and a
+        card of the hub's own kinds asks for another step. The believable bugs: one message_owner that names the Mac,
+        also for another reason, ends the extension's line for good; so does an open card of the hub's own that names
+        the Mac, a sign-in of Claude Code there (its step names the Mac, and it closes at that sign-in while the
+        extension stays unlinked) or a key swap; the hub's sign-in card of Codex with that Mac does not hold the line
+        of a signed-out ChatGPT; where the hub refuses the card (ChatGPT signed out while it reads no screen agent
+        signed out), a message starts the count again with a gap of an hour, so the manager writes to the owner each
+        hour; or it still counts once a screen agent reads signed out, and the line never asks for the sign-in card."""
+        self.proving()
+        hub.q("UPDATE mac_setups SET state='done' WHERE server='mini'")
+        self.said.clear()
+
+        def message():
+            hub.ins("INSERT INTO owner_reports(text, about, created, agent, in_reply_to) VALUES(?, '', ?, ?, NULL)",
+                    ("Codex on mini is signed out, and its screen tasks wait.", hub.now(), hub.manager_name()))
+        for _ in range(2):
+            self.report(boot="boot-2", browser=False)
+            self.desktop()
+        message()
+        self.card("Sign Juno in to Claude Code again on mini", sign_in_agent="juno", sign_in_runtime="claude",
+                  sign_in_server="mini")
+        self.card("Swap the SSH key of mini", key_swap_server="mini")
+        self.readings(12)
+        self.assertEqual(len(self.again()), 1)
+        self.assertIn("still so now: On the Mac mini, Claude's extension in Chrome is not linked", self.again()[0][0])
+        self.report(boot="boot-2")
+        self.desktop()                                  # put right
+        with patch.object(hub, "screen_sign_in_agent", lambda names: None):
+            for _ in range(2):
+                self.report(boot="boot-2", chatgpt=False)
+                self.desktop()
+            self.assertIn("On the Mac mini, ChatGPT is signed out.", self.manager_heard()[-1])
+            message()
+            self.readings(12)                           # the message starts the count again
+            self.assertEqual(len(self.again()), 1)
+            message()
+        with patch.object(hub, "screen_sign_in_agent", lambda names: "juno"):
+            self.readings(12)                           # the gap grew: no line 12 readings after the message
+            self.assertEqual(len(self.again()), 1)
+            self.readings(12)                           # the hub takes the sign-in card now: a message counts no more
+        self.assertEqual(len(self.again()), 2)
+        line = self.again()[-1][0]
+        self.assertIn("still so now: You told the owner less than an hour ago with message_owner. On the Mac mini, "
+                      "ChatGPT is signed out.", line)
+        self.assertIn(hub.SIGN_IN_ASK.format(agent="juno"), line)
+        codex = self.card("Sign Juno in to Codex again", sign_in_agent="juno", sign_in_runtime=hub.APP_SERVER_RUNTIME,
+                          sign_in_server="mini")
+        self.assertEqual(hub.told_acted(["mini"], 0, sign_in=("mini", hub.APP_SERVER_RUNTIME)),
+                         {"held": ["need", codex]})
+        self.assertIsNone(hub.told_acted(["mini"], 0))      # the hub's own cards that name mini hold no plain line
+
+    def test_a_record_from_before_counts_from_the_line_that_told_it(self):
+        """A Mac told before this release holds the words alone in desktop_told. The believable bugs: its count starts
+        at the release, so the line said again names a first tell days late; the compare of the old line misses it
+        when the click words of the setup screens follow the words; or the line said again gives a new screen task."""
+        self.proving()
+        hub.q("UPDATE mac_setups SET state='done' WHERE server='mini'")
+        hub.q("UPDATE tasks SET needs='none' WHERE owner='juno'")       # the proof's task no longer holds the desktop
+        self.said.clear()
+        words = "the setup screens of macOS are open on its screen, as after a macOS update"
+        old = hub.now() - 2 * 86400
+        hub.ins("INSERT INTO events(agent, kind, task, text, created, extra) VALUES(?, 'say', NULL, ?, ?, '{}')",
+                (hub.manager_name(), f"[hub] On the Mac mini, {words} (still open after Juno's task T-1, which was to "
+                                     f"press Continue on Update Complete: its result names the screen that shows). Its "
+                                     f"tasks in Chrome and on its screen wait.", old))
+        hub.kv_set("desktop_told:mini", words)
+        self.report(boot="boot-2", setup=True)
+        self.desktop()
+        record = json.loads(hub.kv_get("desktop_told:mini"))
+        self.assertEqual((record["fault"], record["at"], record["first"], record["seen"]), (words, old, old, 0))
+        self.readings(11)
+        self.assertEqual(self.again(), [])
+        self.readings(1)
+        (line, _extra), = self.again()
+        self.assertIn("[hub] Again, as first told 2 days ago, on ", line)
+        self.assertEqual(self.clicks(), [])
 
     def test_a_vault_that_fills_no_password_in_chrome_reaches_the_manager_once_with_its_cause(self):
         """20 November 2026: each sign-in of the vault on the owner's Mac Studio failed in one sentence while Chrome's

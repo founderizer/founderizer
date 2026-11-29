@@ -559,6 +559,223 @@ class Devices(test_ui_api.OwnerAPI):
         self.assertEqual(status, 200, answer)
         self.assertTrue(text(answer).startswith(f"[owner] Answer to Needs-you N-{nid} "), text(answer))
 
+    def test_spoken_words_say_so_in_their_header_and_a_press_does_not(self):
+        """Owner feature voice_notes: the phone makes the words of a voice note itself, and a word can be heard wrong.
+        So the header of spoken words tells their reader to ask when a name or a number does not fit, in each form of
+        it. An edit or a correction with no `spoken` (an older app) keeps the note, and one with `spoken: false` loses
+        it: the bug would be words that he typed read as dictated, or dictated words that lose their note. `spoken` is
+        the app's claim: it must be a boolean, no app reads it back, and an AI session's has no force, since its
+        header says who wrote the words. An answer by a press holds no words of his."""
+        said = "spoken: dictated, so a word can be wrong; ask when a name or a number does not fit"
+        hub.TEAM["addresses"]["dev-host"] = "127.0.0.9"
+        hub.TEAM["agents"]["dev-lead"] = {"role": "worker", "runtime": "claude", "machine": "dev-host", "can": []}
+        key = self.enrolled()
+        text = lambda receipt: hub.q1("SELECT text FROM events WHERE id=?", (receipt["event_id"],))["text"]
+        voice = lambda receipt: hub.q1("SELECT voice FROM ui_requests WHERE request_id=?",
+                                       (receipt["message_request_id"],))["voice"]
+        status, boss = self.call("/ui/messages", self.command(text="Call Ana Ruiz at nine", spoken=True), source=PHONE,
+                                 token=key)
+        self.assertEqual(status, 200, boss)
+        self.assertEqual((text(boss), voice(boss)), (f"[owner via iPhone, {said}] Call Ana Ruiz at nine", "spoken"))
+        body = self.command(recipient="dev-lead", text="Look at the build", spoken=True)
+        status, worker = self.call("/ui/messages", body, source=PHONE, token=key)
+        self.assertEqual(status, 200, worker)
+        self.assertEqual(text(worker),
+                         f"[owner chat request_id={body['request_id']} via=iPhone {said}] Look at the build")
+        # an edit in place with no `spoken` (an older app) keeps the voice of the words that it changes
+        edit = self.command(recipient="dev-lead", text="Look at the tests", replaces_request_id=body["request_id"])
+        status, edited = self.call("/ui/messages", edit, source=PHONE, token=key)
+        self.assertTrue(edited["edited"], edited)
+        self.assertEqual(text(worker),
+                         f"[owner chat request_id={body['request_id']} via=iPhone {said}] Look at the tests")
+        # an edit in place that he typed (`spoken: false`) loses the note, in the header and in the row
+        row_voice = lambda: hub.q1("SELECT voice FROM ui_requests WHERE request_id=?", (body["request_id"],))["voice"]
+        typed_edit = self.command(recipient="dev-lead", text="Look at the logs", replaces_request_id=body["request_id"],
+                                  spoken=False)
+        status, retyped_edit = self.call("/ui/messages", typed_edit, source=PHONE, token=key)
+        self.assertTrue(retyped_edit["edited"], retyped_edit)
+        self.assertEqual((text(worker), row_voice()),
+                         (f"[owner chat request_id={body['request_id']} via=iPhone] Look at the logs", None))
+        # and an edit that he spoke brings it back
+        spoken_edit = self.command(recipient="dev-lead", text="Look at the tests",
+                                   replaces_request_id=body["request_id"], spoken=True)
+        status, respoken = self.call("/ui/messages", spoken_edit, source=PHONE, token=key)
+        self.assertTrue(respoken["edited"], respoken)
+        self.assertEqual((text(worker), row_voice()),
+                         (f"[owner chat request_id={body['request_id']} via=iPhone {said}] Look at the tests", "spoken"))
+        # so does a correction after the agent read it
+        hub.q("UPDATE events SET read_at=? WHERE id=?", (hub.now(), worker["event_id"]))
+        fix = self.command(recipient="dev-lead", text="Look at the tests too", replaces_request_id=body["request_id"])
+        status, fixed = self.call("/ui/messages", fix, source=PHONE, token=key)
+        self.assertFalse(fixed["edited"], fixed)
+        self.assertTrue(text(fixed).startswith(f"[owner chat request_id={fix['request_id']} via=iPhone {said}] Look "
+                                               f"at the tests too\n[Correction to request "), text(fixed))
+        self.assertEqual(voice(fixed), "spoken")
+        # a correction that he typed (`spoken: false`) has no note
+        typed_fix = self.command(recipient="dev-lead", text="Look at the docs", replaces_request_id=body["request_id"],
+                                 spoken=False)
+        status, retyped = self.call("/ui/messages", typed_fix, source=PHONE, token=key)
+        self.assertEqual(status, 200, retyped)
+        self.assertTrue(text(retyped).startswith(f"[owner chat request_id={typed_fix['request_id']} via=iPhone] "
+                                                 f"Look at the docs\n[Correction to request "), text(retyped))
+        self.assertIsNone(voice(retyped))
+        # an AI session's spoken is no claim of his: its header already says who wrote the words
+        status, session = self.call("/ui/messages", self.command(text="From a session", spoken=True),
+                                    headers={"X-Fleet-Client": "founderizer-cli/1/test"})
+        self.assertEqual((status, text(session), voice(session)), (200, "[owner via ai-session] From a session", None))
+        # the Mac's own message has no device mark; false and no field are typed words; another value is no boolean
+        status, mac = self.call("/ui/messages", self.command(text="From the Mac", spoken=True))
+        self.assertEqual((status, text(mac)), (200, f"[owner, {said}] From the Mac"), mac)
+        status, typed = self.call("/ui/messages", self.command(text="Typed", spoken=False))
+        self.assertEqual((status, text(typed), voice(typed)), (200, "[owner] Typed", None), typed)
+        for value in ("true", 1, 0, []):
+            status, refused = self.call("/ui/messages", self.command(text="Odd", spoken=value))
+            self.assertEqual((status, refused.get("error")),
+                             (400, "spoken is true or false: whether the owner spoke the words"), value)
+        # an answer in words gets the note; a press of an option gets none, whatever the app says
+        nid = self.need()
+        status, answer = self.call(f"/ui/needs/{nid}", {"request_id": str(uuid.uuid4()), "db": "test-generation",
+                                                        "answer": "Blue", "spoken": True}, source=PHONE, token=key)
+        self.assertEqual(status, 200, answer)
+        self.assertTrue(text(answer).startswith(f"[owner, {said}] Answer to Needs-you N-{nid} (Choose label): Blue"),
+                        text(answer))
+        self.assertEqual(voice(answer), "spoken")
+        pressed = hub.ins("INSERT INTO needs(title,why,todo,raised,by,options) VALUES(?,?,?,?,?,?)",
+                          ("Choose a colour", "w", "t", hub.now(), "manager", json.dumps(["Blue", "Green"])))
+        status, answer = self.call(f"/ui/needs/{pressed}", {"request_id": str(uuid.uuid4()), "db": "test-generation",
+                                                            "choice": 1, "spoken": True}, source=PHONE, token=key)
+        self.assertEqual(status, 200, answer)
+        self.assertTrue(text(answer).startswith(f"[owner] Answer to Needs-you N-{pressed} (Choose a colour): Green"),
+                        text(answer))
+        self.assertEqual(voice(answer), None)
+        status, state = self.call("/ui/state")
+        self.assertEqual(status, 200)
+        self.assertIn("voice_notes", state["ui_features"])
+        self.assertFalse([m for m in state["messages"] if "voice" in m])
+
+    def test_words_of_a_live_talk_ask_their_reader_for_a_reply_that_reads_well_aloud(self):
+        """Owner feature voice_talk: in a live talk the phone reads the agent's reply aloud, so the header of the words
+        (`spoken` with `talk`) asks their reader to start with short sentences and no table, in each form of it. The
+        bugs: the note in one form alone, so that a worker answers with a table; an edit or a correction with no field
+        (an older app) that loses the note, one that he typed or only dictated that keeps it, or one in the talk that
+        does not get it; typed words with it (`talk` alone); the note on the words of an AI session or a program, or on
+        an answer to an item; and an app that draws the mark or cannot find the feature."""
+        dictated = "dictated, so a word can be wrong; ask when a name or a number does not fit"
+        notes = {"spoken": f" spoken: {dictated}", None: "",
+                 "talk": f" spoken in a live talk: {dictated}; your reply is read aloud: start with one to three short "
+                         f"sentences that sound natural, with no table or list, and put a link or code that they need "
+                         f"after them"}
+        hub.TEAM["addresses"]["dev-host"] = "127.0.0.9"
+        hub.TEAM["agents"]["dev-lead"] = {"role": "worker", "runtime": "claude", "machine": "dev-host", "can": []}
+        key = self.enrolled()
+        phone = dict(source=PHONE, token=key)
+        text = lambda receipt: hub.q1("SELECT text FROM events WHERE id=?", (receipt["event_id"],))["text"]
+        voice = lambda receipt: hub.q1("SELECT voice FROM ui_requests WHERE request_id=?",
+                                       (receipt["message_request_id"],))["voice"]
+        for route, via in ((phone, " via iPhone,"), ({}, ",")):         # the manager's, from the phone and from the Mac
+            status, boss = self.call("/ui/messages", self.command(text="What is new?", spoken=True, talk=True), **route)
+            self.assertEqual(status, 200, boss)
+            self.assertEqual((text(boss), voice(boss)), (f"[owner{via}{notes['talk']}] What is new?", "talk"))
+        for read in (False, True):      # a worker's: edits in place, then corrections of a message that it read
+            said = self.command(recipient="dev-lead", text="Look at the build", spoken=True, talk=True)
+            status, first = self.call("/ui/messages", said, **phone)
+            self.assertEqual(status, 200, first)
+            self.assertEqual(text(first), f"[owner chat request_id={said['request_id']} via=iPhone{notes['talk']}] "
+                                          f"Look at the build")
+            if read:
+                hub.q("UPDATE events SET read_at=? WHERE id=?", (hub.now(), first["event_id"]))
+            for fields, now in (({}, "talk"), ({"spoken": True}, "spoken"), ({"spoken": True, "talk": True}, "talk"),
+                                ({"spoken": True, "talk": False}, "spoken"), ({"spoken": True, "talk": True}, "talk"),
+                                ({"spoken": False}, None)):
+                status, changed = self.call("/ui/messages", self.command(
+                    recipient="dev-lead", text="Look at the tests", replaces_request_id=said["request_id"], **fields),
+                    **phone)
+                self.assertEqual((status, changed.get("edited")), (200, not read), changed)
+                self.assertEqual(text(changed).split("\n")[0],
+                                 f"[owner chat request_id={changed['message_request_id']} via=iPhone{notes[now]}] Look "
+                                 f"at the tests", fields)
+                self.assertEqual(voice(changed), now, fields)
+        # the words of an AI session or of a program have their own mark, and no claim of his
+        for label, via in (("founderizer-cli/1/test", "ai-session"), ("curl/8", "program")):
+            status, other = self.call("/ui/messages", self.command(text="Not his", spoken=True, talk=True),
+                                      headers={"X-Fleet-Client": label})
+            self.assertEqual((status, text(other), voice(other)), (200, f"[owner via {via}] Not his", None))
+        # typed words are no talk, and a value that is no boolean says nothing
+        for fields, why in [({"talk": True}, "talk is true only with spoken true"),
+                            ({"talk": True, "spoken": False}, "talk is true only with spoken true")] + \
+                [({"spoken": True, "talk": value}, "talk is true or false: whether the owner spoke the words in a live "
+                                                   "talk") for value in ("true", 1, 0, [])]:
+            status, refused = self.call("/ui/messages", self.command(text="Odd", **fields), **phone)
+            self.assertEqual((status, refused.get("error")), (400, why), fields)
+        status, typed = self.call("/ui/messages", self.command(text="Typed", talk=False), **phone)
+        self.assertEqual((status, text(typed), voice(typed)), (200, "[owner via iPhone] Typed", None), typed)
+        # an answer to an item is dictated words and no talk
+        nid = self.need()
+        status, answer = self.call(f"/ui/needs/{nid}", {"request_id": str(uuid.uuid4()), "db": "test-generation",
+                                                        "answer": "Blue", "spoken": True, "talk": True}, **phone)
+        self.assertEqual(status, 200, answer)
+        self.assertTrue(text(answer).startswith(f"[owner,{notes['spoken']}] Answer to Needs-you N-{nid} "), text(answer))
+        self.assertEqual(voice(answer), "spoken")
+        state, page = self.call("/ui/state")[1], self.call("/ui/mobile", **phone)[1]
+        for seen in (state, page):
+            self.assertIn("voice_talk", seen["ui_features"])
+        self.assertFalse([m for m in state["messages"] if "voice" in m])
+
+    def test_a_card_takes_a_spoken_answer_only_when_it_is_not_about_access_a_key_a_sign_in_or_money(self):
+        """Owner feature voice_notes, the voice study's section 6: a key, a sign-in, access and money never go by voice.
+        So needs[].voice, which shows the phone's microphone, is false on such a card, also on a sign-in card whose
+        fields the view does not give and on one whose words speak of money in Spanish, and the hub ignores spoken on
+        it, nor on an answered card. The bugs: a microphone on a card that renews a key or spends money, the note on
+        such an answer, and a card that names $HOME or a person "in charge" read as money."""
+        key = self.enrolled()
+        def card(title, why, **columns):
+            names = ",".join(["title", "why", "todo", "raised", "by", *columns])
+            return hub.ins(f"INSERT INTO needs({names}) VALUES({','.join('?' * (5 + len(columns)))})",
+                           (title, why, "Answer here", hub.now(), "manager", *columns.values()))
+        plain = card("Set the path", "Put the tools in $HOME/bin; Leo is in charge of the build.")
+        signs_in = card("Sign in to Codex", "The session needs it.", sign_in_agent="manager", sign_in_runtime="codex")
+        renews = card("Renew the App's key", "It ends soon.", github_key="example-org")
+        swaps = card("Change the server's key", "Its key is old.", key_swap_server="studio")
+        costs = card("Renew the domain", "It costs 12 EUR a year.")
+        spanish = card("La factura del dominio", "Hay que pagarla hoy.")
+        spends = card("¿Seguimos con los anuncios?", "Gastamos demasiado en ellos.")
+        after = card("El dominio", "Cuesta 20$ al año.")
+        status, page = self.call("/ui/mobile", source=PHONE, token=key)
+        self.assertEqual(status, 200, page)
+        self.assertEqual({n["id"]: n["voice"] for n in page["needs"]},
+                         {plain: True, signs_in: False, renews: False, swaps: False, costs: False, spanish: False,
+                          spends: False, after: False})
+        # each kind and each column of a card about access, a key or a person, and money in the words, take no voice
+        row = dict(hub.q1("SELECT * FROM needs WHERE id=?", (plain,)))
+        self.assertTrue(hub.need_voice(row))
+        never = [("kind " + kind, {"kind": kind}) for kind in ("secret", "takeover", "join", "question", "work")]
+        never += [("column " + column, {column: value}) for column, value in
+                  [("team_plan", "{}"), ("door_call", "a" * 64), ("door_host", "web-1"), ("github_app", "example-org"),
+                   ("github_key", "example-org"), ("key_swap_server", "web-1"), ("add_device", 1),
+                   ("sign_in_agent", "manager"), ("sign_in_runtime", "codex"), ("sign_in_server", "web-1")]]
+        never += [("Give", {"give_agent": "nova", "give_level": "write", "give_repos": '["example/web"]'}),
+                  ("an answered card", {"answer": "Done", "answered": hub.now()})]
+        never += [(words, {"title": words}) for words in
+                  ("Twenty pounds", "Ten yen", "Doscientos pesos", "Unas libras", "By credit card", "A bank transfer",
+                   "A wire transfer", "Renew it in CHF", "JPY", "MXN", "BRL", "CNY", "La cuota anual", "El cargo mensual",
+                   "La tarifa nueva", "El importe", "Abonar hoy", "Aboné ayer", "Facturación de octubre",
+                   "Se facturó", "Facturo hoy", "Reembolsó todo", "Que reembolsen todo", "Tarjeta de crédito",
+                   "Una transferencia bancaria", "Autoriza el cargo", "Un cargo no reconocido", "Cargo en la tarjeta",
+                   "La cuota del gimnasio")]
+        for what, fields in never:
+            self.assertFalse(hub.need_voice({**row, **fields}), what)
+        for words in ("Leo está a cargo del despliegue", "Nova se hace cargo", "Run cargo test", "El peso del archivo",
+                      "La cuota de la API", "comprobar"):       # ordinary words of a technical card
+            self.assertTrue(hub.need_voice({**row, "title": words}), words)
+        status, answer = self.call(f"/ui/needs/{costs}", {"request_id": str(uuid.uuid4()), "db": "test-generation",
+                                                          "answer": "Yes, renew it", "spoken": True},
+                                   source=PHONE, token=key)
+        self.assertEqual(status, 200, answer)
+        said = hub.q1("SELECT text FROM events WHERE id=?", (answer["event_id"],))["text"]
+        self.assertTrue(said.startswith(f"[owner] Answer to Needs-you N-{costs} (Renew the domain): Yes, renew it"),
+                        said)
+        self.assertIsNone(hub.q1("SELECT voice FROM ui_requests WHERE request_id=?", (answer["request_id"],))["voice"])
+
     # ---- the devices page of the Mac
     def test_the_mac_sees_each_device_its_key_and_its_open_code(self):
         status, before = self.call("/ui/owner/devices")

@@ -151,7 +151,8 @@ MEDIA_TYPES = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "j
                "md": "text/markdown", "markdown": "text/markdown", "csv": "text/csv", "json": "application/json",
                "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-               "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation"}
+               "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+               "m4a": "audio/mp4"}
 
 
 def media_type(name):

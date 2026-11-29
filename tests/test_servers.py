@@ -1582,6 +1582,21 @@ class ServerService(Servers):
         self.assertEqual(svc.report(), 200)
         self.assertEqual([self.servers()[1]["mini"]["reading"][k] for k in ("updating", "heard")], [None, None])
 
+    def test_the_reading_names_the_address_that_the_server_takes_its_code_from(self):
+        """The server service's reading names its repository address (server.json's repo), from which the hub's last
+        step of the keyed configuration ref knows whether this server still fetches over git:// (Hub core's route 2,
+        which drops the vault wait only for such a server). A bug here leaves the field out, and every joined server
+        keeps that wait; or it names another address than the one that the server fetches from."""
+        self.join_by_script(self.code()["code"])
+        svc = self.service()
+        self.assertEqual(svc.reading()["repo"], str(self.root / "origin.git"))
+        svc.repo = "https://someone:a-token@git.example.com/fleet.git"     # a user part never leaves the machine
+        self.assertEqual(svc.reading()["repo"], "https://git.example.com/fleet.git")
+        svc.repo = "https://someone:a-t@ken@git.example.com/fleet.git"     # an "@" inside the token goes too
+        self.assertEqual(svc.reading()["repo"], "https://git.example.com/fleet.git")
+        svc.repo = None
+        self.assertNotIn("repo", svc.reading())
+
     def test_the_join_makes_a_key_saves_the_server_and_sends_only_the_sha256(self):
         answer = self.code()
         self.join_by_script(answer["code"])

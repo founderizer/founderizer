@@ -77,7 +77,8 @@ FILE_TYPES = {"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "i
               "text/csv": ".csv", "application/json": ".json",
               "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
               "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
-              "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx"}
+              "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
+              "audio/mp4": ".m4a"}
 FILE_EXTENSIONS = {**{ext: mime for mime, ext in FILE_TYPES.items()}, ".jpeg": "image/jpeg"}
 PYTHON_TYPES = mimetypes.MimeTypes()
 MIME_TOKEN = re.compile(r"[a-z0-9][a-z0-9!#$&^_.+-]{0,126}/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}")     # RFC 6838
