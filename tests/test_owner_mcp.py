@@ -4697,6 +4697,29 @@ def company_png(red=1, extra=b"", after=b"", size=64):
         png_chunk(b"IDAT", zlib.compress(bytes(rows))) + png_chunk(b"IEND", b"") + after
 
 
+def company_sips(width, height, record, fail=()):
+    """A stand-in for owner_mcp.sips_run, with sips's answers for a picture of `width` x `height`: `-g` gives its size,
+    and each `-z` writes a BMP of 24 bits, of one colour, of the frame that it asks for. Each command is recorded as
+    ("-g", the file that it read) or ("-z", the file that it read, the frame); a `-z` into a square of a side in
+    `fail` fails, as sips fails with a file that it cannot draw."""
+    def run(argv):
+        if argv[0] == "-g":
+            record.append(("-g", argv[-1]))
+            words = f"{argv[-1]}\n  pixelWidth: {width}\n  pixelHeight: {height}\n"
+            return subprocess.CompletedProcess(argv, 0, words.encode(), b"")
+        at, out = argv.index("-z"), argv.index("--out")
+        frame = (int(argv[at + 2]), int(argv[at + 1]))
+        record.append(("-z", argv[out - 1], frame))
+        if max(frame) in fail:
+            return subprocess.CompletedProcess(argv, 1, b"", b"Error: Unable to render destination image")
+        stride = (frame[0] * 3 + 3) // 4 * 4
+        rows = (bytes((60, 30, 200)) * frame[0] + bytes(stride - frame[0] * 3)) * frame[1]
+        header = struct.pack("<IiiHHIIiiII", 40, frame[0], frame[1], 1, 24, 0, len(rows), 2835, 2835, 0, 0)
+        pathlib.Path(argv[out + 1]).write_bytes(b"BM" + struct.pack("<IHHI", 54 + len(rows), 0, 0, 54) + header + rows)
+        return subprocess.CompletedProcess(argv, 0, b"", b"")
+    return run
+
+
 def parity_cases():
     """The fixed script: each tool that both programs have, once with arguments from its schema, and the cases of the
     shared part and the nine writes. `answer(state, request)` answers a request before the stand-in hub's own."""
@@ -5888,8 +5911,11 @@ class CompanyLogoFile(unittest.TestCase):
     def test_a_file_that_is_no_picture_never_leaves_this_computer(self):
         """A text, a private key, a file that only starts as a PNG, a PNG with bytes after its end and one of more than
         12,288 bytes are refused before any request with no sips; a PDF, a PostScript file and an SVG are refused as no
-        picture before sips would run (the program inside the app reads none of them); a whole PNG of 64 x 64 goes,
-        as it is. Bug: logo_file names a wrong file, and its bytes go to the hub (the area's rule for both copies)."""
+        picture before sips would run (the program inside the app reads none of them); and none of them makes the read
+        of the hub's features that a picture makes (owner API 1.398). A whole PNG of 64 x 64 goes, as it is, and with
+        no sips, alone also to a hub that takes the large logo, with words that say so. Bugs: logo_file names a wrong
+        file, and its bytes go to the hub (the area's rule for both copies); the hub is read for a file that is no
+        picture; a ready logo is refused, or goes with no word, where no large one can be drawn."""
         folder = pathlib.Path(tempfile.mkdtemp(prefix="fleet-logo-"))
         self.addCleanup(shutil.rmtree, str(folder), True)
         start = owner_mcp.PNG_SIGNATURE + b"\x00\x00\x00\x0dIHDR" + struct.pack(">IIBBBBB", 32, 32, 8, 6, 0, 0, 0)
@@ -5903,29 +5929,33 @@ class CompanyLogoFile(unittest.TestCase):
         documents = {"contract.pdf": b"\x00\x01 a header %PDF-1.7\n1 0 obj << >> endobj\n%%EOF\n",
                      "page.eps": b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 10 10\n",
                      "logo.svg": b"\xef\xbb\xbf\n  <svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'/>"}
-        sent = []
+        sent, asked = [], []
         tools = {t["name"]: t for t in owner_mcp.tools()}
         with patch.dict(owner_mcp.TOOLS, tools, clear=True), patch.object(owner_mcp, "SIPS", str(folder / "no-sips")), \
-                patch.object(owner_mcp, "command", lambda *a, **k: sent.append(a) or {"name": None, "logo": None}):
+                patch.object(owner_mcp, "command", lambda *a, **k: sent.append(a) or {"name": None, "logo": None}), \
+                patch.object(owner_mcp, "hub_takes_large", lambda: asked.append(1) or True):
             for files, words in ((no_sips, owner_mcp.LOGO_NO_SIPS), (documents, owner_mcp.LOGO_NOT_A_PICTURE)):
                 for name, data in files.items():
                     (folder / name).write_bytes(data)
                     with self.subTest(file=name):
                         self.assertEqual(owner_mcp.call_tool("save_company", {"logo_file": str(folder / name)}),
                                          (words, True))
-            self.assertEqual(sent, [])
+            self.assertEqual((sent, asked), ([], []))
             (folder / "logo.png").write_bytes(company_png())
             text, bad = owner_mcp.call_tool("save_company", {"logo_file": str(folder / "logo.png")})
         self.assertFalse(bad, text)
-        self.assertEqual(json.loads(text), {"name": None, "logo": None, "picture": owner_mcp.LOGO_AS_IS})
-        self.assertEqual([(route, base64.b64decode(body["png"])) for route, body, *_ in sent],
-                         [("/ui/company", company_png())])
+        self.assertEqual(json.loads(text), {"name": None, "logo": None, "logo128": None,
+                                            "picture": f"{owner_mcp.LOGO_AS_IS} {owner_mcp.LOGO_SMALL_ALONE}"})
+        self.assertEqual([(route, sorted(body), base64.b64decode(body["png"])) for route, body, *_ in sent],
+                         [("/ui/company", ["png"], company_png())])
+        self.assertEqual(asked, [1])
 
     def test_a_sips_that_fails_or_a_copy_that_fails_says_so_and_sends_nothing(self):
         """With a stand-in for the run of sips and for the folder of the copy (no real sips, so this runs everywhere): a
         sips that takes too long, one that a signal stops, and a copy that the disk refuses each say what happened,
-        in words that name no path of this computer, and nothing is sent. Bug: the catch of a timeout moves under
-        the general one, and a slow sips says "not a picture", or a full disk shows the temporary folder's path."""
+        in words that name no path of this computer, and nothing is sent, and the hub's features are not read. Bug:
+        the catch of a timeout moves under the general one, and a slow sips says "not a picture", or a full disk shows
+        the temporary folder's path."""
         folder = pathlib.Path(tempfile.mkdtemp(prefix="fleet-logo-"))
         self.addCleanup(shutil.rmtree, str(folder), True)
         (folder / "small.png").write_bytes(company_png(size=32))           # no ready logo: it goes to sips
@@ -5941,7 +5971,8 @@ class CompanyLogoFile(unittest.TestCase):
             raise OSError(28, "No space left on device")
         tools = {t["name"]: t for t in owner_mcp.tools()}
         with patch.dict(owner_mcp.TOOLS, tools, clear=True), patch.object(owner_mcp, "SIPS", sys.executable), \
-                patch.object(owner_mcp, "command", lambda *a, **k: sent.append(a) or {"name": None, "logo": None}):
+                patch.object(owner_mcp, "command", lambda *a, **k: sent.append(a) or {"name": None, "logo": None}), \
+                patch.object(owner_mcp, "hub_takes_large", lambda: sent.append("a read of the hub") or True):
             for name, stand_in, words in (("late", patch.object(owner_mcp.subprocess, "run", late),
                                            owner_mcp.LOGO_SIPS_LATE),
                                           ("stopped", patch.object(owner_mcp.subprocess, "run", stopped),
@@ -5953,6 +5984,108 @@ class CompanyLogoFile(unittest.TestCase):
         self.assertEqual(sent, [])
         self.assertEqual(owner_mcp.LOGO_SIPS_LATE, "sips did not finish reading logo_file in 60 seconds. Nothing was "
                                                    "sent.")
+
+    def test_each_size_is_drawn_from_one_copy_of_the_file_and_the_copy_goes_before_the_post(self):
+        """With a stand-in for sips (so this runs everywhere), owner API 1.398: a picture that is no ready logo is read
+        for its size once, then the hub is asked whether it takes the large logo (save_company's fresh read), then
+        each size that goes is drawn from the same copy of the file, the large one never from the small one's
+        picture; to a hub that takes it, both PNGs go in one POST, 64 and 128 px a side, each within its bytes, and
+        to any other hub the small one alone, with one draw; the copy's folder is gone before the POST. A ready logo
+        goes as it is, with the large one drawn from it, or alone with words when that draw fails. A picture above
+        the pixel limit is refused with no question to the hub and no draw, and a failed draw of either size
+        refuses the call: nothing is sent. Bugs: the large logo is scaled up from the small one, and is blurred; a
+        failed draw of the large one sends the small one with no word; the hub is read before the file is known to
+        be a picture; the copy stays on the disk."""
+        folder = pathlib.Path(tempfile.mkdtemp(prefix="fleet-logo-"))
+        self.addCleanup(shutil.rmtree, str(folder), True)
+        (folder / "wide.png").write_bytes(company_png(size=32))           # no ready logo: it goes to sips
+        (folder / "logo.png").write_bytes(company_png())
+        wide, ready, sent, record = str(folder / "wide.png"), str(folder / "logo.png"), [], []
+
+        def post(route, body, *_args):
+            copy = next(one[1] for one in record if one[0] == "-g")
+            sent.append((route, body, os.path.exists(os.path.dirname(copy))))
+            return {"name": None, "logo": "a", **({"logo128": "b"} if "png128" in body else {})}
+
+        def save(place, large, width=200, height=100, fail=()):
+            record.clear()
+            sent.clear()
+            with patch.object(owner_mcp, "sips_run", company_sips(width, height, record, fail)), \
+                    patch.object(owner_mcp, "hub_takes_large", lambda: record.append(("large", large)) or large):
+                return owner_mcp.call_tool("save_company", {"logo_file": place})
+        made = "The picture went as a PNG of 64 x 64 px, fitted whole on a clear ground."
+        tools = {t["name"]: t for t in owner_mcp.tools()}
+        with patch.dict(owner_mcp.TOOLS, tools, clear=True), patch.object(owner_mcp, "SIPS", sys.executable), \
+                patch.object(owner_mcp, "command", post):
+            for large, sides, said in ((True, (64, 128), f"{made} {owner_mcp.LOGO_LARGE_WENT}."), (False, (64,), made)):
+                with self.subTest(large=large):
+                    text, bad = save(wide, large)
+                    self.assertFalse(bad, text)
+                    copy = record[0][1]
+                    self.assertEqual(record, [("-g", copy), ("large", large)] +
+                                     [("-z", copy, owner_mcp.fitted_size(200, 100, side)) for side in sides])
+                    self.assertEqual(json.loads(text), {"name": None, "logo": "a", "logo128": "b" if large else None,
+                                                        "picture": said})
+                    [(route, body, there)] = sent
+                    self.assertEqual((route, sorted(body), there),
+                                     ("/ui/company", ["png", "png128"][:len(sides)], False))
+                    for field, side, most in (("png", 64, 12288), ("png128", 128, 14336))[:len(sides)]:
+                        png = base64.b64decode(body[field])
+                        self.assertEqual(png[16:24], struct.pack(">II", side, side))
+                        self.assertLessEqual(len(png), most)
+            for fail, said in (((), f"{owner_mcp.LOGO_AS_IS} {owner_mcp.LOGO_LARGE_WENT}."),
+                               ((128,), f"{owner_mcp.LOGO_AS_IS} {owner_mcp.LOGO_SMALL_ALONE}")):
+                with self.subTest(ready=fail):
+                    text, bad = save(ready, True, 64, 64, fail)
+                    self.assertEqual(json.loads(text)["picture"], said)
+                    copy = record[1][1]
+                    self.assertEqual(record, [("large", True), ("-g", copy), ("-z", copy, (128, 128))])
+                    [(_route, body, there)] = sent
+                    self.assertEqual((base64.b64decode(body["png"]), sorted(body), there),
+                                     (company_png(), ["png", "png128"][:2 - len(fail)], False))
+            for width, fail, words, draws in ((20000, (), owner_mcp.LOGO_TOO_MANY_PIXELS, []),
+                                              (200, (64,), owner_mcp.LOGO_NOT_A_PICTURE, [64]),
+                                              (200, (128,), owner_mcp.LOGO_NOT_A_PICTURE, [64, 128])):
+                with self.subTest(width=width, fail=fail):
+                    self.assertEqual(save(wide, True, width, 10000 if width > 200 else 100, fail), (words, True))
+                    self.assertEqual(sent, [])
+                    self.assertEqual([max(one[2]) for one in record if one[0] == "-z"], draws)
+                    self.assertEqual(("large", True) in record, bool(draws))
+                    self.assertFalse(os.path.exists(os.path.dirname(record[0][1])))
+
+    def test_a_hub_that_refuses_the_large_logo_after_its_head_named_it_is_said_to_be_older(self):
+        """The one race of owner API 1.398, with a stand-in for the hub and for sips: the head names company_large,
+        and the hub that the POST reaches (one that went back to a release of before in between) refuses png128 as an
+        unknown field with a 400. The tool says, in the words of the program inside the app (OwnerHub.unknownToTheHub
+        takes that 400 too), that the hub can be older; and the next call reads the head again and sends png alone.
+        Bugs: the owner's AI session reads only "unknown field png128" and looks for a fault of the tool; the next
+        call sends png128 again from the features that the session read before."""
+        folder = pathlib.Path(tempfile.mkdtemp(prefix="fleet-logo-"))
+        self.addCleanup(shutil.rmtree, str(folder), True)
+        (folder / "wide.png").write_bytes(company_png(size=32))           # no ready logo: it goes to sips
+        seen, features, place = [], [owner_mcp.COMPANY_LARGE], str(folder / "wide.png")
+
+        def hub_call(method, path, body=None, **_kw):
+            seen.append((method, path.split("?")[0], sorted(body or {})))
+            if method == "GET":
+                return owner_mcp.Answer(200, {"db": "g1", "ui_features": list(features)}, b"", {})
+            if "png128" in body:
+                return owner_mcp.Answer(400, {"error": "unknown field png128"}, b"", {})
+            return owner_mcp.Answer(200, {"ok": True, "name": None, "logo": "a"}, b"", {})
+        tools = {t["name"]: t for t in owner_mcp.tools()}
+        with patch.dict(owner_mcp.TOOLS, tools, clear=True), patch.object(owner_mcp, "SIPS", sys.executable), \
+                patch.object(owner_mcp, "sips_run", company_sips(200, 100, [])), \
+                patch.object(owner_mcp, "call", hub_call), patch.dict(owner_mcp.GENERATION, db=None, features=None):
+            first = owner_mcp.call_tool("save_company", {"logo_file": place})
+            features.clear()                                # the hub that answered is of a release of before
+            text, bad = owner_mcp.call_tool("save_company", {"logo_file": place})
+        self.assertEqual(first, ("The hub refused the company's name and logo (400): unknown field png128\n"
+                                 f"{owner_mcp.OLDER_HUB}", True))
+        self.assertFalse(bad, text)
+        self.assertEqual(json.loads(text)["logo128"], None)
+        self.assertEqual(seen, [("GET", "/ui/state", []),
+                                ("POST", "/ui/company", ["db", "png", "png128", "request_id"]),
+                                ("GET", "/ui/state", []), ("POST", "/ui/company", ["db", "png", "request_id"])])
 
     def test_a_hub_that_does_not_serve_the_route_is_said_to_be_older(self):
         """A hub of a release before owner API 1.349 answers 404 "not found" to POST /ui/company: the tool says, in the

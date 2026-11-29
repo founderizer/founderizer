@@ -2425,10 +2425,13 @@ UI_FEATURES = ["direct_chat", "corrections", "thread_events", "task_controls", "
                                     # POST /ui/servers/made, POST /ui/servers/made/swept) and the mark of an install's
                                     # end (POST /ui/servers/<server>/install-ended, servers[].install_ended of GET
                                     # /ui/servers); nothing on the owner's screen (UI-API.md 1.362)
-               "state_changes"]     # the owner, 26 November 2026 ("can yuo do them all?" to the resource findings):
+               "state_changes",     # the owner, 26 November 2026 ("can yuo do them all?" to the resource findings):
                                     # GET /ui/state?changes=1&base=<window> gives only what changed since the window
                                     # that the reader holds, and the whole window when the hub no longer holds it
                                     # (state_answer, UI-API.md 1.370)
+               "company_large"]     # piece 4 of the company's logo (the Teams coordinator's D149 and D150): this hub's
+                                    # POST /ui/company takes png128, the large logo beside the small one (UI-API.md
+                                    # 1.398). Always listed, also with no Teams: the route itself says teams_off
 # The junction: each lane adds its own feature name here, and /ui/state and /ui/mobile both answer with this one list.
 # Two names are not here because they are not always true: central_vault, which ui_features() adds only while the
 # central vault answers (central_ok), and contact_roles, only while the fleet setting contacts.v2 is on: the app
@@ -99815,12 +99818,15 @@ class Handler(BaseHTTPRequestHandler):
         return self.json(200, dict(part.company_view(), db=generation), {"Cache-Control": "no-store"})
 
     def ui_company(self):
-        """POST /ui/company {"name", "png"} (feature company, Founderizer for Teams; decisions D87, D88 and D90): the
-        owner sets or removes the company's name or its logo, in the Teams part company. A field that the request
-        lacks stays as it is. teams_off and teams_part_missing (need_teams) leave no record."""
+        """POST /ui/company {"name", "png", "png128"} (feature company, Founderizer for Teams; decisions D87, D88, D90
+        and D149): the owner sets or removes the company's name or its logo, in the Teams part company, and with the
+        small logo its large one (png128, owner API 1.398, which the fixed feature company_large names: an app sends it
+        only to a hub that lists that name, because a hub of before refuses an unknown field). A field that the request
+        lacks stays as it is; the rules of each field are the part's (company_body). teams_off and teams_part_missing
+        (need_teams) leave no record."""
         def read(data):
             part = teams_part("company", need=True)
-            self.only(data, ("name", "png"))
+            self.only(data, ("name", "png", "png128"))
             return part.company_body(data)
 
         def act(body):

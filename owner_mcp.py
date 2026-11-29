@@ -1568,29 +1568,39 @@ def read_attachment(args):
             "mime": (answer.headers.get("Content-Type") or "").split(";")[0].strip()}
 
 
-# ---- the company's name and logo (Founderizer for Teams; owner API 1.349, decisions D87, D88, D90 and D115)
+# ---- the company's name and logo (Founderizer for Teams; owner API 1.349 and 1.398, decisions D87, D88, D90, D115,
+# D149 and D150)
 #
-# **The logo is a PNG of 64 x 64 pixels in at most 12,288 bytes** (teams_company.PNG_SIDE and PNG_MOST, which
-# test_teams_company holds these two to; the table carries them as COMPANY_LOGO for the program inside the app, with
-# the words that both programs say for a picture that does not go). The one rule of the picture, the same in the
-# program inside the app (`CompanyLogo`, which the app's Settings rows use too):
-# - A whole PNG of that size goes as it is, with its colour profile, which the hub keeps (D115): whole by a walk of its
-#   chunks here (`logo_as_is`). Any other PNG of that size is drawn again, as any other picture.
+# **The logo is a PNG of 64 x 64 pixels in at most 12,288 bytes** (teams_company.PNG_SIDE and PNG_MOST), **and its
+# large one a PNG of 128 x 128 in at most 14,336** (PNG128_SIDE and PNG128_MOST), which test_teams_company holds these
+# to; the table carries them as COMPANY_LOGO for the program inside the app, with the words that both programs say for
+# a picture that does not go. The one rule of the picture, the same in the program inside the app (`CompanyLogo`,
+# which the app's Settings rows use too):
+# - A whole PNG of 64 x 64 goes as it is as the small picture, with its colour profile, which the hub keeps (D115):
+#   whole by a walk of its chunks here (`logo_as_is`). Each other picture, and the large one always, is drawn from the
+#   file. Any other PNG of that size is drawn again, as any other picture.
+# - The large one goes only to a hub that lists company_large (owner API 1.398): save_company reads the hub's head
+#   again once, after the file's own checks and before any draw, and draws the large one only then. A hub of before
+#   gets the small one alone, as before. A ready 64 px PNG goes alone when no large one can be drawn from it.
 # - Each kind of file that the system's picture code of the app does not read is no picture here either, also where
 #   sips reads it: `sips --formats` lists two that ImageIO's CGImageSourceCopyTypeIdentifiers() does not, a PDF and an
 #   SVG (macOS 27.0.1), and a PostScript file (EPS) is turned by sips into a PDF first (`not_a_picture_here`). So a
 #   wrong path to a document sends no picture of its first page.
 # - A picture of more than LOGO_PIXELS_MOST pixels is refused before it is decoded (a few MB of PNG can make sips or
-#   ImageIO take gigabytes).
-# - Any other picture is fitted whole into the square, centred, on a clear ground (scaled up when small, never cut;
-#   `fitted_size`), turned as its EXIF says, in sRGB, with the chunks IHDR, sRGB, IDAT and IEND alone (no profile,
-#   text, EXIF or time), and takes fewer colour bits, step by step, until it fits. The deflate is zlib's at level 9 in
-#   both programs (the app links the system's libz), so the same pixels give the same bytes; the pixels themselves are
-#   scaled by sips here and by CoreGraphics there, and can differ (OWNER-MCP.md says so).
+#   ImageIO take gigabytes): once, before either size.
+# - Each size is scaled from the source, never one from the other: fitted whole into its square, centred, on a clear
+#   ground (scaled up when small, never cut; `fitted_size`), turned as its EXIF says, in sRGB, with the chunks IHDR,
+#   sRGB, IDAT and IEND alone (no profile, text, EXIF or time), and it takes fewer colour bits, step by step, until it
+#   fits. The large one always fits (measured: opaque noise at one bit a sample is under 14,336 bytes). The deflate is
+#   zlib's at level 9 in both programs (the app links the system's libz), so the same pixels give the same bytes; the
+#   pixels themselves are scaled by sips here and by CoreGraphics there, and can differ (OWNER-MCP.md says so).
 # Nothing leaves this computer before the file is a picture here.
 LOGO_SIDE = 64
 LOGO_MOST = 12288
+LOGO128_SIDE = 128
+LOGO128_MOST = 14336
 LOGO_PIXELS_MOST = 100_000_000
+COMPANY_LARGE = "company_large"     # the hub's feature: its POST /ui/company takes png128 (owner API 1.398)
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 PNG_CRITICAL = (b"IHDR", b"PLTE", b"IDAT", b"IEND")
 SIPS = "/usr/bin/sips"          # macOS's own picture program: this file has no picture code of the standard library
@@ -1615,6 +1625,9 @@ LOGO_SIPS_STOPPED = "sips stopped while it read logo_file (signal {}). Nothing w
 LOGO_AS_IS = "The picture went as it was: a PNG of 64 x 64 px."
 LOGO_MADE, LOGO_FITTED, LOGO_FEWER = ("The picture went as a PNG of 64 x 64 px", "fitted whole on a clear ground",
                                       "with fewer colours")
+# The words of the large picture, after the small one's: what went beside it, or that it went alone.
+LOGO_LARGE_WENT = "A PNG of 128 x 128 px went beside it"
+LOGO_SMALL_ALONE = "No PNG of 128 x 128 px could be drawn from it here, so it went alone."
 # OwnerHub.olderHub of the program inside the app, which it adds to each answer of a hub that does not know a route or
 # a field: save_company says it too, for its route (owner API 1.349), which a hub of an older release does not serve.
 OLDER_HUB = ("This hub can be older than the Founderizer app on this Mac: a route or a field that it does not know yet "
@@ -1622,10 +1635,12 @@ OLDER_HUB = ("This hub can be older than the Founderizer app on this Mac: a rout
 
 
 def save_company(args):
-    """`POST /ui/company` (owner API 1.349): the company's name, its logo, or both, which a member's app shows over the
-    company's agents from a later release. A field left out stays as it is, and null removes it. The logo goes as the
-    PNG that `company_logo` makes from the file, and never as the file's own bytes unless the file is such a PNG. The
-    answer: the hub's two values, and with a file, in words, what went."""
+    """`POST /ui/company` (owner API 1.349 and 1.398): the company's name, its logo, or both, which a member's app shows
+    over the company's agents from a later release. A field left out stays as it is, and null removes it. The logo goes
+    as the PNG that `company_logo` makes from the file, and never as the file's own bytes unless the file is such a
+    PNG; to a hub that lists company_large, its large one goes beside it in the same POST. The answer: the hub's
+    values (`logo128` null when the hub's answer has none: a hub of before owner API 1.373, or a receipt of before it),
+    and with a file, in words, what went."""
     if "name" not in args and "logo_file" not in args:
         raise Refused(COMPANY_NOTHING)
     body, said = {}, None
@@ -1635,23 +1650,39 @@ def save_company(args):
         if args["logo_file"] is None:
             body["png"] = None
         else:
-            png, said = company_logo(args["logo_file"])
+            png, png128, said = company_logo(args["logo_file"], hub_takes_large)
             body["png"] = base64.b64encode(png).decode("ascii")
+            if png128 is not None:
+                body["png128"] = base64.b64encode(png128).decode("ascii")
     try:
         answer = command("/ui/company", body, "the company's name and logo", args.get("request_id"))
     except Refused as e:
-        if str(e).endswith("(404): not found"):     # hub.py's dispatch for a route that it does not serve
+        # hub.py's dispatch for a route that it does not serve (a hub of before owner API 1.349), and its `only` for
+        # png128 (the one race of 1.398: a hub that went back to a release of before after the read of its head), with
+        # the words of the program inside the app, which adds them to both (OwnerHub.unknownToTheHub)
+        if str(e).endswith(("(404): not found", "(400): unknown field png128")):
             raise Refused(f"{e}\n{OLDER_HUB}") from None
         raise
     data = answer if isinstance(answer, dict) else {}
-    return dict({"name": data.get("name"), "logo": data.get("logo")}, **({"picture": said} if said else {}))
+    return dict({"name": data.get("name"), "logo": data.get("logo"), "logo128": data.get("logo128")},
+                **({"picture": said} if said else {}))
 
 
-def company_logo(where):
-    """**The logo's PNG from a picture file of this Mac**, and the words of what was done. The file is checked here as
-    a picture before any byte leaves: a whole PNG of 64 x 64 in at most LOGO_MOST bytes goes as it is (`logo_as_is`),
-    and every other file goes only as the PNG that this server draws from what sips read in it (`sips_fit`,
-    `logo_made`), so a wrong path (a text, a key, a document) sends nothing of the file."""
+def hub_takes_large():
+    """**One fresh read of the hub's head** (owner API 1.398): True when the hub lists company_large, so that it takes
+    the large logo. The features are kept between calls, as the generation is (`generation`), so a hub that took a
+    release in this session, or that went back, is read here again before a POST with a file."""
+    generation(fresh=True)
+    return COMPANY_LARGE in (GENERATION["features"] or [])
+
+
+def company_logo(where, large=lambda: False):
+    """**The logo's PNGs from a picture file of this Mac**: (the small one, the large one or None, the words of what was
+    done). The file is checked here as a picture before any byte leaves and before `large` (save_company's fresh read
+    of the hub) is asked: a whole PNG of 64 x 64 in at most LOGO_MOST bytes goes as it is as the small one
+    (`logo_as_is`), and every other file goes only as the PNG that this server draws from what sips read in it
+    (`sips_fit`, `logo_made`), so a wrong path (a text, a key, a document) sends nothing of the file. The large one is
+    drawn from the file only when `large` says that it goes."""
     if not isinstance(where, str) or not where.strip():
         raise Refused(LOGO_FILE)
     place = local_place(where)              # a NUL first, before "~" is expanded
@@ -1669,12 +1700,31 @@ def company_logo(where):
         raise Refused(f"logo_file is {len(data)} bytes; a picture for the logo is at most "
                       f"{ATTACH_MAX // (1024 * 1024)} MiB.")
     if logo_as_is(data):
-        return data, LOGO_AS_IS
+        png128, said = None, LOGO_AS_IS
+        if large():
+            try:            # a ready 64 px PNG goes alone when no large one can be drawn from it
+                if not os.path.isfile(SIPS):
+                    raise Refused(LOGO_NO_SIPS)
+                png128, bits = logo_drawn(*sips_fit(data, lambda: (LOGO128_SIDE,))[0], LOGO128_SIDE, LOGO128_MOST)
+                said += " " + large_words(bits)
+            except Refused:
+                png128, said = None, f"{said} {LOGO_SMALL_ALONE}"
+        return data, png128, said
     if not_a_picture_here(data):
         raise Refused(LOGO_NOT_A_PICTURE)
     if not os.path.isfile(SIPS):
         raise Refused(LOGO_NO_SIPS)
-    return logo_made(*sips_fit(data))
+    fitted = sips_fit(data, lambda: (LOGO_SIDE, LOGO128_SIDE) if large() else (LOGO_SIDE,))
+    png, said = logo_made(*fitted[0])
+    if len(fitted) == 1:
+        return png, None, said
+    png128, bits = logo_drawn(*fitted[1], LOGO128_SIDE, LOGO128_MOST)
+    return png, png128, f"{said} {large_words(bits)}"
+
+
+def large_words(bits):
+    """The words of the large picture that went, at `bits` a sample."""
+    return LOGO_LARGE_WENT + (f", {LOGO_FEWER}" if bits < 8 else "") + "."
 
 
 def logo_as_is(data):
@@ -1708,12 +1758,12 @@ def not_a_picture_here(data):
         data.removeprefix(b"\xef\xbb\xbf").lstrip(b" \t\r\n").startswith(b"<")
 
 
-def fitted_size(width, height):
-    """**The frame of a picture in the square**, the same in both programs (`CompanyLogo.fittedSize`): the longer side
-    is LOGO_SIDE, and the shorter one in proportion, rounded half up in whole numbers, and at least 1 pixel."""
+def fitted_size(width, height, side=LOGO_SIDE):
+    """**The frame of a picture in a square of `side`**, the same in both programs (`CompanyLogo.fittedSize`): the
+    longer side is `side`, and the shorter one in proportion, rounded half up in whole numbers, and at least 1 pixel."""
     long, short = max(width, height), min(width, height)
-    fitted = max(1, (2 * short * LOGO_SIDE + long) // (2 * long))
-    return (LOGO_SIDE, fitted) if width >= height else (fitted, LOGO_SIDE)
+    fitted = max(1, (2 * short * side + long) // (2 * long))
+    return (side, fitted) if width >= height else (fitted, side)
 
 
 def sips_run(argv):
@@ -1729,17 +1779,20 @@ def sips_run(argv):
     return done
 
 
-def sips_fit(data):
-    """**The picture fitted into the square by sips**, turned as its EXIF says, in sRGB, as (width, height, RGBA rows):
-    first its size (`sips -g`), refused above LOGO_PIXELS_MOST before any decode; then the frame of `fitted_size`,
-    which sips takes as it stores the picture and gives turned (`-z`), in a BMP, which has no orientation, so sips
-    turns the picture itself. It reads a copy in a folder of its own, which goes at the end."""
+def sips_fit(data, sides=lambda: (LOGO_SIDE,)):
+    """**The picture fitted into each square by sips**, turned as its EXIF says, in sRGB, as a list of (width, height,
+    RGBA rows), one for each side that `sides()` gives: first its size (`sips -g`, once), refused above
+    LOGO_PIXELS_MOST before any decode; then `sides()` (save_company's fresh read of the hub, after the file's own
+    checks and before any draw); then for each side the frame of `fitted_size`, which sips takes as it stores the
+    picture and gives turned (`-z`), in a BMP, which has no orientation, so sips turns the picture itself. Each size is
+    scaled from the same copy of the source, never from the other size, and a failure of any `-z` refuses the whole.
+    It reads a copy in a folder of its own, which goes at the end, before any POST."""
     try:
         folder = tempfile.mkdtemp(prefix="founderizer-logo-")
     except OSError as e:
         raise Refused(LOGO_NOT_COPIED.format(e.strerror or "an error of the system")) from None
     try:
-        source, fitted = os.path.join(folder, "picture"), os.path.join(folder, "fitted.bmp")
+        source = os.path.join(folder, "picture")
         try:
             with open(source, "xb") as copy:
                 copy.write(data)
@@ -1755,30 +1808,35 @@ def sips_fit(data):
         width, height = found["pixelWidth"], found["pixelHeight"]
         if width * height > LOGO_PIXELS_MOST:
             raise Refused(LOGO_TOO_MANY_PIXELS)
-        frame = fitted_size(width, height)
-        done = sips_run(["-s", "format", "bmp", "-z", str(frame[1]), str(frame[0]), "--matchTo", SRGB, source,
-                         "--out", fitted])
-        if done.returncode != 0 or not os.path.isfile(fitted):
-            raise Refused(LOGO_NOT_A_PICTURE)
-        with open(fitted, "rb") as bmp:
-            made = bmp_pixels(bmp.read())
-        if made[:2] not in (frame, frame[::-1]):        # turned, or not, by its EXIF
-            raise Refused(LOGO_NOT_A_PICTURE)
+        made = []
+        for side in sides():
+            frame = fitted_size(width, height, side)
+            fitted = os.path.join(folder, f"fitted-{side}.bmp")
+            done = sips_run(["-s", "format", "bmp", "-z", str(frame[1]), str(frame[0]), "--matchTo", SRGB, source,
+                             "--out", fitted])
+            if done.returncode != 0 or not os.path.isfile(fitted):
+                raise Refused(LOGO_NOT_A_PICTURE)
+            with open(fitted, "rb") as bmp:
+                pixels = bmp_pixels(bmp.read(), side)
+            if pixels[:2] not in (frame, frame[::-1]):      # turned, or not, by its EXIF
+                raise Refused(LOGO_NOT_A_PICTURE)
+            made.append(pixels)
         return made
     finally:
         shutil.rmtree(folder, ignore_errors=True)
 
 
-def bmp_pixels(data):
-    """(width, height, RGBA rows from the top) of the BMP that sips writes: 24 bits of BGR, or 32 bits of BGRA with the
-    masks of that order, its rows from the top or from the bottom, each padded to 4 bytes. Any other: not a picture."""
+def bmp_pixels(data, side=LOGO_SIDE):
+    """(width, height, RGBA rows from the top) of the BMP that sips writes, of at most `side` pixels a side: 24 bits of
+    BGR, or 32 bits of BGRA with the masks of that order, its rows from the top or from the bottom, each padded to 4
+    bytes. Any other: not a picture."""
     try:
         start, header, width, height, _planes, bits, packing = struct.unpack("<10xIIiiHHI", data[:34])
         masks = struct.unpack("<IIII", data[54:70]) if bits == 32 else None
     except struct.error:
         raise Refused(LOGO_NOT_A_PICTURE) from None
     down = abs(height)
-    if data[:2] != b"BM" or not 0 < width <= LOGO_SIDE or not 0 < down <= LOGO_SIDE or \
+    if data[:2] != b"BM" or not 0 < width <= side or not 0 < down <= side or \
             (bits, packing) not in ((24, 0), (32, 3)) or \
             masks not in (None, (0xFF0000, 0xFF00, 0xFF, 0xFF000000)) or header < (108 if masks else 40):
         raise Refused(LOGO_NOT_A_PICTURE)
@@ -1794,19 +1852,26 @@ def bmp_pixels(data):
 
 
 def logo_made(width, height, pixels):
-    """**The logo's PNG from RGBA rows of at most LOGO_SIDE pixels a side**: centred on a clear square of LOGO_SIDE
-    (left and top rounded down), at 8 bits a sample, then 7, 6, ... 1, until the PNG fits LOGO_MOST bytes; with the
-    words of what was done. Never fits: LOGO_TOO_LARGE."""
-    canvas = bytearray(LOGO_SIDE * LOGO_SIDE * 4)
-    left, top = (LOGO_SIDE - width) // 2, (LOGO_SIDE - height) // 2
+    """**The small logo's PNG from RGBA rows of at most LOGO_SIDE pixels a side** (`logo_drawn`), with the words of
+    what was done. Never fits: LOGO_TOO_LARGE."""
+    png, bits = logo_drawn(width, height, pixels, LOGO_SIDE, LOGO_MOST)
+    said = [LOGO_MADE] + [LOGO_FITTED] * (width != height) + [LOGO_FEWER] * (bits < 8)
+    return png, ", ".join(said) + "."
+
+
+def logo_drawn(width, height, pixels, side, most):
+    """**One size's PNG from RGBA rows of at most `side` pixels a side**: centred on a clear square of `side` (left
+    and top rounded down), at 8 bits a sample, then 7, 6, ... 1, until the PNG fits `most` bytes: (the PNG, its bits).
+    Never fits: LOGO_TOO_LARGE, for either size (the large one always fits, measured)."""
+    canvas = bytearray(side * side * 4)
+    left, top = (side - width) // 2, (side - height) // 2
     for y in range(height):
-        at = ((top + y) * LOGO_SIDE + left) * 4
+        at = ((top + y) * side + left) * 4
         canvas[at:at + width * 4] = pixels[y * width * 4:(y + 1) * width * 4]
     for bits in range(8, 0, -1):
-        png = png_of(fewer_bits(canvas, bits))
-        if len(png) <= LOGO_MOST:
-            said = [LOGO_MADE] + [LOGO_FITTED] * (width != height) + [LOGO_FEWER] * (bits < 8)
-            return png, ", ".join(said) + "."
+        png = png_of(fewer_bits(canvas, bits), side)
+        if len(png) <= most:
+            return png, bits
     raise Refused(LOGO_TOO_LARGE)
 
 
@@ -1821,12 +1886,12 @@ def fewer_bits(canvas, bits):
     return bytes(out)
 
 
-def png_of(rgba):
-    """A PNG of LOGO_SIDE x LOGO_SIDE RGBA pixels of 8 bits in sRGB: IHDR, sRGB (perceptual), one IDAT and IEND, and no
-    other chunk: no profile, text, EXIF or time. Each row takes the filter whose bytes, read as signed, have the least
-    sum of sizes, the first one on a tie (the PNG book's way)."""
-    stride, raw, prior = LOGO_SIDE * 4, bytearray(), bytes(LOGO_SIDE * 4)
-    for y in range(LOGO_SIDE):
+def png_of(rgba, side=LOGO_SIDE):
+    """A PNG of `side` x `side` RGBA pixels of 8 bits in sRGB: IHDR, sRGB (perceptual), one IDAT and IEND, and no other
+    chunk: no profile, text, EXIF or time. Each row takes the filter whose bytes, read as signed, have the least sum of
+    sizes, the first one on a tie (the PNG book's way)."""
+    stride, raw, prior = side * 4, bytearray(), bytes(side * 4)
+    for y in range(side):
         row = rgba[y * stride:(y + 1) * stride]
         left, above_left = bytes(4) + row[:-4], bytes(4) + prior[:-4]
         made = (row, bytes((r - a) & 255 for r, a in zip(row, left)),
@@ -1840,7 +1905,7 @@ def png_of(rgba):
 
     def chunk(kind, body):
         return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
-    return PNG_SIGNATURE + chunk(b"IHDR", struct.pack(">IIBBBBB", LOGO_SIDE, LOGO_SIDE, 8, 6, 0, 0, 0)) + \
+    return PNG_SIGNATURE + chunk(b"IHDR", struct.pack(">IIBBBBB", side, side, 8, 6, 0, 0, 0)) + \
         chunk(b"sRGB", b"\x00") + chunk(b"IDAT", zlib.compress(bytes(raw), 9)) + chunk(b"IEND", b"")
 
 
@@ -5799,8 +5864,9 @@ def tools():
                              "characters, or null to remove it. logo_file: the path of a picture file on this Mac, "
                              "or null to remove the logo. A whole PNG of 64 x 64 px in at most 12,288 bytes, as the "
                              "hub takes it, goes as it is, with its colour profile; any other picture goes as such "
-                             "a PNG in sRGB, fitted whole on a clear ground, and the answer's picture says which. A "
-                             "field left out stays as it is.",
+                             "a PNG in sRGB, fitted whole on a clear ground, and the answer's picture says which. The "
+                             "hub also keeps a 128 px logo for the join page: a picture of 128 px or more gives a "
+                             "sharp one. A field left out stays as it is.",
              {"name": {"type": ["string", "null"]}, "logo_file": {"type": ["string", "null"]}, **rid}, (),
              save_company),
         tool("Team",
@@ -6433,7 +6499,8 @@ def dump_tools(listed=None):
              "PAGE_TAKES": {page: list(words) for page, words in PAGE_TAKES.items()},
              "PAGE_WORDS": list(PAGE_WORDS), "PAGE_IN_PATH": list(PAGE_IN_PATH), "HISTORY_WORDS": list(HISTORY_WORDS),
              "COSTS_WORDS": list(COSTS_WORDS), "MEDIA_TYPES": dict(MEDIA_TYPES), "cloud_recipes": CLOUD_RECIPES,
-             "COMPANY_LOGO": {"side": LOGO_SIDE, "most": LOGO_MOST, "pixels_most": LOGO_PIXELS_MOST,
+             "COMPANY_LOGO": {"side": LOGO_SIDE, "most": LOGO_MOST, "large_side": LOGO128_SIDE,
+                              "large_most": LOGO128_MOST, "feature": COMPANY_LARGE, "pixels_most": LOGO_PIXELS_MOST,
                               "not_a_picture": LOGO_NOT_A_PICTURE, "too_many_pixels": LOGO_TOO_MANY_PIXELS,
                               "too_large": LOGO_TOO_LARGE, "older_hub": OLDER_HUB}}
     table["version"] = hashlib.sha256(json.dumps(table, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
