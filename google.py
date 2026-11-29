@@ -616,13 +616,28 @@ def gmail_ids(access, label_ids, after, before=None, limit=500):
     raise GoogleError("Gmail's list of messages did not end")      # no answer to use: not "more than the limit"
 
 
-def mime_message(to, cc, bcc, subject, body, reply=None):
-    """The base64url raw of a plain-text UTF-8 email without From (Gmail sets the owner's address). reply: a dict of
-    gmail_message, which the email answers in its thread. A header value with a line break is a ValueError."""
-    msg = email.message.EmailMessage(policy=email.policy.SMTP)
+def reply_subject(subject, reply):
+    """The subject that an email has when it goes out: its own, or, for a reply (a dict with the subject of the email
+    that it answers) with none, "Re: " and that subject, once. P1 T6's text of a draft (hub.draft_mail) shows this
+    one, so the person reads the subject that mime_message writes."""
     if reply and not (subject or "").strip():
         old = " ".join(str(reply.get("subject") or "").split())
-        subject = old if old.lower().startswith("re:") else "Re: " + old
+        return old if old.lower().startswith("re:") else "Re: " + old
+    return subject
+
+
+def mime_message(to, cc, bcc, subject, body, reply=None, sender=None, message_id=None):
+    """The base64url raw of a plain-text UTF-8 email, without From unless `sender` gives it (Gmail then sets the
+    account's own address). reply: a dict of gmail_message, which the email answers in its thread. message_id: the
+    email's own Message-ID, "<left@right>" (P1 T6: a person's Send of a draft, which the hub finds in Sent by it). A
+    header value with a line break is a ValueError."""
+    msg = email.message.EmailMessage(policy=email.policy.SMTP)
+    subject = reply_subject(subject, reply)
+    for key, value in (("From", sender), ("Message-ID", message_id)):
+        if value is not None:
+            if "\r" in value or "\n" in value:
+                raise ValueError(f"the {key} header has a line break")
+            msg[key] = value
     for key, value in (("To", to), ("Cc", cc), ("Bcc", bcc), ("Subject", subject)):
         value = ", ".join(value) if isinstance(value, (list, tuple)) else (value or "")
         if "\r" in value or "\n" in value:
@@ -655,6 +670,32 @@ def gmail_draft(access, raw, thread=None, draft_id=None):
 def gmail_send(access, raw, thread=None):
     found = _gmail(access, "POST", "/messages/send", body=_message(raw, thread))
     return {"id": found.get("id"), "thread": found.get("threadId")}
+
+
+def gmail_draft_exists(access, draft_id):
+    """True when the account has this draft, False when Gmail answers 404 (P1 T6: the hub deletes a draft after its
+    send, so a draft that is gone went out, or somebody deleted it). Any other answer is a GoogleError."""
+    try:
+        _gmail(access, "GET", "/drafts/" + _q(draft_id), {"format": "minimal"})
+    except GoogleError as e:
+        if e.status == 404:
+            return False
+        raise
+    return True
+
+
+def gmail_draft_delete(access, draft_id):
+    """Deletes one draft for good (P1 T6: after the hub sent its own text of it)."""
+    _gmail(access, "DELETE", "/drafts/" + _q(draft_id))
+
+
+def gmail_sent_with(access, message_id):
+    """The Gmail ID of a message in Sent whose Message-ID header is message_id ("<left@right>"), also one in the
+    trash, or None (P1 T6: a send that a restore lost, which the hub must not make again). One list call."""
+    found = _gmail(access, "GET", "/messages", {"q": "rfc822msgid:" + message_id.strip("<>"), "labelIds": ["SENT"],
+                                                "includeSpamTrash": "true", "maxResults": 1})
+    ids = [m.get("id") for m in found.get("messages") or [] if isinstance(m, dict) and m.get("id")]
+    return str(ids[0]) if ids else None
 
 
 def gmail_label_ids(access, names, create=False):

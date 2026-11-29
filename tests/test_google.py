@@ -147,6 +147,7 @@ class FakeGoogle:
     """A stand-in for the google module: the contract's names. Each call is recorded as (name, args). fail[name] is an
     exception that the next call of that name raises (once); during[name] runs at the start of that call."""
     HOSTS, TIMEOUT, SCOPES, GoogleError = google.HOSTS, google.TIMEOUT, google.SCOPES, google.GoogleError
+    reply_subject = staticmethod(google.reply_subject)      # a rule of the text, no call: P1 T6's draft_mail reads it
 
     def __init__(self):
         self.calls, self.fail, self.during, self.n = [], {}, {}, 0

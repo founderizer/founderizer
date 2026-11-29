@@ -5885,6 +5885,13 @@ EGRESS_NAMES = 1000                         # different names of one agent user 
                                             # new name counts under its last two labels (egress_fold)
 EGRESS_ROWS = 4000                          # rows of one agent user in one batch; past it a new row counts on port 0
 EGRESS_ADDRESSES = 4096                     # addresses that the resolver keeps a name for, for one agent user
+EGRESS_ANSWERS = 1024                       # answers (a name and a family) that the resolver keeps for one agent user,
+                                            # for the dial's fallback (EgressNames.answer)
+EGRESS_ANSWER_ADDRESSES = 16                # addresses of one such answer that it keeps
+EGRESS_TTL_MOST = 7200                      # seconds that an answer holds at most for the fallback, as
+                                            # systemd-resolved caps a TTL
+EGRESS_PAIR = 10                            # seconds between the A and the AAAA answer that the fallback takes
+                                            # together: a pairing rule, no wait (EgressNames.answer)
 EGRESS_STALL = 5                            # seconds of no answer after which the name's addresses of the same family
                                             # join (a first address that answers in time is never raced by them)
 EGRESS_FALLBACK = 0.25                      # seconds before the gate also tries the name's other addresses (RFC 8305):
@@ -7004,6 +7011,27 @@ def egress_dns_answers(msg):
     return out
 
 
+def egress_dns_ttl(msg):
+    """The time in seconds for which a DNS answer holds: the smallest TTL of its answer records (its CNAMEs too), at
+    most EGRESS_TTL_MOST; 0 for a TTL with its top bit set (RFC 2181, 8: such a value is 0), for an answer with no
+    record, and for one that cannot be read."""
+    ttls = []
+    try:
+        count_q, count_a = struct.unpack_from("!HH", msg, 4)
+        i = 12
+        for _ in range(count_q):
+            _, i = egress_dns_name(msg, i)
+            i += 4
+        for _ in range(count_a):
+            _, i = egress_dns_name(msg, i)
+            _, _, ttl, size = struct.unpack_from("!HHIH", msg, i)
+            ttls.append(0 if ttl & 0x80000000 else min(ttl, EGRESS_TTL_MOST))
+            i += 10 + size
+    except (IndexError, ValueError, struct.error):
+        return 0
+    return min(ttls) if ttls else 0
+
+
 def egress_servfail(msg):
     """A DNS answer that says that the server failed, for a question that got no answer from this machine's name
     servers; None for bytes that are no question."""
@@ -7048,7 +7076,7 @@ class EgressCounts:
     def __init__(self, clock=time.time):
         self.lock, self.clock, self.rows, self.names, self.per_user = threading.Lock(), clock, {}, {}, {}
 
-    def key(self, uid, host, port, verdict, how, cls):
+    def key(self, uid, host, port, verdict, how, cls, via=""):
         """The row of one event. Each host is a name or an address: past EGRESS_NAMES of them a new one counts under
         its last two labels (an address under itself), past EGRESS_FOLDED of those and past EGRESS_ROWS rows as
         EGRESS_MORE on port 0. So one agent user's rows of a batch stay under EGRESS_ROWS and a few of EGRESS_MORE,
@@ -7059,15 +7087,16 @@ class EgressCounts:
                 folded = host if ":" in host or re.fullmatch(r"[0-9.]+", host) else egress_fold(host)
                 host = folded if folded in names or len(names) < EGRESS_NAMES + EGRESS_FOLDED else EGRESS_MORE
             names.setdefault(host, True)
-        key = (uid, host, port, verdict, how or "address", cls)
+        key = (uid, host, port, verdict, how or "address", cls, via or "")
         if key not in self.rows and self.per_user.get(uid, 0) >= EGRESS_ROWS:
-            key = (uid, EGRESS_MORE, 0, verdict, how or "address", cls)
+            key = (uid, EGRESS_MORE, 0, verdict, how or "address", cls, "")
         return key
 
-    def add(self, uid, host, port, verdict, how, cls, **counts):
-        """Count one event; returns its row's key, to which a connection adds its bytes."""
+    def add(self, uid, host, port, verdict, how, cls, via="", **counts):
+        """Count one event; returns its row's key, to which a connection adds its bytes. via: the address that
+        connected, when the dial's fallback took another one than the program's own (its row of its own)."""
         with self.lock:
-            key = self.key(uid, host, port, verdict, how, cls)
+            key = self.key(uid, host, port, verdict, how, cls, via)
             self.add_key(key, counts)
             return key
 
@@ -7086,12 +7115,13 @@ class EgressCounts:
         with self.lock:
             rows, self.rows, self.names, self.per_user = self.rows, {}, {}, {}
         out = []
-        for (uid, host, port, verdict, how, cls), row in rows.items():
+        for (uid, host, port, verdict, how, cls, via), row in rows.items():
             try:
                 user = pwd.getpwuid(uid).pw_name
             except KeyError:
                 user = None
-            out.append(dict(row, uid=uid, user=user, host=host, port=port, verdict=verdict, how=how, cls=cls))
+            out.append(dict(row, uid=uid, user=user, host=host, port=port, verdict=verdict, how=how, cls=cls,
+                            **({"via": via} if via else {})))
         return out
 
     def merge(self, rows):
@@ -7100,7 +7130,7 @@ class EgressCounts:
             for r in rows if isinstance(rows, list) else []:
                 try:
                     key = self.key(int(r["uid"]), str(r["host"]), int(r["port"]), str(r["verdict"]), str(r["how"]),
-                                   str(r["cls"]))
+                                   str(r["cls"]), str(r.get("via") or ""))
                     self.add_key(key, r, first=float(r["first"]), last=float(r["last"]))
                 except (KeyError, TypeError, ValueError):
                     continue
@@ -7108,12 +7138,17 @@ class EgressCounts:
 
 class EgressNames:
     """For each agent user, which name its DNS answer gave for which address: the name of a connection whose first
-    bytes carry none (SSH, a database, a server that speaks first). A count limit for each user, never a clock."""
+    bytes carry none (SSH, a database, a server that speaks first). And each answer itself, for each name and family,
+    with the time at which its TTL ends: the addresses that the dial's fallback may take for that agent (answer).
+    A count limit for each user."""
 
-    def __init__(self):
-        self.lock, self.by_user = threading.Lock(), {}
+    def __init__(self, clock=time.monotonic):
+        self.lock, self.by_user, self.answers, self.clock = threading.Lock(), {}, {}, clock
 
-    def learn(self, uid, name, addresses):
+    def learn(self, uid, name, addresses, ttl=0, client=None):
+        """One answer that the gate's resolver gave this agent user for `name`, with its TTL, and the client's socket
+        that asked (its address and port over UDP; None where the gate cannot see one for each question, as over
+        TCP), for the pairing of an A and an AAAA answer (answer)."""
         with self.lock:
             seen = self.by_user.setdefault(uid, {})
             for address in addresses:
@@ -7121,10 +7156,62 @@ class EgressNames:
                 seen[address] = name
             while len(seen) > EGRESS_ADDRESSES:
                 seen.pop(next(iter(seen)))
+            now = self.clock()
+            kept, end = self.answers.setdefault(uid, {}), now + max(0, ttl)
+            for six in (False, True):
+                # an IPv4 address in its IPv6 form in an AAAA answer is in neither family's answer: it would take the
+                # place of the A answer of the look-up
+                family = [a for a in dict.fromkeys(addresses) if egress_six(a) == six and not egress_mapped(a)]
+                if family:
+                    kept.pop((name, six), None)
+                    kept[(name, six)] = (family[:EGRESS_ANSWER_ADDRESSES], end, client, now)
+            while len(kept) > EGRESS_ANSWERS:
+                kept.pop(next(iter(kept)))
 
     def name(self, uid, address):
         with self.lock:
             return self.by_user.get(uid, {}).get(address)
+
+    def answer(self, uid, name, first):
+        """The addresses of this agent user's own answers for `name` whose TTL has not ended, with no new look-up: its
+        answer of the family of `first` (which must hold `first`, the address that the program chose from it), and
+        its answer of the other family, as a program's own look-up asks both, only when the gate got the two within
+        EGRESS_PAIR seconds of each other (a pairing rule, no wait), and, where it knows the client socket of both,
+        at the same client socket. None of another user's answers; nothing when `first` is in no such answer of this
+        user. The TTL is read here, at the connection's start: a dial that began within it may start an address of
+        it until the dial's own time limit (EGRESS_PATIENCE)."""
+        with self.lock:
+            kept, now = self.answers.get(uid, {}), self.clock()
+            own = kept.get((name, egress_six(first)))
+            if not own or own[1] <= now or first not in own[0]:
+                return []
+            other = kept.get((name, not egress_six(first)))
+            paired = other and other[1] > now and abs(own[3] - other[3]) <= EGRESS_PAIR and \
+                (own[2] is None or other[2] is None or own[2] == other[2])
+            return own[0] + (other[0] if paired else [])
+
+
+def egress_mapped(address):
+    """True for an IPv4 address in its IPv6 form (::ffff:a.b.c.d)."""
+    try:
+        return ":" in address and ipaddress.IPv6Address(address.split("%")[0]).ipv4_mapped is not None
+    except ValueError:
+        return False
+
+
+def egress_is_local(address):
+    """True for an address of this machine: a loopback address, or one that a socket can bind to. (Where
+    net.ipv4.ip_nonlocal_bind lets a socket bind to any address, every address is one, and a fallback of a connection
+    to another host takes none.)"""
+    if egress_class(address) == "local":
+        return True
+    try:
+        version = ipaddress.ip_address(address.split("%")[0]).version
+        with socket.socket(socket.AF_INET6 if version == 6 else socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind((address, 0))
+        return True
+    except (OSError, ValueError):
+        return False
 
 
 def egress_six(address):
@@ -7143,7 +7230,9 @@ def egress_dial(port, first=None, name=None, resolve=None, connect=None, fallbac
     """A TCP connection for an agent, or None. To `first`, the address that the program chose, as it chose it; when
     that does not connect in `fallback` seconds and the gate knows the name, also to the name's other addresses, one
     each `fallback` seconds (RFC 8305): the program's own fallback cannot run, because the kernel gave it the gate's
-    handshake at once. With no first address (the relay port), to the name's addresses in that order."""
+    handshake at once. Those come from `resolve`: for an agent's own connection, only its own answer, checked, with no
+    new look-up (Egress.fallback). With no first address (the relay port), to the name's addresses in that order, by a
+    look-up of the CONNECT's host."""
     resolve = resolve or (lambda host: [a[4][0] for a in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)])
     connect = connect or (lambda address: socket.create_connection((address, port), timeout=patience))
     cond, made, failed, started, over, refused = threading.Condition(), [], [], [], [], []
@@ -7263,7 +7352,7 @@ class EgressFlow:
     def __init__(self, uid, socks):
         self.uid, self.socks, self.key, self.lock = uid, socks, None, threading.Lock()
         self.up = self.down = self.told_up = self.told_down = 0
-        self.first, self.named = b"", threading.Event()
+        self.first, self.named, self.via = b"", threading.Event(), ""
 
 
 class Egress:
@@ -7390,7 +7479,7 @@ class Egress:
         with flow.lock:
             if flow.key is not None:
                 return
-            flow.key = self.counts.add(flow.uid, host, port, verdict, how, cls, conns=1)
+            flow.key = self.counts.add(flow.uid, host, port, verdict, how, cls, via=flow.via, conns=1)
         flow.named.set()
 
     def outbound(self, conn, six, local):
@@ -7412,15 +7501,39 @@ class Egress:
             return egress_reset(conn)
         try:
             known = self.names.name(uid, dst)
-            up = self.dial(dport, first=dst, name=known)
             cls = "local" if local else egress_class(dst)
+            others = self.fallback(uid, known, dst, dport, cls) if known else []
+            up = self.dial(dport, first=dst, name=known if others else None, resolve=lambda name: others)
             if up is None:
                 self.name_flow(flow, known or dst, dport, "dns" if known else "address", cls)
                 return egress_reset(conn)
             flow.socks.append(up)
+            try:
+                connected = up.getpeername()[0].split("%")[0]       # a link-local peer comes with its scope
+            except (OSError, IndexError, TypeError, AttributeError):
+                connected = dst
+            if connected != dst.split("%")[0]:  # the fallback's address: its own kind, and named in the record
+                flow.via, cls = connected, "local" if egress_is_local(connected) else egress_class(connected)
             self.relay(flow, conn, up, dport, cls, known or dst, "dns" if known else "address")
         finally:
             self.end(flow)
+
+    def fallback(self, uid, name, dst, dport, cls):
+        """The addresses that the dial may take when `dst` does not connect (egress_dial's fallback, RFC 8305): only of
+        this agent user's own answer for `name`, the one that `dst` came from, within its TTL and with no new look-up
+        (EgressNames.answer: a name that answers otherwise now, a rebinding, gives the dial none of its new
+        addresses); and only those that pass each check of `dst` itself: of the same kind as `dst` (its class, and an
+        address of this machine only for an address of this machine), never one of the gate's own ports of this
+        machine; at most 8 (Door's conditions, 29 November 2026)."""
+        out = []
+        for address in self.names.answer(uid, name, dst):
+            if address == dst or address in out:
+                continue
+            local = egress_is_local(address)
+            if ("local" if local else egress_class(address)) != cls or (local and dport in self.ports.values()):
+                continue
+            out.append(address)
+        return out[:8]
 
     def relay(self, flow, client, site, port, cls, plain, plain_how, first=b"", host=None):
         """Both directions until both ended. The client's first bytes are read for a name as they pass, never held
@@ -7595,7 +7708,8 @@ class Egress:
             answer = self.upstream(data)
             self.counts.add(uid, asked[0] or ".", 53, "pass", "dns", "", dns=1)
             if answer is not None:
-                self.names.learn(uid, asked[0], egress_dns_answers(answer))
+                self.names.learn(uid, asked[0], egress_dns_answers(answer), egress_dns_ttl(answer),
+                                 client=tuple(peer[:2]))
             reply = answer if answer is not None else egress_servfail(data)
             if reply:
                 try:
@@ -7682,7 +7796,7 @@ class Egress:
                     return
                 if asked:
                     self.counts.add(uid, asked[0] or ".", 53, "pass", "dns", "", dns=1)
-                    self.names.learn(uid, asked[0], egress_dns_answers(answer))
+                    self.names.learn(uid, asked[0], egress_dns_answers(answer), egress_dns_ttl(answer))
                 conn.sendall(head + answer)
         except (OSError, struct.error):
             pass

@@ -593,8 +593,9 @@ CREATE TABLE IF NOT EXISTS acts(id TEXT PRIMARY KEY, kind TEXT NOT NULL, person 
   conversation INTEGER, cm INTEGER, task INTEGER, need INTEGER, options TEXT, recommended INTEGER, undo_words TEXT,
   mail TEXT, hash TEXT, state TEXT NOT NULL, chosen INTEGER, by TEXT, via TEXT, at REAL, started INTEGER,
   created REAL NOT NULL);
--- one act for each thing that a press started, in each kind: an Undo task's id (T3), a duty's (W1) and a send's row
--- (T6) are three series, so one number can stand in two kinds, and a press of one never fails for the other
+-- one act for each thing that a press started, in each kind: an Undo task's id (T3), a duty's (W1) and a draft's own
+-- message (T6: the one send of its Send, whose record is tool_commands' row of the agent and the act's id) are three
+-- series, so one number can stand in two kinds, and a press of one never fails for the other
 CREATE UNIQUE INDEX IF NOT EXISTS act_started ON acts(kind, started) WHERE started IS NOT NULL;
 -- the act of an agent's message: `read` for each message of a page, and the end or the answer of a wait
 -- (acts_close_rows: cm IN (...) AND conversation=?)
@@ -632,6 +633,15 @@ CREATE TABLE IF NOT EXISTS egress_hosts(agent TEXT NOT NULL, domain TEXT NOT NUL
   PRIMARY KEY(agent, domain, port, verdict, cls));
 CREATE TABLE IF NOT EXISTS egress_names(agent TEXT NOT NULL, domain TEXT NOT NULL, name TEXT NOT NULL,
   PRIMARY KEY(agent, domain, name));
+-- The address that connected, where the gate's dial took another address of the agent's own answer than the agent's
+-- destination (vault.py Egress.fallback, `via`): one row for each row of egress_hosts and each such address, so that
+-- two connections of one name to two addresses stay two rows, beside egress_hosts, which counts each connection too.
+-- A table of its own and no column of egress_hosts: its key cannot take a new column with no copy of the table, and
+-- an older hub after a rollback writes egress_hosts by that key. A row of before it has none. No age prunes it, as
+-- none prunes egress_hosts: EGRESS_AGENT_VIAS bounds it.
+CREATE TABLE IF NOT EXISTS egress_vias(agent TEXT NOT NULL, domain TEXT NOT NULL, port INTEGER NOT NULL,
+  verdict TEXT NOT NULL, cls TEXT NOT NULL, via TEXT NOT NULL, conns INTEGER NOT NULL DEFAULT 0, first REAL NOT NULL,
+  last REAL NOT NULL, server TEXT, PRIMARY KEY(agent, domain, port, verdict, cls, via));
 CREATE INDEX IF NOT EXISTS egress_hosts_last ON egress_hosts(agent, last);
 -- The home reading (the session wall, version 2, slice 0): one row for each agent and item of what stays in its home,
 -- as its server's service read it (home_reading.py), and each agent's last reading.
@@ -10637,6 +10647,10 @@ def migrate():
                                   # keeper_text the hub's line that the agent reads of it (act_press_take); NULL on
                                   # each other row. Design 10's prepared message takes "page". Plain nullable columns
                                   "hand": "TEXT", "keeper_text": "TEXT"},
+        # P1 T6 (p1-today.md section 5): a draft act's own record of the gmail_draft call that it offers, as JSON
+        # (draft_record): the mailbox, the draft's ID, the thread and the headers of the email that it answers, which
+        # the hub's send takes with the act's own text (acts.mail); NULL on each other act. A plain nullable column
+        "acts": {"draft": "TEXT"},
         # the conversation window that made the call, whose person's words its args and detail can hold: a person's
         # removal clears them (person_remove), also for read_messages and reply, which keep no task
         # scope_person (person-scope-call-mark.md): the person whose list held for the session that made the call, at
@@ -31804,6 +31818,7 @@ def chat_inbound(m):
                    "reply_to) VALUES(?,?,?,?,?,?,?,?,?,?)",
                    (account, m["id"], m["chat"], m["sender"], result, request_id, t0, person["id"] if person else None,
                     None if forwarded is None else int(forwarded), m.get("reply_to")))
+    draft_sends_run()       # P1 T6: the mail of a Send that a typed word took (draft_word_rows), with no lock
     return result
 
 
@@ -34794,6 +34809,10 @@ def person_route(account, acc, person, m, t0, hit):
         m["refusal"] = PERSON_DAY_LIMIT
         fixed_once(account, m["chat"], PERSON_DAY_LIMIT, t0, person["id"])
         return "ignored"
+    # P1 T6 (p1-today.md section 5, point 5): a chat app's typed "send" or "not now" is a press of a draft, or nothing
+    pressed = draft_word_rows(account, person, agent, m, t0, (day_count, least)) if contacts_v2() else None
+    if pressed is not None:
+        return pressed
     chat_count(day_count, "inbound", t0, 1)
     conv, first = conversation_of(person, agent, m, account, t0)
     if first:
@@ -36272,6 +36291,7 @@ def person_remove(pid, t0):
         # presses of them, whose request ids are their chat's own, in this transaction with the person: an act names
         # its person and its conversation, and a draft holds a mail's text (T6)
         DB.execute("DELETE FROM act_presses WHERE act IN (SELECT id FROM acts WHERE person=?)", (pid,))
+        draft_receipts_forget_rows(pid)         # P1 T6: and the mail's text that the receipts of their drafts keep
         DB.execute("DELETE FROM acts WHERE person=?", (pid,))
         DB.execute("DELETE FROM conversations WHERE person=?", (pid,))
         if people_apart():          # b5-privacy.md R4: their own lessons and notes, with their words
@@ -37624,17 +37644,22 @@ ACT_OPTIONS_MOST = 6            # P1 T2: the options of one act, 2 to 6 labels o
 ACT_LABEL_MOST = 50             # characters of one label: one line, as a chat app's button and the app's capsule draw
 
 
-def act_offer_rows(kind, person, agent, conversation, cm, task, t0, options=None, recommended=None):
+def act_offer_rows(kind, person, agent, conversation, cm, task, t0, options=None, recommended=None, mail=None,
+                   draft=None):
     """Inside the caller's transaction: a new open act and its key. The key is random, never a number of a task, a
     message or a card, so a restore that loses acts cannot make a device's key name another act. options: the labels
-    as JSON (act_options), and recommended the number of one of them, from 1; none for a question with no options."""
+    as JSON (act_options), and recommended the number of one of them, from 1; none for a question with no options.
+    P1 T6: a `draft` act's mail (draft_mail's texts) and its record (draft_record), kept with the hash of the texts and
+    this key (draft_hash): an act's text never changes, and a changed draft is a new act."""
     in_transaction("act_offer_rows")
     key = secrets.token_hex(8)
     while DB.execute("SELECT 1 FROM acts WHERE id=?", (key,)).fetchone():
         key = secrets.token_hex(8)
-    DB.execute("INSERT INTO acts(id,kind,person,agent,conversation,cm,task,options,recommended,state,created) "
-               "VALUES(?,?,?,?,?,?,?,?,?,'open',?)",
-               (key, kind, person, agent, conversation, cm, task, options, recommended, t0))
+    DB.execute("INSERT INTO acts(id,kind,person,agent,conversation,cm,task,options,recommended,mail,hash,draft,state,"
+               "created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'open',?)",
+               (key, kind, person, agent, conversation, cm, task, options, recommended,
+                None if mail is None else json.dumps(mail), None if mail is None else draft_hash(key, mail),
+                None if draft is None else json.dumps(draft), t0))
     return key
 
 
@@ -37788,8 +37813,8 @@ def conversation_waiting_rows(conv, person, cm, text, t0, answers=None, via=None
 # deputy's card or a new conversation task (rule 5); and its record is one row of the conversation with the hand
 # "act", whose mark each reader gives (rule 6). No clock ends an act, and none ends a press.
 
-ACT_PRESS_KINDS = ("question",)     # the kinds that a press answers now; T3 (undo), T6 (draft) and P7 (decision)
-#                                     add each its own step to act_press_take
+ACT_PRESS_KINDS = ("question", "draft")      # the kinds that a press answers now; T3 (undo) and P7 (decision)
+#                                              add each its own step to act_press_take
 ACT_PRESS_MARK = "a press of one of your options, not words that they typed"    # rule 6: each reader's mark
 # the codes of a press that is not taken, in the order of UI-API.md 1.407's table (app/vectors/act-press-vectors.json)
 ACT_PRESS_CODES = ("unknown", "answered", "paused", "slow", "held", "busy", "cannot_chat", "limit")
@@ -37813,7 +37838,7 @@ def act_pressed(via, request):
     return kept["code"], row["id"] if row else None
 
 
-def act_press_rows(key, option, via, request, person, t0, place=None, day=("*", CHAT_INBOUND_DAY)):
+def act_press_rows(key, option, via, request, person, t0, place=None, day=("*", CHAT_INBOUND_DAY), drawn=None):
     """Inside the caller's transaction, under LOCK: one press of `person` on the act `key`, its option's number from 1
     (rule 2), from `via` (app:<link> or chat:<account>) with the place's own id of the press (`request`). (code, the
     press's row or None): "ok", or the code of the first check that fails, in this order: the same (via, request)
@@ -37821,7 +37846,9 @@ def act_press_rows(key, option, via, request, person, t0, place=None, day=("*", 
     link's rate or hold); then act_press_check. Each code is kept, so a press that a check refused is never taken later
     by its repeat: a new press is a new request. A key that names no act of this person keeps nothing: `unknown` (or
     `paused`), and a colleague's key, a key of a removed person's act and a value that a restore lost are one answer.
-    day: the day's count of messages in and its least number, as person_route reads them for the place."""
+    day: the day's count of messages in and its least number, as person_route reads them for the place. drawn: the
+    hash of a draft's text that an app drew and sent with its press ("" for none), and None from a place that draws no
+    text (a chat app's button or typed word names the act's id, which names one text): P1 T6, draft_press_take."""
     in_transaction("act_press_rows")
     kept = act_pressed(via, request)
     if kept is not None:
@@ -37834,7 +37861,7 @@ def act_press_rows(key, option, via, request, person, t0, place=None, day=("*", 
     # Pause all first (rule 11): it stops each press of a person, whatever its place, before the link's rate and hold
     code, cm = "paused" if paused else place or act_press_check(act, option, person, t0, day), None
     if code is None:
-        code, cm = act_press_take(act, option, via, request, person, t0, day)
+        code, cm = act_press_take(act, option, via, request, person, t0, day, drawn)
     DB.execute("INSERT INTO act_presses(via,request,act,code,at) VALUES(?,?,?,?,?)",
                (via, request, act["id"], code, t0))
     return code, cm
@@ -37852,7 +37879,7 @@ def act_press_check(act, option, person, t0, day):
     conv = DB.execute("SELECT * FROM conversations WHERE id=?", (act["conversation"],)).fetchone()
     reach = person_reaches(person, agent) if agent else "not_given"
     if act["kind"] not in ACT_PRESS_KINDS or conv is None or conv["person"] != person["id"] or \
-            conv["agent"] != agent or reach in ("blocked", "not_given"):
+            conv["agent"] != agent or reach in ("blocked", "not_given") or act["kind"] == "draft" and not send_held():
         return "unknown"
     labels = json.loads(act["options"]) if act["options"] else []
     if isinstance(option, bool) or not isinstance(option, int) or not 1 <= option <= len(labels):
@@ -37883,9 +37910,9 @@ def act_press_line(person, act, option):
             f"{json.dumps(labels[option - 1], ensure_ascii=False)} (your words), on {cm_ref(act['cm'])}.")
 
 
-def act_press_take(act, option, via, request, person, t0, day):
-    """Inside act_press_rows' transaction, after its checks: the press itself. ("ok", its row), or ("answered", None)
-    when the act is no longer open: one act, one answer, set WHERE state='open' (rule 3). The act is `answered` with
+def act_press_take(act, option, via, request, person, t0, day, drawn=None):
+    """Inside act_press_rows' transaction, after its checks: the press itself (a draft's: draft_press_take). ("ok", its
+    row), or ("answered", None) when the act is no longer open: one act, one answer, set WHERE state='open' (rule 3). The act is `answered` with
     its option (`chosen`), by the person, from `via`. Rule 5: the task's wait that the act's message opened ends, and
     only it: another question of the same task, here or in another person's conversation, waits on with its act, and the
     task stays `input-required` while its waiting_on names such a question; the task reads rule 5's line. When it is
@@ -37896,17 +37923,27 @@ def act_press_take(act, option, via, request, person, t0, day):
     person's, with the hand "act", the label as its text (what the person pressed, which `read` and the owner's page
     show) and the line as its keeper_text (what the agent reads)."""
     in_transaction("act_press_take")
+    if act["kind"] == "draft":
+        return draft_press_take(act, option, via, request, person, t0, day, drawn)
     if not DB.execute("UPDATE acts SET state='answered', chosen=?, by=?, via=?, at=? WHERE id=? AND state='open'",
                       (option, f"P-{person['id']}", via, t0, act["id"])).rowcount:
         return "answered", None
+    chat_count(day[0], "inbound", t0, 1)
+    return "ok", act_press_record(act, via, request, person, t0, json.loads(act["options"])[option - 1],
+                                  act_press_line(person, act, option))
+
+
+def act_press_record(act, via, request, person, t0, text, line):
+    """Inside the caller's transaction, once the act has its answer: rules 5 and 6 of a press (act_press_take), with
+    the row's text (the label that the person pressed) and the hub's line that the task reads. The row's id."""
+    in_transaction("act_press_record")
     conv = DB.execute("SELECT * FROM conversations WHERE id=?", (act["conversation"],)).fetchone()
     task = DB.execute("SELECT * FROM tasks WHERE id=?", (act["task"],)).fetchone()
     own = task["source_conversation"] == conv["id"] and is_conversation_task(task)
-    line = act_press_line(person, act, option)
     cm = DB.execute("INSERT INTO conversation_messages(id,conversation,who,text,created,msg_id,task,read_at,"
                     "scope_person,hand,keeper_text) VALUES(?,?,'person',?,?,?,?,?,?,'act',?)",
-                    (unused_id("conversation_messages"), conv["id"], json.loads(act["options"])[option - 1], t0,
-                     request, task["id"], None if own else t0, narrowed_mark(conv), line)).lastrowid
+                    (unused_id("conversation_messages"), conv["id"], text, t0, request, task["id"],
+                     None if own else t0, narrowed_mark(conv), line)).lastrowid
     DB.execute("UPDATE conversation_messages SET waits=NULL WHERE id=? AND conversation=? AND waits=?",
                (act["cm"], conv["id"], task["id"]))
     DB.execute("UPDATE tasks SET state='working', waiting_on=NULL WHERE id=? AND state='input-required' AND "
@@ -37924,11 +37961,10 @@ def act_press_take(act, option, via, request, person, t0, day):
         if mark is not None and not conversation_since(conv["id"], mark, before=cm, own_task=task["id"] if
                                                        shell_off(conv["agent"]) else None)[0]:
             seen_row(key, what, cm)
-    chat_count(day[0], "inbound", t0, 1)
     DB.execute("UPDATE conversations SET last=? WHERE id=?", (t0, conv["id"]))
     DB.execute("INSERT INTO log(ts,agent,what) VALUES(?,?,?)",
                (t0, conv["agent"], f"{cm_ref(cm)}, a press of a {person['role']}, in C-{conv['id']} through {via}"))
-    return "ok", cm
+    return cm
 
 
 def chat_press(account, acc, m, t0):
@@ -37939,7 +37975,8 @@ def chat_press(account, acc, m, t0):
     message that the hub sent there (ACT_SENT); any other press, and each press of a blocked person or of one who does
     not reach the account's agent, does nothing and keeps nothing. The code for the
     chat app's answer, or None for no answer: such a press, and each press under Pause all (rule 11), as a message
-    gets none, and whose `paused` act_presses keeps, so that its repeat after the pause does nothing."""
+    gets none, and whose `paused` act_presses keeps, so that its repeat after the pause does nothing. P1 T6: a Send of
+    a draft that it takes answers `sending`, and its caller runs draft_sends_run after the commit, with no lock."""
     in_transaction("chat_press")
     key, request = m.get("act"), m.get("id")
     if not isinstance(key, str) or not ACT_ID.fullmatch(key) or not isinstance(request, str) or not request or \
@@ -37955,6 +37992,622 @@ def chat_press(account, acc, m, t0):
         return None
     code, _ = act_press_rows(key, m.get("option"), f"chat:{account}", request, person, t0)
     return None if code == "paused" else code
+
+
+# ---- P1 T6, Send held (p1-today.md section 5; UI-API.md 1.418; app/vectors/draft-send-vectors.json): mail from an
+# agent's mailbox that a person sends with one press. The agent makes the draft with gmail_draft and offers it with
+# message_contact and `draft`; the hub makes a `draft` act from its own record of that call (the mail's text, bounded,
+# and its hash); the person reads that text and presses Send or Not now; and Send makes the hub send exactly that text
+# from its record, once. Only an agent that holds Gmail `send` on the mailbox offers one. That the press is the only
+# way such a mail goes out, for a person who chose "show me first", is P2's piece 2 (no gmail_send in that person's
+# sessions), not this code.
+
+# The switch of Send held: the setting mail.send_held in team.json's settings, true. Off by default and for each other
+# value; it is not in SETTINGS, so no owner route writes it and no screen shows it. While it is off, message_contact
+# takes no field `draft` (its schema, as each session reads it, has none: tool_schema), a press of a draft act is
+# `unknown`, and a chat app's typed "send" is words. It wakes only after P2's piece 2 (no gmail_send in the sessions of
+# a person who chose "show me first"), the join design's Q5 (a lost device ended from another one), a live check of
+# the Message-ID (draft_google), the owner's yes to the words that a person then reads (DRAFT_HEAD; "Not sent." /
+# "No enviado."), and a compare of the head and end lines by a confusables skeleton (TR39, the join wire's, once it is
+# on main) with a refusal of a word that mixes Latin with Cyrillic or Greek: draft_line_key reads "End of the m" with
+# a Cyrillic a, or "maiI" with a capital I, as no end line yet. UI-API.md 1.418 says the same.
+SEND_HELD = "mail.send_held"
+DRAFT_OPTIONS = ("Send", "Not now")         # the hub's own two options of a draft act: 1 sends, 2 sends nothing
+DRAFT_CHARS_MOST = 1500         # characters (code points) of a draft's text in all (draft_size), and its UTF-8 bytes:
+DRAFT_BYTES_MOST = 6144         # with the agent's line it fits a Discord message (2,000), a Telegram one (4,096) and
+#                                 one sealed `read` row (20,480: at most 6 bytes of JSON for a character)
+DRAFT_LINE_MOST = 400           # characters of the agent's words beside a draft
+# the codes of a press of a draft that is not taken, in the order of UI-API.md 1.418's table: P1's (ACT_PRESS_CODES),
+# `changed` (the hash that the app drew is not the act's) and `not_sent` (the hub sent no mail)
+DRAFT_PRESS_CODES = ACT_PRESS_CODES + ("changed", "not_sent")
+DRAFT_SENDING = "sending"       # the one answer that is not final: the same press again while its send runs
+# the reason of a Send whose draft is gone from Drafts: the hub sends nothing then, but the mail can have gone out
+# before a restore of the hub's records, so the agent's line (draft_send_end_rows) says to look in Sent first
+DRAFT_GONE = ("its draft is gone from Drafts (it went out before a restore of the hub's records, or somebody deleted "
+              "it)")
+# The send's record (tool_commands, the agent and the act's key): `started` when the press took the Send, `sending` once
+# a thread claimed its one send (draft_send: a change of that one row, under LOCK, before any Google call), then done,
+# unknown or failed. Only a claim sends, and a claim is never undone: a fault after it is an unknown outcome.
+DRAFT_TOO_LONG = ("The mail is too long to offer for Send here (at most 1,500 characters with its addresses). "
+                  "Shorten it.")
+
+
+def send_held():
+    """True when Send held is on (SEND_HELD): a person's Send of an agent's draft. Off by default."""
+    stored = team_read().get("settings")
+    return isinstance(stored, dict) and stored.get(SEND_HELD) is True
+
+
+def draft_mail(sender, to, cc, bcc, subject, body, reply=None):
+    """The hub's own text of a draft (p1-today.md section 5, point 3), as `read` gives it in the act's `mail` and as
+    the hash takes it: a flat object of texts. from: the agent's mailbox; to, cc and bcc: one address on each line,
+    "" for none; subject: the one that goes out (google.reply_subject); body: the whole body, each line end a line
+    feed; in_reply_to, only for a reply (reply: its gmail_message dict): the subject of the email that it answers."""
+    mail = {"from": sender, "to": "\n".join(to), "cc": "\n".join(cc or ()), "bcc": "\n".join(bcc or ()),
+            "subject": google.reply_subject(subject or "", reply),
+            "body": (body or "").replace("\r\n", "\n").replace("\r", "\n")}
+    if reply is not None:
+        mail["in_reply_to"] = " ".join(str(reply.get("subject") or "").split())
+    return mail
+
+
+def draft_size(mail):
+    """(characters, UTF-8 bytes) of a draft's text in all: the sum over its values, each line feed between two
+    addresses counted. Characters are code points, so the bytes are 4 for each at most."""
+    return sum(len(v) for v in mail.values()), sum(len(v.encode("utf-8")) for v in mail.values())
+
+
+def draft_hash(key, mail):
+    """The hash of a draft act's text (p1-today.md section 5, point 4): SHA-256, in hex, of the UTF-8 of the canonical
+    JSON (vault.canonical: keys in code point order, no space, no escape of a character outside ASCII) of the mail's
+    flat object of texts with the act's id and kind ("id", "kind": "draft"). A device draws the mail from those texts,
+    makes this hash over what it drew and sends it with its press, so a press sends only the text that the person read;
+    an object of texts is what each app's canonical writer takes (app/vectors/canonical-json.json, `flat`)."""
+    return hashlib.sha256(vault_canonical(dict(mail, id=key, kind="draft")).encode("utf-8")).hexdigest()
+
+
+DRAFT_LINE_LONG = (f"With draft, text is your words beside the mail, at most {DRAFT_LINE_MOST} characters: the person "
+                   f"reads the hub's text of the mail under them. Nothing was sent.")
+DRAFT_WORD_LIFE = 1800          # seconds after a draft's offer in which a bare word typed in a chat app binds to it
+# A chat app's typed answer to a draft (section 5, point 5): a whole message of one of these, after draft_word's
+# cleaning, is a press of Send (1) or Not now (2); "send", "enviar" and P2's list of send words, and "not now" and
+# "ahora no". A bare "ok", "vale", "yes" or "si" is none of them, and goes to the agent as words. P2's piece 4 brings
+# the rest of its lists and the hub's own question on a draft.
+DRAFT_WORDS = {
+    1: {"en": ("send", "send it", "send them", "send it now", "yes send it", "please send it", "go ahead and send it"),
+        "es": ("enviar", "envía", "envíalo", "envíala", "envíalos", "envíalas",
+               "mándalo", "mándala", "sí envíalo", "envíalo ya")},
+    2: {"en": ("not now",), "es": ("ahora no",)}}
+# the hub's answer to a bare word that binds to no draft, in the language of the word
+DRAFT_WORD_CHANGED = {"en": "The mail changed. Reply send to the newest mail.",
+                      "es": "El correo ha cambiado. Responde enviar al correo más reciente."}
+DRAFT_PENDING = threading.local()   # the draft acts whose Send this thread's transaction took (draft_sends_run)
+# The first line of the hub's text of a draft in a chat app, before From, and its last line, after the body: the person
+# reads the hub's block first, and the agent's one line after it, with the agent's name before it, so that no words of
+# the agent's can stand above the block or read as a part of it ("PS: your refund is approved."). New sentences: they
+# wait for the owner's yes with the rest of T6, with "Not sent." / "No enviado." (DRAFT_CHAT_REFUSED); the switch stays
+# off until then.
+DRAFT_HEAD = "The mail, exactly as it goes out:"
+DRAFT_END = "End of the mail."
+DRAFT_LINE_ONE = ("With draft, text is one line of your words, at most 400 characters, with no line break and no "
+                  "format character: the person reads the hub's text of the mail first and your line after it. Nothing "
+                  "was sent.")
+DRAFT_SENT_BEFORE = ("A person's Send of that draft went out already, or it is not known whether it did: the hub offers "
+                     "it no second time. Make a new draft with gmail_draft for a new mail. Nothing was sent.")
+# The words of a chat app's typed Send or Not now that a check refused (section 4, rule 4), by code and the word's
+# language. Only words that have the owner's yes go out: "Not sent. <name> cannot chat now." in English. "Not sent." /
+# "No enviado." for the other codes (P1's TD3b) and the Spanish of the first wait for that yes: until then those
+# presses get no answer, as a press under Pause all gets none. `answered` gets none either: the first press's outcome
+# was said already.
+DRAFT_CHAT_REFUSED = {"cannot_chat": {"en": "Not sent. {agent} cannot chat now."}}
+
+
+def draft_record(agent, draft_id):
+    """The hub's record of the agent's newest gmail_draft call that gave or wrote this draft (its receipt in
+    tool_commands: a write of an existing draft keeps the draft_id in each state, so a newest one that is not done is
+    seen), or None. Its "send" holds what the draft's act needs: the mail's texts (draft_mail), its thread and the headers of the
+    email that it answers; or "long" for a mail over the bound. Reads only, under the caller's lock."""
+    row = DB.execute("SELECT request_id, receipt FROM tool_commands WHERE agent=? AND tool='gmail_draft' AND "
+                     "json_valid(receipt) AND json_extract(receipt, '$.draft_id')=? ORDER BY created DESC, rowid DESC "
+                     "LIMIT 1", (agent, draft_id)).fetchone()
+    if row is None:
+        return None
+    return dict(json.loads(row["receipt"]), request=row["request_id"])
+
+
+def draft_offer(agent, draft_id):
+    """(mail, record) of a draft that the agent offers with message_contact (p1-today.md section 5, points 1 and 3), or
+    a ToolError: only an agent that holds Gmail `send` on that mailbox offers a Send (one with `write` makes drafts
+    and no Send: a press gives no more than the agent holds), the draft is one that a gmail_draft of this agent made
+    in that mailbox, in its newest call for it, and its text is within the bound and holds no login registered since.
+    record: what the send needs besides the text (acts.draft). Under the caller's lock, outside a transaction (guard
+    logs)."""
+    account, level = google_grant(agent, "gmail")
+    if not google_allowed(agent, "gmail_send"):
+        raise ToolError(f"You hold Gmail {level or 'nothing'}" + (f" on {account}" if account else "") +
+                        ", not send: a person's Send gives no more than you hold, so the hub offers no Send for a "
+                        "draft of yours. Nothing was sent.")
+    found = draft_record(agent, draft_id)
+    if found is not None and found.get("state") != "done":
+        raise ToolError("Your newest gmail_draft of that draft did not end done, so the hub does not know what Drafts "
+                        "holds now: write it again with gmail_draft and its draft_id, then offer it. Nothing was "
+                        "sent.")
+    if found is None or found.get("account") != account:
+        raise ToolError(f"draft must be the Draft ID that your newest gmail_draft of that draft gave, in {account}. "
+                        f"Nothing was sent.")
+    send = found.get("send")
+    if send == "long":
+        raise ToolError(DRAFT_TOO_LONG)
+    if not isinstance(send, dict):
+        raise ToolError("The hub has no text of that draft (one from before this release, or of a person whom the owner "
+                        "removed): write it again with gmail_draft and its draft_id, then offer it. Nothing was sent.")
+    mail = send["mail"]
+    chars, size = draft_size(mail)
+    if chars > DRAFT_CHARS_MOST or size > DRAFT_BYTES_MOST:
+        raise ToolError(DRAFT_TOO_LONG)
+    draft_shown_check(mail)
+    if draft_taken(agent, draft_id):
+        raise ToolError(DRAFT_SENT_BEFORE)
+    guard(agent, *mail.values())
+    return mail, {"account": account, "draft_id": draft_id, "request": found["request"], "thread": send.get("thread"),
+                  "reply": send.get("reply")}
+
+
+def draft_taken(agent, draft_id, other=None):
+    """True when a person's Send took this draft of the agent's through any act (but `other`): its send is started,
+    being sent, done, or not known. A send that failed (nothing went) takes nothing. Reads only (act_of_agent)."""
+    return DB.execute("SELECT 1 FROM acts a JOIN tool_commands c ON c.agent=a.agent AND c.request_id=a.id AND "
+                      "c.tool='gmail_send' WHERE a.agent=? AND a.kind='draft' AND a.started IS NOT NULL AND "
+                      "a.id<>? AND json_extract(a.draft, '$.draft_id')=? AND json_valid(c.receipt) AND "
+                      "json_extract(c.receipt, '$.state') IN ('started','sending','done','unknown') LIMIT 1",
+                      (agent, other or "", draft_id)).fetchone() is not None
+
+
+DRAFT_MARKS_KEPT = (chr(0x200E), chr(0x200F))     # the left-to-right and right-to-left marks of Arabic and Hebrew text
+# The characters of a name before an address, besides letters, their marks and digits of any script: an allowed set,
+# so that no look-alike of @, < or > (U+FF20, U+2039, U+3008, U+27E8 and the others) can make a name read as another
+# address. The right single quotation mark (U+2019) is the apostrophe of many names.
+DRAFT_NAME_SIGNS = " .,'-" + chr(0x2019)
+# The characters that draw nothing, beside white space and the categories Cf, Zs, Mn, Me and Cc: a line of only these
+# reads as an empty line (draft_empty_line), and hidden_gone does not take each of them
+DRAFT_BLANK = (chr(0x2800), chr(0x3164), chr(0x115F), chr(0x1160), chr(0xFFA0), chr(0x180E), chr(0x2062),
+               chr(0x2063), chr(0x2064))
+DRAFT_EMPTY_MOST = 2            # empty lines in a row in a body: more would push the hub's end line under "Read more"
+# the line ends besides the line feed, which a chat app can draw as a new line: a draft holds none of them, so that
+# each line that the person reads is a line that draft_shown_check reads
+DRAFT_OTHER_ENDS = ("\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", chr(0x85), chr(0x2028), chr(0x2029))
+DRAFT_ENDS_REFUSED = ("The draft holds a line end other than a line feed (U+2028, U+2029, U+0085, a vertical tab, a "
+                      "form feed or a separator), which a chat app can draw as a new line: write it again with "
+                      "gmail_draft without them. Nothing was sent.")
+DRAFT_SHAPED = ("The draft has a line that reads as the hub's own line around a mail (\"{}\" or \"{}\"), or more than "
+                "two empty lines in a row: either could make the person read a false end of the mail. Write it again "
+                "with gmail_draft without them. Nothing was sent.")
+
+
+def draft_line_key(line):
+    """A line as draft_shown_check compares it with the hub's head and end lines: its letters and digits only, in their
+    compatible form (NFKC: a fullwidth letter is its letter) and folded case, so that no case, space, mark or end
+    sign makes a line differ from them."""
+    return "".join(c for c in unicodedata.normalize("NFKC", line).casefold() if c.isalnum())
+
+
+def draft_empty_line(line):
+    """True when a line holds no letter or digit (DRAFT_BLANK's letters, which draw nothing, are none): white space,
+    format, space and control characters, marks, and signs alone (".", "·", "_") read as an empty line."""
+    return not any(c.isalnum() and c not in DRAFT_BLANK for c in line)
+
+
+def draft_name_plain(name):
+    """True when a name before an address holds only letters (with their marks, and none of DRAFT_BLANK), digits,
+    DRAFT_NAME_SIGNS and the two direction marks of DRAFT_MARKS_KEPT."""
+    return all(unicodedata.category(c)[0] in "LMN" and unicodedata.category(c) not in ("No", "Nl") and
+               c not in DRAFT_BLANK or c in DRAFT_NAME_SIGNS or c in DRAFT_MARKS_KEPT for c in name)
+
+
+def draft_format_free(text):
+    """True when the text holds no format character (Unicode's Cf: a direction override or isolate, a zero-width space
+    or joiner, a soft hyphen), which can make a text read otherwise than it is, but the two direction marks that a
+    right-to-left text needs (DRAFT_MARKS_KEPT): a mark changes the order of no letter, as an override does."""
+    return not any(unicodedata.category(c) == "Cf" and c not in DRAFT_MARKS_KEPT for c in text)
+
+
+def draft_shown_check(mail):
+    """A ToolError when the hub's text of a draft could show the person other recipients than Gmail gets, or a false end
+    of the mail (section 5, point 3): a format character in any of its texts; a line of any text that reads as the
+    hub's head or end line (draft_line_key); more than DRAFT_EMPTY_MOST empty lines in a row in the body, which would
+    push the hub's end line and the rest of the body under a chat app's "Read more" (draft_empty_line); an address whose
+    own part (the part between < and >, or the whole) is not ASCII (a look-alike letter of a domain: write it in its
+    xn-- form); or a name before an address with a character outside letters, digits and DRAFT_NAME_SIGNS, which could
+    read as another address. Reads only."""
+    if not all(draft_format_free(v) for v in mail.values()):
+        raise ToolError("The draft holds a format character (a direction mark, a zero-width space or joiner, or a soft "
+                        "hyphen), which can make the person read it otherwise than it goes out: write it again with "
+                        "gmail_draft without them. Nothing was sent.")
+    if any(end in v for v in mail.values() for end in DRAFT_OTHER_ENDS):
+        raise ToolError(DRAFT_ENDS_REFUSED)
+    hub_lines = {draft_line_key(DRAFT_HEAD), draft_line_key(DRAFT_END)}
+    run = 0
+    for key, text in mail.items():
+        for one in text.split("\n"):
+            run = run + 1 if key == "body" and draft_empty_line(one) else 0
+            if draft_line_key(one) in hub_lines or run > DRAFT_EMPTY_MOST:
+                raise ToolError(DRAFT_SHAPED.format(DRAFT_HEAD, DRAFT_END))
+    import email.utils
+    for key in ("from", "to", "cc", "bcc"):
+        for one in (x for x in mail[key].split("\n") if x):
+            name, address = email.utils.parseaddr(one)
+            if not address.isascii() or not draft_name_plain(name):
+                raise ToolError(f"The address {json.dumps(one, ensure_ascii=False)} cannot be offered for Send: each "
+                                f"address is ASCII (a domain with other letters in its xn-- form), and a name before it "
+                                f"holds only letters, digits, spaces and . , ' -. Write the draft again with gmail_draft. "
+                                f"Nothing was sent.")
+
+
+def draft_lines(mail, line, name):
+    """The text of a draft's message in a chat app (the members' app draws the same from the act's `mail`): the hub's
+    block first, which starts with DRAFT_HEAD and ends with DRAFT_END, then the agent's one line after an empty line,
+    with the agent's name before it (`name`: "Nova: ..."). The person reads the block, and Send sends exactly it. Each
+    address on the line of its field; no line for an empty Cc or Bcc; the body whole after an empty line."""
+    lines = [DRAFT_HEAD, f"From: {mail['from']}", "To: " + ", ".join(mail["to"].split("\n"))]
+    lines += [f"{name}: " + ", ".join(mail[key].split("\n")) for key, name in (("cc", "Cc"), ("bcc", "Bcc"))
+              if mail[key]]
+    if "in_reply_to" in mail:
+        lines.append(f"In reply to: {mail['in_reply_to']}")
+    return "\n".join(lines + [f"Subject: {mail['subject']}"]) + "\n\n" + mail["body"] + "\n\n" + DRAFT_END + \
+        "\n\n" + f"{name}: {line}"
+
+
+def draft_ended_rows(t0, agent=None, draft_id=None, task=None, conversation=None):
+    """Inside the caller's transaction (section 5, point 6): a changed draft ends its open acts, so that no press
+    sends a text that the agent changed: each open draft act of the agent's draft (a gmail_draft that writes it again),
+    or of the task in that person's conversation (its newer offer there). The act's row leaves; a press on it gets
+    `unknown`, "Not sent."."""
+    in_transaction("draft_ended_rows")
+    if task is not None:
+        DB.execute("UPDATE acts SET state='ended', at=? WHERE task=? AND state='open' AND kind='draft' AND "
+                   "conversation=?", (t0, task, conversation))
+    else:
+        DB.execute("UPDATE acts SET state='ended', at=? WHERE agent=? AND kind='draft' AND state='open' AND "
+                   "json_extract(draft, '$.draft_id')=?", (t0, agent, draft_id))
+
+
+def draft_receipts_forget_rows(pid):
+    """Inside person_remove's transaction, before the person's acts go: the receipts of the draft acts that were the
+    person's lose the mail's text that they keep (to, Cc, Bcc, the subject and the body), by the keys that each act
+    wrote at its source: the gmail_draft call that it offered (acts.draft's request; its "send" becomes "removed", so
+    no later offer of it takes the text) and the send of its Send (the act's key; its words go)."""
+    in_transaction("draft_receipts_forget_rows")
+    for a in DB.execute("SELECT id, agent, draft FROM acts WHERE person=? AND kind='draft'", (pid,)).fetchall():
+        request = (json.loads(a["draft"] or "{}") or {}).get("request")
+        if request:
+            DB.execute("UPDATE tool_commands SET receipt=json_set(receipt, '$.send', 'removed') WHERE agent=? AND "
+                       "request_id=? AND tool='gmail_draft' AND json_valid(receipt)", (a["agent"], request))
+        DB.execute("UPDATE tool_commands SET receipt=json_remove(receipt, '$.text') WHERE agent=? AND request_id=? AND "
+                   "tool='gmail_send' AND json_valid(receipt)", (a["agent"], a["id"]))
+
+
+def draft_message_id(key, account):
+    """The Message-ID of the one email of a draft act's Send (section 5, points 4 and 7), made from the act's id: the
+    hub finds it in Sent by it before a send, so that a press that a restore brought back sends nothing twice. Its
+    left part is a hash of the id, so a recipient reads no key of the hub; its right part is the mailbox's domain."""
+    return f"<{hashlib.sha256(('founderizer draft ' + key).encode()).hexdigest()[:32]}@{account.rsplit('@', 1)[-1]}>"
+
+
+def draft_line(person, act, words):
+    """The hub's line that the task reads of a press of its draft (rule 5): who pressed what, on which message, and
+    what the hub did."""
+    return f"[hub] {' '.join(person['name'].split())} {words} on your draft on {cm_ref(act['cm'])}"
+
+
+def draft_send_check(act, t0):
+    """Inside act_press_rows' transaction: the checks of a Send of a draft at its press, after rule 4's (section 5,
+    point 4): the agent still holds Gmail `send` on the act's mailbox, the owner's daily limit of mail of the agent is
+    not reached, and the task is not held and has no earlier action whose outcome is not known (gate's rule for
+    gmail_send). `not_sent`, or None."""
+    in_transaction("draft_send_check")
+    record, mail, agent = json.loads(act["draft"] or "null"), json.loads(act["mail"] or "null"), act["agent"]
+    if not record or not mail or not google_allowed(agent, "gmail_send") or \
+            google_grant(agent, "gmail")[0] != record["account"]:
+        return "not_sent"
+    cap = gmail_send_limit()
+    if cap and gmail_sends_today(agent) >= cap:
+        return "not_sent"
+    if DB.execute("SELECT 1 FROM holds WHERE task=? AND state<>'released'", (act["task"],)).fetchone() or \
+            DB.execute("SELECT 1 FROM outcomes WHERE task=? AND state='unknown'", (act["task"],)).fetchone():
+        return "not_sent"
+    return None
+
+
+def draft_press_take(act, option, via, request, person, t0, day, drawn):
+    """Inside act_press_rows' transaction, after rule 4's checks: a press of a draft act (section 5, point 4). An app's
+    press carries the hash that it drew (`drawn`): another one, or none, is `changed`, and nothing happens. Not now (2)
+    is a press as a question's is, with the hub's line. Send (1) passes draft_send_check, and then the act is
+    `answered` with its one send started (acts.started: its own message, whose send it is) and the send's record kept
+    under the act's id as the request id (tool_commands, as an agent's gmail_send keeps its own), all in this
+    transaction; the press's row and the task's line come with the send's outcome (draft_send_end_rows). The send
+    itself runs after the commit, with no lock (draft_sends_run). (code, row): `sending`, or a code with no row. A login
+    that the owner registered after the offer and that stands in the text ends the act first, whatever the press:
+    `read` masks it, so no app's hash can agree with the act's again (`not_sent`)."""
+    in_transaction("draft_press_take")
+    if secret_hit(*json.loads(act["mail"] or "{}").values()):
+        DB.execute("UPDATE acts SET state='ended', at=? WHERE id=? AND state='open'", (t0, act["id"]))
+        return "not_sent", None
+    if drawn is not None and drawn != act["hash"]:
+        return "changed", None
+    by = f"P-{person['id']}"
+    if option == 2:
+        if not DB.execute("UPDATE acts SET state='answered', chosen=2, by=?, via=?, at=? WHERE id=? AND state='open'",
+                          (by, via, t0, act["id"])).rowcount:
+            return "answered", None
+        chat_count(day[0], "inbound", t0, 1)
+        return "ok", act_press_record(act, via, request, person, t0, DRAFT_OPTIONS[1], draft_line(
+            person, act, "chose Not now") + ": the hub sent nothing, and the draft stays in Drafts.")
+    code = draft_send_check(act, t0)
+    if code is not None:
+        return code, None
+    record = json.loads(act["draft"])
+    if draft_taken(act["agent"], record["draft_id"], act["id"]):        # one draft, one send, through any act
+        DB.execute("UPDATE acts SET state='ended', at=? WHERE id=? AND state='open'", (t0, act["id"]))
+        return "not_sent", None
+    if not DB.execute("UPDATE acts SET state='answered', chosen=1, by=?, via=?, at=?, started=? WHERE id=? AND "
+                      "state='open' AND started IS NULL", (by, via, t0, act["cm"], act["id"])).rowcount:
+        return "answered", None
+    draft_ended_rows(t0, agent=act["agent"], draft_id=record["draft_id"])     # every other open act of that draft
+    digest = hashlib.sha256(json.dumps(["gmail_send", {"act": act["id"], "mail": json.loads(act["mail"])}],
+                                       sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+    if not DB.execute("INSERT OR IGNORE INTO tool_commands(agent,request_id,tool,digest,receipt,created) "
+                      "VALUES(?,?,'gmail_send',?,?,?)", (act["agent"], act["id"], digest,
+                                                         json.dumps({"state": "started", "account": record["account"]}),
+                                                         t0)).rowcount:
+        # a send of this act is in the record already, of an act that was open: no state of the hub's makes that, so
+        # the whole press goes back (the act stays open), and no second send is ever started
+        raise RuntimeError(f"the record holds a send of the open draft act {act['id']} already")
+    chat_count(day[0], "inbound", t0, 1)
+    DRAFT_PENDING.keys = getattr(DRAFT_PENDING, "keys", []) + [act["id"]]
+    return DRAFT_SENDING, None
+
+
+def draft_sends_run():
+    """With no lock, after the transaction of a press (op_answer, chat_inbound, and the caller of chat_press): the
+    send of each draft act whose Send that transaction took in this thread. {act id: outcome or None}."""
+    keys, DRAFT_PENDING.keys = getattr(DRAFT_PENDING, "keys", []), []
+    return {key: draft_send(key) for key in keys}
+
+
+def draft_send(key):
+    """The one send of a draft act whose Send was taken (section 5, points 4 and 7), with no lock held during a Google
+    call. First the claim: in one transaction, the send's receipt goes from `started` to `sending`, and only the thread
+    whose change took that one row sends; any other (a repeat of the press, a second thread, a later run) finds no
+    `started` and sends nothing. Then draft_google, and draft_send_end_rows. A fault after the claim is never a second
+    send: an exception of the Google calls is an unknown outcome, a fault of the outcome's record writes the unknown
+    outcome in a transaction of its own, and when that fails too the receipt stays `sending`, which the next start
+    makes unknown (settle_stopped_calls). The outcome ("sent", "unknown" or "failed"), or None when no send of this act
+    waits."""
+    with transaction():
+        act = DB.execute("SELECT * FROM acts WHERE id=? AND kind='draft' AND started IS NOT NULL", (key,)).fetchone()
+        # off means off: with the switch off no send is claimed, also one that a press took before it went off; such a
+        # Send ends at once as not sent, so that the app's repeat of the press gets `not_sent` and not `sending`
+        if act is not None and not send_held():
+            if not DB.execute("UPDATE tool_commands SET receipt=json_set(receipt, '$.state', 'sending') WHERE agent=? "
+                              "AND request_id=? AND tool='gmail_send' AND json_valid(receipt) AND "
+                              "json_extract(receipt, '$.state')='started'", (act["agent"], key)).rowcount:
+                return None
+            draft_send_end_rows(key, act["agent"], "failed", "Send held is off in this fleet now", now())
+            return "failed"
+        if act is None or not DB.execute(
+                "UPDATE tool_commands SET receipt=json_set(receipt, '$.state', 'sending') WHERE agent=? AND "
+                "request_id=? AND tool='gmail_send' AND json_valid(receipt) AND "
+                "json_extract(receipt, '$.state')='started'", (act["agent"], key)).rowcount:
+            return None
+        agent = act["agent"]
+    try:
+        outcome, detail = draft_google(key, agent, json.loads(act["draft"]), json.loads(act["mail"]))
+    except Exception as e:
+        print_fault()
+        outcome, detail = "unknown", f"a fault of the hub during the send ({type(e).__name__})"
+    try:
+        with transaction():
+            draft_send_end_rows(key, agent, outcome, detail, now())
+    except Exception:
+        print_fault()
+        why = (f"Gmail took it (Gmail ID {detail.get('id')}), and the hub could not record that at once"
+               if outcome == "sent" else "the hub could not record Gmail's answer")
+        with transaction():
+            draft_send_end_rows(key, agent, "unknown", why, now())
+        outcome = "unknown"
+    return outcome
+
+
+def draft_google(key, agent, record, mail):
+    """The Google calls of one Send, with no lock: (outcome, detail). Two guards first, for a press that a restore of
+    the hub's records brought back after its mail went (section 5, point 7): the draft must still be in Drafts (the hub
+    deletes it after each send, so a draft that is gone sends nothing), and Sent must hold no message with the act's
+    Message-ID (a send whose draft the hub could not delete). sent: detail {id, thread, found, kept}, found when Sent
+    had it already, kept when its draft was not deleted (the delete failed, or the agent wrote the draft again after
+    the offer); unknown (Google's answer was lost, or a 5xx of the send) or failed: detail the reason."""
+    account = record["account"]
+    try:
+        access = google_access(account, "gmail")
+    except ToolError as e:
+        return "failed", f"Google gave no access to {account} ({e})"
+    try:
+        there = google.gmail_draft_exists(access, record["draft_id"])
+    except google.GoogleError as e:
+        return "failed", f"the hub could not see the draft in Drafts first ({google_why(e)})"
+    if not there:
+        return "failed", DRAFT_GONE
+    mid = draft_message_id(key, account)
+    try:
+        found = google.gmail_sent_with(access, mid)
+    except google.GoogleError as e:
+        return "failed", f"the hub could not look in Sent first ({google_why(e)})"
+    if found:
+        sent = {"id": found, "thread": record.get("thread"), "found": True}
+    else:
+        def lines(text):
+            return [x for x in text.split("\n") if x]
+        try:
+            raw = google.mime_message(lines(mail["to"]), lines(mail["cc"]), lines(mail["bcc"]), mail["subject"],
+                                      mail["body"], dict(record["reply"], subject=mail.get("in_reply_to", ""))
+                                      if record.get("reply") else None, sender=account, message_id=mid)
+            got = google.gmail_send(access, raw, thread=record.get("thread"))
+        except ValueError as e:
+            return "failed", str(e)
+        except google.GoogleError as e:
+            if e.unknown or (e.status or 0) >= 500:     # a 5xx can come after Gmail sent it
+                return "unknown", google_why(e)
+            return "failed", f"Gmail refused it ({google_why(e)})"
+        sent = {"id": got.get("id"), "thread": got.get("thread"), "found": False}
+    with LOCK:          # a read only: the agent wrote the draft again after the offer, so its new text stays
+        newest = draft_record(agent, record["draft_id"])
+    sent["kept"] = True
+    if newest is not None and newest.get("request") == record.get("request"):
+        try:
+            google.gmail_draft_delete(access, record["draft_id"])
+            sent["kept"] = False
+        except google.GoogleError:
+            pass
+    return "sent", sent
+
+
+def draft_send_end_rows(key, agent, outcome, detail, t0):
+    """Inside the caller's transaction: the outcome of a draft act's send, in the record. The send's receipt (done,
+    unknown or failed, as gmail_send's); an unknown one is an unknown outcome of the task (gmail_unknown's row), which
+    holds its completion until it is checked; the press's code (`ok`, or `not_sent` for a mail that did not go); and
+    rules 5 and 6: the press's row, the task's wait ended and the hub's line, which says what went. A removal of the
+    person while it ran left no act: only the receipt then."""
+    in_transaction("draft_send_end_rows")
+    act = DB.execute("SELECT * FROM acts WHERE id=?", (key,)).fetchone()
+    # the agent's name as this transaction reads it: a rename while the send ran moved its rows (AGENT_COLUMNS)
+    if act is not None:
+        agent = act["agent"]
+    else:
+        row = DB.execute("SELECT agent FROM tool_commands WHERE request_id=? AND tool='gmail_send' LIMIT 1",
+                         (key,)).fetchone()
+        agent = row["agent"] if row else agent
+    record, mail = (json.loads(act["draft"]), json.loads(act["mail"])) if act else ({}, {})
+    account, to = record.get("account", ""), ", ".join(mail.get("to", "").split("\n"))
+    title = (f"a person's Send of a draft from {account} to {to[:200]}, subject "
+             f"\"{cut_whole(mail.get('subject', ''), 120)}\": the email can have gone out")
+    words = {"sent": f"Sent from {account} to {to}, subject \"{mail.get('subject', '')}\", at a person's press. Gmail "
+                     f"ID {(detail or {}).get('id') if outcome == 'sent' else ''}.",
+             "failed": f"Not sent: {detail}."}
+    DB.execute("UPDATE tool_commands SET receipt=? WHERE agent=? AND request_id=? AND tool='gmail_send'",
+               (json.dumps({"state": "done" if outcome == "sent" else outcome, "account": account,
+                            **({"text": mask_secrets(words[outcome])} if outcome in words else {})}), agent, key))
+    if act is None:
+        return
+    task = DB.execute("SELECT * FROM tasks WHERE id=?", (act["task"],)).fetchone()
+    said = ""
+    if outcome == "unknown":
+        DB.execute("INSERT OR IGNORE INTO outcomes(task,attempt,hold,tool_call_id,title,kind,state,created) "
+                   "VALUES(?,?,0,?,?,'other','unknown',?)", (task["id"], task["attempt"], f"gmail-{key}", title, t0))
+        o = DB.execute("SELECT id FROM outcomes WHERE task=? AND tool_call_id=?",
+                       (task["id"], f"gmail-{key}")).fetchone()
+        said = (f", and the hub does not know whether it went ({detail}): it can have gone out. It is O-{o['id']}. "
+                f"Look in Sent with gmail_search before anything else, record what you found with resolve_outcome, and "
+                f"send it no second time.")
+    elif outcome == "failed" and detail == DRAFT_GONE:
+        said = (f", and the hub sent nothing now: {detail}. It can have gone out: look in Sent with gmail_search "
+                f"first, and make no new draft of it while Sent holds it.")
+    elif outcome == "failed":
+        said = (f", and the hub sent nothing: {detail}. When it can go, offer the draft again with message_contact "
+                f"and draft: a new offer is a new press.")
+    elif detail.get("found"):
+        said = (f": it was in Sent already (Gmail ID {detail['id']}, from before a restore of the hub's records), so "
+                f"the hub sent nothing again.")
+    else:
+        said = (f", and the hub sent it from {account} to {to}, subject "
+                f"{json.dumps(mail['subject'], ensure_ascii=False)}: Gmail ID {detail.get('id')}, thread "
+                f"{detail.get('thread')}.")
+    if outcome == "sent":
+        said += " Its draft stays in Drafts: the hub did not delete it." if detail.get("kept") else \
+            " Its draft is gone from Drafts."
+    pressed = DB.execute("SELECT via, request FROM act_presses WHERE act=? AND code=? ORDER BY at LIMIT 1",
+                         (key, DRAFT_SENDING)).fetchone()
+    DB.execute("UPDATE act_presses SET code=? WHERE act=? AND code=?",
+               ("not_sent" if outcome == "failed" else "ok", key, DRAFT_SENDING))
+    person = DB.execute("SELECT * FROM people WHERE id=?", (act["person"],)).fetchone()
+    act_press_record(act, act["via"], pressed["request"] if pressed else f"send-{key}", person, t0,
+                     DRAFT_OPTIONS[0], draft_line(person, act, "pressed Send") + said)
+
+
+def draft_outcome(key):
+    """What became of the send of a draft act whose Send was taken: "sent", "unknown", or None while it runs or when
+    it did not go (its receipt). For the answer of an app's press and of its repeat (op_answer). Reads only."""
+    act = DB.execute("SELECT agent FROM acts WHERE id=? AND kind='draft' AND chosen=1", (key,)).fetchone()
+    kept = DB.execute("SELECT receipt FROM tool_commands WHERE agent=? AND request_id=? AND tool='gmail_send'",
+                      (act["agent"], key)).fetchone() if act else None
+    state = json.loads(kept["receipt"]).get("state") if kept else None
+    return {"done": "sent", "unknown": "unknown"}.get(state)
+
+
+def draft_word(text):
+    """(option, language) of a chat app's typed message that is one of DRAFT_WORDS as a whole message, or None: the
+    message folded to lower case and to its composed form, with a comma between its words, the marks . ! ¡ around them
+    and each extra space gone."""
+    said = " ".join(unicodedata.normalize("NFC", text).casefold().replace(",", " ").strip().strip(".!¡").split())
+    return next(((option, lang) for option, langs in DRAFT_WORDS.items() for lang, words in langs.items()
+                 if said in words), None)
+
+
+def draft_word_rows(account, person, agent, m, t0, day):
+    """Inside person_route's transaction, before the message is stored (section 5, point 5): a typed message of a
+    chat app that is a bare word of DRAFT_WORDS. A reply to a draft act's message presses that act; a bare word with
+    no reply presses the conversation's one open draft act when its offer is less than DRAFT_WORD_LIFE seconds old, its
+    message is the agent's newest in the conversation, and no draft act of the conversation ended after the person's
+    previous message in that chat; else nothing goes, and the hub answers DRAFT_WORD_CHANGED in the word's language. The press is stored by rules 2 to 6 (act_press_rows,
+    with the platform's message id as its request), never as the person's message; a press that a check refuses gets
+    the words of DRAFT_CHAT_REFUSED, or none. A reply to a message that the hub cannot name gets DRAFT_WORD_CHANGED
+    too. "stored", or None for a message that goes on as words: no draft was ever offered in the conversation, a
+    forward, a reply to another message, or no open or newly ended draft. The 30 minutes end no act: after them the
+    person replies to the message."""
+    in_transaction("draft_word_rows")
+    word = draft_word(m["text"]) if send_held() and account != BUILT_IN_ACCOUNT and m["kind"] == "text" and \
+        m.get("forwarded") is not True else None
+    if word is None:
+        return None
+    conv = DB.execute("SELECT * FROM conversations WHERE person=? AND agent=?", (person["id"], agent)).fetchone()
+    if conv is None or conv["state"] != "open" or conv["account"] != account or conv["chat"] != m["chat"]:
+        return None
+    drafts = DB.execute("SELECT * FROM acts WHERE person=? AND conversation=? AND kind='draft' ORDER BY created",
+                        (person["id"], conv["id"])).fetchall()
+    if not drafts:
+        return None
+    quotes = conversation_quoted(conv, m.get("reply_to"), person["role"] == PERSON_DECIDES)
+    if quotes is not None:
+        act = next((a for a in drafts if a["cm"] == quotes), None)
+    elif m.get("reply_to") is not None:
+        # a reply to a message that the hub cannot name now (one whose send is not confirmed): it binds to no act, and
+        # never by the bare word's rule, which would take the newest draft for one that the person did not mean
+        act = False
+    else:
+        # the person's previous message in this chat, a bare word that bound to nothing among them: chat_in keeps each
+        # one, stored or not (chat_in_sender), and this one comes into it after its route
+        last = DB.execute("SELECT MAX(created) at FROM chat_in WHERE account=? AND sender IN (?,?) AND chat=?",
+                          (account, m["sender"], m.get("sender_alt") or m["sender"], m["chat"])).fetchone()["at"]
+        ended = [a for a in drafts if a["state"] == "ended" and a["at"] is not None and
+                 (last is None or a["at"] > last)]
+        opened = [a for a in drafts if a["state"] == "open"]
+        if not opened and not ended:
+            return None
+        # and only when the draft's message is the agent's newest in the conversation: after other words of the agent's
+        # ("Shall I send you the report? Reply send."), a bare "send" is no press of an older draft
+        newest = DB.execute("SELECT id FROM conversation_messages WHERE conversation=? AND who='agent' ORDER BY id "
+                            "DESC LIMIT 1", (conv["id"],)).fetchone()
+        act = opened[0] if len(opened) == 1 and not ended and t0 - opened[0]["created"] < DRAFT_WORD_LIFE and \
+            newest is not None and newest["id"] == opened[0]["cm"] else False
+    if act is False:
+        chat_count(day[0], "inbound", t0, 1)
+        chat_reply(account, m["chat"], DRAFT_WORD_CHANGED[word[1]], t0, person["id"])
+        return "stored"
+    if act is None:
+        return None
+    code, _ = act_press_rows(act["id"], word[0], f"chat:{account}", m["id"], person, t0, day=day)
+    said = (DRAFT_CHAT_REFUSED.get(code) or {}).get(word[1])
+    if said:            # a refused press, in words that have the owner's yes (DRAFT_CHAT_REFUSED)
+        chat_reply(account, m["chat"], said.format(agent=agent_display(agent)), t0, person["id"])
+    return "stored"
 
 
 def conversation_brief(agent, conv, person, t):
@@ -38373,6 +39026,23 @@ def t_message_contact(agent, a):
     ids = chat_files_ids(a.get("files"))        # CHAT-APPS.md 20: files that go with the words
     chat_files_check_session(agent, ids)
     waits = a.get("waits") is True
+    # P1 T6 (p1-today.md section 5): a draft of gmail_draft's that the person reads and sends with Send, or not with
+    # Not now. Its message waits for that press; its options are the hub's own two
+    draft_id = a.get("draft")
+    if draft_id is not None:
+        if not send_held():         # (call_tool refuses the field first: tool_schema)
+            raise ToolError("message_contact takes no field draft in this fleet. Nothing was sent.")
+        if not isinstance(draft_id, str) or not GOOGLE_ID.fullmatch(draft_id):
+            raise ToolError("draft must be the Draft ID that your gmail_draft gave. Nothing was sent.")
+        if a.get("options") not in (None, []) or a.get("recommended") not in (None, ""):
+            raise ToolError("A draft has the hub's own two options, Send and Not now: leave options and recommended "
+                            "out. Nothing was sent.")
+        if len(text) > DRAFT_LINE_MOST:
+            raise ToolError(DRAFT_LINE_LONG)
+        if len(text.splitlines()) != 1 or any(c in text for c in "\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029") or \
+                not draft_format_free(text):
+            raise ToolError(DRAFT_LINE_ONE)
+        waits = True
     # P1 T2: the labels that the person can press, as the hub keeps them (act_options), and the recommended one
     options, recommended = act_options(agent, a.get("options"), a.get("recommended"), waits)
     if not contacts_v2():
@@ -38394,7 +39064,8 @@ def t_message_contact(agent, a):
         command, old = agent_write(agent, "message_contact", a,
                                    {"person": person["id"], "text": text, **({"waits": True} if waits else {}),
                                     **({"files": list(ids)} if ids else {}),
-                                    **({"options": options, "recommended": recommended} if options else {})})
+                                    **({"options": options, "recommended": recommended} if options else {}),
+                                    **({"draft": draft_id} if draft_id is not None else {})})
         if old:
             return old["text"]
         # b5-privacy.md, R3: a session that another person's words drive sends to them, and reads nothing of their
@@ -38426,6 +39097,11 @@ def t_message_contact(agent, a):
             raise ToolError(f"Your Shell box is off, so {person['name']}'s conversation with you is closed, and nobody "
                             f"can press an option there: ask the question as text, without options. Nothing was "
                             f"sent.")
+        if draft_id is not None and not conversation_works(person, agent):
+            raise ToolError(f"Your Shell box is off, so {person['name']}'s conversation with you is closed, and nobody "
+                            f"can press Send there. Nothing was sent.")
+        # P1 T6: the hub's own text of the draft, from its record of the gmail_draft call, and what the send needs
+        mail, record = draft_offer(agent, draft_id) if draft_id is not None else (None, None)
         if chat_paused():
             raise ToolError("Refused: the owner turned on Pause all for chat apps. Nothing was sent.")
         route = contact_route(agent, person)
@@ -38493,6 +39169,10 @@ def t_message_contact(agent, a):
             # row keeps the agent's words, which the members' app also reads (one conversation for each person and
             # agent, on the account of the person's newest message) and draws with its options
             said = text + act_option_lines(options) if options and account != BUILT_IN_ACCOUNT else text
+            # P1 T6: a draft's message is the hub's own text of it first, which Send sends exactly, and the agent's
+            # one line after it
+            said = draft_lines(mail, text, agent_display(agent)) if mail is not None and \
+                account != BUILT_IN_ACCOUNT else said
             item = chat_queue("message", account, t0, chat=chat, recipient=recipient, text=said, reply_to=None,
                               person=person["id"],
                               files=files)
@@ -38509,8 +39189,16 @@ def t_message_contact(agent, a):
             if waiting:
                 DB.execute("UPDATE tasks SET state='input-required', waiting_on=? WHERE id=?", (cm_ref(cm), t["id"]))
                 # P1 T1: each wait is one `question` act of this person, with options or none (T2: the labels that
-                # the person can press, act_press_rows)
-                act_offer_rows("question", person["id"], agent, conv["id"], cm, t["id"], t0, options, recommended)
+                # the person can press, act_press_rows); P1 T6: a draft's is a `draft` act, which ends the task's
+                # older open draft acts (a newer offer of the task: section 5, point 6)
+                if mail is not None:     # and every open act of that draft, of any task and conversation
+                    draft_ended_rows(t0, task=t["id"], conversation=conv["id"])
+                    draft_ended_rows(t0, agent=agent, draft_id=draft_id)
+                    act_offer_rows("draft", person["id"], agent, conv["id"], cm, t["id"], t0,
+                                   json.dumps(list(DRAFT_OPTIONS)), None, mail, record)
+                else:
+                    act_offer_rows("question", person["id"], agent, conv["id"], cm, t["id"], t0, options,
+                                   recommended)
             DB.execute("UPDATE conversations SET last=? WHERE id=?", (t0, conv["id"]))
             DB.execute("INSERT INTO log(ts,agent,what) VALUES(?,?,?)",
                        (t0, agent, f"{cm_ref(cm)} to P-{person['id']} in C-{conv['id']} from {tref(t['id'])}"))
@@ -38519,6 +39207,8 @@ def t_message_contact(agent, a):
                       (f" {conversation_others_words(told)}" if told else "") +
                       (f" {tref(t['id'])} waits for their next message there, which comes to it as the answer"
                        + (", or for their press of an option, which comes as a line of the hub's." if options else
+                          ", or for their press of Send or Not now under the hub's text of the draft, which comes as "
+                          "a line of the hub's that says what went: you send nothing of it yourself." if mail else
                           ".") if waiting else
                        f" {tref(t['id'])} does not wait, because nothing was sent." if waits else ""))
             keep_command(command, {"text": answer}, t0)
@@ -43299,11 +43989,13 @@ def google_end(command, receipt):
     return receipt.get("text")
 
 
-def google_failed(command, e, word="Not done"):
+def google_failed(command, e, word="Not done", keep=None):
+    """keep: fields that the failed or unknown receipt keeps (P1 T6: a gmail_draft of a draft keeps its draft_id, so
+    that draft_record sees that its newest write did not end done)."""
     if e.unknown:
-        google_end(command, {"state": "unknown"})
+        google_end(command, dict(keep or {}, state="unknown"))
         raise ToolError(GOOGLE_UNKNOWN)
-    raise ToolError(google_end(command, {"state": "failed", "text": f"{word}: {google_why(e)}."}))
+    raise ToolError(google_end(command, dict(keep or {}, state="failed", text=f"{word}: {google_why(e)}.")))
 
 
 def gmail_unknown(t, rid, title):
@@ -43818,13 +44510,17 @@ def gmail_own_draft(agent, email, draft_id):
 
 
 def gmail_parts(agent, a):
-    """The checked arguments of an email: (to, cc, bcc, subject, body, reply_to). The subject and the body lose their
-    hidden characters first (hidden_gone), for a draft as for a mail that goes out: a person reads both, and one inside
-    a login hid the login from the guard."""
+    """The checked arguments of an email: (to, cc, bcc, subject, body, reply_to). The subject, the body and each
+    address lose their hidden characters first (hidden_gone), for a draft as for a mail that goes out: a person reads
+    them, and one inside a login hid the login from the guard."""
     a = dict(a)
     for field in ("subject", "body"):
         if isinstance(a.get(field), str):
             a[field] = hidden_gone(a[field], agent, f"gmail {field}", told=False)
+    for field in ("to", "cc", "bcc"):           # and each address: a person reads them too (P1 T6)
+        if isinstance(a.get(field), list):
+            a[field] = [hidden_gone(x, agent, f"gmail {field}", told=False) if isinstance(x, str) else x
+                        for x in a[field]]
     guard(agent, *google_texts(a))
     to, cc, bcc = g_addresses(a)
     return (to, cc, bcc, g_text(a, "subject", 500, least=0), g_text(a, "body", 100000, least=0, line=False),
@@ -43845,14 +44541,33 @@ def t_gmail_draft(agent, a):
     access = google_access(email, "gmail")
     reply = google_call(google.gmail_message, access, reply_to) if reply_to else None
     raw = google.mime_message(to, cc, bcc, subject, body, reply)
-    command, old = google_begin(agent, "gmail_draft", a, fields)
+    # P1 T6: a write of an existing draft keeps its draft_id in each receipt, started, failed and unknown too, so that
+    # an offer meanwhile, and the delete after a Send, read that the newest write of the draft is not a done one
+    command, old = google_begin(agent, "gmail_draft", a, fields,
+                                receipt={"state": "started", "draft_id": draft_id} if draft_id else None)
     if old:
         return google_receipt(agent, "gmail_draft", a, old, t)
+    if draft_id:        # P1 T6 (p1-today.md section 5, point 6): a changed draft ends each open act that offers it
+        with transaction():
+            draft_ended_rows(now(), agent=agent, draft_id=draft_id)
     try:
         r = google.gmail_draft(access, raw, thread=reply["thread"] if reply else None, draft_id=draft_id)
     except google.GoogleError as e:
-        google_failed(command, e)
-    return google_end(command, {"state": "done", "account": email, "draft_id": r.get("draft_id"), "text": (
+        google_failed(command, e, keep={"draft_id": draft_id} if draft_id else None)
+    # P1 T6: the record that a Send of this draft is made from (draft_offer): the hub's own text of it, its thread and
+    # the headers of the email that it answers, or "long" over the bound, which no person's Send can offer
+    # the subject of the email that it answers is a stranger's text: it loses its hidden characters, as the draft's own
+    # subject and body did (gmail_parts), in "In reply to" and in a "Re:" subject alike
+    shown = dict(reply, subject=hidden_stripped(str(reply.get("subject") or ""), "gmail reply subject",
+                                                told=False)[0]) if reply else None
+    mail = draft_mail(email, to, cc, bcc, subject, body, shown)
+    chars, size = draft_size(mail)
+    send = "long" if chars > DRAFT_CHARS_MOST or size > DRAFT_BYTES_MOST else {
+        "mail": mail, "thread": reply["thread"] if reply else None,
+        "reply": {"message_id": reply.get("message_id") or "", "references": reply.get("references") or ""}
+        if reply else None}
+    return google_end(command, {"state": "done", "account": email, "draft_id": r.get("draft_id"), "send": send,
+                                "text": (
         f"Saved the draft in the Gmail of {email} to {', '.join(to)}, subject \"{subject}\". Draft ID "
         f"{r.get('draft_id')}, message ID {r.get('message_id')}, thread {r.get('thread')}: "
         f"https://mail.google.com/mail/#drafts?compose={r.get('message_id')}")})
@@ -43928,10 +44643,11 @@ def gmail_send_limit():
 
 
 def gmail_sends_today(agent):
-    """This agent's sends since day_start, in all accounts: its gmail_send receipts done, started or unknown."""
-    return sum(json.loads(r["receipt"]).get("state") in ("done", "started", "unknown")
-               for r in q("SELECT receipt FROM tool_commands WHERE agent=? AND tool='gmail_send' AND created>=?",
-                          (agent, day_start(now()))))
+    """This agent's sends since day_start, in all accounts: its gmail_send receipts done, started or unknown, a
+    person's Send of its draft among them (P1 T6, whose check reads it inside a transaction: read_rows)."""
+    return sum(json.loads(r["receipt"]).get("state") in ("done", "started", "sending", "unknown")
+               for r in read_rows("SELECT receipt FROM tool_commands WHERE agent=? AND tool='gmail_send' AND "
+                                  "created>=?", (agent, day_start(now()))))
 
 
 def t_gmail_send(agent, a):
@@ -64811,6 +65527,9 @@ TOOLS = [
                     "description": "With waits: 2 to 6 answers that they can press, each one line of at most 50 "
                                    "characters; their press comes to this task as a hub line"},
         "recommended": {"type": "string", "description": "With options: the one that you recommend, word for word"},
+        "draft": {"type": "string", "description": "The Draft ID of your gmail_draft, with Gmail send: the person "
+                                                   "reads the hub's text of it and presses Send or Not now, and this "
+                                                   "task waits. text: your words beside it, at most 400 characters"},
         "files": CHAT_FILES_FIELD},
        ["person", "text", "request_id"])),
     ("manager", "create_task", t_create_task,
@@ -66915,7 +67634,7 @@ def tools_for(agent, context=None, cut=True):
     # the forms of a Shell-off session: the typed ones of a task (SHELL_TYPED), and message_agent to its line in each
     forms = dict(SHELL_LINE_FORM, **(SHELL_TYPED if typed else {})) if closed is not None else {}
     tools = [{"name": name, "description": described(agent, name, forms[name][0] if name in forms else desc),
-             "inputSchema": forms[name][1] if name in forms else schema,
+             "inputSchema": forms[name][1] if name in forms else tool_schema(name, schema),
              "annotations": {"readOnlyHint": name in read_only, "destructiveHint": False,
                              "idempotentHint": name in read_only, "openWorldHint": False}}
             for r, name, fn, desc, schema in TOOLS if
@@ -67046,13 +67765,21 @@ def gate(agent, task_id, name, args):
 ANSWERED_FIELDS = {("see_notes", "agent"), ("raise_needs_you", "run_command"), ("raise_needs_you", "run_on")}
 
 
+def tool_schema(name, schema):
+    """A tool's input schema as a session reads it and call_tool holds a call to it: message_contact's `draft` only
+    while Send held is on (send_held), so that no agent offers a draft that no press may send."""
+    if name == "message_contact" and not send_held():
+        return dict(schema, properties={k: v for k, v in schema["properties"].items() if k != "draft"})
+    return schema
+
+
 def unknown_fields(name, sent, role=None):
     """The fields of this call that the tool does not take, or none. `sent` is what the caller wrote: the fence
     adds a task_id of its own to tools whose schema has no such field, and that one is not the caller's. A tool with
     an entry for each role (see_history) is read in the caller's role's entry."""
     for r, tname, _fn, _desc, schema in TOOLS:
         if tname == name and (role is None or role_offers(role, r, tname)):
-            return sorted(set(sent) - set(schema.get("properties") or {})
+            return sorted(set(sent) - set(tool_schema(tname, schema).get("properties") or {})
                           - {f for n, f in ANSWERED_FIELDS if n == name})
     return []
 
@@ -78744,6 +79471,8 @@ EGRESS_ONE_AGENT = 5000         # rows of the one agent that GET /ui/hosts?agent
 EGRESS_AGENT_ROWS = 20000       # rows that the hub keeps for one agent; past it a new one counts as EGRESS_MORE: the
                                 # rows that the hub has stay, so an agent cannot push its own record out with new names
 EGRESS_AGENT_NAMES = 50000      # full names that the hub keeps for one agent; past it no new one, and `over` says so
+EGRESS_AGENT_VIAS = 20000       # rows of egress_vias that the hub keeps for one agent; past it no new one (the
+                                # connection still counts in egress_hosts)
 EGRESS_VERDICTS = ("pass", "busy")      # step 1 refuses no host: busy is an agent past its own limit of connections
 EGRESS_CLASSES = ("", "public", "local", "metadata", "link-local", "fleet", "private", "reserved")
 EGRESS_HELD = "(a name that holds the value of a login)"       # a name that secret_hit finds is kept as this
@@ -78813,11 +79542,19 @@ def egress_row(r, agents_here):
     if not all(isinstance(n, int) and not isinstance(n, bool) and 0 <= n < 2 ** 62 for n in numbers) or \
             not all(isinstance(t, (int, float)) and not isinstance(t, bool) for t in times):
         return None
+    # the address that connected, where the gate's fallback took another one than the agent's destination: an IP
+    # address with no scope (the gate strips it), else no `via`, and the row stays with its counts. ip_address takes
+    # `fe80::1%<any text with no %>`, a new line too, and str() keeps it: a scope would be free text of the server's
+    via = r.get("via")
+    try:
+        via = str(ipaddress.ip_address(via)) if isinstance(via, str) and len(via) <= 64 and "%" not in via else None
+    except ValueError:
+        via = None
     # the check of a login's value is exact, so it reads the name as it went out, and with its \DDD escapes undone
     # too (a value with '/', '+' or '=' in a label comes escaped); the hub keeps it in lower case
     plain = re.sub(r"\\([0-9]{3})", lambda m: chr(int(m.group(1)) % 256), host)
     host = host.lower() if not secret_hit(host, plain) else EGRESS_HELD   # before the transaction: secret_hit reads
-    return dict(agent=r["agent"], host=host, port=port, verdict=verdict, cls=cls,
+    return dict(agent=r["agent"], host=host, port=port, verdict=verdict, cls=cls, via=via,
                 **dict(zip(("dns", "conns", "up", "down"), numbers)), first=float(times[0]), last=float(times[1]))
 
 
@@ -78842,7 +79579,7 @@ def egress_keep(server, gate, rows, other_users, table=False, counted=True):
                "ON CONFLICT(server) DO UPDATE SET gate=excluded.gate, other_users=excluded.other_users, "
                "reported=excluded.reported, down=excluded.down, unloaded=excluded.unloaded",
                (server, json.dumps(gate) if gate is not None else None, other_users, now(), down, unloaded))
-    counts, names, totals = {}, {}, {}     # counted once in each post, then kept here (the fourth review round)
+    counts, names, totals, vias = {}, {}, {}, {}    # counted once in each post, then kept here (the 4th review round)
     for r in rows:
         name = r["host"]
         domain = registrable_domain(name) if name not in (EGRESS_HELD, EGRESS_MORE) else name
@@ -78866,6 +79603,19 @@ def egress_keep(server, gate, rows, other_users, table=False, counted=True):
                    "longest=MAX(longest,excluded.longest), server=excluded.server",
                    (r["agent"], domain, r["port"], r["verdict"], r["cls"], r["dns"], r["conns"], r["up"], r["down"],
                     r["first"], r["last"], longest, server))
+        if r.get("via") and domain != EGRESS_MORE:
+            key = (r["agent"], domain, r["port"], r["verdict"], r["cls"], r["via"])
+            if r["agent"] not in vias:
+                vias[r["agent"]] = DB.execute("SELECT COUNT(*) FROM egress_vias WHERE agent=?",
+                                              (r["agent"],)).fetchone()[0]
+            there = DB.execute("SELECT 1 FROM egress_vias WHERE agent=? AND domain=? AND port=? AND verdict=? AND "
+                               "cls=? AND via=?", key).fetchone()
+            if there or vias[r["agent"]] < EGRESS_AGENT_VIAS:
+                vias[r["agent"]] += 0 if there else 1
+                DB.execute("INSERT INTO egress_vias(agent,domain,port,verdict,cls,via,conns,first,last,server) "
+                           "VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(agent,domain,port,verdict,cls,via) DO UPDATE SET "
+                           "conns=conns+excluded.conns, first=MIN(first,excluded.first), last=MAX(last,excluded.last), "
+                           "server=excluded.server", (*key, r["conns"], r["first"], r["last"], server))
         if name == domain or DB.execute("SELECT 1 FROM egress_names WHERE agent=? AND domain=? AND name=?",
                                         (r["agent"], domain, name)).fetchone():
             continue
@@ -80593,6 +81343,7 @@ AGENT_COLUMNS = (
     ("model_changes", "agent"), ("model_changes", "by"),       # AUTONOMY.md P8: whose model, and its one changer
     ("questions", "answered_by"),           # the agent that answered, or 'owner'
     ("egress_hosts", "agent"), ("egress_names", "agent"),      # the outgoing gate's records of the agent's hosts
+    ("egress_vias", "agent"),                                  # ... and the addresses that its fallback connected
     ("home_items", "agent"), ("home_readings", "agent"),       # the home reading: what stays in the agent's home
     ("needs", "give_agent"),       # the lane "Give on a card": the agent that an item's Give gives access to
     ("needs", "sign_in_agent"),    # F6, piece 1: the agent whose runtime's sign-in an item asks for (need_sign_in)
@@ -80604,7 +81355,7 @@ AGENT_COLUMNS = (
 # was removed by hand, so it goes first, and the renamed agent's own row takes the name.
 AGENT_ROWS = {"agents": "name", "agent_usage": "name", "machine_status": "agent", "machine_updates": "agent",
               # the outgoing gate's records: rows under the new name are an earlier agent's of that name, and they go
-              "egress_hosts": "agent", "egress_names": "agent",
+              "egress_hosts": "agent", "egress_names": "agent", "egress_vias": "agent",
               # the home reading: rows under the new name are of an earlier agent of that name, and they go
               "home_items": "agent", "home_readings": "agent",
               # a person's list and a role's set (design 3) that a reload of team.json left for an earlier agent of
@@ -81357,6 +82108,7 @@ AGENT_REMOVAL = {
     ("calls", "agent"): "spent", ("server_jobs", "agent"): "spent", ("attachments", "agent"): "spent",
     ("jobs", "agent"): "spent", ("tool_commands", "agent"): "spent",
     ("egress_hosts", "agent"): "spent", ("egress_names", "agent"): "spent",     # the outgoing gate's records
+    ("egress_vias", "agent"): "spent",
     ("home_items", "agent"): "delete", ("home_readings", "agent"): "delete",    # its home went with its OS user
     ("tasks", "owner"): "history", ("tasks", "requester"): "history", ("agent_messages", "sender"): "history",
     ("agent_messages", "recipient"): "history", ("history", "agent"): "history", ("conversations", "agent"): "history",
@@ -82248,6 +83000,7 @@ MACHINE_COLUMNS = (("server_keys", "server"), ("server_status", "server"), ("ser
                    ("deposits", "machine"), ("withdrawals", "machine"), ("placements", "machine"),
                    ("place_codes", "machine"), ("place_hosts", "machine"), ("mac_setups", "server"),
                    ("first_stores", "machine"), ("egress_servers", "server"), ("egress_hosts", "server"),
+                   ("egress_vias", "server"),
                    ("home_items", "server"), ("home_readings", "server"),      # the home reading's rows
                    ("token_slots", "machine"))     # the machine that a session's agent ran on at a usage report
 MACHINE_ROWS = (("server_status", "server"), ("place_hosts", "machine"),    # a key of their own: an old row goes
@@ -105862,7 +106615,7 @@ def leak_scan():
     return found
 
 
-def settle_stopped_calls():
+def settle_stopped_calls(restored=False):
     """The calls that were waiting when the hub last stopped are gone: say so in the records, at the start.
 
     A permission prompt is answered through the hook call that waits for it, so with the call gone the prompt is
@@ -105897,6 +106650,21 @@ def settle_stopped_calls():
       "AND returned IS NULL AND kind IN ('create','capture')", (now(), "the hub restarted while the vault had this item."))
     q("UPDATE jobs SET ok=0, result='the hub restarted', finished=? WHERE finished IS NULL AND unknown IS NULL "
       "AND returned IS NULL", (now(),))
+    # P1 T6: a person's Send of a draft that a stop cut. Claimed (`sending`): it can have gone out, so its outcome is
+    # unknown, as an agent's gmail_send that a stop cut; taken and not claimed (`started`): no Google call was made, so
+    # nothing went, unless this start follows a restore (restored), whose copy can have been made before a claim and a
+    # send that the lost hours held: then it is unknown too. Its task reads which, once
+    with transaction():
+        for r in DB.execute("SELECT a.id, a.agent, json_extract(c.receipt, '$.state') state FROM acts a JOIN "
+                            "tool_commands c ON c.agent=a.agent AND c.request_id=a.id WHERE a.kind='draft' AND "
+                            "a.started IS NOT NULL AND c.tool='gmail_send' AND json_valid(c.receipt) AND "
+                            "json_extract(c.receipt, '$.state') IN ('started','sending')").fetchall():
+            if r["state"] == "sending" or restored:
+                draft_send_end_rows(r["id"], r["agent"], "unknown", "the hub's records were restored from a copy "
+                                    "made while it sent the mail" if restored and r["state"] == "started" else
+                                    "the hub stopped while it sent the mail", now())
+            else:
+                draft_send_end_rows(r["id"], r["agent"], "failed", "the hub stopped before it sent the mail", now())
 
 
 HUB_LOCK = []           # the open lock file of this process's records (hub_lock), held until the process ends
@@ -106416,7 +107184,7 @@ def main():
     # hubsetup.py's claim writes it (owner_key_dir): a hub that holds none there keeps the address rule
     CFG["owner_key_dir"] = os.path.dirname(os.path.abspath(db_path))
     ensure_bridge_key()
-    settle_stopped_calls()
+    settle_stopped_calls(restored)
     settle_pings()
     settle_kit_push()           # before the release asks the machines, so they follow the commit that undoes it
     settle_releases(ask=not restored)

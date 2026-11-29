@@ -334,6 +334,164 @@ class Dial(unittest.TestCase):
         self.assertEqual(sock.address, "192.0.2.2")
 
 
+class Fallback(unittest.TestCase):
+    """The dial's fallback (RFC 8305) takes only the agent's own answer: the addresses of the answer that the gate's
+    resolver gave that agent for the name that its destination came from, within that answer's TTL and with no new
+    look-up, each of the destination's own kind, and the record names the address that connected (Door's conditions
+    for the fallback, 29 November 2026: a name that rebinds between the agent's look-up and the dial led the gate, as
+    its own user, to an address that the agent did not choose, and none of its checks met it)."""
+    NAME = "api.example.com"
+
+    def setUp(self):
+        self.state = tempfile.mkdtemp(prefix="egress-fallback-")
+        self.addCleanup(shutil.rmtree, self.state, True)
+        self.now = [100.0]
+        self.tried = []
+        conf = {"user": "founderizer-egress", "service_user": "fleet", "swap_user": "founderizer-swap",
+                "group": "fleet-agents"}
+        patcher = patch.object(vault, "egress_uid_of", lambda name: {"fleet": 1100}.get(name))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+        def connect(address):
+            self.tried.append(address)
+            if address in self.dead:
+                raise OSError("no route")
+            return types.SimpleNamespace(address=address, setsockopt=lambda *a: None, settimeout=lambda t: None,
+                                         close=lambda: None, getpeername=lambda: (address + self.scope, 443))
+        self.dead, self.scope = set(), ""
+        self.gate = vault.Egress(conf, socks={}, program="a" * 64, state=self.state,
+                                 dial=lambda port, **kw: vault.egress_dial(port, connect=connect, fallback=0.05,
+                                                                           stall=0.1, **kw))
+        self.gate.names = vault.EgressNames(clock=lambda: self.now[0])
+
+    def connection(self, uid, dst, port=443):
+        """The gate's handler of one agent connection to dst, as the kernel redirects it: (the addresses that the dial
+        tried, the gate's rows). getaddrinfo is never asked: a look-up at the dial is the rebinding's way in."""
+        self.tried.clear()
+        conn = types.SimpleNamespace(getpeername=lambda: ("127.0.0.1", 40000), setsockopt=lambda *a: None,
+                                     close=lambda: None)
+
+        def relay(flow, client, site, port, cls, plain, plain_how, **kw):
+            self.gate.name_flow(flow, plain, port, plain_how, cls)
+
+        def lookup(*a, **kw):
+            raise AssertionError("the dial looked the name up again")
+        with patch.object(vault, "egress_original", lambda conn, six: (dst, port)), \
+                patch.object(vault, "egress_tcp_uid", lambda peer, dst: uid), \
+                patch.object(self.gate, "is_agent", lambda u: True), patch.object(self.gate, "relay", relay), \
+                patch.object(vault.socket, "getaddrinfo", lookup):
+            self.gate.outbound(conn, ":" in dst, False)
+        return list(self.tried), [(r["host"], r["cls"], r.get("via")) for r in self.gate.counts.take()]
+
+    def test_a_name_that_rebinds_after_the_agents_look_up_gives_the_dial_none_of_its_new_addresses(self):
+        self.gate.names.learn(2001, self.NAME, ["192.0.2.1", "192.0.2.2"], 30)
+        self.dead = {"192.0.2.1"}
+        # the name answers 198.51.100.7 now: the dial asks no one, and takes the agent's own second address
+        tried, rows = self.connection(2001, "192.0.2.1")
+        self.assertEqual((tried, rows), (["192.0.2.1", "192.0.2.2"], [(self.NAME, "public", "192.0.2.2")]))
+        self.dead = set()
+        self.assertEqual(self.connection(2001, "192.0.2.1"), (["192.0.2.1"], [(self.NAME, "public", None)]))
+
+    def test_a_fallback_never_takes_an_address_of_another_kind_than_the_destination(self):
+        # an address of this machine (also on one of the gate's own ports) and a private one in a public answer
+        self.gate.names.learn(2001, self.NAME, ["203.0.113.5", "127.0.0.1", "10.0.0.5", "203.0.113.6"], 30)
+        self.assertEqual(self.gate.fallback(2001, self.NAME, "203.0.113.5", 877, "public"), ["203.0.113.6"])
+        self.gate.names.learn(2001, self.NAME, ["203.0.113.5", "127.0.0.1", "10.0.0.5"], 30)
+        self.dead = {"203.0.113.5"}
+        self.assertEqual(self.connection(2001, "203.0.113.5", 877), (["203.0.113.5"], [(self.NAME, "public", None)]))
+
+    def test_the_end_of_the_answers_ttl_ends_the_fallback(self):
+        self.gate.names.learn(2001, self.NAME, ["192.0.2.1", "192.0.2.2"], 30)
+        self.dead = {"192.0.2.1"}
+        self.now[0] += 29
+        self.assertEqual(self.gate.fallback(2001, self.NAME, "192.0.2.1", 443, "public"), ["192.0.2.2"])
+        self.now[0] += 1
+        self.assertEqual(self.connection(2001, "192.0.2.1"), (["192.0.2.1"], [(self.NAME, "public", None)]))
+        self.gate.names.learn(2001, self.NAME, ["192.0.2.1", "192.0.2.3"], 0)     # an answer with a TTL of 0
+        self.assertEqual(self.gate.fallback(2001, self.NAME, "192.0.2.1", 443, "public"), [])
+
+    def test_another_agents_answer_is_never_taken(self):
+        self.gate.names.learn(2002, self.NAME, ["192.0.2.1", "192.0.2.9"], 30)
+        self.gate.names.learn(2001, self.NAME, ["192.0.2.1"], 30)
+        self.dead = {"192.0.2.1"}
+        self.assertEqual(self.connection(2001, "192.0.2.1"), (["192.0.2.1"], [(self.NAME, "public", None)]))
+        # and an answer of this agent that does not hold the destination is not the one that it came from
+        self.gate.names.learn(2003, self.NAME, ["192.0.2.5", "192.0.2.6"], 30)
+        self.assertEqual(self.gate.fallback(2003, self.NAME, "192.0.2.1", 443, "public"), [])
+
+    def test_the_other_family_of_the_agents_own_look_up_still_takes_over(self):
+        """A program's look-up asks A and AAAA, two answers of the same name: a destination of one family that does
+        not answer gives way to the other family's address, as the program's own fallback would."""
+        self.gate.names.learn(2001, self.NAME, ["2001:db8::1"], 30, client=("127.0.0.1", 40001))
+        self.gate.names.learn(2001, self.NAME, ["192.0.2.1"], 30, client=("127.0.0.1", 40001))
+        self.dead = {"2001:db8::1"}
+        self.assertEqual(self.connection(2001, "2001:db8::1"),
+                         (["2001:db8::1", "192.0.2.1"], [(self.NAME, "public", "192.0.2.1")]))
+
+    def test_the_other_familys_answer_is_taken_only_within_the_pairing_rule(self):
+        """The other family's answer is taken only when the gate got it within EGRESS_PAIR seconds of the answer that
+        holds the destination, and, where it knows the client socket of both, at the same socket (glibc sends both
+        questions of one look-up from one). A later answer of the other family, which the agent can ask for at any
+        time, also on a reused socket, is not taken."""
+        names, one, two = self.gate.names, ("127.0.0.1", 40001), ("127.0.0.1", 40002)
+        names.learn(2001, self.NAME, ["192.0.2.1"], 300, client=one)
+        self.now[0] += 5
+        names.learn(2001, self.NAME, ["2001:db8::1"], 300, client=two)          # another socket, within the rule
+        self.assertEqual(names.answer(2001, self.NAME, "192.0.2.1"), ["192.0.2.1"])
+        names.learn(2001, self.NAME, ["2001:db8::1"], 300, client=one)          # the same socket, within the rule
+        self.assertEqual(names.answer(2001, self.NAME, "192.0.2.1"), ["192.0.2.1", "2001:db8::1"])
+        self.now[0] += 25
+        names.learn(2001, self.NAME, ["2001:db8::2"], 300, client=one)          # the same socket, 30 seconds later
+        self.assertEqual(names.answer(2001, self.NAME, "192.0.2.1"), ["192.0.2.1"])
+        names.learn(2002, self.NAME, ["192.0.2.1"], 300)                        # TCP: the rule alone
+        self.now[0] += 9
+        names.learn(2002, self.NAME, ["2001:db8::1"], 300)
+        self.assertEqual(names.answer(2002, self.NAME, "2001:db8::1"), ["2001:db8::1", "192.0.2.1"])
+        self.now[0] += 11
+        names.learn(2002, self.NAME, ["2001:db8::2"], 300)
+        self.assertEqual(names.answer(2002, self.NAME, "2001:db8::2"), ["2001:db8::2"])
+
+    def test_an_ipv4_address_in_its_ipv6_form_is_in_neither_answer(self):
+        """An AAAA answer that holds ::ffff:a.b.c.d would else take the place of the look-up's A answer."""
+        names = self.gate.names
+        names.learn(2001, self.NAME, ["192.0.2.1", "192.0.2.2"], 30, client=("127.0.0.1", 40001))
+        names.learn(2001, self.NAME, ["::ffff:198.51.100.7"], 30, client=("127.0.0.1", 40001))
+        self.assertEqual(names.answer(2001, self.NAME, "192.0.2.1"), ["192.0.2.1", "192.0.2.2"])
+        self.assertEqual(names.answer(2001, self.NAME, "::ffff:198.51.100.7"), [])
+
+    def test_a_fallback_of_an_address_of_this_machine_never_takes_a_gate_port(self):
+        """The class check passes another loopback address for a loopback destination: the gate's own port is what
+        refuses it (a loop through the gate)."""
+        self.gate.names.learn(2001, self.NAME, ["127.0.0.1", "127.0.0.2"], 30)
+        self.assertEqual(self.gate.fallback(2001, self.NAME, "127.0.0.1", 5432, "local"), ["127.0.0.2"])
+        self.assertEqual(self.gate.fallback(2001, self.NAME, "127.0.0.1", 877, "local"), [])
+
+    def test_a_link_local_peer_with_its_scope_is_the_destination_itself(self):
+        self.gate.names.learn(2001, self.NAME, ["fe80::1", "fe80::2"], 30)
+        self.scope = "%eth0"
+        self.assertEqual(self.connection(2001, "fe80::1"), (["fe80::1"], [(self.NAME, "link-local", None)]))
+        self.dead = {"fe80::1"}
+        self.assertEqual(self.connection(2001, "fe80::1"),
+                         (["fe80::1", "fe80::2"], [(self.NAME, "link-local", "fe80::2")]))
+
+    def test_an_answers_ttl_is_its_smallest_records(self):
+        head = struct.pack("!HHHHHH", 1, 0x8180, 1, 3, 0, 0) + b"\x03api\x07example\x03com\x00" + \
+            struct.pack("!HH", 1, 1)
+        records = [struct.pack("!HHHIH", 0xC00C, 5, 1, 300, 2) + b"\xc0\x0c",
+                   struct.pack("!HHHIH", 0xC00C, 1, 1, 60, 4) + bytes([192, 0, 2, 1]),
+                   struct.pack("!HHHIH", 0xC00C, 1, 1, 20, 4) + bytes([192, 0, 2, 2])]
+        answer = head + b"".join(records)
+        self.assertEqual((vault.egress_dns_ttl(answer), vault.egress_dns_answers(answer)), (20, ["192.0.2.1",
+                                                                                                "192.0.2.2"]))
+        self.assertEqual(vault.egress_dns_ttl(head[:20]), 0)
+        # a TTL with its top bit set is 0 (RFC 2181), and none holds past 2 hours
+        for ttl, want in ((0x80000010, 0), (86400, 7200), (7199, 7199)):
+            one = head[:6] + struct.pack("!H", 1) + head[8:] + struct.pack("!HHHIH", 0xC00C, 1, 1, ttl, 4) + \
+                bytes([192, 0, 2, 1])
+            self.assertEqual(vault.egress_dns_ttl(one), want, ttl)
+
+
 class Control(unittest.TestCase):
     """The gate's control socket: the service user's word, its counts and its policy; the gate's own merge."""
 
@@ -1074,6 +1232,46 @@ class Records(test_servers.Servers):
         self.assertEqual(sorted(next(h for h in one["agents"][0]["hosts"] if h["port"] == 443 and
                                      h["domain"] == "example.com")["full_names"]), ["a.example.com", "b.example.com"])
 
+    def test_the_address_that_connected_is_kept_beside_its_row(self):
+        """A row of a connection that the gate's fallback made to another address of the agent's own answer than its
+        destination names that address (`via`): the hub keeps one row for each such address, so that two connections
+        of one name to two addresses stay two rows, beside the name's row, which counts both. A `via` that is no IP
+        address, or that holds a scope (an IPv6 address takes any text after `%`, a new line too), is left out, and
+        its row stays with its counts; a row with none, as each row of before it, has none."""
+        status, answer = self.post([self.row("a.example.com", via="192.0.2.2"),
+                                    self.row("a.example.com", via="192.0.2.3"),
+                                    self.row("a.example.com", via="2001:DB8::7"), self.row("a.example.com"),
+                                    self.row("b.example.com", via="a.example.com"), self.row("b.example.com", via=7),
+                                    self.row("b.example.com", via="fe80::1%eth0"),
+                                    self.row("b.example.com", via="fe80::1%x\nfree text")])
+        self.assertEqual((status, answer["kept"]), (200, 8))
+        self.assertEqual(hub.q1("SELECT conns FROM egress_hosts WHERE domain='example.com' AND port=443")["conns"], 8)
+        self.assertEqual([(r["domain"], r["via"], r["conns"], r["server"]) for r in
+                          hub.q("SELECT * FROM egress_vias ORDER BY via")],
+                         [("example.com", "192.0.2.2", 1, "mini"), ("example.com", "192.0.2.3", 1, "mini"),
+                          ("example.com", "2001:db8::7", 1, "mini")])
+        self.post([self.row("a.example.com", via="192.0.2.2", first=900.0, last=1100.0)])
+        self.assertEqual(tuple(hub.q1("SELECT conns, first, last FROM egress_vias WHERE via='192.0.2.2'")),
+                         (2, 900.0, 1100.0))
+        self.assertEqual(hub.q1("SELECT conns FROM egress_hosts WHERE domain='example.com'")["conns"], 9)
+        # the bound of one agent's addresses, counted once in each post: past it no new one, and the counts stay
+        with patch.object(hub, "EGRESS_AGENT_VIAS", 4):
+            self.post([self.row("a.example.com", via="192.0.2.4"), self.row("a.example.com", via="192.0.2.5"),
+                       self.row("a.example.com", via="192.0.2.2")])
+        self.assertEqual([r["via"] for r in hub.q("SELECT via FROM egress_vias ORDER BY via")],
+                         ["192.0.2.2", "192.0.2.3", "192.0.2.4", "2001:db8::7"])
+        self.assertEqual(hub.q1("SELECT conns FROM egress_vias WHERE via='192.0.2.2'")["conns"], 3)
+        # a row of before it (or of an older hub after a rollback, which writes egress_hosts by its own key) has none
+        hub.ins("INSERT INTO egress_hosts(agent,domain,port,verdict,cls,first,last) VALUES('vps','example.org',443,"
+                "'pass','public',1.0,2.0)")
+        self.assertEqual([tuple(r) for r in hub.q(
+            "SELECT h.domain, v.via FROM egress_hosts h LEFT JOIN egress_vias v ON v.agent=h.agent AND "
+            "v.domain=h.domain AND v.port=h.port AND v.verdict=h.verdict AND v.cls=h.cls "
+            "WHERE h.domain='example.org'")],
+            [("example.org", None)])
+        # no read shows it yet: GET /ui/hosts names its own columns
+        self.assertNotIn("via", self.hosts()["agents"][0]["hosts"][0])
+
     def test_names_are_counted_for_each_row_and_over_is_a_flag(self):
         self.post([self.row("a.example.com", port=53, how="dns", dns=1, conns=0, cls="")])
         self.post([self.row("b.example.com"), self.row("c.example.com")])        # the 443 row comes after the names
@@ -1178,7 +1376,7 @@ class ServiceRound(unittest.TestCase):
                           "counts": {"ok": True, "rows": [
                               {"uid": 2001, "user": "fleet-vps", "host": "a.example.com", "port": 443,
                                "verdict": "pass", "how": "sni", "cls": "public", "dns": 0, "conns": 1, "up": 1,
-                               "down": 2, "first": 1.0, "last": 2.0},
+                               "down": 2, "first": 1.0, "last": 2.0, "via": "192.0.2.2"},
                               {"uid": 3333, "host": "b.example.com", "port": 443}]},
                           "policy": {"ok": True}}[request["op"]]
                 if request["op"] == "policy":
@@ -1205,7 +1403,9 @@ class ServiceRound(unittest.TestCase):
         server.Service.egress_round(self.svc)
         path, body = self.posts[-1]
         self.assertEqual(path, "/server/mini/egress")
-        self.assertEqual([(r["agent"], r["host"]) for r in body["rows"]], [("vps", "a.example.com")])
+        # with the address that the gate's fallback connected, where it took another one (vault.py Egress.fallback)
+        self.assertEqual([(r["agent"], r["host"], r["via"]) for r in body["rows"]], [("vps", "a.example.com",
+                                                                                      "192.0.2.2")])
         self.assertEqual(body["other_users"], 1)
         self.assertEqual(self.asked, ["status", "counts", "policy"])
         server.Service.egress_round(self.svc)

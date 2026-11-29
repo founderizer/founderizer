@@ -1015,7 +1015,7 @@ class Service:
                 other += 1
                 continue
             rows.append({k: r[k] for k in ("host", "port", "verdict", "how", "cls", "dns", "conns", "up", "down",
-                                           "first", "last") if k in r} | {"agent": agent})
+                                           "first", "last", "via") if k in r} | {"agent": agent})
         rows = (self.egress_kept + rows)[-EGRESS_KEPT:]
         answer, sent = self.post_egress({"gate": {k: status.get(k) for k in ("program", "table", "knows_table",
                                                                               "lookup", "policy", "mode", "since",

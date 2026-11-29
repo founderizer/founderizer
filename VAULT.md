@@ -869,14 +869,23 @@ host.
   from the first bytes (a TLS ClientHello or an HTTP request head) or from what its resolver gave this agent, connects,
   and counts. It reads no byte after the first ones, and it never ends TLS. In this step it connects to the address that
   the program chose; when that address does not answer, it also tries the name's other addresses, because the program's
-  own fallback from IPv6 to IPv4 cannot run behind it. It answers only the service user on its control socket. The
-  service user takes its counts with each reading and posts them to the hub, which keeps one row for each agent,
-  registrable domain, port and verdict (UI-API.md 1.220; the owner reads them with `fleet_read hosts`). An agent cannot
-  write a record: the gate counts, and the service user carries the counts with its own key. The record can miss a host,
-  so a host list made from it must be checked: the counts that the gate gave the service when the service did not get
-  them, rows past 20,000 that wait for the hub, the rows that wait at a restart of the service, the counts of a gate
-  that ended with no hand-over, and the hosts of a UID that is no agent's (it counts only as another user); a part of a
-  report whose answer is lost counts twice.
+  own fallback from IPv6 to IPv4 cannot run behind it: only those of the answer that its resolver gave that agent for
+  the name, the destination's, and of the same look-up's answer of the other family (an A and an AAAA answer that the
+  gate got within 10 seconds of each other, and at the same client socket where it knows the socket of both), within
+  their TTL (at most 2 hours; read at the connection's start, so a dial that began within it may start one of them until
+  its own time limit of 15 seconds) and with no new look-up, at most 8, and each of the destination's own kind (its
+  class; never an address of this machine for another host, and never a gate port); the record then names the address
+  that connected (`via`, which the hub keeps beside the row, `egress_vias`). The relay port (the swap proxy's CONNECT)
+  still looks its host up when it dials, and records the class of the address that answered with no check of whether it
+  is this machine's own. It answers only the service user on its control socket. The service user takes its counts with
+  each reading and posts them to the hub, which keeps one row for each agent, registrable domain, port and verdict
+  (UI-API.md 1.220; the owner reads them with `fleet_read hosts`). An agent cannot write a record: the gate counts, and
+  the service user carries the counts with its own key. The record can miss a host, so a host list made from it must be
+  checked: the counts that the gate gave the service when the service did not get them, rows past 20,000 that wait for
+  the hub, the rows that wait at a restart of the service, the counts of a gate that ended with no hand-over, the hosts
+  of a UID that is no agent's (it counts only as another user), and the addresses that the fallback connected (`via`)
+  past 20,000 for one agent, whose connections count under their name only; a part of a report whose answer is lost
+  counts twice.
 - **A new program.** The gate's code is the vault program, so each release brings it with `fleet-vault-program`. At
   the service user's word after that, the installed program takes over as a new process with no cut, as the swap
   proxy does; a program that does not start is not taken, and gets its next try later. At a cold start, the launcher
