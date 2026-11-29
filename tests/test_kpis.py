@@ -740,9 +740,10 @@ class StartText(Kpis):
 
     def test_a_note_from_above_waits_for_a_task_of_the_parents_own_work(self):
         """KPIs version 2, 4.4 and spec 7.4: the parent's note of a change from above waits under no task for its next
-        task session, never one that a conversation opened, whose start holds no KPI either; a task that ends unread
-        gives it back; it is dropped once the agent is no longer the parent. Protects against a person's session that
-        reads the owner's KPI words, and a note that a short task swallows."""
+        task session, never one that a conversation opened, or, while people.apart is on, one whose label is a
+        person's, whose start holds no KPI either; a task that ends unread gives it back; it is dropped once the agent
+        is no longer the parent. Protects against a person's session that reads the owner's KPI words, and a note that
+        a short task swallows."""
         r, _ = self.set_kpi("lead", "hand")
         own, _ = self.set_kpi("manager", "lead", name="Team drafts")
         self.kpi_ok("manager", id=hub.iref(r["id"]), number=85)
@@ -756,6 +757,20 @@ class StartText(Kpis):
         self.assertIsNone(filed()["task"])
         start = hub.q1("SELECT text FROM events WHERE task=? AND kind='task'", (opened,))["text"]
         self.assertNotIn(hub.iref(own["id"]), start)
+        # b5-privacy.md: while people.apart is on, a follow-up of that task is that person's session (task_person,
+        # P22), though no conversation opened it: no KPI in its start, and the note waits. The switch decides.
+        follow = self.new_task("lead", title="Its follow-up", follows=opened)
+        hub.TEAM["settings"]["people.apart"] = True
+        with hub.transaction():
+            hub.waiting_say_rows("lead", follow)
+        self.assertIsNone(filed()["task"])
+        self.assertNotIn(hub.iref(own["id"]), hub.start_text("lead", follow))
+        hub.TEAM["settings"]["people.apart"] = False
+        self.assertIn(hub.iref(own["id"]), hub.start_text("lead", follow))
+        with hub.transaction():
+            hub.waiting_say_rows("lead", follow)
+        self.assertEqual(filed()["task"], follow)
+        hub.unfile_notices(follow)              # it ended before its session read the note
         later = self.new_task("lead", title="The next task")
         with hub.transaction():
             hub.waiting_say_rows("lead", later)
@@ -771,8 +786,9 @@ class StartText(Kpis):
         self.assertEqual((filed()["task"], filed()["read_at"] is not None), (None, True))
 
     def test_no_kpi_where_a_persons_words_drive_or_read(self):
-        """Spec 7.4: a window's brief, a task that a conversation opened, and its news read no KPI. Protects against
-        staff that read an agent's KPI."""
+        """Spec 7.4: a window's brief, a task that a conversation opened, and its news read no KPI, nor, while
+        people.apart is on, the news of a session whose label is a person's. Protects against staff that read an
+        agent's KPI."""
         r, _ = self.set_kpi("lead", "hand")
         line = f"{hub.iref(r['id'])} KPI"
         self.assertIn(line, hub.start_text("hand", self.tasks["hand"]))
@@ -785,20 +801,32 @@ class StartText(Kpis):
         self.assertNotIn(line, hub.start_text("hand", opened, first="A window's brief."))
         self.assertNotIn(r["id"], [x["id"] for x in hub.steering_items("hand", kpis=False)])
         self.assertFalse([n for n in hub.standing_pull("hand", conv, opening=False) if "KPI" in n])
+        follow = self.new_task("hand", follows=opened)      # b5-privacy.md: while people.apart is on, that
+        hub.TEAM["settings"]["people.apart"] = True         # person's session (P22), which no conversation opened
         self.kpi_ok("lead", id=hub.iref(r["id"]), number=85)
-        told = {e["task"] for e in hub.q("SELECT task FROM events WHERE agent='hand' AND text LIKE '%changed%'")}
-        self.assertIn(self.tasks["hand"], told)
-        self.assertFalse(told & {opened, part})
+        told = lambda: {e["task"] for e in hub.q("SELECT task FROM events WHERE agent='hand' AND text LIKE "
+                                                 "'%changed%'")}
+        self.assertIn(self.tasks["hand"], told())
+        self.assertFalse(told() & {opened, part, follow})
+        hub.TEAM["settings"]["people.apart"] = False        # the switch decides
+        self.kpi_ok("lead", id=hub.iref(r["id"]), number=90)
+        self.assertIn(follow, told())
+        self.assertFalse(told() & {opened, part})
 
     def test_the_parent_reads_which_agents_have_no_kpi(self):
         """Spec 7.4: the parent's line in its team-results task, its first session included, and in the fleet
-        manager's brief, only while an active agent whose tasks it gives has no KPI. Protects against KPIs that
-        nobody sets, and a nudge in every task."""
+        manager's brief, only while an active agent whose tasks it gives has no KPI, and never in a task of that
+        title that a person's words drive. Protects against KPIs that nobody sets, a nudge in every task, and a
+        person who reads the team's KPIs."""
         with hub.transaction():
             batch = hub.lead_batch_rows("lead", hub.now())
         first = hub.q1("SELECT text FROM events WHERE task=? ORDER BY id LIMIT 1", (batch,))["text"]
         self.assertIn("no KPI: hand, sublead, closed", first)      # as the team list: the name, and a role
         self.assertNotIn("Set KPIs", hub.start_text("lead", self.tasks["lead"]))
+        # a task of that title that a person's words drive is no team-results task: a person reads no KPI
+        conv = self.conversation(self.person(agents=("lead",)), agent="lead")
+        asked = self.new_task("lead", title=hub.wakeups.batch_fields("lead")["title"], source_conversation=conv)
+        self.assertNotIn("Set KPIs", hub.start_text("lead", asked))
         self.assertIn("no KPI: lead, solo", hub.manager_resume_text())     # F16: as the team list writes them
         for agent in ("hand", "closed", "sublead"):
             self.set_kpi("lead", agent, measured_by="lead" if agent == "closed" else None)

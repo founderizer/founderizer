@@ -290,6 +290,15 @@ class SecondOpinion(unittest.TestCase):
 
 # ---------------------------------------------------------------- the manifest and the key file
 
+# The SHA-256 of each key file as root's own copies of it hold it (the vault program's, the door's, ops-root's and a
+# hub's installer tree), and as the devops repository pins those copies (hosts/*/access-drift/trust-anchors.tsv). No
+# release writes those copies, so a change of a key file, a comment included, changes its line here, and the root
+# step that writes the copies moves the pins to it. early-key.pub's line is the file of step 7a of the move to the
+# release server (the release server's key as the second key line); step 7e moves root's copies and their pins to it
+# from 6d7f35fb813d341074a51acf2c8ec7d2f9c075b327d6a014d66fd1cb354acc8e.
+ROOT_COPIES_SHA256 = {"release-key.pub": "ebbb42d785c7c1f0eeb10cd8680073222e3d5182f4f03d57103f2ba5f1e9ae2e",
+                      "early-key.pub": "b60c627cb286e079c10e2d2ccb8d68592028642177d36a692c0190ce94bb3269"}
+
 class Manifest(unittest.TestCase):
     def setUp(self):
         self.kit = Path(tempfile.mkdtemp(prefix="fleet-release-key-"))
@@ -316,10 +325,17 @@ class Manifest(unittest.TestCase):
             self.assertEqual(self.key_file(wrong), (), wrong[:20])
 
     def test_the_keys_shipped_in_this_repository_are_the_ones_the_hub_would_use(self):
-        """Today it carries none, so every manifest is refused until P7 publishes the first ones. If keys are ever
-        committed here, each must be a 32-byte Ed25519 key and not something that only looks like one."""
-        here = releases.read_keys(ROOT)
-        self.assertTrue(all(isinstance(key, bytes) and len(key) == 32 for key in here), here)
+        """Both key files of this tree read whole, as every fleet and every root copy of them reads them, give at
+        least one key, and are byte for byte the files that root's own copies take (ROOT_COPIES_SHA256). Bugs: a line
+        that does not read (a word pasted before a key, a comment on a key's own line) makes that file carry nothing,
+        so each fleet that trusts it refuses each release that a key of it signed, and no release can bring such a
+        fleet the repaired file; and a change of a key file's words alone (484dd69c9, undone by cc78669c2) makes the
+        next install differ from root's pinned copies on each pinned server, or a root step write bytes that no pin
+        names."""
+        for name in ("release-key.pub", "early-key.pub"):
+            self.assertTrue(releases.read_keys(ROOT, name), f"{name} of this tree carries no key that it reads whole")
+            with open(os.path.join(ROOT, name), "rb") as f:
+                self.assertEqual(hashlib.sha256(f.read()).hexdigest(), ROOT_COPIES_SHA256[name], name)
 
     def test_a_manifest_is_read_field_by_field(self):
         good = manifest("a" * 40, notes="https://platform.founderizer.com/releases/2026.10.2", minimum="b" * 40)

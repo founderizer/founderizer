@@ -618,10 +618,28 @@ class ReviewedNotices(test_responsibilities.Base):
         return text
 
     def test_a_notice_whose_first_task_ends_unread_waits_for_the_next(self):
+        """A notice waits for a session that reads it: past a task that ended unread, and, while people.apart is on,
+        past a task whose label is a person's, because the duty's words are the owner's work (b5-privacy.md).
+        Protects against a notice that a short task or a person's session swallows, and a person's session that
+        reads the owner's words."""
         self.duty()
         first = self.new_task()
         self.assertFalse(self.tool("manager", "cancel_task", task_id=hub.tref(first["id"]), reason="not needed")[1])
+        hub.TEAM.setdefault("settings", {})["people.apart"] = True
+        pid = hub.ins("INSERT INTO people(name,role,added) VALUES('Ana','peer',?)", (hub.now(),))
+        hub.q("INSERT INTO person_agents(person,agent,added) VALUES(?,'vps',?)", (pid, hub.now()))
+        cid = hub.ins("INSERT INTO conversations(person,agent,account,chat,state,created,last) "
+                      "VALUES(?,'vps','acc','chat-ana','open',?,?)", (pid, hub.now(), hub.now()))
+        f = hub.check_task("manager", {"owner": "vps", "title": "Ana's question", "done_when": "Answered"})
+        with hub.LOCK, hub.transaction():
+            asked = hub.admit_task("manager", dict(f, source_conversation=cid))
+        self.assertNotIn("New duty for vps", self.read({"id": asked}))
         self.assertIn("New duty for vps", self.read(self.new_task()))
+        self.duty(text="Answer the support mailbox within a day. Escalate refunds to me.")
+        hub.TEAM["settings"]["people.apart"] = False        # the switch decides: off, that session reads it
+        with hub.LOCK, hub.transaction():
+            again = hub.admit_task("manager", dict(f, source_conversation=cid))
+        self.assertIn("support mailbox", self.read({"id": again}))
 
     def test_a_duty_moved_or_retired_before_the_read_is_not_told_to_the_agent_it_left(self):
         r = self.duty()

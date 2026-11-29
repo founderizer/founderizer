@@ -964,10 +964,14 @@ class SelfUpdate(HostCase):
         self.assertEqual(os.stat(self.tmp + "/usr/local/sbin/ops-root").st_mode & 0o777, 0o755)
 
     def test_a_release_that_an_early_key_signed_replaces_it_too(self):
-        """PRODUCT.md 4.3 "Two tracks": a fleet that takes releases early runs one that the early key signed."""
-        early = bytes(range(100, 132))
-        self.put("/etc/ops-root/early-key.pub", base64.b64encode(releases.public_key(early)).decode() + "\n")
-        bundle, _ = self.release(self.NEWER, seed=early)
+        """PRODUCT.md 4.3 "Two tracks": a fleet that takes releases early runs one that an early key signed, and
+        early-key.pub holds two key lines since step 7a of the move to the release server: the Mac's, then the
+        server's. Bug: ops-root reads only the first key line of its copy, and refuses each release that only the
+        release server signs, from the cut-over on."""
+        mac, server = bytes(range(100, 132)), bytes(range(140, 172))
+        self.put("/etc/ops-root/early-key.pub", "# the Mac's early key, then the release server's\n" + "".join(
+            base64.b64encode(releases.public_key(seed)).decode() + "\n" for seed in (mac, server)))
+        bundle, _ = self.release(self.NEWER, seed=server)
         self.assertEqual(self.update(bundle), self.TAKEN)
 
     def test_a_release_that_this_host_s_openssl_refuses_is_refused(self):

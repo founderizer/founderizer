@@ -1,11 +1,20 @@
-# The Founderizer early release public key (PRODUCT.md 4.3, "Two tracks").
+# The Founderizer early release public keys (PRODUCT.md 4.3, "Two tracks").
 #
-# The early key signs every release as it is published, with nobody pressing anything, for the fleets that take
-# each release first: the owner's own fleet, whose setting `releases.early` is on. Every other fleet takes a
-# release only once the approve key of release-key.pub signed it, which needs the owner's Touch ID. So only a fleet
-# with that setting asks the channel for early releases and trusts this file there; what a fleet already took is
-# checked against both files everywhere (lifecycle.may_take, the vault program, the door and ops-root).
+# An early key signs every release as it is published, with nobody pressing anything, for the fleets that take
+# each release first: the fleets whose setting `releases.early` is on, which are meant to be the owner's own,
+# and which are only those once the channel gives that track to the owner's fleets alone. Every other fleet
+# takes a release only once the approve key of release-key.pub signed it. So only a fleet with that setting asks
+# the channel for early releases and trusts this file there; what a fleet already took is checked against both
+# files everywhere (lifecycle.may_take, the vault program, the door and ops-root).
 #
-# The private half is in the Secure Enclave of the owner's Mac and never leaves it. Same format as release-key.pub:
-# one base64 line for each 32-byte Ed25519 public key, at most four, and lines that start with # are for the reader.
+# The lines, in order:
+# 1. The owner's Mac's early key. Its private half is a seed sealed to a key of that Mac's Secure Enclave, and it
+#    never leaves that Mac. It signs the builds of the Mac app, and each fleet release that the Mac publishes.
+# 2. The release server's early key. Its private half is on that server, under a user of its own that only its
+#    signer runs as, and it never leaves that server. It signs fleet releases and nothing else: no build of an app.
+# A fleet that trusts this file trusts both, so a release that either one signed is an early release for it.
+#
+# Same format as release-key.pub: one base64 line for each 32-byte Ed25519 public key, at most four, and lines that
+# start with # are for the reader.
 VxNkV9MNGrcPp62dGE9/mQjXsfgq7WAfWfnNzWSGZe4=
+deMR1BcDJwZbVrw7y9NB2d7cTd5Vdsf7f9MBFW7WUT4=

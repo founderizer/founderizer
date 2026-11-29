@@ -12,8 +12,9 @@ costs nothing.
     Update(kit, manifest, origin=url).apply()       the update, with its own roll-back
 
 **The signature is the whole trust.** A manifest that no public key in the repository verifies is not read, not
-recorded and not applied. The private keys live only on the owner's Mac and in the owner's own vault (PRODUCT.md
-4.3, "Who signs a release"), so a hub can check a release and can never make one. The key file holds a set, so a key
+recorded and not applied. The private keys live only on the owner's Mac, in the owner's own vault and, for the second
+line of EARLY_KEY_FILE, on the release server, whose key signs fleet releases and nothing else (PRODUCT.md 4.3, "Who
+signs a release"), so a hub can check a release and can never make one. The key file holds a set, so a key
 can be replaced without stranding a fleet that skipped the release which brought the new one (4.3, "How a signing
 key is replaced").
 

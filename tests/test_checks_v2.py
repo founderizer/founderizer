@@ -752,14 +752,47 @@ class Lines(OwnerAPI):
         self.assertEqual(hub.save_provenance("manager"), (None, None))       # no standing session: not known
 
     def test_the_start_text_lists_and_marks_new_checks(self):
+        """Plan P4: each start lists the agent's checks, and a lead's start its team's new or changed checks, once.
+        While people.apart is on, a session whose label is a person's reads none of them, and it is not the
+        agent's previous session for the marks (b5-privacy.md). Protects against a lead that misses a new check of
+        its team, and a person's session that reads the owner's watches."""
         self.clock += 60                                    # a minute into the session that saves it
         t = self.save("seo", "req-start-001")
         self.clock += 60
-        lead = hub.parse_task(self.open_session("lead")[1])        # the lead's first session after the save
+        hub.TEAM.setdefault("settings", {})["people.apart"] = True
+        pid = hub.ins("INSERT INTO people(name,role,added) VALUES('Ana','peer',?)", (hub.now(),))
+        cid = hub.ins("INSERT INTO conversations(person,agent,account,chat,state,created,last) "
+                      "VALUES(?,'lead','acc','chat-ana','open',?,?)", (pid, hub.now(), hub.now()))
+        ana = {"owner": "lead", "title": "Ana's question", "details": "", "done_when": "Answered", "needs": "none",
+               "goal": None, "goal_id": None, "parent": None, "follows": None, "case_id": None,
+               "source_conversation": cid}
+        with hub.transaction():                             # the lead's session of Ana's question
+            asked = hub.admit_task("manager", ana)
+        mark = f"- Trigger {t['id']} of seo (NEW"
+        self.assertNotIn(mark, hub.start_text("lead", asked))
+        hub.TEAM["settings"]["people.apart"] = False        # the switch decides
+        self.assertIn(mark, hub.start_text("lead", asked))
+        hub.TEAM["settings"]["people.apart"] = True
+        self.clock += 60
+        lead = hub.parse_task(self.open_session("lead")[1])        # the lead's first own session after the save
         text = hub.checks_start_text("lead", lead)
         self.assertIn("NEW OR CHANGED CHECKS OF YOUR TEAM", text)
         self.assertIn(f"- Trigger {t['id']} of seo (NEW, by seo in {self.sessions['seo'][1]}): New tickets", text)
-        self.assertEqual(hub.checks_start_text("lead", hub.parse_task(self.open_session("lead")[1])), "")  # told once
+        self.clock += 60
+        with hub.transaction():                             # Ana asks again, between two own sessions
+            hub.admit_task("manager", ana)
+        self.clock += 60
+        with patch.object(hub, "CHECKS_SINCE_LOOK", 1):     # her task's rows are a person's: no look spent on it
+            self.assertEqual(hub.checks_start_text("lead", hub.parse_task(self.open_session("lead")[1])), "")  # once
+        self.clock += 60
+        other = self.save("dev", "req-start-002")           # a new check of the team after that session
+        self.clock += 60
+        with hub.transaction():                             # a follow-up of her task: a person's by its session only
+            hub.admit_task("manager", dict(ana, title="After Ana's question", source_conversation=None, follows=asked))
+        with patch.object(hub, "CHECKS_SINCE_LOOK", 1):     # no own session in the look: each check is new
+            text = hub.checks_start_text("lead", hub.parse_task(self.open_session("lead")[1]))
+        self.assertIn(f"- Trigger {other['id']} of dev (NEW", text)
+        self.assertIn(mark, text)                           # also the one from before the last own session
         self.once(t, ["T-1 a"])
         task = [x for x in self.new_tasks() if x["owner"] == "seo"][-1]["id"]
         text = hub.checks_start_text("seo", task)

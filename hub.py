@@ -7894,20 +7894,26 @@ def waiting_say_rows(agent, task_id):
 
     Only a duty's notice, and a KPI's change that an agent above its parent made (KPIs version 2, 4.4; kpi_change_row),
     as written, while the agent is still that KPI's parent: any other message written under no task was written for
-    nobody's task, and a task session must not read it -- the board's answer to a person's question was one."""
+    nobody's task, and a task session must not read it -- the board's answer to a person's question was one. While
+    people.apart is on, a session whose label is a person's (apart_task_person) reads neither: both hold words of the
+    owner's work or of the line's, and both wait for a session that is no person's, such as a task that the duty's
+    watch starts (b5-privacy.md; the way-up design's open point 4). A notice filed under a person's task before the
+    switch went on stays there."""
     in_transaction("waiting_say_rows")
     if role_of(agent) not in ("worker", "lead"):
         return
-    t0, personal = now(), None
+    t0, personal, apart = now(), None, None
     # Under no task only: a task that ends before its session read the notice gives it back (unfile_notices), so
     # this is one read of the event_task index and not a look at every ended task's messages at each session start.
     for e in read_rows("SELECT id, extra FROM events WHERE task IS NULL AND kind='say' AND agent=? AND "
                        "read_at IS NULL AND (json_extract(extra, '$.duty') IS NOT NULL OR "
                        "json_extract(extra, '$.kpi_note') IS NOT NULL)", (agent,)):
         x = json.loads(e["extra"])
+        if apart is None:           # read once, and only when a notice waits
+            apart = apart_task_person(task_id) is not None
         if "kpi_note" in x:         # KPIs version 2 (4.4): a change from above, as written, while it is the parent
             if personal is None:    # spec 7.4: no KPI where a person's words drive: it waits for another task
-                personal = conversation_opened(task_id, lambda tid: read_row(
+                personal = apart or conversation_opened(task_id, lambda tid: read_row(
                     "SELECT source_conversation, parent FROM tasks WHERE id=?", (tid,))) or task_scope(read_row(
                         "SELECT id, owner, scope_person, source_conversation FROM tasks WHERE id=?", (task_id,))) \
                     is not None
@@ -7921,6 +7927,8 @@ def waiting_say_rows(agent, task_id):
         if not r or r["agent"] != agent or r["state"] == "retired":
             DB.execute("UPDATE events SET read_at=? WHERE id=?", (t0, e["id"]))       # nothing to tell any more
             continue
+        if apart:
+            continue                # a person's session: it waits for the next session that is no person's
         text = new_duty_text(r, x.get("by") or manager_name(),
                              {"agent": x["from"]} if x.get("from") else None) + DUTY_NOTICE_HOLDER
         DB.execute("UPDATE events SET task=?, text=? WHERE id=?", (task_id, text, e["id"]))
@@ -12258,10 +12266,12 @@ def start_text(agent, task_id, resume=False, note="", row=None, opening=None, fi
     narrowed = task_id is not None and task_scope(read_row(
         "SELECT id, owner, scope_person, source_conversation FROM tasks WHERE id=?", (task_id,))) is not None
     # lanes/agent-kpis.md, spec 7.4: no KPI in what a person's words drive or read (a window's brief, a task that a
-    # conversation opened), and the parent's line in the session of a lead's team-results task
+    # conversation opened, and while people.apart is on each session whose label is a person's, as a follow-up of
+    # such a task: apart_task_person), and the parent's line in the session of a lead's team-results task
     own = read_row("SELECT owner, title FROM tasks WHERE id=?", (task_id,)) if task_id is not None else None
-    kpis = first is None and not (task_id is not None and conversation_opened(task_id, lambda tid: read_row(
-        "SELECT source_conversation, parent FROM tasks WHERE id=?", (tid,))))
+    apart = apart_task_person(task_id)      # b5-privacy.md: no KPI and no check of the agent's in a person's session
+    kpis = first is None and not (task_id is not None and (conversation_opened(task_id, lambda tid: read_row(
+        "SELECT source_conversation, parent FROM tasks WHERE id=?", (tid,))) or apart is not None))
     with logins_held(secret_key()):
         said, line = hidden_stripped(               # hidden characters first: one inside a login hides it
             (first if first is not None else
@@ -12270,7 +12280,8 @@ def start_text(agent, task_id, resume=False, note="", row=None, opening=None, fi
             # 3. standing items (L3), with the sentence that puts crowded ones in order in a task's own session
             + ("" if narrowed else standing_start_text(agent, kpis=kpis, tidy=first is None, reader=steer_reader(
                 lambda: task_person(task_id) if task_id is not None else None)))
-            + (kpi_parent_text(agent) if team_results_task(own) and first is None else "")  # and the KPI parent's line
+            + (kpi_parent_text(agent) if kpis and team_results_task(own) else "")   # and the KPI parent's line: its
+            # title alone makes a team-results task, and a person's session can give a task that title (open_work)
             # (person access plan, section 5: a narrowed task reads none of the agent's notes, skills, lessons or
             # knowledge, which speak of everything the agent holds, not of the person's list)
             + ("" if narrowed else notes_start_text(agent, task_id))        # 4. its notes, its skills where its
@@ -12278,7 +12289,9 @@ def start_text(agent, task_id, resume=False, note="", row=None, opening=None, fi
             + ("" if narrowed else memory_start_text(agent, task_id))       #    and the matching lessons (L6)
             + ("" if narrowed else knowledge_start_text(agent))             # and its knowledge files
             # (a closed start lists them too since 20 November 2026, when its session got read_knowledge)
-            + ("" if shell_off(agent) or narrowed else checks_start_text(agent, task_id))  # 5. its checks (L4)
+            + ("" if shell_off(agent) or narrowed or apart is not None else checks_start_text(agent, task_id))
+            # 5. its checks (L4), and its team's for a lead: their titles, runs, pauses and failures are the agent's
+            # own work, which see_triggers keeps from a person's session too
             # (F1: its line keeps the watches of a Shell-off agent, which has no see_triggers and saves no check)
             , "start text")
         if line:        # the hub's output and not log(): admit_task runs this inside its transaction
@@ -61610,9 +61623,11 @@ def standing_news_rows(r, said, by_agent, by_task, t0):
             continue
         for t in DB.execute(f"SELECT id, owner, scope_person, source_conversation FROM tasks WHERE owner=? AND "
                             f"{OPEN_TASK} AND source_message IS NULL", (name,)).fetchall():
-            if r["kind"] == "kpi" and conversation_opened(t["id"], lambda tid: DB.execute(
-                    "SELECT source_conversation, parent FROM tasks WHERE id=?", (tid,)).fetchone()):
-                continue                # spec 7.4: what a person's words drive reads no KPI
+            if r["kind"] == "kpi" and (apart_task_person(t["id"]) is not None or conversation_opened(
+                    t["id"], lambda tid: DB.execute("SELECT source_conversation, parent FROM tasks WHERE id=?",
+                                                    (tid,)).fetchone())):
+                continue                # spec 7.4: what a person's words drive reads no KPI, and while people.apart
+                # is on each session whose label is a person's does not either (a follow-up of a person's task)
             # a task that a narrowed person's words drive reads no standing item (start_text), and so no news of one;
             # with people.apart on, nor reads a task of another label a person's item (standing_steers)
             if t["id"] != by_task and task_scope(t) is None and \
@@ -69780,11 +69795,37 @@ def checks_start_text(agent, task_id):
     new or changed since the agent's previous session; and for a lead, the checks of its team that are new or changed
     since then, with who saved them in which task and how much outside text that task had read. "" when there is
     nothing to say. read_row and read_rows only: admit_task runs this inside the transaction that writes the task."""
-    since = read_row("SELECT MAX(a.created) at FROM attempts a JOIN tasks t ON t.id=a.task WHERE t.owner=? AND "
-                     "(a.task<>? OR a.attempt<(SELECT MAX(attempt) FROM attempts WHERE task=?))",
-                     (agent, task_id, task_id))["at"]
+    since = checks_since(agent, task_id)
     team = [n for n in agents() if task_giver(n) == agent] if role_of(agent) == "lead" else []
     return checks_block(agent, since, team, "YOUR TEAM since your last session")
+
+
+CHECKS_SINCE_LOOK = 50      # the newest sessions that checks_since looks at for one whose label is no person's
+
+
+def checks_since(agent, task_id):
+    """When the agent's previous session started, for the marks of checks_start_text, or None for its first: the newest
+    attempt of its tasks before this one, an earlier attempt of task_id too. While people.apart is on, a session whose
+    label is a person's reads no check (start_text), so it is not that session: the newest attempt of a task whose
+    label is no person's. A task whose rows have a person's label (task_labels: a conversation's task and its parts)
+    is left out in the read, and apart_task_person looks at the newest CHECKS_SINCE_LOOK of the rest (a follow-up of a
+    person's task has the label of its session only). When all of those are a person's, None, which marks each check
+    as new: more marks, never a lost one. After the switch goes off, the sessions of a person's label from while it
+    was on count again, so a change made before the last of them is not marked. read_row and read_rows only."""
+    prior = ("FROM attempts a JOIN tasks t ON t.id=a.task WHERE t.owner=? AND "
+             "(a.task<>? OR a.attempt<(SELECT MAX(attempt) FROM attempts WHERE task=?))")
+    if not people_apart():
+        return read_row(f"SELECT MAX(a.created) at {prior}", (agent, task_id, task_id))["at"]
+    rows = read_rows(f"SELECT a.task, a.created {prior} AND NOT EXISTS (SELECT 1 FROM task_labels l WHERE "
+                     f"l.task=a.task AND l.label>=?) ORDER BY a.created DESC LIMIT ?",
+                     (agent, task_id, task_id, NO_PERSON, CHECKS_SINCE_LOOK))
+    own = {}                # each task's label once: a restarted task has an attempt for each start
+    for r in rows:
+        if r["task"] not in own:
+            own[r["task"]] = apart_task_person(r["task"]) is None
+        if own[r["task"]]:
+            return r["created"]
+    return None
 
 
 def manager_checks_text(t0):
