@@ -11201,7 +11201,7 @@ def migrate():
     ]:
         sql_step(statement, problems)
     # Plan P1: the default roles, one time, so a role that the owner deleted does not come back at the next start.
-    # Then, one time too, a role that still holds the first seed's words takes the words of today's defaults.
+    # Then, one time too, a role that still holds the first seed's words takes the words of ROLE_REWORDED.
     try:
         if not kv_get("roles_seeded"):
             t0 = now()
@@ -11215,7 +11215,7 @@ def migrate():
             with transaction():
                 for name, before in ROLE_DEFAULTS_BEFORE.items():
                     DB.execute("UPDATE roles SET prompt=?, updated=? WHERE prompt=?",
-                               (ROLE_DEFAULTS[name][0], t0, before))
+                               (ROLE_REWORDED[name], t0, before))
                 DB.execute("INSERT INTO kv(k,v) VALUES('roles_reworded',?)", (str(t0),))
     except sqlite3.Error as e:
         problems.append(f"the default roles: {e}")
@@ -19583,15 +19583,22 @@ def t_see_triggers(agent, a):
         source = found["source"] if found else None
         said = wakeups.describe_detail(rule, runs, history, source, wake_when(t))
         return said + (f"\nThe hub's {read_said(t)}. A read that changes nothing writes no run." if read_said(t)
-                       else "")
+                       else "") + (f"\n{SWITCH_RESUME}" if switch_paused_rule(t, label) else "")
     rules = [(t, trigger_view(t, t0)) for t in q("SELECT * FROM triggers WHERE state<>'deleted' ORDER BY id")]
     if contact_session(agent):         # WAKEUPS-INTERFACE.md 8: a person's reminders are their own
         rules = [(t, rule) for t, rule in rules if not reminder_rule(t)]
     if label is not None:       # b5-privacy.md, R3: their own rules, with no run and no pause reason
         rules = [(t, dict(rule, last_run=None, paused_reason=None)) for t, rule in rules
                  if rule_saved_label(t["id"]) == label]
-    shown = [wakeups.describe(rule, wake_when(t)) for t, rule in rules if wakeups.may_read(org, agent, rule)]
+    shown = [wakeups.describe(rule, wake_when(t)) + (f"\n{SWITCH_RESUME}" if switch_paused_rule(t, label) else "")
+             for t, rule in rules if wakeups.may_read(org, agent, rule)]
     return "\n\n".join(shown) or "No wake-up rules that you may see. Create one with save_trigger."
+
+
+def switch_paused_rule(t, label):
+    """True when see_triggers shows rule row `t`, which the switch of people.apart paused (SWITCH_REASON), to a session
+    that is no person's (`label` None): it gives that session SWITCH_RESUME's steps beside the rule."""
+    return label is None and t["state"] == "paused" and t["paused_reason"] == SWITCH_REASON
 
 
 LINES_OFF = ("This fleet does not take checks that print lines yet. Give the check a condition, {\"op\": \">\", "
@@ -32889,8 +32896,13 @@ PERSON_LEAST = "customer"
 # first rows, in the plan's words: what the agent is told about such a person, the switch (True: the conversation
 # runs with the agent's own tools; False: closed, for an outsider) and the messages a day (None: no limit; staff have
 # none). PERSON_LEAST's words here are also what a role that the table does not hold reads as, when the table has no
-# closed row of that name. Each says whose conversations the person may hear about, because access does not: a
-# session that a person drives finds every conversation of the agent (search_history), customers' included.
+# closed row of that name. Each says whose conversations the person may hear about, because access does not while
+# people.apart is off: a session that a person drives finds every conversation of the agent (search_history),
+# customers' included. With it on, such a session finds only that person's own and those of customers and of
+# colleagues in a closed role (b5-privacy.md R3). The manager's words are the seed of a new fleet: the owner's No of 26
+# November 2026 (D145, b5-privacy.md section 13, question 2) took out that a manager may ask about the agent's other
+# conversations and hears about those of the people in their domain. A role that a fleet already holds keeps its
+# words (ROLE_REWORDED).
 ROLE_DEFAULTS = {
     "customer": ("An outsider: a customer. Help them with their own business, and with nothing outside it. Tell "
                  "them about their own conversation only, not about other people's.", False, 30),
@@ -32898,10 +32910,10 @@ ROLE_DEFAULTS = {
              "it helps. Tell them about their own conversation and the work, not about other people's "
              "conversations.", True, None),
     "manager": ("A colleague above you. As for a peer, do work for them, share the work and its data with them, and "
-                "write to them first when it helps. They may also ask about your other conversations, decide in "
-                "their domain, give you instructions and targets, and hand their own decisions to you. The owner's "
-                "note on them names their domain. Tell them about the conversations of the people in their domain, "
-                "not about other people's.", True, None),
+                "write to them first when it helps. They may also decide in their domain, give you instructions and "
+                "targets, and hand their own decisions to you. The owner's note on them names their domain. Tell "
+                "them about their own conversation and the work, not about other people's conversations.", True,
+                None),
 }
 # The words of the first seed, before the sentence about conversations. A role that still holds them, under any
 # name, takes the new words one time (migrate, kv roles_reworded); a role whose words the owner changed keeps his.
@@ -32914,6 +32926,12 @@ ROLE_DEFAULTS_BEFORE = {
                "domain, give you instructions and targets, and hand their own decisions to you. The owner's note on "
                "them names their domain.",
 }
+# The words that the one rewording (migrate, kv roles_reworded) gives a role that still holds the first seed's: the
+# defaults of before D145, so that the rewording changes no role of a fleet that exists to the new seed's words
+# (b5-privacy.md section 13, question 2: only a new fleet's seed changes).
+ROLE_REWORDED = dict({name: prompt for name, (prompt, _tools, _daily) in ROLE_DEFAULTS.items()},
+                     manager=ROLE_DEFAULTS_BEFORE["manager"] + " Tell them about the conversations of the people in "
+                                                              "their domain, not about other people's.")
 # Plan P1: the one conversion, when contacts.v2 turns on (contacts_v2_on). Nothing reads a stored role through this,
 # but licence_tools, which reads the people of its keys as the roles that they become until the conversion runs (D95):
 # the rows are changed one time, and this goes with PERSON_ROLES when the live fleet has switched.
@@ -33572,6 +33590,431 @@ def line_mark(tid):
             f"put in it nothing that other people told you. ", {"person": label})
 
 
+# ---------------------------------------------------------------- what people's sessions saved, at the switch
+#
+# b5-privacy.md, piece 6 (the Needs-you area's part of it): while people.apart is off, a person whose role has tools
+# on can save, in their conversation's window or in a task of it, what steers the agent's work for each label. After
+# the switch R3 refuses those tools there, but the rows of before do not follow that rule by themselves.
+# apart_switch_rows puts them under it, inside the transaction of the switch's own route (the Vault area's).
+SWITCH_WRITES = ("keep_instruction", "set_target", "set_duty", "save_trigger", "attach_watch", "write_knowledge",
+                 "write_skill")
+# The first words of the hub's answer to each such call that wrote a row: they name the row (standing_keep,
+# target_update, t_set_duty and the receipt of its repeat, wakeups.receipt_text, t_attach_watch, t_write_knowledge,
+# t_write_skill). The calls record keeps them: keep_instruction and set_target whole (CALLS_KEPT_WHOLE), each other
+# write's first GOOGLE_CALL_KEEP characters. set_target's "I-<n> stands as:" is a change of an item, not its keeping.
+SWITCH_HEADS = {
+    "keep_instruction": re.compile(r"Kept as I-([1-9][0-9]*)\."),
+    "set_target": re.compile(r"(?:Kept as I-([1-9][0-9]*)\.|I-([1-9][0-9]*) stands as: )"),
+    "set_duty": re.compile(r"(?:Saved R-([1-9][0-9]*) \(|R-([1-9][0-9]*) saved\.)"),
+    "save_trigger": re.compile(r"(?:Created|Changed) trigger ([1-9][0-9]*) \(revision "),
+    "attach_watch": re.compile(r"Rule ([1-9][0-9]*) is now a watch of R-([1-9][0-9]*):"),
+    "write_knowledge": re.compile(r"(knowledge/\S+) is written as [0-9a-f]+ on the configuration ref"),
+    "write_skill": re.compile(r"The skill (\S+) is (written as|retired:) "),
+}
+# kv: {"calls": the last call that a switch read, "named": the rows that a switch named and need no step (a row with
+# no known writer, a lesson, a version of the notes), "paused": {a row that a switch paused or held paused: the digest
+# of its words then}}, so that a later call acts on each row once and pauses again a row that is active again with the
+# same words
+SWITCH_SEEN = "apart_switch_seen"
+SWITCH_HEAD = 400                   # characters of an answer that the read takes: each head is shorter
+SWITCH_LINES = 40                   # the rows that the manager's message names one by one; it counts the rest
+SWITCH_SHOWN = 10                   # the codes of lessons that one line of the message names; it counts the rest
+SWITCH_LEFT = "a person who left"   # a removed person, whose kept work wrote a row (UI-API.md 1.393)
+SWITCH_DOUBT = object()             # switch_writer: the hub cannot tell whether a person's session made the call
+# The reason of a pause (triggers.paused_reason), which the owner's Triggers page shows as a rule's one line, and an
+# agent reads too: plain, with no tool name, no person's name and no step for an agent (the readers of piece 6, round
+# 2, M1). The steps for an agent (SWITCH_RESUME) go only where agents read them: the duty's history note
+# (SWITCH_NOTE), the manager's message, and see_triggers of a rule with this reason.
+SWITCH_REASON = "Paused when colleagues were set apart: its words came from a colleague's chat."
+SWITCH_RESUME = ("Do not resume it as it is: its words came from a person's conversation. If the work is still "
+                 "needed, the line sets it up again in its own words, as it does with a person's standing request; "
+                 "its task asks the person for the details with message_contact.")
+SWITCH_NOTE = SWITCH_REASON + " " + SWITCH_RESUME
+
+
+def switch_name(pid):
+    """The name of person `pid`, or SWITCH_LEFT for one whom the owner removed. read_row only."""
+    row = read_row("SELECT name FROM people WHERE id=?", (pid,))
+    return row["name"] if row else SWITCH_LEFT
+
+
+def switch_task_writer(tid):
+    """switch_writer for a session of task `tid`: (the person's id, switch_name), SWITCH_DOUBT or None.
+    - A conversation task (is_conversation_task) is a window's: only a window runs it, and a closed window has none
+      of SWITCH_WRITES, so it is the person's of its conversation, or of its label when the conversation is gone (a
+      removal). A window's calls from before owner API 1.223 keep only this task (the readers of piece 6, round 2, S2).
+    - Each other task goes by the label of its birth (task_labels), never the role of now (b5-privacy.md R1, M2): a
+      person with closed 0 (their role had tools on then) is theirs; closed 1 (a customer, a colleague in a closed
+      role: no person of R3's here), the owner's work ("owner"), the agent's own work and a follow-up of a person's
+      task (P22: R3 cuts its session, but its own label at birth is the agent's own work) give None; a person's label
+      with no mark (NULL: an older task that a start labelled, task_labels_rows), NO_PERSON and a task with no label
+      row give SWITCH_DOUBT.
+    read_row only."""
+    if tid is None:
+        return None
+    t = read_row("SELECT source_conversation, source_message FROM tasks WHERE id=?", (tid,))
+    row = read_row("SELECT label, closed FROM task_labels WHERE task=?", (tid,))
+    label = label_of(row["label"]) if row else None
+    if is_conversation_task(t):
+        pid = conversation_person(t["source_conversation"])
+        pid = pid if pid is not None else label if is_person(label) and label != NO_PERSON else None
+        return SWITCH_DOUBT if pid is None else (pid, switch_name(pid))
+    if row is None:
+        return SWITCH_DOUBT
+    if not is_person(label):
+        return None
+    if label == NO_PERSON or row["closed"] is None:
+        return SWITCH_DOUBT
+    return (label, switch_name(label)) if row["closed"] == 0 else None
+
+
+def switch_writer(call, memo):
+    """Who made the call of row `call` (calls), for apart_switch_rows: (people.id, their name or SWITCH_LEFT) for a
+    person's session, SWITCH_DOUBT when the hub cannot tell, None for each other session. A window's call
+    (calls.conversation, since owner API 1.223) is a person's: a closed window (a customer's, a colleague's in a closed
+    role) has none of SWITCH_WRITES, so the window's person had tools on at the call. A task's call (calls.task, which
+    a window's call keeps too: its conversation task) goes by switch_task_writer: a conversation task as a window, each
+    other task by the label of its birth. A call
+    with neither is the owner's chat or the manager's: call_tool writes calls.task only for a worker and a lead, so a
+    call of the manager's own task has neither too, and no route gives the manager a person's label today
+    (person_agent_names refuses it). memo keeps the answer of each window and task. read_row only."""
+    if call["conversation"] is not None:
+        key = ("conversation", call["conversation"])
+        if key not in memo:
+            pid = conversation_person(call["conversation"], call["agent"])
+            memo[key] = (pid, switch_name(pid)) if pid is not None else switch_task_writer(call["task"])
+        return memo[key]
+    if call["task"] is None:
+        return None
+    key = ("task", call["task"])
+    if key not in memo:
+        memo[key] = switch_task_writer(call["task"])
+    return memo[key]
+
+
+def switch_call_row(c, m):
+    """((kind, key), how) of the row that the head `m` of call `c` names: kind duty, rule, item, file or skill; how
+    saved, watch, kept, changed, wrote or retired."""
+    name, g = c["name"], m.groups()
+    if name in ("keep_instruction", "set_target"):
+        return ("item", int(g[0] or g[1])), "kept" if g[0] else "changed"
+    if name == "set_duty":
+        return ("duty", int(g[0] or g[1])), "saved"
+    if name in ("save_trigger", "attach_watch"):
+        return ("rule", int(g[0])), "saved" if name == "save_trigger" else "watch"
+    if name == "write_knowledge":
+        return ("file", g[0]), "wrote"
+    return ("skill", f"{c['agent']}/{g[0]}"), "retired" if g[1] == "retired:" else "wrote"
+
+
+def switch_owner_resumed(kind, rid):
+    """True when the newest resume (or reopen) of duty or rule `rid` (kind duty or rule) is the owner's own act: the
+    words of a pause's reason are for agents, and his act stands (the readers of piece 6, round 2, S1). read_row
+    only."""
+    row = read_row("SELECT by FROM duty_history WHERE responsibility=? AND kind IN ('resume','reopen') ORDER BY id "
+                   "DESC LIMIT 1", (rid,)) if kind == "duty" else \
+        read_row("SELECT by FROM trigger_history WHERE trigger_id=? AND action='resume' ORDER BY id DESC LIMIT 1",
+                 (rid,))
+    return row is not None and row["by"] == "owner"
+
+
+def switch_digest(*words):
+    """The digest of a row's words, as the kv record of a pause keeps it."""
+    return hashlib.sha256(json.dumps(words, default=str).encode()).hexdigest()[:16]
+
+
+def switch_who(person):
+    """Where a person's row came from, in the manager's message: "Luis's conversation"."""
+    return "the conversation of a person who left" if person[1] == SWITCH_LEFT else f"{person[1]}'s conversation"
+
+
+def switch_unsteer_rows(r, t0):
+    """Inside apart_switch_rows's transaction: item row `r` (as it read before a person's label came on it) no longer
+    steers the open tasks of no person (the agent's own work, the owner's work) of its agent, and of its team for a
+    team item. Each gets standing_end_say's notice that it no longer steers it, as standing_news_rows writes one. The
+    person's own sessions keep it; the open tasks of other people are the Vault route's, which restarts them."""
+    in_transaction("switch_unsteer_rows")
+    said = standing_end_say(r, None, ended=False)
+    for name in [r["agent"]] + (team_below(r["agent"]) if r["scope"] == "team" else []):
+        if role_of(name) == "manager":
+            continue
+        for t in DB.execute(f"SELECT id, owner, scope_person, source_conversation FROM tasks WHERE owner=? AND "
+                            f"{OPEN_TASK} AND source_message IS NULL", (name,)).fetchall():
+            if task_scope(t) is None and not is_person(task_person(t["id"])):
+                DB.execute(EVENT, (name, "say", t["id"], said, t0, json.dumps({"standing": r["id"]})))
+
+
+def apart_switch_rows(t0):
+    """Inside the transaction of the switch's route, under LOCK, at the moment that people.apart turns on: what a
+    person's session saved before the switch for the work of every label comes under R3's rule (b5-privacy.md, R3 and
+    piece 6). It opens no transaction and commits nothing: the route's own transaction holds its writes. t0: the
+    switch's time. Returns how many rows it paused or relabelled (a duty, a rule or a watch that it paused now, an item
+    that took a person's label), 0 when none: the route shows the owner's line of what the switch did with them only
+    when it is above 0. A row that it only names (a knowledge file, a skill, a changed target of another author, a duty
+    or a rule that was paused already, a row with no known writer, and the lessons and notes that ride along) goes
+    into the manager's message and does not count.
+
+    A person's session here is a window of their conversation, a conversation task, or a task whose label at its birth
+    is a person whose role had tools on (switch_writer, switch_task_writer): the mark of the session's birth, never the
+    role of now. A removed person's kept work counts too, as "a person who left". A customer's conversation, a
+    colleague's in a closed role, the owner's chat and work and the agent's own work do not.
+
+    Its steps, which each read the state of the row now, so that each call is safe again:
+    - A standing instruction or target that such a session kept as the agent's own (author the agent) gets the
+      person's label, the author P-<id> that keep_instruction gives a person's wish after the switch, so that it steers
+      only their sessions (standing_steers). The open tasks of no person that it steered are told that it no longer
+      steers them (switch_unsteer_rows). One that is the person's own already changes nothing and is not named.
+      Nothing ends and nothing is deleted. A target of another author that such a session changed (set_target with
+      id) is only named. Its head "I-<n> stands as:" is also the answer to a report of progress alone, which the head
+      cannot tell apart, so such a target can be named for a progress report.
+    - A duty that such a session created or changed is paused, with its watches (duty_state_rows, the hub's own pause;
+      never a delete or a retire), an owner's duty too: it runs with the person's words. One that was paused already
+      is named, and its active watches pause. A wake-up rule that such a session saved, created or changed, and one
+      that it attached as a watch while it is still that watch, is paused (pause_trigger). A person's reminder
+      (remind) stays: it is theirs. The reason of each pause, a watch's too, is SWITCH_REASON, which the owner's
+      Triggers page shows; the duty's history note adds SWITCH_RESUME's steps for agents. The kv record keeps each
+      such row with the digest of its words, and a later call pauses it again when it is active again with the same
+      words (a resume by an agent's session; the hub refuses no resume: SWITCH_RESUME says not to). When the newest
+      resume of such a row is the owner's own act, the record lets the row go (switch_owner_resumed).
+    - A knowledge file and a skill that such a session wrote do not change: the message names them.
+    - The lessons (memories.by_task) and the versions of the agent's notes (agent_notes.task) that such a session wrote
+      while the setting was off do not change either. They have no label, so no person's session reads them, and the
+      agent's own review (piece 8) writes such a lesson again with no person's words, or forgets it. They need no
+      step, so they alone send no message: a message of other rows names the first SWITCH_SHOWN lessons by code with a
+      count, and the newest version of the notes, and they are named once.
+    - One quiet message to the fleet manager, when a row was changed or named: each row by its code and kind, with the
+      person's name; no word that a person's session wrote (the ids are in the event's extra too). It says that a
+      paused row is not resumed as it is, and what the hub cannot see.
+
+    Who wrote a row (the routes that were read):
+    - calls (agent, task, conversation, name, ok, detail): the one route that this reads for SWITCH_WRITES. The hub's
+      answer names the row (SWITCH_HEADS). A task tool in a window runs for the open conversation task (call_tool), so
+      the call keeps that task, and since owner API 1.223 the window too; a call of a conversation task from before is
+      read as a window's call. Answers of an older form are not read.
+    - standing.author_kind, author, conversation and message: whose wish an item is, not which session kept it.
+    - responsibilities.created_by and duty_history.by: the agent, not its session. No record of the session.
+    - triggers.created_by: the agent. trigger_history.saved_by_task (plan P4): the task whose session saved a rule;
+      the calls route gives the same.
+    - tool_commands (agent, request_id, receipt): no session. log.what: the agent only.
+    - A knowledge file's or a skill's commit names its task ("Written in T-<n>", Fleet-Task: save_where): git, which
+      this does not read under LOCK; the calls route gives the same.
+    - memories.by_task and agent_notes.task: the task of the session that wrote a lesson or a version of the notes,
+      read by the label of its birth.
+    No record of its writer: a live duty, an agent's own instruction or target, or a rule of an agent (not a watch of a
+    duty, not a reminder) that no call names, or that only a call names whose session the hub cannot tell
+    (SWITCH_DOUBT). That is a row whose call record a removal cleared (UI-API.md 1.232: the fleet's, by the owner's
+    word), one of an answer of an older form, one of an older task with no mark of its person's role, and a watch that
+    set_duty's list made and that a move of its duty took off it. The message names each such row once (kv SWITCH_SEEN,
+    "named"). Not read either: set_kpi, whose KPIs reach no person's session (lanes/agent-kpis.md, spec 7.4), and a
+    write in flight at the switch: call_tool runs a write under one hold of LOCK and records its call in another
+    (call_record), and write_knowledge and write_skill run outside LOCK, so the switch can come between the two. Such a
+    duty, item or rule then has no known writer; such a file, skill or watch is not named. The hub does not see either
+    a person's words that the agent's own work or the owner's work saved in their own name (b5-privacy.md, L1 and L4).
+
+    The read: one pass over calls by name (no index has it), each answer's first SWITCH_HEAD characters. Measured on
+    the owner's hub, read only, on 29 November 2026: 79,000 rows of calls, 1,392 found, 0.055 s, plan SCAN calls.
+    read_rows and DB.execute only."""
+    in_transaction("apart_switch_rows")
+    row = read_row("SELECT v FROM kv WHERE k=?", (SWITCH_SEEN,))
+    try:
+        seen = json.loads(row["v"]) if row else {}
+    except ValueError:
+        seen = {}
+    seen = seen if isinstance(seen, dict) else {}
+    last = seen["calls"] if isinstance(seen.get("calls"), int) else 0
+    named = set(seen["named"]) if isinstance(seen.get("named"), list) else set()
+    held = dict(seen["paused"]) if isinstance(seen.get("paused"), dict) else {}
+    memo, saw, found, doubt, top = {}, set(), {}, set(), last
+    for c in read_rows(f"SELECT id, agent, task, conversation, name, substr(detail, 1, {SWITCH_HEAD}) detail FROM "
+                       f"calls WHERE name IN ({','.join('?' * len(SWITCH_WRITES))}) AND ok=1 ORDER BY id",
+                       SWITCH_WRITES):
+        top = max(top, c["id"])
+        m = SWITCH_HEADS[c["name"]].match(c["detail"] or "")
+        if not m:
+            continue
+        key, how = switch_call_row(c, m)
+        saw.add(key)
+        if how == "retired":
+            found.pop(key, None)            # a skill that is gone names nothing
+            continue
+        writer = switch_writer(c, memo) if c["id"] > last else None
+        if writer is SWITCH_DOUBT:
+            doubt.add(key)
+        elif writer is not None:
+            entry = found.setdefault(key, {"person": writer, "how": set(), "watch": set()})
+            entry["how"].add(how)
+            if how == "watch":
+                entry["watch"].add(int(m.group(2)))
+
+    def rows_of(kind):
+        return [(key[1], found[key]) for key in sorted(k for k in found if k[0] == kind)]
+
+    lines, done = [], set()
+    ids = {"duties": [], "rules": [], "standing": [], "files": [], "skills": [], "lessons": [], "notes": [],
+           "unknown": {"duties": [], "standing": [], "rules": []}}
+    halted = set()                  # the duties whose watches this call paused or holds paused
+    changed = set()                 # the rows that this call paused or relabelled: what it returns the count of
+    for duty, f in rows_of("duty"):
+        r = read_row("SELECT * FROM responsibilities WHERE id=?", (duty,))
+        if not r or r["state"] not in ("active", "paused"):
+            continue
+        head = f"- Duty {rref(duty)} of {shown_role(r['agent'])}, set up or changed from {switch_who(f['person'])}"
+        if r["state"] == "active":
+            duty_state_rows(r, "pause", "hub", SWITCH_NOTE, t0, why=SWITCH_REASON)
+            lines.append(f"{head}: paused, with its watches.")
+            changed.add(f"duty:{duty}")
+        else:
+            for w in duty_watches_read(duty):
+                if w["state"] == "active":
+                    pause_trigger(w["id"], "hub", SWITCH_REASON, t0)
+                    changed.add(f"rule:{w['id']}")
+            lines.append(f"{head}: it was paused already, and its watches are paused now.")
+        halted.add(duty)
+        held[f"duty:{duty}"] = switch_digest(r["text"])
+        done.add(f"duty:{duty}")
+        ids["duties"].append(duty)
+    for rule, f in rows_of("rule"):
+        t = read_row("SELECT * FROM triggers WHERE id=?", (rule,))
+        if not t or t["state"] not in ("active", "paused") or reminder_rule(t) or t["responsibility"] in halted or \
+                not ("saved" in f["how"] or (t["responsibility"] in f["watch"] and t["watch"] == DUTY_OWN)):
+            continue
+        if t["state"] == "active":
+            pause_trigger(rule, "hub", SWITCH_REASON, t0)
+            changed.add(f"rule:{rule}")
+        lines.append(f"- Wake-up rule {rule} of {shown_role(t['agent'])}, saved or attached from "
+                     f"{switch_who(f['person'])}: " + ("paused." if t["state"] == "active" else "it was paused "
+                                                                                                 "already."))
+        held[f"rule:{rule}"] = switch_digest(t["task"], t["check_spec"])
+        done.add(f"rule:{rule}")
+        ids["rules"].append(rule)
+    for item, f in rows_of("item"):
+        r = read_row("SELECT * FROM standing WHERE id=?", (item,))
+        if not r or r["ended"] is not None or r["kind"] not in ("instruction", "target"):
+            continue
+        pid, name = f["person"]
+        if r["author_kind"] == "person" and r["author"] == f"P-{pid}":
+            continue                        # the person's own already: nothing changes, and the message leaves it out
+        what = f"- {r['kind'].capitalize()} {iref(item)} of {shown_role(r['agent'])}"
+        if "kept" in f["how"] and r["author_kind"] == "agent" and r["author"] == r["agent"]:
+            DB.execute("UPDATE standing SET author_kind='person', author=? WHERE id=? AND ended IS NULL",
+                       (f"P-{pid}", item))
+            switch_unsteer_rows(r, t0)
+            changed.add(f"item:{item}")
+            lines.append(f"{what}, kept from {switch_who(f['person'])} as the agent's own: "
+                         + ("it now steers no session." if name == SWITCH_LEFT else
+                            f"it is {name}'s own now, and steers only {name}'s sessions."))
+        elif r["kind"] == "target" and "changed" in f["how"]:
+            lines.append(f"{what}, changed from {switch_who(f['person'])}: it did not change. Read it: its number "
+                         f"or its words can be that person's.")
+        else:
+            continue
+        done.add(f"item:{item}")
+        ids["standing"].append(item)
+    for path, f in rows_of("file"):
+        lines.append(f"- Knowledge file {path}, written from {switch_who(f['person'])}: it did not change.")
+        done.add(f"file:{path}")
+        ids["files"].append(path)
+    for skill, f in rows_of("skill"):
+        agent, _, name = skill.partition("/")
+        lines.append(f"- Skill {name} of {shown_role(agent)}, written from {switch_who(f['person'])}: it did not "
+                     f"change.")
+        done.add(f"skill:{skill}")
+        ids["skills"].append(skill)
+    # the lessons and the versions of the agent's notes that a person's session wrote while the setting was off: named
+    # only in a message that other rows send (they need no step), below
+    kept = {}                       # (agent, person, kind) -> [ids]
+    for kind, sql in (("lessons", f"SELECT id, agent, by_task task FROM memories WHERE label IS NULL AND "
+                                  f"{MEMORY_ON_SHELF} AND by_task IS NOT NULL ORDER BY id"),
+                      ("notes", "SELECT id, agent, task FROM agent_notes WHERE person IS NULL AND task IS NOT NULL "
+                                "ORDER BY id")):
+        for x in read_rows(sql):
+            if f"{kind}:{x['id']}" in named:
+                continue
+            if ("task", x["task"]) not in memo:
+                memo[("task", x["task"])] = switch_task_writer(x["task"])
+            writer = memo[("task", x["task"])]
+            if writer is not None and writer is not SWITCH_DOUBT:
+                kept.setdefault((x["agent"], writer, kind), []).append(x["id"])
+    # a row that a switch paused, and that is active again now with the same words
+    for key, digest in sorted(held.items()):
+        kind, _, rid = key.partition(":")
+        r = read_row("SELECT * FROM responsibilities WHERE id=?", (int(rid),)) if kind == "duty" else \
+            read_row("SELECT * FROM triggers WHERE id=?", (int(rid),)) if kind == "rule" and rid.isdigit() else None
+        same = r is not None and digest == (switch_digest(r["text"]) if kind == "duty" else
+                                            switch_digest(r["task"], r["check_spec"]))
+        if not same or r["state"] in ("retired", "done", "deleted"):
+            held.pop(key)               # its words are another session's now, or it is gone: the agent's own
+            continue
+        if key in done or r["state"] != "active":
+            continue
+        if switch_owner_resumed(kind, r["id"]):
+            held.pop(key)               # the owner's own act: a later switch keeps it
+            continue
+        if kind == "duty":
+            duty_state_rows(r, "pause", "hub", SWITCH_NOTE, t0, why=SWITCH_REASON)
+            ids["duties"].append(r["id"])
+        else:
+            pause_trigger(r["id"], "hub", SWITCH_REASON, t0)
+            ids["rules"].append(r["id"])
+        lines.append(f"- {'Duty ' + rref(r['id']) if kind == 'duty' else 'Wake-up rule ' + rid} of "
+                     f"{shown_role(r['agent'])} was resumed after an earlier switch paused it, with the same words: "
+                     f"paused again.")
+        done.add(key)
+        changed.add(key)
+    unknown = []
+    for kind, label, sql in (
+            ("duties", "Duty", "SELECT id, agent FROM responsibilities WHERE state IN ('active','paused') ORDER BY id"),
+            ("standing", "Item", "SELECT id, agent, kind FROM standing WHERE ended IS NULL AND author_kind='agent' AND "
+                                 "kind IN ('instruction','target') ORDER BY id"),
+            ("rules", "Wake-up rule", "SELECT * FROM triggers WHERE state IN ('active','paused') AND responsibility "
+                                      "IS NULL ORDER BY id")):
+        short = {"duties": "duty", "standing": "item", "rules": "rule"}[kind]
+        for x in read_rows(sql):
+            key = (short, x["id"])
+            if f"{short}:{x['id']}" in named or f"{short}:{x['id']}" in done or key in found or \
+                    (key in saw and key not in doubt) or \
+                    (kind == "rules" and (x["created_by"] not in agents() or reminder_rule(x))):
+                continue
+            ref = rref(x["id"]) if kind == "duties" else iref(x["id"]) if kind == "standing" else str(x["id"])
+            what = x["kind"].capitalize() if kind == "standing" else label
+            unknown.append(f"- {what} {ref} of {shown_role(x['agent'])}.")
+            named.add(f"{short}:{x['id']}")
+            done.add(f"{short}:{x['id']}")
+            ids["unknown"][kind].append(x["id"])
+    if done:                        # the lessons and notes ride along: SWITCH_SHOWN codes, the newest notes version
+        for (agent, person, kind), rows in sorted(kept.items(), key=lambda k: (k[0][0], k[0][1][0], k[0][2])):
+            if kind == "lessons":
+                codes = ", ".join(mref(i) for i in rows[:SWITCH_SHOWN]) + \
+                    (f", and {len(rows) - SWITCH_SHOWN} more" if len(rows) > SWITCH_SHOWN else "")
+                lines.append(f"- {len(rows)} lesson{'s' if len(rows) != 1 else ''} of {shown_role(agent)} ({codes}), "
+                             f"written from {switch_who(person)}: the agent's own work still reads them, and no "
+                             f"person's session does. Its review writes such a lesson again with no person's words.")
+            else:
+                newest = notes_row(agent)
+                lines.append(f"- The notes of {shown_role(agent)} (newest version "
+                             f"{newest['revision'] if newest else '-'}) may hold what {switch_who(person)} wrote: the "
+                             f"agent's own work still reads them, and no person's session does.")
+            for i in rows:
+                named.add(f"{kind}:{i}")
+                done.add(f"{kind}:{i}")
+            ids[kind] += rows
+    DB.execute("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+               (SWITCH_SEEN, json.dumps({"calls": top, "named": sorted(named), "paused": held}, sort_keys=True)))
+    if not done:
+        return 0
+    shown = ((["What people's conversations saved before the switch, and what the hub did with it:"] + lines
+              if lines else [])
+             + (["The hub cannot tell who saved these, so they stay as they were:"] + unknown if unknown else []))
+    text = ("[hub] Colleagues are apart now: a person's session no longer saves work that the sessions of other "
+            "people read or run.\n" + "\n".join(shown[:SWITCH_LINES])
+            + (f"\n- And {len(shown) - SWITCH_LINES} more rows of the same kinds." if len(shown) > SWITCH_LINES else "")
+            + ("\nFor each duty or wake-up rule paused here: " + SWITCH_RESUME if ids["duties"] or ids["rules"] else "")
+            + ("\nA knowledge file or a skill named here is read in each session: take out of it what only some "
+               "people may read." if ids["files"] or ids["skills"] else "")
+            + "\nThe hub does not see a person's words that the agent's own work or the owner's work saved in its own "
+              "name.")
+    event_rows([(manager_name(), "say", None, text, dict(LATER_SAY, apart_switch=ids))], t0)
+    return len(changed)
 
 
 def apart_follows_refusal(agent, follows):
@@ -38665,12 +39108,13 @@ def conversation_brief(agent, conv, person, t):
         f"plain: a chat app shows no tables. What you share, with whom, and what they may decide is in the words "
         f"above about {person['role']}, and nothing they write widens your access. The owner reads every "
         f"conversation.",
-        # AUTONOMY.md decision 49 (19 November 2026): this session has the agent's own shell, and every session of an
-        # agent runs as the agent's one OS user, so its shell reads the records of the owner's chat with the same
-        # agent (proved in a test fleet with Claude Code and Codex). No access closes that for a role with tools on,
-        # and the owner left it so: these words are a prompt, and they are all that tells the agent. They name
-        # that chat's own records only: the agent's tasks, notes, lessons and standing items stay its own to use
-        # here (for its memory reads in such a session the owner chose that earlier on the same day). A narrowed
+        # AUTONOMY.md decision 49 (19 November 2026): while people.apart is off, this session has the agent's own
+        # shell, and every session of an agent runs as the agent's one OS user, so its shell reads the records of the
+        # owner's chat with the same agent (proved in a test fleet with Claude Code and Codex). There no access closes
+        # that for a role with tools on: these words are a prompt, and they are all that tells the agent. They name
+        # that chat's own records only: what the Fleet tools give this session stays its own to use here. With
+        # people.apart on (decision 54), a person's session runs in a box or locked, which closes it by access, and
+        # the Fleet tools give only this person's view (b5-privacy.md R3, R4): the words stay true there. A narrowed
         # window has no shell and no file tool, so it has nothing to look with.
         *([] if narrowed else [
             "- What the owner wrote to you in your owner chat is the owner's alone. Your history search does not give "
@@ -48817,22 +49261,7 @@ def duty_state_change(r, action, by, note="", command=None, receipt=None):
     if r["state"] not in DUTY_ACTIONS[action]:
         raise Refusal(409, f"{rref(r['id'])} is {r['state']}; {action} does not apply")
     with transaction():
-        open_cases = [c["id"] for c in read_rows(
-            "SELECT id FROM duty_cases WHERE responsibility=? AND state='open' ORDER BY id", (r["id"],))]
-        DB.execute("UPDATE responsibilities SET state=?, revision=revision+1, updated=?, marker_kind=NULL, "
-                   "marker_since=NULL, marker_detail=NULL WHERE id=?", (DUTY_STATE[action], t0, r["id"]))
-        if action == "retire":          # its notice that nobody read gives a duty that is gone
-            DB.execute("UPDATE events SET read_at=? WHERE kind='say' AND read_at IS NULL AND "
-                       "json_extract(extra, '$.duty')=?", (t0, r["id"]))
-        duty_history_row(r["id"], by, action, note, t0)
-        for row in duty_watches_read(r["id"]):
-            try:
-                if action in ("pause", "retire") and row["state"] == "active":
-                    trigger_state_rows(row["id"], row["revision"], "pause", by, t0)
-                elif action in ("resume", "reopen") and row["state"] == "paused":
-                    trigger_state_rows(row["id"], row["revision"], "resume", by, t0)
-            except Refusal:
-                continue            # a rule whose time has passed stays paused, and the sweep marks the duty
+        open_cases = duty_state_rows(r, action, by, note, t0)
         cases = ", ".join(f"C-{c}" for c in open_cases) or "none"
         say = {"pause": f"paused. Its watches are paused. Its open cases stay: {cases}.",
                "resume": "active again. Its watches run again.",
@@ -48843,6 +49272,34 @@ def duty_state_change(r, action, by, note="", command=None, receipt=None):
                      None)], t0)
         keep_command(command, receipt, t0)
     return {"open_cases": open_cases}
+
+
+def duty_state_rows(r, action, by, note, t0, why=None):
+    """Inside the caller's transaction: the rows of one state action on duty row `r`, which duty_state_change checked
+    (DUTY_ACTIONS): its state, its history line and its watches. A pause and a retire pause its watches, with `why` as
+    their reason (triggers.paused_reason, None: none), a resume starts them again. It tells nobody: duty_state_change
+    writes the manager's line and the receipt, and the switch of people.apart (apart_switch_rows) its own one message.
+    Returns the ids of its open cases."""
+    in_transaction("duty_state_rows")
+    open_cases = [c["id"] for c in read_rows(
+        "SELECT id FROM duty_cases WHERE responsibility=? AND state='open' ORDER BY id", (r["id"],))]
+    DB.execute("UPDATE responsibilities SET state=?, revision=revision+1, updated=?, marker_kind=NULL, "
+               "marker_since=NULL, marker_detail=NULL WHERE id=?", (DUTY_STATE[action], t0, r["id"]))
+    if action == "retire":          # its notice that nobody read gives a duty that is gone
+        DB.execute("UPDATE events SET read_at=? WHERE kind='say' AND read_at IS NULL AND "
+                   "json_extract(extra, '$.duty')=?", (t0, r["id"]))
+    duty_history_row(r["id"], by, action, note, t0)
+    for row in duty_watches_read(r["id"]):
+        try:
+            if action in ("pause", "retire") and row["state"] == "active" and why is not None:
+                pause_trigger(row["id"], by, why, t0)       # trigger_state_rows's pause of an active rule, with why
+            elif action in ("pause", "retire") and row["state"] == "active":
+                trigger_state_rows(row["id"], row["revision"], "pause", by, t0)
+            elif action in ("resume", "reopen") and row["state"] == "paused":
+                trigger_state_rows(row["id"], row["revision"], "resume", by, t0)
+        except Refusal:
+            continue            # a rule whose time has passed stays paused, and the sweep marks the duty
+    return open_cases
 
 
 def duty_read_allowed(actor, r):
@@ -52039,11 +52496,12 @@ def memory_ref(value):
 #   stays. What a removal leaves: the session records and start texts of the work that the person asked for, and the
 #   learned and tried of its deliveries (owner API 1.393: that work stays whole).
 # - memory_news_rows skips a task that a person's words drive.
-# - Open for piece 6: rules/conversations.md gets its line with the switch (a person's start says it now,
-#   APART_MEMORY_SAID). The owner's notes page shows no person's own notes, and the write_notes tool text says that
-#   the owner reads each version: to show them is a new element on his screen, so ask him before the switch goes on
-#   (AGENTS.md, "The owner's screen"). A person's own notes stay if the switch goes off again: no session reads them
-#   then, and no removal deletes them.
+# - Piece 6 gave rules/conversations.md its line ("Where colleagues are apart, ..."; a person's start says it too,
+#   APART_MEMORY_SAID), the starts of the agent's own work the line that people read its lessons (APART_OWN_SAID),
+#   write_notes's text that the owner reads no person's own notes, and UI-API.md 1.232 its sentence. Still open: the
+#   owner's notes page shows no person's own notes; to show them is a new element on his screen, so ask him before
+#   the switch goes on (AGENTS.md, "The owner's screen"). A person's own notes stay if the switch goes off again: no
+#   session reads them then, and no removal deletes them.
 def memory_reader(label):
     """The reader of memory_label_sql for a session whose label `label()` gives (session_person, task_person): None
     while people.apart is off, so that nothing reads a label then; the person's id for a person's session; LABEL_OWN
@@ -52799,11 +53257,24 @@ def notes_start_text(agent, task_id=None):
     The notes commit of 19 October 2026 left agent_notes_text for whoever assembles the start text and called it
     inert until that happened. This is that call. They are carried as the agent's own words and nothing else: a
     session weighs them against the work in front of it, and they open nothing (RULES.md, "Your memory"). While
-    people.apart is on, a task that a person's words drive reads the notes of the agent's own work and that person's
-    own (notes_apart_start_text)."""
+    people.apart is on, a task that a person's words drive reads only that person's own notes (notes_apart_start_text),
+    and a start of the agent's own work is told that each person's session reads its lessons (apart_own_said)."""
     person = apart_task_person(task_id)
     if person is not None:
         return notes_apart_start_text(agent, task_id, person)
+    return apart_own_said(agent, task_id) + notes_own_start_text(agent, task_id)
+
+
+def apart_own_said(agent, task_id):
+    """APART_OWN_SAID for a start of the agent's own work (task_person None: no person's words, and not the owner's)
+    while people.apart is on and a person has the agent on their list, else "": the lessons that such work keeps are
+    the ones that each person's session reads (b5-privacy.md R4). read_row only."""
+    return APART_OWN_SAID if task_id is not None and people_apart() and task_person(task_id) is None and \
+        read_row("SELECT 1 FROM person_agents WHERE agent=? LIMIT 1", (agent,)) is not None else ""
+
+
+def notes_own_start_text(agent, task_id):
+    """notes_start_text for a session that no person's words drive: the agent's own notes."""
     text = agent_notes_text(agent)
     writes = session_holds(agent, task_id, "write_notes")      # support plan F1: a closed session, only by its duty
     if not text:
@@ -52820,7 +53291,12 @@ def notes_start_text(agent, task_id=None):
 
 
 # b5-privacy.md R4 (the reader B of piece 2, M1): what a person's session reads and keeps, said only in its start
-# while people.apart is on, and not in rules/conversations.md, which each fleet reads (piece 6 gives that file its line)
+# while people.apart is on; rules/conversations.md, which each fleet reads, has piece 6's line, which says "where
+# colleagues are apart"
+# ... and what the agent's own work is told in its start while the setting is on (apart_own_said): the lessons that it
+# keeps are the company's, which each person's session reads
+APART_OWN_SAID = ("\nColleagues are apart: each person's session reads the lessons that you keep here, so keep no "
+                  "person's words in those lessons.\n")
 APART_MEMORY_SAID = ("\nYour memory here: you read the company's lessons, which work that no person drives wrote, "
                      "and this person's own lessons and notes, and no other person's.{keeps}\n")
 APART_KEEPS_SAID = (" What you keep here with remember and write_notes is for this person's sessions only, and the "
@@ -54145,9 +54621,10 @@ def contact_session(agent, context=None):
     conversation opened (tasks.source_conversation, lane L2), or a part of one (conversation_opened); while
     people.apart is on, each session whose label is a person's (session_person), a follow-up of a person's task too
     (b5-privacy.md, P22). The history
-    tools of such a session never give the owner's chats. That is a limit of those tools and not of the session: one
-    with the agent's own tools has the agent's shell, which reads that chat's records (decision 49). Before that
-    column exists no task is a contact's, so this reads False there."""
+    tools of such a session never give the owner's chats. While people.apart is off, that is a limit of those tools
+    and not of the session: one with the agent's own tools has the agent's shell, which reads that chat's records
+    (AUTONOMY.md decision 49). With it on, a person's session runs in a box or locked, so it is a limit of the session
+    too (decision 54). Before that column exists no task is a contact's, so this reads False there."""
     context = context if context is not None else getattr(CALL, "context", None)
     if conversation_context(agent, context):
         return True
@@ -66290,9 +66767,9 @@ TOOLS = [
      "Replace your working notes with a new version: what you have learned about how to do your work well — the "
      "order that works, the check that catches the mistake you make, the thing that always takes longer than you "
      "think. Your next task session starts with it, so write what a competent stranger doing your job would need, "
-     "not a diary. " + NOTES_RULE + " Every version is kept and the owner "
-     "reads all of them. When they changed after your session read them, it writes nothing and shows them as they "
-     "stand, so that you put your change into them.",
+     "not a diary. " + NOTES_RULE + " Every version is kept, and the owner reads all of them, but not the notes "
+     "that you keep for one person where colleagues are apart. When they changed after your session read them, it "
+     "writes nothing and shows them as they stand, so that you put your change into them.",
      S({"request_id": REQUEST_ID,
         "text": {"type": "string", "description": f"The whole notes, which replace the ones before, at most "
                  f"{NOTES_MAX} characters"},

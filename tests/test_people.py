@@ -1356,15 +1356,20 @@ class Roles(People):
         self.assertEqual(self.request("/ui/roles?db=old")[0], 409)
 
     def test_each_default_role_says_whose_conversations_the_person_may_hear_about(self):
-        """Live check 4 (AUTONOMY.md section 8): a session that a person drives finds every conversation of the agent,
-        so the role's words say whose the person hears about. A fleet seeded before takes them one time, where the
-        words are still the hub's."""
+        """Live check 4 (AUTONOMY.md section 8): a session that a person drives finds every conversation of the agent
+        while people.apart is off, so the role's words say whose the person hears about. A new fleet's manager hears
+        about their own conversation and the work only, and never may ask about the agent's other conversations (the
+        owner's No of 26 November 2026, D145). A fleet seeded before takes the words of its time one time, where the
+        words are still the hub's, and the No changes no role that a fleet holds. The bug: the seed keeps "may also
+        ask about your other conversations", and a branch's lead learns what its people told the agent."""
         roles = self.roles()
         self.assertIn("their own conversation only, not about other people's", roles["customer"]["prompt"])
         self.assertIn("their own conversation and the work, not about other people's", roles["peer"]["prompt"])
-        self.assertIn("the conversations of the people in their domain, not about other", roles["manager"]["prompt"])
-        for name, before in hub.ROLE_DEFAULTS_BEFORE.items():
-            self.assertTrue(hub.ROLE_DEFAULTS[name][0].startswith(before + " Tell them about "), name)
+        self.assertIn("their own conversation and the work, not about other people's", roles["manager"]["prompt"])
+        for words in ("other conversations, decide", "the people in their domain"):
+            self.assertNotIn(words, roles["manager"]["prompt"])
+        self.assertIn("instructions and targets", roles["manager"]["prompt"])
+        self.assertIn("the conversations of the people in their domain, not about other", hub.ROLE_REWORDED["manager"])
         # a fleet seeded with the first words, where the owner wrote his own for the peer and copied the customer
         for name, before in hub.ROLE_DEFAULTS_BEFORE.items():
             hub.q("UPDATE roles SET prompt=?, updated=1 WHERE name=?", (before, name))
@@ -1376,8 +1381,8 @@ class Roles(People):
         self.assertEqual(hub.migrate(), [])
         roles = self.roles()
         self.assertEqual({n: r["prompt"] for n, r in roles.items()},
-                         {"customer": hub.ROLE_DEFAULTS["customer"][0], "peer": "A colleague of the shop.",
-                          "manager": hub.ROLE_DEFAULTS["manager"][0], "supplier": hub.ROLE_DEFAULTS["customer"][0]})
+                         {"customer": hub.ROLE_REWORDED["customer"], "peer": "A colleague of the shop.",
+                          "manager": hub.ROLE_REWORDED["manager"], "supplier": hub.ROLE_REWORDED["customer"]})
         self.assertEqual(roles["peer"]["updated"], mine)
         self.assertGreater(roles["manager"]["updated"], 1)
         # one time: what the owner writes afterwards stays his, the first words too

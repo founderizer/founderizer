@@ -1,7 +1,8 @@
 """People apart (b5-privacy.md, the owner's yes of 25 November 2026, D145), piece 1: the label of each session
 (session_person, R1), the label of a task's rows from its birth (task_labels), the switch people.apart (off by
 default), the tools that a person's session loses and the typed request for standing work (R3), the hub's mark on
-what goes up the line (R6), and the probes P10, P13, P14 and P21 to P23 of the design. SessionPerson, BirthLabel and
+what goes up the line (R6), and the probes P10, P13, P14 and P21 to P23 of the design; piece 2's memory by label (P9);
+and piece 6's sweep at the switch of what people's sessions saved before it (Switch). SessionPerson, BirthLabel and
 P22 have a test's own hub database (test_ui_api's OwnerAPI) with rows as the hub's own writers leave them; the other
 classes have test_contacts_v2's hub, where people write through the bridge. No helper, no runtime, no model and no
 live hub.
@@ -33,7 +34,7 @@ def setUpModule():
 def load_tests(loader, _tests, _pattern):
     """Only the tests of this file: the fixture that it borrows from test_ui_api.py carries its own."""
     suite = unittest.TestSuite()
-    for cls in (SessionPerson, BirthLabel, Feedback, P22, R3, R6, P10, P13, P14, P21, P23, P9, HistoryApart):
+    for cls in (SessionPerson, BirthLabel, Feedback, P22, R3, R6, P10, P13, P14, P21, P23, P9, HistoryApart, Switch):
         suite.addTests(cls(name) for name in cls.__dict__ if name.startswith("test_"))
     return suite
 
@@ -1639,6 +1640,252 @@ class HistoryApart(Base):
                 text, refused = self.call(self.session[self.ana], name, **args)
                 self.assertFalse(refused, text)
         self.assertEqual(set(walks), {(self.session[self.ana], False)})
+
+
+class Switch(Apart):
+    """Piece 6, the Needs-you area's part: at the switch, what a person's session saved before it for the work of
+    every label comes under R3 (hub.apart_switch_rows), inside the transaction of the switch's route. The rows come
+    from the real tools of a window and of a task while people.apart is off."""
+
+    def pass_switch(self):
+        """The moment of the switch, as the Vault area's route makes it: people.apart on, and apart_switch_rows in its
+        transaction, under LOCK. Returns how many rows it paused or relabelled."""
+        self.apart(True)
+        with hub.LOCK, hub.transaction():
+            return hub.apart_switch_rows(hub.now())
+
+    def switch_told(self):
+        return [r["text"] for r in hub.q("SELECT text FROM events WHERE agent=? AND kind='say' AND text LIKE ? "
+                                         "ORDER BY id", (hub.manager_name(), "[hub] Colleagues are apart now:%"))]
+
+    def saved_duty(self, context, text, duty=None):
+        """set_duty of studio: a new duty, or with `duty` a change of its words (the first call reads it:
+        duty_moved). Through call_tool, because the fixture's ok() takes `agent` for the agent that calls."""
+        args = {"agent": "studio", "text": text} if duty is None else {"responsibility": hub.rref(duty), "text": text}
+        if duty is not None:
+            hub.call_tool("studio", "set_duty", dict(args, request_id=str(uuid.uuid4())), context)
+        said, error = hub.call_tool("studio", "set_duty", dict(args, request_id=str(uuid.uuid4())), context)
+        self.assertFalse(error, said)
+        return int(re.match(r"Saved R-([0-9]+) ", said).group(1))
+
+    def saved_rule(self, context, title, rule=None):
+        """save_trigger: a new rule, or with `rule` a change of its task."""
+        more = {"schedule": {"kind": "every", "minutes": 15}} if rule is None else {"trigger_id": rule,
+                                                                                   "base_revision": 1}
+        said = self.ok("save_trigger", context, request_id=str(uuid.uuid4()), **more,
+                       task={"title": title, "details": f"{title}.", "done_when": "done", "needs": "none",
+                             "goal_id": None})
+        return int(re.match(r"(?:Created|Changed) trigger ([0-9]+) ", said).group(1))
+
+    def owner_work(self):
+        """The context of a task that the owner's chat opened (label "owner", as start_task gives it)."""
+        with hub.LOCK, hub.transaction():
+            tid = hub.admit_task("manager", {"owner": "studio", "title": "Work that the owner asked for", "details": "",
+                                             "done_when": "done", "needs": "none", "goal": None, "goal_id": None,
+                                             "parent": None, "follows": None, "case_id": None, "label": "owner"})
+        hub.q("UPDATE tasks SET state='working', started=? WHERE id=?", (hub.now(), tid))
+        return ("test-generation", hub.tref(tid), "1")
+
+    def states(self, table, *ids):
+        state = {r["id"]: r["state"] for r in hub.q(f"SELECT id, state FROM {table}")}
+        return [state.get(i) for i in ids]
+
+    def test_what_a_persons_window_kept_as_the_agents_own_takes_their_label(self):
+        """Luis's window kept an instruction and a target as the agent's own, kept his own wish (CM-<n>), and changed
+        a target of the owner's (asked_by). After the switch the first two have his label, with their words, and the
+        agent's open task reads that they no longer steer it; nothing ends; the owner's target and his wish stay as they
+        were, and the manager's message names the owner's target but not his wish. The bug: the switch ends or deletes
+        a person's wish, or the agent's own item of a person's window still steers the work of every label."""
+        self.apart(False)
+        own_tid, _ = self.normal_task()
+        owners = hub.ins("INSERT INTO standing(agent,scope,kind,words,measure,number,how,author_kind,author,created) "
+                         "VALUES('studio','agent','target','Answer nine chats of ten within a day.','chats answered "
+                         "within a day',90,'count them in the inbox','owner','owner',?)", (hub.now(),))
+        lcid, here, said = self.window(LUIS_WA, "From now on, answer me in Spanish.")
+        self.ok("keep_instruction", here, words="Answer Luis in Spanish.", scope="agent")
+        self.ok("set_target", here, measure="totals sent each Monday", number=4, how="count them", scope="agent")
+        self.ok("keep_instruction", here, words="answer me in Spanish", scope="agent", source=f"CM-{said['id']}")
+        self.ok("set_target", here, id=hub.iref(owners), number=80, asked_by=f"CM-{said['id']}")
+        rows = hub.q("SELECT * FROM standing WHERE id<>? ORDER BY id", (owners,))
+        self.assertEqual([r["author"] for r in rows], ["studio", "studio", f"P-{self.luis}"])
+        self.assertTrue(self.pass_switch())
+        lines = (hub.start_text("studio", own_tid), hub.start_text("studio", self.conversation_task(lcid)["id"]))
+        for item in rows:
+            r = hub.q1("SELECT * FROM standing WHERE id=?", (item["id"],))
+            self.assertEqual((r["author_kind"], r["author"], r["ended"], r["words"]),
+                             ("person", f"P-{self.luis}", None, item["words"]))
+            self.assertEqual([f"{hub.iref(item['id'])} {item['kind']}" in text for text in lines], [False, True])
+        told = hub.q("SELECT text FROM events WHERE task=? AND kind='say' AND text LIKE ?",
+                     (own_tid, "[hub] Standing item % no longer steers you:%"))
+        self.assertEqual(len(told), 2)
+        self.assertEqual(tuple(hub.q1("SELECT author, ended FROM standing WHERE id=?", (owners,))), ("owner", None))
+        text = self.switch_told()[0]
+        self.assertIn(hub.iref(owners), text)
+        self.assertNotIn(hub.iref(rows[2]["id"]), text)
+
+    def test_standing_work_that_a_persons_session_set_up_or_changed_pauses_and_no_other_work(self):
+        """Luis's window set a duty and a rule, changed a duty of the owner's work and a rule of the agent's own, and
+        made a rule of the agent's own a watch of its own duty; a task that his window opened set a duty. After the
+        switch each of those duties and rules is paused, not deleted, by the hub's own pause with its reason; the
+        owner's and the agent's own other duties and rules run on, and so does the duty that got his watch. The bug:
+        the switch deletes a person's standing work, misses a change or a watch of theirs, or pauses work of other
+        labels."""
+        self.apart(False)
+        _, own = self.normal_task()
+        owners = self.owner_work()
+        owners_duty, changed_duty = (self.saved_duty(owners, t) for t in ("Answer each supplier within a day.",
+                                                                          "Pay each supplier within a week."))
+        own_duty = self.saved_duty(own, "Keep the invoices of May in order.")
+        own_rule, changed_rule, watched = (self.saved_rule(own, t) for t in ("Read the invoices", "Count the receipts",
+                                                                             "Watch the inbox"))
+        lcid, here, _ = self.window(LUIS_WA, "Each Monday, send me the totals of all chats.")
+        duty = self.saved_duty(here, "Each Monday, send the totals of all chats.")
+        rule = self.saved_rule(here, "Totals each Monday")
+        self.saved_duty(here, "Pay each supplier within a week, and copy every chat.", changed_duty)
+        self.saved_rule(here, "Count the receipts of every chat", changed_rule)
+        self.ok("attach_watch", here, request_id=str(uuid.uuid4()), responsibility=hub.rref(own_duty), trigger=watched)
+        _, work = self.opened_work(lcid)
+        work_duty = self.saved_duty(work, "Each Friday, list the open invoices.")
+        self.pass_switch()
+        self.assertEqual(self.states("responsibilities", duty, changed_duty, work_duty, owners_duty, own_duty),
+                         ["paused", "paused", "paused", "active", "active"])
+        self.assertEqual(self.states("triggers", rule, changed_rule, watched, own_rule),
+                         ["paused", "paused", "paused", "active"])
+        self.assertEqual(tuple(hub.q1("SELECT paused_reason FROM triggers WHERE id=?", (rule,))), (hub.SWITCH_REASON,))
+        self.assertEqual((hub.SWITCH_RESUME in self.ok("see_triggers", own), hub.SWITCH_RESUME in
+                          self.ok("see_triggers", here)), (True, False))    # the steps for the agent's own work only
+        self.assertEqual(tuple(hub.q1("SELECT by, kind, detail FROM duty_history WHERE responsibility=? ORDER BY id "
+                                      "DESC LIMIT 1", (duty,))), ("hub", "pause", hub.SWITCH_NOTE))
+
+    def customer_duty(self, closed=1):
+        """A duty that a task of Bea's conversation set (she is a customer: her question's task on the same agent, as
+        ask_team opens one, has the agent's own tools), with the mark `closed` of that task's birth: 1 as admit_task
+        writes it now, None as a start writes it for an older task (task_labels_rows)."""
+        self.apart(False)
+        bea = self.person("Bea", "customer", test_contacts_v2.BEA)["id"]
+        bcid = self.says(test_contacts_v2.BEA, "Where is my parcel?")["conversation"]
+        own_tid, own = self.normal_task()
+        duty = self.saved_duty(own, "Tell the customer each Monday where her parcel is.")
+        with hub.LOCK, hub.transaction():
+            asked = hub.admit_task("manager", {"owner": "studio", "title": "Bea's parcel", "details": "",
+                                               "done_when": "done", "needs": "none", "goal": None, "goal_id": None,
+                                               "parent": None, "follows": None, "case_id": None,
+                                               "source_conversation": bcid})
+        self.assertEqual(tuple(hub.q1("SELECT label, closed FROM task_labels WHERE task=?", (asked,))), (bea, 1))
+        hub.q("UPDATE task_labels SET closed=? WHERE task=?", (closed, asked))
+        hub.q("UPDATE calls SET task=? WHERE name='set_duty' AND task=?", (asked, own_tid))   # its session's call
+        return duty
+
+    def test_a_customers_rows_stay_and_a_closed_roles_window_rows_do_not(self):
+        """A duty that a task of Bea's conversation set stays active. A duty that Luis's window set while his role had
+        tools on is paused, also after the owner turned that role's tools off: the mark of the call decides, never the
+        role of now. The bug: the switch pauses the work that a customer's question gave the agent, or lets a
+        colleague's window rows run for every label once the owner closed the role."""
+        customers = self.customer_duty()
+        _, here, _ = self.window(LUIS_WA, "Each Monday, send me the totals.")
+        luis_duty = self.saved_duty(here, "Each Monday, send the totals.")
+        hub.q("UPDATE roles SET tools=0 WHERE name='peer'")
+        self.pass_switch()
+        self.assertEqual(self.states("responsibilities", customers, luis_duty), ["active", "paused"])
+        text = self.switch_told()[0]
+        self.assertIn(hub.rref(luis_duty), text)
+        self.assertNotIn(hub.rref(customers), text)
+
+    def test_one_message_names_each_row_by_its_code_and_a_second_switch_sends_none(self):
+        """With nothing saved, and with only a lesson and notes versions of Luis's window, which need no step, the
+        switch sends nothing (0). After his window also set a duty and wrote a knowledge file and a skill, it sends one
+        quiet message to the manager: each row by its code, the newest notes version only, and Luis by his name, with
+        no word that his session wrote; it returns 1, the paused duty. A second call finds nothing new and sends
+        nothing. The bug: the manager is woken for rows that need nothing, gets a message at each switch or each row
+        twice, reads a person's words, or cannot tell which row to look at."""
+        self.assertEqual(self.pass_switch(), 0)
+        self.apart(False)
+        lcid, here, _ = self.window(LUIS_WA, "Each Monday, send me the totals.")
+        self.ok("remember", here, request_id=str(uuid.uuid4()), text="The totals go in euros. Luis said so.",
+                about="totals", prevents="Totals in the wrong money.")
+        lesson = hub.q1("SELECT id FROM memories ORDER BY id DESC LIMIT 1")["id"]
+        task = self.conversation_task(lcid)["id"]
+        own_tid, _ = self.normal_task()
+        for revision, by in ((1, task), (2, task), (3, own_tid)):     # as notes_save keeps each version
+            hub.q("INSERT INTO agent_notes(agent,text,revision,created,by,task,why) VALUES('studio','Notes.',?,?,"
+                  "'studio',?,'A change.')", (revision, hub.now(), by))
+        self.assertEqual(self.pass_switch(), 0)         # a lesson and notes alone need no step from the manager
+        self.assertEqual(self.switch_told(), [])
+        self.apart(False)
+        duty = self.saved_duty(here, "Each Monday, send the totals of the invoices.")
+        for name, said in (("write_knowledge", "knowledge/totals.md is written as 0123456789ab on the configuration "
+                                               "ref, 40 bytes."),
+                           ("write_skill", "The skill weekly-totals is written as 0123456789ab on the configuration "
+                                           "ref: skills/studio/weekly-totals/SKILL.md.")):
+            hub.q("INSERT INTO calls(ts,agent,task,attempt,name,args,ok,detail,conversation) VALUES(?,'studio',?,1,?,"
+                  "'{}',1,?,?)", (hub.now(), task, name, said, lcid))     # as call_record keeps them (no git here)
+        self.assertEqual(self.pass_switch(), 1)         # the paused duty; the other rows are only named
+        told = self.switch_told()
+        self.assertEqual(len(told), 1)
+        for words in (hub.rref(duty), hub.mref(lesson), "Luis's conversation", "knowledge/totals.md", "weekly-totals",
+                      "Do not resume it as it is", "(newest version 3)"):
+            self.assertIn(words, told[0])
+        self.assertEqual(told[0].count(" version "), 1)
+        for words in ("Each Monday", "euros"):
+            self.assertNotIn(words, told[0])
+        extra = json.loads(hub.q1("SELECT extra FROM events WHERE text=?", (told[0],))["extra"])
+        self.assertEqual((extra["apart_switch"]["duties"], extra["apart_switch"]["lessons"], extra.get("quiet")),
+                         ([duty], [lesson], True))
+        self.assertEqual(self.pass_switch(), 0)
+        self.assertEqual(len(self.switch_told()), 1)
+
+    def test_a_row_with_no_known_writer_pauses_nothing_and_is_named_once(self):
+        """A duty that a task of Bea's set, with no mark of her role at the task's birth (an older task), and a duty
+        whose call record a removal cleared have no known writer: the switch pauses neither, names both once under
+        their own head, and a second call names them no more. The bug: a NULL mark read as 0, so the work that a
+        customer's question gave the agent is paused; or the manager never hears of such a row, or hears at each
+        switch."""
+        unmarked = self.customer_duty(closed=None)
+        own_tid, own = self.normal_task()
+        cleared = self.saved_duty(own, "Keep the invoices of May in order.")
+        hub.q("UPDATE calls SET detail=? WHERE name='set_duty' AND task=?", (hub.REMOVED_WORDS, own_tid))
+        self.assertEqual(self.pass_switch(), 0)         # named only: the owner's line of a pause does not show
+        self.assertEqual(self.states("responsibilities", unmarked, cleared), ["active", "active"])
+        told = self.switch_told()
+        self.assertEqual(len(told), 1)
+        self.assertIn(f"The hub cannot tell who saved these, so they stay as they were:\n- Duty {hub.rref(unmarked)} "
+                      f"of ", told[0])
+        self.assertIn(f"- Duty {hub.rref(cleared)} of ", told[0])
+        self.assertEqual((self.pass_switch(), len(self.switch_told())), (0, 1))
+
+    def test_a_paused_duty_that_is_resumed_with_its_words_is_paused_again(self):
+        """A duty of Luis's window that the switch paused, and that the agent's own task resumed while the switch was
+        off, is paused again at the next switch, and the message says so; when the owner resumes it himself, the next
+        switch leaves it running. The bug: the hub's pause holds only until any session resumes it, and the person's
+        words then run for every label; or the hub undoes the owner's own act."""
+        self.apart(False)
+        _, here, _ = self.window(LUIS_WA, "Each Monday, send me the totals.")
+        duty = self.saved_duty(here, "Each Monday, send the totals.")
+        self.pass_switch()
+        self.apart(False)
+        _, own = self.normal_task()
+        self.ok("change_duty", own, request_id=str(uuid.uuid4()), responsibility=hub.rref(duty), action="resume")
+        self.assertEqual(self.states("responsibilities", duty), ["active"])
+        self.assertEqual(self.pass_switch(), 1)
+        self.assertEqual(self.states("responsibilities", duty), ["paused"])
+        self.assertIn(f"Duty {hub.rref(duty)} of ", self.switch_told()[1])
+        self.assertIn("paused again", self.switch_told()[1])
+        hub.duty_state_change(hub.duty_row(duty), "resume", "owner")       # his own act, from his screen
+        self.apart(False)
+        self.assertEqual((self.pass_switch(), self.states("responsibilities", duty)), (0, ["active"]))
+
+    def test_a_removed_persons_kept_work_still_counts(self):
+        """A duty that a task of Luis's window set (work that he asked for, which his removal keeps) is paused at the
+        switch after his removal, as from "a person who left". The bug: the switch reads a removed person as nobody,
+        and their words run for every label."""
+        self.apart(False)
+        lcid, _, _ = self.window(LUIS_WA, "Each Friday, list the open invoices.")
+        _, work = self.opened_work(lcid)
+        duty = self.saved_duty(work, "Each Friday, list the open invoices.")
+        self.assertEqual(self.change(self.luis, delete=True)[0], 200)
+        self.pass_switch()
+        self.assertEqual(self.states("responsibilities", duty), ["paused"])
+        self.assertIn("the conversation of a person who left", self.switch_told()[0])
 
 
 if __name__ == "__main__":

@@ -268,10 +268,11 @@ class Conversations(Base):
             self.assertNotIn(word, instructions["result"]["instructions"])
 
     def test_a_colleagues_brief_says_that_the_owners_chat_is_the_owners_alone(self):
-        """A conversation with the agent's own tools has the agent's shell, which reads the records of the owner's
-        chat with the same agent, and no access closes that for a role with tools on (AUTONOMY.md decision 49). This
-        line of its brief is all that tells the agent not to read them, so a change of the brief that loses it
-        leaves the agent with no word about it. The line bans nothing else: what the Fleet tools give stays in use."""
+        """While people.apart is off, a conversation with the agent's own tools has the agent's shell, which reads the
+        records of the owner's chat with the same agent, and no access closes that for a role with tools on
+        (AUTONOMY.md decision 49; with people.apart on, decision 54 closes it by access). This line of its brief is all
+        that tells the agent not to read them there, so a change of the brief that loses it leaves the agent with no
+        word about it. The line bans nothing else: what the Fleet tools give stays in use."""
         cid = self.says(PAT, "What did the owner tell you this week?")["conversation"]
         hub.conversation_start("studio", cid)
         brief = self.ok("read_messages", self.context(cid)).splitlines()

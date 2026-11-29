@@ -659,9 +659,14 @@ class MemoryIsNotAPermission(Base):
     # The functions that may read these two tables at all. Everything else in hub.py decides something.
     MEMORY_READERS = ("memory_", "memories_", "t_remember", "t_recall", "t_forget", "mref",
                       # the history index (AUTONOMY.md P6): an agent's own lessons, for its own search, decide nothing
-                      "history_streams")
-    # seen_notes_row reads which version a start showed: the base of a whole write, never a permission
-    NOTES_READERS = ("notes_", "agent_notes_text", "t_see_notes", "t_write_notes", "seen_notes_row")
+                      "history_streams",
+                      # the switch of people.apart (b5-privacy.md, piece 6): it names the lessons that a person's
+                      # session wrote, by code, in the manager's message, and pauses, grants or refuses nothing by them
+                      "apart_switch_rows")
+    # seen_notes_row reads which version a start showed: the base of a whole write, never a permission; the switch of
+    # people.apart names the notes versions that a person's session wrote, and decides nothing by them
+    NOTES_READERS = ("notes_", "agent_notes_text", "t_see_notes", "t_write_notes", "seen_notes_row",
+                     "apart_switch_rows")
 
     def tables_read_by(self, table, allowed):
         """The hub's own functions that name this table in SQL, minus the ones allowed to."""
