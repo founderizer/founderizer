@@ -303,7 +303,9 @@ class People(test_chat_apps.ChatApps):
 
     def test_a_blocked_or_removed_person_reaches_nobody(self):
         """A blocked person's message and file go nowhere, and a removed person's files go with their messages
-        (CHAT-APPS.md 8.1): the hub stores no byte of a sender whose message it would not store."""
+        (CHAT-APPS.md 8.1): the hub stores no byte of a sender whose message it would not store. The number of a
+        removed file is never given to the next file (ID_FLOOR_TABLES): else a send that still named it would carry
+        another file."""
         person = self.person_with_handle()
         self.assertEqual(self.wrote(), "stored")
         self.assertEqual(self.bridge_upload(test_chat_apps.PICTURE, "m-file", account="whatsapp-studio", sender=ANA)[0], 200)
@@ -315,12 +317,19 @@ class People(test_chat_apps.ChatApps):
         self.assertEqual(hub.q1("SELECT COUNT(*) n FROM conversation_messages WHERE who='person'")["n"], 2)
         self.assertEqual(self.change(person["id"], blocked=False)[0], 200)
         self.assertEqual(self.wrote(text="Are you there?"), "stored")
+        theirs = hub.q1("SELECT id FROM attachments")["id"]
         code, gone = self.change(person["id"], delete=True)
         self.assertEqual((code, gone["deleted"]), (200, True), gone)
         for table in ("people", "person_handles", "person_agents", "person_scopes", "conversations",
                       "conversation_messages", "attachments"):
             self.assertEqual(self.count(table), 0, table)
         self.assertEqual(self.wrote(text="Hello again"), "ignored")
+        # the next file of a chat app, another person's: the bridge's insert takes a higher number
+        jordi = self.add(name="Jordi")
+        self.assertEqual(self.handle(jordi["id"], app="discord", handle=JORDI)[0], 200)
+        code, next_file = self.bridge_upload(test_chat_apps.PICTURE, "m-jordi", account="discord-studio", sender=JORDI)
+        self.assertEqual(code, 200, next_file)
+        self.assertGreater(next_file["id"], theirs)
 
     def test_a_removal_takes_only_the_removed_persons_files(self):
         """A person's removal deletes the files of their own messages and of nobody else's (CHAT-APPS.md 8.1), and a

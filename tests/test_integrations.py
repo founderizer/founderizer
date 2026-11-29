@@ -969,11 +969,16 @@ class HelperSide(unittest.TestCase):
         self.assertTrue(problems["acme/none"])
 
     def test_a_task_command_is_built_after_the_checkout_is_up_to_date(self):
-        helper, order = fleet.Helper("dev", CLAUDE), []
-        event = {"id": 9, "kind": "task", "task": "T-3", "text": "Do T-3.", "extra": {"generation": "g", "attempt": 1}}
+        """The checkout follows the hub's own commit that the task event names, from the hub's own address (design P3:
+        a session can change the checkout's origin), before the command reads team.json."""
+        helper, order, head = fleet.Helper("dev", CLAUDE), [], "c0ffee" * 6 + "abcd"
+        event = {"id": 9, "kind": "task", "task": "T-3", "text": "Do T-3.",
+                 "extra": {"generation": "g", "attempt": 1, "config_head": head}}
         attempt = subprocess.CompletedProcess([], 0, "g:1\n", "")
         with patch.object(helper, "look", return_value=[]), patch.object(helper, "say"), \
-                patch.object(helper, "sync_checkout", side_effect=lambda: order.append("sync")), \
+                patch("fleet.HUB", "http://100.64.0.2:8765"), \
+                patch("fleet.follow_config_ref", side_effect=lambda kit, **kw: order.append(
+                    ("sync", kw["head"], kw["code"][0], kw["starts"]))), \
                 patch("fleet.session_credential", return_value=None), \
                 patch("fleet.session_env",
                       side_effect=lambda agent, conf, kind, place=None, closed=False, attempt=None, window=None:
@@ -982,7 +987,8 @@ class HelperSide(unittest.TestCase):
                 patch("fleet.start_window", side_effect=lambda session, name, command: order.append(command)), \
                 patch("fleet.tmux", return_value=attempt):
             helper.handle(event)
-        self.assertEqual(order, ["sync", "task", "command", "true"])         # team.json is current for session_env
+        self.assertEqual(order, [("sync", head, "http://100.64.0.2:8765/code/founderizer.git", "helper"), "task",
+                                 "command", "true"])            # team.json is current for session_env
 
     def test_a_failed_task_start_waits_before_its_next_try(self):
         """Each start of a task session can ask GitHub for new tokens: a start that fails is tried again after 15

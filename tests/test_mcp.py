@@ -1087,7 +1087,7 @@ class HelperSide(unittest.TestCase):
         # through mcp-start since 15 November 2026 (owner feature mcp_packages): the program gets NOTES_TOKEN from the
         # session's NOTES_KEY, and the session itself holds no variable of the program's own name
         self.assertEqual(servers["notes"], {"type": "stdio", "command": sys.executable, "args": [
-            "-E", "-s", str(self.kit / "lifecycle.py"), "mcp-start", "--keep=NOTES_TOKEN=NOTES_KEY",
+            *fleet.isolated_python(), str(self.kit / "lifecycle.py"), "mcp-start", "--keep=NOTES_TOKEN=NOTES_KEY",
             f"--path={os.environ.get('PATH')}", "--folder=" + str(self.home / "programs" / "run"), "--",
             "/opt/fleet-test/bin/notes-mcp"], "env": {"NOTES_KEY": "${NOTES_KEY}"}})
         values = self.env_file(command)
@@ -1841,9 +1841,9 @@ class Programs(unittest.TestCase):
     def test_each_runtime_starts_a_package_server_through_mcp_start_with_its_settings(self):
         ready = self.ready(ODOO)
         catalog = {"odoo": lifecycle.mcp_server("odoo", ODOO)}
-        head = [sys.executable, "-E", "-s", str(self.kit / "lifecycle.py"), "mcp-start", "--keep=ODOO_DB",
-                "--keep=ODOO_URL", "--keep=ODOO_YOLO", "--keep=ODOO_API_KEY=ACME_ODOO_KEY", f"--path={ready['path']}",
-                "--folder=" + str(self.home / "programs" / "run"), "--"] + ready["program"]
+        head = [sys.executable, *fleet.isolated_python(), str(self.kit / "lifecycle.py"), "mcp-start",
+                "--keep=ODOO_DB", "--keep=ODOO_URL", "--keep=ODOO_YOLO", "--keep=ODOO_API_KEY=ACME_ODOO_KEY",
+                f"--path={ready['path']}", "--folder=" + str(self.home / "programs" / "run"), "--"] + ready["program"]
         claude = fleet.claude_server("odoo", catalog)
         self.assertEqual(claude, {"type": "stdio", "command": head[0], "args": head[1:], "env": {
             "ODOO_DB": "acme", "ODOO_URL": "https://acme.odoo.example", "ODOO_YOLO": "true",

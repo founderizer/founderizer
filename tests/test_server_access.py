@@ -881,25 +881,89 @@ class DoorTokens(Access):
             with self.assertRaisesRegex(hub.GitHubError, "no reading of what its App reaches"):
                 hub.github_reach_read()
 
-    def test_an_account_that_no_app_reaches_is_told_to_the_manager_once(self):
+    def test_an_account_that_no_app_reaches_is_told_to_the_manager_until_its_app_item_is_raised(self):
         """Plan 2.20: a private App reaches only the account that made it, so an account where agents hold
-        repositories and that no App of the door reaches needs its own. The hub tells the manager once, and again only
-        after that account was reached in between."""
+        repositories and that no App of the door reaches needs its own. The hub tells the manager once for each first
+        reading, and again only after that account was reached in between. While nobody raises the item, the line
+        comes again on the count of the hub's readings of what the App reaches. The believable bugs: a dropped line
+        leaves the account with no token for good; a call with no new reading counts; the line comes after 12
+        readings (12 minutes), or wakes the manager; a plain card that names the account holds it (it makes no App),
+        or the item of another account does; the item with github_app, which the hub takes, does not hold it; the
+        count that its close starts again, or the gap's ceiling, is the Mac's; a record of before is told as news
+        again."""
         team = self.origin_team()
         team["agents"]["vps"]["repos"] = {"acme/web": "write", "other/site": "read", "own/tool": "read"}
         self.write_team(team)
         reach = {"pages": {"acme": "https://github.com/settings/installations/5"}, "all": set(), "repos": {"acme/web"},
                  "install": None, "owners": {"own"}}
+        readings = patch.dict(hub.GITHUB_REACH, at=1000.0)
+        readings.start()
+        self.addCleanup(readings.stop)
 
         def told():
             return [r["text"] for r in hub.q("SELECT text FROM events WHERE agent='manager' AND text LIKE "
-                                             "'%No GitHub App of the door reaches%'")]
+                                             "'[hub] No GitHub App of the door reaches%'")]
+
+        def again():
+            return [(r["text"], json.loads(r["extra"])) for r in hub.q(
+                "SELECT text, extra FROM events WHERE agent='manager' AND text LIKE '[hub] Again, as first told%' "
+                "ORDER BY id")]
+
+        def read(count):
+            for _ in range(count):
+                hub.GITHUB_REACH["at"] += 60
+                self.assertEqual(hub.github_app_asks(reach), [])
         self.assertEqual(hub.github_app_asks(reach), ["other"])
         self.assertIn('github_app "other"', told()[-1])
         self.assertEqual(hub.github_app_asks(reach), [])
         self.assertEqual(len(told()), 1)
         hub.github_app_asks(dict(reach, all={"other"}))           # reached in between
         self.assertEqual(hub.github_app_asks(reach), ["other"])
+        plain = hub.ins("INSERT INTO needs(title, why, todo, raised, by) VALUES(?, 'w', 'd', ?, 'manager')",
+                        ("Add the repositories of other to the App", hub.now()))
+
+        def app_item(account):
+            said = hub.t_raise_needs_you("manager", {"title": f"A GitHub App for {account.lower()}",
+                                                     "github_app": account,
+                                                     "why": "Agents get no token for the repositories there.",
+                                                     "what_to_do": "Press Make the App on GitHub, then follow its "
+                                                                   "pages.",
+                                                     "options": ["Make the App on GitHub", "Not now"]})
+            return int(said.split("N-")[1].split(".")[0])
+        app_item("Elsewhere")                                     # the item of another account holds nothing
+        for _ in range(3):
+            self.assertEqual(hub.github_app_asks(reach), [])     # no new reading: nothing counts
+        read(hub.GITHUB_ASK_START - 1)
+        self.assertEqual(again(), [])
+        read(1)                                                   # nor does a plain card, which makes no App
+        (line, extra), = again()
+        self.assertIn("and still so now: No GitHub App of the door reaches other, where agents hold 1 repositories",
+                      line)
+        self.assertIn('when you raise that card again with replaces, name github_app "other" in it.', line)
+        self.assertEqual(extra, hub.LATER_SAY)
+        hub.q("DELETE FROM needs WHERE id=?", (plain,))
+        card = app_item("Other")
+
+        def record():
+            return json.loads(hub.kv_get("github_app_asked:other"))
+        hub.kv_set("github_app_asked:other", json.dumps(dict(record(), seen=record()["next"] - 1)))
+        read(3)
+        self.assertEqual((len(again()), record()["held"]), (1, ["need", card]))     # in any case of the login
+        # the owner says Not now: the count starts again at the pace of these readings, not 12, and its gap stops
+        # at about 7 days of them
+        hub.q("UPDATE needs SET answer='Not now', answered=?, answered_by=NULL WHERE id=?", (hub.now(), card))
+        read(hub.GITHUB_ASK_START)                                # the first of these starts the count again
+        self.assertEqual(len(again()), 1)
+        read(1)
+        self.assertEqual(len(again()), 2)
+        hub.kv_set("github_app_asked:other", json.dumps(dict(record(), gap=8000, next=record()["seen"] + 1)))
+        read(1)
+        self.assertEqual((len(again()), record()["gap"]), (3, hub.GITHUB_ASK_MOST))
+        # a record of before this release holds the time of its tell: no news, and its count starts there
+        hub.kv_set("github_app_asked:other", "1700000000")
+        read(1)
+        self.assertEqual(len(told()), 2)
+        self.assertEqual(json.loads(hub.kv_get("github_app_asked:other"))["first"], 1700000000.0)
         # M2: an account whose held repositories each have a GitHub App of their own needs no App of the door there
         # (in the gate's organization only its two Apps are installed). Bug: the hub asks for the door's own App,
         # which holds administration, workflows and secrets
@@ -993,7 +1057,15 @@ class DoorTokens(Access):
                 hub.github_tokens({"acme/web": "read"}, "vps")
         self.assertEqual(StubDoor.calls, [])
 
-    def test_the_record_each_minute_and_one_word_when_the_door_stops_and_comes_back(self):
+    def test_the_record_each_minute_and_a_door_that_stops_is_said_until_somebody_acts(self):
+        """The door's record each minute, and a door that does not answer. Its tell was a mark in memory, said once:
+        a dropped line left the fleet with no token and no door call, and nobody acting on it, while a restart of the
+        hub told it again as news. The believable bugs: a restart makes a new first tell, or loses the count; the line
+        never comes again, comes after the Mac's 12 readings (12 minutes of reads), or wakes the manager; a card made
+        from it is refused, does not hold it, or a card of the hub's own door kinds that names it holds it; a task does
+        not hold it in the sweep; the count that a closed card or an ended task starts again, or the gap's ceiling,
+        is the Mac's; "the door answers again" comes at each read; the record stays after the door answers, or after
+        the door left team.json, so that a new door that does not answer is never told."""
         StubDoor.answers["/record"] = (200, {"entries": [
             {"n": 1, "ts": 1.0, "caller": "vps", "target": "web-1", "action": "restart", "kind": "rule",
              "outcome": "done", "why": "a rule call", "task": "T-41"},
@@ -1008,15 +1080,99 @@ class DoorTokens(Access):
         self.assertEqual([r["task"] for r in hub.q("SELECT task FROM door_record ORDER BY n")], ["T-41", None])
         self.assertIsNone(hub.door_sweep(t0=120.0))         # once a minute
         StubDoor.answers["/record"] = (503, {})
+
+        def said():
+            return [(r["text"], json.loads(r["extra"] or "{}")) for r in hub.q(
+                "SELECT text, extra FROM events WHERE agent='manager' AND text LIKE '%door%' ORDER BY id")]
+
+        def again():
+            return [x for x in said() if x[0].startswith("[hub] Again, as first told")]
+
+        def told():
+            return [x for x in said() if x[0].startswith("[hub] The door does not answer")]
+
+        def reads(count, every=100.0):
+            for _ in range(count):
+                hub.door_sweep(t0=hub.DOOR["read_at"] + every)
         hub.door_sweep(t0=200.0)
         hub.door_sweep(t0=300.0)
-        said = [r["text"] for r in hub.q("SELECT text FROM events WHERE agent='manager' AND text LIKE '%door%'")]
-        self.assertEqual(len([t for t in said if "does not answer" in t]), 1)
-        StubDoor.answers["/record"] = (200, {"entries": [], "last": 2})
+        self.assertEqual(told(), [(hub.DOOR_DOWN_LINE, {})])                # once, loud
+        self.assertIn('name "the door does not answer" in it', hub.DOOR_DOWN_LINE)
+        hub.DOOR.update(read_at=0.0, error=None)                            # a restart of the hub
         hub.door_sweep(t0=400.0)
+        self.assertEqual(len(told()), 1)                                    # no new first tell
+        record = json.loads(hub.kv_get(hub.DOOR_DOWN_KEY))
+        self.assertEqual((record["fault"], record["first"], record["seen"]), ("down", 200.0, 2))
+        reads(hub.DOOR_TOLD_START - 3)
+        self.assertEqual(again(), [])                                       # not after 12 reads of a Mac's pace
+        reads(1)                                                            # 60 reads: about an hour
+        (line, extra), = again()
+        self.assertIn("still so now: The door does not answer: no host read", line)
+        self.assertTrue(line.endswith("If an open card or task of yours asks for this in other words, raise no "
+                                      "second card or task; when you raise that card again with replaces, name "
+                                      "\"the door does not answer\" in it. If the owner's own words keep it as it "
+                                      "is, raise nothing."), line)
+        self.assertEqual(extra, hub.LATER_SAY)                              # quiet: with the manager's next read
+        self.assertFalse(hub.card_route("The door does not answer", line, "", "", []) or hub.card_sign_in([line]))
+        # a door card of the hub's own kinds that names it holds nothing, here and through the sweep below
+        hub.ins("INSERT INTO needs(title, why, todo, raised, by, door_call) VALUES(?, ?, ?, ?, 'manager', ?)",
+                ("Run one root script: the door does not answer", "w", "d", hub.now(), "ab" * 32))
+        self.assertIsNone(hub.told_acted(hub.DOOR_DOWN_NAMES, 0, tasks=True))
+
+        def record():
+            return json.loads(hub.kv_get(hub.DOOR_DOWN_KEY))
+
+        def crossing():             # the next read is the crossing of the count
+            hub.kv_set(hub.DOOR_DOWN_KEY, json.dumps(dict(record(), seen=record()["next"] - 1)))
+        # a task of the manager's that names it holds the count, through the sweep; its end starts the count again
+        task = hub.ins("INSERT INTO tasks(title, owner, requester, state, created) VALUES(?, 'vps', 'manager', "
+                       "'working', ?)", ("Find out why the door does not answer", hub.now()))
+        crossing()
+        reads(2)
+        self.assertEqual((len(again()), record()["held"]), (1, ["task", task]))
+        hub.q("UPDATE tasks SET state='completed', delivered=? WHERE id=?", (hub.now(), task))
+        reads(1)
+        self.assertEqual((record()["held"], record()["seen"], record()["next"]), (None, 0, hub.DOOR_TOLD_START))
+        # the card made from the line passes the hub's own checks, and holds the count
+        raised = hub.t_raise_needs_you("manager", {
+            "title": "The door does not answer", "why": "No server call runs and no GitHub token is made.",
+            "what_to_do": "Switch on the door's server.", "options": ["It is on", "Not now"], "reason": "person",
+            "details": line})
+        card = int(raised.split("N-")[1].split(".")[0])
+        crossing()
+        reads(5)
+        self.assertEqual((len(again()), record()["held"]), (1, ["need", card]))
+        # the owner answers it while the door stays down: the count starts again at the door's own pace, not 12
+        hub.q("UPDATE needs SET answer='I switched it on.', answered=?, answered_by=NULL WHERE id=?", (hub.now(), card))
+        reads(hub.DOOR_TOLD_START)                  # the first of these starts the count again
+        self.assertEqual(len(again()), 1)
+        reads(1)
+        self.assertEqual(len(again()), 2)
+        self.assertIn("with the owner's answer \"I switched it on.\"", again()[-1][0])
+        # the gap stops growing at about 7 days of the door's reads, not of a Mac's
+        hub.kv_set(hub.DOOR_DOWN_KEY, json.dumps(dict(record(), gap=8000, next=record()["seen"] + 1)))
+        reads(1)
+        self.assertEqual((len(again()), record()["gap"]), (3, hub.DOOR_TOLD_MOST))
+        StubDoor.answers["/record"] = (200, {"entries": [], "last": 2})
+        reads(1)
         self.assertEqual(StubDoor.calls[-1][1], "/record?after=1")      # its own last line again: the same record
-        said = [r["text"] for r in hub.q("SELECT text FROM events WHERE agent='manager' AND text LIKE '%door%'")]
-        self.assertEqual(said[-1], "[hub] The door answers again.")
+        reads(2)
+        back = ("[hub] The door answers again.", {})
+        self.assertEqual([x for x in said() if x == back], [back])          # once, not at each read
+        self.assertIsNone(hub.kv_get(hub.DOOR_DOWN_KEY))                    # the next stop is news again
+        StubDoor.answers["/record"] = (503, {})
+        reads(1)
+        self.assertEqual(len(told()), 2)
+        # a door that left team.json takes its record along: a new door that does not answer is news, loud
+        team = self.origin_team()
+        door = team.pop("door")
+        self.write_team(team)
+        reads(1)
+        self.assertIsNone(hub.kv_get(hub.DOOR_DOWN_KEY))
+        team["door"] = door
+        self.write_team(team)
+        reads(1)
+        self.assertEqual((len(told()), told()[-1]), (3, (hub.DOOR_DOWN_LINE, {})))
 
     def test_the_record_of_a_door_that_was_built_again_is_read_from_its_first_line(self):
         """A door built again (a new server, or its state folder lost) numbers its record from 1. Asked after the
@@ -2245,7 +2401,11 @@ class DoorCalls(Access):
         each read of its record: when it turns to Full access, the task of the card hears it one time, and so does
         each other open task whose root script the door refused there (on 20 November 2026 a second task that no card
         named waited on reminders, asked three times and ended as failed); and when the door has read a fresh
-        statement of the hub two times and keeps none of that time, the manager hears that one time."""
+        statement of the hub two times and keeps none of that time, the manager hears that one time (and again while it
+        lasts: the next test). For the owner's Auto the line asks for a hold at rule-only; the bugs: the door says Auto
+        for the hold, the record goes, and at the hold's end the door's Full access is never told again; or the count
+        rests on the hold in team.json while the door, which takes it only at the Mac's next round, still lets root
+        scripts run with no yes."""
         self.grant(agent="vps", server="web-1", level="fix")
         task = hub.ins("INSERT INTO tasks(title,owner,state) VALUES('Read the checkout logs','vps','working')")
         once = hub.ins("INSERT INTO tasks(title,owner,state) VALUES('Rotate the logs','vps','working')")
@@ -2319,30 +2479,137 @@ class DoorCalls(Access):
         word(first, t + 265)
         told = said("manager")
         self.assertEqual(len(told), 1)
+        self.assertEqual(told[0][1], hub.door_untaken_line("auto", "web-1"))
         self.assertIn("[hub] The owner's Auto on web-1 is not in effect at the door", told[0][1])
-        self.assertIn("it still says Full access for that server. The door's own log says why", told[0][1])
+        self.assertIn("it still says Full access for that server, so a root script with no box still runs there with "
+                      "no yes of the owner's. The door's own log says why. Hold web-1 at rule-only with door_hold",
+                      told[0][1])
+        # The manager holds web-1 at rule-only, as the line asks. Until the owner's Mac's next door round brings the
+        # hold to the door, the door still says Full access, and the line comes again. Then the door says Auto for the
+        # hold alone, and the record stays, so that the end of the hold is no new first tell past the fresh hour.
+        self.assertIn("Keep the hold until the owner signs Auto again.", told[0][1])
+        hub.t_door_hold("manager", {"request_id": "untaken-hold", "host": "web-1", "hold": "rule-only",
+                                    "why": "The owner's Auto on web-1 is not in effect at the door"})
+        record = hub.told_record("door_untaken:web-1")
+        hub.kv_set("door_untaken:web-1", json.dumps(dict(record, seen=record["next"] - 1)))
+        hub.door_modes_untaken({"web-1": {"mode": "full", "at": first}}, t + 275)  # the hold is not at the door yet
+        again = [x for x in said("manager") if x[1].startswith("[hub] Again, as first told")]
+        self.assertEqual(len(again), 1)
+        self.assertIn("and still so now: The owner's Auto on web-1 is not in effect at the door", again[0][1])
+        seen = hub.told_record("door_untaken:web-1")["seen"]
+        hub.door_modes_untaken({"web-1": {"mode": "auto", "at": None}}, t + 285)   # the door says Auto for the hold
+        self.assertEqual(hub.told_record("door_untaken:web-1")["seen"], seen)       # kept, and nothing counts
+        hub.t_door_hold("manager", {"request_id": "untaken-hold-end", "host": "web-1", "hold": "none",
+                                    "why": "a test of its end"})
+        hub.door_modes_untaken({"web-1": {"mode": "full", "at": first}}, t + 3900)
+        self.assertEqual(hub.told_record("door_untaken:web-1")["seen"], seen + 1)
+        self.assertEqual(len([x for x in said("manager") if "is not in effect at the door" in x[1]]), 2)
         # the door says Auto: nothing more
         word(second, t + 325, "auto")
-        self.assertEqual((len(said("manager")), len(said("vps"))), (1, 2))
+        self.assertEqual((len(said("manager")), len(said("vps"))), (2, 2))
         # a newer Full access that the door honours with the statement before it is in effect: no word to the
         # manager, and the task of that very card hears of it one time, as the task whose call is still refused does
         kept(mode(int(t) - 5), t - 3)
         hub.DOOR["approvals_at"] = t + 330
         word(first, t + 385)
         word(first, t + 445)
-        self.assertEqual((len(said("manager")), len(said("vps"))), (1, 4))
+        self.assertEqual((len(said("manager")), len(said("vps"))), (2, 4))
         # a statement that is not fresh, or of a server that no agent holds at Fix, is no news: the door says the
         # same of a statement that it took and does not honour
         hub.kv_set("door_untaken:web-1", "")
         kept(dict(mode(int(t) - 1), mode="auto"), t - 2 * hub.DOOR_UNTAKEN_FRESH)
         word(first, t + 505)
         word(first, t + 565)
-        self.assertEqual(len(said("manager")), 1)
+        self.assertEqual(len(said("manager")), 2)
         kept(dict(mode(int(t) - 1), mode="auto"), t - 2)
         self.grant(agent="vps", server="web-1", level="read")
         word(first, t + 625)
         word(first, t + 685)
-        self.assertEqual(len(said("manager")), 1)
+        self.assertEqual(len(said("manager")), 2)
+
+    def test_an_answer_that_the_door_does_not_take_is_said_again_past_its_fresh_hour(self):
+        """The owner's Full access that the door does not keep was said once, in its first hour, and asked for a card
+        that only tells, which rules/manager.md refuses. The believable bugs: the count is judged inside
+        DOOR_UNTAKEN_FRESH, so the line never comes again (the door reads each minute, and an hour of reads is past
+        it); the line asks for no step, or wakes the manager; it comes again while no run waits for Full access, so it
+        asks for a card that cannot be raised, or its count does not go on once a run waits; it does not name the
+        task that waits or the card's fixed title and door_script, so that the first raise is refused; a plain card
+        that names the server, or the door's card of another server, holds it; the door's card of that server, which
+        the line asks for and which the hub takes, does not hold it (a card of the hub's own kind); the record stays
+        after the door keeps the owner's mode; a record of before is news again, or counts from the release."""
+        self.grant(agent="vps", server="web-1", level="fix")
+        task = hub.ins("INSERT INTO tasks(title,owner,state) VALUES('Read the checkout logs','vps','working')")
+        t = time.time()
+
+        def door_card(script):
+            card = run_card(script=script)
+            hub.q("UPDATE door_record SET task=? WHERE call=?", (f"T-{task}", card["door_call"]))
+            return int(hub.t_raise_needs_you("manager", card).split("N-")[1].split(".")[0])
+        answered = door_card("journalctl -u app\n")
+        statement = {"v": 1, "kind": "door-mode", "fleet": hub.fleet_id(), "host": "web-1", "mode": "full",
+                     "at": int(t) - 20}
+        hub.q("UPDATE needs SET approval=?, answer='answered', chosen=1, answered=? WHERE id=?",
+              (json.dumps({"statement": json.dumps(statement, sort_keys=True, separators=(",", ":")),
+                           "signature": "c2ln"}), t - 10, answered))
+        fetched = patch.dict(hub.DOOR, approvals_at=t - 5)        # the door read what the hub carries
+        fetched.start()
+        self.addCleanup(fetched.stop)
+        reads = iter(range(1, 10 ** 6))
+
+        def read(count, mode="auto"):
+            for _ in range(count):
+                hub.door_modes_said({"modes": {"web-1": {"mode": mode, "at": None}}}, t + 60 * next(reads))
+
+        def said():
+            return [(r["text"], json.loads(r["extra"] or "{}")) for r in hub.q(
+                "SELECT text, extra FROM events WHERE agent='manager' AND kind='say' AND (text LIKE '[hub] The "
+                "owner''s Full access on web-1%' OR text LIKE '[hub] Again, as first told%') ORDER BY id")]
+        read(2)
+        line = hub.door_untaken_line("full", "web-1")
+        self.assertEqual(said(), [(line, {})])                    # at the second read, loud
+        self.assertIn("raise the door's card for that run again, with the title \"Run one root script on web-1?\", "
+                      "its door_call, door_host \"web-1\" and door_script", line)
+        self.assertIn("The door's own log says why.", line)
+        self.assertNotIn("Needs-you item that", line)
+        read(3 * hub.DOOR_TOLD_START)                             # no run waits for it: nothing counts
+        self.assertEqual((len(said()), json.loads(hub.kv_get("door_untaken:web-1"))["seen"]), (1, 0))
+        script = "apt-get install --only-upgrade openssl\n"      # the door refuses a run of the task for want of it
+        n = (hub.q1("SELECT MAX(n) n FROM door_record")["n"] or 0) + 1
+        hub.q("INSERT INTO door_record(n,ts,caller,target,action,kind,outcome,why,call,task) VALUES(?,?,?,?,?,?,?,?,?,"
+              "?)", (n, t, "vps", "web-1", "run", "refused", "refused", f"run {door_targets.NO_BOX}, which no grant on "
+                     f"web-1 covers.", hub.door_call_hash("web-1", "run", [], script.encode()), f"T-{task}"))
+        hub.ins("INSERT INTO needs(title, why, todo, raised, by) VALUES('Renew TLS on web-1', 'w', 'd', ?, 'manager')",
+                (hub.now(),))                                   # a plain card that names web-1 holds nothing,
+        hub.ins("INSERT INTO needs(title, why, todo, raised, by, door_call, door_host) VALUES(?, 'w', 'd', ?, "
+                "'manager', ?, 'db-1')", ("Run one root script on db-1?", hub.now(), "cd" * 32))     # nor another's
+        read(hub.DOOR_TOLD_START - 1)
+        self.assertEqual(len(said()), 1)
+        read(1)                                                   # an hour of reads, past the fresh hour: it lasts
+        text, extra = said()[-1]
+        self.assertTrue(text.startswith("[hub] Again, as first told "), text)
+        self.assertIn("and still so now: The owner's Full access on web-1 is not in effect at the door", text)
+        self.assertIn(f"The door refused a root script of {hub.shown_role('vps')}'s task T-{task} there for want of "
+                      f"that yes: raise the door's card for that run again, with the title \"Run one root script on "
+                      f"web-1?\", its door_call, door_host \"web-1\" and door_script", text)
+        self.assertEqual(extra, hub.LATER_SAY)
+        card = door_card(script)                                  # the card that the line asks for: the hub takes it
+        record = json.loads(hub.kv_get("door_untaken:web-1"))
+        hub.kv_set("door_untaken:web-1", json.dumps(dict(record, seen=record["next"] - 1)))
+        read(3)
+        self.assertEqual(len(said()), 2)                          # the door's card of web-1 holds it
+        self.assertEqual(json.loads(hub.kv_get("door_untaken:web-1"))["held"], ["need", card])
+        read(1, "full")                                           # the door keeps it now: the record goes
+        self.assertIsNone(hub.kv_get("door_untaken:web-1"))
+        # a record of before this release holds the statement's time alone: its count starts at the line that told
+        # it, and it is no news again
+        old = t - 1800
+        hub.ins("INSERT INTO events(agent, kind, task, text, created, extra) VALUES('manager', 'say', NULL, ?, ?, "
+                "'{}')", ("[hub] The owner's Full access on web-1 is not in effect at the door: the words of before.",
+                          old))
+        hub.kv_set("door_untaken:web-1", str(statement["at"]))
+        before = len(said())
+        read(1)
+        self.assertEqual((len(said()), json.loads(hub.kv_get("door_untaken:web-1"))["first"]), (before, old))
 
     def test_full_access_reaches_each_task_that_waits_for_it_and_no_other(self):
         """door_full_waiting: the tasks that hear of Full access on a server beside the task of the card (20 November

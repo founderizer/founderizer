@@ -50,7 +50,7 @@ class HelperSession(unittest.TestCase):
         self.helper = fleet.Helper("studio", WORKER)
         self.said = []
         self.helper.say = self.said.append
-        self.helper.sync_checkout = lambda: None        # no pull of the checkout in a test
+        self.helper.sync_checkout = lambda *_: None        # no pull of the checkout in a test
 
     def task(self, name):
         """Start one task window with a stand-in command, as the helper's task event does."""
@@ -795,21 +795,26 @@ class WindowStartCommand(unittest.TestCase):
     replaces the shell; what reads a start command back (launch_words) still finds that program."""
 
     def test_each_shape_of_start_command_goes_into_the_checkout_and_keeps_its_exec(self):
-        with patch.object(fleet, "KIT", "/Users/dana/fleet-ivy"):
+        cache = "export PYTHONPYCACHEPREFIX=/Users/dana/.fleet/follow/pycache"       # never the checkout's own
+        with patch.object(fleet, "KIT", "/Users/dana/fleet-ivy"), \
+                patch.object(fleet, "PYCACHE", "/Users/dana/.fleet/follow/pycache"):
             plain = fleet.in_checkout("env FLEET_TASK= claude --resume x")
             credential = fleet.in_checkout(". /h/.fleet/sessions/a.env && rm -f /h/.fleet/sessions/a.env && exec env A=1 codex")
             own = fleet.in_checkout("cd /Users/dana/fleet-ivy/people && exec env claude")
             login = fleet.in_checkout("exec claude /login")
-        self.assertEqual(plain, "cd /Users/dana/fleet-ivy && exec env FLEET_TASK= claude --resume x")
-        self.assertTrue(credential.startswith("cd /Users/dana/fleet-ivy && . /h/.fleet/sessions/a.env && rm -f"))
-        self.assertTrue(own.startswith("cd /Users/dana/fleet-ivy && cd /Users/dana/fleet-ivy/people && exec env"))
-        self.assertEqual(login, "cd /Users/dana/fleet-ivy && exec claude /login")
+        self.assertEqual(plain, f"cd /Users/dana/fleet-ivy && {cache} && exec env FLEET_TASK= claude --resume x")
+        self.assertTrue(credential.startswith(f"cd /Users/dana/fleet-ivy && {cache} && . /h/.fleet/sessions/a.env && "
+                                              f"rm -f"))
+        self.assertTrue(own.startswith(f"cd /Users/dana/fleet-ivy && {cache} && cd /Users/dana/fleet-ivy/people && "
+                                       f"exec env"))
+        self.assertEqual(login, f"cd /Users/dana/fleet-ivy && {cache} && exec claude /login")
         self.assertEqual(fleet.launch_words(plain)[:2], ["claude", "--resume"])
         self.assertEqual(fleet.launch_words(credential), ["codex"])
         self.assertEqual(fleet.launch_words(login), ["claude", "/login"])
-        with patch.object(fleet, "KIT", "/Users/dana/my checkout"):
+        with patch.object(fleet, "KIT", "/Users/dana/my checkout"), \
+                patch.object(fleet, "PYCACHE", "/Users/dana/.fleet/follow/pycache"):
             spaced = fleet.in_checkout("env claude")
-        self.assertEqual(spaced, "cd '/Users/dana/my checkout' && exec env claude")
+        self.assertEqual(spaced, f"cd '/Users/dana/my checkout' && {cache} && exec env claude")
         self.assertEqual(fleet.launch_words(spaced), ["claude"])
         self.assertEqual(fleet.launch_words(shlex.quote(spaced)), ["claude"])     # as tmux shows a quoted command
 

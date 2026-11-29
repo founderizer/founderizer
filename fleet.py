@@ -66,6 +66,23 @@ import uuid
 import zipfile
 from http.client import HTTPException       # only the name: `http` is this module's own call to the hub
 
+# The one folder of the compiled files of the helper and of each program that it starts (lifecycle.PYCACHE_DIR in
+# lifecycle.FOLLOW_DIR), never a __pycache__ of the checkout: a session of this user could put a compiled file there
+# that names the time and size of a source that a follow keeps, and it would run in place of that source. Each follow
+# empties it (lifecycle.follow_folder). Set before the first module of the checkout loads, in the helper's process and
+# its environment, which its programs take; each window's command sets it too (in_checkout), whatever its tmux server
+# started with, so the hooks of its session have it.
+PYCACHE = os.path.join(os.path.expanduser("~"), ".fleet", "follow", "pycache")
+if __name__ == "__main__":
+    sys.pycache_prefix = os.environ["PYTHONPYCACHEPREFIX"] = PYCACHE
+
+
+def isolated_python():
+    """The words after Python's own path for a program of the checkout that the helper starts with no variable of
+    Python's (-E: none of the session's, so also no PYTHONPYCACHEPREFIX) and no site folder of the user (-s): its
+    compiled files under PYCACHE all the same (-X pycache_prefix, which -E keeps), never the checkout's __pycache__."""
+    return ["-E", "-s", "-X", f"pycache_prefix={PYCACHE}"]
+
 from threads import (CLAUDE_TASK_TOOLS, MARKER, MAX_LINE, THREAD_ID, CodexFiles, Tailer, Translator, complete_rows,
                      manager_transcript, text_of, when as row_when)
 from usage import Collector, local_model, timestamp
@@ -372,15 +389,26 @@ def ensure_session(session):
     return True
 
 
+def checkout_words(words):
+    """The words of a window's start command after what in_checkout puts first: "cd DIR &&", and the folder of its
+    compiled files ("export PYTHONPYCACHEPREFIX=... &&")."""
+    if words[:1] == ["cd"] and words[2:3] == ["&&"]:
+        words = words[3:]
+        if words[:1] == ["export"] and words[1:2] and words[1].startswith("PYTHONPYCACHEPREFIX=") and \
+                words[2:3] == ["&&"]:
+            words = words[3:]
+    return words
+
+
 def launch_words(start):
     """The program and its arguments in a window's start command: without tmux's quotes, the folder it goes into first
-    ("cd DIR && ", in_checkout), the credential prefix (owner API 1.12: ". FILE && rm -f FILE && exec "), env and its
-    NAME=value words."""
+    and the folder of its compiled files ("cd DIR && export PYTHONPYCACHEPREFIX=... && ", in_checkout), the
+    credential prefix (owner API 1.12: ". FILE && rm -f FILE && exec "), env and its NAME=value words."""
     words = shlex.split(start)
     if len(words) == 1:
         words = shlex.split(words[0])       # tmux shows a command given as one string inside quotes
     if words[:1] == ["cd"] and words[2:3] == ["&&"]:
-        words = words[3:]                   # the checkout that the window goes into first (in_checkout)
+        words = checkout_words(words)       # the checkout that the window goes into first (in_checkout)
         if words[:1] == ["exec"]:
             words = words[1:]
     if words[:1] == ["."] and words[2:5] == ["&&", "rm", "-f"] and words[6:8] == ["&&", "exec"]:
@@ -583,8 +611,7 @@ def holds_credential(start):
         program = launch_words(start)
     except ValueError:
         return False
-    if words[:1] == ["cd"] and words[2:3] == ["&&"]:
-        words = words[3:]                   # the checkout that the window goes into first (in_checkout)
+    words = checkout_words(words)           # the checkout that the window goes into first (in_checkout)
     for flag, value in zip(program, program[1:]):
         if flag == "--mcp-config":
             if os.path.dirname(value) != SESSIONS:
@@ -906,9 +933,11 @@ def in_checkout(command):
     the agent's first owner chat never began. A cd in the command does not depend on the server.
 
     The program still replaces the shell, as tmux's own start of one command does: every start command of this helper
-    is one program, behind its credential prefix (". FILE && rm -f FILE && exec "), a cd of its own, or an exec."""
+    is one program, behind its credential prefix (". FILE && rm -f FILE && exec "), a cd of its own, or an exec.
+    Each Python of the window, its session's hooks included, compiles under PYCACHE and never reads the checkout's
+    __pycache__ (design P3, Door's read)."""
     head = "" if command.startswith((". ", "cd ", "exec ")) else "exec "
-    return f"cd {shlex.quote(KIT)} && {head}{command}"
+    return f"cd {shlex.quote(KIT)} && export PYTHONPYCACHEPREFIX={shlex.quote(PYCACHE)} && {head}{command}"
 
 
 def start_window(session, name, command, options=None):
@@ -6613,14 +6642,21 @@ class Helper:
         self.say(f"the tmux session {self.session} was gone; the helper made it again")
         return True
 
-    def sync_checkout(self):
+    def sync_checkout(self, config_head=None):
         """Before a task session starts, the helper brings this folder onto the configuration ref and up to date with
         it (fast-forward only), so that the agent reads the current RULES.md, its profile, the owner's knowledge and
         team.json without pulling, and a read-only task changes no file itself. A release that does not start on this
         machine as a helper is not taken (lifecycle.take, `starts`), and the session starts on the tree the machine
-        has. A failure is only logged."""
+        has. A failure is only logged here: a start whose task event named the hub's commit and whose follow failed
+        waits for the hub's word in the design's P4, which reads the same failure.
+        config_head: the hub's own commit that the task event names (lifecycle.CONFIG_HEAD). With it, the folder is set
+        to exactly that commit, from the helper's own repository and the hub's own address (HUB), never the folder's
+        origin, and each path that a session changed is logged (lifecycle.follow_hub_commit); without it, the tip.
+        Every window of this agent runs in this one folder, so the follow also sets back what a session that still
+        runs here changed outside outputs/ (lifecycle.follow_hub_commit says it)."""
         problem = follow_config_ref(KIT, floor=os.path.join(HOME, FLOOR_FILE),     # DevOps plan 0.1: may_take
-                                    starts="helper")
+                                    starts="helper", head=config_head, code=lifecycle.code_addresses(HUB),
+                                    tell=lambda line: self.say("checkout: " + line))
         if problem:
             self.say("checkout not brought up to date before the task: " + problem)
 
@@ -7019,11 +7055,11 @@ class Helper:
             self.manager_problem = (text, time.monotonic())
             self.say(text)
 
-    def start(self, name, command, attempt=0, generation="", session="", needs=None):
+    def start(self, name, command, attempt=0, generation="", session="", needs=None, config_head=None):
         lifecycle = getattr(self, "lifecycle", None)
         with lifecycle.session_start() if lifecycle else contextlib.nullcontext():     # never during a Fleet update
             if needs:
-                self.sync_checkout()            # task windows only; never while a Fleet update runs
+                self.sync_checkout(config_head)     # task windows only; never while a Fleet update runs
             if callable(command):               # a task's command reads team.json of the checkout (integration_env)
                 command = command()
             # The first signal waits until the session can take it (first_line_due): a runtime's first screen can be
@@ -7764,7 +7800,8 @@ class Helper:
                         if browser and self.__dict__.get("browser_kept") != task:
                             self.browser_close()
                         raise
-                self.start(task, command, extra.get("attempt",1), extra.get("generation",""), session, needs=needs)
+                self.start(task, command, extra.get("attempt",1), extra.get("generation",""), session, needs=needs,
+                           config_head=extra.get(lifecycle.CONFIG_HEAD))     # the hub's own commit (design P3)
                 self.say(f"{task}: session started, attempt {extra.get('attempt',1)}")
                 # plan C6: the ack says only "started once"; the event stays pending until the session reads it
                 try:
@@ -10893,7 +10930,7 @@ def program_start(tool):
     else:
         program = [exe(tool["command"]) or tool["command"]]
         path = os.environ.get("PATH") or PROGRAM_PATH
-    return sys.executable, ["-E", "-s", os.path.join(KIT, "lifecycle.py"), "mcp-start"] + \
+    return sys.executable, [*isolated_python(), os.path.join(KIT, "lifecycle.py"), "mcp-start"] + \
         [f"--keep={k}" for k in keep] + [f"--path={path}", "--folder=" + os.path.join(programs_dir(), "run"), "--"] + \
         program + list(tool.get("args") or [])
 
@@ -11549,7 +11586,7 @@ def screen_shown(run):
 
 
 # what desktop.Publisher runs for a Linux agent's live view: this file's screen-capture, as the browser unit runs it
-LINUX_CAPTURE = [sys.executable, "-E", "-s", os.path.join(KIT, "fleet.py"), "screen-capture"]
+LINUX_CAPTURE = [sys.executable, *isolated_python(), os.path.join(KIT, "fleet.py"), "screen-capture"]
 FFMPEG = "/usr/bin/ffmpeg"      # the package's program (S1b installs ffmpeg), by its path, never by PATH
 CAPTURE_SECONDS = 1.0           # between two frames of the live view, as the Mac's capture program (FleetWorker.swift)
 X_SOCKETS = "/tmp/.X11-unix"    # where an X server of this machine listens: the socket file X<display>

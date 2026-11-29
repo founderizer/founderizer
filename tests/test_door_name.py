@@ -2,8 +2,9 @@
 and the seals of its grants under that name (`hub.DOOR_PIN`), and each server's pin and grants by the server's name,
 so a server with that name would take the door's pin. The join refuses the name with its code, a rename in Tailscale
 to it waits for ever, and a fleet that has such a server from before starts, gives its vault nothing from the central
-vault, and tells the fleet manager once. Against a local hub, as test_machine_names."""
+vault, and tells the fleet manager, again while nobody acts on it. Against a local hub, as test_machine_names."""
 import copy
+import json
 import unittest
 from unittest.mock import patch
 
@@ -58,15 +59,57 @@ class DoorName(Names):
         found = hub.deposit_machines({"agents": agents})
         self.assertEqual(found["door"], {"machine": "door", "agents": ["scout"], "carrier": None, "recipient": None,
                                          "missing": ["machine_name_kept"]})
-        # the fleet manager hears once, across sweeps and restarts, what the owner must do
-        with patch.dict(hub.TEAM["addresses"], {"door": "100.80.1.9"}):
-            for _ in range(3):
+        # The fleet manager hears what the owner must do once, across sweeps and restarts, and again, quiet, while
+        # that server stays and no card of the manager's names "the server named door". The believable bugs: the
+        # mark is never cleared, so a dropped line leaves that vault with nothing for good; a card about the door
+        # that does not name it holds the line ("door" alone is in every card about the door); the card that the
+        # line asks for is refused, or does not hold it; the record stays after the server leaves; a record of
+        # before is news again, or counts from the release.
+        def reads(count):
+            for _ in range(count):
                 with hub.LOCK:
                     hub.follow_tailnet_names(tailnet_status(self.tailnet), hub.now())
                 hub.MACHINE_NAMES.update(waits={}, names={})
-        told = [t for t in self.said() if t.startswith("[hub] The server door has the name")]
-        self.assertEqual(len(told), 1, self.said())
-        self.assertIn("It must leave Fleet and join again under another name", told[0])
+
+        def again():
+            return [(r["text"], json.loads(r["extra"])) for r in hub.q(
+                "SELECT text, extra FROM events WHERE agent='manager' AND text LIKE '[hub] Again, as first told%' "
+                "ORDER BY id")]
+        with patch.dict(hub.TEAM["addresses"], {"door": "100.80.1.9"}):
+            reads(3)
+            told = [t for t in self.said() if t.startswith("[hub] The server named door has the name")]
+            self.assertEqual(len(told), 1, self.said())
+            self.assertIn("It must leave Fleet and join again under another name", told[0])
+            self.assertTrue(told[0].endswith('Name "the server named door" in the card, so that the hub sees it.'))
+            hub.ins("INSERT INTO needs(title, why, todo, raised, by) VALUES(?, 'w', 'd', ?, 'manager')",
+                    ("Move the agents off door", hub.now()))
+            reads(hub.DOOR_NAME_START - 3)
+            self.assertEqual(again(), [])
+            reads(1)                            # about an hour of reads; a card that names door alone holds nothing
+            (line, extra), = again()
+            self.assertIn("still so now: The server named door has the name under which", line)
+            self.assertEqual(extra, hub.LATER_SAY)
+            raised = hub.t_raise_needs_you("manager", {
+                "title": "Remove the server named door", "reason": "person", "details": line,
+                "why": "Its vault gets nothing from the central vault while it keeps that name.",
+                "what_to_do": "In Founderizer, open Servers and remove door. Then rename it in Tailscale.",
+                "options": ["Done", "Not now"]})
+            card = int(raised.split("N-")[1].split(".")[0])
+            record = json.loads(hub.kv_get("door_name_told"))
+            hub.kv_set("door_name_told", json.dumps(dict(record, seen=record["next"] - 1)))
+            reads(2)
+            self.assertEqual((len(again()), json.loads(hub.kv_get("door_name_told"))["held"]), (1, ["need", card]))
+        reads(1)
+        self.assertIsNone(hub.kv_get("door_name_told"))                 # it left: a later one is news again
+        # a record of before this release holds "1": its count starts at the line that told it, with no new tell
+        old = hub.now() - 3 * 86400
+        hub.ins("INSERT INTO events(agent, kind, task, text, created, extra) VALUES('manager', 'say', NULL, ?, ?, "
+                "'{}')", ("[hub] The server door has the name under which the central vault keeps its pin.", old))
+        hub.kv_set("door_name_told", "1")
+        loud = len(self.said())
+        with patch.dict(hub.TEAM["addresses"], {"door": "100.80.1.9"}):
+            reads(1)
+        self.assertEqual((len(self.said()), json.loads(hub.kv_get("door_name_told"))["first"]), (loud, old))
 
 
 if __name__ == "__main__":

@@ -174,7 +174,7 @@ class SessionEnv(Checkout):
 
     def test_the_task_and_chat_starts_of_the_helper_use_the_hook(self):
         helper = fleet.Helper("alpha", CLAUDE)
-        helper.sync_checkout, helper.say = (lambda: None), (lambda text: None)
+        helper.sync_checkout, helper.say = (lambda *_: None), (lambda text: None)
         started = []
         with patch.object(fleet, "tmux", lambda *a, **k: subprocess.CompletedProcess(a, 0, "", "")), \
                 patch.object(fleet, "start_window", lambda session, name, command, options=None: started.append(command)), \

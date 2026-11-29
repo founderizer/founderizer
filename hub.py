@@ -24893,8 +24893,8 @@ TOLD_MOST = 2016        # the gap stops growing at about 7 days of a Mac's readi
                         # NEED_LOOK_MOST stops the looks at a card: then the line comes weekly
 TOLD_FOLLOW = 20        # the cards of one chain of replaces that one reading follows
 # The columns of the hub's own kinds of card: the words of such a card hold no line, unless the sweep names that column
-# as its key (told_acted sign_in). A sign-in card is one of them: the card of an agent's own runtime names its Mac too,
-# and closes at that sign-in while ChatGPT there stays signed out.
+# as its key (told_acted sign_in or kind). A sign-in card is one of them: the card of an agent's own runtime names its
+# Mac too, and closes at that sign-in while ChatGPT there stays signed out.
 TOLD_HUB_KINDS = ("door_call", "door_host", "github_app", "github_key", "add_device", "key_swap_server", "give_agent",
                   "team_plan", "kind", "sign_in_agent")
 TOLD_ACTS = ("need", "task", "case", "owner")
@@ -24997,7 +24997,7 @@ def told_held(held, t0):
     return None, (r["ended"] if r and r["ended"] else t0), held
 
 
-def told_acted(names, since, cards=True, tasks=False, owner=False, sign_in=None):
+def told_acted(names, since, cards=True, tasks=False, owner=False, sign_in=None, kind=None):
     """What the manager did of a line said again, by the kinds that the sweep's own line asks for, read only at a
     crossing of its count (told_again): {"held": act} for an open act; else {"at": time, "from": act} for the act that
     ended last after `since`, strictly, so that the act that set `since` never starts the count again; else None.
@@ -25008,17 +25008,23 @@ def told_acted(names, since, cards=True, tasks=False, owner=False, sign_in=None)
     cards: a card of the manager's that names the subject in its title, why, what_to_do or details, and never one of
     the hub's own kinds (TOLD_HUB_KINDS). An open one holds whenever it was raised, also before the tell.
     sign_in: (server, runtime): the hub's own sign-in card of that runtime with that server holds too.
+    kind: (column, value): the hub's own card of that kind (a column of TOLD_HUB_KINDS) whose column holds that value,
+    in any case (a GitHub login is one in any case), holds too, as a sign-in card does: github_app_asks names
+    ("github_app", account), and door_modes_untaken ("door_host", server).
     tasks: a task that the manager gave whose title or details name the subject, or a case whose title does, created
     since `since`: an old, long task that names a server must not hold the line of that server.
     owner: a message of the manager's to the owner (message_owner: owner_reports with no in_reply_to) that names the
     subject, a closed act. Only for words whose card the hub refuses: rules/manager.md says "Never send the owner a
     decision as a message in place of a card". read_rows only."""
+    if kind and kind[0] not in TOLD_HUB_KINDS:
+        raise ValueError(f"told_acted kind names a column of the hub's own kinds of card, not {kind[0]}")
     mgr, held, ended = manager_name(), None, []
-    if cards or sign_in:
+    if cards or sign_in or kind:
         for r in read_rows(f"SELECT id, title, why, todo, details, sign_in_server, sign_in_runtime, "
                            f"{', '.join(TOLD_HUB_KINDS)} FROM needs WHERE by=? AND conversation IS NULL AND "
                            f"(answer IS NULL OR answered>?) ORDER BY id", (mgr, since)):
             if not (sign_in and (r["sign_in_server"], r["sign_in_runtime"]) == tuple(sign_in) or
+                    kind and r[kind[0]] is not None and str(r[kind[0]]).casefold() == str(kind[1]).casefold() or
                     cards and not any(r[c] for c in TOLD_HUB_KINDS) and
                     any(card_names(r[c] or "", names) for c in ("title", "why", "todo", "details"))):
                 continue
@@ -25028,17 +25034,17 @@ def told_acted(names, since, cards=True, tasks=False, owner=False, sign_in=None)
             elif end > since:
                 ended.append((end, act))
     if tasks:
-        for kind, rows in (("task", read_rows("SELECT id, title, details AS more, state, delivered AS ended FROM tasks "
+        for what, rows in (("task", read_rows("SELECT id, title, details AS more, state, delivered AS ended FROM tasks "
                                               "WHERE requester=? AND created>=? ORDER BY id", (mgr, since))),
                            ("case", read_rows("SELECT id, title, '' AS more, state, closed AS ended FROM duty_cases "
                                               "WHERE opened>=? ORDER BY id", (since,)))):
             for r in rows:
                 if not any(card_names(r[c] or "", names) for c in ("title", "more")):
                     continue
-                if (r["state"] not in TERMINAL) if kind == "task" else (r["state"] == "open"):
-                    held = held or [kind, r["id"]]
+                if (r["state"] not in TERMINAL) if what == "task" else (r["state"] == "open"):
+                    held = held or [what, r["id"]]
                 elif (r["ended"] or 0) > since:
-                    ended.append((r["ended"], [kind, r["id"]]))
+                    ended.append((r["ended"], [what, r["id"]]))
     if owner:
         for m in read_rows("SELECT id, text, created FROM owner_reports WHERE agent=? AND in_reply_to IS NULL AND "
                            "created>? ORDER BY created DESC", (mgr, since)):
@@ -30725,7 +30731,7 @@ def chat_missed_words(missed):
 def bridge_file_key(account, msg_id, n):
     """The request_id of file n of a chat app's message (POST /bridge/files): the same upload again is the same row,
     and the route that stores the message takes its files by this key (bridge_file_rows), never by an id from the
-    bridge, because an attachments id comes back after a delete."""
+    bridge: until 29 November 2026 an attachments id came back after a delete (ID_FLOOR_TABLES)."""
     return f"bridge:{account}:{hashlib.sha256(str(msg_id).encode()).hexdigest()[:32]}:{n}"
 
 
@@ -34534,7 +34540,13 @@ ID_FLOOR_TABLES = ("conversations", "conversation_messages", "needs", "tasks", "
                    "standing",
                    # a removed person's number stays in the records that a removal keeps (a standing item's author, who
                    # answered a Needs-you item), so the next person must not get it and be read as that author
-                   "people")
+                   "people",
+                   # an upload that no message took goes after an hour (attachment_sweep): with its number given again,
+                   # a late Send in agent A's chat that named it carried the owner's next file, staged in agent B's
+                   # chat, to A (29 November 2026). The sweep raises the floor before its delete (id_floor_rows), and
+                   # a person's removal raises the floor of each of these tables before its deletes (its own loop in
+                   # person_remove). A number that an older hub set free comes from the log (settle_attachment_numbers)
+                   "attachments")
 TASK_FOLDER = re.compile(r"outputs/T-([0-9]+)")
 
 
@@ -34546,6 +34558,15 @@ def unused_id(table):
     floor = DB.execute("SELECT v FROM kv WHERE k=?", (f"row_floor:{table}",)).fetchone()
     top = DB.execute(f"SELECT MAX(id) FROM {table}").fetchone()[0] or 0
     return max(top, int(floor[0]) if floor and str(floor[0]).isdigit() else 0) + 1
+
+
+def id_floor_rows(table):
+    """Inside the caller's write, before a delete from `table`, one of ID_FLOOR_TABLES: its floor (kv
+    row_floor:<table>) up to the highest id that it gave out, so that unused_id never gives the id of a deleted row
+    again. A floor never goes down."""
+    in_transaction("id_floor_rows")
+    DB.execute("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+               (f"row_floor:{table}", str(unused_id(table) - 1)))
 
 
 def settle_people_names():
@@ -34586,6 +34607,66 @@ def settle_task_numbers():
         if top >= unused_id("tasks"):
             DB.execute("INSERT INTO kv(k,v) VALUES('row_floor:tasks',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
                        (str(top),))
+
+
+ATTACH_LOG_READ = "attachment_log_read"     # kv: the last log id that settle_attachment_numbers read
+
+
+def attachment_log_lines():
+    """The log line of each insert into attachments, whole, as its writer writes it: (the agent of the line, or None
+    for any agent; the start that the read of the log finds it by; the line, with the upload's number as its group).
+    POST /ui/attachments (a client label of 1 to 128 characters), POST /bridge/files and POST
+    /attachment/file/<token>. The forms have not changed since each route came. A function, because CHAT_FILE_KINDS
+    comes later in this file."""
+    mime, size = MIME_TOKEN.pattern, "[0-9]+"
+    kinds = "|".join(re.escape(kind) for kind in sorted(set(CHAT_FILE_KINDS.values())))
+    return (("owner", "attachment A-", re.compile(rf"attachment A-([0-9]+) {mime} {size} bytes from .{{1,128}}")),
+            ("hub", "chat file A-",
+             re.compile(rf"chat file A-([0-9]+) {mime} {size} bytes from {CHAT_ACCOUNT.pattern}")),
+            (None, "attach_file A-", re.compile(rf"attach_file A-([0-9]+): a (?:{kinds}) of {size} bytes")))
+
+
+def settle_attachment_numbers():
+    """At the start, before the hub answers: the floor of the uploads' numbers (kv row_floor:attachments) goes up to
+    the highest number that the hub's log says an upload got, and never down.
+
+    Until 29 November 2026 a delete of the newest upload (the sweep, a person's removal) set its number free, and the
+    next upload got it. Such a number has no floor to stop it, so it would come back once after this release. The
+    log keeps the number of each upload in the line of its insert (attachment_log_lines). Only a whole line of a
+    writer's form counts, never the start of a line: an agent's tool call logs its name first ("<name> refused:
+    ..."), and a name such as "attach_file A-<n>: ..." would set the floor where it likes. A number counts only when
+    it is at most the id of its own line: each upload writes its line after its row, and the hub deletes no line of
+    its log, so a real number is never above it. And a floor stays below SQLite's highest id, so that the next
+    insert still has an id. Each pass reads only the log after the last id that the pass before it read (kv
+    ATTACH_LOG_READ): the first start reads the whole log once, and a later start reads only the new lines, also
+    those of an older release after a rollback. An error is logged, and the start goes on."""
+    try:
+        last = int(kv_get(ATTACH_LOG_READ) or 0)
+        top = read_rows("SELECT MAX(id) m FROM log")[0]["m"] or 0
+        if top <= last:
+            return
+        lines = attachment_log_lines()
+        forms = " OR ".join("(what GLOB ?" + (" AND agent=?)" if agent else ")") for agent, _, _ in lines)
+        args = [a for agent, head, _ in lines for a in (head + "[0-9]*", agent) if a]
+        given = 0
+        for r in read_rows(f"SELECT id, agent, what FROM log WHERE id>? AND id<=? AND ({forms})", (last, top, *args)):
+            for agent, _, line in lines:
+                found = line.fullmatch(r["what"]) if agent in (None, r["agent"]) else None
+                if found and int(found[1]) <= min(r["id"], 2 ** 63 - 2):
+                    given = max(given, int(found[1]))
+        with area("quiet"), transaction():
+            if given >= unused_id("attachments"):
+                DB.execute("INSERT INTO kv(k,v) VALUES('row_floor:attachments',?) ON CONFLICT(k) DO UPDATE SET "
+                           "v=excluded.v", (str(given),))
+                log_row("hub", f"the uploads' numbers start above A-{given}, the highest in the log: a number that "
+                               f"an older hub set free is never given again")
+            DB.execute("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                       (ATTACH_LOG_READ, str(top)))
+    except Exception as e:      # a start step never stops the start (main): the hub starts, and says why
+        print_fault()
+        with contextlib.suppress(sqlite3.Error):
+            log("hub", f"the uploads' numbers were not checked against the log at this start, and the next start "
+                       f"tries again: {type(e).__name__}: {e}")
 
 
 def conversation_of(person, agent, m, account, t0):
@@ -36176,7 +36257,8 @@ def person_remove(pid, t0):
         removed_ids_rows(pid, rows, sends, t0)      # while their conversations, messages and handles are there
         for cid in convs:
             # the files of their own messages (CHAT-APPS.md 8.1), while those messages are there to name them: the
-            # sweep then removes the bytes that no row names. A copy that the owner kept as knowledge is his.
+            # sweep then removes the bytes that no row names. A copy that the owner kept as knowledge is his. Their
+            # numbers are never given again: the floors of ID_FLOOR_TABLES went up above, attachments among them.
             DB.execute("DELETE FROM attachments WHERE cm IN (SELECT id FROM conversation_messages WHERE "
                        "conversation=? AND who='person')", (cid,))
             DB.execute("DELETE FROM message_labels WHERE cm IN (SELECT id FROM conversation_messages WHERE "
@@ -42208,17 +42290,20 @@ def sealed_read(path, name):
     return data, None, "sealed"
 
 
-def sealed_write(path, name, data, strict=False):
+def sealed_write(path, name, data, folder_sync=True):
     """A part's file `path` written sealed (sealed_envelope), whole, mode 600, in its folder: the JSON object `data`
     under the name `name`. A GoogleKeyError when no key can be used, and an OSError when the disk refuses: the file
-    stays as it was. strict: the folder's sync after the rename is part of the write (its OSError too), as a move of
-    the key needs it before the old key goes (sealed_parts_moved)."""
+    stays as it was. The file is synced before its rename (sealed_file_put), and then its folder; a folder that cannot
+    be synced loses only the rename's order at a power cut, so its fault is no fault of the write. folder_sync=False:
+    the folder's sync is the caller's (google_folder_sync), one time after the last file of its op, as a Teams part's
+    store of small files writes several files in one op (the join wire, build design (a), section 8, the key file's
+    rules 4 and 6), and as sealed_parts_moved syncs each folder, strictly, before an old key may go; until that sync a
+    power cut can lose the rename."""
     envelope, _held = sealed_envelope(name, json.dumps(data, sort_keys=True).encode(), name)
     sealed_file_put(path, (json.dumps(envelope) + "\n").encode(), SEALED_PREFIX)
     # GOOGLE_OPENED["key"] stays as it was: only a write of the Google file itself changes it (google_store), so that a
     # move that stops in its middle leaves the key that the files not moved yet need
-    if strict:
-        google_folder_sync(os.path.dirname(path))
+    if not folder_sync:
         return
     with contextlib.suppress(OSError):  # the rename is done: a folder not synced loses only its order at a power cut
         google_folder_sync(os.path.dirname(path))
@@ -42285,9 +42370,15 @@ def sealed_parts_moved(target):
     file whose header names another key than `target` ((holder, key id): the key that seals the hub's files from now
     on) is sealed again with that key. Each such file is read first, while its own key still opens it (google_key_of:
     the key that the hub used last, or the key file), and only then written, so that the first write does not take
-    the key that the others need. None when each one is done (a file that its key does not open is lost already, and
-    is passed over); else the reason why a file could not be listed, read, opened or written, and the caller keeps
-    each key that it would let go."""
+    the key that the others need. Each file is synced as it is written, and each part's folder one time after its last
+    file, with one line in the hub's log with the count of its files (a part's store of small files has about 1,300 at
+    its bounds: the join wire, build design (a), section 8, the key file's rule 4). At those bounds a move still syncs
+    each file: about 1,300 syncs, some 12 to 20 seconds under LOCK by piece a3's figures, until a3 measures it. Before
+    it says done, it syncs each other part's folder that holds a sealed file too: a pass after one whose folder's sync
+    failed finds each file on the key of now, moves nothing, and would else let the old key go while those renames are
+    not on the disk. None when each one is done (a file that its key does not open is lost already, and is passed
+    over); else the reason why a file could not be listed, read, opened or written, or a folder synced, and the caller
+    keeps each key that it would let go."""
     found, reason = sealed_part_files()
     if reason:
         return reason
@@ -42301,12 +42392,26 @@ def sealed_parts_moved(target):
         if problem:
             return f"could not open {name} of a Teams part: {problem}"
         moving.append((path, name, data))
+    folders = {}
     for path, name, data in moving:
-        try:
-            sealed_write(path, name, data, strict=True)
+        folders.setdefault(os.path.dirname(path), []).append((path, name, data))
+    holder = "central vault" if target[0] == "vault" else "hub"
+    for folder, files in folders.items():
+        for path, name, data in files:
+            try:
+                sealed_write(path, name, data, folder_sync=False)
+            except OSError as e:
+                return f"could not seal {name} of a Teams part with the hub's key of now: {e.strerror or e}"
+        try:        # strict: the old key goes only once each rename of the folder is on the disk
+            google_folder_sync(folder)
         except OSError as e:
-            return f"could not seal {name} of a Teams part with the hub's key of now: {e.strerror or e}"
-        log("hub", f"sealed {name} of a Teams part with the {'central vault' if target[0] == 'vault' else 'hub'}'s key")
+            return f"could not sync the folder of the Teams part {os.path.basename(folder)}: {e.strerror or e}"
+        log("hub", f"sealed {len(files)} file(s) of the Teams part {os.path.basename(folder)} with the {holder}'s key")
+    for folder in sorted({os.path.dirname(path) for path, _name, _header in found} - set(folders)):
+        try:        # a folder whose sync failed in an earlier pass: its renames on the disk before the old key goes
+            google_folder_sync(folder)
+        except OSError as e:
+            return f"could not sync the folder of the Teams part {os.path.basename(folder)}: {e.strerror or e}"
     return None
 
 
@@ -44161,8 +44266,11 @@ def attachment_sweep(t0):
     if going:
         # an item one of whose pictures goes has no pictures any more (need_view gives all or none), and this write
         # moves the mark of its block of older rows, so that no app keeps tiles that never load (owner API 1.285)
-        q(f"UPDATE needs SET pictures=NULL WHERE pictures IS NOT NULL AND id IN (SELECT a.need {ATTACH_GOING})", old)
-        q(f"DELETE FROM attachments WHERE id IN (SELECT a.id {ATTACH_GOING})", old)
+        with transaction():
+            DB.execute(f"UPDATE needs SET pictures=NULL WHERE pictures IS NOT NULL AND id IN "
+                       f"(SELECT a.need {ATTACH_GOING})", old)
+            id_floor_rows("attachments")        # the number of a file that goes is never given again
+            DB.execute(f"DELETE FROM attachments WHERE id IN (SELECT a.id {ATTACH_GOING})", old)
     named = {attachment_disk_name(r["sha256"], r["mime"]) for r in q("SELECT sha256, mime FROM attachments")}
     theirs = {attachment_disk_name(r["sha256"], r["mime"]) for r in going}
     folder = CFG.get("attachment_dir") or ATTACH_DIR        # never attachment_dir(): a sweep makes no folder
@@ -72874,18 +72982,42 @@ def tailnet_rename_wait(machine, new, t0):
     return None
 
 
-def door_name_told():
-    """Inside LOCK: a server of team.json named `door` (DOOR_PIN), from before the join refused that name (C49): the
-    fleet manager hears once, across restarts, what the owner must do. Its vault gets nothing from the central vault
-    meanwhile (deposit_machines), so the door's pin and grants stay the door's."""
-    if not manager_name() or kv_get("door_name_told"):
+# The line of a server named `door` comes again on a count of the reads of Tailscale's names (follow_tailnet_names),
+# one each MACHINE_NAMES_EVERY: the first line again after about an hour of them, and a gap that stops growing at
+# about 7 days.
+DOOR_NAME_START = 3600 // MACHINE_NAMES_EVERY           # 6 reads
+DOOR_NAME_MOST = 7 * 86400 // MACHINE_NAMES_EVERY       # 1,008 reads
+
+
+def door_name_told(named, t0):
+    """Inside LOCK, at each read of Tailscale's names (follow_tailnet_names, the reading at t0): a server of team.json
+    named `door` (DOOR_PIN), from before the join refused that name (C49). The fleet manager hears what the owner must
+    do, across restarts, and hears it again, quiet, while that server stays and no open card of the manager's names
+    "the server named door" (told_again; the design of 28 November 2026, "told again", row 11): "door" alone is in
+    every card about the door, so only that phrase holds the count. Its vault gets nothing from the central vault
+    meanwhile (deposit_machines), so the door's pin and grants stay the door's. named: such a server is in team.json
+    now; once none is, the record goes, and a later one is news again."""
+    key, subject = "door_name_told", f"the server named {DOOR_PIN}"
+    if not named:
+        if kv_get(key) is not None:
+            kv_set(key, None)
         return
-    kv_set("door_name_told", "1")
-    emit(manager_name(), "say", f"[hub] The server {DOOR_PIN} has the name under which the central vault keeps the "
-                                f"door's pin and grants, so the central vault gives its vault nothing and the owner's "
-                                f"app does not trust it. It must leave Fleet and join again under another name: move its "
-                                f"agents to another server, have the owner remove it, rename it in Tailscale, and run "
-                                f"a new join line on it.")
+    line = (f"[hub] The server named {DOOR_PIN} has the name under which the central vault keeps the door's pin and "
+            f"grants, so the central vault gives its vault nothing and the owner's app does not trust it. It must "
+            f"leave Fleet and join again under another name: move its agents to another server, have the owner remove "
+            f"it, rename it in Tailscale, and run a new join line on it. Name \"{subject}\" in the card, so that the "
+            f"hub sees it.")
+    if kv_get(key) and told_record(key, "named") is None:      # a record of before the lines said again: "1"
+        door_told_before(key, "named", t0, f"[hub] The server {DOOR_PIN} has the name", t0, DOOR_NAME_START)
+    if told_record(key, "named") is None:
+        with transaction():
+            told_mark(key, "named", t0, t0, start=DOOR_NAME_START)
+            event_rows([(manager_name(), "say", None, line, None)], t0)
+        return
+    writes = {}
+    due = told_again(key, "named", t0, lambda since: told_acted([subject, subject.capitalize()], since), t0, writes,
+                     start=DOOR_NAME_START, most=DOOR_NAME_MOST)
+    told_say(writes, [told_line(due, f'"{subject}"', line, t0)] if due else [], t0)
 
 
 def follow_tailnet_names(status, t0):
@@ -72896,9 +73028,8 @@ def follow_tailnet_names(status, t0):
     TAILNET_NAMES["names"] = tailnet_names(status) or TAILNET_NAMES["names"]
     names, before, waits = tailnet_machines(status), MACHINE_NAMES["names"], MACHINE_NAMES["waits"]
     MACHINE_NAMES["names"] = names
+    door_name_told(DOOR_PIN in (TEAM.get("addresses") or {}), t0)
     for machine, ip in list((TEAM.get("addresses") or {}).items()):
-        if machine == DOOR_PIN:
-            door_name_told()
         new = names.get(ip)
         if machine == "owner" or not new or new == machine:
             waits.pop(machine, None)
@@ -83640,12 +83771,22 @@ def github_repo_list(again=False):
     return found, None
 
 
+# The line of an account that no App of the door reaches comes again on a count of the hub's readings of what the App
+# reaches (GITHUB_REACH "at"): at most one each GITHUB_REACH_FRESH, and only while a read of the hub asks for one, so
+# the first line again comes after about an hour of them at the least, and the gap stops growing at about 7 days.
+GITHUB_ASK_START = 3600 // GITHUB_REACH_FRESH       # 60 readings
+GITHUB_ASK_MOST = 7 * 86400 // GITHUB_REACH_FRESH   # 10,080 readings
+
+
 def github_app_asks(reach):
     """DevOps plan 13, item 4 (plan 2.20): an account where agents hold repositories, which no App of the door reaches
     and which owns none of them, needs a GitHub App of its own, because a private App reaches only the account that
-    made it. The hub tells the manager once for each such account, and the manager raises the one Needs-you item whose
-    first option makes it (raise_needs_you github_app). An account that is reached again may be told about again later.
-    Gives the accounts told about now."""
+    made it. The hub tells the manager of each such account, and the manager raises the one Needs-you item whose
+    first option makes it (raise_needs_you github_app). While the account stays so and no such item of it is open, the
+    line comes again, quiet, on the count of the hub's readings of what the App reaches (told_again; the design of 28
+    November 2026, "told again", row 9): only that item holds it (told_acted kind), as a plain card asks for no App.
+    An account that is reached again ends its record, and may be told about again later. Gives the accounts told about
+    now for the first time."""
     if not reach or door_conf() is None:
         return []
     made = set(((TEAM.get("door") or {}).get("github_apps") or {}))
@@ -83653,26 +83794,44 @@ def github_app_asks(reach):
     for a in agents().values():
         for repo in a.get("repos") or {}:
             held.setdefault(repo.split("/")[0].lower(), []).append(repo)
-    told = []
-    for owner, repos in sorted(held.items()):
-        key = f"github_app_asked:{owner}"
-        # M2: an account whose held repositories each have a GitHub App of their own needs no App of the door there
-        # (the order's row 6: in the gate's organization only its two Apps are installed)
-        own = set(reach.get("own") or ()) | set(repo_apps_kept())
-        if owner in reach["pages"] or owner in reach["all"] or owner in reach.get("owners", set()) or owner in made or \
-                all(r.lower() in own for r in repos):
-            kv_set(key, None)
-            continue
-        if kv_get(key):
-            continue
-        kv_set(key, round(now()))
-        emit(manager_name(), "say", f"[hub] No GitHub App of the door reaches {owner}, where agents hold "
-                                    f"{len(repos)} repositories, so they get no token for them. A private App reaches "
-                                    f"only the account that made it. Raise one Needs-you item with github_app "
-                                    f"\"{owner}\": its first option, which the owner presses in Founderizer on their "
-                                    f"Mac, makes the App in {owner} with GitHub's own pages, and its key goes to the "
-                                    f"door.")
-        told.append(owner)
+    told, writes, again, t0, reading = [], {}, [], now(), GITHUB_REACH["at"]
+    with LOCK:
+        for owner, repos in sorted(held.items()):
+            key = f"github_app_asked:{owner}"
+            # M2: an account whose held repositories each have a GitHub App of their own needs no App of the door
+            # there (the order's row 6: in the gate's organization only its two Apps are installed)
+            own = set(reach.get("own") or ()) | set(repo_apps_kept())
+            if owner in reach["pages"] or owner in reach["all"] or owner in reach.get("owners", set()) or \
+                    owner in made or all(r.lower() in own for r in repos):
+                kv_set(key, None)
+                continue
+            line = (f"[hub] No GitHub App of the door reaches {owner}, where agents hold {len(repos)} repositories, "
+                    f"so they get no token for them. A private App reaches only the account that made it. Raise one "
+                    f"Needs-you item with github_app \"{owner}\": its first option, which the owner presses in "
+                    f"Founderizer on their Mac, makes the App in {owner} with GitHub's own pages, and its key goes to "
+                    f"the door.")
+            before = kv_get(key)
+            if before and told_record(key, "unreached") is None:
+                try:            # a record of before the lines said again holds the time of its tell alone
+                    first = float(before)
+                except ValueError:
+                    first = None
+                if first is not None:
+                    with area("quiet"), transaction():
+                        told_mark(key, "unreached", reading, first, start=GITHUB_ASK_START)
+            if told_record(key, "unreached") is not None:
+                due = told_again(key, "unreached", reading,
+                                 lambda since, owner=owner: told_acted([owner], since, cards=False,
+                                                                       kind=("github_app", owner)),
+                                 t0, writes, start=GITHUB_ASK_START, most=GITHUB_ASK_MOST)
+                if due:
+                    again.append(told_line(due, f'github_app "{owner}"', line, t0))
+                continue
+            with transaction():
+                told_mark(key, "unreached", reading, t0, start=GITHUB_ASK_START)
+                event_rows([(manager_name(), "say", None, line, None)], t0)
+            told.append(owner)
+        told_say(writes, again, t0)
     return told
 
 
@@ -85158,6 +85317,20 @@ DOOR_READ_EVERY = 60            # seconds between two reads of the door's record
 DOOR_PAGE = 500
 DOOR_COPY_WAIT = DEPOSIT_WAIT   # seconds a sealed copy waits for the door before it goes; the next pass seals it again
 DOOR = {"read_at": 0.0, "error": None}      # what the record timer last saw, in this process only
+# A door that does not answer (the design of 28 November 2026, "told again", row 1; door_down_told): the record of
+# told_mark is in kv, so that a restart of the hub keeps its count and makes no new first tell. door_sweep's reading is
+# its own read of the door, one each DOOR_READ_EVERY, and door_modes_untaken counts the same reads: the first line
+# again comes after about an hour of them, and the gap stops growing at about 7 days (TOLD_START and TOLD_MOST count a
+# Mac's readings, one each 300 s).
+DOOR_DOWN_KEY = "door_down_told"
+DOOR_TOLD_START = 3600 // DOOR_READ_EVERY           # 60 reads
+DOOR_TOLD_MOST = 7 * 86400 // DOOR_READ_EVERY       # 10,080 reads
+# What the line asks the manager to name in its card or task, which then holds the count: "the door" alone is in every
+# card about the door. card_names matches a name as written, so the words at the start of a title count too.
+DOOR_DOWN = "the door does not answer"
+DOOR_DOWN_NAMES = (DOOR_DOWN, DOOR_DOWN.capitalize())
+DOOR_DOWN_LINE = ("[hub] The door does not answer: no host read and no write happens, and no new GitHub token is "
+                  f"made. Raise Needs-you for the owner, and name \"{DOOR_DOWN}\" in it, so that the hub sees it.")
 DOOR_APPROVAL_DAYS = 7          # the days a signed yes is served to the door (door.APPROVAL_DAYS refuses older ones)
 
 
@@ -86644,8 +86817,8 @@ def door_renew(t0=None):
 
 
 def door_sweep(t0=None):
-    """The door's record since the hub's last line, each minute. A door that does not answer is said once, to the
-    manager, which raises Needs-you; the next answer says it is back.
+    """The door's record since the hub's last line, each minute. A door that does not answer is said to the manager,
+    which raises Needs-you, and said again while nobody acts on it (door_down_told); the next answer says it is back.
 
     The hub numbers the lines as base + the door's own number, and asks again for the line that it read last. A door
     that was built again numbers its record from 1: its newest line ("last") is below the hub's last one, or its line
@@ -86653,7 +86826,14 @@ def door_sweep(t0=None):
     its first one at the next read, so none of them is skipped, whatever its count had come to meanwhile."""
     t0 = t0 or now()
     conf = door_conf()
-    if conf is None or t0 - DOOR["read_at"] < DOOR_READ_EVERY:
+    if t0 - DOOR["read_at"] < DOOR_READ_EVERY:
+        return None
+    if conf is None:
+        if not (TEAM.get("door") or {}).get("address"):
+            DOOR["read_at"] = t0
+            with LOCK:      # a door that left: a new door that does not answer gets its loud first tell
+                if kv_get(DOOR_DOWN_KEY) is not None:
+                    kv_set(DOOR_DOWN_KEY, None)
         return None
     DOOR["read_at"] = t0
     base = int(kv_get("door_record_base") or 0)
@@ -86663,12 +86843,10 @@ def door_sweep(t0=None):
     if status != 200 or not isinstance(answer, dict):
         if DOOR["error"] is None:
             DOOR["error"] = t0
-            emit(manager_name(), "say", "[hub] The door does not answer: no host read and no write happens, and no "
-                                        "new GitHub token is made. Raise Needs-you for the owner.")
+        door_down_told(True, t0)
         return None
-    if DOOR["error"] is not None:
-        DOOR["error"] = None
-        emit(manager_name(), "say", "[hub] The door answers again.")
+    DOOR["error"] = None
+    door_down_told(False, t0)
     rows = [e for e in answer.get("entries") or [] if isinstance(e, dict) and isinstance(e.get("n"), int)]
     newest, again = answer.get("last"), next((e for e in rows if e["n"] == last), None) if last else None
     other = again is not None and type(again.get("ts")) in (int, float) and abs(again["ts"] - top["ts"]) > 0.001
@@ -86698,6 +86876,45 @@ def door_sweep(t0=None):
     if len(rows) < DOOR_PAGE:
         door_modes_said(answer, t0)
     return len(rows)
+
+
+def door_down_told(down, t0):
+    """door_sweep's word to the manager of a door that does not answer, at each read of it. door_sweep runs outside
+    LOCK (door_timer), so this takes LOCK for the record's reads and writes. The first read that finds the door down
+    tells the manager, loud, as before, with the record of told_mark in the same transaction: in kv, so a restart of
+    the hub keeps the count and tells nothing new. While the door stays down and the manager has not acted on it, each
+    further read counts, and the line comes again, quiet (told_again): an open card or task of the manager's that
+    names DOOR_DOWN holds the count, and no card of the hub's own door kinds does. The first read that the door
+    answers says that it is back and ends the record."""
+    with LOCK:
+        record = told_record(DOOR_DOWN_KEY)
+        if not down:
+            if record is not None:
+                with transaction():
+                    kv_set_rows(DOOR_DOWN_KEY, None)
+                    event_rows([(manager_name(), "say", None, "[hub] The door answers again.", None)], t0)
+            return
+        if record is None or record["fault"] != "down":
+            with transaction():
+                told_mark(DOOR_DOWN_KEY, "down", t0, t0, start=DOOR_TOLD_START)
+                event_rows([(manager_name(), "say", None, DOOR_DOWN_LINE, None)], t0)
+            return
+        writes = {}
+        due = told_again(DOOR_DOWN_KEY, "down", t0, lambda since: told_acted(DOOR_DOWN_NAMES, since, tasks=True), t0,
+                         writes, start=DOOR_TOLD_START, most=DOOR_TOLD_MOST)
+        told_say(writes, [told_line(due, f'"{DOOR_DOWN}"', DOOR_DOWN_LINE, t0, task=True)] if due else [], t0)
+
+
+def door_told_before(key, fault, reading, prefix, t0, start):
+    """A record of door_modes_untaken or door_name_told from before the lines said again holds a mark alone. At its
+    first read it becomes a record of told_mark, written at once, whose count starts at the newest line to the manager
+    that begins with `prefix` (substr, never LIKE, whose _ matches any character), else now. `reading` is the reading
+    of now, so that read counts nothing; `start` is the sweep's own count to the first line again. One read of the
+    manager's events for each such record, once."""
+    row = read_row("SELECT created FROM events WHERE agent=? AND kind='say' AND substr(text, 1, length(?))=? "
+                   "ORDER BY id DESC LIMIT 1", (manager_name(), prefix, prefix))
+    with area("quiet"), transaction():
+        told_mark(key, fault, reading, float(row["created"]) if row and row["created"] else t0, start=start)
 
 
 DOOR_PIN = "door"               # the name under which the owner pins the door's vault key in the central vault
@@ -87154,39 +87371,105 @@ def door_full_waiting(host, t0):
     return sorted(found, key=lambda t: t["id"])
 
 DOOR_UNTAKEN_FRESH = 3600       # seconds after its arrival in which a statement that the door did not take is news
+DOOR_MODE_NAMES = {"full": "Full access", "auto": "Auto"}      # the modes as the owner reads them
+
+
+def door_untaken_line(mode, host, waiting=()):
+    """door_modes_untaken's line to the manager of the owner's `mode` on `host` that is not in effect at the door: the
+    first tell and the line said again (told_line). Each asks for a step, and never for a card that only tells, which
+    rules/manager.md refuses ("Needs-you is not a notification center"). Full access is the owner's to give again, on
+    the door's card of a run that waits for it: the line names the card's fixed title and its fields, so that its
+    first raise passes the card's checks, and the tasks whose run waits (`waiting`, door_full_waiting); that card holds
+    the count. Auto, which the door does not keep while it lets a root script run with no yes, the manager puts in
+    effect itself: a hold at rule-only, which the door honours, kept until the owner signs Auto again (a newer
+    statement ends the record; the count rests while the door says Auto under the hold), and no card holds it. It
+    fails closed, and no route of the owner's signs Auto today (no view calls POST /ui/door/mode): a future route that
+    does must have the Auto words read again."""
+    if mode == "full":
+        tasks = [f"{shown_role(t['owner'])}'s task T-{t['id']}" for t in waiting]
+        card = (f"raise the door's card for that run again, with the title \"{DOOR_CARD_TITLE.format(host=host)}\", "
+                f"its door_call, door_host \"{host}\" and door_script, the script as the agent sent it, so that the "
+                f"owner can press Full access on {host} once more.")
+        return (f"[hub] The owner's Full access on {host} is not in effect at the door: it read the statements that "
+                f"the hub carries two times, and it still says Auto for that server, so each root script with no box "
+                f"there still needs the owner's yes. The door's own log says why. "
+                + (f"The door refused a root script of {' and '.join(tasks)} there for want of that yes: {card}"
+                   if tasks else f"When the door refuses a root script of a task there for want of that yes, {card}"))
+    return (f"[hub] The owner's Auto on {host} is not in effect at the door: it read the statements that the hub "
+            f"carries two times, and it still says Full access for that server, so a root script with no box still "
+            f"runs there with no yes of the owner's. The door's own log says why. Hold {host} at rule-only with "
+            f"door_hold, and say in its why that the owner's Auto is not in effect: the door then lets only rule calls "
+            f"run there. Keep the hold until the owner signs Auto again.")
 
 
 def door_modes_untaken(modes, t0):
-    """A fresh signed mode of the owner that the hub carries and that is not in effect at the door, said one time
-    to the manager. The door takes a statement only when the owner's key signed it and its time fits, and it
-    honours Full access only for a server at Fix with an agent that holds it at Fix; the hub checks the form of a
-    statement and the signature of none. So the test is the door's own word after it read what the hub carries:
-    its mode for the server is not the statement's. That word cannot say why. This judges only a statement of the
-    last hour, for a server that an agent holds at Fix, and only at the second read in a row that shows it: the
-    first one can be the read of the very second in which the door fetched."""
+    """A fresh signed mode of the owner that the hub carries and that is not in effect at the door, said to the
+    manager, and said again while it lasts. The door takes a statement only when the owner's key signed it and its time
+    fits, and it honours Full access only for a server at Fix with an agent that holds it at Fix; the hub checks the
+    form of a statement and the signature of none. So the test is the door's own word after it read what the hub
+    carries: its mode for the server is not the statement's. That word cannot say why. The first tell judges only a
+    statement of the last hour, for a server that an agent holds at Fix, and only at the second read in a row that
+    shows it: the first one can be the read of the very second in which the door fetched.
+
+    Once told, the fault lasts, past DOOR_UNTAKEN_FRESH too, while that statement is the newest and the door's word
+    for the server is not its mode, and the line comes again, quiet, on the count of the door's reads (told_again, the
+    design of 28 November 2026, "told again", row 10): only the door's card of that server holds the count, as the
+    line asks for no plain card, and a plain card that names the server can be about anything there. While no agent
+    holds the server at Fix, the door honours no Full access there, and nothing counts; nor while no run there waits
+    for Full access (door_full_waiting), as the line would ask for a step that cannot be taken: the count goes on when
+    one waits again; nor while the manager holds the server at rule-only for the owner's Auto and the door says Auto,
+    which it then says because of the hold alone: the record stays, so that the end of the hold is no new first tell
+    past the fresh hour. A hold reaches the door only at the owner's Mac's next door round, so while the door still
+    says Full access under it, the count goes on. A newer statement, or the door's word of the statement's mode, ends
+    the record.
+    The door's reads run outside LOCK (door_sweep), so this takes LOCK for the records."""
     fetched = DOOR.get("approvals_at") or 0.0
     fix = door_mode_servers(TEAM)
-    for host, held in sorted(door_modes_held().items()):
-        seen = f"door_untaken_seen:{host}"
-        says = (modes.get(host) or {}).get("mode") or "auto"
-        if host not in fix or held["received"] < t0 - DOOR_UNTAKEN_FRESH or held["received"] >= fetched \
-                or fetched >= t0 or says == held["mode"]:
-            if kv_get(seen):
-                kv_set(seen, "")
-            continue                # an old statement, one that the door has not read yet, or one in effect
-        if kv_get(seen) != str(held["at"]):
-            kv_set(seen, str(held["at"]))       # the first read that shows it
-            continue
-        key = f"door_untaken:{host}"
-        if kv_get(key) == str(held["at"]):
-            continue
-        kv_set(key, str(held["at"]))
-        name = {"full": "Full access", "auto": "Auto"}
-        emit(manager_name(), "say",
-             f"[hub] The owner's {name[held['mode']]} on {host} is not in effect at the door: it read the "
-             f"statements that the hub carries two times, and it still says {name[says]} for that server. The "
-             f"door's own log says why. Tell the owner in a Needs-you item that their answer for {host} did not "
-             f"take effect.")
+    writes, again = {}, []
+    with LOCK:
+        for host, held in sorted(door_modes_held().items()):
+            seen, key, fault = f"door_untaken_seen:{host}", f"door_untaken:{host}", str(held["at"])
+            says = (modes.get(host) or {}).get("mode") or "auto"
+            told = kv_get(key)
+            if told == fault and told_record(key) is None:
+                # a record of before the lines said again holds the statement's time alone: its count starts at the
+                # line that told it
+                door_told_before(key, fault, t0, f"[hub] The owner's {DOOR_MODE_NAMES[held['mode']]} on {host} is "
+                                                 f"not in effect at the door", t0, DOOR_TOLD_START)
+            record = told_record(key)
+            if told and (record is None or record["fault"] != fault):
+                kv_set(key, None)       # the mark of an older statement: this newer one is news of its own
+                record = None
+            if record is not None:
+                if host not in fix:
+                    continue            # no agent holds it at Fix now: the door honours no Full access there
+                if held["mode"] == "auto" and door_hold_of(host) == "rule-only" and says == "auto":
+                    continue            # the manager's hold keeps the owner's Auto: the door says Auto for the hold
+                if says != held["mode"]:
+                    waiting = door_full_waiting(host, t0) if held["mode"] == "full" else ()
+                    if held["mode"] == "full" and not waiting:
+                        continue        # no run waits for it there: no card of a run can be raised again
+                    due = told_again(key, fault, t0, lambda since, host=host: told_acted(
+                        [host], since, cards=False, kind=("door_host", host) if held["mode"] == "full" else None),
+                        t0, writes, start=DOOR_TOLD_START, most=DOOR_TOLD_MOST)
+                    if due:
+                        again.append(told_line(due, host, door_untaken_line(held["mode"], host, waiting), t0))
+                    continue
+                kv_set(key, None)       # in effect now: the fault ended, and the rules below clear the first read
+            if host not in fix or held["received"] < t0 - DOOR_UNTAKEN_FRESH or held["received"] >= fetched \
+                    or fetched >= t0 or says == held["mode"]:
+                if kv_get(seen):
+                    kv_set(seen, "")
+                continue                # an old statement, one that the door has not read yet, or one in effect
+            if kv_get(seen) != fault:
+                kv_set(seen, fault)     # the first read that shows it
+                continue
+            # the record, then its line, in one commit, loud, as before (door_full_waiting reads with q, before it)
+            line = door_untaken_line(held["mode"], host, door_full_waiting(host, t0) if held["mode"] == "full" else ())
+            with transaction():
+                told_mark(key, fault, t0, t0, start=DOOR_TOLD_START)
+                event_rows([(manager_name(), "say", None, line, None)], t0)
+        told_say(writes, again, t0)
 
 
 def door_approvals(src):
@@ -96817,9 +97100,10 @@ class Handler(BaseHTTPRequestHandler):
         place = owner_place(self.ui_device)
         with LOCK:
             try:
-                row_id = DB.execute("INSERT INTO attachments(request_id,name,mime,size,sha256,created,client,device) "
-                                    "VALUES(?,?,?,?,?,?,?,?)",
-                                    (request_id, name, mime, len(data), digest, t0, client, place)).lastrowid
+                row_id = DB.execute("INSERT INTO attachments(id,request_id,name,mime,size,sha256,created,client,"
+                                    "device) VALUES(?,?,?,?,?,?,?,?,?)",
+                                    (unused_id("attachments"), request_id, name, mime, len(data), digest, t0, client,
+                                     place)).lastrowid
                 commit()
                 fresh = attachment_view(DB.execute("SELECT * FROM attachments WHERE id=?", (row_id,)).fetchone())
             except sqlite3.IntegrityError:
@@ -96930,7 +97214,8 @@ class Handler(BaseHTTPRequestHandler):
                              {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
                               "Content-Disposition": f'attachment; filename="{link["path"].rpartition("/")[2]}"'})
         row = q1("SELECT * FROM attachments WHERE id=?", (link["attachment"],))
-        # the file that the line named: an id comes back after a delete, and its new file is another one
+        # the file that the line named: until 29 November 2026 an id came back after a delete (ID_FLOOR_TABLES), and
+        # its new file was another one
         data = attachment_bytes(row) if row and row["sha256"] == link.get("sha256", row["sha256"]) else None
         if data is None:
             return self.send(404, "This file is no longer on the hub.\n", "text/plain; charset=utf-8")
@@ -96960,10 +97245,10 @@ class Handler(BaseHTTPRequestHandler):
                              plain)
         digest, t0 = attachment_write(data, link["mime"]), now()
         with transaction():
-            aid = DB.execute("INSERT INTO attachments(request_id,name,mime,size,sha256,created,client,agent,device) "
-                             "VALUES(?,?,?,?,?,?,?,?,?)", (str(uuid.uuid4()), link["name"], link["mime"], len(data),
-                                                           digest, t0, f"agent/{agent}", agent,
-                                                           NO_OWNER_PLACE)).lastrowid
+            aid = DB.execute("INSERT INTO attachments(id,request_id,name,mime,size,sha256,created,client,agent,"
+                             "device) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                             (unused_id("attachments"), str(uuid.uuid4()), link["name"], link["mime"], len(data),
+                              digest, t0, f"agent/{agent}", agent, NO_OWNER_PLACE)).lastrowid
         log(agent, f"attach_file A-{aid}: a {CHAT_FILE_KINDS[link['mime']]} of {len(data)} bytes")
         size = chat_file_size(len(data))
         return self.send(200, f"A-{aid} {link['name']} ({CHAT_FILE_KINDS[link['mime']]}, {size}) is on the hub for one "
@@ -100968,10 +101253,10 @@ class Handler(BaseHTTPRequestHandler):
                 why = "the account left the fleet" if acc is None else \
                     chat_file_welcome(account, acc, sender, alt, now())
                 if not why:
-                    aid = DB.execute("INSERT INTO attachments(request_id,name,mime,size,sha256,created,client,"
-                                     "device) VALUES(?,?,?,?,?,?,?,?)",
-                                     (key, name, mime, len(data), digest, t0, f"fleet-channels/1/{account}",
-                                      NO_OWNER_PLACE)).lastrowid
+                    aid = DB.execute("INSERT INTO attachments(id,request_id,name,mime,size,sha256,created,client,"
+                                     "device) VALUES(?,?,?,?,?,?,?,?,?)",
+                                     (unused_id("attachments"), key, name, mime, len(data), digest, t0,
+                                      f"fleet-channels/1/{account}", NO_OWNER_PLACE)).lastrowid
         if why:
             return self.json(403, {"db": db, "code": "not_welcome", "error": f"not taken: {why}"})
         if not replayed:
@@ -106138,6 +106423,7 @@ def main():
         pass_held_releases()    # the rows from before the state `passed`, or from a run that this start ended
     error_reports_started(restored)     # W15: this start in the error report's health, and an early one after a fault
     settle_task_numbers()
+    settle_attachment_numbers()     # a number that an older hub set free (the log), before the hub answers
     settle_people_names()
     settle_narrowed_rows()      # person access plan, section 5: the marks of rows of before, before the hub answers
     settle_key_takes()          # once: the takes of clarified key cards that the first build of H2 left wrong

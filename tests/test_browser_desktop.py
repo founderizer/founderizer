@@ -182,7 +182,7 @@ class BrowserPublisher(unittest.TestCase):
                                      [*fleet.LINUX_CAPTURE, "--db", "db", "--task", "T-4"], hub_clock=True)
         self.assertEqual(fleet.LINUX_CAPTURE[-2:], [os.path.join(fleet.KIT, "fleet.py"), "screen-capture"])
         with patch.object(fleet, "cmd_screen_capture") as ran, patch.object(fleet, "AGENT", fleet.AGENT), \
-                patch.object(fleet.sys, "argv", ["fleet.py", *made.call_args.args[4][4:]]):
+                patch.object(fleet.sys, "argv", ["fleet.py", *made.call_args.args[4][len(fleet.LINUX_CAPTURE) - 1:]]):
             fleet.main()                    # the helper's own parser takes that command
         self.assertEqual((ran.call_args.args[0].db, ran.call_args.args[0].task), ("db", "T-4"))
 

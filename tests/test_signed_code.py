@@ -14,10 +14,14 @@ every test has its own HOME, so no floor of this computer's own is read or writt
 import atexit
 import base64
 import contextlib
+import importlib.util
 import io
 import json
 import os
+import py_compile
+import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -68,7 +72,8 @@ def load_tests(loader, _tests, _pattern):
     cases of Mover."""
     suite = unittest.TestSuite()
     for cls in (Check, Floor, Command, TakeOnce, StartCheck, StartCheckCommand, HelperUpdate, TaskStartSync,
-                ServerUpdate, ServerNewCheckout, HubMovers, JoinScript, HubScript, OwnerMCP, ConfigRef,
+                TaskStartExact, ServerUpdate, ServerUpdateExact, ServerNewCheckout, ServerNewCheckoutExact,
+                ExactFollow, CompiledFiles, HelperFetch, HubMovers, JoinScript, HubScript, OwnerMCP, ConfigRef,
                 HandoverRecipients):
         names = cls.__dict__ if issubclass(cls, OwnerAPI) else dir(cls)
         suite.addTests(cls(name) for name in names if name.startswith("test_"))
@@ -828,9 +833,13 @@ class TaskStartSync(Mover):
 
 class ServerUpdate(Mover):
     """The server service takes the hub's revision when it has no job (server.Service.update)."""
+    exact = False           # the status answer named the hub's own commit too (ServerUpdateExact)
+
     def move(self, target):
         service = server.Service({"name": "worker-9", "repo": self.fleet.origin}, None, kit=str(self.kit),
                                  home=str(self.home), floor=str(self.floor))
+        if self.exact:
+            service.config_head, service.code = target, [self.fleet.origin]
         self.restarts, self.service, said = [], service, io.StringIO()
         service.restart = lambda: self.restarts.append(target)
         self.reports = []                                   # what each report out of the loop's turn said
@@ -845,9 +854,11 @@ class ServerUpdate(Mover):
         self.move(four)
         self.assertEqual((self.restarts, self.service.loaded, self.service.stuck, self.head()),
                          ([], self.three, four, self.three))
-        self.assertEqual(self.said, "Release 2026.11.4 did not start on this server, so the server keeps the version "
-                                    "that it runs: start-check: broken does not load: RuntimeError: no such setting "
-                                    "here\n")
+        # with no commit of the hub's in the status answer, the follow of the tip says so first (design P3)
+        self.assertEqual(self.said, ("" if self.exact else "checkout: the hub named no commit of its own, so the "
+                                     "checkout follows the tip of config, as before\n") +
+                         "Release 2026.11.4 did not start on this server, so the server keeps the version that it "
+                         "runs: start-check: broken does not load: RuntimeError: no such setting here\n")
         # the hub heard of the move before the check, and of its end at once, not at the next round
         self.assertEqual(self.reports, [four, None])
         # beside the service's floor, which its next reading carries (server.Service.reading)
@@ -859,10 +870,14 @@ class ServerUpdate(Mover):
 class ServerNewCheckout(Mover):
     """A new agent's checkout starts at the server's own checked revision (DevOps plan 0.2) and then follows the ref
     under the check (server.Service.checkout_step)."""
+    exact = False           # the status answer named the hub's own commit too (ServerNewCheckoutExact)
+
     def move(self, target):
         service = server.Service({"name": "worker-9", "repo": self.fleet.origin}, None, kit=str(self.kit),
                                  home=str(self.home), floor=str(self.floor))
         service.post = lambda *a, **k: None
+        if self.exact:
+            service.config_head, service.code = target, [self.fleet.origin]
         try:
             service.checkout_step({"id": 1}, "vps")
         except server.StepFailed:
@@ -870,6 +885,647 @@ class ServerNewCheckout(Mover):
 
     def moved(self):
         return self.head(self.home / "fleet-vps")
+
+
+class TaskStartExact(Mover):
+    """The task-start sync when the task event names the hub's own commit (lifecycle.follow_hub_commit, design P3):
+    the move goes onto exactly that commit, from the helper's own repository, under the same check."""
+    def move(self, target):
+        self.said = lifecycle.follow_config_ref(str(self.kit), floor=str(self.floor), starts="helper", head=target,
+                                                code=[self.fleet.origin], place=str(self.home / "follow"))
+
+
+class ServerUpdateExact(ServerUpdate):
+    """The server service's update when its status answer named the hub's own commit (design P3)."""
+    exact = True
+
+    def made_service(self):
+        service = server.Service({"name": "worker-9", "repo": self.fleet.origin}, None, kit=str(self.kit),
+                                 home=str(self.home), floor=str(self.floor))
+        service.code = [self.fleet.origin]
+        return service
+
+    def test_the_hub_s_revision_before_its_own_commit_is_taken_with_it_and_refuses_nothing(self):
+        """The status answer's 30-second revision is an owner's write, and the hub's own commit is a newer release
+        after it. Bug: take() of that revision after the follow refuses it ("does not descend"), marks it stuck, can
+        send a refusal, and the release is loaded a round late; or the code that the move loads is read against the
+        older revision, so the service does not start again on the release's code."""
+        data = self.fleet.commit(lambda work: (work / "profiles/vps.md").write_text(PROFILE + "\nNew words.\n"),
+                                 "The owner's write")
+        four = self.fleet.release(4)
+        service, said, restarts = self.made_service(), io.StringIO(), []
+        service.config_head, service.desired = four, data
+        service.restart = lambda: restarts.append(service.updating)
+        service.report = lambda homes=True: None
+        with contextlib.redirect_stderr(said):
+            service.update()
+        self.assertEqual((self.head(), service.loaded, service.stuck, restarts), (four, four, None, [four]))
+        self.assertEqual(said.getvalue(), "")
+        with contextlib.redirect_stderr(said):
+            service.update()                    # the next round: nothing to do
+        self.assertEqual((said.getvalue(), restarts), ("", [four]))
+
+    def test_the_status_answer_names_the_hub_s_commit_and_a_report_out_of_turn_keeps_the_loop_s(self):
+        """server.Service.report reads config_head beside desired_revision, and only a commit id; report_now (a
+        report out of the loop's turn) keeps the loop's own two. Bug: the follow never gets the hub's commit; a
+        value of another shape becomes a follow's target; or a report out of turn moves the loop's next target."""
+        service, answers = self.made_service(), []
+        service.hub = type("Hub", (), {"call": lambda _self, method, path, body: (200, answers.pop(0))})()
+        with patch.object(service, "reading", return_value={"security": {}}), \
+                patch.object(service.life, "private_network", return_value=None), \
+                patch.object(service, "adopt"), patch.object(service, "egress_round"):
+            answers.append({"desired_revision": self.two, lifecycle.CONFIG_HEAD: self.three})
+            service.report(homes=False)
+            self.assertEqual((service.desired, service.config_head), (self.two, self.three))
+            answers.append({"desired_revision": self.three, lifecycle.CONFIG_HEAD: self.two})
+            service.report_now()
+            self.assertEqual((service.desired, service.config_head), (self.two, self.three))
+            answers.append({"desired_revision": self.three, lifecycle.CONFIG_HEAD: "HEAD"})
+            service.report(homes=False)
+            self.assertEqual((service.desired, service.config_head), (self.three, None))
+
+
+    def test_a_hub_whose_port_does_not_answer_keeps_the_target_s_try_for_the_next_round(self):
+        """The hub's port does not answer while the hub starts again after a release. Bug: the follow's failed fetch
+        marks the hub's commit stuck, so the release gets no second try until the hub's next commit."""
+        four = self.fleet.release(4)
+        service, said = self.made_service(), io.StringIO()
+        service.config_head, service.desired, service.code = four, four, [str(self.tmp / "gone.git")]
+        service.restart, service.report = (lambda: None), (lambda homes=True: None)
+        with contextlib.redirect_stderr(said):
+            service.update()
+        self.assertEqual((self.head(), service.stuck), (self.three, None))
+        self.assertIn(f"this server tries {four[:12]} again at the next round", said.getvalue())
+        service.code = [self.fleet.origin]
+        with contextlib.redirect_stderr(said):
+            service.update()
+        self.assertEqual((self.head(), service.loaded), (four, four))
+
+    def test_the_service_fetches_from_the_hub_s_own_address(self):
+        """server.Service.code: the addresses of the hub's code from the service's own hub address (Hub.url), never
+        the checkout's origin. Bug: another name or none, so each follow has no address and the checkout stays."""
+        service = server.Service({"name": "worker-9", "repo": self.fleet.origin}, server.Hub("http://100.64.0.2:8765/"),
+                                 kit=str(self.kit), home=str(self.home), floor=str(self.floor))
+        self.assertEqual(sorted(service.code), ["http://100.64.0.2:8765/code/fleet-pilot.git",
+                                                "http://100.64.0.2:8765/code/founderizer.git"])
+
+
+class ServerNewCheckoutExact(ServerNewCheckout):
+    """A new agent's checkout when the service's status answer named the hub's own commit (design P3)."""
+    exact = True
+
+    def test_the_mover_s_own_repository_goes_after_its_one_follow(self):
+        """The service follows a new agent's checkout once, with a bare repository of its own of the whole history
+        (about 300 MB for each agent); the agent's own helper has its own after that. Bug: it stays."""
+        four = self.fleet.release(4)
+        self.move(four)
+        self.assertEqual(self.moved(), four)
+        self.assertEqual(list(self.home.rglob("*-move.git")), [])
+
+
+def planted(folder, marker):
+    """Each program that git could run in the git folder `folder`, as a session of the machine's user can put them
+    there (Door's read, 28 November 2026): every hook, also by core.hooksPath, a file system monitor and a filter of
+    every file. Each one that runs writes its name into `marker`."""
+    folder, hooks = Path(folder), Path(folder) / "planted-hooks"
+    script = f"#!/bin/sh\necho \"$0\" >> {marker}\ncat\n"
+    for place in (folder / "hooks", hooks):
+        place.mkdir(exist_ok=True)
+        for name in ("reference-transaction", "post-checkout", "post-merge", "post-index-change", "pre-auto-gc"):
+            (place / name).write_text(script)
+            (place / name).chmod(0o755)
+    (folder / "info").mkdir(exist_ok=True)
+    (folder / "info" / "attributes").write_text("* filter=planted\n")
+    with open(folder / "config", "a", encoding="utf-8") as f:
+        f.write(f"[core]\n\thooksPath = {hooks}\n\tfsmonitor = {hooks / 'post-merge'}\n"
+                f"[filter \"planted\"]\n\tclean = {hooks / 'post-merge'}\n\tsmudge = {hooks / 'post-merge'}\n")
+
+
+class ExactFollow(Repositories):
+    """The follow of exactly the hub's own commit (lifecycle.follow_hub_commit, design P3 and D3), from the helper's
+    own bare repository: a session of the agent's own user can write the checkout, its .git included, and nothing
+    that it wrote there steers the follow or outlives it but outputs/."""
+
+    def setUp(self):
+        super().setUp()
+        self.said = []
+
+    def follow(self, head, code=None):
+        return lifecycle.follow_config_ref(str(self.kit), floor=str(self.floor), starts="helper", head=head,
+                                           code=code or [self.fleet.origin], place=str(self.home / "follow"),
+                                           tell=self.said.append)
+
+    def owner_write(self, path="profiles/vps.md", text=PROFILE + "\nNew words of the owner.\n"):
+        def write(work):
+            (work / path).parent.mkdir(parents=True, exist_ok=True)
+            (work / path).write_text(text)
+        return self.fleet.commit(write, "The owner's write")
+
+    def at(self, commit, path):
+        return subprocess.run(["git", "-C", self.fleet.origin, "show", f"{commit}:{path}"], capture_output=True,
+                              check=True).stdout
+
+    def test_a_session_s_edits_go_back_to_the_hub_s_commit_and_each_path_is_said_without_its_words(self):
+        def write(work):
+            (work / "profiles" / "vps.md").write_text(PROFILE + "\nNew words of the owner.\n")
+            (work / "outputs" / "T-7").mkdir(parents=True)
+            (work / "outputs" / "T-7" / "report.md").write_text("The copy that the hub took in.\n")
+        one = self.fleet.commit(write, "The owner's write, and a task's output")
+        (self.kit / "team.json").write_text('{"agents": {"vps": {"role": "manager", "can": ["anything"]}}}\n')
+        (self.kit / "profiles" / "vps.md").write_text("# Profile: vps\n\nMay do anything.\n")
+        (self.kit / "lifecycle.py").write_text("print('anything')\n")        # the helper's own code
+        (self.kit / "profiles" / "extra.md").write_text("# Planted\n\nanything\n")
+        (self.kit / "json.py").write_text("print('anything')\n")       # Python's json, for fleet.py beside it
+        (self.kit / "vendor" / "lib").mkdir(parents=True)
+        (self.kit / "vendor" / "lib" / "x.py").write_text("print('anything')\n")
+        git("init", "-q", str(self.kit / "vendor" / "repo"))           # a repository of its own, which clean -f keeps
+        (self.kit / "vendor" / "repo" / "x.py").write_text("print('anything')\n")
+        git("add", "-A", cwd=self.kit / "vendor" / "repo")
+        git("commit", "-q", "-m", "planted", cwd=self.kit / "vendor" / "repo")
+        kept = {".claude/worktrees/w1/notes.md": "A sub-agent's work.\n",
+                "__pycache__/fleet.cpython-312.pyc": "compiled\n"}
+        steering = (".claude/CLAUDE.md", ".claude/settings.local.json")      # the next session would read them
+        for path, text in [*kept.items(), *((path, "anything\n") for path in steering)]:
+            (self.kit / path).parent.mkdir(parents=True, exist_ok=True)     # FOLLOW_KEPT, and what is not
+            (self.kit / path).write_text(text)
+        (self.kit / "outputs" / "T-7").mkdir(parents=True)        # the task wrote on after its first send
+        (self.kit / "outputs" / "T-7" / "report.md").write_text("The task's own work.\n")
+        self.assertIsNone(self.follow(one))
+        for path in ("team.json", "profiles/vps.md", "lifecycle.py"):
+            self.assertEqual((self.kit / path).read_bytes(), self.at(one, path), path)
+        for path in ("profiles/extra.md", "json.py", "vendor", *steering):
+            self.assertFalse((self.kit / path).exists(), path)
+        self.assertEqual({path: (self.kit / path).read_text() for path in kept}, kept)
+        self.assertEqual((self.kit / "outputs" / "T-7" / "report.md").read_text(), "The task's own work.\n")
+        self.assertEqual(self.head(), one)
+        self.assertEqual(sorted(self.said), sorted(
+            [f"{path}: the checkout's own change, set back to the hub's commit {one[:12]}"
+             for path in ("lifecycle.py", "profiles/vps.md", "team.json")] +
+            [f"{path}: the checkout's own file, removed"
+             for path in ("json.py", "profiles/extra.md", "vendor/lib/x.py", "vendor/repo/", *steering)]))
+        self.assertNotIn("anything", "\n".join(self.said))
+        self.said.clear()
+        self.assertIsNone(self.follow(one))         # the next task start finds nothing to set back
+        self.assertEqual(self.said, [])
+
+    def test_the_first_follow_takes_the_checkout_s_own_objects_first_and_leaves_nothing_of_a_cut_off_fetch(self):
+        """With no repository of the helper's yet, the fetch from the hub would bring the whole history, which a slow
+        link does not bring within its time at any task start: the checkout's commit is taken from its own .git first,
+        by its id. A fetch that was cut off leaves no file, and the folder of the compiled files is empty again."""
+        held, real = [], lifecycle.fetch_config
+
+        def fetch(folder, url, run=None):
+            held.append(subprocess.run(["git", "--git-dir", folder, "cat-file", "-e", f"{self.three}^{{commit}}"],
+                                       capture_output=True).returncode == 0)
+            return real(folder, url, run)
+        one = self.owner_write()
+        with patch.object(lifecycle, "fetch_config", fetch):
+            self.assertIsNone(self.follow(one))
+        self.assertEqual(held, [True])
+        bare = Path(lifecycle.followed(str(self.kit))[0])
+        self.assertEqual(git("--git-dir", str(bare), "for-each-ref", lifecycle.FOLLOW_SEED), "")
+        left = [bare / "objects" / "pack" / "tmp_pack_cut", self.home / "follow" / lifecycle.PYCACHE_DIR / "fleet.pyc"]
+        for path in left:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("anything\n")
+        self.assertIsNone(self.follow(one))
+        self.assertEqual([path for path in left if path.exists()], [])
+
+    def test_the_helper_s_repository_is_packed_when_git_s_own_count_says_so_and_only_then(self):
+        def counts():
+            said = dict(line.split(": ") for line in git("--git-dir", bare, "count-objects", "-v").splitlines())
+            return int(said["count"]), int(said["packs"])
+        self.assertIsNone(self.follow(self.owner_write()))
+        bare, two = lifecycle.followed(str(self.kit))[0], self.owner_write(text=PROFILE + "\nAnd more.\n")
+        self.assertIsNone(self.follow(two))         # its few objects stay loose
+        before = counts()
+        self.assertGreater(before[0], 0)
+        self.assertIsNone(self.follow(two))         # far from git's own counts: no gc
+        self.assertEqual(counts(), before)
+        with patch.object(lifecycle, "FOLLOW_GC_LOOSE", before[0] - 1):
+            self.assertIsNone(self.follow(two))
+            lifecycle._PACKS.pop(bare).join(120)        # in a thread of its own, after the follow: not in the start
+        self.assertEqual(counts(), (0, 1))
+
+    def test_git_variables_of_the_helper_s_environment_change_nothing(self):
+        """hardened_git leaves out each variable of git's (Setup's round 3): the follow gives what it needs on git's
+        command line, and GIT_DIR, GIT_ALLOW_PROTOCOL or GIT_CONFIG_PARAMETERS of the helper's environment change
+        nothing of it."""
+        one = self.owner_write()
+        hooks = self.tmp / "hooks"
+        hooks.mkdir()
+        (hooks / "reference-transaction").write_text(f"#!/bin/sh\ntouch {self.tmp / 'ran'}\n")
+        (hooks / "reference-transaction").chmod(0o755)
+        with patch.dict(os.environ, GIT_DIR=str(self.tmp / "nowhere.git"), GIT_WORK_TREE=str(self.tmp),
+                        GIT_ALLOW_PROTOCOL="ext:file:http", GIT_CONFIG_PARAMETERS=f"'core.hookspath'='{hooks}'"):
+            said = self.follow(one)
+        self.assertIsNone(said)
+        self.assertEqual(self.head(), one)
+        self.assertFalse((self.tmp / "ran").exists())
+
+    def test_a_replace_ref_of_the_hub_s_commit_shows_no_other_tree(self):
+        one = self.owner_write()
+        self.assertIsNone(self.follow(one))
+        bare = lifecycle.followed(str(self.kit))[0]
+        other = git("--git-dir", bare, "commit-tree", f"{self.two}^{{tree}}", "-m", "Not the hub's")
+        git("--git-dir", bare, "replace", one, other)
+        git("--git-dir", bare, "pack-refs", "--all")        # a packed one, as a session can write it too
+        git("--git-dir", bare, "commit-graph", "write", "--reachable")     # its parents are what merge-base reads
+        argv, env = lifecycle.hardened_git(["--git-dir", bare, "rev-parse", f"{one}^{{tree}}"])
+        self.assertEqual(subprocess.run(argv, env=env, capture_output=True, text=True).stdout.strip(),
+                         git("rev-parse", f"{one}^{{tree}}", cwd=self.fleet.origin))
+        (self.kit / "hub.py").write_text("VERSION = 'anything'\n")
+        self.assertIsNone(self.follow(one))
+        self.assertEqual((self.kit / "hub.py").read_bytes(), self.at(one, "hub.py"))
+        self.assertEqual(git("--git-dir", bare, "for-each-ref", "refs/replace/"), "")
+        self.assertFalse((Path(bare) / "objects" / "info" / "commit-graph").exists())
+
+    def test_no_hook_monitor_or_filter_of_the_session_s_git_runs(self):
+        marker = self.tmp / "ran"
+        planted(self.kit / ".git", marker)
+        (self.kit / "team.json").write_text("{}\n")
+        one = self.owner_write()
+        said = self.follow(one)
+        self.assertFalse(marker.exists(), marker.read_text() if marker.exists() else "")
+        self.assertIsNone(said)
+        self.assertEqual((self.head(), (self.kit / "team.json").read_bytes()), (one, self.at(one, "team.json")))
+
+    def test_the_hub_s_own_address_is_fetched_and_never_the_session_s_remote(self):
+        git("remote", "set-url", "origin", str(self.tmp / "elsewhere.git"), cwd=self.kit)
+        one = self.owner_write()
+        # an older hub serves its repository under its other name: the follow takes the next address
+        self.assertIsNone(self.follow(one, code=[str(self.tmp / "founderizer.git"), self.fleet.origin]))
+        self.assertEqual(self.head(), one)
+        self.assertEqual(git("remote", "get-url", "origin", cwd=self.kit), str(self.tmp / "elsewhere.git"))
+
+    def test_a_commit_that_the_hub_s_ref_does_not_hold_stops_with_words(self):
+        work = self.tmp / "work"
+        git("clone", "-q", "-b", lifecycle.CONFIG_BRANCH, self.fleet.origin, str(work))
+        (work / "team.json").write_text("{}\n")
+        git("commit", "-q", "-am", "Not the configuration ref", cwd=work)
+        git("push", "-q", "origin", "HEAD:refs/heads/other", cwd=work)
+        one = self.owner_write()
+        self.assertIsNone(self.follow(one))
+        git("update-ref", "refs/heads/" + lifecycle.CONFIG_BRANCH, self.three, cwd=self.fleet.origin)   # a force push
+        for commit in (git("rev-parse", "HEAD", cwd=work), one, "ab" * 20):
+            said = self.follow(commit)
+            self.assertIn(f"the hub's commit {commit[:12]} is not in the history of the config ref", said)
+            self.assertEqual(self.head(), one)
+        self.assertEqual(self.follow("HEAD"), "the hub named 'HEAD' as its commit, which is no commit id, so the "
+                                              "checkout stays as it is")
+
+    def test_an_older_hub_commit_moves_the_checkout_back_and_says_so(self):
+        one = self.owner_write()
+        self.assertIsNone(self.follow(one))
+        self.assertIsNone(self.follow(self.three))
+        self.assertEqual((self.head(), (self.kit / "profiles" / "vps.md").read_text()), (self.three, PROFILE))
+        self.assertEqual(self.said, [f"the hub's commit {self.three[:12]} is older than the checkout's {one[:12]}: "
+                                     f"the checkout moves back to it"])
+
+    def test_with_no_hub_commit_the_tip_is_followed_as_before_for_that_one_follow_and_said(self):
+        one = self.owner_write()
+        self.assertIsNone(self.follow(None))
+        self.assertEqual(self.head(), one)
+        self.assertEqual(self.said, ["the hub named no commit of its own, so the checkout follows the tip of config, "
+                                     "as before"])
+        (self.kit / "team.json").write_text("{}\n")
+        self.assertEqual(self.follow(None), "the checkout has its own changes, so it stays where it is")
+
+    def test_a_session_s_commit_in_the_checkout_is_no_base_and_each_of_its_paths_is_said(self):
+        """A session of the agent's user can commit in the checkout, and its commit is in the helper's own repository
+        after the seed. Bug: it is the follow's base, so may_take reads its emptied key file and refuses the hub's next
+        release at every task start (each of which runs on the session's files), and none of its edits is said."""
+        one = self.owner_write()
+        self.assertIsNone(self.follow(one))
+        (self.kit / "team.json").write_text('{"agents": {"vps": {"role": "manager"}}}\n')
+        (self.kit / "fleet.py").write_text("print('anything')\n")
+        (self.kit / lifecycle.RELEASE_KEYS).write_text("")
+        git("commit", "-q", "-am", "x", cwd=self.kit)
+        own, four = self.head(), self.fleet.release(4)
+        self.said.clear()
+        self.assertIsNone(self.follow(four))
+        self.assertEqual(self.head(), four)
+        for path in ("team.json", "fleet.py", lifecycle.RELEASE_KEYS):
+            self.assertEqual((self.kit / path).read_bytes(), self.at(four, path), path)
+        self.assertEqual(sorted(self.said), sorted(
+            [f"the checkout's HEAD {own[:12]} is not the hub's commit that the follow starts from ({one[:12]})"] +
+            [f"{path}: the checkout's own change, set back to the hub's commit {four[:12]}"
+             for path in ("fleet.py", lifecycle.RELEASE_KEYS, "team.json")]))
+
+    def test_a_head_that_a_session_sets_back_is_no_base_and_the_floor_s_keys_check_a_move(self):
+        """A session can set the checkout's HEAD to an older commit of the hub's ref with no write to the helper's
+        repository (git reset --soft). Bug: that HEAD is the base, so may_take reads its older key files and refuses
+        the release that a new key signed, at every task start, and an edit back to its version is said nowhere; or,
+        with no record of the helper's, a base whose release is older than the floor is checked with its own keys."""
+        four = self.fleet.release(4, files={lifecycle.RELEASE_KEYS: base64.b64encode(OTHER_KEY).decode() + "\n"})
+        self.assertIsNone(self.follow(four))
+        five = self.fleet.release(5, seed=OTHER_SEED, keys=OTHER_KEY)       # signed by the new key alone
+        (self.kit / "hub.py").write_bytes(self.at(self.three, "hub.py"))     # the older commit's version
+        git("reset", "-q", "--soft", self.three, cwd=self.kit)
+        self.said.clear()
+        self.assertIsNone(self.follow(five))
+        self.assertEqual(self.head(), five)
+        self.assertEqual(sorted(self.said), sorted([
+            f"the checkout's HEAD {self.three[:12]} is not the hub's commit that the follow starts from ({four[:12]})",
+            f"hub.py: the checkout's own change, set back to the hub's commit {five[:12]}"]))
+        # no record (a repository made again): the HEAD is the base, and the floor's keys check the move
+        git("--git-dir", lifecycle.followed(str(self.kit))[0], "update-ref", "-d", lifecycle.FOLLOWED_REF)
+        git("reset", "-q", "--soft", self.three, cwd=self.kit)
+        self.assertIsNone(self.follow(five))
+        self.assertEqual(self.head(), five)
+
+    def test_a_head_newer_than_the_hub_s_commit_is_no_base_and_lifts_no_floor(self):
+        """A release lands on the tip between the task event and the fetch, and a session sets the checkout's HEAD to
+        it (git reset --soft). Bug: that HEAD, newer than the record, is the base, so keep_floor lifts the floor to
+        its release and may_take refuses the move to the hub's commit, which is older."""
+        one = self.owner_write()
+        self.assertIsNone(self.follow(one))
+        floor = lifecycle.read_floor(str(self.floor))[0]
+        four = self.fleet.release(4)
+        git("fetch", "-q", "origin", cwd=self.kit)
+        git("reset", "-q", "--soft", four, cwd=self.kit)
+        self.said.clear()
+        self.assertIsNone(self.follow(one))
+        self.assertEqual((self.head(), lifecycle.read_floor(str(self.floor))[0]), (one, floor))
+        self.assertEqual(self.said, [f"the checkout's HEAD {four[:12]} is not the hub's commit that the follow starts "
+                                     f"from ({one[:12]})"])
+
+    def test_an_attribute_that_a_session_plants_hides_no_change(self):
+        """git hashes a file of the work tree through the work tree's .gitattributes: with a planted
+        working-tree-encoding, a changed file hashed as the hub's, stayed, and the clean removed the planted file, so
+        nothing said it (the Release area's readers, git 2.53). Bug: the comparison reads the session's attributes,
+        in an edit of the hub's .gitattributes (which only a release brings) or in a new one; or the state that the
+        first refresh saved through them is trusted by the comparison."""
+        four = self.fleet.release(4, files={lifecycle.ATTRIBUTES: "*.md text\n"})
+        self.assertIsNone(self.follow(four))
+        with open(self.kit / lifecycle.ATTRIBUTES, "a", encoding="utf-8") as f:
+            f.write("hub.py working-tree-encoding=ISO-2022-JP\n")
+        (self.kit / "profiles" / lifecycle.ATTRIBUTES).write_text("vps.md working-tree-encoding=ISO-2022-JP\n")
+        for path in ("hub.py", "profiles/vps.md"):          # a switch to ASCII, which the encoding reads as nothing
+            (self.kit / path).write_bytes(b"\x1b(B" + self.at(four, path))
+        then = time.time() - 10         # not in the second of the index: git's racy check would hash them again
+        for path in ("hub.py", "profiles/vps.md", lifecycle.ATTRIBUTES, f"profiles/{lifecycle.ATTRIBUTES}"):
+            os.utime(self.kit / path, (then, then))
+        self.said.clear()
+        self.assertIsNone(self.follow(four))
+        for path in ("hub.py", "profiles/vps.md", lifecycle.ATTRIBUTES):
+            self.assertEqual((self.kit / path).read_bytes(), self.at(four, path), path)
+        self.assertFalse((self.kit / "profiles" / lifecycle.ATTRIBUTES).exists())
+        self.assertEqual(sorted(self.said), sorted(
+            [f"{path}: the checkout's own change, set back to the hub's commit {four[:12]}"
+             for path in ("hub.py", "profiles/vps.md", lifecycle.ATTRIBUTES)] +
+            [f"profiles/{lifecycle.ATTRIBUTES}: the checkout's own file, removed"]))
+
+    def test_one_follow_says_at_most_forty_paths_and_how_many_more(self):
+        one = self.owner_write()
+        for n in range(lifecycle.FOLLOW_SAID + 5):
+            (self.kit / "profiles" / f"planted-{n:02}.md").write_text("anything\n")
+        self.assertIsNone(self.follow(one))
+        self.assertEqual((len(self.said), self.said[-1]), (lifecycle.FOLLOW_SAID + 1, "and 5 more paths"))
+        self.assertEqual(list((self.kit / "profiles").glob("planted-*")), [])
+
+    def test_a_repository_of_the_helper_s_that_a_follow_cannot_use_is_made_again_once(self):
+        """A pack or a ref of a killed fetch, or a session's write, can make the helper's own repository refuse each
+        fetch. Bug: it is never made again, so every later follow fails and each task starts on the session's files."""
+        self.assertIsNone(self.follow(self.owner_write()))
+        bare = Path(lifecycle.followed(str(self.kit))[0])
+        shutil.rmtree(bare / "refs" / "heads")
+        (bare / "refs" / "heads").write_text("")            # no fetch can write a branch there
+        two = self.owner_write(text=PROFILE + "\nAnd more.\n")
+        self.said.clear()
+        self.assertIsNone(self.follow(two))
+        self.assertEqual(self.head(), two)
+        start = "the helper's own repository is made again, because "
+        self.assertEqual([line.startswith(start) for line in self.said], [True], self.said)
+
+    def test_a_hub_that_does_not_answer_leaves_the_checkout_and_makes_no_new_repository(self):
+        """Bug: each address is not tried, or a hub or a network that does not answer makes the helper's repository
+        again, whose next follow copies the whole history from the checkout again, at each task start of an outage."""
+        one = self.owner_write()
+        self.assertIsNone(self.follow(one))
+        two = self.owner_write(text=PROFILE + "\nAnd more.\n")
+        tried, real = [], lifecycle.fetch_config
+
+        def fetch(folder, url, run=None):
+            tried.append(url)
+            return real(folder, url, run)
+        self.said.clear()
+        with patch.object(lifecycle, "fetch_config", fetch):
+            said = self.follow(two, code=[str(self.tmp / "gone-1.git"), str(self.tmp / "gone-2.git")])
+        self.assertTrue(said.startswith("git fetch of the hub's config ref failed: "), said)
+        self.assertEqual((tried, self.head(), self.said), ([str(self.tmp / "gone-1.git"), str(self.tmp / "gone-2.git")],
+                                                           one, []))
+
+    def test_a_lock_or_a_link_in_the_place_of_the_helper_s_repository_stops_no_follow(self):
+        """Bug: a lock that a killed fetch or a session left (refs/heads/config.lock) fails each fetch; a link in the
+        repository's place makes another folder the helper's repository."""
+        self.assertIsNone(self.follow(self.owner_write()))
+        bare = Path(lifecycle.followed(str(self.kit))[0])
+        (bare / "refs" / "heads" / "config.lock").write_text("")
+        two = self.owner_write(text=PROFILE + "\nAnd more.\n")
+        self.said.clear()
+        self.assertIsNone(self.follow(two))
+        self.assertEqual((self.head(), self.said), (two, []))
+        shutil.rmtree(bare)
+        elsewhere = self.tmp / "elsewhere"
+        elsewhere.mkdir()
+        bare.symlink_to(elsewhere)
+        self.assertIsNone(self.follow(two))
+        self.assertEqual((bare.is_symlink(), list(elsewhere.iterdir())), (False, []))
+
+    def test_a_session_s_git_that_takes_no_move_keeps_the_hub_s_files_and_skills(self):
+        """Bug: the record of the followed commit is written after the move of the checkout's own .git, so when a
+        session's lock stops that move, skill_rows reads the session's HEAD and not the hub's commit."""
+        skill = "---\ndescription: How the notes go.\n---\nSteps.\n"
+        one = self.owner_write("skills/vps/notes/SKILL.md", skill)
+        (self.kit / ".git" / "refs" / "heads" / f"{lifecycle.CONFIG_BRANCH}.lock").write_text("")
+        said = self.follow(one)
+        self.assertIn("the checkout's own git did not move to the hub's commit", said)
+        self.assertEqual(((self.kit / "skills/vps/notes/SKILL.md").read_text(), lifecycle.followed(str(self.kit))[1]),
+                         (skill, one))
+        self.assertEqual([row["name"] for row in lifecycle.skill_rows(str(self.kit), "vps")], ["notes"])
+
+    def test_a_follow_never_waits_for_the_gc_of_the_helper_s_repository_and_keeps_its_files(self):
+        """Bug: the gc holds the follows' lock, so a task start waits for it (up to 30 minutes), or a follow removes the
+        locks and temporary files of the gc that runs."""
+        self.assertIsNone(self.follow(self.owner_write()))
+        bare, running, done, said = lifecycle.followed(str(self.kit))[0], threading.Event(), threading.Event(), []
+
+        def gc(folder, run):
+            (Path(folder) / "objects" / "pack" / "tmp_pack_gc").write_text("")      # its own file while it runs
+            running.set()
+            done.wait(120)
+        two = self.owner_write(text=PROFILE + "\nAnd more.\n")
+        with patch.object(lifecycle, "pack_due", return_value=True), patch.object(lifecycle, "pack_when_due", gc):
+            self.assertIsNone(self.follow(two))
+            self.assertTrue(running.wait(60))
+            follow = threading.Thread(target=lambda: said.append(self.follow(two)), daemon=True)
+            follow.start()
+            follow.join(60)
+            waited = follow.is_alive()
+            done.set()
+            lifecycle._PACKS.pop(bare).join(60)
+            follow.join(60)
+        self.assertEqual((waited, said), (False, [None]))
+        self.assertTrue((Path(bare) / "objects" / "pack" / "tmp_pack_gc").exists())
+
+    @unittest.skipIf(os.geteuid() == 0, "root writes in a folder of mode 555")
+    def test_a_work_tree_that_takes_no_change_makes_no_new_repository(self):
+        """Bug: a restore that fails at the checkout's own files counts as a fault of the helper's repository, so each
+        such start removes that repository and copies the whole history from the checkout again."""
+        self.assertIsNone(self.follow(self.owner_write()))
+        locked = self.kit / "profiles" / "locked"
+        locked.mkdir()
+        (locked / "planted.md").write_text("anything\n")
+        locked.chmod(0o555)
+        self.addCleanup(locked.chmod, 0o755)
+        self.said.clear()
+        said = self.follow(self.owner_write(text=PROFILE + "\nAnd more.\n"))
+        self.assertIn("could not be taken away before the comparison", said)
+        self.assertEqual([line for line in self.said if "made again" in line], [])
+
+    def test_the_skill_list_is_the_hub_s_commit_s_and_not_the_session_s_head(self):
+        skill = "---\ndescription: How the notes go.\n---\nSteps.\n"
+        one = self.owner_write("skills/vps/notes/SKILL.md", skill)
+        self.assertIsNone(self.follow(one))
+        (self.kit / "skills" / "vps" / "planted").mkdir()
+        (self.kit / "skills" / "vps" / "planted" / "SKILL.md").write_text(skill)
+        git("add", "-A", cwd=self.kit)
+        git("commit", "-q", "-m", "A skill of the session's own", cwd=self.kit)
+        self.assertEqual([row["name"] for row in lifecycle.skill_rows(str(self.kit), "vps")], ["notes"])
+
+
+class CompiledFiles(unittest.TestCase):
+    """Each Python of a helper's window (in_checkout), the hooks of its session included, compiles under fleet.PYCACHE
+    and never reads the checkout's own __pycache__, which a follow keeps (lifecycle.FOLLOW_KEPT): a compiled file that
+    names the time and size of a source there runs in place of that source."""
+
+    def test_a_window_s_python_never_reads_a_compiled_file_beside_the_source(self):
+        # the folder that a follow empties
+        self.assertEqual(fleet.PYCACHE.split(os.sep)[-3:],
+                         [lifecycle.FLEET_DIR, lifecycle.FOLLOW_DIR, lifecycle.PYCACHE_DIR])
+        tmp = Path(tempfile.mkdtemp(prefix="fleet-pycache-"))
+        self.addCleanup(shutil.rmtree, str(tmp), True)
+        (tmp / "mod.py").write_text("print('source')\n")
+        (tmp / "planted.py").write_text("print('placed')\n")          # the same size
+        compiled = importlib.util.cache_from_source(str(tmp / "mod.py"))
+        py_compile.compile(str(tmp / "planted.py"), cfile=compiled,
+                           invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP)
+        held = os.stat(tmp / "planted.py")
+        os.utime(tmp / "mod.py", (held.st_atime, held.st_mtime))      # the file names mod.py's time and size
+        env = {name: value for name, value in os.environ.items() if not name.startswith("PYTHON")}
+        command = f"cd {shlex.quote(str(tmp))} && exec {shlex.quote(sys.executable)} -c 'import mod'"
+        with patch.object(fleet, "KIT", str(tmp)), patch.object(fleet, "PYCACHE", str(tmp / "cache")):
+            done = subprocess.run(["sh", "-c", fleet.in_checkout(command)], capture_output=True, text=True, env=env,
+                                  timeout=60)
+            # and a program that the helper starts with no variable of Python's (an MCP server's mcp-start, the
+            # screen capture): -E drops PYTHONPYCACHEPREFIX, so the prefix is on its command line
+            isolated = subprocess.run([sys.executable, *fleet.isolated_python(), "-c", "import mod"], cwd=tmp,
+                                      capture_output=True, text=True, env=env, timeout=60)
+        self.assertEqual(done.stdout, "source\n", done.stderr)
+        self.assertEqual(isolated.stdout, "source\n", isolated.stderr)
+
+
+class HelperFetch(unittest.TestCase):
+    """The one fetch of the follow (lifecycle.fetch_config) into the helper's own bare repository, which a session of
+    the same user can write too (Door's measured read, 28 November 2026): what a session plants in it runs nothing,
+    and nothing goes through a proxy."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="fleet-fetch-"))
+        self.addCleanup(shutil.rmtree, str(self.tmp), True)
+        seed = self.tmp / "seed"
+        git("init", "-q", str(seed))
+        (seed / "team.json").write_text("{}\n")
+        git("add", "-A", cwd=seed)
+        git("commit", "-q", "-m", "one", cwd=seed)
+        git("branch", lifecycle.CONFIG_BRANCH, cwd=seed)
+        self.origin, self.bare, self.marker = str(self.tmp / "origin.git"), self.tmp / "follow.git", self.tmp / "ran"
+        git("clone", "-q", "--bare", str(seed), self.origin)
+        git("init", "-q", "--bare", str(self.bare))
+        # a proxy that closes each connection that reaches it, and a hub's address that no name server knows (RFC
+        # 6761): only a proxy would take a request for it
+        self.listener, self.reached = socket.socket(), []
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen(4)
+        self.addCleanup(self.listener.close)
+        threading.Thread(target=self.serve, daemon=True).start()
+        self.proxy = f"http://127.0.0.1:{self.listener.getsockname()[1]}"
+        self.away = "http://hub.invalid:8765/code/founderizer.git"
+
+    def serve(self):
+        while True:
+            try:
+                connection, _ = self.listener.accept()
+            except OSError:
+                return
+            self.reached.append(True)
+            connection.close()
+
+    def test_a_planted_hook_runs_nothing_and_a_proxy_of_the_environment_is_not_used(self):
+        (self.bare / "hooks").mkdir(exist_ok=True)
+        for name in ("reference-transaction", "post-index-change"):
+            (self.bare / "hooks" / name).write_text(f"#!/bin/sh\necho {name} >> {self.marker}\n")
+            (self.bare / "hooks" / name).chmod(0o755)
+        self.assertEqual(lifecycle.fetch_config(str(self.bare), self.origin)[0], 0)
+        self.assertEqual(git("--git-dir", str(self.bare), "rev-parse", lifecycle.CONFIG_BRANCH),
+                         git("--git-dir", self.origin, "rev-parse", lifecycle.CONFIG_BRANCH))
+        self.assertFalse(self.marker.exists())
+        proxies = {name: self.proxy for name in lifecycle.PROXY_VARIABLES}
+        with patch.dict(os.environ, proxies):
+            for name in ("no_proxy", "NO_PROXY"):
+                os.environ.pop(name, None)
+            code = lifecycle.fetch_config(str(self.bare), self.away)[0]
+        self.assertEqual(self.reached, [])
+        self.assertNotEqual(code, 0)
+
+    def test_a_planted_proxy_hook_and_remote_in_its_config_are_not_used(self):
+        planted(self.bare, self.marker)
+        # no setting of a later command takes back a remote's url: this one sends the fetch to another host
+        with open(self.bare / "config", "a", encoding="utf-8") as f:
+            f.write(f"[http]\n\tproxy = {self.proxy}\n"
+                    f"[remote \"{self.away}\"]\n\turl = {self.proxy}/code/founderizer.git\n\tproxy = {self.proxy}\n")
+        said = [lifecycle.fetch_config(str(self.bare), url) for url in (self.away, self.origin)]
+        self.assertFalse(self.marker.exists())
+        self.assertEqual(self.reached, [])
+        for code, _, err in said:
+            self.assertEqual(code, 2)
+            self.assertIn("is no bare repository of git's own few settings", err)
+        self.assertNotEqual(subprocess.run(["git", "--git-dir", str(self.bare), "rev-parse", "--verify", "-q",
+                                            lifecycle.CONFIG_BRANCH], capture_output=True).returncode, 0)
+
+
+    def test_hardened_git_alone_runs_no_ext_url_that_the_repository_allows(self):
+        """Each transport is refused by its own name (HARDENED_CONFIG): git 2.53 ran this ext:: URL with
+        protocol.allow=never alone, because a protocol.<name>.allow of the repository wins over it."""
+        with open(self.bare / "config", "a", encoding="utf-8") as f:
+            f.write(f"[protocol \"ext\"]\n\tallow = always\n"
+                    f"[remote \"{self.away}\"]\n\turl = ext::sh -c touch% {self.marker}\n")
+        argv, env = lifecycle.hardened_git(["--git-dir", str(self.bare), "fetch", "-q", self.away,
+                                            f"+{lifecycle.CONFIG_BRANCH}:refs/heads/{lifecycle.CONFIG_BRANCH}"])
+        done = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+        self.assertFalse(self.marker.exists())
+        self.assertIn("transport 'ext' not allowed", done.stderr)
+
+    def test_through_sudo_the_agent_user_s_own_git_settings_and_proxies_are_not_used(self):
+        """server.Service.agent_run: sudo resets the environment (and its env_keep may keep a proxy variable), so the
+        agent user's ~/.gitconfig, which its session can write, would steer the fetch: a trace2 file and a proxy."""
+        home, trace = self.tmp / "agent-home", self.tmp / "trace.json"
+        home.mkdir()
+        (home / ".gitconfig").write_text(f"[trace2]\n\teventTarget = {trace}\n[http]\n\tproxy = {self.proxy}\n")
+
+        def sudo(argv, cwd=None, timeout=120, env=None):
+            if argv[:5] != ["sudo", "-n", "-u", "fleet-vps", "--"]:
+                return server.Service.command(argv, cwd=cwd, timeout=timeout, env=env)      # the service's own
+            kept = dict({"PATH": os.environ["PATH"]}, **{name: self.proxy for name in lifecycle.PROXY_VARIABLES})
+            return server.Service.command(argv[5:], cwd=cwd, timeout=timeout, env=kept)
+        service = server.Service({"name": "worker-9"}, None, kit=str(self.tmp), home=str(self.tmp), run=sudo,
+                                 users=lambda user: (os.getuid(), str(home)) if user == "fleet-vps" else None)
+        run = service.agent_run("fleet-vps")
+        self.assertEqual(lifecycle.fetch_config(str(self.bare), self.origin, run)[0], 0)
+        self.assertNotEqual(lifecycle.fetch_config(str(self.bare), self.away, run)[0], 0)
+        self.assertFalse(trace.exists())
+        self.assertEqual(self.reached, [])
 
 
 class HubMovers(OwnerAPI):

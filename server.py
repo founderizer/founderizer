@@ -508,6 +508,10 @@ class Service:
         self.life = life or lifecycle.Lifecycle(kit, None, {}, None, lambda: False, platform_name=platform, home=home)
         self.loaded = self.revision()
         self.desired = self.last_report = None
+        # the hub's own commit of its configuration ref, beside desired_revision in the status answer
+        # (lifecycle.CONFIG_HEAD): the checkouts follow exactly it, from the hub's own address (self.code)
+        self.config_head = None
+        self.code = lifecycle.code_addresses(getattr(hub, "url", None))
         self.chrome_opened = self.report_at = None      # keep_chrome: when it last opened Chrome, and the reading due
         self.stuck = None               # a revision that did not fast-forward: no new try for it
         self.updating = None            # the revision that this checkout moves to now, which each reading says
@@ -579,8 +583,14 @@ class Service:
         return self.as_agent(user, ["sh", "-c", 'cd "$1" && shift && exec "$@"', "sh", folder] + list(argv)), None
 
     def agent_run(self, user):
-        """A `run` for another module (lifecycle), every command of it taken as that agent's own user."""
+        """A `run` for another module (lifecycle), every command of it taken as that agent's own user. sudo does not
+        pass the environment of a hardened git (lifecycle.hardened_git, which a caller gives with `env`) on, so that
+        agent's own git settings, which its session can write, would steer it: its hardening goes in the arguments,
+        through hardened_git's own `through`."""
         def run(argv, cwd=None, timeout=120, env=None):
+            if user and env is not None and argv[:1] == ["git"]:
+                argv, env = lifecycle.hardened_git(argv[1:], env, through=self.as_agent(user, []))
+                return self.run(argv, cwd=cwd, timeout=timeout, env=env)
             return self.run(self.as_agent(user, argv), cwd=cwd, timeout=timeout, env=env)
         return run
 
@@ -836,6 +846,9 @@ class Service:
         self.last_report = self.clock()
         if status == 200 and re.fullmatch(r"[0-9a-f]{40}", str(answer.get("desired_revision"))):
             self.desired = answer["desired_revision"]
+        if status == 200:
+            head = answer.get(lifecycle.CONFIG_HEAD)
+            self.config_head = head if isinstance(head, str) and lifecycle.COMMIT.fullmatch(head) else None
         if status == 200:
             self.adopt(answer.get("server"))
             self.egress_round()
@@ -1471,8 +1484,10 @@ class Service:
             if code != 0 or not self.ours(folder, agent, user):
                 raise failed("checkout", f"{shown_name(agent)}'s copy of Founderizer could not be put in its place. "
                                          f"Try again.", err or out or f"{folder} holds no copy of Founderizer's")
-        # an origin from before the split stays as it was
-        problem = lifecycle.follow_config_ref(folder, self.agent_run(user))
+        # an origin from before the split stays as it was; the hub's own commit, when its status answer named one
+        problem = lifecycle.follow_config_ref(folder, self.agent_run(user), head=self.config_head, code=self.code,
+                                              place=os.path.join(self.home_of(user), lifecycle.FLEET_DIR,
+                                                                 lifecycle.FOLLOW_DIR), tell=self.said_follow)
         if problem:
             # His words only: the one plain reason stays, git's own text goes to the log.
             own = problem.startswith("the checkout has its own changes")
@@ -1680,35 +1695,55 @@ class Service:
         error says which release and why; a later revision of the same release is refused at once. A check that did
         not end in time moves nothing either, and the next revision is checked again.
 
+        When the status answer named the hub's own commit (config_head), the checkout follows exactly that commit, from
+        the hub's own address and a bare repository of this service's own (lifecycle.follow_hub_commit), and never the
+        ref's tip; with none, the tip, as before. That commit is then the move's target, for the code that it loads too:
+        the hub's 30-second revision is taken no more after it (it is the hub's commit or older, and take refused an
+        older one, so that a newer release came one round late), and one that the commit does not hold is said and
+        not taken.
+
         A move that this process starts again for (code) is said to the hub before its check, as `updating` in a
         report at once, and the end of a move that did not happen is said at once too: the hub's approval of a
         release for customers waits while a service is in the middle of its update (autopublish.fleet_took), and
         hears a refusal at once and not at the next round. The new process reports at its start, as always. A move
         of data alone, which each task's output and each change of the owner's files makes, sends no report of its
         own: a reading runs `apt-get -s upgrade`, which can take a minute."""
-        desired = self.desired
-        if not desired or desired in (self.loaded, self.stuck):
+        desired, head = self.desired, self.config_head
+        target = head or desired
+        if not desired or target in (self.loaded, self.stuck):
             return
         if self.run(["git", "-C", self.kit, "fetch", "-q", "origin"], timeout=120)[0] != 0:
             return                      # no network: this revision keeps its try for the next round
-        code, out, _ = self.run(["git", "-C", self.kit, "diff", "--name-only", self.loaded or "HEAD", desired])
+        code, out, _ = self.run(["git", "-C", self.kit, "diff", "--name-only", self.loaded or "HEAD", target])
         loads = code == 0 and any((p.endswith(".py") and not p.startswith((lifecycle.OUTPUTS, lifecycle.SKILLS + "/")))
                                   or p == "team.json" for p in out.split())
         if loads:
-            self.updating = desired
+            self.updating = target
             self.report_now()
         # Every move under the one check (lifecycle.may_take), and the release's start check on this machine: onto
-        # the ref, and onto the hub's revision.
+        # the ref, and onto the hub's revision when no commit of the hub's was named.
         problem = "git diff failed" if code != 0 else \
-            lifecycle.follow_config_ref(self.kit, self.run, self.floor, starts="server") or \
-            lifecycle.take(self.kit, desired, self.run, self.floor, starts="server")
+            lifecycle.follow_config_ref(self.kit, self.run, self.floor, starts="server", head=head, code=self.code,
+                                        tell=self.said_follow) or \
+            (None if head else lifecycle.take(self.kit, desired, self.run, self.floor, starts="server"))
+        if head and not problem and not lifecycle.follow_holds(self.kit, desired, self.run):
+            self.said_follow(f"the hub's revision {desired[:12]} is not in the history of its own commit {head[:12]}, "
+                             f"so this server stays on that commit")
+        if isinstance(problem, lifecycle.NoAnswer):
+            # the hub's port did not answer (its own restart after a release): the target keeps its try, as a fetch
+            # of origin that failed keeps it above
+            self.said_follow(f"{problem}; this server tries {target[:12]} again at the next round")
+            if self.updating:
+                self.updating = None
+                self.report_now()
+            return
         if problem:
-            self.stuck = desired
+            self.stuck = target
             if isinstance(problem, (lifecycle.Refused, lifecycle.CheckTimedOut)):
                 print(problem, file=sys.stderr, flush=True)
             else:
                 branch = lifecycle.checkout_branch(self.kit, self.run) or "this checkout"
-                print(f"Fleet could not fast-forward {branch} to {desired[:12]}: {problem}; this server keeps "
+                print(f"Fleet could not fast-forward {branch} to {target[:12]}: {problem}; this server keeps "
                       f"{str(self.loaded)[:12]}.", file=sys.stderr, flush=True)
             if self.updating:
                 self.updating = None
@@ -1716,19 +1751,25 @@ class Service:
             return
         if loads:
             self.restart()              # a task's output and an agent's skill are no code that this service loads
-        self.loaded, self.updating = desired, None
+        self.loaded, self.updating = target, None
+
+    @staticmethod
+    def said_follow(line):
+        """One line of a follow of the hub's commit (lifecycle.follow_hub_commit), on standard error as this service's
+        other words of a move."""
+        print("checkout: " + line, file=sys.stderr, flush=True)
 
     def report_now(self):
         """A report out of the loop's turn, for the hub's view of this service's update (update). It changes nothing of
         that update: the revision that the loop moves to next comes from the loop's own report, and one that fails
         stops nothing, as the loop's next report says the same."""
-        desired = self.desired
+        desired, head = self.desired, self.config_head
         try:
             self.report(homes=False)
         except Exception as e:      # noqa: BLE001 -- a report is never worth a move
             print(f"The report of this server's update could not be sent: {type(e).__name__}", file=sys.stderr,
                   flush=True)
-        self.desired = desired
+        self.desired, self.config_head = desired, head
 
     def vault_program(self):
         """This machine's vault broker onto the vault.py of this checkout, through the one root command the

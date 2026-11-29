@@ -125,7 +125,7 @@ class ScreenFailure(unittest.TestCase):
         self.open, self.starts, self.said_by_helper = set(), [], []
         helper = fleet.Helper("dana", DANA)
         helper.tailer.home = self.tmp.name
-        helper.sync_checkout = lambda: None             # no pull of the checkout in a test
+        helper.sync_checkout = lambda *_: None             # no pull of the checkout in a test
         helper.say = self.said_by_helper.append
 
         def start_window(session, name, command):
@@ -412,7 +412,7 @@ class ScreenFailure(unittest.TestCase):
         helper.handle(dict(event, extra=dict(event["extra"], attempt=2)))
         self.assertEqual(len(self.starts), 2)
         fresh = fleet.Helper("dana", DANA)                                # a new helper process, after a restart
-        fresh.sync_checkout, fresh.say = lambda: None, self.said_by_helper.append
+        fresh.sync_checkout, fresh.say = lambda *_: None, self.said_by_helper.append
         fresh.handle(dict(event, extra=dict(event["extra"], attempt=2)))
         self.assertEqual(len(self.starts), 3)
 

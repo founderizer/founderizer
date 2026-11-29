@@ -2593,18 +2593,24 @@ def skill_rows(kit, agent=None, gifts=False):
     [] where the checkout cannot say. gifts: each row says also `given`, True for a skill that the owner gave, by the
     rule of hub.skills_given (skill_marks_at), read at the commit that HEAD names now; False where git cannot say.
     Every read takes git's own objects (GIT_NO_REPLACE_OBJECTS): a ref of `git replace` in a checkout shows no other
-    tree, file or commit in the list, nor a given skill's tree for the agent's own."""
+    tree, file or commit in the list, nor a given skill's tree for the agent's own.
+    After a follow of the hub's own commit in this process (follow_hub_commit), every read is of that commit in the
+    helper's own bare repository (followed), never of the checkout's HEAD or .git, which a session can change; each
+    read goes through hardened_git."""
+    bare, at = followed(kit)
+    where = ["--git-dir", bare] if bare else ["-C", kit]
+
     def git(args, given=None):
+        argv, env = hardened_git([*where, *args], dict(os.environ, GIT_NO_REPLACE_OBJECTS="1"))
         try:
-            done = subprocess.run(["git", "-C", kit, *args], capture_output=True, timeout=20,
-                                  env=dict(os.environ, GIT_NO_REPLACE_OBJECTS="1"),
+            done = subprocess.run(argv, capture_output=True, timeout=20, env=env,
                                   **({"input": given} if given is not None else {"stdin": subprocess.DEVNULL}))
         except (OSError, subprocess.TimeoutExpired):
             return None
         return done.stdout if done.returncode == 0 else None
-    said = git(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]) if gifts else None
+    said = git(["rev-parse", "--verify", "--quiet", f"{at or 'HEAD'}^{{commit}}"]) if gifts else None
     commit = said.decode("ascii", "replace").strip() if said else None      # one commit for the list and for its marks
-    tree = git(["ls-tree", "-r", "-t", "-z", commit or "HEAD", "--",
+    tree = git(["ls-tree", "-r", "-t", "-z", commit or at or "HEAD", "--",
                 f"{SKILLS}/{agent}/" if agent else f"{SKILLS}/"])
     found, trees = {}, {}
     for item in (tree or b"").split(b"\0"):
@@ -2636,7 +2642,7 @@ def skill_rows(kit, agent=None, gifts=False):
             break
         texts[head[0]] = blobs[end + 1:end + 1 + int(head[2])].decode("utf-8", "replace")
         at = end + 1 + int(head[2]) + 1
-    marks = (skill_marks_at(kit, commit, git) if commit and named else None) or frozenset()
+    marks = (skill_marks_at(bare or kit, commit, git) if commit and named else None) or frozenset()
     return [{"agent": owner, "name": name, "description": skill_front(texts.get(s["oid"])),
              "outside_reads": skill_front(texts.get(s["oid"]), "outside-reads"),
              "path": f"{SKILLS}/{owner}/{name}/SKILL.md", "files": sorted(s["files"]),
@@ -3232,7 +3238,528 @@ def move_origin(checkout, hub, run=None):
         "the origin could not move to the hub's own port: " + (err or out or "").strip()[-200:]
 
 
-def follow_config_ref(kit, run=None, floor=None, starts=None):
+# ---------------------------------------------------------------- exactly the hub's own commit (design P3 and D3)
+#
+# Each helper followed the TIP of origin/config before each task, through the checkout's own .git, which the agent's
+# session (the same OS user) can write: its remote, its refs, its hooks, core.fsmonitor and filter drivers, and every
+# file of the checkout, the helper's own code included. Now the hub names its own commit (CONFIG_HEAD) in the task
+# event and in a server's status answer, and the follow takes exactly that commit (follow_hub_commit): fetched into a
+# bare repository of the helper's own from the hub's own address (code_addresses), and set as the checkout's whole
+# tracked tree but outputs/. With no such commit (a hub before it), the follow of the tip stays, for that one follow.
+CONFIG_HEAD = "config_head"         # the field of the hub's task event and status answer that names the hub's commit
+FOLLOW_DIR = "follow"               # in ~/.fleet: the helper's own bare repository of each checkout that it follows
+# The names that hub.sh gives the hub's repository (founderizer.git, and fleet-pilot.git on a hub from before that
+# name), which the hub serves at CODE_PLACE (hub.served_repository): a follow fetches from the first that answers.
+HUB_REPOSITORIES = ("founderizer.git", "fleet-pilot.git")
+# The helper's own runtime paths in a checkout, which a follow leaves as they are, as gitignore patterns: it removes
+# each other untracked file and folder but outputs/. A file there beside fleet.py would run: Python puts the folder of
+# its program first on its path, so a json.py there is the json module of the helper and of its hooks (Door's read).
+FOLLOW_KEPT = (
+    # Python's compiled files of the hub's modules on the hub's machine: hubpieces writes hub.py's whole compiled file
+    # there, which a hub of 1 GB needs at a restart. The helper, its hooks and each program in its windows never read
+    # them: they compile under PYCACHE_DIR, which each follow empties (fleet.PYCACHE, fleet.in_checkout).
+    "__pycache__/",
+    # the worktrees of the sub-agents of a Claude Code session that runs in the checkout (fleet.start_window): a
+    # session's work. The rest of .claude/ goes: the helper writes nothing there, and a session's CLAUDE.md, rules,
+    # agents, commands, skills or settings there would steer the next session.
+    "/.claude/worktrees/",
+)
+# In FOLLOW_DIR: the one folder of the compiled files of the helper and of each program that it starts (fleet.PYCACHE),
+# which each follow empties: a compiled file that a session puts beside a source of the checkout, with the source's
+# time and size in its header, would run in place of the source, and a restore keeps a source that did not change.
+PYCACHE_DIR = "pycache"
+# The parts of the helper's own repository that are made again before each follow, so that nothing that a session put
+# there acts: a config, a hook, attributes, alternates, a shallow list, an index, a commit graph (a planted one gives
+# merge-base other parents), a lock. `git init` writes config and HEAD again; the objects and the refs stay, so that a
+# fetch brings only what is new. Each other lock (*.lock: a ref's, packed-refs', of a fetch or a gc that was killed)
+# goes too (follow_folder): one follow at a time runs in a repository of the helper's own.
+FOLLOW_CLEARED = ("config", "config.worktree", "HEAD", "hooks", "info", "index", "index.lock", "shallow", "commondir",
+                  "gitdir", "worktrees", "modules", "FETCH_HEAD", "objects/info/alternates",
+                  "objects/info/http-alternates", "objects/info/commit-graph", "objects/info/commit-graphs",
+                  "fleet.bundle", "refs/replace")
+FOLLOW_SEED = "refs/fleet/seed"     # the helper's own ref of the commit that a checkout held, while a fetch needs it
+# The helper's own ref of the hub's commit that the last follow took, written after its files were set: the follow's
+# base when the checkout's HEAD is no commit of the hub's ref (a session's own commit), never the session's word.
+FOLLOWED_REF = "refs/fleet/followed"
+ATTRIBUTES = ".gitattributes"       # git's file of a folder's attributes, which a restore reads as base's (_restore)
+# The file transport, which HARDENED_CONFIG refuses, for a command that reads a repository of this machine by its path:
+# the start check's clone of the helper's own repository, and the seed from the checkout's .git (seed_folder). On
+# git's command line, which wins over the GIT_CONFIG_* entries and goes through sudo with the command's other words.
+FILE_ALLOWED = ("-c", "protocol.file.allow=always")
+# When a follow packs the helper's own repository (pack_when_due): hardened_git turns off git's own housekeeping
+# (gc.auto=0, maintenance.auto=false), and the repository stays from follow to follow, so a fetch's loose objects and
+# its packs would only grow, and each read of git looks in each pack. The two counts are git's own defaults for its
+# automatic gc (gc.auto and gc.autoPackLimit), so it packs as often as a plain clone would, and never by a clock.
+FOLLOW_GC_LOOSE = 6700              # loose objects
+FOLLOW_GC_PACKS = 50                # packs
+FOLLOW_SAID = 40                    # the lines of paths that one follow says at most, then how many more there are
+_FOLLOWED = {}                      # {a checkout's path: (the helper's bare repository, the hub's commit it took)}
+_CODE_ANSWERED = {}                 # {the hub's code place: the repository name that answered last} (code_addresses)
+_FOLLOW_LOCK = threading.Lock()     # one follow at a time in this process: each makes its bare repository again
+_PACKS = {}                         # {the helper's bare repository: the thread that packs it} (_pack_later)
+_PACKING = set()                    # the bare repositories whose gc runs now, read and changed under _FOLLOW_LOCK
+
+
+def code_addresses(hub):
+    """The addresses of the fleet's code on the hub's own port, http://<host>:<port>/code/<repo>, one for each name of
+    HUB_REPOSITORIES, the one that answered last first, from the hub's own address that the caller holds (the helper's
+    HUB, the server service's hub). [] for an address of another form. Never git://, which serves no code after the
+    hub's step (c), and never a checkout's origin, which a session can change."""
+    hub = str(hub or "").strip().rstrip("/")
+    if not re.fullmatch(r"https?://[A-Za-z0-9.:\[\]-]+", hub):
+        return []
+    place = hub + CODE_PLACE.rstrip("/")
+    return [f"{place}/{name}" for name in sorted(HUB_REPOSITORIES, key=lambda name: name != _CODE_ANSWERED.get(place))]
+
+
+def fetch_config(folder, url, run=None):
+    """(exit status, output, error words) of the one fetch of the hub's configuration ref, `config` alone, into the
+    helper's own bare repository `folder`, from `url` as the command line names it (code_addresses), never from a
+    remote of a config. The repository is the same user's as a session's, so its config is read first, as hostile:
+    one that holds more than git's own few settings (BARE_CONFIG, core.bare true) stops the fetch with status 2 before
+    git fetches, because a remote.<url>.url, an insteadOf or a protocol.<name>.allow there is more than settings of a
+    later command can undo. Then hardened_git's settings and environment, and address_settings on git's command line.
+    It sends no key yet: Setup's keyed fetch (keyed_git) takes this one call's place, in the same form."""
+    run = run or _run
+    argv, env = hardened_git(["--git-dir", folder, "config", "--local", "--list", "-z"])
+    code, out, _ = run(argv, timeout=30, env=env)
+    held = [entry.split("\n", 1) for entry in (out or "").split("\0") if entry] if code == 0 else []
+    other = sorted({entry[0] for entry in held if entry[0].lower() not in BARE_CONFIG})
+    if code != 0 or other or [entry[1:] for entry in held if entry[0].lower() == "core.bare"] != [["true"]]:
+        return 2, "", (f"{folder} is no bare repository of git's own few settings" +
+                       (f" (it sets {', '.join(other[:3])})" if other else "") + ", so git does not fetch into it")
+    argv, env = hardened_git([*address_settings(url), "--git-dir", folder, "fetch", "-q", "--no-tags",
+                              "--no-write-fetch-head", url, f"+{CONFIG_BRANCH}:refs/heads/{CONFIG_BRANCH}"])
+    return run(argv, timeout=120, env=env)
+
+
+def address_settings(url):
+    """git's settings on the command line for one request to the hub's code at `url` (fetch_config, hub_answers): no
+    redirect, no proxy, no other address for its host and no credential helper; for an address that is a folder (a
+    test's hub), the file transport for that one command (FILE_ALLOWED)."""
+    if os.path.isabs(url):
+        return list(FILE_ALLOWED)
+    return [word for key in (f"http.{url}.followRedirects=false", f"http.{url}.proxy=", f"http.{url}.curloptResolve=",
+                             f"remote.{url}.proxy=", f"credential.{url}.helper=") for word in ("-c", key)]
+
+
+def hub_answers(url, run=None):
+    """True when the hub's code at `url` lists its configuration ref now: after a fetch into the helper's own
+    repository failed, it tells a repository at fault (which a new one ends: follow_hub_commit) from a hub or a
+    network that does not answer (which a new one does not end, and whose next try would copy the whole history from
+    the checkout again). In the folder "/", so that git reads the config of no repository, with hardened_git's
+    settings and address_settings."""
+    argv, env = hardened_git([*address_settings(url), "ls-remote", "-q", "--heads", url, CONFIG_BRANCH])
+    code, out, _ = (run or _run)(argv, timeout=60, cwd="/", env=env)
+    return code == 0 and bool((out or "").strip())
+
+
+def _hardened(run, local=False):
+    """`run` with hardened_git's settings and environment on each git command, and with `local` the file transport
+    (FILE_ALLOWED) on the one that reads the helper's own repository by its path: the start check's clone of it
+    (start_check); any other command as it is. A runner through sudo gives the hardening to git in its arguments
+    (server.Service.agent_run, hardened_git's `through`)."""
+    def hard(argv, timeout=20, cwd=None):
+        if not argv or argv[0] != "git":
+            return run(argv, timeout=timeout, cwd=cwd)
+        argv, env = hardened_git([*(FILE_ALLOWED if local and argv[1:2] == ["clone"] else ()), *argv[1:]])
+        return run(argv, timeout=timeout, cwd=cwd, env=env)
+    return hard
+
+
+def follow_path(kit, place, role):
+    """The path of the helper's own bare repository for checkout `kit` in `place`, for one role (follow_folder)."""
+    name = hashlib.sha256(os.path.abspath(kit).encode()).hexdigest()[:16]
+    return os.path.join(place, f"{name}-{role or 'move'}.git")
+
+
+def follow_folder(kit, place, role, run, packing=False):
+    """(the helper's own bare repository for checkout `kit`, None), or (None, why not): a folder of mode 700 in
+    `place` (the user's ~/.fleet/follow), one for each checkout and each role (START_PROGRAMS, or a mover with none),
+    made with `git init --bare` and no template. Before each follow: a file or a link in the folder's place goes (a
+    link would make the repository another folder), FOLLOW_CLEARED is made again, every lock goes (*.lock: a session's,
+    or one of a fetch that was killed), each replace ref goes (also a packed one), the files of a fetch that was cut
+    off go (tmp_*), and so does the folder of the compiled files (PYCACHE_DIR). Each step goes through `run` (a hardened
+    one), as the user whose checkout it is. packing: a git gc of the helper's runs in it now (_pack_later), whose own
+    locks and temporary files stay.
+
+    Disk: each one holds the whole history of the configuration ref, about 300 MB for the fleet's repository of
+    November 2026, once for each checkout and each role: a helper's checkout (helper) and the server service's own
+    (server). A new agent's checkout that the service follows (move) uses its own only once, which then goes
+    (follow_hub_commit)."""
+    folder = follow_path(kit, place, role)
+    for argv in (["mkdir", "-p", "-m", "700", place],
+                 ["find", place, "-mindepth", "1", "-maxdepth", "1", "-name", os.path.basename(folder), "!", "-type",
+                  "d", "-delete"],
+                 ["mkdir", "-p", "-m", "700", folder], ["chmod", "700", folder],
+                 ["rm", "-rf", "--", *(os.path.join(folder, part) for part in FOLLOW_CLEARED),
+                  os.path.join(place, PYCACHE_DIR)],
+                 *([] if packing else
+                   [["find", folder, "-type", "f", "(", "-name", "*.lock", "-o", "-name", "tmp_*", ")", "-delete"]]),
+                 ["git", "init", "-q", "--bare", "--template=", folder],
+                 ["git", "--git-dir", folder, "for-each-ref", "--format=%(refname)", "refs/replace/"]):
+        code, out, err = run(argv, timeout=60)
+        if code != 0:
+            said = ((err or out or "").strip() or f"{argv[0]} ended with {code}")[-200:]
+            return None, f"the helper's own repository {folder} could not be made: {said}"
+    for ref in (out or "").split():                 # the packed ones: a loose one went with refs/replace
+        code, _, err = run(["git", "--git-dir", folder, "update-ref", "-d", ref], timeout=60)
+        if code != 0:
+            return None, f"the helper's own repository {folder} keeps a replace ref: {(err or '').strip()[-200:]}"
+    return folder, None
+
+
+def seed_folder(bare, kit, commit, run):
+    """Bring the objects of `commit`, the commit that checkout `kit` holds, into the helper's own bare repository from
+    the checkout's own .git, before its first fetch from the hub: that one brings only what is new, where the whole
+    history (about 300 MB) would not come within fetch_config's time on a slow link, at any task start. A local
+    fetch of the commit by its id alone, no ref of the checkout's (FOLLOW_SEED holds it in the helper's repository);
+    git checks each object by its hash as it takes it, so an object that a session changed fails the fetch, and the
+    fetch from the hub then brings all. Its other side, git upload-pack, runs in the checkout's .git: git's local
+    transport gives it none of the GIT_CONFIG_* entries of hardened_git, so it gets HARDENED_CONFIG as -c settings of
+    its own command (--upload-pack), over the .git/config that a session writes; HARDENED_ENV reaches it (no settings
+    of the machine or the user, no trace). True when the objects came."""
+    pack = shlex.join(["git", *(word for key, value in HARDENED_CONFIG for word in ("-c", f"{key}={value}")),
+                       "upload-pack"])
+    argv, env = hardened_git([*FILE_ALLOWED, "--git-dir", bare, "fetch", "-q", "--no-tags", "--no-write-fetch-head",
+                              "--upload-pack", pack, os.path.join(kit, ".git"), f"+{commit}:{FOLLOW_SEED}"])
+    return run(argv, timeout=900, env=env)[0] == 0
+
+
+class BareFault(str):
+    """A follow's reason when a step of the helper's own bare repository failed, which a new repository may end
+    (follow_hub_commit); a fault of the work tree, or a refusal, is a plain str."""
+
+
+class NoAnswer(str):
+    """A follow's reason when no address of the hub's code answered, a fetch or a listing: the hub's restart or the
+    network, a try for later and never a refusal of the commit (server.Service.update keeps the target's try)."""
+
+
+def _restore(kit, bare, base, commit, run, tell):
+    """Set the tracked tree of checkout `kit`, outputs/ apart, to exactly `commit`'s, from the helper's own bare
+    repository and its own index, never the checkout's .git, and remove every other file and folder but outputs/ and
+    FOLLOW_KEPT, ignored ones and other repositories too: a session's own, and each one that `base` (the commit that
+    the checkout held) has and `commit` does not. Each path where the checkout differed from `base` is told as one line:
+    the path in git's quoting, never its content; the hub's own changes from `base` to `commit` are not told path by
+    path. Every untracked file goes, and each .gitattributes is set to base's, before the other files are compared, so
+    that no attribute of a session's hides a change. None, or why the files could not be set: a BareFault when git
+    could not read a commit of the helper's own repository (follow_hub_commit makes it again), else a str.
+
+    Git reads the helper's repository's config here too: a filter that a session writes there after fetch_config read
+    it runs at the checkout, as the session's own user. That is within the open part of W4 until a helper user of its
+    own (the design's D4), as the session's writes of the helper's objects are."""
+    tree = ["-c", "core.quotePath=true", "--git-dir", bare, "--work-tree", kit]
+
+    def git(*args):
+        code, out, err = run(["git", *tree, *args], timeout=300)
+        return code, out or "", (err or "").strip()
+
+    code, _, err = git("read-tree", base)
+    if code != 0:
+        return BareFault(f"git could not read the commit {base[:12]}: {err[-200:]}")
+    everything = ("--", ".", f":(exclude){OUTPUTS}")
+    # -ff: a folder that is a repository of its own goes too; the checkout's own .git is no path of git's
+    clean = ("clean", "-q", "-ff", "-d", "-x", *(word for kept in FOLLOW_KEPT for word in ("-e", kept)), *everything)
+    # First what could steer the comparison. git hashes a file of the work tree through the .gitattributes files of the
+    # work tree, which a session writes (a planted `x.py working-tree-encoding=ISO-2022-JP` made a changed x.py hash
+    # as base's: the Release area's readers, git 2.53). So every untracked file goes now (a .gitattributes of any case
+    # on a disk that ignores case too), and each tracked .gitattributes is set to base's (by any case: icase); one that
+    # differed is a line too. (git's --attr-source does this from 2.40 on, but Macs and Ubuntu 22.04 run older gits.)
+    # The refresh of this round hashed every file through them, and the next refresh trusts the state that it saved,
+    # so the index is read from base again when this round changed a file. The checkout below reads the index's
+    # .gitattributes first, which are `commit`'s.
+    attributes = ("--", f":(glob,icase)**/{ATTRIBUTES}", f":(exclude){OUTPUTS}")
+    git("update-index", "-q", "--refresh")          # its status only says that files differ, which diff-files names
+    code, out, err = git("diff-files", "--name-only", *attributes)
+    other, more, why = git("ls-files", "--others", *(f"--exclude={kept}" for kept in FOLLOW_KEPT), *everything)
+    if code != 0 or other != 0:
+        return f"git could not compare the checkout with the hub's commit: {(err or why)[-200:]}"
+    changed, extra = out.splitlines(), more.splitlines()
+    for args, due in ((("checkout", "-q", *attributes), changed), (clean, extra)):
+        code, _, err = git(*args) if due else (0, "", "")
+        if code != 0:
+            return f"the checkout's own files could not be taken away before the comparison: {err[-200:]}"
+    if changed or extra:
+        code, _, err = git("read-tree", base)
+        if code != 0:
+            return BareFault(f"git could not read the commit {base[:12]}: {err[-200:]}")
+    git("update-index", "-q", "--refresh")
+    code, out, err = git("diff-files", "--name-only", *everything)
+    if code != 0:
+        return f"git could not compare the checkout with the hub's commit: {err[-200:]}"
+    changed += out.splitlines()
+    if base != commit:
+        # the files' state stays for each one that the move does not change; one that differs is set below
+        code, _, err = git("read-tree", "--reset", commit)
+        if code != 0:
+            return BareFault(f"git could not read the hub's commit {commit[:12]}: {err[-200:]}")
+    # the files of base that `commit` does not have are untracked now, and go
+    steps = ([("checkout", "-q", *everything)] if changed or base != commit else []) + \
+        ([clean] if base != commit else [])
+    for args in steps:
+        code, _, err = git(*args)
+        if code != 0:
+            return f"the checkout's files could not be set to the hub's commit {commit[:12]}: {err[-200:]}"
+    lines = [f"{path}: the checkout's own change, set back to the hub's commit {commit[:12]}" for path in changed] + \
+        [f"{path}: the checkout's own file, removed" for path in extra]
+    for line in lines[:FOLLOW_SAID]:
+        tell(line)
+    if len(lines) > FOLLOW_SAID:
+        tell(f"and {len(lines) - FOLLOW_SAID} more paths")
+    return None
+
+
+def _session_git(kit, bare, commit, tip, run):
+    """Move the checkout's own .git onto `commit`, after its files were set to it: the objects from the helper's own
+    repository by a bundle (the checkout's git fetches nothing), origin/config to the hub's tip, the config branch to
+    `commit`, HEAD onto that branch, and the index to its tree, all by plumbing that runs no program of the session's
+    (hardened `run`). The helper decides and sets nothing from it; its other readers read its HEAD (the revision that
+    the helper reports, its update, a task's outputs). None, or why not."""
+    if _commit(kit, run, tip) != tip:
+        old = _commit(kit, run, "HEAD")
+        bundle = os.path.join(bare, "fleet.bundle")
+        known = [f"^{old}"] if old and _commit(bare, run, old) == old else []
+        code, out, err = _git(bare, run, "bundle", "create", "-q", bundle, f"refs/heads/{CONFIG_BRANCH}", *known,
+                              timeout=300)
+        if code == 0:
+            code, out, err = _git(kit, run, "bundle", "unbundle", bundle, timeout=300)
+        run(["rm", "-f", "--", bundle], timeout=60)
+        if code != 0:
+            return f"the checkout's own git did not take the hub's commit: {(err or out.strip())[-200:]}"
+    steps = [("update-ref", f"refs/remotes/origin/{CONFIG_BRANCH}", tip),
+             ("update-ref", f"refs/heads/{CONFIG_BRANCH}", commit)]
+    if checkout_branch(kit, run) != CONFIG_BRANCH:
+        steps += [("symbolic-ref", "HEAD", f"refs/heads/{CONFIG_BRANCH}"),
+                  ("config", f"branch.{CONFIG_BRANCH}.remote", "origin"),
+                  ("config", f"branch.{CONFIG_BRANCH}.merge", f"refs/heads/{CONFIG_BRANCH}")]
+    for args in steps + [("read-tree", commit)]:
+        code, out, err = _git(kit, run, *args)
+        if code != 0:
+            return f"the checkout's own git did not move to the hub's commit: {(err or out.strip())[-200:]}"
+    return None
+
+
+def follow_hub_commit(kit, commit, code, run=None, floor=None, starts=None, place=None, tell=None):
+    """Set checkout `kit` to exactly `commit`, the hub's own commit of its configuration ref (CONFIG_HEAD), never to
+    the ref's tip. None, or the one reason why the checkout stays as it is; `tell` (a callable that takes one line)
+    hears what changed.
+
+    The fetch goes into the helper's own bare repository (follow_folder), from the hub's own address (`code`, the
+    addresses of code_addresses, the first that answers), `config` alone (fetch_config). The fetched ref must hold
+    `commit` in its history, else the follow stops with words: a commit that a force push dropped, or one that the hub
+    holds on another branch. The move is checked as every move is (may_take, and the release's start check with
+    `starts`, as take's), from a base that the hub's ref holds: the hub's commit that the last follow took
+    (FOLLOWED_REF), or the checkout's HEAD when there is no such record or the HEAD is newer than it, and never newer
+    than `commit`, else this user's release floor; a base whose release is older than the floor is checked from the floor. A checkout's HEAD that is
+    not the base is one line to `tell`. A `commit` older than the base moves back to it too, and `tell` hears
+    that it is older. Then the checkout's whole tracked tree but outputs/ is set to exactly `commit`'s, every other
+    file and folder goes but outputs/ and FOLLOW_KEPT, and each path that differed from the base is one line to `tell`
+    (_restore): a session's edit or commit of team.json, a profile, the rules, knowledge or the helper's own code lasts
+    at most until the next follow. outputs/ is a task's work and stays as it is. Each git runs through hardened_git
+    (_hardened).
+
+    A try that fails in a step of the helper's own repository (follow_folder, a restore's git, or a fetch that failed
+    while the hub lists its ref: a lock or a pack that a killed fetch or a session left) makes that repository again
+    once, from nothing, and tries again; a refusal by a rule, a fault of the work tree, a running gc, and a hub or a
+    network that does not answer (a NoAnswer, which a caller tries again later) do not. The
+    caller of a follow that still fails says why (fleet.Helper.sync_checkout, server.Service), and the start of a task
+    whose event named the hub's commit then waits for the hub's word, which the design's P4 gives (a follow that
+    failed with a config_head, as a failed hash of the steering map). A new agent's
+    checkout (no `starts`: the server service's mover) takes its repository once, which goes after the follow.
+
+    Each window of an agent works in the one checkout (fleet.start_window), so a task's start sets back what a session
+    that still runs there changed outside outputs/, and removes its other files: before this follow a checkout with
+    changes of its own stayed as it was and the next task started on them. RULES.md ("Where work goes") keeps a
+    session's work in outputs/T-<id>/, which stays as it is, and a sub-agent's worktree stays (FOLLOW_KEPT).
+
+    The checkout's own .git is not deleted and not trusted: a session can still change its remote, refs, hooks, config
+    and objects. The follow decides nothing from it but the base, and that only when the hub's ref holds its HEAD and
+    no newer record of the helper's says otherwise; the fetch, the check and the files come from the helper's own
+    repository, with the hub's address on the command line.
+    After the files, its HEAD, branch and index move to the same commit (_session_git), so that the helper's other
+    readers of HEAD see the tree that the checkout holds; when that move fails the files are the hub's still, and
+    skill_rows reads the hub's commit (followed). The helper's own repository is the same user's, so a session can
+    write it too; its config, hooks, index, locks and commit graph are made again before each follow, and a session
+    that changes its objects or its FOLLOWED_REF is the open part of W4 until a helper user of its own (the design's
+    D4)."""
+    run, tell = run or _run, tell or (lambda line: None)
+    if not (isinstance(commit, str) and COMMIT.fullmatch(commit)):
+        return (f"the hub named {str(commit)[:44]!r} as its commit, which is no commit id, so the checkout stays as "
+                f"it is")
+    addresses = [url for url in (code or []) if isinstance(url, str) and url]
+    if not addresses:
+        return "there is no address of the hub's code, so the checkout stays as it is"
+    home = os.path.dirname(floor) if floor else os.path.join(os.path.expanduser("~"), FLEET_DIR)
+    place = place or os.path.join(home, FOLLOW_DIR)
+    folder = follow_path(kit, place, starts)
+    with _FOLLOW_LOCK:
+        _FOLLOWED.pop(os.path.abspath(kit), None)
+        try:
+            problem, again = _follow_hub_commit(kit, commit, addresses, run, floor, starts, place, tell)
+            if problem and again and folder not in _PACKING:
+                tell(f"the helper's own repository is made again, because {problem}")
+                run(["rm", "-rf", "--", folder], timeout=600)
+                problem, _ = _follow_hub_commit(kit, commit, addresses, run, floor, starts, place, tell)
+            return problem
+        except UnicodeError:            # git's words with a path that is not UTF-8
+            return "git named a path that is not UTF-8, so the checkout stays as it is"
+        finally:
+            if not starts:              # a mover's repository (about 300 MB) serves this one follow only
+                _FOLLOWED.pop(os.path.abspath(kit), None)
+                run(["rm", "-rf", "--", folder], timeout=600)
+
+
+def follow_holds(kit, rev, run=None):
+    """True when commit `rev` is the hub's commit that the last follow of checkout `kit` in this process took, or in
+    its history, read in the helper's own bare repository (followed) with hardened_git: a revision that the follow
+    has taken already (server.Service.update)."""
+    bare, at = followed(kit)
+    return bool(bare and isinstance(rev, str) and COMMIT.fullmatch(rev) and _descends(bare, _hardened(run or _run), rev,
+                                                                                        at))
+
+
+def _follow_hub_commit(kit, commit, addresses, run, floor, starts, place, tell):
+    """follow_hub_commit's one try: (None, False), or (the one reason why the checkout stays as it is, True when a new
+    repository of the helper's own may end it: a step of that repository failed, not a rule and not the network)."""
+    hard = _hardened(run)
+    packing = follow_path(kit, place, starts) in _PACKING
+    bare, problem = follow_folder(kit, place, starts, hard, packing)
+    if problem:
+        return problem, not packing
+    held = _commit(kit, hard, "HEAD")      # the checkout's own word, and only a seed: the hub's fetch decides
+    if held and _commit(bare, hard, held) != held:
+        seed_folder(bare, kit, held, run)
+    first = None
+    for url in addresses:
+        code, out, err = fetch_config(bare, url, run)
+        if code == 0:
+            break
+        first = first or (err or out or f"git ended with {code}").strip()
+    else:
+        said = f"git fetch of the hub's {CONFIG_BRANCH} ref failed: {first[-200:]}"
+        answers = any(hub_answers(url, run) for url in addresses)
+        return (said if answers else NoAnswer(said)), answers
+    _git(bare, hard, "update-ref", "-d", FOLLOW_SEED)
+    place_of, _, name = url.rpartition("/")
+    _CODE_ANSWERED[place_of] = name
+    tip = _commit(bare, hard, f"refs/heads/{CONFIG_BRANCH}")
+    if not tip:
+        return f"the hub served no {CONFIG_BRANCH} ref, so the checkout stays as it is", False
+    if _commit(bare, hard, commit) != commit or not _descends(bare, hard, commit, tip):
+        return (f"the hub's commit {commit[:12]} is not in the history of the {CONFIG_BRANCH} ref that the hub serves "
+                f"({tip[:12]}), so the checkout stays as it is"), False
+    # The base: the commit that the checkout holds, against which the session's changes are said, and from which the
+    # move is checked (the keys of may_take). First the helper's own record of the hub's commit that the last follow
+    # took: a session can set the checkout's HEAD to any commit of the hub's ref with no write to this repository
+    # (`git reset --soft <an older commit>`), whose older key files refuse a release that a newer key signed, and whose
+    # older files hide an edit back to them. The HEAD only when there is no record, or when it is newer than the record
+    # (a take of a release, a follow of the tip since), and never newer than `commit`: a HEAD that a session set to a
+    # newer release of the tip would lift the floor above `commit` (keep_floor) and refuse the move. A base whose
+    # release is older than this user's floor is checked from the floor (its keys): a HEAD that a session set back on
+    # a repository with no record.
+    lowest = read_floor(floor)[0]
+    lowest = lowest if lowest and _commit(bare, hard, lowest) == lowest else None
+
+    def held(rev):
+        return bool(rev) and _commit(bare, hard, rev) == rev and _descends(bare, hard, rev, tip)
+    old, last = _commit(kit, hard, "HEAD"), _commit(bare, hard, FOLLOWED_REF)
+    last = last if held(last) else None
+    base = old if held(old) and (not last or _descends(bare, hard, last, old)) and _descends(bare, hard, old, commit) \
+        else last
+    if old and base and old != base:
+        tell(f"the checkout's HEAD {old[:12]} is not the hub's commit that the follow starts from ({base[:12]})")
+    elif old and not base:
+        tell(f"the checkout's HEAD {old[:12]} is no commit of the hub's {CONFIG_BRANCH} ref")
+    runs = released(_blob(bare, hard, base, RELEASE_FILE) or "")[0] if base else None
+    check = lowest if lowest and (not base or runs and runs != lowest and _descends(bare, hard, runs, lowest)) \
+        else base
+    base = base or lowest
+    if not base:
+        return (f"the checkout's HEAD ({old[:12] if old else 'none'}) is no commit of the hub's {CONFIG_BRANCH} ref, "
+                f"and neither the helper's own record nor a release floor of this user is one, so the checkout stays "
+                f"as it is"), False
+    if base != commit and _descends(bare, hard, commit, base):
+        tell(f"the hub's commit {commit[:12]} is older than the checkout's {base[:12]}: the checkout moves back to it")
+    keep_floor(bare, floor, hard, head=check)
+    problem = may_take(bare, commit, hard, floor, head=check) or \
+        (start_problem(bare, commit, starts, _hardened(run, local=True), head=check, floor=floor) if starts else None)
+    if problem:
+        return problem, False
+    with OUTPUTS_MOVE:
+        problem = _restore(kit, bare, base, commit, hard, tell)
+        if problem:
+            return problem, isinstance(problem, BareFault)
+        # the files are the hub's commit now: skill_rows reads it, the next follow starts from it, the floor follows
+        _FOLLOWED[os.path.abspath(kit)] = (bare, commit)
+        _git(bare, hard, "update-ref", FOLLOWED_REF, commit)
+        keep_floor(bare, floor, hard, head=commit)
+        problem = _session_git(kit, bare, commit, tip, hard)
+    if problem:
+        return problem, False
+    if starts:                          # a mover's repository goes at once (follow_hub_commit)
+        due = pack_due(bare, hard)
+        if isinstance(due, str):
+            tell(due)
+        elif due:
+            _pack_later(bare, hard, tell)
+    return None, False
+
+
+def pack_due(bare, run):
+    """True when git's own count says that the helper's own bare repository wants a pack: more than FOLLOW_GC_LOOSE
+    loose objects or more than FOLLOW_GC_PACKS packs; None when it does not; or why it could not count, in a few
+    words."""
+    code, out, err = _git(bare, run, "count-objects", "-v")
+    counts = dict(line.split(": ", 1) for line in (out or "").splitlines() if ": " in line) if code == 0 else {}
+    loose, packs = counts.get("count", ""), counts.get("packs", "")
+    if not (loose.isdigit() and packs.isdigit()):
+        return f"git could not count the objects of the helper's own repository: {(err or out).strip()[-200:]}"
+    return True if int(loose) > FOLLOW_GC_LOOSE or int(packs) > FOLLOW_GC_PACKS else None
+
+
+def pack_when_due(bare, run):
+    """Pack the helper's own bare repository with a foreground, hardened `git gc` (no key, no hook, nothing detached)
+    when pack_due says so. None, or why it could not count or pack, in a few words."""
+    due = pack_due(bare, run)
+    if due is not True:
+        return due
+    code, out, err = _git(bare, run, "gc", "-q", timeout=1800)
+    return None if code == 0 else f"git could not pack the helper's own repository: {(err or out).strip()[-200:]}"
+
+
+def _pack_later(bare, run, tell):
+    """pack_when_due off the task's start: in a thread of its own, which starts once the follow that found it due has
+    ended (it takes the follows' lock only to mark the repository in _PACKING) and holds no lock of the follows while
+    git gc runs, which can take minutes: a follow never waits for it. A follow that meets a running gc goes on with the
+    repository as it is: it keeps its locks and temporary files (follow_folder) and does not make it again
+    (follow_hub_commit). git itself lets a fetch and a gc run in one repository at once."""
+    def pack():
+        with _FOLLOW_LOCK:
+            if bare in _PACKING:
+                return
+            _PACKING.add(bare)
+        try:
+            problem = pack_when_due(bare, run)
+        finally:
+            with _FOLLOW_LOCK:
+                _PACKING.discard(bare)
+        if problem:
+            tell(problem)
+    held = _PACKS.get(bare)
+    if held and held.is_alive():
+        return
+    _PACKS[bare] = threading.Thread(target=pack, name="follow-pack", daemon=True)
+    _PACKS[bare].start()
+
+
+def followed(kit):
+    """(the helper's own bare repository, the hub's commit) that the last follow of checkout `kit` in this process
+    took (follow_hub_commit), or (None, None)."""
+    return _FOLLOWED.get(os.path.abspath(kit), (None, None))
+
+
+def follow_config_ref(kit, run=None, floor=None, starts=None, head=None, code=None, place=None, tell=None):
     """Bring this checkout onto the configuration ref and up to date with it, fast-forward only, and only where
     may_take lets it. The hub commits the owner's team.json, profiles and knowledge there, so an agent reads the
     current RULES.md, its profile and the owner's knowledge, while code reaches this machine only with a signed
@@ -3241,7 +3768,18 @@ def follow_config_ref(kit, run=None, floor=None, starts=None):
     (give_way_to). An origin without the ref is a Fleet before the split of 2026-10-17, and
     is brought up to date as it was before, under the same check. starts: as take's, for each move that this makes,
     the one onto the ref's branch too. A checkout that keeps its revision for a release that did not start here also
-    takes no later data of the ref, until a release that starts here."""
+    takes no later data of the ref, until a release that starts here.
+
+    head: the hub's own commit (CONFIG_HEAD) of the task event or of the status answer. With one, the checkout follows
+    exactly that commit (follow_hub_commit) from `code`, the addresses of the hub's code (code_addresses), with the
+    helper's bare repository in `place` (default: FOLLOW_DIR beside the floor), and `tell` hears what changed. With
+    none (a hub before that field, a server service with no status answer yet), the rule above holds for this one
+    follow, and `tell` hears that it did."""
+    if head:
+        return follow_hub_commit(kit, head, code, run, floor, starts, place, tell)
+    _FOLLOWED.pop(os.path.abspath(kit), None)
+    if tell:
+        tell(f"the hub named no commit of its own, so the checkout follows the tip of {CONFIG_BRANCH}, as before")
     run = run or _run
 
     def git(*args, timeout=60):
