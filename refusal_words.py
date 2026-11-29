@@ -147,6 +147,12 @@ WORDS = {
     "no_such_person": "no such person",
     "person_blocked": "you blocked this person",
     "person_handles_most": "a person has at most {most} handles",
+    # a new person at the fleet's most people (hub.person_add_rows: POST /ui/people, and the let-in of a role's code of
+    # the join wire), and a handle that the owner or another person has (hub.person_handle_free), with the English of
+    # before, so that a let-in reads the code and never the words
+    "people_most": "this fleet already has {most} people",
+    "handle_owner": "that handle is one of your own, so no person can have it",
+    "handle_taken": "another person already has that {app} handle",
     "agent_no_telegram_bot": "{agent} has no Telegram bot",
     "bot_name_unknown": "the bot has not said its name yet: try again when the bot is connected",
     # a bot's token (POST /ui/chat-apps/<account>/token)

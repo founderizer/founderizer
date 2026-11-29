@@ -574,6 +574,7 @@ class Columns(unittest.TestCase):
         ("capp_connections", "ended_by"): "what ended a connected app: owner, reuse, code_reuse, off, client or "
                                           "restore",
         ("acts", "by"): "who answered an act: a person ('P-<id>') or the owner (P1 T1, UI-API.md 1.366)",
+        ("invite_asks", "name"): "the name that a person who asks to join gives (the join wire, section 8)",
     }
     WORDS = {"agent", "owner", "requester", "asker", "from_agent", "to_agent", "decided_by", "by", "sender", "recipient",
              "released_by", "paused_by", "created_by", "closed_by", "dropped_by", "name", "who", "machine", "target",

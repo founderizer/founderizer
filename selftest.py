@@ -220,6 +220,8 @@ EVERY_AGENT = ["read_messages", "search_knowledge", "read_knowledge", "write_kno
                "keep_instruction", "set_target", "end_standing", "see_standing",
                # AUTONOMY.md P6: everything an agent took part in, searched and read back
                "search_history", "read_history",
+               # a task's delivered files, read through the hub (the design config-ref-access-2026-11-28)
+               "read_output",
                # design v4 D2: an agent's own skills
                "write_skill",
                # support plan F4: a typed report that reached a duty of the agent joins one of its cases

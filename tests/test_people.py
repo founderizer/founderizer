@@ -6,6 +6,7 @@ in-process hub with a temporary database and git repository; no bridge, no platf
 import base64
 import hashlib
 import json
+import sqlite3
 import unittest
 import uuid
 from unittest.mock import patch
@@ -40,7 +41,7 @@ def register(value, salt="test-salt"):
 def load_tests(loader, _tests, _pattern):
     """Only the tests of this file: the chat apps fixture that it borrows carries its own."""
     suite = unittest.TestSuite()
-    for cls in (People, Conversations, Roles):
+    for cls in (People, Conversations, Roles, JoinTables):
         suite.addTests(cls(name) for name in cls.__dict__ if name.startswith("test_"))
     return suite
 
@@ -324,8 +325,10 @@ class People(test_chat_apps.ChatApps):
     def test_a_removal_takes_only_the_removed_persons_files(self):
         """A person's removal deletes the files of their own messages and of nobody else's (CHAT-APPS.md 8.1), and a
         person whom the owner did not give the account's agent gets no byte stored. It deletes the rows of their links
-        of the Teams part person_links too, and of nobody else's, also on a hub with no Teams file (Teams design 4,
-        D24). Bug: a person whom the owner removed while Teams was off has a live link when Teams comes back."""
+        of the Teams part person_links too, and their codes and asks of the join wire (build design (a), section 8),
+        and of nobody else's, also on a hub with no Teams file (Teams design 4, D24). Bug: a person whom the owner
+        removed while Teams was off has a live link, or a code that still lets a device in, when Teams comes back; or
+        the removal takes another person's code or a role's code with it."""
         ana = self.person_with_handle()
         jordi = self.add(name="Jordi")
         self.assertEqual(self.handle(jordi["id"], app="discord", handle=JORDI)[0], 200)
@@ -341,12 +344,81 @@ class People(test_chat_apps.ChatApps):
         self.assertEqual(self.count("attachments"), 2)
         for pid, link in ((ana["id"], "link-ana-1"), (ana["id"], "link-ana-2"), (jordi["id"], "link-jordi")):
             self.link_rows(pid, link, f"{link}-mac", f"{link}-phone")
+        # a code of each person and one of a role, each with an ask; and an ask of the role's code that a let-in gave
+        # to Ana (an ask of a role's code has a person only after its let-in)
+        for code, role, pid in (("code-ana", None, ana["id"]), ("code-jordi", None, jordi["id"]),
+                                ("code-peer", "peer", None)):
+            hub.q("INSERT INTO invite_codes(id,kind,role,person,made,expires,grants,state) "
+                  "VALUES(?,?,?,?,?,?,0,'open')", (code, "role" if role else "person", role, pid, hub.now(),
+                                                   hub.now() + 86400))
+        for ask, code, pid in (("ask-ana", "code-ana", ana["id"]), ("ask-jordi", "code-jordi", jordi["id"]),
+                               ("ask-peer", "code-peer", None), ("ask-peer-ana", "code-peer", ana["id"])):
+            hub.q("INSERT INTO invite_asks(id,code,person,device_key,kind,state,asked) VALUES(?,?,?,?,'mac','asks',?)",
+                  (ask, code, pid, f"{ask}-key", hub.now()))
         self.assertEqual(self.change(ana["id"], delete=True)[0], 200)
         kept = hub.q("SELECT a.id FROM attachments a JOIN conversation_messages m ON m.id=a.cm JOIN conversations c "
                      "ON c.id=m.conversation WHERE c.person=?", (jordi["id"],))
         self.assertEqual((self.count("attachments"), len(kept)), (1, 1))
         self.assertEqual(self.links(), ([("link-jordi", jordi["id"])],
                                         [("link-jordi", "link-jordi-mac"), ("link-jordi", "link-jordi-phone")]))
+        self.assertEqual([tuple(r) for r in hub.q("SELECT id, person FROM invite_codes ORDER BY id")],
+                         [("code-jordi", jordi["id"]), ("code-peer", None)])
+        self.assertEqual([tuple(r) for r in hub.q("SELECT id, person FROM invite_asks ORDER BY id")],
+                         [("ask-jordi", jordi["id"]), ("ask-peer", None)])
+
+    def test_each_caller_of_person_add_rows_gets_the_checks_and_the_words_of_post_ui_people(self):
+        """person_add_rows writes each new person: for POST /ui/people, and for the let-in of a role's code of the
+        join wire (build design (a), section 8), which calls it inside a transaction of its own with a name that a
+        device gave. It checks each value there, under the lock, with the route's answer (its words, and the code and
+        the names of the three refusals that have one), writes nothing when it refuses, and writes the owner's log
+        line in the caller's transaction. Bug: a let-in makes person 201, or a person with a name of 300 characters and
+        a line break, a role that the owner deleted, an agent that is gone, or a handle of another person or of the
+        owner; or a let-in must read a refusal by its English, because it has no code."""
+        self.person_with_handle()                       # Ana, with the WhatsApp handle ANA
+        self.own(app="whatsapp", ident="34600111000@s.whatsapp.net")
+
+        def counts():
+            return (self.count("people"), self.count("person_handles"),
+                    hub.q1("SELECT COUNT(*) n FROM log WHERE what LIKE 'added the %'")["n"])
+        before = counts()
+
+        def both(**changes):
+            """The route's answer to a new person with `changes`, and the answer of person_add_rows' refusal of the same
+            values, as a route writes it (refusal_body)."""
+            values = dict(dict(name="Bea Example", role="customer", agents=["studio"]), **changes)
+            body = dict(self.command(), **values)
+            body.pop("text", None)
+            code, data = self.request("/ui/people", body)
+            with self.assertRaises(hub.Refusal) as caught, hub.transaction():
+                hub.person_add_rows(values.pop("name"), values.pop("role"), values.pop("handles", []), hub.now(),
+                                    **values)
+            return (code, data), (caught.exception.status, hub.refusal_body(caught.exception))
+        cases = {"a name too long": {"name": "B" * (hub.PERSON_NAME_MAX + 1)},
+                 "a name of two lines": {"name": "Bea\nExample"}, "a role that is not there": {"role": "supplier"},
+                 "an agent that is not there": {"agents": ["nobody"]}, "no agents and no role's set": {"agents": None},
+                 "a note too long": {"note": "n" * (hub.PERSON_NOTE_MAX + 1)},
+                 "a daily number below zero": {"daily": -1},
+                 "another person's handle": {"handles": [{"app": "whatsapp", "handle": ANA}]},
+                 "the owner's own handle": {"handles": [{"app": "whatsapp", "handle": "34600111000@s.whatsapp.net"}]}}
+        coded = {"another person's handle": {"code": "handle_taken", "names": {"app": "WhatsApp"},
+                                             "error": "another person already has that WhatsApp handle"},
+                 "the owner's own handle": {"code": "handle_owner",
+                                            "error": "that handle is one of your own, so no person can have it"}}
+        for why, changes in cases.items():
+            route, rows = both(**changes)
+            self.assertEqual(rows, route, why)
+            self.assertIn(route[0], (400, 409), why)
+            self.assertEqual(route[1] if why in coded else route[1].get("code"), coded.get(why), why)
+        with patch.object(hub, "PEOPLE_MAX", 1):        # Ana is this fleet's one person
+            self.assertEqual(both(), ((409, {"code": "people_most", "names": {"most": 1},
+                                             "error": "this fleet already has 1 people"}),) * 2)
+        self.assertEqual(counts(), before)
+        # the let-in's call: the person, the owner's log line, and the three lists of person_scope_done
+        with hub.transaction():
+            person, *done = hub.person_add_rows("Bea Example", "customer", [], hub.now(), agents=["studio"])
+        self.assertEqual((person["name"], done), ("Bea Example", [[], [], []]))
+        self.assertEqual(hub.q1("SELECT what FROM log WHERE what LIKE 'added the %' ORDER BY rowid DESC")["what"],
+                         f"added the customer P-{person['id']} with studio")
 
     def test_only_an_active_claude_worker_talks_with_a_person(self):
         person = self.add(agents=["vps"])                   # vps runs on Codex: no locked session yet
@@ -1506,23 +1578,57 @@ class Roles(People):
         """A role's set (the table role_sets) stays in Core's records while no Teams file is there, and Core keeps its
         names right: a rename of the role moves its rows with its people, and a delete of the role deletes them; the
         set of another role stays. Bug: a kept set stands under the old name, and a new role of that name later
-        gives each of its people the old role's agents."""
+        gives each of its people the old role's agents. The same for a role's codes of the join wire (build design
+        (a), section 8): a rename moves them, and a delete ends each one and keeps its row with no role, for the Teams
+        part's sweep, which ends its asks; another role's code and a person's own code stay as they are, and a
+        refused delete changes no code. Bug: a code stands under the old name, so that an ask of it (also an ask of
+        a code that ended by time, which runs on) joins a new role of that name, or a deleted role's code still lets
+        a device in, or a person's own code moves with a role's name."""
         self.switch_on()
         self.assertEqual(self.role(name="supplier", prompt="A supplier.", tools=False, daily=10)[0], 200)
         for role, agent, grants in (("supplier", "studio", None), ("supplier", "vps", '{"repo:example/app": "read"}'),
                                     ("peer", "studio", None)):
             hub.q("INSERT INTO role_sets(role,agent,grants,updated) VALUES(?,?,?,1)", (role, agent, grants))
+        # code-3 ended by time and keeps an alive ask; code-5 and code-6 are persons' own codes with the text of the
+        # role that is renamed and of the role that is deleted
+        for code, kind, role, state in (("code-1", "role", "supplier", "open"), ("code-2", "role", "supplier", "spent"),
+                                        ("code-3", "role", "supplier", "ended"), ("code-4", "role", "peer", "open"),
+                                        ("code-5", "person", "supplier", "open"),
+                                        ("code-6", "person", "vendor", "open")):
+            hub.q("INSERT INTO invite_codes(id,kind,role,made,expires,grants,state) VALUES(?,?,?,1,2,0,?)",
+                  (code, kind, role, state))
+        hub.q("INSERT INTO invite_asks(id,code,device_key,kind,state,asked) VALUES('ask-3','code-3','key-3','mac',"
+              "'asks',1)")
 
         def kept():
             return [tuple(r) for r in hub.q("SELECT role, agent, grants FROM role_sets ORDER BY role, agent")]
+
+        def codes():
+            return [tuple(r) for r in hub.q("SELECT id, role, state FROM invite_codes ORDER BY id")]
         self.assertEqual(self.role(name="supplier", rename="vendor")[0], 200)
-        self.assertEqual(kept(), [("peer", "studio", None), ("vendor", "studio", None),
-                                  ("vendor", "vps", '{"repo:example/app": "read"}')])
+        moved = [("peer", "studio", None), ("vendor", "studio", None),
+                 ("vendor", "vps", '{"repo:example/app": "read"}')]
+        self.assertEqual(kept(), moved)
+        renamed = [("code-1", "vendor", "open"), ("code-2", "vendor", "spent"), ("code-3", "vendor", "ended"),
+                   ("code-4", "peer", "open"), ("code-5", "supplier", "open"), ("code-6", "vendor", "open")]
+        self.assertEqual(codes(), renamed)
+        bruno = self.add(name="Bruno", role="vendor")["id"]
+        self.assertEqual(self.role(name="vendor", delete=True)[0], 409)         # a person holds it: nothing changes
+        self.assertEqual((kept(), codes()), (moved, renamed))
+        self.assertEqual(self.change(bruno, role="peer")[0], 200)
         self.assertEqual(self.role(name="vendor", delete=True)[0], 200)
         self.assertEqual(kept(), [("peer", "studio", None)])
-        self.assertEqual(self.role(name="supplier", prompt="Another supplier.", tools=False)[0], 200)
+        gone = [("code-1", None, "ended"), ("code-2", None, "ended"), ("code-3", None, "ended"),
+                ("code-4", "peer", "open"), ("code-5", "supplier", "open"), ("code-6", "vendor", "open")]
+        self.assertEqual(codes(), gone)
+        # a new role of the old name gets no set and no code, and so does a later rename to it; the part keeps the ask
         self.assertEqual(self.role(name="vendor", prompt="Another vendor.", tools=False)[0], 200)
-        self.assertEqual(kept(), [("peer", "studio", None)])
+        self.assertEqual((kept(), codes()), ([("peer", "studio", None)], gone))
+        self.assertEqual(self.role(name="vendor", delete=True)[0], 200)
+        self.assertEqual(self.role(name="supplier", prompt="Another supplier.", tools=False)[0], 200)
+        self.assertEqual(self.role(name="supplier", rename="vendor")[0], 200)
+        self.assertEqual((kept(), codes()), ([("peer", "studio", None)], gone))
+        self.assertEqual(hub.q1("SELECT state FROM invite_asks WHERE id='ask-3'")["state"], "asks")
 
     def test_staff_have_no_daily_limit_and_an_outsider_keeps_theirs(self):
         self.switch_on()
@@ -1761,6 +1867,76 @@ class Roles(People):
             code, receipt = self.settings(**{"checks.timeout": 90})
             self.assertEqual((code, receipt["settings"]["checks.timeout"]["value"]), (200, 90), receipt)
             self.assertEqual(hub.setting("checks.timeout"), 90)
+
+
+class JoinTables(unittest.TestCase):
+    """The records of the join wire in Core's schema (build design (a) of the join, section 8): the tables
+    invite_codes and invite_asks, and the columns kind and ref of person_links, on a new database and on one of the
+    release before (hub.SCHEMA, then migrate(), as build_schema runs them at each start)."""
+
+    CODES = ["id", "kind", "role", "person", "link", "made", "expires", "grants", "joined", "rang", "told", "need",
+             "alone", "hand", "state"]
+    ASKS = ["id", "code", "person", "device_key", "kind", "name", "state", "asked", "wrong", "wrong_id", "need",
+            "offer", "confirm", "joined_id", "made_mark", "failed_need"]
+
+    def setUp(self):
+        kept = hub.DB
+        self.addCleanup(setattr, hub, "DB", kept)
+        hub.DB = test_ui_api.quick(sqlite3.connect(":memory:", check_same_thread=False))
+        hub.DB.row_factory = sqlite3.Row
+        self.addCleanup(hub.DB.close)
+
+    def start(self):
+        """A hub's start on this database (build_schema: SCHEMA, migrate() and the Teams parts' steps), and each step
+        that the database refused."""
+        return hub.build_schema()
+
+    def columns(self, table):
+        return [r["name"] for r in hub.DB.execute(f"PRAGMA table_info({table})")]
+
+    def wire_records(self):
+        """Each column of the two tables as the design names them, the two columns of person_links, the defaults of
+        a new code and a new ask, and one ask for each device of a code."""
+        self.assertEqual(self.columns("invite_codes"), self.CODES)
+        self.assertEqual(self.columns("invite_asks"), self.ASKS)
+        self.assertLessEqual({"kind", "ref"}, set(self.columns("person_links")))
+        hub.DB.execute("INSERT INTO invite_codes(id,kind,role,made,expires,grants,state) "
+                       "VALUES('code-1','role','peer',1.0,2.0,0,'open')")
+        hub.DB.execute("INSERT INTO invite_asks(id,code,device_key,kind,state,asked) "
+                       "VALUES('ask-1','code-1','key-a','mac','offered',1.0)")
+        self.assertEqual(tuple(hub.DB.execute("SELECT joined, told, alone FROM invite_codes").fetchone()), (0, 0, 1))
+        self.assertEqual(tuple(hub.DB.execute("SELECT wrong, person FROM invite_asks").fetchone()), (0, None))
+        with self.assertRaises(sqlite3.IntegrityError):
+            hub.DB.execute("INSERT INTO invite_asks(id,code,device_key,kind,state,asked) "
+                           "VALUES('ask-2','code-1','key-a','mac','offered',1.0)")
+        hub.DB.rollback()
+
+    def test_a_new_database_and_one_of_before_both_get_the_records_of_the_join_wire(self):
+        """The Teams part writes codes, asks and devices into these records. Bug: a table or a column of the design is
+        not in SCHEMA, or the two columns of person_links are in SCHEMA and not in migrate(). Then each new hub, or
+        each hub whose database is of before, refuses the part's first write of a code, an ask or a device, and a
+        join fails only on a customer's hub. The two tables are in hub.TEAMS_TABLES, so that test_publish.TeamsFiles
+        holds Core to no read of them."""
+        self.assertLessEqual({"invite_codes", "invite_asks"}, set(hub.TEAMS_TABLES))
+        self.assertEqual(self.start(), [])
+        self.wire_records()
+        # a database of the release before: no table of the wire, and a person_links with no kind and no ref, with a
+        # link in it. Its next start adds what is not there and keeps the link, and the start after it changes nothing
+        for statement in ("DROP TABLE invite_codes", "DROP TABLE invite_asks", "DROP TABLE person_links",
+                          "CREATE TABLE person_links(link TEXT PRIMARY KEY, person INTEGER NOT NULL, state TEXT NOT "
+                          "NULL, from_name TEXT, created REAL NOT NULL, invited REAL, expires REAL, device_key TEXT, "
+                          "device TEXT, joined REAL, count INTEGER NOT NULL DEFAULT 0, held REAL, need INTEGER, "
+                          "ended REAL)",
+                          "INSERT INTO person_links(link,person,state,created) VALUES('link-1',7,'active',1.0)"):
+            hub.DB.execute(statement)
+        hub.DB.commit()
+        self.assertNotIn("kind", self.columns("person_links"))
+        self.assertEqual(self.start(), [])
+        self.wire_records()
+        self.assertEqual(tuple(hub.DB.execute("SELECT link, person, state, kind, ref FROM person_links").fetchone()),
+                         ("link-1", 7, "active", None, None))
+        self.assertEqual(self.start(), [])
+        self.assertEqual(self.columns("invite_codes"), self.CODES)
 
 
 if __name__ == "__main__":

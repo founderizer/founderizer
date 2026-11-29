@@ -125,6 +125,9 @@ OLD = {
     "no_such_person": "no such person",
     "person_blocked": "you blocked this person",
     "person_handles_most": "a person has at most {most} handles",
+    "people_most": "this fleet already has {most} people",
+    "handle_owner": "that handle is one of your own, so no person can have it",
+    "handle_taken": "another person already has that {app} handle",
     "agent_no_telegram_bot": "{agent} has no Telegram bot",
     "bot_name_unknown": "the bot has not said its name yet: try again when the bot is connected",
     "token_bot_account": "a token is for a Discord or Telegram account",
@@ -217,6 +220,8 @@ SITES = {
     'older_read': {'hub_changed': 1},              # GET /ui/tasks/older (owner API 1.254)
     'owner_catalog': {'knowledge_unread': 1},
     'owner_file_unread': {'knowledge_unread': 1},
+    'person_add_rows': {'people_most': 1},         # a new person: POST /ui/people, and the join wire's let-in
+    'person_handle_free': {'handle_owner': 1, 'handle_taken': 1},
     'person_remove': {'no_such_person': 1},
     'phone_chat': {'hub_changed': 1, 'no_such_agent': 1},
     'phone_ended': {'hub_changed': 1},
@@ -567,7 +572,7 @@ class Places(unittest.TestCase):
                 for function, codes in sorted(SITES.items()) for code, count in sorted(codes.items())
                 if found.get(function, {}).get(code, 0) < count]
         self.assertEqual(lost, [])
-        self.assertEqual(sum(sum(codes.values()) for codes in SITES.values()), 226)
+        self.assertEqual(sum(sum(codes.values()) for codes in SITES.values()), 229)
 
     def test_the_english_of_a_sentence_of_the_table_is_written_nowhere_else_in_hub_py(self):
         """One code for each sentence: a place that writes the sentence by hand again has no code. A new place of one

@@ -344,6 +344,40 @@ class ContactDriven(Base):
         self.assertEqual(len(self.refs(self.search("vps", task=self.task(), query="invoice"))),
                          self.theirs + self.owner_records)
 
+    def test_a_task_the_owner_asked_for_in_his_chat_stays_his_after_its_note_its_result_and_its_steps(self):
+        """Only that task's own record says owner chat (history_task): its note, its result, its check and its
+        session's steps do not. Bug: once the task has a note, a session that a contact drives finds the owner's task,
+        its result and its steps, in search_history and in read_history (HISTORY_NO_OWNER_CHAT)."""
+        work = 1                        # "Send the invoice", which the owner asked for in vps's chat (setUp)
+        hub.ins("INSERT INTO notes(task,agent,ts,text) VALUES(?,'vps',?,'Waiting for the payment')", (work, self.clock))
+        self.records(work, [{"seq": 1, "type": "agent_message", "text": "The payment is not in yet"}])
+        self.clock += 60
+        hub.q("UPDATE tasks SET state='completed', outcome='completed', what='Sent it after the payment', "
+              "delivered=?, accepted=1, checked_at=? WHERE id=?", (self.clock, self.clock, work))
+        mine = self.search("vps", query="payment")
+        self.assertEqual(set(self.refs(mine)), {"CM-2", "T-1", "TR-1"}, mine)      # the owner's line too
+        for ref, said in (("T-1", "Sent it after the payment"), ("TR-1", "The payment is not in yet")):
+            self.assertIn(said, self.read("vps", ref))
+        driven = self.contact_task()
+        self.assertEqual(self.refs(self.search("vps", task=driven, query="payment")), [])
+        for ref in ("T-1", "TR-1"):
+            self.assertIn("is not in your history", self.read("vps", ref, task=driven))
+
+    def test_the_persons_own_conversation_stays_theirs_when_a_task_from_the_owners_chat_wrote_in_it(self):
+        """The owner asks vps in its chat to send Bruno a price: message_contact keeps that task on the message, and
+        Bruno's answer to it gets the same task. Bug: a session that Bruno's words drive later finds neither, because
+        their task is one that the owner asked for in his chat (HISTORY_NO_OWNER_CHAT), and it answers Bruno as if
+        nothing had been said."""
+        work = 1                        # "Send the invoice", which the owner asked for in vps's chat (setUp)
+        sent = self.said(self.talk, "agent", "The plan costs forty euros a month")
+        answer = self.said(self.talk, "person", "Forty euros is fine for me")
+        hub.q("UPDATE conversation_messages SET task=? WHERE id IN (?,?)", (work, sent, answer))
+        driven = self.contact_task()
+        found = self.search("vps", task=driven, query="euros")
+        self.assertEqual(sorted(self.refs(found)), sorted([f"CM-{sent}", f"CM-{answer}"]), found)
+        self.assertIn("Forty euros is fine for me", self.read("vps", f"CM-{answer}", task=driven))
+        self.assertIn("is not in your history", self.read("vps", "T-1", task=driven))     # the task itself is his
+
     def test_the_owner_chat_finds_the_owners_chats_and_a_contact_session_still_does_not(self):
         """T3 Code idea 9A: the owner asks the agent in its chat where it said something, and the agent finds its own
         records, his chats included. The owner chat is no contact's session, and a contact's session keeps its limit."""
@@ -1181,15 +1215,20 @@ class Tools(Base):
         tid = self.task()
         names = lambda agent, context: {t["name"] for t in hub.tools_for(agent, context)}
         for agent, context in (("vps", ("test-generation", f"T-{tid}", 1)), ("manager", None)):
-            self.assertLessEqual({"search_history", "read_history"}, names(agent, context))
-        # T3 Code idea 9A (12 November 2026): the owner chat finds what the agent said there before
-        self.assertLessEqual({"search_history", "read_history"}, names("vps", ("test-generation", "owner-chat", 1)))
+            self.assertLessEqual({"search_history", "read_history", "read_output"}, names(agent, context))
+        # T3 Code idea 9A (12 November 2026): the owner chat finds what the agent said there before. It reads no
+        # task's files: it never had a shell to fetch them with, and the helper's allow list of a chat
+        # (fleet.CHAT_TOOLS) does not hold read_output
+        chat = names("vps", ("test-generation", "owner-chat", 1))
+        self.assertLessEqual({"search_history", "read_history"}, chat)
+        self.assertNotIn("read_output", chat)
         person = self.person("Bruno")
         hub.ins("INSERT INTO person_agents(person,agent,added) VALUES(?,'vps',?)", (person, self.clock))
         talk = self.conversation(person)
-        self.assertFalse({"search_history", "read_history"} & names("vps", ("test-generation", "conversation", str(talk))))
+        self.assertFalse({"search_history", "read_history", "read_output"} &
+                         names("vps", ("test-generation", "conversation", str(talk))))
         read_only = {t["name"]: t["annotations"]["readOnlyHint"] for t in hub.tools_for("manager", None)}
-        self.assertTrue(read_only["search_history"] and read_only["read_history"])
+        self.assertTrue(read_only["search_history"] and read_only["read_history"] and read_only["read_output"])
 
     def test_the_moment_an_agent_looks_back_names_the_search(self):
         tid = self.task()

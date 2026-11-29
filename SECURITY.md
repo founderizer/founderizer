@@ -123,6 +123,49 @@ The names of these files are not private: the profiles and the repository's hist
 knowledge file anything that a reader on this list must not read. A change that takes these files off the
 configuration ref is designed (23 November 2026), not built.
 
+## Who can read a task's delivered files
+
+A task's delivered files are in `outputs/T-<id>/` on the configuration ref, and each agent that has a shell holds
+every task's folder in its own checkout. A session reads a folder that came after its start with the fleet tool
+`read_output`, through the hub, by these rules (`output_reader_open` in hub.py):
+
+- No session reads the files of a task of a person's narrowed conversation, or of a task of an agent whose Shell box
+  is off.
+- A session that no person drives reads the files of every other task of its own fleet. This rule equals the
+  checkout: it gives the session nothing that its own disk does not give it.
+- A session that a person drives (a task that a conversation opened, or a part of one at any depth; a conversation's
+  own window with the agent's tools reads as its open conversation task, and a closed or a narrowed window has no
+  `read_output`) reads only the tasks of its own conversation and their parts that its agent took part in: a part that
+  another agent took on, and that its agent took no part in, stays closed. It never reads a task that the owner asked
+  for in their own chat. Such a session's shell still reads its checkout, so this rule is defense in depth only.
+
+When the work on the configuration ref keeps other tasks' folders out of the checkouts, the same change narrows the
+rule of a session that no person drives.
+
+Known limits, each for the lane that owns its part (28 November 2026):
+
+- Since this release, which brings `read_output`: the Shell box is read at the time of the read, not as it was when
+  the task ran, and the task of an agent that left the fleet reads as one whose Shell box is on. A Shell-off agent's
+  delivered files still go to the configuration ref, and so into every checkout (a gap of H7, which the follow-up
+  piece `contact-reads-2` closes in `deliver_outputs`). The open rule equals the checkout, so the read rule is defense
+  in depth only.
+- Since `follows` came to `create_task` (the repository's first commit, 9 October 2026) and to `open_work` (27 October
+  2026): a task that follows another one carries the earlier task's title, done-when line, result, check note, notes
+  and what it sent outside (`warm_follows`, the start's Follows line, `see_earlier_work`) into a session that a person
+  drives, also of a task that the owner asked for in their own chat or of another person's conversation.
+  `create_task`'s `follows` checks only that the task exists and is not a narrowed pair's: a session that a person
+  drives, of a lead, can make a part that follows any task of the fleet, of any agent, open or finished, and that part
+  is driven by the person too (a worker's driven session gives no peer task: peer_task_refusal).
+- Since 27 October 2026, when `t_start_task` gave each task that the owner asked for in their own chat the first words
+  of its details ("The owner asked for this in their own words, in", in an older form before 3 November 2026): a task
+  reads as the owner's own by those words, which a session that a person drives (`open_work`) and any agent
+  (`create_task`) write too.
+- Since 27 October 2026, when the history tools came to a session that a person drives, and on main today:
+  `read_history` and `search_history` give such a session every record of its agent's history except a narrowed
+  pair's rows and the owner's chat: the agent's other conversations with their messages, other people's conversation
+  tasks with their results and notes, those tasks' session steps (TR records), wake-ups and cases. Only the people's
+  labels apart (B5) will narrow it.
+
 ## An agent's own browser on a Linux server
 
 Each agent with its Shell box and its Browser box on a Linux server has a Chrome of its own (build plan 04). The

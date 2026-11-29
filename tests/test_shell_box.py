@@ -75,7 +75,7 @@ REVIEW_EXTRAS = ["remember", "write_notes"]
 # colleague's own wish (test_contacts_v2.ShellOffRule), and in its owner chat, for the owner's own wish
 FORBIDDEN = {"call_api", "report_up", "ask_my_requester", "ask_reporter", "keep_instruction",
              "write_skill",
-             "write_knowledge", "recall", "search_history", "read_history", "see_earlier_work",
+             "write_knowledge", "recall", "search_history", "read_history", "read_output", "see_earlier_work",
              "set_duty", "change_duty", "save_trigger", "request_secret", "start_task", "open_work", "report_progress",
              "set_target", "sign_in", "create_login", "save_key", "hand_over",
              "attach_watch", "open_case", "see_notes", "forget", "see_team", "see_capacity"}
@@ -1089,7 +1089,8 @@ class Tools(Fleet):
             **{name: OUT for name in ("attach_file", "post_to_chat")},
             **{name: READER for name in ("ask_reporter", "join_report", "tell_tickets")},
             **{name: WINDOW for name in ("ask_owner", "request_work", "open_work")},
-            **{name: HISTORY for name in ("search_history", "read_history", "see_earlier_work", "see_history")},
+            **{name: HISTORY for name in ("search_history", "read_history", "read_output", "see_earlier_work",
+                                          "see_history")},
             **{name: START for name in ("see_notes", "see_standing")},
             forget=("held until the lesson plan's trial ends after 30 November 2026 (a change of what a review does "
                     "waits for it); then it comes with remember to the duty that names remember"))
