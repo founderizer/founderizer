@@ -619,6 +619,7 @@ def web_hosts(value):
 RUNTIMES = {
     "codex": {
         "label": "Codex",
+        "maker": "OpenAI",              # who makes the model that it runs: a person's start text names it
         # The key swap (VAULT.md): the hosts of this program's own provider, which a session's NO_PROXY names, so that
         # its model calls and its sign-in never go through the vault's proxy. None: nobody proved this program with
         # the proxy's variables, so a session of it gets each key as a variable, as before.
@@ -693,6 +694,7 @@ RUNTIMES = {
     },
     "claude": {
         "label": "Claude Code",
+        "maker": "Anthropic",
         "own_hosts": ("anthropic.com", "claude.ai", "claude.com"),     # as Codex's
         "driver": "terminal",
         "acp_command": None,
@@ -791,6 +793,7 @@ RUNTIMES = {
     # pin, against a stand-in model with no account (step 0 of the AI providers build spec, 12 November 2026).
     "grok": {
         "label": "Grok",
+        "maker": "xAI",
         "own_hosts": None,              # not proved: its sessions run through the ACP runner
         "driver": "acp",
         "acp_command": "grok agent stdio",
@@ -854,6 +857,7 @@ RUNTIMES = {
     # OpenCode, for each other API key and for the owner's own model server, through ACP.
     "opencode": {
         "label": "OpenCode",
+        "maker": None,                  # a program of several makers' models: the account names the provider
         "own_hosts": None,              # as Grok's: its own program is proved in a terminal only
         "driver": "acp",
         "acp_command": "opencode acp",
@@ -914,12 +918,12 @@ RUNTIMES = {
 CLAUDE_EXTENSION = "fcoeoabgfenejglbffodgkkbkcdhcgfn"
 CHATGPT_CODEX = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"
 # Every fact above in one list, so that a new entry cannot quietly leave one out (test_runtime_table).
-RUNTIME_FACTS = ("label", "driver", "acp_command", "can", "full_access", "manager_access", "first_worker", "manager",
-                 "owner_chat", "agent_messages", "conversation", "conversation_why", "closed_versions", "mcp_servers",
-                 "app_server", "switch", "session_settings", "token_in_env", "model_flags", "local_model", "sign_in",
-                 "sign_out", "no_sign_in", "sandbox", "screen_counter", "browser_tabs", "cache_seconds",
-                 "compact_tokens", "routine", "default_model", "task_denied", "task_allowed", "conversation_denied",
-                 "manager_denied", "task_opening", "starts_idle", "token_weights", "memory_off",
+RUNTIME_FACTS = ("label", "maker", "driver", "acp_command", "can", "full_access", "manager_access", "first_worker",
+                 "manager", "owner_chat", "agent_messages", "conversation", "conversation_why", "closed_versions",
+                 "mcp_servers", "app_server", "switch", "session_settings", "token_in_env", "model_flags",
+                 "local_model", "sign_in", "sign_out", "no_sign_in", "sandbox", "screen_counter", "browser_tabs",
+                 "cache_seconds", "compact_tokens", "routine", "default_model", "task_denied", "task_allowed",
+                 "conversation_denied", "manager_denied", "task_opening", "starts_idle", "token_weights", "memory_off",
                  "acp_auth", "acp_quiet", "acp_models", "acp_allowance", "key_env", "own_env", "pinned", "continues",
                  "acp_adapter", "own_hosts", "tool_pictures", "plan_lines", "account_refusals")
 

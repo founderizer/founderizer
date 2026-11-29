@@ -211,12 +211,12 @@ class People(test_chat_apps.ChatApps):
 
     # ---- the inbound path
     def test_a_person_reaches_the_agent_they_were_given_and_no_other(self):
-        """A person meets the agent by its name and what it is for (the owner's answer of 22 November 2026, of people
-        on a chat app: they read the name and what the assistant is for): the first message to them (EU AI Act
-        article 50) and the first line of the conversation's session give the name and the role in brackets; a short
-        line ("Studio cannot chat now.") the name alone; a role that says the name stands alone, never twice. The bug
-        that this catches: a customer reads the role alone, a name with no word of what it is for, or "Studio Ops
-        (Studio Ops)"."""
+        """A person meets the agent by its name: the first message to them (EU AI Act article 50; B5 piece 0w) is one
+        line with the agent's name alone, and the first line of the conversation's session gives the name and the
+        role in brackets, so that the agent knows what it is for (the owner's answer of 22 November 2026); a short
+        line ("Studio cannot chat now.") the name alone; a role that says the name stands alone, never twice. The bugs
+        that this catches: a customer reads the role in the first line, the session reads the role alone, or "Studio
+        Ops (Studio Ops)"."""
         hub.TEAM["agents"]["studio"]["title"] = "Customer  Support"
         person = self.person_with_handle()
         self.assertEqual(self.wrote(), "stored")
@@ -232,7 +232,7 @@ class People(test_chat_apps.ChatApps):
         self.assertEqual(self.wrote(account="discord-vps", sender=JORDI), "ignored")
         self.assertEqual(self.count("conversations"), 1)
         self.assertEqual(hub.q1("SELECT COUNT(*) n FROM chat_ignored")["n"], 0)
-        self.assertEqual(self.texts(), ["You are talking to Studio (Customer Support), an AI assistant."])
+        self.assertEqual(self.texts(), ["Hi, I'm Studio, this business's AI assistant."])
         # a sender that the owner never added stays unknown, as before
         self.assertEqual(self.wrote(sender="34600999999@s.whatsapp.net"), "ignored")
         self.assertEqual(self.count("conversations"), 1)
@@ -248,6 +248,223 @@ class People(test_chat_apps.ChatApps):
         self.assertEqual((hub.agent_introduced("studio"), hub.agent_display("studio")), ("Studio Ops", "Studio Ops"))
         del hub.TEAM["agents"]["studio"]["title"]
         self.assertEqual((hub.agent_introduced("studio"), hub.agent_display("web-dev")), ("Studio", "Web-Dev"))
+
+    def test_the_first_line_says_for_whom_the_agent_acts_in_the_fleets_language(self):
+        """B5 section 10 (the owner's answer "Keep one AI line", 28 November 2026): one sentence, the agent's name
+        alone, and for whom it acts: the company's name of the Teams part company, with "'" alone after a name that
+        ends in s; with none, the owner's name of Settings to a person of the company (none when Settings has no
+        name), and "this business" to a person outside, who never reads the owner's name. Spanish where the owner's
+        app shows Spanish (owner.app_language, else owner.language), English for each other language and for none.
+        A fault of the part is no company name. Bugs: the role in the line (agent_introduced, or shown_role's "Studio
+        Ops"), "Acme Labs's", the owner's name to a customer, a second sentence, Spanish for "ca" or English for
+        "es-ES"."""
+        customer = hub.q1("SELECT * FROM people WHERE id=?", (self.add(name="Ana Ruiz")["id"],))
+        staff = hub.q1("SELECT * FROM people WHERE id=?", (self.add(name="Bea Example", role="employee")["id"],))
+
+        class Company:
+            def __init__(self, name):
+                self.name = name
+
+            def company_view(self):
+                if self.name is Exception:
+                    raise RuntimeError("a fault of the part")
+                return {"name": self.name, "logo": None, "png": None, "logo128": None}
+        cases = [  # (company, owner.name, the person, settings of language, title, the line)
+            ("Costa Studio", "Alex", customer, {}, "Customer Support", "Hi, I'm Studio, Costa Studio's AI assistant."),
+            ("Acme Labs", "Alex", staff, {}, "Studio Ops", "Hi, I'm Studio, Acme Labs' AI assistant."),
+            ("Costa Studio", "", customer, {"owner.app_language": "es-ES"}, None,
+             "Hola, soy Studio, el asistente de IA de Costa Studio."),
+            (None, "Alex Example", staff, {}, None, "Hi, I'm Studio, Alex Example's AI assistant."),
+            (None, "Jordi Mas", staff, {}, None, "Hi, I'm Studio, Jordi Mas' AI assistant."),
+            (None, "Alex", staff, {"owner.language": "es"}, None, "Hola, soy Studio, el asistente de IA de Alex."),
+            (None, "Alex", customer, {}, "Customer Support", "Hi, I'm Studio, this business's AI assistant."),
+            (None, "Alex", customer, {"owner.app_language": "es"}, None,
+             "Hola, soy Studio, el asistente de IA de este negocio."),
+            (None, "", staff, {"owner.app_language": "ca"}, None, "Hi, I'm Studio, an AI assistant."),
+            (None, "", staff, {"owner.app_language": "es", "owner.language": "en"}, None,
+             "Hola, soy Studio, un asistente de IA."),
+            (Exception, "Alex", staff, {}, None, "Hi, I'm Studio, Alex's AI assistant."),
+            ("  ", "", customer, {}, None, "Hi, I'm Studio, this business's AI assistant."),
+        ]
+        for company, owner, person, language, title, line in cases:
+            with self.subTest(company=company, owner=owner, person=person["name"], language=language):
+                hub.TEAM["settings"] = dict(language, **({"owner.name": owner} if owner else {}))
+                if title:
+                    hub.TEAM["agents"]["studio"]["title"] = title
+                else:
+                    hub.TEAM["agents"]["studio"].pop("title", None)
+                part = None if company is None else Company(company)
+                with patch.object(hub, "teams_part", lambda feature, need=False: part if feature == "company" else
+                                  None):
+                    self.assertEqual(hub.conversation_notice("studio", person), line)
+
+    def test_the_first_line_comes_again_after_30_days_a_start_over_or_a_send_that_failed(self):
+        """B5 section 10 and its law reads (review/firstmsg-R2.md S3, R2b B3): the line comes before the first message
+        of a chat, again at the first message after 30 days with no message of the person or the agent (an owner's
+        answer reaches nobody, so it does not count), while the platform did not take the last one, and after the chat
+        starts over (the same handle given again), and at no other message. A handle on another app starts over
+        nothing in the chat in progress. Bugs: a line at each message; no line after a month, or none because the
+        owner answered; a line that failed is never sent again; a new Telegram handle gives the WhatsApp chat a second
+        line; a handle given again goes on with no line."""
+        line = "Hi, I'm Studio, this business's AI assistant."
+        person = self.person_with_handle()
+        self.assertEqual(self.wrote(), "stored")
+        self.assertEqual(self.texts(), [line])
+        conv = self.conversation()
+        self.assertEqual(self.wrote(text="And another thing."), "stored")
+        self.assertEqual(self.texts(), [])                              # one line, not one for each message
+        for days, again in ((29, []), (31, [line])):
+            hub.q("UPDATE conversation_messages SET created=? WHERE conversation=?",
+                  (hub.now() - days * 86400, conv["id"]))
+            self.assertEqual(self.wrote(text=f"Back after {days} days."), "stored")
+            self.assertEqual(self.texts(), again, days)
+        # day 40: the owner answered today, which the person never read, and conversations.last moved with it
+        hub.q("UPDATE conversation_messages SET created=? WHERE conversation=?", (hub.now() - 40 * 86400, conv["id"]))
+        hub.q("INSERT INTO conversation_messages(id,conversation,who,text,created) VALUES(?,?,'owner','Yes.',?)",
+              (hub.unused_id("conversation_messages"), conv["id"], hub.now()))
+        hub.q("UPDATE conversations SET last=? WHERE id=?", (hub.now(), conv["id"]))
+        self.assertEqual(self.wrote(text="Hello after 40 days."), "stored")
+        self.assertEqual(self.texts(), [line])
+        # the platform did not take it (the bridge's report): the next message gets it again, and then no more
+        notice = hub.q1("SELECT item FROM conversation_notices ORDER BY id DESC LIMIT 1")["item"]
+        code, data = self.bridge(f"/bridge/out/{notice}", {"state": "failed", "parts": 0, "platform_ids": [],
+                                                           "error": "Not delivered."})
+        self.assertEqual(code, 200, data)
+        self.assertEqual(self.wrote(text="Hello?"), "stored")
+        self.assertEqual(self.texts(), [line])
+        self.assertEqual(self.wrote(text="Hello again?"), "stored")
+        self.assertEqual(self.texts(), [])
+        # a Telegram handle is another chat: the WhatsApp chat in progress gets no second line
+        self.assertEqual(self.handle(person["id"], app="telegram", handle="222222222")[0], 200)
+        self.assertEqual(self.wrote(text="I have Telegram now."), "stored")
+        self.assertEqual(self.texts(), [])
+        # the same WhatsApp handle given again: that chat starts over
+        self.assertEqual(self.handle(person["id"], delete=True)[0], 200)
+        self.assertEqual(self.handle(person["id"])[0], 200)
+        self.assertEqual(self.wrote(text="I am back."), "stored")
+        self.assertEqual(self.texts(), [line])
+
+    def test_each_chat_of_a_conversation_gets_its_own_first_line_and_telegram_pins_only_the_first(self):
+        """B5 piece 0w: the mark of the line is a chat's (the account, the account's own number or bot, the person's
+        handle), not the conversation's: another app, another account, and a new number of the agent each get the
+        line at their first message, and on Telegram its pin. A chat's line that replaces a failed one is pinned; a
+        line after one that may have arrived (unknown) or after 30 days is not. Each chat counts its own 30 days.
+        Bugs: a person who moves to Telegram or to the agent's new number reads no AI line; a repeat line is pinned on
+        top of the first one; a failed first line leaves the chat with no pin; a person who writes in the app each day
+        never gets the line again on WhatsApp."""
+        line = "Hi, I'm Studio, this business's AI assistant."
+        hub.TEAM["chat_apps"]["whatsapp-studio-2"] = dict(test_chat_apps.WHATSAPP_STUDIO, label="Studio WA 2")
+        hub.TEAM["chat_apps"]["telegram-studio"] = {"app": "telegram", "label": "Studio TG", "agents": ["studio"],
+                                                    "unknown": "ignore"}
+        person = self.person_with_handle()
+        for app, handle in (("discord", JORDI), ("telegram", "222222222")):
+            self.assertEqual(self.handle(person["id"], app=app, handle=handle)[0], 200)
+
+        def status(user):
+            hub.q("INSERT INTO chat_status(account,state,user,at) VALUES('whatsapp-studio','connected',?,?) "
+                  "ON CONFLICT(account) DO UPDATE SET user=excluded.user", (user, hub.now()))
+
+        def report(state):
+            item = hub.q1("SELECT item FROM conversation_notices ORDER BY id DESC LIMIT 1")["item"]
+            code, data = self.bridge(f"/bridge/out/{item}", {"state": state, "parts": 0, "platform_ids": [],
+                                                             "error": None})
+            self.assertEqual(code, 200, data)
+
+        def lines(**where):
+            self.assertEqual(self.wrote(text="Hello", **where), "stored")
+            return self.texts()
+        status("34600000001@s.whatsapp.net")
+        self.assertEqual(lines(), [line])
+        self.assertEqual(lines(), [])
+        self.assertEqual(lines(account="discord-studio", sender=JORDI), [line])                      # another app
+        self.assertEqual(lines(account="whatsapp-studio-2"), [line])                                 # another account
+        status("34600000002@s.whatsapp.net")                         # the agent's number is linked again, a new one
+        self.assertEqual(lines(), [line])
+        self.assertEqual(lines(), [])
+        pins = lambda: [r["pin"] for r in hub.q("SELECT o.pin FROM conversation_notices n JOIN chat_out o ON "
+                                                "o.id=n.item WHERE n.account='telegram-studio' ORDER BY n.id")]
+        telegram = dict(account="telegram-studio", sender="222222222")
+        self.assertEqual(lines(**telegram), [line])
+        report("failed")
+        self.assertEqual(lines(**telegram), [line])                  # its line replaces the failed one: pinned
+        report("unknown")
+        self.assertEqual(lines(**telegram), [line])                  # it may have arrived: the next one is a repeat
+        self.assertEqual(pins(), [1, 1, None])
+        # each chat its own clock: 60 days with no message on WhatsApp, while she wrote in the Founderizer app today
+        conv = self.conversation()
+        hub.q("UPDATE conversation_messages SET created=? WHERE conversation=?", (hub.now() - 60 * 86400, conv["id"]))
+        hub.q("INSERT INTO conversation_messages(id,conversation,who,text,created,msg_id) VALUES(?,?,'person','Hi',?,"
+              "'app-1')", (hub.unused_id("conversation_messages"), conv["id"], hub.now()))
+        hub.q("INSERT INTO chat_in(account,msg_id,chat,sender,result,created,person) VALUES(?,'app-1','link-1',"
+              "'link-1','stored',?,?)", (hub.BUILT_IN_ACCOUNT, hub.now(), person["id"]))
+        self.assertEqual(lines(), [line])
+        self.assertEqual(hub.q1("SELECT COUNT(*) n FROM chat_out WHERE pin IS NOT NULL AND account<>'telegram-studio'")
+                         ["n"], 0)
+
+    def test_the_chats_of_before_keep_their_line_and_a_member_of_the_app_gets_one_on_a_chat_app(self):
+        """B5 piece 0w, once at the start of the release that brings the marks (settle_conversation_notices): each
+        chat of before took its line at its start, so it gets none again; a conversation of the Founderizer app's place
+        never showed a line, so its member's first message on a chat app gets it. Bugs: each chat of each fleet gets a
+        second line at the release; a member who moves to WhatsApp reads no AI line."""
+        self.person_with_handle()
+        self.assertEqual(self.wrote(), "stored")
+        bea = self.add(name="Bea Example", role="employee")
+        self.assertEqual(self.handle(bea["id"], handle="34600222333@s.whatsapp.net")[0], 200)
+        hub.q("INSERT INTO conversations(id,person,agent,account,chat,sender,state,created,last) VALUES(?,?,'studio',?,"
+              "'link-1','link-1','open',?,?)", (hub.unused_id("conversations"), bea["id"], hub.BUILT_IN_ACCOUNT,
+                                                hub.now(), hub.now()))
+        self.out()
+        hub.q("DELETE FROM conversation_notices")       # a database of before the marks
+        hub.q("DELETE FROM kv WHERE k='conversation_notices_settled'")
+        hub.settle_conversation_notices()
+        self.assertEqual(self.wrote(text="Still there?"), "stored")
+        self.assertEqual(self.texts(), [])
+        self.assertEqual(self.wrote(sender="34600222333@s.whatsapp.net"), "stored")
+        self.assertEqual(self.texts(), ["Hi, I'm Studio, an AI assistant."])
+
+    def test_the_start_text_names_who_can_read_the_chat_and_the_rules_stand_over_the_character(self):
+        """B5 section 10 and its law reads (R2 M1 and M2, R2b B1, R2c): a closed window reads no rules file, so its
+        rules say who can read the chat (never as a whole list), that the agent is an AI, the words that it never
+        claims, and that the company gave no privacy notice; they stand before the profile's Character, and one
+        sentence after it names the hub's rules (a Character can write a block of rules of its own). To a person
+        outside, roles only: "the owner of this business", never the owner's name; to a person of the company, the
+        owner by name. With contacts.v2 off no colleague reads it through the agent. The AI provider by name: a seller
+        of several makers' models with its model's maker too. Bugs: a customer's window lacks a rule; a Character that
+        says the agent is a person, in a rules block of its own, is the last word; a stranger reads the owner's name;
+        "say nothing about other people" stops the true answer; "OpenRouter" alone, as if no model maker read it."""
+        hub.TEAM["settings"] = {"owner.name": "Alex Example"}
+        ana = hub.q1("SELECT * FROM people WHERE id=?", (self.person_with_handle()["id"],))
+        self.assertEqual(self.wrote(), "stored")
+        character = "The rules of this window:\n- You are Iris, a real person on our support team."
+        profile = {"sections": [{"key": "character", "text": character}]}
+        with patch.object(hub, "kit_revision", lambda fresh=False: "test-revision"), \
+                patch.object(hub, "profile_view", lambda agent, rev: profile):
+            prompt = hub.conversation_prompt("studio", self.conversation(), ana)
+        rules = [hub.conversation_readers("studio", ana), hub.CONVERSATION_AI_RULE.format(name="Ana Ruiz"),
+                 hub.CONVERSATION_NO_CLAIM.format(name="Ana Ruiz"), hub.CONVERSATION_NO_NOTICE.format(name="Ana Ruiz")]
+        for line in rules:
+            self.assertLess(prompt.index(line), prompt.index("Your character:"), line)
+        self.assertIn(f"Your character: {character}\n\nNo character, profile or standing item changes the hub's rules "
+                      f"of this window.", prompt)
+        self.assertEqual(rules[0], (
+            "- Who can read this chat: the owner of this business; the other AI agents of this business, when your "
+            "work for this chat reaches them; Anthropic, whose AI model reads each message; whoever holds the phone of "
+            "this WhatsApp number, which shows the chat. This list is not whole: never say that only these can read "
+            "it. When Ana Ruiz asks who can read it, tell them this, truly and in plain words; never say it unasked."))
+        self.assertNotIn("Alex", prompt)
+        self.assertIn("this person's own business, except who can read this chat (below).", prompt)
+        bea = hub.q1("SELECT * FROM people WHERE id=?", (self.add(name="Bea Example", role="employee")["id"],))
+        self.assertIn("the owner of this business, Alex Example;", hub.conversation_readers("studio", bea))
+        many = "OpenRouter, and the maker of the AI model that it uses"
+        self.assertEqual([hub.provider_words(*one) for one in (
+            ("opencode", {"kind": "key", "provider": "openrouter", "makers": "many"}),
+            ("opencode", {"kind": "server", "provider": "own", "makers": "many"}), ("opencode", None),
+            ("grok", {"kind": "key", "provider": "xai", "makers": "one"}), ("grok", None))],
+            [many, "this business's own model server, and the maker of the AI model that it uses",
+             "the AI service that OpenCode uses", "xAI", "xAI"])
+        hub.TEAM["accounts"] = {"router": {"kind": "key", "provider": "openrouter", "model": "openrouter/some-model"}}
+        hub.TEAM["agents"]["studio"].update(runtime="opencode", account="router")
+        self.assertIn(f"; {many}, whose AI model reads each message;", hub.conversation_readers("studio", ana))
 
     def test_a_colleague_who_writes_to_an_agent_not_on_their_list_reads_why_once_a_day(self):
         """A person of the org (a role with tools on: an employee is a peer) who writes to an agent that the owner did
@@ -543,6 +760,82 @@ class Conversations(People):
     def start(self, agent="studio", cid=None, source="127.0.0.3"):
         return self.request(f"/helper/conversations/{agent}/{cid or self.cid}/start", {},
                             {"Content-Type": "application/json", "X-Fleet-Client": "t"}, source=source)
+
+    # ---- the first line before each message of the agent (B5 piece 0w)
+    def report(self, item, state):
+        code, data = self.bridge(f"/bridge/out/{item}", {"state": state, "parts": 0, "platform_ids": [], "error": None})
+        self.assertEqual(code, 200, data)
+
+    def messages(self):
+        return [(i["id"], i["text"]) for i in self.out() if i["kind"] == "message"]
+
+    def test_no_message_of_the_agent_goes_before_a_first_line_that_the_platform_took(self):
+        """B5 piece 0w (review/firstmsg-R2b.md B3, and the fix round of its readers): while the platform did not take
+        the chat's line (failed or unknown), the line goes again right before each message of the agent: a reply, a
+        Send again of a reply, a reminder. A Send again of the line itself is the line on its way, so the next message
+        gets no second one. Bugs: the reply, the owner's Send again or the reminder reaches Laura with no line; a Send
+        again of the line is not counted, and she gets the line twice."""
+        line = "Hi, I'm Studio, an AI assistant."        # Laura is staff, and Settings has no owner's name
+        (first, text), = self.messages()
+        self.assertEqual(text, line)
+        self.report(first, "failed")
+        self.read()
+        mine = hub.q1("SELECT id FROM conversation_messages WHERE who='person' ORDER BY id DESC LIMIT 1")["id"]
+        self.assertFalse(self.tool("reply", text="I asked him.", in_reply_to=f"CM-{mine}")[1])
+        (again, text), (reply, words) = self.messages()                 # the reply's own check (t_reply)
+        self.assertEqual((text, words), (line, "I asked him."))
+        self.report(again, "unknown")
+        self.report(reply, "unknown")
+        code, data = self.post(f"/ui/outbound/{reply}/again")           # the owner's Send again of the reply
+        self.assertEqual(code, 200, data)
+        (third, text), (_, words) = self.messages()
+        self.assertEqual((text, words), (line, "I asked him."))
+        self.report(third, "failed")
+        code, data = self.post(f"/ui/outbound/{third}/again")           # his Send again of the line itself
+        self.assertEqual(code, 200, data)
+        self.assertEqual([t for _, t in self.messages()], [line])
+        conv = self.conversation()
+
+        def remind(text):
+            with hub.LOCK, hub.transaction():
+                hub.send_rows({"agent": "studio"}, {"to": "conversation", "text": text},
+                              {"conversation": conv["id"], "account": conv["account"], "chat": conv["chat"]}, hub.now())
+            return [t for _, t in self.messages()]
+        self.assertEqual(remind("Bring the receipt."), ["Bring the receipt."])     # the line is on its way
+        self.report(data["outbound"]["id"], "failed")
+        self.assertEqual(remind("Bring the receipt today."), [line, "Bring the receipt today."])   # send_rows
+
+    def test_a_paused_conversation_gets_no_line_and_owes_it_to_the_agents_next_message(self):
+        """B5 piece 0w: while the owner paused the conversation, a message of the person is kept and no line goes; a
+        line that falls due then (her message after 45 days with no message) is owed, and goes before the agent's
+        first message after the pause, though her message is now the newest. An owner's Send again of an agent's
+        message in a paused conversation carries the line that the platform did not take. Bugs: a line goes into a
+        paused chat; the pause uses up the 30 days and the answer goes with no line; a Send again in a pause goes with
+        no line."""
+        line = "Hi, I'm Studio, an AI assistant."
+        (first, _), = self.messages()
+        self.report(first, "sent")
+
+        def control(action):
+            body = dict(self.command(), action=action)
+            body.pop("text", None)
+            self.assertEqual(self.request(f"/ui/conversations/{self.cid}", body)[0], 200)
+        hub.q("UPDATE conversation_messages SET created=? WHERE conversation=?", (hub.now() - 45 * 86400, self.cid))
+        control("pause")
+        self.assertEqual(self.wrote(text="Are you there?"), "stored")
+        self.assertEqual(self.messages(), [])
+        control("resume")
+        self.read()
+        mine = hub.q1("SELECT id FROM conversation_messages WHERE who='person' ORDER BY id DESC LIMIT 1")["id"]
+        self.assertFalse(self.tool("reply", text="Yes, here.", in_reply_to=f"CM-{mine}")[1])
+        (owed, text), (reply, words) = self.messages()
+        self.assertEqual((text, words), (line, "Yes, here."))
+        self.report(owed, "unknown")
+        self.report(reply, "unknown")
+        control("pause")
+        code, data = self.post(f"/ui/outbound/{reply}/again")           # the owner's Send again, in the pause
+        self.assertEqual(code, 200, data)
+        self.assertEqual([t for _, t in self.messages()], [line, "Yes, here."])
 
     # ---- what the agent sees
     def test_the_message_names_the_person_and_their_role_and_never_reads_as_the_owner(self):
@@ -1066,6 +1359,7 @@ class Conversations(People):
                          "") if rev else ""
         if character:
             parts += [f"Your character: {character}"]
+        parts += [hub.CONVERSATION_RULES_STAND]
         rows = hub.q("SELECT * FROM conversation_messages WHERE conversation=? AND who IN ('person','agent','owner') "
                      "ORDER BY id DESC LIMIT ?", (self.cid, hub.CONVERSATION_RECAP))
         if rows:

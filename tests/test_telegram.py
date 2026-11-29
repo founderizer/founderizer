@@ -80,7 +80,7 @@ class BotAPIHandler(test_channels.JSONHandler):
             return self.answer(200, {"ok": True, "result": api.updates(body)})
         if name == "sendMessage":
             return self.answer(200, {"ok": True, "result": api.sent(body)})
-        if name == "sendChatAction":
+        if name in ("sendChatAction", "pinChatMessage"):
             return self.answer(200, {"ok": True, "result": True})
         if name == "getFile":
             with api.cond:
@@ -153,6 +153,10 @@ class BotAPI:
     def sends(self):
         with self.cond:
             return [b for t, n, b in self.calls if n == "sendMessage"]
+
+    def pins(self):
+        with self.cond:
+            return [b for t, n, b in self.calls if n == "pinChatMessage"]
 
     def shutdown(self):
         self.server.shutdown()
@@ -798,7 +802,9 @@ class RealHub(test_ui_api.OwnerAPI):
 
     def test_a_person_gets_in_with_an_invite_link(self):
         """An outsider reaches only an agent whose Shell box is off (contact_reach): the support agent's case. Each
-        reply of the invite names its person, so their removal leaves no chat id of theirs (owner API 1.232)."""
+        reply of the invite names its person, so their removal leaves no chat id of theirs (owner API 1.232). The
+        first line of the conversation (B5 piece 0w) is pinned in the chat, with no sound, as picture p2-1 shows, and
+        a line that comes again after 30 days is not. Bugs: no pin; a pin of the agent's answer; a pin at each line."""
         fleet_hub.TEAM["agents"]["sales"]["can"] = []
         self.start()
         self.link_owner()
@@ -827,9 +833,20 @@ class RealHub(test_ui_api.OwnerAPI):
         self.assertEqual(self.sent(5)[4]["text"], "That code is not valid.")
         self.api.inject(message=private("Hello, is my order ready?", sender=PERSON_TG, mid=9))
         notice = self.sent(6)[5]
-        self.assertEqual((notice["chat_id"], notice["text"]), (PERSON_TG, fleet_hub.CONVERSATION_NOTICE.format(
-            agent="Sales")))
-        self.assertTrue(fleet_hub.q1("SELECT * FROM conversations WHERE person=?", (pid,)))
+        self.assertEqual((notice["chat_id"], notice["text"]),
+                         (PERSON_TG, "Hi, I'm Sales, this business's AI assistant."))
+        pinned = self.wait_for(lambda: self.api.pins(), "the pin of the first line")
+        self.assertEqual(pinned, [{"chat_id": PERSON_TG, "message_id": self.api.next_message,
+                                   "disable_notification": True}])
+        conv = fleet_hub.q1("SELECT * FROM conversations WHERE person=?", (pid,))
+        fleet_hub.q("UPDATE conversation_messages SET created=? WHERE conversation=?",
+                    (fleet_hub.now() - 31 * 86400, conv["id"]))
+        self.api.inject(message=private("Hello again, after a month.", sender=PERSON_TG, mid=10))
+        self.assertEqual(self.sent(7)[6]["text"], "Hi, I'm Sales, this business's AI assistant.")
+        self.wait_for(lambda: fleet_hub.q1("SELECT state FROM chat_out WHERE id=?", (fleet_hub.q1(
+            "SELECT item FROM conversation_notices ORDER BY id DESC LIMIT 1")["item"],))["state"] == "sent",
+            "the second line sent")
+        self.assertEqual(len(self.api.pins()), 1)          # the line again is not pinned
         # Her removal takes her chat id from each reply and each message (owner API 1.232): a fixed reply of the
         # invite names its person, as a wrong link code's reply does, and the owner's and a stranger's name nobody
         replies = {r["text"]: r["person"] for r in fleet_hub.q("SELECT text, person FROM chat_out WHERE kind='message'")}
@@ -971,7 +988,7 @@ class RealHub(test_ui_api.OwnerAPI):
         self.api.inject(message=private("Remind me tomorrow at 10:00 to bring the receipt.", sender=PERSON_TG, mid=7))
         conv = self.wait_for(lambda: fleet_hub.q1("SELECT * FROM conversations WHERE person=?", (pid,)),
                              "the conversation")
-        self.assertEqual(self.sent(3)[2]["text"], fleet_hub.CONVERSATION_NOTICE.format(agent="Sales"))
+        self.assertEqual(self.sent(3)[2]["text"], "Hi, I'm Sales, this business's AI assistant.")
         here = ("test-generation", "conversation", str(conv["id"]))
         tools = [t["name"] for t in fleet_hub.tools_for("sales", here)]
         self.assertIn("remind", tools)

@@ -2463,7 +2463,20 @@ class Telegram(Account):
             if state != "sent":
                 return outcome(state, ids, said)
             ids.append(said)
+        if item.get("pin") is True and ids:
+            self.pin(token, ids[0])
         return outcome("sent", ids)
+
+    def pin(self, token, key):
+        """Pins a sent message (the hub's `pin`: the first line of a conversation, B5 piece 0w) with no sound. The
+        message is sent already, so a pin that fails is one log line and no fault of the item."""
+        _, chat, mid = key.rsplit(":", 2)
+        if not mid.isdigit():           # Telegram's answer gave no number of the message
+            return
+        status, answer, _ = self.call(token, "pinChatMessage", {"chat_id": chat, "message_id": int(mid),
+                                                                "disable_notification": True}, timeout=10)
+        if status != 200 or not answer.get("ok"):
+            log(f"telegram {self.id}: the pin of a first line failed ({status or 'no answer'})")
 
     def send_part(self, token, body, part, n, begin=lambda: None):
         """("sent", the part's message key) or (state, error). A request that reached no Telegram server, a 429 and a
