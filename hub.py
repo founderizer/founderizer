@@ -411,9 +411,11 @@ CREATE TABLE IF NOT EXISTS case_reminders(id INTEGER PRIMARY KEY, responsibility
 CREATE INDEX IF NOT EXISTS case_reminder_due ON case_reminders(due) WHERE done IS NULL;
 CREATE INDEX IF NOT EXISTS case_reminder_key ON case_reminders(responsibility, key);
 CREATE INDEX IF NOT EXISTS case_reminder_told ON case_reminders(told_task) WHERE told_task IS NOT NULL;
+-- b5-privacy.md R4: `person` is the person whose own notes a version is (a person's session while people.apart is
+-- on), which only that person's sessions read; NULL for the agent's notes, which the owner reads (notes_row).
 CREATE TABLE IF NOT EXISTS agent_notes(id INTEGER PRIMARY KEY, agent TEXT NOT NULL, text TEXT NOT NULL,
   revision INTEGER NOT NULL, created REAL NOT NULL, by TEXT NOT NULL, task INTEGER, duty_case INTEGER,
-  why TEXT NOT NULL);
+  why TEXT NOT NULL, person INTEGER);
 CREATE INDEX IF NOT EXISTS agent_note_of ON agent_notes(agent, revision);
 -- F15 piece 2: one row for each order of the manager's that put an agent's profile in order with no card
 -- (profile_order_make): its commit before and after, the profile's size before and after, and `lines`, a JSON list of
@@ -421,10 +423,12 @@ CREATE INDEX IF NOT EXISTS agent_note_of ON agent_notes(agent, revision);
 -- that left, its place. The owner reads it (GET /ui/profile-orders); `measured` is when the hub sent the manager the
 -- agent's results before and after it (profile_orders_measure), or -1 when a later order of the same agent took its
 -- place first; `owner_saved` is when the hub read that a write of the profile that is no order came since, a save or a
--- press of the owner's, which ends the way back of the order's lines (profile_orders_ended).
+-- press of the owner's, which ends the way back of the order's lines (profile_orders_ended). `message`: the request id
+-- of the owner's message at which an order of rule A changed the profile (profile_order_words), NULL for an order of
+-- F15; such an order's lines have way `in` and `out`, and its `measured` is -1.
 CREATE TABLE IF NOT EXISTS profile_orders(id INTEGER PRIMARY KEY, agent TEXT NOT NULL, at REAL NOT NULL,
   commit_before TEXT NOT NULL, commit_after TEXT NOT NULL, size_before INTEGER NOT NULL, size_after INTEGER NOT NULL,
-  lines TEXT NOT NULL, measured REAL, owner_saved REAL);
+  lines TEXT NOT NULL, measured REAL, owner_saved REAL, message TEXT);
 CREATE INDEX IF NOT EXISTS profile_order_of ON profile_orders(agent, id);
 -- The summary of one line of each knowledge file (knowledge_index), and the git blob of the text it was written for:
 -- a file whose blob is another one has changed since, and the manager is asked again (ask_for_summaries).
@@ -439,7 +443,7 @@ CREATE TABLE IF NOT EXISTS memories(id INTEGER PRIMARY KEY, agent TEXT NOT NULL,
   reinforced INTEGER NOT NULL DEFAULT 0, reinforced_at REAL, read_untrusted INTEGER NOT NULL DEFAULT 0,
   folded_into INTEGER, archived REAL,
   kind TEXT NOT NULL DEFAULT 'lesson', cost_minutes INTEGER, recheck TEXT,
-  dropped REAL, dropped_by TEXT, drop_reason TEXT);
+  dropped REAL, dropped_by TEXT, drop_reason TEXT, label INTEGER);
 CREATE INDEX IF NOT EXISTS memory_agent ON memories(agent, dropped, id);
 CREATE TABLE IF NOT EXISTS memory_folds(summary INTEGER NOT NULL, member INTEGER NOT NULL, created REAL NOT NULL,
   by TEXT NOT NULL, PRIMARY KEY(summary, member));
@@ -2718,6 +2722,36 @@ def device_may(path, method):
     return any(method in methods and (path == p or path.startswith(p + "/")) for p, methods in DEVICE_PATHS)
 
 
+# The form of a Teams member's join code (the Teams join wire, build design (a), version 16, section 3 and limit 11):
+# 8 of these 20 letters, and the last is the check letter of the 7 before it. An app reads a code by its form, also
+# on a fleet with no Teams, and sends a code of this form to the mailbox's find, not to the owner's enrollment. So the
+# hub draws an owner's device code again while it has this form (owner_device_raw). teams_links.py has the same rule,
+# but Core imports no Teams file: this is Core's own copy, and test_teams_links.py keeps the two copies equal.
+MEMBER_LETTERS = "BCDFGHJKLMNPQRSTVWXZ"         # 20 consonants: no vowel and no Y
+MEMBER_WEIGHTS = (3, 1, 7, 9, 11, 17, 13)       # the weights of the first 7 letters
+
+
+def member_form(raw):
+    """True when the 8 symbols `raw` have the form of a Teams member's join code: each is one of MEMBER_LETTERS, and
+    the last is the letter at the place (sum of weight * place of letter) mod 20 of the 7 letters before it."""
+    if len(raw) != 8 or any(ch not in MEMBER_LETTERS for ch in raw):
+        return False
+    total = sum(weight * MEMBER_LETTERS.index(ch) for weight, ch in zip(MEMBER_WEIGHTS, raw))
+    return MEMBER_LETTERS[total % len(MEMBER_LETTERS)] == raw[7]
+
+
+def owner_device_raw(choice=None):
+    """The 8 symbols of a new owner's device code (new_device_code, new_phone_code): random symbols of LINK_ALPHABET,
+    drawn again while they have a member's form (member_form; about 1 draw in 860). `choice` is secrets.choice when
+    it is None; a test gives its own source. A source that gives no code in 1000 draws is not random: RuntimeError."""
+    choice = choice or secrets.choice
+    for _ in range(1000):
+        raw = "".join(choice(LINK_ALPHABET) for _ in range(8))
+        if not member_form(raw):
+            return raw
+    raise RuntimeError("no owner's device code in 1000 draws: the source of symbols is not random")
+
+
 def new_device_code(device):
     """POST /ui/owner/devices/<device>/code: one code, ten minutes, once. The hub keeps only its SHA-256, and a new
     code replaces the device's open one. A repeat of the command gives code null: make a new code. A new code also
@@ -2726,7 +2760,7 @@ def new_device_code(device):
     guesser still gets five tries for each code that the owner's computer makes."""
     if device not in owner_devices():
         raise Refusal(404, "no such owner device")
-    t0, raw = now(), "".join(secrets.choice(LINK_ALPHABET) for _ in range(8))
+    t0, raw = now(), owner_device_raw()
     with transaction():
         DB.execute("DELETE FROM owner_device_codes WHERE device=? AND used IS NULL", (device,))
         DB.execute("INSERT INTO owner_device_codes(device,sha256,created,expires) VALUES(?,?,?,?)",
@@ -2751,7 +2785,7 @@ def new_phone_code():
     no device, and each device (F7 A3; as new_device_code does for its one device)."""
     if len(owner_devices()) >= OWNER_DEVICE_LIMIT:
         raise Refusal(409, f"a fleet has at most {OWNER_DEVICE_LIMIT} devices; remove one first")
-    t0, raw = now(), "".join(secrets.choice(LINK_ALPHABET) for _ in range(8))
+    t0, raw = now(), owner_device_raw()
     with transaction():
         DB.execute("DELETE FROM owner_device_codes WHERE device=? AND used IS NULL", (NEW_DEVICE,))
         DB.execute("INSERT INTO owner_device_codes(device,sha256,created,expires) VALUES(?,?,?,?)",
@@ -10557,6 +10591,8 @@ def migrate():
         # F4: the owner's file of the lists of its typed values, and the duties that its sessions report to (JSON)
         "responsibilities": {"tools": "TEXT", "servers": "TEXT", "lists": "TEXT", "report_to": "TEXT",
                              "outside_reads": "INTEGER"},       # F15: duty_save, which says what it counts
+        # the owner's message at which an order of rule A changed a profile (profile_order_words)
+        "profile_orders": {"message": "TEXT"},
         # the hand of the owner command that made a hold, only for the fleet manager's own `admin` (MANAGER_HAND):
         # a hold of the manager's that holds what is under it, as the owner's does (other_hold_around)
         "holds": {"hand": "TEXT"},
@@ -10821,7 +10857,12 @@ def migrate():
                      # a lifetime store: the summary that covers a lesson, and the day it left the default views
                      "folded_into": "INTEGER", "archived": "REAL",
                      # a dead end: what did not work, what a repeat would cost, and how to test it again cheaply
-                     "kind": "TEXT NOT NULL DEFAULT 'lesson'", "cost_minutes": "INTEGER", "recheck": "TEXT"},
+                     "kind": "TEXT NOT NULL DEFAULT 'lesson'", "cost_minutes": "INTEGER", "recheck": "TEXT",
+                     # b5-privacy.md R4: the label of the session that wrote it while people.apart was on
+                     # (memory_label_now); NULL for each other lesson, which no person's session reads
+                     "label": "INTEGER"},
+        # ... and the person whose own notes a version of the notes is (notes_row)
+        "agent_notes": {"person": "INTEGER"},
         "machine_checks": {"verify": "TEXT", "revision": "TEXT"},
         "server_jobs": {"was": "TEXT",              # owner feature agent_rename: the name a rename job moves from
                         "timed_out": "INTEGER",     # its sign-in step failed only because the owner's step did not
@@ -36014,6 +36055,10 @@ def person_remove(pid, t0):
     person's own number never comes back either (ID_FLOOR_TABLES), because the records that stay name their person by
     it.
 
+    While people.apart is on, their own lessons and notes go too, with their words (b5-privacy.md R4:
+    memory_removed_rows, notes_removed_rows), which are no longer the agent's and the fleet's below; the session
+    records of the work that they asked for keep the words of those writes, as the rest of that work.
+
     What stays (UI-API.md 1.232 has the same list, with the reason of each, and 1.393 the work that they asked for).
     Since 1.393, the work that they asked for and its parts, whole, but what passed between them and the person
     (removed_other_work_rows) and the hub's words that name the person (removed_kept_rows). By the owner's word, what
@@ -36147,6 +36192,9 @@ def person_remove(pid, t0):
         DB.execute("DELETE FROM act_presses WHERE act IN (SELECT id FROM acts WHERE person=?)", (pid,))
         DB.execute("DELETE FROM acts WHERE person=?", (pid,))
         DB.execute("DELETE FROM conversations WHERE person=?", (pid,))
+        if people_apart():          # b5-privacy.md R4: their own lessons and notes, with their words
+            memory_removed_rows(pid)
+            notes_removed_rows(pid)
         history_forget_person(pid, cleared)     # AUTONOMY.md P6: and the history's index forgets
         # the first words of their messages from before they were a person (chat_ignored), by the sender that
         # person_at matches a handle with: its handle or its alias, on an account of its app in chat_apps (a row of an
@@ -46842,9 +46890,12 @@ def seen_start_row(task_id):
 def seen_notes_row(agent, task_id, start):
     """Inside the caller's transaction (admit_task, attempt_rows): the version of the agent's notes that this start of
     the task showed, read from the start text itself, or 0 when it showed none. A restart builds its text just before
-    its transaction, and a parallel session can write the notes in between: the text says which version it holds."""
+    its transaction, and a parallel session can write the notes in between: the text says which version it holds.
+    The versions of the notes that this session writes: a person's own while people.apart is on (b5-privacy.md R4,
+    apart_task_person), else the agent's (person NULL)."""
     shown = 0
-    for r in read_rows("SELECT revision, text FROM agent_notes WHERE agent=? ORDER BY revision DESC LIMIT 20", (agent,)):
+    for r in read_rows("SELECT revision, text FROM agent_notes WHERE agent=? AND person IS ? ORDER BY revision DESC "
+                       "LIMIT 20", (agent, apart_task_person(task_id))):
         said = mask_secrets(r["text"]).strip()
         if said and said in start:
             shown = r["revision"]
@@ -46888,13 +46939,14 @@ def seen_check(key, path, need_read=False):
     return check
 
 
-def notes_moved(agent, a, command):
+def notes_moved(agent, a, command, person=None):
     """The refusal of a write_notes over a version of the notes that this session never read, or None. A version that
     this task wrote itself is one it has read. The refusal shows the notes as they stand, so the session has read them
     from then on, and its next write with a new request_id goes through (keep_refusal). A session with no record of
-    its start (a task that started before this release) is held to the time its attempt started."""
+    its start (a task that started before this release) is held to the time its attempt started. person: the person
+    whose own notes the session writes (notes_row), so that the refusal shows no other version."""
     key, start = seen_task(agent, a)
-    cur = notes_row(agent)
+    cur = notes_row(agent, person)
     if not key or not cur or (cur["task"] is not None and cur["task"] == key):
         return None
     seen = seen_get(key, "notes")
@@ -46911,12 +46963,18 @@ def notes_moved(agent, a, command):
     return text
 
 
-def notes_row(agent):
-    """The current notes of one agent, or None. Every write is a new row, so this is the newest revision.
+def notes_row(agent, person=None):
+    """The current notes of one agent, or None. Every write is a new row, so this is the newest revision. person: the
+    newest version of that person's own notes (b5-privacy.md R4: a person's session reads and writes them, and no
+    other notes, while people.apart is on); None: the agent's notes, which the owner reads and restores, and each
+    session that is no person's reads and writes. The agent's notes are one text that each version builds on, the
+    owner's lines and the old ones too, so no version of them is the company's for people.
 
     read_rows and not q1: start_text reads the notes, and admit_task calls start_text inside its transaction."""
-    rows = read_rows("SELECT * FROM agent_notes WHERE agent=? ORDER BY revision DESC LIMIT 1", (agent,))
+    rows = read_rows("SELECT * FROM agent_notes WHERE agent=? AND person IS ? ORDER BY revision DESC LIMIT 1",
+                     (agent, person))
     return rows[0] if rows else None
+
 
 
 def agent_notes_text(agent):
@@ -46933,20 +46991,32 @@ def agent_notes_text(agent):
     return mask_secrets(row["text"]) if row else None
 
 
-def notes_save(agent, text, why, by, t0, task=None, duty_case=None):
+def notes_removed_rows(pid):
+    """Inside person_remove's transaction, while people.apart is on (b5-privacy.md R4): each version of the own notes
+    of person `pid` goes, with its words. Not a version of the agent's notes that a session of theirs wrote while the
+    setting was off: each later version holds its words too, so its removal would take none of them away, and it
+    would take a version from the owner's page. Returns how many went."""
+    in_transaction("notes_removed_rows")
+    return DB.execute("DELETE FROM agent_notes WHERE person=?", (pid,)).rowcount
+
+
+def notes_save(agent, text, why, by, t0, task=None, duty_case=None, person=None):
     """One new version of an agent's notes, inside the caller's transaction. The old one is kept: the owner can
-    read every version, and a review that makes them worse can be undone by writing the old words again."""
+    read every version, and a review that makes them worse can be undone by writing the old words again. person: the
+    person whose own notes these are (notes_row), whose versions count on their own."""
     in_transaction("notes_save")
-    old = notes_row(agent)
-    return DB.execute("INSERT INTO agent_notes(agent,text,revision,created,by,task,duty_case,why) "
-                      "VALUES(?,?,?,?,?,?,?,?)",
-                      (agent, text, (old["revision"] + 1) if old else 1, t0, by, task, duty_case, why)).lastrowid
+    old = notes_row(agent, person)
+    return DB.execute("INSERT INTO agent_notes(agent,text,revision,created,by,task,duty_case,why,person) "
+                      "VALUES(?,?,?,?,?,?,?,?,?)",
+                      (agent, text, (old["revision"] + 1) if old else 1, t0, by, task, duty_case, why,
+                       person)).lastrowid
 
 
-def notes_view(agent):
+def notes_view(agent, person=None):
     """One agent's notes with their history, for the owner's route and for see_notes. Every version is masked as it
-    is read, because a login registered after a version was written was never masked by the write."""
-    rows = q("SELECT * FROM agent_notes WHERE agent=? ORDER BY revision DESC", (agent,))
+    is read, because a login registered after a version was written was never masked by the write. person: that
+    person's own notes (notes_row), for their session's see_notes; the owner's route reads the agent's."""
+    rows = q("SELECT * FROM agent_notes WHERE agent=? AND person IS ? ORDER BY revision DESC", (agent, person))
     return {"agent": agent, "text": mask_secrets(rows[0]["text"]) if rows else None,
             "revision": rows[0]["revision"] if rows else 0,
             "versions": [{"revision": r["revision"], "text": mask_secrets(r["text"]),
@@ -46973,7 +47043,8 @@ def memory_news_rows(agent, said, about, t0):
     person's words drive (task_scope), because the line carries the owner's why and the lesson's tag to it. A
     conversation window with the agent's tools reads the notes and the lessons in its brief, and this line does not
     reach it: the hole is written in lanes/agent-memory.md, and it is the same for each write of the notes by another
-    session."""
+    session. While people.apart is on, also a task that a person's words drive (apart_task_person): the line carries
+    the owner's why, and a lesson or notes that such a session may not read (b5-privacy.md R4)."""
     in_transaction("memory_news_rows")
     extra = json.dumps({MEMORY_NEWS: about})
     if role_of(agent) == "manager":
@@ -46981,7 +47052,7 @@ def memory_news_rows(agent, said, about, t0):
         return
     for t in DB.execute(f"SELECT id, owner, scope_person, source_conversation FROM tasks WHERE owner=? AND "
                         f"{OPEN_TASK} AND source_message IS NULL", (agent,)).fetchall():
-        if task_scope(t) is None:
+        if task_scope(t) is None and apart_task_person(t["id"]) is None:
             DB.execute(EVENT, (agent, "say", t["id"], said, t0, extra))
 
 
@@ -46997,7 +47068,7 @@ def notes_restore(agent, revision, t0):
     if agent not in agents():
         raise Refusal(404, code="no_such_agent")
     cur = notes_row(agent)
-    old = q1("SELECT * FROM agent_notes WHERE agent=? AND revision=?", (agent, revision))
+    old = q1("SELECT * FROM agent_notes WHERE agent=? AND revision=? AND person IS NULL", (agent, revision))
     if not old:
         raise Refusal(404, f"{agent}'s notes have no revision {revision}" +
                       (f": they have revisions 1 to {cur['revision']}" if cur else ": it has written no notes"))
@@ -47606,10 +47677,11 @@ def memory_count_from():
 def memory_new_since(agent, since):
     """The lessons that the agent's own work wrote after `since`, outside its reviews, that still stand, oldest first:
     one that the agent already removed or rewrote leaves nothing to look at. After and not at: what a review counted
-    when it started is not counted again from its start."""
+    when it started is not counted again from its start. No person's (memory_review_sql)."""
+    label, largs = memory_review_sql("m")
     return read_rows(f"SELECT m.id FROM memories m LEFT JOIN tasks t ON t.id=m.by_task WHERE m.agent=? AND "
-                     f"m.created>? AND COALESCE(t.title, '') NOT IN (?,?) AND {MEMORY_ON_SHELF} ORDER BY m.id",
-                     (agent, since, *REVIEW_TITLES))
+                     f"m.created>? AND COALESCE(t.title, '') NOT IN (?,?) AND {MEMORY_ON_SHELF}{label} ORDER BY m.id",
+                     (agent, since, *REVIEW_TITLES, *largs))
 
 
 def memory_rework_tasks(agent, since):
@@ -47669,15 +47741,17 @@ def memory_implicated(agent, t, most=3):
         return []
     case = read_row("SELECT responsibility, key FROM duty_cases WHERE id=?", (t["duty_case"],)) \
         if t["duty_case"] else None
+    label, largs = memory_review_sql()          # b5-privacy.md R4: no person's lesson
     claimed = [r["id"] for r in read_rows(f"SELECT id FROM memories WHERE agent=? AND responsibility=? AND "
-                                          f"prevents_key=? AND {MEMORY_ON_SHELF} ORDER BY id DESC",
-                                          (agent, case["responsibility"], case["key"]))] if case else []
+                                          f"prevents_key=? AND {MEMORY_ON_SHELF}{label} ORDER BY id DESC",
+                                          (agent, case["responsibility"], case["key"], *largs))] if case else []
     words = " ".join(str(x or "") for x in (t["title"], t["details"], t["check_note"]))
     for f in read_rows("SELECT title, details FROM tasks WHERE follows=? ORDER BY id LIMIT 3", (t["id"],)):
         words += " " + str(f["title"] or "") + " " + str(f["details"] or "")
-    matched = [m["id"] for m in memory_matches(agent, words)[0]]
+    matched = [m["id"] for m in memory_matches(agent, words, reader=memory_reader(lambda: None))[0]]
     own = [r["id"] for r in read_rows(f"SELECT id FROM memories WHERE agent=? AND responsibility=? AND "
-                                      f"{MEMORY_ON_SHELF} ORDER BY id DESC", (agent, t["responsibility"]))] \
+                                      f"{MEMORY_ON_SHELF}{label} ORDER BY id DESC", (agent, t["responsibility"],
+                                                                                  *largs))] \
         if t["responsibility"] else []
     return [m for m in dict.fromkeys(claimed + matched + own) if m in shown][:most]
 
@@ -47690,7 +47764,9 @@ def memory_evidence_lines(agent, since):
     rework, lines = memory_rework_tasks(agent, since), []
     for t, why in rework[:MEMORY_EVIDENCE_TASKS]:
         shown = memory_implicated(agent, t)
-        wrote = [r["id"] for r in read_rows("SELECT id FROM memories WHERE by_task=? ORDER BY id", (t["id"],))]
+        label, largs = memory_review_sql()
+        wrote = [r["id"] for r in read_rows(f"SELECT id FROM memories WHERE by_task=?{label} ORDER BY id",
+                                            (t["id"], *largs))]
         lines.append(f"{tref(t['id'])} needed doing again ({why})"
                      + (f"; its start showed {', '.join(mref(m) for m in shown)}" if shown else "")
                      + (f"; it wrote {', '.join(mref(m) for m in wrote)}." if wrote else "; it wrote no lesson."))
@@ -48711,7 +48787,8 @@ def t_see_responsibilities(agent, a):
 
 
 def t_see_notes(agent, a):
-    """An agent's own working notes, and the versions before them."""
+    """An agent's own working notes, and the versions before them. While people.apart is on, a person's session reads
+    the notes of the agent's own work and that person's own, with their versions (b5-privacy.md R4)."""
     who = str(a.get("agent") or "").strip() or agent
     if who not in agents():
         raise ToolError(f"There is no agent {who} in the team.")
@@ -48720,6 +48797,9 @@ def t_see_notes(agent, a):
         # manager reads its notes writes them for the manager instead of for its own next session.
         raise ToolError(f"The notes of {who} are its own, and no other agent reads them, not even the manager. "
                         f"Yours are see_notes with no agent.")
+    person = apart_person(agent)
+    if person is not None:
+        return notes_apart_view(agent, a, person)
     v = notes_view(who)
     if not v["versions"]:
         return (f"{who} has written no notes yet. write_notes keeps what you have worked out about how you work, "
@@ -48738,6 +48818,31 @@ def t_see_notes(agent, a):
             out.append(f"  and {len(older) - NOTES_SHOWN} older ones.")
     out.append("write_notes replaces them with a new version and keeps this one. " + NOTES_RULE)
     seen_set(seen_task(agent, a)[0], "notes", v["revision"])         # this session has read this version now
+    return "\n".join(out)
+
+
+def notes_apart_view(agent, a, person):
+    """see_notes in the session of `person` while people.apart is on (b5-privacy.md R4): that person's own notes with
+    their versions, and no other notes (notes_row). A session whose person no row names (NO_PERSON) reads none."""
+    v = notes_view(agent, person) if person != NO_PERSON else {"revision": 0, "versions": [], "text": None}
+    out = ["Here you read only your notes for this person's work: the notes of your other sessions are not read "
+           "here."]
+    if v["versions"]:
+        now_at = v["versions"][0]
+        out.append(f"Your notes for this person's work, which only their sessions read, revision {v['revision']}, "
+                   f"written {goal_time(now_at['at'])}: {now_at['why']}\n{v['text']}")
+        older = v["versions"][1:]
+        if older:
+            out.append(f"Versions before it ({len(older)}), newest first:")
+            out += [f"  revision {r['revision']}, {goal_time(r['at'])}: {r['why']}" for r in older[:NOTES_SHOWN]]
+            if len(older) > NOTES_SHOWN:
+                out.append(f"  and {len(older) - NOTES_SHOWN} older ones.")
+    elif person != NO_PERSON:
+        out.append("You have written no notes for this person's work yet.")
+    if person != NO_PERSON:
+        out.append("write_notes replaces your notes for this person's work with a new version and keeps this one. "
+                   + NOTES_RULE)
+        seen_set(seen_task(agent, a)[0], "notes", v["revision"])     # this session has read this version now
     return "\n".join(out)
 
 
@@ -48768,23 +48873,30 @@ def t_write_notes(agent, a):
     text = goal_text_or_error(given, "text", NOTES_MAX)
     why = duty_one_line(a.get("why"), "why", 200)
     guard(agent, text, why)
+    # b5-privacy.md R4: while people.apart is on, a person's session writes that person's own notes, which only their
+    # sessions read; a session whose person no row names writes none, as it reads none of its own
+    person = apart_person(agent)
+    if person == NO_PERSON:
+        raise ToolError("This session's person is not known any more, so it keeps no notes. Nothing was written.")
     tid = parse_task(a["task_id"]) if a.get("task_id") not in (None, "") else None
     case_id = q1("SELECT duty_case FROM tasks WHERE id=?", (tid,))["duty_case"] if tid else None
     fields = {"text": text, "why": why}
     command, stored = agent_write(agent, "write_notes", a, fields)
     if stored:
         return stored["text"]
-    moved = notes_moved(agent, a, command)  # after agent_write: a repeat of a write that went through gets its answer
-    if moved:
+    moved = notes_moved(agent, a, command, person)  # after agent_write: a repeat of a write that went through gets
+    if moved:                                       # its answer
         raise ToolError(moved)
     kept = mask_secrets(text)
     moves = notes_moves(agent, a) if len(kept) > NOTES_MARK else None
     t0 = now()
     with transaction():
-        rid = notes_save(agent, kept, why, agent, t0, task=tid, duty_case=case_id)
+        rid = notes_save(agent, kept, why, agent, t0, task=tid, duty_case=case_id, person=person)
         revision = DB.execute("SELECT revision FROM agent_notes WHERE id=?", (rid,)).fetchone()["revision"]
         said = (f"Your notes are revision {revision} now, and your next task session starts with them. The version "
-                f"before it is kept, and the owner reads every one.")
+                f"before it is kept, and the owner reads every one." if person is None else
+                f"Your notes for this person's work are revision {revision} now: only their sessions read them, and "
+                f"the next one starts with them. The version before it is kept.")
         if moves is not None:       # near NOTES_MAX: put them in order now, while this session knows each line
             said += (f" They are {len(kept):,} of {NOTES_MAX:,} characters. Before you add to them again, take out "
                      f"what your profile, a duty or a lesson already says"
@@ -50844,7 +50956,7 @@ def memory_indexed(mid):
             log_row("hub", f"memory search fell back to a scan: {e}")
 
 
-def memory_found(agent, words, limit):
+def memory_found(agent, words, limit, reader=None):
     """The lessons of one agent that stand and whose text, what they prevent or their tag hold these words, newest
     first -- archived and folded ones of earlier rounds included, a removed one never (AUTONOMY.md P7: removal hides).
 
@@ -50852,20 +50964,24 @@ def memory_found(agent, words, limit):
     "lesson 1337" means. OR returns every lesson that holds the commonest word in the query, so the newest twelve
     of those come back and the one the agent was looking for does not — measured at 5,000 lessons, where OR found
     nothing it was asked for. The scan below is a substring match on the whole phrase, which is narrower still;
-    both answer the same question, and a machine whose sqlite3 lacks FTS5 pays a linear read for it."""
+    both answer the same question, and a machine whose sqlite3 lacks FTS5 pays a linear read for it. reader: only
+    the lessons that it reads (memory_label_sql)."""
     if memory_search_ready():
+        label, largs = memory_label_sql(reader, "m")
         try:
             return read_rows("SELECT m.* FROM memory_fts f JOIN memories m ON m.id=f.rowid "
-                             "WHERE memory_fts MATCH ? AND m.agent=? AND m.dropped IS NULL ORDER BY m.id DESC LIMIT ?",
-                             (" ".join(f'"{w}"*' for w in search_words(words)[:8]) or '""', agent, limit))
+                             f"WHERE memory_fts MATCH ? AND m.agent=? AND m.dropped IS NULL{label} ORDER BY m.id DESC "
+                             "LIMIT ?",
+                             (" ".join(f'"{w}"*' for w in search_words(words)[:8]) or '""', agent, *largs, limit))
         except sqlite3.Error:
             pass                # a malformed query or a half-built index: the scan below always answers
     # The same substring match, done by SQLite with a LIMIT rather than by reading the store into this process.
-    return read_rows("SELECT * FROM memories WHERE agent=? AND dropped IS NULL "
+    label, largs = memory_label_sql(reader)
+    return read_rows(f"SELECT * FROM memories WHERE agent=? AND dropped IS NULL{label} "
                      "AND (about || char(10) || text || char(10) || prevents) LIKE ? ESCAPE '\\' "
                      "ORDER BY id DESC LIMIT ?",
-                     (agent, "%" + words.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-                      + "%", limit))
+                     (agent, *largs, "%" + words.lower().replace("\\", "\\\\").replace("%", "\\%")
+                      .replace("_", "\\_") + "%", limit))
 
 
 def memory_terms(*texts, most=MEMORY_TERMS):
@@ -50882,7 +50998,7 @@ def memory_terms(*texts, most=MEMORY_TERMS):
     return seen
 
 
-def memory_matches(agent, said, limit=MEMORY_MOST):
+def memory_matches(agent, said, limit=MEMORY_MOST, reader=None):
     """The current lessons of one agent that match some words, the best first: (the lessons, the ids of those whose
     tag the words name). The start block's choice (AUTONOMY.md P7: "every lesson that matches its work, by tag and by
     words"), and remember's candidates.
@@ -50893,26 +51009,31 @@ def memory_matches(agent, said, limit=MEMORY_MOST):
     after the others of its kind.
 
     Reads only, with read_rows, and MEMORY_FTS rather than memory_search_ready, whose probe commits: start_text runs
-    inside admit_task's transaction (test_write_atomic walks every call it makes)."""
+    inside admit_task's transaction (test_write_atomic walks every call it makes). reader: only the lessons that it
+    reads (memory_label_sql)."""
     said = " ".join(str(said or "").lower().split())
     if not said:
         return [], set()
-    named = [m for m in read_rows(f"SELECT * FROM memories WHERE agent=? AND {MEMORY_ON_SHELF} "
-                                  "AND instr(?, lower(about)) > 0 ORDER BY id DESC LIMIT ?", (agent, said, limit))
+    label, largs = memory_label_sql(reader)
+    named = [m for m in read_rows(f"SELECT * FROM memories WHERE agent=? AND {MEMORY_ON_SHELF}{label} "
+                                  "AND instr(?, lower(about)) > 0 ORDER BY id DESC LIMIT ?",
+                                  (agent, *largs, said, limit))
              if re.search(r"(?<!\w)" + re.escape(" ".join(m["about"].lower().split())) + r"(?!\w)", said)]
     terms, found = memory_terms(said), []
     if terms and MEMORY_FTS[0]:
         try:
+            mlabel, margs = memory_label_sql(reader, "m")
             found = read_rows("SELECT m.* FROM memory_fts f JOIN memories m ON m.id=f.rowid WHERE memory_fts MATCH ? "
-                              "AND m.agent=? AND m.dropped IS NULL AND m.folded_into IS NULL AND m.archived IS NULL "
-                              "ORDER BY f.rank LIMIT ?", (" OR ".join(f'"{t}"' for t in terms), agent, limit))
+                              "AND m.agent=? AND m.dropped IS NULL AND m.folded_into IS NULL AND m.archived IS NULL"
+                              f"{mlabel} ORDER BY f.rank LIMIT ?",
+                              (" OR ".join(f'"{t}"' for t in terms), agent, *margs, limit))
         except sqlite3.Error:
             found = []          # a half-built index: the tag still answers
     elif terms:
         some = terms[:12]
         hits = " + ".join("(instr(lower(about || ' ' || text || ' ' || prevents), ?) > 0)" for _ in some)
-        found = read_rows(f"SELECT * FROM memories WHERE agent=? AND {MEMORY_ON_SHELF} AND ({hits}) > 0 "
-                          f"ORDER BY ({hits}) DESC, id DESC LIMIT ?", (agent, *some, *some, limit))
+        found = read_rows(f"SELECT * FROM memories WHERE agent=? AND {MEMORY_ON_SHELF}{label} AND ({hits}) > 0 "
+                          f"ORDER BY ({hits}) DESC, id DESC LIMIT ?", (agent, *largs, *some, *some, limit))
     rank = {m["id"]: n for n, m in enumerate(found)}
     ids, seen, every = {m["id"] for m in named}, set(), []
     for m in sorted(named, key=lambda m: rank.get(m["id"], len(rank))) + list(found):
@@ -50938,11 +51059,14 @@ def memory_overlap(one, other, tags=()):
     return (shared / least if shared >= 3 or shared == least == 2 else 0.0), shared
 
 
-def memory_closest(agent, tag, text):
+def memory_closest(agent, tag, text, reader=None):
     """The agent's current lessons that are close to a new one (memory_overlap at a half or more), the closest first,
     at most MEMORY_CLOSE: what remember answers with before it writes, so that the agent decides, and what
-    memory_from_work keeps for the agent's review. Reads only, so a transaction may call it."""
-    rows, _ = memory_matches(agent, f"{tag} {text}", limit=50)
+    memory_from_work keeps for the agent's review. Reads only, so a transaction may call it. reader (memory_reader):
+    only the lessons that it may write again (memory_mine), so that a session is shown no lesson that it may not
+    replace, and no pair joins a person's lesson to one of another label (b5-privacy.md R4)."""
+    rows, _ = memory_matches(agent, f"{tag} {text}", limit=50, reader=reader)
+    rows = [m for m in rows if memory_mine(m, reader)]
     scored = sorted(((memory_overlap(text, m["text"], (tag, m["about"])), m) for m in rows), key=lambda x: x[0],
                     reverse=True)
     return [m for (share, _), m in scored if share >= 0.5][:MEMORY_CLOSE]
@@ -51062,6 +51186,144 @@ def memory_ref(value):
     if not row:
         raise ToolError(f"There is no memory M-{m.group(1)}.")
     return row
+
+
+# ---------------------------------------------------------------- memory by label (B5 piece 2, R4)
+#
+# b5-privacy.md R4, with the area's decisions on the two readers of piece 2 (29 November 2026). While people.apart is
+# on, each lesson that a session writes gets that session's label, and:
+# - a person's session reads the company's lessons (LABEL_OWN, what the agent's own work wrote) and its person's own
+#   lessons, and only its person's own notes (notes_row); it writes, replaces and removes its person's own only;
+# - each session that is no person's (the agent's own work, the owner's chat and work, the review) reads every lesson
+#   but a person's, as piece 1's standing items (standing_steers): a person's lesson steers no other session;
+# - a lesson with no label (written before this piece, or while the setting was off) reaches no person's session; the
+#   agent's own work that writes one again (remember instead_of, as its review does) makes it the company's.
+# While the setting is off, each read and write is as before, and no label is written (memory_label_now), so that at
+# the switch each row of before stays hidden from people until the review writes it again.
+#
+# What piece 6 (the switch) and piece 8 (old fleets) read:
+# - memories.label: the writer's label, as task_labels.label; NULL: none. agent_notes.person: the person whose own
+#   notes a version is; NULL: the agent's notes, which no person's session reads (notes_row). Notes have no review
+#   step and no company version.
+# - memory_reader: the reader of a session (None while off, a person's id, or LABEL_OWN for each other session);
+#   memory_label_sql and memory_reads: the lessons that it reads, also in its close lessons and review items;
+#   memory_mine: the ones that it writes.
+# - memory_label_now(agent, instead): the label of a new lesson, and the review's step for an old one.
+# - memory_removed_rows(pid), notes_removed_rows(pid): person_remove's deletes, only while the setting is on. A removal
+#   while it is off keeps each row, and a lesson that the person's session wrote while it was off has no label and
+#   stays. What a removal leaves: the session records and start texts of the work that the person asked for, and the
+#   learned and tried of its deliveries (owner API 1.393: that work stays whole).
+# - memory_news_rows skips a task that a person's words drive.
+# - Open for piece 6: rules/conversations.md gets its line with the switch (a person's start says it now,
+#   APART_MEMORY_SAID). The owner's notes page shows no person's own notes, and the write_notes tool text says that
+#   the owner reads each version: to show them is a new element on his screen, so ask him before the switch goes on
+#   (AGENTS.md, "The owner's screen"). A person's own notes stay if the switch goes off again: no session reads them
+#   then, and no removal deletes them.
+def memory_reader(label):
+    """The reader of memory_label_sql for a session whose label `label()` gives (session_person, task_person): None
+    while people.apart is off, so that nothing reads a label then; the person's id for a person's session; LABEL_OWN
+    for each other session, which reads no person's lesson (b5-privacy.md R4). read_row only."""
+    if not people_apart():
+        return None
+    value = label()
+    return value if is_person(value) else LABEL_OWN
+
+
+def memory_label_now(agent, instead=None):
+    """memories.label of a lesson that the session that calls writes now, while people.apart is on: its label
+    (session_person) in the form of task_labels.label (label_value). None while the setting is off, so that no row
+    of that time becomes the company's at the switch (the reader B of piece 2, M2). In the agent's own work a lesson
+    that replaces one with no label (remember instead_of) is the company's: the step by which its review gives an old
+    lesson back to people's sessions (R4); one that replaces the owner's keeps the owner's label. read_row only:
+    memory_from_work runs inside a transaction."""
+    if not people_apart():
+        return None
+    label = label_value(session_person(agent))
+    if instead is not None and label == LABEL_OWN and instead["label"] is not None:
+        return instead["label"]
+    return label
+
+
+def memory_label_sql(reader, alias=""):
+    """(" AND condition", args) on memories rows (`alias`, or none): the lessons that a session of `reader`
+    (memory_reader) reads: with None (people.apart off), every lesson, as before (""); with LABEL_OWN (a session that
+    is no person's), every lesson but a person's; with a person, the company's (LABEL_OWN) and that person's own;
+    with NO_PERSON, the company's only, because no row is its own. Never NULL."""
+    if reader is None:
+        return "", ()
+    col = f"{alias}.label" if alias else "label"
+    if reader == LABEL_OWN:
+        return f" AND IFNULL({col}<0, 1)", ()
+    if reader == NO_PERSON:
+        return f" AND IFNULL({col}=?, 0)", (LABEL_OWN,)
+    return f" AND IFNULL({col} IN (?,?), 0)", (LABEL_OWN, reader)
+
+
+def memory_reads(m, reader):
+    """memory_label_sql's rule for one lesson row `m`: True when a session of `reader` reads it."""
+    if reader is None:
+        return True
+    if reader == LABEL_OWN:
+        return m["label"] is None or m["label"] < 0
+    return m["label"] == LABEL_OWN or (reader != NO_PERSON and m["label"] == reader)
+
+
+def memory_mine(m, reader):
+    """True when a session of `reader` may write lesson `m` again or remove it (remember instead_of, forget): each
+    lesson of its agent while people.apart is off; each one that it reads for a session that is no person's; for a
+    person their own lessons only, and none for NO_PERSON (R4: a person's session writes its own only)."""
+    if reader is None or reader == LABEL_OWN:
+        return memory_reads(m, reader)
+    return reader != NO_PERSON and m["label"] == reader
+
+
+def memory_not_mine(m, reader, what):
+    """The refusal of a write of lesson `m` that memory_mine refuses: `what` the session may do, for a lesson of the
+    company's, which it reads; for each other lesson the words of one that does not exist, so that a session learns
+    nothing of another label's row."""
+    if memory_reads(m, reader):
+        return (f"{mref(m['id'])} is a lesson of the company's, which the sessions of each person read, and this "
+                f"session keeps only this person's own lessons: {what}")
+    return f"There is no memory {mref(m['id'])}."
+
+
+def memory_removed_rows(pid):
+    """Inside person_remove's transaction, while people.apart is on (b5-privacy.md R4): each lesson with the label of
+    person `pid` goes, with its words: out of the search index (memory_fts, an index of external content, which
+    forgets a row only by its words), out of the history (history_drop_ref), with the record of each start that
+    showed it and of each fold. A pair of the review that names it reads it as gone (memory_close_pairs). The
+    receipts and the call records of the writes of memory (remember, write_notes, forget) in the tasks that were born
+    with that person's label (task_labels) lose their words too (removed_receipts_rows), also a write_notes refusal
+    that showed the person's own notes (keep_refusal). The session records of that work keep them, and so do its
+    deliveries' learned and tried, as the rest of the work that the person asked for (owner API 1.393). Returns the
+    ids."""
+    in_transaction("memory_removed_rows")
+    rows = DB.execute("SELECT id, text, prevents, about FROM memories WHERE label=?", (pid,)).fetchall()
+    for m in rows:
+        # only a row that the index holds: a 'delete' of words that it never took spoils it (FTS5, external
+        # content), and a lesson written while the hub searched with a scan is not there (memory_indexed)
+        word = next(iter(HISTORY_TOKEN.findall(f"{m['about']} {m['text']} {m['prevents']}".lower())), None)
+        if MEMORY_FTS[0] and word and DB.execute("SELECT 1 FROM memory_fts WHERE memory_fts MATCH ? AND rowid=?",
+                                                 (f'"{word}"', m["id"])).fetchone():
+            DB.execute("INSERT INTO memory_fts(memory_fts, rowid, text, prevents, about) VALUES('delete',?,?,?,?)",
+                       (m["id"], m["text"], m["prevents"], m["about"]))
+        history_drop_ref(mref(m["id"]))
+        DB.execute("DELETE FROM memory_shown WHERE memory=?", (m["id"],))
+        DB.execute("DELETE FROM memory_folds WHERE summary=? OR member=?", (m["id"], m["id"]))
+        DB.execute("DELETE FROM memories WHERE id=?", (m["id"],))
+    writes = "name IN ('remember','write_notes','forget') AND task IN (SELECT task FROM task_labels WHERE label=?)"
+    removed_receipts_rows(writes, (pid,))           # while their calls' arguments are there
+    for c in DB.execute(f"SELECT agent, args FROM calls WHERE {writes} AND ok=0 AND name='write_notes'",
+                        (pid,)).fetchall():         # a refusal that showed their notes (notes_moved)
+        try:
+            rid = wakeups.request_ref(json.loads(c["args"]).get("request_id"))
+        except (ValueError, AttributeError, TypeError):
+            continue
+        DB.execute("UPDATE tool_commands SET receipt=? WHERE agent=? AND request_id=? AND tool='write_notes' AND "
+                   "json_extract(receipt, '$.refused')", (json.dumps({"refused": True, "text": REMOVED_WORDS}),
+                                                          c["agent"], rid))
+    DB.execute(f"UPDATE calls SET args='{{}}', detail=? WHERE {writes}", (REMOVED_WORDS, pid))
+    return [m["id"] for m in rows]
 
 
 def memory_read_allowed(actor, m):
@@ -51245,13 +51507,15 @@ def memory_block(m, full=False):
     return out
 
 
-def memory_tags(agent):
+def memory_tags(agent, reader=None):
     """The busiest tags of an agent's standing lessons with their counts, and how many tags are not named.
 
     Counted in SQL and capped at MEMORY_TAGS_SHOWN: a large store reaches thousands of tags, and naming every one put
-    a single line of many thousands of tokens into the session. Masked as every render of a lesson is."""
-    rows = read_rows("SELECT about, COUNT(*) n FROM memories WHERE agent=? AND dropped IS NULL "
-                     "GROUP BY about COLLATE NOCASE ORDER BY n DESC, about COLLATE NOCASE", (agent,))
+    a single line of many thousands of tokens into the session. Masked as every render of a lesson is. reader: the
+    tags of the lessons that it reads only (memory_label_sql)."""
+    label, largs = memory_label_sql(reader)
+    rows = read_rows(f"SELECT about, COUNT(*) n FROM memories WHERE agent=? AND dropped IS NULL{label} "
+                     "GROUP BY about COLLATE NOCASE ORDER BY n DESC, about COLLATE NOCASE", (agent, *largs))
     said = ", ".join(f'"{mask_secrets(r["about"])}" ({r["n"]})' for r in rows[:MEMORY_TAGS_SHOWN])
     return said + (f", and {len(rows) - MEMORY_TAGS_SHOWN} more tags" if len(rows) > MEMORY_TAGS_SHOWN else "")
 
@@ -51278,10 +51542,17 @@ def memory_close_text(close):
 def t_remember(agent, a):
     """One lesson the agent keeps for its own next session (AUTONOMY.md P7). When it already holds lessons close to the
     new one, remember writes nothing and answers with them, and the agent decides: the same lesson again or a
-    replacement (instead_of, which removes the old one), or a new lesson (new=true)."""
+    replacement (instead_of, which removes the old one), or a new lesson (new=true). While people.apart is on, a
+    person's session replaces only that person's own lessons, and its lesson is theirs (b5-privacy.md R4); a session
+    whose person no row names keeps none, as it reads none of its own."""
+    reader = memory_reader(lambda: session_person(agent))
+    if reader == NO_PERSON:
+        raise ToolError("This session's person is not known any more, so it keeps no lessons. Nothing was written.")
     instead = memory_ref(a["instead_of"]) if a.get("instead_of") not in (None, "") else None
     if instead and not memory_read_allowed(agent, instead):
         raise ToolError(f"{mref(instead['id'])} is not yours.")
+    if instead and not memory_mine(instead, reader):
+        raise ToolError(memory_not_mine(instead, reader, "write yours beside it with new=true."))
     new = bool(a.get("new"))
     if instead and new:
         raise ToolError("instead_of writes this lesson in place of one you hold, and new=true writes it beside the "
@@ -51307,7 +51578,7 @@ def t_remember(agent, a):
         raise ToolError(f"{mref(instead['id'])} is already removed"
                         + (f" ({instead['drop_reason']})" if instead["drop_reason"] else "")
                         + ". Write the lesson without instead_of, or use a new request_id.")
-    close = [] if instead or new else memory_closest(agent, tag, text)
+    close = [] if instead or new else memory_closest(agent, tag, text, reader)
     if close:
         return memory_close_text(close)
     tid = parse_task(a["task_id"]) if a.get("task_id") not in (None, "") else None
@@ -51322,12 +51593,13 @@ def t_remember(agent, a):
         # the two: a lesson written again in a session that read nothing outside still holds the words of the one
         # that did, and a rewrite must never clear the one fact on its line that the agent did not choose.
         mid = DB.execute("INSERT INTO memories(id,agent,about,text,prevents,created,by_task,request_id,"
-                         "responsibility,prevents_key,read_untrusted) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                         "responsibility,prevents_key,read_untrusted,label) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                          (unused_id("memories"), agent, tag, mask_secrets(text), mask_secrets(prevents), t0, tid,
                           command[1],
                           instead["responsibility"] if instead else None,
                           instead["prevents_key"] if instead else None,
-                          max(outside, instead["read_untrusted"] or 0) if instead else outside)).lastrowid
+                          max(outside, instead["read_untrusted"] or 0) if instead else outside,
+                          memory_label_now(agent, instead))).lastrowid
         memory_indexed(mid)
         if instead:
             memory_drop(instead, agent, f"written again as {mref(mid)}", t0)
@@ -51385,15 +51657,17 @@ def memory_from_work(agent, text, prevents, about, t0, task=None, responsibility
     and the agent decides; a delivery is the end of the task, where nobody is left to decide, and a lesson lost there
     is lost for good. So it is written, and each lesson the agent already held close to it is kept as a pair for its
     next review (memory_close_rows). `beside` are the lessons the same call wrote: the agent wrote those side by side
-    on purpose, as remember new=true does, so they make no pair."""
+    on purpose, as remember new=true does, so they make no pair. The lesson has the label of the session that calls
+    (memory_label_now), and pairs only with the lessons that it may write again (memory_closest; b5-privacy.md R4)."""
     in_transaction("memory_from_work")
     if bool(responsibility) != bool(prevents_key):
         raise ToolError("A lesson that claims to stop an event needs both the duty and its key, or neither.")
-    close = [m["id"] for m in memory_closest(agent, about, text) if m["id"] not in beside]
+    reader = memory_reader(lambda: session_person(agent))
+    close = [m["id"] for m in memory_closest(agent, about, text, reader) if m["id"] not in beside]
     mid = DB.execute("INSERT INTO memories(id,agent,about,text,prevents,created,by_task,request_id,"
-                     "responsibility,prevents_key,read_untrusted) VALUES(?,?,?,?,?,?,?,'',?,?,?)",
+                     "responsibility,prevents_key,read_untrusted,label) VALUES(?,?,?,?,?,?,?,'',?,?,?,?)",
                      (unused_id("memories"), agent, about, mask_secrets(text), mask_secrets(prevents), t0, task,
-                      responsibility, prevents_key, untrusted_reads(task))).lastrowid
+                      responsibility, prevents_key, untrusted_reads(task), memory_label_now(agent))).lastrowid
     memory_indexed(mid)
     if close:
         memory_close_rows(agent, [(held, mid) for held in close])
@@ -51416,8 +51690,9 @@ def memory_close_pairs(agent):
     ids = sorted({x for p in pairs for x in p})
     if not ids:
         return []
-    standing = {r["id"] for r in read_rows(f"SELECT id FROM memories WHERE agent=? AND {MEMORY_ON_SHELF} AND id IN "
-                                           f"({','.join('?' * len(ids))})", (agent, *ids))}
+    label, largs = memory_review_sql()          # a pair of a person's lessons is not the review's
+    standing = {r["id"] for r in read_rows(f"SELECT id FROM memories WHERE agent=? AND {MEMORY_ON_SHELF}{label} AND "
+                                           f"id IN ({','.join('?' * len(ids))})", (agent, *largs, *ids))}
     return [p for p in pairs if set(p) <= standing]
 
 
@@ -51458,18 +51733,26 @@ def memory_contradicted(duty_id, key, t0):
     return [mref(mid) for mid in marked]
 
 
+def memory_review_sql(alias=""):
+    """memory_label_sql for the agent's own review and the sweep that starts it, which is no person's session: while
+    people.apart is on, no person's lesson, which it may not read (memory_reader; b5-privacy.md R4)."""
+    return memory_label_sql(memory_reader(lambda: None), alias)
+
+
 def memory_to_review(agent):
     """The lessons an agent's review lists (AUTONOMY.md P7, "review on news"): the ones the work contradicted, the most
-    contradicted first. No clock adds one (decision 39). Bounded, and read only."""
-    return read_rows(f"SELECT * FROM memories WHERE agent=? AND {MEMORY_ON_SHELF} AND {MEMORY_CONTRADICTED} "
-                     "ORDER BY contradicted DESC, id LIMIT ?", (agent, MEMORY_MOST))
+    contradicted first. No clock adds one (decision 39). Bounded, and read only. No person's (memory_review_sql)."""
+    label, largs = memory_review_sql()
+    return read_rows(f"SELECT * FROM memories WHERE agent=? AND {MEMORY_ON_SHELF} AND {MEMORY_CONTRADICTED}{label} "
+                     "ORDER BY contradicted DESC, id LIMIT ?", (agent, *largs, MEMORY_MOST))
 
 
 def memory_reviewers():
     """The agents that hold a lesson their review would list (one read of the table), or a pair of lessons that the
     work wrote close to each other and that both still stand (memory_close_pairs)."""
+    label, largs = memory_review_sql()
     listed = {r["agent"] for r in read_rows(f"SELECT DISTINCT agent FROM memories WHERE {MEMORY_ON_SHELF} AND "
-                                            f"{MEMORY_CONTRADICTED}")}
+                                            f"{MEMORY_CONTRADICTED}{label}", largs)}
     paired = {r["k"][len(MEMORY_CLOSE_KEY):] for r in read_rows("SELECT k FROM kv WHERE k GLOB ?",
                                                                  (MEMORY_CLOSE_KEY + "*",))}
     return sorted(listed | {agent for agent in paired - listed if memory_close_pairs(agent)})
@@ -51514,14 +51797,17 @@ def memory_summary(rows, total, page, pages, heading, t0, more, full=False):
     return out
 
 
-def memory_tail(agent, t0, out):
+def memory_tail(agent, t0, out, reader=None):
     """What the default answer ends with: the tags, what needs looking at, what an earlier round took off the list.
-    Each one counted in SQL, because the store is never loaded to be described."""
-    out.append(f"  Your tags: {memory_tags(agent)}.")
-    look = memory_count(agent, f"AND {MEMORY_ON_SHELF} AND {MEMORY_CONTRADICTED}")
+    Each one counted in SQL, because the store is never loaded to be described. reader: of the lessons that it reads
+    only (memory_label_sql)."""
+    label, largs = memory_label_sql(reader)
+    out.append(f"  Your tags: {memory_tags(agent, reader)}.")
+    look = memory_count(agent, f"AND {MEMORY_ON_SHELF} AND {MEMORY_CONTRADICTED}{label}", largs)
     if look:
         out.append(f"  {look} of yours {'is' if look == 1 else 'are'} contradicted: recall contradicted=true.")
-    folded = memory_count(agent, "AND dropped IS NULL AND (folded_into IS NOT NULL OR archived IS NOT NULL)")
+    folded = memory_count(agent, f"AND dropped IS NULL AND (folded_into IS NOT NULL OR archived IS NOT NULL){label}",
+                          largs)
     if folded:
         out.append(f"  {folded} more, folded or archived in an earlier round, are not listed here: recall every=true "
                    f"lists them, and the search finds them.")
@@ -51530,8 +51816,12 @@ def memory_tail(agent, t0, out):
 
 def t_recall(agent, a):
     """The agent's own lessons that stand, read back. Each list is one page of MEMORY_SHOWN, counted in SQL, with page=
-    for the next one. A removed lesson is not here: the history keeps it."""
+    for the next one. A removed lesson is not here: the history keeps it. While people.apart is on, a person's session
+    reads the company's lessons and that person's own, and each other session reads no person's (memory_reader;
+    b5-privacy.md R4)."""
     t0 = now()
+    reader = memory_reader(lambda: session_person(agent))
+    label, largs = memory_label_sql(reader)
     try:
         page = max(1, int(a.get("page") or 1))
     except (TypeError, ValueError):
@@ -51557,6 +51847,8 @@ def t_recall(agent, a):
         if not memory_read_allowed(agent, m):
             raise ToolError(f"{mref(m['id'])} is not your memory. A memory is its own agent's, and no other agent "
                             f"reads it.")
+        if not memory_reads(m, reader):     # as a lesson that does not exist (memory_ref)
+            raise ToolError(f"There is no memory {mref(m['id'])}.")
         if m["dropped"]:
             return (f"{mref(m['id'])} was removed {goal_time(m['dropped'])} by {m['dropped_by']}: "
                     f"{mask_secrets(m['drop_reason'] or '').rstrip('.')}. A removed lesson is not in your memory any "
@@ -51569,7 +51861,7 @@ def t_recall(agent, a):
     if words:
         if len(words) < 2:
             raise ToolError("Search for at least two characters.")
-        hits = memory_found(agent, words, MEMORY_SHOWN * page)
+        hits = memory_found(agent, words, MEMORY_SHOWN * page, reader)
         if not hits:
             return (f'No lesson of yours has "{words}" in its tag, its text or what it prevents. What you did and '
                     f'were told, beyond the lessons that stand, search_history finds: every task, message, '
@@ -51584,7 +51876,8 @@ def t_recall(agent, a):
     # What the review reads of the lessons themselves: the ones the work contradicted (AUTONOMY.md decision 39).
     if a.get("contradicted"):
         rows, total, page, pages = memory_page(
-            agent, f"{MEMORY_ON_SHELF} AND {MEMORY_CONTRADICTED}{extra}", args, page, "contradicted DESC, id DESC")
+            agent, f"{MEMORY_ON_SHELF} AND {MEMORY_CONTRADICTED}{extra}{label}", [*args, *largs], page,
+            "contradicted DESC, id DESC")
         if not total:
             return ("No lesson of yours is contradicted: no case key that one of them claimed to stop has come back "
                     "since.")
@@ -51597,19 +51890,19 @@ def t_recall(agent, a):
                             "reason. The hub removes nothing by itself — counting is mechanical, deciding is yours."])
 
     tag = memory_tag(a["about"]) if a.get("about") not in (None, "") else None
-    where = (MEMORY_STANDING if every else MEMORY_ON_SHELF) + extra
-    wargs = list(args)
+    where = (MEMORY_STANDING if every else MEMORY_ON_SHELF) + extra + label
+    wargs = [*args, *largs]
     if tag:
         where += " AND about=? COLLATE NOCASE"
         wargs.append(tag)
     rows, total, page, pages = memory_page(agent, where, wargs, page)
     if not total and tag:
-        if not memory_count(agent, f"AND {MEMORY_STANDING}"):
+        if not memory_count(agent, f"AND {MEMORY_STANDING}{label}", largs):
             return (f'No lesson of yours is about "{tag}", because you have written none yet: remember keeps one '
                     f"lesson, with how you know it and what you expect it to change.")
         return (f'No lesson of yours is about "{tag}"' + ("" if every else " in this list — every=true also looks "
                                                           "at the ones an earlier round folded or archived")
-                + f". Your tags: {memory_tags(agent)}.")
+                + f". Your tags: {memory_tags(agent, reader)}.")
     if not total:
         return ("You have no lessons yet. Nothing you learn in a session survives it unless you write it down: "
                 "remember keeps one lesson, with how you know it and what you expect it to change. A durable fact "
@@ -51622,7 +51915,7 @@ def t_recall(agent, a):
     out = memory_summary(rows, total, page, pages, heading, t0,
                          'One tag with about="<tag>", words with search="<words>", everything with every=true.', full)
     if not tag:
-        out = memory_tail(agent, t0, out)
+        out = memory_tail(agent, t0, out, reader)
     out.append(tail)
     return "\n".join(out)
 
@@ -51633,6 +51926,9 @@ def t_forget(agent, a):
     m = memory_ref(a.get("memory"))
     if not memory_read_allowed(agent, m):
         raise ToolError(f"{mref(m['id'])} is not your memory. Only its own agent removes it.")
+    reader = memory_reader(lambda: session_person(agent))      # b5-privacy.md R4: a person removes their own only
+    if not memory_mine(m, reader):
+        raise ToolError(memory_not_mine(m, reader, "it stays, and you leave it as it is."))
     try:
         reason = goal_text(a.get("reason"), "reason", MEMORY_REASON, True)
     except ValueError as e:
@@ -51661,11 +51957,11 @@ def t_forget(agent, a):
 PROFILE_CHANGED = "profile_changed:"
 
 
-def notes_profile_newer(agent):
+def notes_profile_newer(agent, person=None):
     """True when the owner's profile of `agent` changed after its newest notes were written: notes that an older
     profile shaped must not steer each later session against the new one with no word (the design "An agent keeps its
-    own rules", 5.2). read_row only."""
-    row, notes = read_row("SELECT v FROM kv WHERE k=?", (PROFILE_CHANGED + agent,)), notes_row(agent)
+    own rules", 5.2). person: that person's own notes (notes_row). read_row only."""
+    row, notes = read_row("SELECT v FROM kv WHERE k=?", (PROFILE_CHANGED + agent,)), notes_row(agent, person)
     try:
         return bool(row and notes and float(row["v"]) > notes["created"])
     except (TypeError, ValueError):
@@ -51677,7 +51973,12 @@ def notes_start_text(agent, task_id=None):
 
     The notes commit of 19 October 2026 left agent_notes_text for whoever assembles the start text and called it
     inert until that happened. This is that call. They are carried as the agent's own words and nothing else: a
-    session weighs them against the work in front of it, and they open nothing (RULES.md, "Your memory")."""
+    session weighs them against the work in front of it, and they open nothing (RULES.md, "Your memory"). While
+    people.apart is on, a task that a person's words drive reads the notes of the agent's own work and that person's
+    own (notes_apart_start_text)."""
+    person = apart_task_person(task_id)
+    if person is not None:
+        return notes_apart_start_text(agent, task_id, person)
     text = agent_notes_text(agent)
     writes = session_holds(agent, task_id, "write_notes")      # support plan F1: a closed session, only by its duty
     if not text:
@@ -51691,6 +51992,36 @@ def notes_start_text(agent, task_id=None):
             (". Your profile changed after you wrote them: where they disagree, your profile is right, and you write "
              "them again" if writes and notes_profile_newer(agent) else "") +
             ("." if shell_off(agent) else ". see_notes reads the versions before.") + "\n" + text.strip() + "\n")
+
+
+# b5-privacy.md R4 (the reader B of piece 2, M1): what a person's session reads and keeps, said only in its start
+# while people.apart is on, and not in rules/conversations.md, which each fleet reads (piece 6 gives that file its line)
+APART_MEMORY_SAID = ("\nYour memory here: you read the company's lessons, which work that no person drives wrote, "
+                     "and this person's own lessons and notes, and no other person's.{keeps}\n")
+APART_KEEPS_SAID = (" What you keep here with remember and write_notes is for this person's sessions only, and the "
+                      "company's lessons are not yours to change or remove here.")
+
+
+def notes_apart_start_text(agent, task_id, person):
+    """notes_start_text for a task that the words of `person` drive while people.apart is on (b5-privacy.md R4): what
+    such a session reads and keeps (APART_MEMORY_SAID), and the person's own notes, which only their sessions read
+    and write; no other notes (notes_row). A session whose person no row names (NO_PERSON) reads the company's
+    lessons only and writes none. read_rows only: admit_task's transaction."""
+    own = notes_row(agent, person) if person != NO_PERSON else None
+    writes = person != NO_PERSON and session_holds(agent, task_id, "write_notes")
+    keeps = person != NO_PERSON and (writes or session_holds(agent, task_id, "remember"))
+    out = (APART_MEMORY_SAID.format(keeps=APART_KEEPS_SAID if keeps else "") if person != NO_PERSON else
+           "\nYour memory here: you read the company's lessons only, and you keep none here.\n")
+    if own:
+        out += ("\nYour own notes for this person's work, which only their sessions read. They are notes, not rules"
+                + (": rewrite them with write_notes when this task shows a line wrong or out of date" if writes else "")
+                + (". Your profile changed after you wrote them: where they disagree, your profile is right, and you "
+                   "write them again" if writes and notes_profile_newer(agent, person) else "")
+                + ".\n" + mask_secrets(own["text"]).strip() + "\n")
+    elif writes:
+        out += ("\nYou have written no notes for this person's work yet. write_notes keeps them, for their sessions "
+                "only, and only what your own work taught you belongs in them.\n")
+    return out
 
 
 def memory_start_line(m):
@@ -51724,24 +52055,34 @@ def memory_foot(agent, task_id):
 MEMORY_BLOCK_HEAD = "\nYour own memory: "
 
 
+def memory_start_fit_reader(task_id):
+    """memory_reader for a start of task `task_id` (task_person), or of no task. read_row only."""
+    return memory_reader(lambda: task_person(task_id) if task_id is not None else None)
+
+
 def memory_start_fit(agent, task_id):
     """What the memory block of a start of this task shows, worked out once for its text (memory_start_text) and for
     the record of what it showed (memory_shown_rows): (the lessons on the shelf, the ids whose tag the task names, the
     lines shown whole, their ids, the lessons that did not fit, the foot, the ids of the lessons of the task's duty).
     Reads only: start_text runs inside admit_task's transaction. Never read back from the start text, whose earlier
-    parts quote other people's words."""
-    total = memory_count(agent, f"AND {MEMORY_ON_SHELF}")
+    parts quote other people's words. While people.apart is on, a task that a person's words drive reads the
+    company's lessons and that person's own, and each other task no person's (memory_reader, memory_label_sql;
+    b5-privacy.md R4)."""
+    reader = memory_start_fit_reader(task_id)
+    label, largs = memory_label_sql(reader)
+    total = memory_count(agent, f"AND {MEMORY_ON_SHELF}{label}", largs)
     if not total:
         return 0, set(), [], [], [], "", set()
     t = read_row("SELECT title, details, done_when, responsibility FROM tasks WHERE id=?", (task_id,)) \
         if task_id else None
     rows, named = memory_matches(agent, " ".join(str(t[k] or "") for k in ("title", "details", "done_when"))
-                                 if t else "")
+                                 if t else "", reader=reader)
     duty = set()
     if t and t["responsibility"]:
         # memory phase 3: a task of a duty's case starts with the lessons of that duty, which its own cases wrote
-        first = read_rows(f"SELECT * FROM memories WHERE agent=? AND responsibility=? AND {MEMORY_ON_SHELF} "
-                          f"ORDER BY {MEMORY_CONTRADICTED}, id DESC LIMIT ?", (agent, t["responsibility"], MEMORY_MOST))
+        first = read_rows(f"SELECT * FROM memories WHERE agent=? AND responsibility=? AND {MEMORY_ON_SHELF}{label} "
+                          f"ORDER BY {MEMORY_CONTRADICTED}, id DESC LIMIT ?",
+                          (agent, t["responsibility"], *largs, MEMORY_MOST))
         duty = {m["id"] for m in first}
         rows = first + [m for m in rows if m["id"] not in duty]
     if not rows:
@@ -51788,8 +52129,8 @@ def memory_start_text(agent, task_id):
             if session_holds(agent, task_id, "remember") else ""          # support plan F1
     lessons = f"{total} lesson{'s' if total != 1 else ''}"
     if not shown and not more:
-        return (f"{MEMORY_BLOCK_HEAD}{lessons}, and none matches this task's words. Your tags: {memory_tags(agent)}. "
-                + foot)
+        return (f"{MEMORY_BLOCK_HEAD}{lessons}, and none matches this task's words. Your tags: "
+                f"{memory_tags(agent, memory_start_fit_reader(task_id))}. " + foot)
     tagged, own = named & set(ids), duty & set(ids)
     head = (f"These {len(shown)} match this task" + (", its duty's own first:" if own else
                                                      ", the ones whose tag it names first:" if tagged else
@@ -51956,6 +52297,8 @@ def history_label(whose, agent, cache):
     of one indexing pass. read_row only: it runs inside history_step's transaction."""
     if whose == "owner":
         return LABEL_OWNER, None
+    if whose and whose[0] == "label":           # a lesson's own label (memory_whose), with no closed mark
+        return whose[1], None
     if not whose or whose[1] is None:
         return (None if whose and whose[0] == "message" else LABEL_OWN), None
     key = ("history_label",) + tuple(whose)
@@ -52190,20 +52533,31 @@ def history_duty(h):
                         h["ts"]) for a in history_who(h["r_agent"], h["by"])]
 
 
+def memory_whose(m):
+    """Where the label of the history rows of lesson `m` comes from (history_label): its own label when it has one
+    (b5-privacy.md R4: the owner's work's, the company's or a person's), and else the task that wrote it. Not only
+    the task: a session that is no worker's names the task of a lesson with no check (the reader A of piece 2, S1)."""
+    label = m["label"] if "label" in m.keys() else None
+    return ("task", m["by_task"]) if label is None else "owner" if label == LABEL_OWNER else None \
+        if label == LABEL_OWN else ("label", label)
+
+
 def history_memory(m):
     """A lesson an agent wrote."""
     text = f"{mref(m['id'])} {'dead end' if m['kind'] == 'dead_end' else 'lesson'} about {m['about']}: {m['text']}" + \
         (f"\nIt prevents: {m['prevents']}" if m["prevents"] else "") + \
         (f"\nTo check it again: {m['recheck']}" if m["recheck"] else "")
     return [history_rec(a, "memory", mref(m["id"]), text, m["created"], task=m["by_task"],
-                        whose=("task", m["by_task"])) for a in history_who(m["agent"])]
+                        whose=memory_whose(m)) for a in history_who(m["agent"])]
 
 
 def history_forgotten(m):
-    """A lesson that stopped standing, with why."""
+    """A lesson that stopped standing, with why: the remover's words, the owner's, or else of the lesson's own label
+    (memory_whose; only a session that reads a lesson removes it, memory_mine)."""
+    labelled = "label" in m.keys() and m["label"] is not None
     return [history_rec(a, "memory", mref(m["id"]), f"{mref(m['id'])} forgotten by {m['dropped_by']}: "
                         f"{m['drop_reason'] or ''}", m["dropped"], task=m["by_task"],
-                        whose="owner" if m["dropped_by"] == "owner" else None)      # the remover's words
+                        whose="owner" if m["dropped_by"] == "owner" else memory_whose(m) if labelled else None)
             for a in history_who(m["agent"])]
 
 
@@ -56255,6 +56609,8 @@ TEAM_PRESS_LATER = "The hub cannot make this change now: {why}. Press it again l
 TEAM_PRESS_CHANGED = ("The hub did not make this change: the fleet changed after the card was made. The card is "
                       "closed, and {by} knows.")
 TEAM_CLOSED_WORDS = "Closed by the hub: the fleet changed after this card was made, so nothing changed."
+TEAM_PLAN_CHANGED = ("Something that it touches changed after the card was made: its people, its chat accounts, its "
+                     "access, a line, a title or a file.")
 # Owner API 1.280 (the owner, 21 November 2026, "Yes, as drawn" to the marks on an answered card): where the plan of
 # a pressed team card stands, on the card's own row (needs.team_state). It is making exactly while the plan's mark is
 # in kv (TEAM_PLAN_MARK), the record that the hub still works on it: team_plan_pressed_rows writes both in the
@@ -56646,13 +57002,13 @@ def team_manager_refusal():
 def team_plan_effect(changes, name=None, shown=True):
     """What a plan does, from the fleet as it stands, with no write: a TeamPassing for a change that cannot be made now
     but can later, a ToolError for one that cannot be made, else {team, files, job, after, details, options, names,
-    said, digest, sizes, profiles, rev}; sizes: (role, characters before, after) of each profile that it changes;
-    profiles: each profile change as profile_order reads it. name: the name that the owner pressed for the new agent of
-    an add, which is the one name checked; without it every name is checked, and the first stands in. The digest is of
-    the plan and of the facts that the card shows (the agents, people, accounts, access and files that it touches, and
-    the value before of each field that it changes), never of the time, of the names' own state or of the rest of the
-    fleet: a check at the press finds the same digest exactly when nothing that the card showed changed. shown=False:
-    no card shows it (an order, F15), so its Details may be longer than a card shows."""
+    said, digest, sizes, profiles, rev, access}; sizes: (role, characters before, after) of each profile that it
+    changes; profiles: each profile change as profile_order reads it. name: the name that the owner pressed for the new
+    agent of an add, which is the one name checked; without it every name is checked, and the first stands in. The
+    digest is of the plan and of the facts that the card shows (the agents, people, accounts, access and files that it
+    touches, and the value before of each field that it changes), never of the time, of the names' own state or of the
+    rest of the fleet: a check at the press finds the same digest exactly when nothing that the card showed changed.
+    shown=False: no card shows it (an order, F15), so its Details may be longer than a card shows."""
     rev = kit_revision(fresh=True)
     passing = team_unread()
     if not rev:
@@ -56683,7 +57039,7 @@ def team_plan_effect(changes, name=None, shown=True):
                                        default=str).encode()).hexdigest()
     return {"team": ctx["team"], "files": ctx["files"], "job": ctx["job"], "after": ctx["after"], "details": details,
             "options": team_plan_options(ctx), "names": ctx["names"], "said": ctx["said"], "digest": digest,
-            "sizes": ctx["sizes"], "profiles": ctx["profiles"], "rev": rev}
+            "sizes": ctx["sizes"], "profiles": ctx["profiles"], "rev": rev, "access": ctx["access"]}
 
 
 def team_details_fit(details):
@@ -57012,6 +57368,12 @@ def team_add(ctx, c):
     ctx["phrases"].append(ctx["add_phrase"])        # the yes of each name names its own (team_plan_options)
 
 
+def section_same(a, b):
+    """True when two profile sections are one: the same key, and for a free section (other) the same title."""
+    return a["key"] == b["key"] and (a["key"] != "other" or a["title"].strip().rstrip(".").casefold() ==
+                                     b["title"].strip().rstrip(".").casefold())
+
+
 def team_profile(ctx, c):
     """A change of an agent's profile: the sections that the plan gives replace the ones of the same key (of the same
     title, for "other"), an empty text removes one, and the rest stays, from the version whose SHA-256 the manager
@@ -57033,9 +57395,7 @@ def team_profile(ctx, c):
         raise ToolError("sections lists the sections that change, each {key, title, text}; an empty text removes a "
                         "section that is not required.")
 
-    def same(a, b):
-        return a["key"] == b["key"] and (a["key"] != "other" or a["title"].strip().rstrip(".").casefold() ==
-                                         b["title"].strip().rstrip(".").casefold())
+    same = section_same
     old = [dict(s) for s in view["sections"]]
     merged = [dict(s) for s in old]
     for s in given:
@@ -57553,8 +57913,8 @@ def profile_order_back(agent):
     that stood just before it in its section (None for the first): a Counter of (section title, piece, before). Not of
     an order that the owner's own save, a press or another write of the profile came after (profile_orders_ended)."""
     left = collections.Counter()
-    for r in read_rows("SELECT lines FROM profile_orders WHERE agent=? AND owner_saved IS NULL ORDER BY id",
-                       (agent,)):
+    for r in read_rows("SELECT lines FROM profile_orders WHERE agent=? AND owner_saved IS NULL AND message IS NULL "
+                       "ORDER BY id", (agent,)):     # rule A's orders have a way back of their own (profile_order_undo)
         for x in json.loads(r["lines"]):
             left[(x["section"], x["line"], x.get("after"))] += 1 if x["way"] == "out" else -1
     return +left
@@ -57683,7 +58043,11 @@ def profile_order(giver, effect, owner_asked=False, ask_why=None):
     profile); or ("card", None) for each other plan, which is a card as before, and for a miss when `owner_asked`: the
     owner's own newest message asks for the plan (profile_order_ask), so the owner's press decides it. The head stays a
     refusal then too: a press would take the owner's words there away, and no Details show it. ask_why: why the plan's
-    `ask` opens no card."""
+    `ask` opens no card. The take-back of an order of rule A comes first, and a plan that is a card here goes to rule A
+    (profile_order_words), whose order, refusal or card it is then."""
+    back = profile_order_words(giver, effect, back_only=True)
+    if back[0] == "order":
+        return back
     moves, refused, lost, card = [], None, None, False
     for p in effect["profiles"]:
         n, old, new_text = p["agent"], p["sections"], p["new"].decode("utf-8")
@@ -57712,7 +58076,7 @@ def profile_order(giver, effect, owner_asked=False, ask_why=None):
         moves.append({"agent": n, "role": p["role"], "size_before": len(p["text"]), "size_after": len(new_text),
                       "lines": lines, "base": hashlib.sha256(p["text"].encode()).hexdigest(), "file": p["new"]})
     if card:
-        return "card", None
+        return profile_order_words(giver, effect)
     if lost:
         return "refuse", PROFILE_ORDER_NONE.format(why=lost, ask="")
     if refused and not owner_asked:
@@ -57740,6 +58104,486 @@ def profile_order_ask(agent, ref):
                   f"themselves")
 
 
+# The area Needs-you and the manager, cards that the owner decided already (~/dev/founderizer-plans/
+# owner-cards-he-decided-2026-11-28/design.md, version 5; the owner, 28 November 2026: "I keep receiving cards and
+# cards.. we need a way to set it up so all agents have what they need once and for all!"). Rule A: a plan of the
+# manager's whose one new line in a profile is the hub's frame and whole sentences of the owner's newest message about
+# that agent is an order, with no card (profile_order_words). Rule B: a team card whose profile moved goes onto the new
+# profile with the same edits, or closes (team_plan_rebase). Rule C: after the owner's No, the same change is refused
+# until a newer message of the owner's names the agent (team_plan_said_no). A profile line opens no access: grants,
+# logins and owner files stay where they are, and "Must ask first" stays as the owner wrote it.
+ORDER_GUARDS = frozenset(
+    "never not no none nothing nobody nor cannot only unless except without ask avoid forbidden refuse "
+    "nunca jamás ni nada nadie solo sólo solamente sin salvo excepto pregunta preguntar pregunte evita "
+    "prohibido".split())        # a line with one of these words leaves a profile only at the owner's press (2.5)
+ORDER_WORD = re.compile(r"\w+(?:'\w+)*")
+# each quotation mark that opens a span, with the marks that close it; a closing mark with no mark that opened it
+# opens a span with no pair, to the end of the message. The apostrophe ' and its curly form are no quotation mark.
+ORDER_QUOTES = {'"': '"', "“": "“”", "„": "“”", "‘": "’", "«": "»"}
+ORDER_LONE = "”»"
+ORDER_UNSEEN = ("Cc", "Cf", "Co", "Cn")      # the categories of a character that a new line may not hold, but tab
+ORDER_LINE_MOST, ORDER_MAY_MOST = 400, 200   # characters of the new line of an order; in May do without asking
+ORDER_IN_MOST, ORDER_OUT_MOST = 3, 1         # lines in and out of one profile across the orders at one message
+ORDER_FROM = 200                # characters of the owner's message that a refusal gives to copy from
+ORDER_MESSAGES_READ = 500       # the owner's newest messages to the manager in which the hub looks for one agent
+ORDER_MISSED = "profile_order_missed"   # kv: the edit digests of the newest plans of rule A that the hub refused (2.6)
+ORDER_MISSED_MOST = 50
+TEAM_SAID_NO = "team_said_no"   # kv: the newest presses of No on a team card, [{edits, agents, at, need, title}] (4.2)
+TEAM_SAID_NO_MOST = 50
+ORDER_MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
+                "November", "December")
+TEAM_ALREADY_WORDS = "Closed by the hub: this change is in the profile already."
+ORDER_MESSAGES = ("SELECT u.*, e.read_at FROM ui_requests u JOIN events e ON e.id=u.event_id WHERE u.recipient=? AND "
+                  "u.kind='message' AND u.need_id IS NULL AND NOT EXISTS (SELECT 1 FROM ui_requests c WHERE "
+                  "c.replaces_request_id=u.request_id) ORDER BY u.event_id DESC LIMIT ?")
+
+
+def order_names(text, agent, mentions=(), span=None):
+    """True when these words, or their part span (start, end), name the agent: by its name or the owner's spelling of
+    it as a whole name, in any case and also after "@", or by a tag of the owner's app (ui_requests.mentions). A role
+    title does not."""
+    start, end = span or (0, len(text))
+    part = re.sub(r"(?<![\w.])@(?=\w)", " ", text[start:end]).casefold()
+    return card_names(part, {agent.casefold(), agent_name(agent).casefold()}) or any(
+        m.get("agent") == agent and isinstance(m.get("start"), int) and isinstance(m.get("length"), int) and
+        m["start"] < end and start < m["start"] + m["length"] for m in mentions)
+
+
+def order_quoted(text):
+    """The spans (start, end) of a message that stand in quotation marks (ORDER_QUOTES). A ’ between two letters is an
+    apostrophe ("he’s"), and it closes no span."""
+    out, i = [], 0
+    while i < len(text):
+        c = text[i]
+        if c in ORDER_QUOTES:
+            j = next((k for k in range(i + 1, len(text)) if text[k] in ORDER_QUOTES[c] and
+                      not (text[k] == "’" and text[k - 1:k].isalpha() and text[k + 1:k + 2].isalpha())), None)
+            if j is None:
+                return out + [(i, len(text))]
+            out.append((i, j + 1))
+            i = j + 1
+        elif c in ORDER_LONE:
+            return out + [(i, len(text))]
+        else:
+            i += 1
+    return out
+
+
+def order_sentences(text):
+    """The sentences of the owner's message, split as CARD_SENTENCE splits them: [(start, end, words, counts)]. A
+    sentence does not count when a part of it stands in a quoted span, or when its line starts with ">"."""
+    spans, at = [], 0
+    for m in CARD_SENTENCE.finditer(text):
+        spans.append((at, m.start()))
+        at = m.end()
+    spans.append((at, len(text)))
+    quoted, out = order_quoted(text), []
+    for start, end in spans:
+        if not text[start:end].strip():
+            continue
+        line = text[text.rfind("\n", 0, start) + 1:].split("\n", 1)[0]
+        inside = any(qs < end and start < qe for qs, qe in quoted)
+        out.append((start, end, text[start:end].strip(), not inside and not line.lstrip().startswith(">")))
+    return out
+
+
+def order_frame(at):
+    """The hub's frame of a new line of rule A, ('The owner, <day> <month> <year>: "', '"'), with the day of the
+    owner's message (the time at) in the fleet's zone (goal_settings)."""
+    day = datetime.datetime.fromtimestamp(at, goal_settings()[2])
+    return f'The owner, {day.day} {ORDER_MONTHS[day.month - 1]} {day.year}: "', '"'
+
+
+def order_named(row, agent):
+    """(the sentences of the owner's message row, the first and the last of them that name the agent), or None when
+    none does, or when one that does stands in a quote or after ">": such a message gives no order for the agent."""
+    text = row["text"] or ""
+    sentences, mentions = order_sentences(text), mentions_read(row["mentions"])
+    named = [k for k, (start, end, _, _) in enumerate(sentences) if order_names(text, agent, mentions, (start, end))]
+    if not named or not all(sentences[k][3] for k in named):
+        return None
+    return sentences, named[0], named[-1]
+
+
+def order_line_ok(words, row, agent):
+    """True when the words of a new line are the hub's frame of the owner's message row and between its marks
+    sentences of the message that follow each other, joined by one space, as plain_words compares them, and nothing
+    else: at least CARD_WORDS_MIN characters, each sentence counts (order_sentences), and the run holds each sentence
+    that names the agent, so "But not Leo." is never left out (the design's 2.3)."""
+    opened, closed = order_frame(row["created"])
+    found = order_named(row, agent)
+    if found is None or len(words) < len(opened) + len(closed) or not words.startswith(opened) or \
+            not words.endswith(closed):
+        return False
+    given = words[len(opened):len(words) - len(closed)]
+    run = plain_words(given)
+    if len(given.strip()) < CARD_WORDS_MIN:
+        return False
+    sentences, first, last = found
+    plains = [plain_words(x[2]) for x in sentences]
+    for i in range(first, -1, -1):
+        if not sentences[i][3]:
+            break
+        size = -1
+        for j in range(i, len(sentences)):
+            if not sentences[j][3]:
+                break
+            size += len(plains[j]) + 1
+            if size > len(run):
+                break
+            if j >= last and size == len(run) and " ".join(plains[i:j + 1]) == run:
+                return True
+    return False
+
+
+def order_guard(line):
+    """The first guard word of a line (ORDER_GUARDS, or a word that ends with n't), as whole words of its order_key in
+    one case, or None."""
+    for word in ORDER_WORD.findall(unicodedata.normalize("NFC", " ".join(order_key([line])))):
+        if word in ORDER_GUARDS or word.endswith("n't"):
+            return word
+    return None
+
+
+def order_unseen(line):
+    """True when a new line holds a character that a reader does not see, or a line end of another kind."""
+    return any(c != "\t" and unicodedata.category(c) in ORDER_UNSEEN or c in (chr(0x2028), chr(0x2029)) for c in line)
+
+
+def order_ended(line):
+    """The new line as the place check reads it (D16): the frame's closing mark ends a sentence, so a sentence of the
+    owner's with no end mark ("come on") does not make it a line that opens others; one that ends with ":" still
+    does."""
+    if line.endswith('"') and line[:-1].rstrip(ORDER_CLOSES)[-1:] not in tuple(".!?。！？:："):
+        return line[:-1] + '."'
+    return line
+
+
+def order_edit_key(line):
+    """A line's words in an edit digest: order_key, with the Cf characters and the marks *, _ and ` out."""
+    return order_key(["".join(c for c in line if c not in "*_`" and unicodedata.category(c) != "Cf")])[0]
+
+
+def team_plan_edits(profiles):
+    """(the edits, their digest) of a plan's profile changes (the design's 4.1): for each line that changes, [agent,
+    the section's key, in or out, its words as order_key gives them with the Cf characters and the marks *, _ and `
+    out], sorted. A free section gives the key other with no title, so a move to another free section is the same
+    edit. No empty line, no line that stays and no base is in it, so the same edits on another base give the same
+    digest."""
+    edits = []
+    for p in profiles:
+        old, new = p["sections"], parse_profile(p["new"].decode("utf-8", "replace"))
+        pairs = [(s, next((x for x in old if section_same(x, s)), None)) for s in new] + \
+            [(None, x) for x in old if not any(section_same(x, s) for s in new)]
+        for now_, was in pairs:
+            a, b = ([x for x in (s["text"] if s else "").split("\n") if x.strip()] for s in (was, now_))
+            for op, i1, i2, j1, j2 in team_diff_ops(a, b):
+                if op != "equal":
+                    edits += [[p["agent"], (was or now_)["key"], "out", order_edit_key(x)] for x in a[i1:i2]]
+                    edits += [[p["agent"], (was or now_)["key"], "in", order_edit_key(x)] for x in b[j1:j2]]
+    edits.sort()
+    return edits, hashlib.sha256(json.dumps(edits, ensure_ascii=False).encode()).hexdigest()
+
+
+def profile_order_section(giver, p):
+    """The one section that a profile change of rule A changes, (key, title, text before, text after), or None for a
+    change of another shape, which is a card at once (the design's 2.2): another section changes too, a section is new,
+    removed or renamed, it is a section of the owner's decisions but May do without asking, two free sections have one
+    title, it is the manager's own profile (C7), or the words before the first section are not the hub's."""
+    n, old = p["agent"], p["sections"]
+    new = parse_profile(p["new"].decode("utf-8", "replace"))
+    if n == giver or [(s["key"], s["title"]) for s in old] != [(s["key"], s["title"]) for s in new] or \
+            not profile_order_head(n, p["text"]):
+        return None
+    free = [order_title(s["title"]) for s in old if s["key"] == "other"]
+    if len(free) != len(set(free)) or any(s["key"] == "other" and profile_key(s["title"]) != "other" for s in old):
+        return None
+    changed = [(o, s) for o, s in zip(old, new) if o["text"] != s["text"]]
+    if len(changed) != 1 or changed[0][0]["key"] not in ("other", "may_do"):
+        return None
+    return changed[0][0]["key"], changed[0][0]["title"], changed[0][0]["text"], changed[0][1]["text"]
+
+
+def need_about_agent(n, agent):
+    """True when the card n is about the agent: it changes the agent's profile, names the agent in its title or why,
+    or carries a question of the agent's task."""
+    return any(c.get("kind") == "profile" and c.get("agent") == agent for c in (team_card(n) or {}).get("changes") or
+               []) or order_names(f"{n['title'] or ''}\n{n['why'] or ''}", agent) or bool(n["question"] and read_row(
+                   "SELECT 1 FROM questions q JOIN tasks t ON t.id=q.task WHERE q.id=? AND t.owner=?",
+                   (n["question"], agent)))
+
+
+def profile_order_reset(agent, at, changed, rev):
+    """True when a later word of the owner's came after the message of the time at about the agent (the design's 2.1),
+    of any hand: an answer of the owner's, or the owner's words under a card before an answer (need_talk), on a card
+    about the agent (need_about_agent); a guard word in a message to the agent's own chat or in a steer of its task;
+    or a write of the agent's profile that is no order, in a section that the plan changes (changed: [(key, title)]).
+    A write of another section is no reset."""
+    if any(need_about_agent(n, agent) for n in read_rows(
+            "SELECT * FROM needs WHERE answered>? AND answered_by IS NULL AND answer IS NOT NULL", (at,))) or \
+            any(need_about_agent(n, agent) for n in read_rows(
+                "SELECT * FROM needs WHERE id IN (SELECT need FROM need_talk WHERE who='owner' AND ts>?)", (at,))):
+        return True
+    if any(order_guard(r["text"] or "") for r in read_rows(
+            "SELECT text FROM ui_requests WHERE recipient=? AND kind='message' AND created>? UNION ALL SELECT s.text "
+            "FROM steers s JOIN tasks t ON t.id=s.task WHERE t.owner=? AND s.created>?", (agent, at, agent, at))):
+        return True
+    path = f"profiles/{agent}.md"
+    code, out, _ = git_kit("log", "-n", "200", "--format=%H %ct %P", rev, "--", path)
+    if code != 0:
+        raise team_unread()
+    orders = {r["commit_after"] for r in read_rows("SELECT commit_after FROM profile_orders WHERE agent=?", (agent,))}
+    for line in out.splitlines():
+        commit, when, *parents = line.split()
+        if int(when) <= at or commit in orders:     # git's dates are whole seconds, and a clock can go back
+            continue
+        texts = [git_blob(rev_, path) if rev_ else None for rev_ in (parents[0] if parents else None, commit)]
+        was, now_ = (parse_profile(t.decode("utf-8", "replace")) if t else [] for t in texts)
+        for key, title in changed:
+            probe = {"key": key, "title": title}
+            texts = [next((s["text"] for s in group if section_same(s, probe)), None) for group in (was, now_)]
+            if texts[0] != texts[1]:
+                return True
+    return False
+
+
+def profile_order_message(giver, agent, changed, rev):
+    """The owner's message M of rule A for this agent (the design's 2.1), or None: the newest message of the owner's
+    to the manager that names the agent, among all of them, read or not, stopped or not, of any hand (a correction
+    stands in the place of the message that it replaced); and only when that one is typed in a Founderizer app (hand
+    app or device, no connected app, no chat app), the manager read it, no press of Stop names it, and no later word of
+    the owner's came after it (profile_order_reset). So an older message never steps over a newer one."""
+    m = next((r for r in read_rows(ORDER_MESSAGES, (giver, ORDER_MESSAGES_READ))
+              if order_names(r["text"] or "", agent, mentions_read(r["mentions"]))), None)
+    if m is None or m["hand"] not in PROFILE_ORDER_HANDS or m["connection"] is not None or m["origin"] or \
+            m["read_at"] is None or read_row("SELECT 1 FROM chat_stops WHERE request=? LIMIT 1", (m["request_id"],)):
+        return None
+    return None if profile_order_reset(agent, m["created"], changed, rev) else m
+
+
+def order_named_since(giver, agent, at):
+    """True when a message of the owner's to the manager after the time at, of any hand, which the manager read, names
+    the agent (rule C, the design's 4.3, as ask_message reads a message). An order still needs a typed M (rule A)."""
+    return any(order_names(r["text"] or "", agent, mentions_read(r["mentions"])) for r in read_rows(
+        "SELECT u.text, u.mentions FROM ui_requests u JOIN events e ON e.id=u.event_id WHERE u.recipient=? AND "
+        "u.kind='message' AND u.need_id IS NULL AND u.created>? AND e.read_at IS NOT NULL", (giver, at)))
+
+
+def order_hunk(was, now_, ins, outs, ops, title, insert_only):
+    """(the first rule of the design's 2.2 and 2.4 that the one hunk of an order breaks, as (check, words), or None;
+    the line that stands just before the new line). The new line is a piece of its own and the line out a whole piece
+    of one line at the same place (order_pieces), in a section where no line opens others, and the rest of the section
+    stays as it was, in form and words. May do without asking takes a new line only."""
+    if len(ins) > 1 or len(outs) > 1:
+        return ("size", f"an order gives one new line and takes out at most one line, and this plan gives {len(ins)} "
+                        f"and takes out {len(outs)} in {title}"), None
+    line = ins[0]
+    if len(line) > (ORDER_MAY_MOST if insert_only else ORDER_LINE_MOST):
+        return ("size", f"the new line of {title} has {len(line)} characters, and an order gives at most "
+                        f"{ORDER_MAY_MOST if insert_only else ORDER_LINE_MOST} there"), None
+    if insert_only and outs:
+        return ("place", f"{title} takes a new line only, with no line out"), None
+    if len(ops) > 1:
+        return ("place", f"the line out of {title} does not stand at the place of the new line"), None
+    ended = order_ended(line)
+    checked = "\n".join(ended if x.rstrip() == line else x for x in str(now_).replace("\r\n", "\n").split("\n"))
+    (before, opener), (after, opened) = order_pieces(was), order_pieces(checked)
+    if opener or opened:
+        return ("place", f"the line \"{clip((opener or opened).strip(), PROFILE_ORDER_SAID)}\" can open other lines "
+                         f"of {title}, so no line comes in or leaves there by an order"), None
+    kin = next((k for k, piece in enumerate(after) if piece[0] == [ended] and piece[1] is not None), None)
+    if kin is None:
+        return ("place", f"the new line of {title} is no piece of its own: an item of the flat list that is the whole "
+                         f"section, with its mark, or a paragraph of its own between empty lines, with no list right "
+                         f"before or after it"), None
+    kouts = [None] if not outs else [k for k, piece in enumerate(before) if piece[0] == outs and piece[1] is not None]
+    if not kouts:
+        return ("place", f"the line out \"{clip(outs[0].strip(), PROFILE_ORDER_SAID)}\" is no whole piece of {title}: "
+                         f"an item of its list, or a whole paragraph of one line"), None
+    if not any(order_text(before, set() if k is None else {k}) == order_text(after, {kin}) for k in kouts):
+        return ("place", f"the lines of {title} that stay change their form or their place"), None
+    return None, after[kin - 1][0][-1] if kin else None
+
+
+def profile_order_recorded(agent, title, line, prior, since):
+    """True when this new line is word for word (order_key) a line that an earlier order took out of that section of
+    the agent, at its place just after the line that stood before it, and the owner's message of the time since came
+    after that order (the design's 2.3, a line of the record): so a line goes back also after the owner's save."""
+    key, before = order_key([line]), None if prior is None else order_key([prior])
+    for r in read_rows("SELECT lines FROM profile_orders WHERE agent=? AND at<?", (agent, since)):
+        for x in json.loads(r["lines"]):       # a take-back's line out is an order's own line, not the owner's
+            if x["way"] == "out" and "undoes" not in x and order_title(x["section"]) == order_title(title) and \
+                    order_key(x["line"].split("\n")) == key and \
+                    (None if x.get("after") is None else order_key([x["after"]])) == before:
+                return True
+    return False
+
+
+def profile_order_undo(agent, title, ins, outs, was, now_):
+    """The order of rule A whose take-back this hunk is (the design's 2.8), {id, message, came, left}, or None: before
+    the owner's own save of the profile, once, its new line leaves, and the line that left with it comes back at that
+    place, each the record's own line, and the rest of the section (was, now_) keeps its form. A take-back needs no
+    message of the owner's and no quote, because its lines are the record's."""
+    rows = read_rows("SELECT id, lines, message, owner_saved FROM profile_orders WHERE agent=? AND message IS NOT NULL "
+                     "ORDER BY id DESC", (agent,))
+    lines = {r["id"]: json.loads(r["lines"]) for r in rows}
+    undone = {x.get("undoes") for r in rows for x in lines[r["id"]]}
+    for r in rows:
+        if r["owner_saved"] is not None or r["id"] in undone or any("undoes" in x for x in lines[r["id"]]):
+            continue
+        came = next((x for x in lines[r["id"]] if x["way"] == "in"), None)
+        left = next((x for x in lines[r["id"]] if x["way"] == "out"), None)
+        if came and order_title(came["section"]) == order_title(title) and outs == [came["line"]] and \
+                ins == ([left["line"]] if left else []) and order_undone(was, came["line"], left) == \
+                order_text(order_pieces(now_)[0]):
+            return {"id": r["id"], "message": r["message"], "came": came, "left": left}
+    return None
+
+
+def order_undone(was, came, left):
+    """The text of a section (order_text) after the take-back of an order: its new line `came` out, and the line that
+    left with it (left, a record line, or None) back at that place."""
+    lines = str(was).replace("\r\n", "\n").split("\n")
+    at = next(i for i, x in enumerate(lines) if x.rstrip() == came)
+    return order_text(order_pieces("\n".join(lines[:at] + ([left["line"]] if left else []) + lines[at + 1:]))[0])
+
+
+def profile_order_move(p, message, lines):
+    """One profile's move of an order of rule A, as profile_order_make keeps it."""
+    m = read_row("SELECT event_id FROM ui_requests WHERE request_id=?", (message,))
+    return {"agent": p["agent"], "role": p["role"], "size_before": len(p["text"]),
+            "size_after": len(p["new"].decode("utf-8")),
+            "lines": lines, "base": hashlib.sha256(p["text"].encode()).hexdigest(), "file": p["new"],
+            "message": message, "event": m["event_id"] if m else None}
+
+
+def profile_order_words(giver, effect, back_only=False):
+    """Rule A (the design's 2): ("order", moves) for a plan whose one hunk in each profile is the hub's frame and whole
+    sentences of the owner's message M about that agent (profile_order_message), within its checks of the line, its
+    size, its place and its guard; ("refuse", the manager's words) for a plan that misses one of those, once, with no
+    card and no notice (the same edits again are a card); ("card", None) for each other plan, and at once for a miss
+    of the sections or of M. A take-back of an order (profile_order_undo) is an order too; back_only: only that."""
+    moves, miss = [], None
+    for p in effect["profiles"]:
+        n = p["agent"]
+        shape = profile_order_section(giver, p)
+        if shape is None:
+            return "card", None
+        key, title, was, now_ = shape
+        a, b = ([x.rstrip() for x in str(t).replace("\r\n", "\n").split("\n") if x.strip()] for t in (was, now_))
+        ops = [o for o in team_diff_ops(a, b) if o[0] != "equal"]
+        ins, outs = [x for o in ops for x in b[o[3]:o[4]]], [x for o in ops for x in a[o[1]:o[2]]]
+        undo = profile_order_undo(n, title, ins, outs, was, now_) if len(ops) == 1 and len(outs) == 1 else None
+        if undo:
+            back = ([{"section": title, "line": undo["left"]["line"], "way": "in", "after": undo["came"]["after"],
+                      "undoes": undo["id"]}] if undo["left"] else []) + \
+                [{"section": title, "line": undo["came"]["line"], "way": "out", "after": undo["came"]["after"],
+                  "place": None, "ref": None, "undoes": undo["id"]}]
+            moves.append(profile_order_move(p, undo["message"], back))
+            continue
+        if back_only or not ins or any(map(order_unseen, ins)):
+            return "card", None
+        m = profile_order_message(giver, n, [(key, title)], effect["rev"])
+        if m is None or order_named(m, n) is None:      # M names the agent in a quote, or after ">": no order
+            return "card", None
+        found, prior = order_hunk(was, now_, ins, outs, ops, title, key == "may_do")
+        if found is None and not profile_order_recorded(n, title, ins[0], prior, m["created"]) and \
+                not order_line_ok((order_item(ins[0]) or ("", ins[0]))[1], m, n):
+            found = ("line", f"the new line of {title} is not the hub's frame with whole sentences of the owner's "
+                             f"message that follow each other and hold each one that names {p['role']}")
+        if found is None and outs and order_guard(outs[0]):
+            found = ("guard", order_guard(outs[0]), outs[0])
+        if found is None:
+            done = [x for r in read_rows("SELECT lines FROM profile_orders WHERE agent=? AND message=?",
+                                         (n, m["request_id"])) for x in json.loads(r["lines"])]
+            came, left = sum(x["way"] == "in" for x in done) + 1, sum(x["way"] == "out" for x in done) + len(outs)
+            if came > ORDER_IN_MOST or left > ORDER_OUT_MOST:
+                found = ("cap", f"the orders at the owner's message M-{m['event_id']} would give this profile "
+                                 f"{came} new lines and {left} lines out, and they give at most {ORDER_IN_MOST} and "
+                                 f"{ORDER_OUT_MOST}")
+        if found:
+            miss = miss or (found, m, p)
+            continue
+        moves.append(profile_order_move(p, m["request_id"], [{"section": title, "line": ins[0], "way": "in",
+                                                              "after": prior}] +
+                                        [{"section": title, "line": x, "way": "out", "after": prior, "place": None,
+                                          "ref": None} for x in outs]))
+    if miss:
+        digest = team_plan_edits(effect["profiles"])[1]
+        kept = json.loads(kv_get(ORDER_MISSED) or "[]")
+        if digest in kept:
+            return "card", None         # the same edits again: the owner's press decides them
+        kv_set(ORDER_MISSED, json.dumps((kept + [digest])[-ORDER_MISSED_MOST:]))
+        return "refuse", order_refusal(*miss)
+    return ("order", moves) if moves else ("card", None)
+
+
+def order_refusal(found, m, p):
+    """The manager's words of a plan of rule A that the hub refused once (the design's 5)."""
+    if found[0] == "guard":     # the code readers' B-M1: never a profile that says two opposite things
+        return (f"Not made, and no card yet: the line \"{clip(found[2].strip(), PROFILE_ORDER_SAID)}\" holds the "
+                f"guard word \"{found[1]}\", and a guard leaves a profile only at the owner's press. If your new line "
+                f"says the opposite of it, give this same plan again: it is then a card. Else give it with no line "
+                f"out.")
+    if found[0] == "cap":       # no line of that message passes now
+        return f"Not made, and no card: {found[1]}. Give it again: then it is a card."
+    opened, _ = order_frame(m["created"])
+    return (f"Not made, and no card: {found[1]}. The owner's message M-{m['event_id']} "
+            f"({opened[len('The owner, '):-3]}) starts: \"{(m['text'] or '')[:ORDER_FROM]}\". Write the new line, "
+            f"after the section's list mark if it is a list, as `{opened}<the sentences of it that name "
+            f"{p['role']}, and the ones between>\"`, and nothing else. The same change again is a card.")
+
+
+def team_plan_said_no(giver, changes, effect):
+    """Rule C (the design's 4): the manager's words when the owner said No to this change and no message of the
+    owner's to the manager names its agent after that No; else None. A No is a press of the No option of a team card
+    with the same edits (team_plan_edits), or the owner's own save that took out a line that an order of rule A put
+    in, when the profile does not hold that line now: then a plan that puts it in again, in the same agent's section
+    key, is refused, also beside other lines. Words on a card are no No here."""
+    if not changes or not all(c["kind"] == "profile" for c in changes):
+        return None
+    edits, digest = team_plan_edits(effect["profiles"])
+    for no in reversed(json.loads(kv_get(TEAM_SAID_NO) or "[]")):
+        if no.get("edits") == digest and not all(order_named_since(giver, n, no["at"]) for n in no["agents"]):
+            names = " and ".join(shown_role(n) for n in no["agents"])
+            return (f"Not raised: the owner pressed No on N-{no['need']} ({no['title']}). Give this change again only "
+                    f"when a newer message of the owner's names {names}. Do not ask the owner for it again, in a card "
+                    f"or in a message.")
+    for p in effect["profiles"]:
+        n, held = p["agent"], {order_key([x]) for s in p["sections"] for x in s["text"].split("\n") if x.strip()}
+        rows = read_rows("SELECT * FROM profile_orders WHERE agent=? AND message IS NOT NULL ORDER BY id", (n,))
+        lines = [(r, x) for r in rows for x in json.loads(r["lines"])]
+        undone = {x.get("undoes") for _, x in lines}
+        for r, x in lines:
+            if r["owner_saved"] is None or x["way"] != "in" or "undoes" in x or r["id"] in undone or \
+                    order_key([x["line"]]) in held or \
+                    any(y["way"] == "out" and q["id"] > r["id"] and order_key([y["line"]]) == order_key([x["line"]])
+                        for q, y in lines):
+                continue
+            taken = [n, profile_key(x["section"]), "in", order_edit_key(x["line"])]
+            if taken in edits and not order_named_since(giver, n, r["owner_saved"]):
+                return (f"Not raised: the owner's own save of the profile of {p['role']} took the line "
+                        f"\"{clip(x['line'].strip(), PROFILE_ORDER_SAID)}\" out after an order put it in. Give this "
+                        f"change again only when a newer message of the owner's names {p['role']}. Do not ask the "
+                        f"owner for it again, in a card or in a message.")
+    return None
+
+
+def team_said_no_rows(need, t0):
+    """Inside the owner's answer (phone_submit), with DB.execute only: the owner's press of the No option of a team
+    card of profile changes, kept with its edit digest and its agents for rule C, the newest TEAM_SAID_NO_MOST."""
+    in_transaction("team_said_no_rows")
+    plan = team_card(need)
+    if not plan or not plan.get("edits"):
+        return
+    row = DB.execute("SELECT v FROM kv WHERE k=?", (TEAM_SAID_NO,)).fetchone()
+    kept = json.loads(row["v"]) if row else []
+    kept.append({"edits": plan["edits"], "agents": sorted({c["agent"] for c in plan["changes"]}), "at": t0,
+                 "need": need["id"], "title": need["title"]})
+    DB.execute("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+               (TEAM_SAID_NO, json.dumps(kept[-TEAM_SAID_NO_MOST:], ensure_ascii=False)))
+
+
 PROFILE_ORDER_MAKING = "profile_order_making"   # kv: the order that the hub makes now, from before its commit to its
                                                 # record, as JSON (profile_order_make, profile_order_land)
 PROFILE_ORDERS_READ = {"start": False}          # in this process: profile_orders_repair read every agent's orders
@@ -57761,6 +58605,9 @@ def profile_order_make(giver, changes, command, owner_asked=False, ask_why=None)
         return None
     if kind == "refuse":
         raise ToolError(moves)
+    said_no = team_plan_said_no(giver, changes, effect) if any(m.get("message") for m in moves) else None
+    if said_no:             # rule C, also where git's whole seconds hide a save of the owner's right after M
+        raise ToolError(said_no)
     files = {f"profiles/{m['agent']}.md": m["file"] for m in moves}
     bases = {f"profiles/{m['agent']}.md": m["base"] for m in moves}
 
@@ -57774,9 +58621,14 @@ def profile_order_make(giver, changes, command, owner_asked=False, ask_why=None)
                 raise ToolError(f"{path} changed after you read it: read it again, and give the plan again.")
     names = [m["agent"] for m in moves]
     first = next(iter(files))
+    some = "s" if len(names) > 1 else ""
+    # rule A: the mark carries the owner's message of each profile, so that a landed order keeps it
     mark = {"giver": giver, "rev": effect["rev"], "command": command, "at": now(),
-            "subject": f"Fleet manager put the profile{'s' if len(names) > 1 else ''} of {key_names(names)} in order",
-            "moves": [{k: m[k] for k in ("agent", "role", "size_before", "size_after", "lines")} for m in moves]}
+            "subject": f"Fleet manager changed the profile{some} of {key_names(names)} at the owner's message"
+            if any(m.get("message") for m in moves) else f"Fleet manager put the profile{some} of "
+                                                           f"{key_names(names)} in order",
+            "moves": [{k: m[k] for k in ("agent", "role", "size_before", "size_after", "lines", "message", "event")
+                       if k in m} for m in moves]}
     if kv_get(PROFILE_ORDER_MAKING):    # an older order whose record still waits (profile_order_land): it keeps it
         raise TeamPassing(PROFILE_ORDER_WAITS, "an earlier order still waits for its record")
     kv_set(PROFILE_ORDER_MAKING, json.dumps(mark, ensure_ascii=False))
@@ -57799,6 +58651,7 @@ def profile_order_record(mark, commit, landed=False):
     code, parent, _ = git_kit("rev-parse", f"{commit}^")
     parent = parent.strip() if code == 0 and parent.strip() else mark["rev"]
     said, moves = [], [m for m in mark["moves"] if m["agent"] in agents()]
+    words = [m for m in moves if m.get("message")]      # rule A: an order at the owner's message
     for m in moves:
         n = m["agent"]
         # the head of the agent's notes compares the time (notes_start_text); a later save of the owner's keeps its own
@@ -57818,14 +58671,19 @@ def profile_order_record(mark, commit, landed=False):
             "each line, the line before it and its place for the owner, and a plan that gives a section with such a "
             "line again, just after the line that stood before it, puts it back with no card. After the agent's next "
             "20 tasks that start after this order and finish, the hub sends you its results before and after. Each "
-            "agent whose profile changed reads it at its next session's start.")
+            "agent whose profile changed reads it at its next session's start.") if not words else \
+        profile_order_said(words, commit)
+    t0 = now()
     with transaction():
         DB.execute("DELETE FROM kv WHERE k=?", (PROFILE_ORDER_MAKING,))
         for m in moves:
             DB.execute("UPDATE profile_orders SET measured=-1 WHERE agent=? AND measured IS NULL", (m["agent"],))
-            DB.execute("INSERT INTO profile_orders(agent,at,commit_before,commit_after,size_before,size_after,lines) "
-                       "VALUES(?,?,?,?,?,?,?)", (m["agent"], mark["at"], parent, commit, m["size_before"],
-                                                 m["size_after"], json.dumps(m["lines"], ensure_ascii=False)))
+            DB.execute("INSERT INTO profile_orders(agent,at,commit_before,commit_after,size_before,size_after,lines,"
+                       "measured,message) VALUES(?,?,?,?,?,?,?,?,?)",
+                       (m["agent"], mark["at"], parent, commit, m["size_before"], m["size_after"],
+                        json.dumps(m["lines"], ensure_ascii=False), -1 if m.get("message") else None, m.get("message")))
+            if m.get("message"):
+                profile_order_quiet_rows(mark["giver"], m, t0)
         if mark["command"] and not DB.execute("SELECT 1 FROM tool_commands WHERE agent=? AND request_id=?",
                                               tuple(mark["command"][:2])).fetchone():
             keep_command(mark["command"], {"text": text}, now())    # a request_id that another call took keeps that
@@ -57837,6 +58695,44 @@ def profile_order_record(mark, commit, landed=False):
     for name in agents():           # every machine, as at the owner's save: same_code counts a profile
         request_update(name, commit)
     return text
+
+
+def profile_order_said(moves, commit):
+    """The manager's answer of an order of rule A (the design's 2.7)."""
+    events = list(dict.fromkeys(f"M-{m['event']}" for m in moves if m.get("event")))
+    said = []
+    for m in moves:
+        came, left = (sum(x["way"] == way for x in m["lines"]) for way in ("in", "out"))
+        section = m["lines"][0]["section"]
+        said.append(f"in {section} of {m['role']}, " + " and ".join(
+            ([f"{came} line came in"] if came else []) + ([f"{left} line left"] if left else [])) +
+            (", which takes back the order at that message" if any("undoes" in x for x in m["lines"]) else ""))
+    return (f"Made at once, with no card, at the owner's message{'s' if len(events) > 1 else ''} "
+            f"{' and '.join(events)}, in commit {commit[:12]}: {'; '.join(said)}. The hub answered the owner's message "
+            f"with what changed: add only what it does not say. When a line of Must ask first says the opposite, or "
+            f"another line of that section is now unclear, give the plan with that line too: it is a card. After the "
+            f"owner's own save of this profile, only a new plan changes it.")
+
+
+def profile_order_quiet_rows(giver, m, t0):
+    """Inside the transaction of an order's record (profile_order_record), with DB.execute only: the hub's quiet line
+    under the owner's message of rule A in the manager's chat (the design's 2.8), one for each order, as a report of
+    the manager's with tell_owner's rules: linked to that message while it has no reply, else to none. It sends no
+    notification, and a stop writes it once, with the record."""
+    in_transaction("profile_order_quiet_rows")
+    came, left = (next((mask_secrets((order_item(x["line"]) or ("", x["line"]))[1]) for x in m["lines"]
+                        if x["way"] == way), None) for way in ("in", "out"))
+    name = shown_role(m["agent"])
+    if any("undoes" in x for x in m["lines"]):      # a take-back: the profile is as before that order
+        text = f"The change of {name}'s profile at this message is undone." + \
+            (f" This line is back: \"{came}\"." if came else "")
+    else:
+        text = f"{name}'s profile changed at this message." + (f" This line came in: \"{came}\"." if came else "") + \
+            (f" This line left: \"{left}\"." if left else "") + \
+            (" Say so here if you want the old line back." if left else " Say so here if you do not want it.")
+    linked = DB.execute("SELECT 1 FROM owner_reports WHERE in_reply_to=?", (m["message"],)).fetchone()
+    DB.execute("INSERT INTO owner_reports(text,about,created,agent,in_reply_to) VALUES(?,?,?,?,?)",
+               (text, f"M-{m['event']}", t0, giver, None if linked else m["message"]))
 
 
 def profile_order_land():
@@ -57894,16 +58790,19 @@ def profile_orders_view(agent=None):
 
     def lines_view(r):
         lines = json.loads(r["lines"])
-        still = iter(profile_order_still(r["agent"], [x for x in lines if x["way"] == "out"], rev, cache))
+        # rule A: a line that left has no place, so nothing still holds it (null)
+        still = iter(profile_order_still(r["agent"], [x for x in lines if x["way"] == "out"], rev, cache)
+                     if r["message"] is None else [])
         for x in lines:
             x.pop("ref", None)
+            x.pop("undoes", None)
             x.update(line=mask_secrets(x["line"]), after=None if x.get("after") is None else mask_secrets(x["after"]),
-                     **({"still": next(still)} if x["way"] == "out" else {}))
+                     **({"still": next(still, None)} if x["way"] == "out" else {}))
         return lines
     return [{"id": r["id"], "agent": r["agent"], "at": r["at"], "commit_before": r["commit_before"],
              "commit_after": r["commit_after"], "size_before": r["size_before"], "size_after": r["size_after"],
              "measured": r["measured"] if (r["measured"] or 0) > 0 else None, "owner_saved": r["owner_saved"],
-             "lines": lines_view(r)} for r in rows]
+             "message": r["message"], "lines": lines_view(r)} for r in rows]
 
 
 # F15 piece 3 (the owner, 22 November 2026: "a seamless experience that actually GETS better"): when the agent of an
@@ -58102,8 +59001,11 @@ def t_change_team(agent, a):
         if len(details) > TEAM_PLAN_DETAILS_CHARS:
             raise ToolError("The card cannot show this plan with your words: shorten words, or split the plan.")
         options = check_need_options(effect["options"], own=effect["options"])     # the hub's own yes and No
-        kept = json.dumps({"changes": changes, "digest": effect["digest"], "names": effect["names"]}, sort_keys=True,
-                          ensure_ascii=False)
+        said_no = team_plan_said_no(agent, changes, effect)        # rule C: the owner's No holds
+        if said_no:
+            raise ToolError(said_no)
+        kept = json.dumps(dict({"changes": changes, "digest": effect["digest"], "names": effect["names"]},
+                               **team_plan_kept(changes, effect)), sort_keys=True, ensure_ascii=False)
         old = read_row("SELECT * FROM needs WHERE team_plan IS NOT NULL AND answer IS NULL ORDER BY id DESC LIMIT 1")
         nid, t0 = unused_id("needs"), now()
         picks = json.loads(options)[:-1]
@@ -58139,6 +59041,136 @@ def t_change_team(agent, a):
     return text                                         # Details, so it cannot press this card
 
 
+def team_plan_kept(changes, effect):
+    """What the kept plan of a card of profile changes holds besides its changes (rule B, the design's 3.1): base, the
+    text of each section that it changes as it was ([agent, key, title, text or None]); edits, its edit digest
+    (team_plan_edits); access, the card's list "Access this change gives". {} for every other plan, which no rebase
+    moves and no No of the owner's holds (rule C)."""
+    if not all(c["kind"] == "profile" for c in changes):
+        return {}
+    old = {p["agent"]: p["sections"] for p in effect["profiles"]}
+    base = [[c["agent"], s["key"], s["title"],
+             next((x["text"] for x in old.get(c["agent"]) or [] if section_same(x, s)), None)]
+            for c in changes for s in c["sections"]]
+    return {"base": base, "edits": team_plan_edits(effect["profiles"])[1], "access": effect["access"]}
+
+
+def team_rebase_text(b0, plan, now_):
+    """The plan's text of a section moved from its base B0 onto its text now (rule B, the design's 3.2): the text now
+    with the plan's hunks, when at least one line of B0 that is not empty stands between each hunk of the plan and each
+    hunk of the owner's; else None. Bounded as the card's diff is (team_diff_ops)."""
+    base, mine, his = (str(x).split("\n") for x in (b0, plan, now_))
+    ours = [o for o in team_diff_ops(base, mine) if o[0] != "equal"]
+    theirs = team_diff_ops(base, his)
+    for _, a1, a2, _, _ in ours:
+        for op, b1, b2, _, _ in theirs:
+            if op == "equal":
+                continue
+            lo, hi = (a2, b1) if a2 <= b1 else (b2, a1) if b2 <= a1 else (0, 0)
+            if not any(x.strip() for x in base[lo:hi]):
+                return None
+    out = list(his)
+    for _, a1, a2, j1, j2 in reversed(ours):
+        region = next((o for o in theirs if o[0] == "equal" and o[1] <= a1 and a2 <= o[2]), None)
+        if region is None:
+            return None
+        at = region[3] - region[1]
+        out[a1 + at:a2 + at] = mine[j1:j2]
+    return "\n".join(out)
+
+
+def team_plan_held(b0, plan, now_):
+    """True when the text now holds the plan's change of a section already: each line that the plan gives is there,
+    and no line that it takes out."""
+    base, mine, his = ([x for x in str(t or "").split("\n") if x.strip()] for t in (b0, plan, now_))
+    gone = [x for x in base if x not in mine]
+    return all(x in his for x in mine if x not in base) and not any(x in his for x in gone)
+
+
+def team_plan_rebase(plan, options, name=None):
+    """Rule B (the design's 3.2): a team card's plan of profile changes whose profile changed after the card, moved
+    line by line onto the profile of now. (the rebased plan, its effect), or (None, (why, agent)): why "overlap" when
+    the owner's edit and the plan's meet or touch, or the owner removed or renamed a section that it changes;
+    "already" when the profile holds the plan's change already; None for a plan that no rebase moves (another kind, a card of before
+    this release, another access, other options or other edits). The rebased plan's edits, yes options and access are
+    the card's, so a press of it makes the same change, on lines that the owner did not touch."""
+    if not plan.get("base") or not plan.get("edits") or any(c.get("kind") != "profile" for c in plan["changes"]):
+        return None, (None, None)
+    rev = kit_revision(fresh=True)
+    if not rev:
+        raise team_unread()
+    base = {(a, k, order_title(t) if k == "other" else ""): text for a, k, t, text in plan["base"]}
+    changes, moved, held, overlap = [], None, True, None
+    for c in plan["changes"]:
+        n = c["agent"]
+        try:
+            view = profile_view(n, rev, strict=True)
+        except KitUnread:
+            raise team_unread() from None
+        if view["sha256"] is None:
+            return None, (None, n)
+        if view["sha256"] == c.get("base_sha256"):
+            changes.append(c)
+            held = False
+            continue
+        moved, sections = n, []
+        for s in c["sections"]:
+            probe = (n, s["key"], order_title(s["title"]) if s["key"] == "other" else "")
+            if probe not in base:
+                return None, (None, n)
+            b0 = base[probe]
+            now_ = next((x["text"] for x in view["sections"] if section_same(x, s)), None)
+            if not team_plan_held(b0, s["text"], now_):
+                held = False
+            if now_ == b0:
+                sections.append(s)
+                continue
+            text = None if b0 is None or now_ is None or not s["text"].strip() else \
+                team_rebase_text(b0, s["text"], now_)
+            overlap = overlap or (n if text is None else None)
+            sections.append(dict(s, text=text or ""))
+        changes.append(dict(c, base_sha256=view["sha256"], sections=sections))
+    if moved is None:
+        return None, (None, None)
+    if held:                    # the owner made this change already: the card has nothing left to do
+        return None, ("already", moved)
+    if overlap:
+        return None, ("overlap", overlap)
+    try:
+        effect = team_plan_effect(changes, name)
+    except TeamPassing:
+        raise
+    except ToolError:
+        return None, (None, moved)
+    if team_plan_edits(effect["profiles"])[1] != plan["edits"] or effect["access"] != plan["access"] or \
+            [x.strip() for x in effect["options"]] != options:
+        return None, (None, moved)
+    return dict(plan, changes=changes, digest=effect["digest"], **team_plan_kept(changes, effect)), effect
+
+
+def team_profile_subject(agent):
+    """The subject of the newest commit that changed the agent's profile, which says who changed it, or ""."""
+    rev = kit_revision(fresh=True)
+    code, out, _ = git_kit("log", "-1", "--format=%s", rev, "--", f"profiles/{agent}.md") if rev else (1, "", "")
+    return out.strip() if code == 0 else ""
+
+
+def team_plan_moved_close(need, why, reason):
+    """The close of a team card that no rebase moved (rule B): the overlap and "already" words, else the reason."""
+    kind, n = why
+    if kind == "overlap":
+        team_plan_close(need, None, said=(
+            f"[hub] N-{need['id']} is closed: the profile of {shown_role(n)} changed in the same lines after it "
+            f"({team_profile_subject(n)}). This change is the owner's newer word, and the plan is not the version that "
+            f"you read: read the profile again before a new plan."))
+    elif kind == "already":
+        team_plan_close(need, "This change is in the profile already.", answer=TEAM_ALREADY_WORDS, said=(
+            f"[hub] Your team card N-{need['id']} ({need['title']}) is closed: this change is in the profile already. "
+            f"Do nothing for it."))
+    else:
+        team_plan_close(need, reason)
+
+
 def team_press(need, choice, value, device, connection):
     """The owner's answer of a team card, under the answer's lock and before it is written (phone_submit): None for an
     answer that goes on as every answer does (No, or words that are not a yes option), a (status, answer) that refuses
@@ -58164,16 +59196,21 @@ def team_press(need, choice, value, device, connection):
     name = plan["names"][choice] if plan.get("names") else None
     try:
         effect = team_plan_effect(plan["changes"], name)
+        reason = None if effect["digest"] == plan["digest"] else TEAM_PLAN_CHANGED
     except TeamPassing as e:
         return (409, {"error": TEAM_PRESS_LATER.format(why=e.owner)})
     except ToolError as e:
-        team_plan_close(need, str(e))
-        return (409, {"error": TEAM_PRESS_CHANGED.format(by=shown_role(need["by"]))})
-    if effect["digest"] != plan["digest"]:
-        team_plan_close(need, "Something that it touches changed after the card was made: its people, its chat "
-                              "accounts, its access, a line, a title or a file.")
-        return (409, {"error": TEAM_PRESS_CHANGED.format(by=shown_role(need["by"]))})
-    return {"name": name}
+        reason = str(e)
+    if reason is None:
+        return {"name": name}
+    try:        # rule B: a profile that the owner changed in other lines takes the same change
+        moved, why = team_plan_rebase(plan, need_options(need), name)
+    except TeamPassing as e:
+        return (409, {"error": TEAM_PRESS_LATER.format(why=e.owner)})
+    if moved:
+        return {"name": name, "plan": moved}
+    team_plan_moved_close(need, why, reason)
+    return (409, {"error": TEAM_PRESS_CHANGED.format(by=shown_role(need["by"]))})
 
 
 def team_answer_note(need, choice):
@@ -58188,17 +59225,17 @@ def team_answer_note(need, choice):
             "ask you something, answer in a new item.")
 
 
-def team_plan_close(need, reason):
+def team_plan_close(need, reason, answer=TEAM_CLOSED_WORDS, said=None):
     """The hub closes a team card whose plan cannot be made (at the press, team_plan_sweep): the owner's card says it
-    in plain words, and the manager hears the reason."""
+    in plain words (answer), and the manager hears the reason, or the words said."""
     t0 = now()
+    said = said or (f"[hub] Your team card N-{need['id']} ({need['title']}) is closed: {reason} Nothing changed. Read "
+                    f"the fleet again, and write a new plan if it is still needed.")
     with transaction():
         DB.execute("UPDATE needs SET answer=?, answered=?, answered_by=? WHERE id=? AND answer IS NULL",
-                   (TEAM_CLOSED_WORDS, t0, NEED_CLOSED_BY, need["id"]))
-        event_rows([(need["by"], "say", None, f"[hub] Your team card N-{need['id']} ({need['title']}) is closed: "
-                     f"{reason} Nothing changed. Read the fleet again, and write a new plan if it is still needed.",
-                     None)], t0)
-        log_row("hub", f"closed the team card N-{need['id']}: {reason}")
+                   (answer, t0, NEED_CLOSED_BY, need["id"]))
+        event_rows([(need["by"], "say", None, said, None)], t0)
+        log_row("hub", f"closed the team card N-{need['id']}: {reason or said}")
 
 
 def team_plan_pressed_rows(need, pressed, t0):
@@ -58210,6 +59247,9 @@ def team_plan_pressed_rows(need, pressed, t0):
                                                                 "at": t0, "tries": 0}, sort_keys=True)))
     # owner API 1.280: the card says that the hub makes its plan now, from the same write as its mark
     DB.execute("UPDATE needs SET team_state=?, team_reason=NULL WHERE id=?", (TEAM_MAKING, need["id"]))
+    if pressed.get("plan"):     # rule B: the press makes the rebased plan, which the card keeps from this write on
+        DB.execute("UPDATE needs SET team_plan=? WHERE id=?",
+                   (json.dumps(pressed["plan"], sort_keys=True, ensure_ascii=False), need["id"]))
 
 
 def team_plan_end(nid, state, reason=None):
@@ -58366,6 +59406,7 @@ def team_plan_steps(nid, mark):
             mark.update(step="pressed")         # nothing reached the configuration ref, or the hub undid it
         kv_set(key, json.dumps(mark, sort_keys=True))
     if mark["step"] == "pressed":
+        moved = None
         try:
             effect = team_plan_effect(plan["changes"], mark.get("name"))
             if effect["digest"] != plan["digest"]:
@@ -58374,15 +59415,23 @@ def team_plan_steps(nid, mark):
         except TeamPassing:
             raise
         except ToolError as e:
-            team_plan_end(nid, TEAM_NOT_MADE, TEAM_NOT_MADE_CHANGED.format(by=shown_role(need["by"])))
-            emit(need["by"], "say", f"[hub] The owner pressed yes on N-{nid} ({need['title']}), but the hub did not "
-                 f"make the plan: {e} Nothing changed. Tell the owner in one line.")
-            return None
+            # rule B: an edit of the owner's between the press and this step, in other lines, takes the same change
+            moved, effect = team_plan_rebase(plan, need_options(need), mark.get("name"))
+            if moved is None:
+                team_plan_end(nid, TEAM_NOT_MADE, TEAM_NOT_MADE_CHANGED.format(by=shown_role(need["by"])))
+                emit(need["by"], "say", f"[hub] The owner pressed yes on N-{nid} ({need['title']}), but the hub did "
+                     f"not make the plan: {e} Nothing changed. Tell the owner in one line.")
+                return None
+            plan = moved
         if (effect["after"] or {}).get("added"):        # D143: no yes of an earlier agent of the name, before the commit
             with transaction():
                 action_yes_forget([effect["after"]["added"]["agent"]])
         mark.update(step="committing", after=effect["after"], job=effect["job"], said=effect["said"])
-        kv_set(key, json.dumps(mark, sort_keys=True))
+        with transaction():     # the rebased plan in the write of the mark, so team_plan_commit_of finds its commit
+            if moved:
+                DB.execute("UPDATE needs SET team_plan=? WHERE id=?",
+                           (json.dumps(moved, sort_keys=True, ensure_ascii=False), nid))
+            kv_set_rows(key, json.dumps(mark, sort_keys=True))
         data = (json.dumps(effect["team"], indent=2) + "\n").encode()
         commit = commit_kit_file("team.json", data, f"{team_plan_head(nid, plan['digest'])} "
                                  f"{'; '.join(effect['said'])}", more=effect["files"] or None)
@@ -58518,16 +59567,41 @@ def team_plan_sweep(t0):
         try:
             if team_plan_effect(plan["changes"], name)["digest"] == plan["digest"]:
                 return
-            reason = ("Something that it touches changed after the card was made: its people, its chat accounts, its "
-                      "access, a line, a title or a file.")
+            reason = TEAM_PLAN_CHANGED
         except TeamPassing:
             return
         except ToolError as e:
             reason = str(e)
+    try:        # rule B: it never makes a plan, it moves the card onto the new profile with the same change
+        moved, why = team_plan_rebase(plan, need_options(need)) if not plan.get("names") else (None, (None, None))
+    except TeamPassing:
+        return
     with LOCK:
         now_open = read_row("SELECT * FROM needs WHERE id=? AND answer IS NULL", (need["id"],))
-        if now_open:
-            team_plan_close(now_open, reason)
+        if now_open and moved:
+            team_plan_move(now_open, moved, why)
+        elif now_open:
+            team_plan_moved_close(now_open, why, reason)
+
+
+def team_plan_move(need, plan, effect):
+    """Rule B at the sweep: the open team card goes onto the profile of now with the same change, in place (the same
+    id, talk, awaits, title and time), with its new plan and Details. The write of its row moves the mark of its block,
+    so the owner's app reads it again; nothing notifies, and the manager learns who changed the profile."""
+    words = f"\n\n**{shown_role(need['by'])}'s words**\n\n"
+    kept = need["details"] or ""
+    details = effect["details"] + (kept[kept.index(words):] if words in kept else "")
+    was = {c["agent"]: c.get("base_sha256") for c in (team_card(need) or {}).get("changes") or []}
+    moved = next((c["agent"] for c in plan["changes"] if c.get("base_sha256") != was.get(c["agent"])),
+                 plan["changes"][0]["agent"])
+    t0 = now()
+    with transaction():
+        DB.execute("UPDATE needs SET team_plan=?, details=? WHERE id=? AND answer IS NULL",
+                   (json.dumps(plan, sort_keys=True, ensure_ascii=False), details, need["id"]))
+        event_rows([(need["by"], "say", None, f"[hub] The profile of {shown_role(moved)} changed after N-{need['id']} "
+                     f"({team_profile_subject(moved)}). The hub moved N-{need['id']} onto the new profile, with the "
+                     f"same change. Do nothing for it, and do not raise it again.", None)], t0)
+        log_row("hub", f"moved the team card N-{need['id']} onto the profile of {moved} of now")
 
 
 # What the manager reads when the folder of its grant_access cannot be given, by the code of google_folder_found's
@@ -64621,7 +65695,9 @@ TOOLS = [
      "takes out of another agent's free profile sections a list's items or whole paragraphs, each word for word "
      "under its section's title in its watched duty or skill, or puts such back where they stood, the hub makes at "
      "once, with no card; one that takes lines out and misses is refused, or a card with ask, the owner's newest "
-     "message. One open plan at a time: a new plan "
+     "message. A plan whose one new line is the hub's frame and the shortest run of whole sentences of the owner's "
+     "newest typed message about that agent is made at once too; it takes out no line that holds a guard. One open "
+     "plan at a time: a new plan "
      "replaces it. A plan holds at most one add or one removal. Before a removal, keep what must stay: move its "
      "duties (set_duty) and standing items, and have it write what it knows into a knowledge file. The owner's, in the "
      "app: renames, an agent on a Mac or a key account, Tools boxes, a new server or AI account, logins.",
@@ -93660,6 +94736,9 @@ def phone_submit(data, client, need_id=None, address=None, connection=None, sess
                                               pictured=need_picture_note(need, choice, ticked), voice=voice)
                 if isinstance(pressed, dict):       # owner API 1.214: kept for the plan's steps after this transaction
                     team_plan_pressed_rows(need, pressed, created)
+                elif need is not None and choice is not None and team_card(need) and \
+                        choice == len(need_options(need)) - 1:
+                    team_said_no_rows(need, created)        # rule C: the owner's press of No holds
                 if ticked is not None and need is not None:
                     DB.execute("UPDATE needs SET chose=? WHERE id=?", (json.dumps(ticked), need["id"]))
                 if ran is not None:     # the item keeps the end that its opened card shows (NEED_RUN_SHOWN_CHARS)

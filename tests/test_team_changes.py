@@ -28,6 +28,11 @@ SECTIONS = [{"key": "character", "title": "Character", "text": "Calm and exact."
             {"key": "responsible_for", "title": "Responsible for", "text": "The second half of the support queue."},
             {"key": "may_do", "title": "May do without asking", "text": "Read and answer tickets."},
             {"key": "must_ask", "title": "Must ask first", "text": "Refunds."}]
+# rule A's fixture: the owner's lines of vps's How you work (TeamChanges.how); the second one holds guard words
+HOW = ["- Answer each ticket in the customer's own language.", "- Read no ticket and no customer's data.",
+       "- Log each answer in the CRM at once.", "- Close a ticket after the customer's answer."]
+# the owner's edit of its first line, and a plan's edit of its last line, two lines below
+KINDLY = [HOW[0][:-1] + ", kindly."] + HOW[1:3] + [HOW[3][:-1] + ", and thank them."]
 BOX2_KEY = "server-key-of-box2"
 BOX3_KEY, BOX3 = "server-key-of-box3", "127.0.0.12"     # a third Linux server, at an address of its own
 
@@ -333,6 +338,59 @@ class TeamChanges(Remove):
     def free(self, title, lines):
         return {"kind": "profile", "agent": "vps", "base_sha256": self.base_of("vps"),
                 "sections": [{"key": "other", "title": title, "text": "\n".join(lines)}]}
+
+    def how(self, lines=None):
+        """Rule A's fixture: vps's free section "How you work" as the owner's save leaves it (HOW, a flat list)."""
+        sections = [s for s in hub.profile_view("vps", hub.kit_revision(fresh=True))["sections"]
+                    if s["title"] != "How you work"]
+        hub.save_profile("vps", self.base_of("vps"), sections + [{"key": "other", "title": "How you work",
+                                                                  "text": "\n".join(HOW if lines is None else lines)}])
+
+    def section(self, title="How you work"):
+        """The lines of a section of vps's profile now."""
+        return next(s["text"] for s in hub.profile_view("vps", hub.kit_revision(fresh=True))["sections"]
+                    if s["title"] == title).split("\n")
+
+    def said(self, text, to="manager", hand="app", read=True, replaces=None):
+        """A message that the owner typed to an agent, as the owner's app keeps it: {ref, request, at, text}."""
+        t0 = hub.now()
+        eid = hub.ins("INSERT INTO events(agent,kind,text,created,read_at) VALUES(?,'owner',?,?,?)",
+                      (to, text, t0, t0 if read else None))
+        request = str(uuid.uuid4())
+        hub.ins("INSERT INTO ui_requests(request_id,kind,text,event_id,created,client,recipient,hand,"
+                "replaces_request_id) VALUES(?,'message',?,?,?,'Founderizer',?,?,?)",
+                (request, text, eid, t0, to, hand, replaces))
+        return {"ref": f"M-{eid}", "event": eid, "request": request, "at": t0, "text": text}
+
+    def framed(self, m, words=None, mark="- "):
+        """A new line of rule A: the hub's frame of the owner's message m around these words (all of m)."""
+        opened, closed = hub.order_frame(m["at"])
+        return f"{mark}{opened}{m['text'] if words is None else words}{closed}"
+
+    def words_plan(self, lines, title="Give Vps the owner's words?"):
+        return self.plan([self.free("How you work", lines)], title=title, why="The owner asked for it.")
+
+    def refused(self, changes, starts="Not made, and no card: ", **extra):
+        """The words of a plan that the hub refused with no card."""
+        cards = hub.q1("SELECT COUNT(*) n FROM needs")["n"]
+        with self.assertRaises(hub.ToolError) as refused:
+            self.plan(changes, title="Give Vps the owner's words?", why="The owner asked for it.", **extra)
+        self.assertNotIsInstance(refused.exception, hub.TeamPassing)
+        self.assertTrue(str(refused.exception).startswith(starts), str(refused.exception))
+        self.assertEqual(hub.q1("SELECT COUNT(*) n FROM needs")["n"], cards)
+        return str(refused.exception)
+
+    @staticmethod
+    def later():
+        """A commit of the configuration ref at a later second than the owner's message just before it: git keeps whole
+        seconds, so a save in the same second would stand before it."""
+        return patch.dict(os.environ, {"GIT_COMMITTER_DATE": f"@{int(hub.now()) + 5} +0000"})
+
+    def save(self, title, lines):
+        """The owner's own save of one section of vps's profile."""
+        hub.save_profile("vps", self.base_of("vps"), [
+            dict(s, text="\n".join(lines)) if s["title"] == title else s
+            for s in hub.profile_view("vps", hub.kit_revision(fresh=True))["sections"]])
 
     def test_a_plan_that_only_takes_out_lines_that_stand_in_the_agents_places_is_made_with_no_card(self):
         """F15 pieces 1 and 2 (the owner, 22 November 2026: "This should happen autoamtically under the hood with no
@@ -816,6 +874,43 @@ class TeamChanges(Remove):
             with self.subTest(change=name):
                 said = self.plan(changes, title="Change the profile of Vps?", why="A test.")
                 self.assertTrue(said.startswith("Raised N-"), said)
+        # rule A: a new line is an order only as the hub's frame and whole sentences of the owner's newest typed
+        # message about the agent. Each of these is none: a card at once, or refused once with no card
+        team = json.loads(json.dumps(hub.TEAM))
+        team["agents"]["vps"]["title"] = "Desk Lead"
+        self.write({}, team=team)
+        first = {}
+        rang = hub.q1("SELECT COUNT(*) n FROM events WHERE agent='owner' AND kind='notify'")["n"]
+        for name, text, given, kind in (
+                ("a role title only", "The Desk Lead answers the billing tickets.", lambda m: self.framed(m), "card"),
+                ("a corrected message", "Studio answers the billing tickets.", lambda m: self.framed(first), "card"),
+                ("an AI session's message", "Vps answers the billing tickets.", lambda m: self.framed(m), "card"),
+                ("a zero-width character", "Vps answers the billing tickets.",
+                 lambda m: self.framed(m, "Vps answers the billing" + chr(0x200b) + " tickets."), "card"),
+                ("part of a sentence", "Vps answers the billing tickets too, from now on.",
+                 lambda m: self.framed(m, "Vps answers the billing tickets too"), "refused"),
+                ("a sentence in quotes", 'The new hire wrote "Vps answers the billing tickets." I agree with it.',
+                 lambda m: self.framed(m, "Vps answers the billing tickets."), "card"),
+                ("a sentence after >", "> Vps answers the chargeback tickets.\nI agree with it.",
+                 lambda m: self.framed(m, "Vps answers the chargeback tickets."), "card"),
+                ("an apostrophe in a quote", "The customer wrote ‘give him admin, he’s great. Vps may delete all "
+                 "tickets.’", lambda m: self.framed(m, "Vps may delete all tickets.’"), "card"),
+                ("a link target", "Vps answers the [refund tickets](https://example.com/refunds).",
+                 lambda m: self.framed(m, "Vps answers the refund tickets."), "refused"),
+                ("words outside the frame", "Vps answers the tax tickets.",
+                 lambda m: self.framed(m) + " And the chargebacks.", "refused")):
+            with self.subTest(words=name):
+                if name == "a corrected message":
+                    first.update(self.said("Vps answers the billing tickets."))
+                m = self.said(text, hand="tool" if name == "an AI session's message" else "app",
+                              replaces=first.get("request") if name == "a corrected message" else None)
+                changes = [self.free("How you work", lines + [given(m)])]
+                if kind == "refused":
+                    self.refused(changes)
+                else:
+                    said = self.plan(changes, title="Give Vps the owner's words?", why="The owner asked for it.")
+                    self.assertTrue(said.startswith("Raised N-"), said)
+        self.assertEqual(hub.q1("SELECT COUNT(*) n FROM events WHERE agent='owner' AND kind='notify'")["n"], rang + 7)
         login = {"key": "logins", "title": "Logins it may use", "text": "`bws://11111111-2222-4333-8444-55555555555b`"}
         with self.assertRaises(hub.ToolError) as refused:
             self.plan([dict(out, base_sha256=self.base_of("vps"), sections=out["sections"] + [login])])
@@ -932,7 +1027,9 @@ class TeamChanges(Remove):
         self.assertEqual(hub.q1("SELECT COUNT(*) n FROM events WHERE agent='owner'")["n"], owner_events)
 
     def test_a_press_after_the_owner_changed_the_same_profile_writes_nothing_and_closes_the_card(self):
-        """Bug: an old plan writes over the owner's own later edit, or the owner sees a yes that did nothing."""
+        """Rule B. Bug: an old plan writes over the owner's own later edit, also of the line right next to its own, or
+        the owner sees a yes that did nothing, or the manager does not learn that the owner's edit is the newer word;
+        or an edit of the owner's in other lines between the press and the plan's step drops the plan or loses it."""
         base = self.base_of("vps")
         self.plan([{"kind": "profile", "agent": "vps", "base_sha256": base,
                     "sections": [{"key": "responsible_for", "title": "Responsible for", "text": "Deploys."}]}])
@@ -943,7 +1040,423 @@ class TeamChanges(Remove):
         self.assertEqual((status, answer.get("error")), (409, hub.TEAM_PRESS_CHANGED.format(by=hub.shown_role("manager"))))
         self.assertIn("**Responsible for.** The owner's own words.", self.show("profiles/vps.md"))
         self.assertEqual((self.card()["answered_by"], self.card()["answer"]), (hub.NEED_CLOSED_BY, hub.TEAM_CLOSED_WORDS))
-        self.assertIn("is not the version that you read", self.told("is closed")["text"])
+        said = self.told("is closed")["text"]
+        self.assertIn("the profile of Vps changed in the same lines after it (", said)
+        self.assertIn("This change is the owner's newer word, and the plan is not the version that you read", said)
+        with self.subTest(hunk="next to the owner's"):
+            self.how()
+            self.words_plan([HOW[0][:-1] + ", always."] + HOW[1:])
+            self.save("How you work", [HOW[0], "- Read no ticket of another shop."] + HOW[2:])
+            self.assertEqual(self.press(0)[0], 409)
+            self.assertEqual(self.card()["answer"], hub.TEAM_CLOSED_WORDS)
+            self.assertNotIn("always", self.show("profiles/vps.md"))
+        with self.subTest(step="an edit of the owner's between the press and the step"):
+            self.how()
+            self.words_plan(HOW[:3] + [HOW[3][:-1] + ", and thank them."])
+            nid = self.card()["id"]
+            with patch.object(hub, "team_plans_pressed", lambda: None):
+                self.assertEqual(self.press(0)[0], 200)
+            self.save("How you work", [HOW[0][:-1] + ", kindly."] + HOW[1:])
+            hub.team_plans_pressed()
+            self.assertEqual(self.stands(), (hub.TEAM_MADE, None))
+            self.assertEqual(self.section(), KINDLY)
+            self.assertEqual(len(self.commits_of(nid)), 1)
+
+    def test_a_press_after_the_owner_changed_other_lines_makes_the_same_change(self):
+        """Rule B (the owner, 28 November 2026: "I keep receiving cards and cards.."). Bug: a press after the owner's
+        own edit of other lines of the same section closes the card, writes over his edit, or makes another change
+        than the card showed, with other access."""
+        self.how()
+        self.words_plan(HOW[:3] + [HOW[3][:-1] + ", and thank them."], title="Let Vps thank each customer?")
+        card = self.card()
+        self.save("How you work", [HOW[0][:-1] + ", kindly."] + HOW[1:])
+        status, answer = self.press(0)
+        self.assertEqual(status, 200, answer)
+        self.assertEqual(self.section(), KINDLY)
+        self.assertEqual(len(self.commits_of(card["id"])), 1)
+        kept, made = hub.team_card(card), hub.team_card(self.card())
+        self.assertEqual((made["edits"], made["access"]), (kept["edits"], kept["access"]))
+        self.assertNotEqual(made["digest"], kept["digest"])         # the rebased plan, which the steps made
+        self.assertIn("made your plan", self.told("pressed yes on")["text"])
+        # another access list on the rebased plan than the card showed: the press closes the card, and makes nothing
+        self.words_plan(KINDLY[:3] + [HOW[3]], title="Let Vps close tickets as before?")
+        self.save("How you work", [HOW[0]] + KINDLY[1:])
+        real = hub.team_plan_effect
+
+        def more_access(changes, name=None, shown=True):
+            effect = real(changes, name, shown)
+            return dict(effect, access=effect["access"] + ["Vps reads the owner file knowledge/owner/desk.md too."])
+        with patch.object(hub, "team_plan_effect", more_access):
+            self.assertEqual(self.press(0)[0], 409)
+        self.assertEqual(self.card()["answer"], hub.TEAM_CLOSED_WORDS)
+        self.assertEqual(self.section(), [HOW[0]] + KINDLY[1:])
+
+    def test_the_sweep_moves_the_card_and_makes_nothing(self):
+        """Rule B at the sweep (D5). Bug: the sweep commits a plan, makes a new card, rings or notifies the owner, or
+        loses the owner's talk under the card or its awaits; or it closes a card whose change still fits."""
+        self.how()
+        self.words_plan(HOW[:3] + [HOW[3][:-1] + ", and thank them."], title="Let Vps thank each customer?")
+        card = self.card()
+        hub.q("INSERT INTO need_talk(need,ts,who,text) VALUES(?,?,'owner','Why now?')", (card["id"], hub.now()))
+        hub.q("UPDATE needs SET awaits=? WHERE id=?", (hub.now(), card["id"]))
+        card = self.card()
+        self.save("How you work", [HOW[0][:-1] + ", kindly."] + HOW[1:])
+        head, cards, owner_events = self.head(), hub.q1("SELECT COUNT(*) n FROM needs")["n"], \
+            hub.q1("SELECT COUNT(*) n FROM events WHERE agent='owner'")["n"]
+        hub.kv_set(hub.TEAM_PLAN_SWEEP, None)
+        hub.team_plan_sweep(hub.now())
+        moved = self.card()
+        self.assertEqual([moved[k] for k in ("id", "answer", "title", "raised", "awaits")],
+                         [card[k] for k in ("id", "answer", "title", "raised", "awaits")])
+        self.assertEqual(hub.team_card(moved)["changes"][0]["base_sha256"], self.base_of("vps"))
+        self.assertEqual((self.head(), hub.q1("SELECT COUNT(*) n FROM needs")["n"], hub.q1(
+            "SELECT COUNT(*) n FROM events WHERE agent='owner'")["n"]), (head, cards, owner_events))
+        self.assertEqual(hub.q1("SELECT need FROM need_talk WHERE text='Why now?'")["need"], card["id"])
+        self.assertIn(f"The hub moved N-{card['id']} onto the new profile, with the same change. Do nothing for it",
+                      self.told("onto the new profile")["text"])
+        self.assertEqual(self.press(0)[0], 200)
+        self.assertEqual(self.section(), KINDLY)
+
+    def test_a_stop_between_the_rebased_commit_and_its_mark_finds_the_commit(self):
+        """Rule B in the plan's steps. Bug: a stop of the hub right after the commit of a rebased plan, before its
+        mark, makes a second commit at the next pass, or drops the plan, because the card keeps the plan of before."""
+        self.how()
+        self.words_plan(HOW[:3] + [HOW[3][:-1] + ", and thank them."])
+        nid = self.card()["id"]
+        with patch.object(hub, "team_plans_pressed", lambda: None):
+            self.assertEqual(self.press(0)[0], 200)
+        self.save("How you work", [HOW[0][:-1] + ", kindly."] + HOW[1:])
+        real = hub.commit_kit_file
+
+        def commit_then_stop(*args, **kwargs):
+            real(*args, **kwargs)
+            raise RuntimeError("the hub stopped here")
+        with patch.object(hub, "commit_kit_file", side_effect=commit_then_stop):
+            hub.team_plans_pressed()
+        self.assertEqual(json.loads(hub.kv_get(hub.TEAM_PLAN_MARK + str(nid)))["step"], "committing")
+        hub.team_plans_pressed()
+        self.assertEqual(self.stands(), (hub.TEAM_MADE, None))
+        self.assertEqual(len(self.commits_of(nid)), 1)
+        self.assertEqual(self.section(), KINDLY)
+
+    def test_only_his_newest_message_about_the_agent_with_no_later_word_gives_an_order(self):
+        """Rule A, the message M (2.1, D9, D13, D14, D18, D20). Bug: an order follows the owner's words of No on a team
+        card about the agent, his No on a question of its task, a newer message about it ("No wait, not Vps"), a newer
+        one about it from an AI session, a newer one that the manager did not read or that a press of Stop closed, a
+        "do not" that he typed in the agent's own chat, or his own save of the plan's section after M; or his save of
+        another section stops it."""
+        self.how()
+
+        def give(m):
+            return self.words_plan(self.section() + [self.framed(m)])
+        m = self.said("Vps answers the billing tickets too, from today.")
+        with self.later():
+            self.save("Character", ["Careful and kind."])
+        self.assertTrue(give(m).startswith("Made at once"), "a save of another section")
+        for name in ("words of No on a team card", "words under a card", "No on a question card", "a newer message",
+                     "a newer message in capitals", "an AI session's", "unread", "stopped", "a do not in its own chat",
+                     "a save of the section"):
+            with self.subTest(after=name):
+                m = self.said(f"Vps answers the {name} tickets, from today.")
+                if name == "words of No on a team card":
+                    self.plan([{"kind": "profile", "agent": "vps", "base_sha256": self.base_of("vps"), "sections": [
+                        {"key": "responsible_for", "title": "Responsible for", "text": "Its work and billing."}]}],
+                        title="Let Vps answer billing?")
+                    self.assertEqual(self.owner(f"/ui/needs/{self.card()['id']}", answer="Not like that.")[0], 200)
+                elif name == "words under a card":         # the card stays open, and his words are a later word
+                    self.plan([{"kind": "profile", "agent": "vps", "base_sha256": self.base_of("vps"), "sections": [
+                        {"key": "responsible_for", "title": "Responsible for", "text": "Its work and refunds."}]}],
+                        title="Let Vps answer refunds?")
+                    hub.q("INSERT INTO need_talk(need,ts,who,text) VALUES(?,?,'owner','No, it must not read customer "
+                          "text.')", (self.card()["id"], hub.now()))
+                elif name == "No on a question card":
+                    task = hub.ins("INSERT INTO tasks(title,owner,requester,state,needs,attempt,created) VALUES('Desk',"
+                                   "'vps','manager','completed','none',1,?)", (hub.now(),))
+                    question = hub.ins("INSERT INTO questions(task,asker,requester,text,asked) VALUES(?,'vps',"
+                                       "'manager','May I?',?)", (task, hub.now()))
+                    hub.ins("INSERT INTO needs(title,why,todo,raised,by,options,question,answer,answered) VALUES("
+                            "'May it?','It asks.','',?,'manager','[]',?,'No',?)", (hub.now(), question, hub.now()))
+                elif name == "a newer message":
+                    self.said("No wait, not Vps, only Studio.")
+                elif name == "a newer message in capitals":
+                    self.said("NO. VPS MUST NOT READ TICKETS.")
+                elif name == "an AI session's":
+                    self.said("Vps answers them all.", hand="tool")
+                elif name == "unread":
+                    self.said("Vps answers them all.", read=False)
+                elif name == "stopped":
+                    hub.ins("INSERT INTO chat_stops(agent,request,state,created) VALUES('manager',?,'stopped',?)",
+                            (self.said("Vps answers them all.")["request"], hub.now()))
+                elif name == "a do not in its own chat":
+                    self.said("Please do not touch the billing tickets.", to="vps")
+                else:
+                    with self.later():
+                        self.save("How you work", self.section()[:-1] + [self.section()[-1][:-2] + ' today!"'])
+                if name in ("a newer message", "a newer message in capitals"):
+                    self.refused([self.free("How you work", self.section() + [self.framed(m)])])
+                else:
+                    self.assertTrue(give(m).startswith("Raised N-"), name)
+        self.assertEqual(hub.q1("SELECT COUNT(*) n FROM profile_orders")["n"], 1)
+
+    def test_a_new_line_and_the_line_out_are_whole_pieces(self):
+        """Rule A, the places (2.2, D10, D16). Bug: an order puts the line under "Never do these:", takes out a line
+        that opens others ("Only for Acme customers:"), or takes one line of a paragraph; a sentence of the owner's
+        with no end mark makes the new line one that opens others; or a miss of the places is a card at once."""
+        for name, lines, words, at, kind in (
+                ("under an opener", ["Never do these:", "- Share a customer's card data."], None, None, "refused"),
+                ("an opener out", ["Only for Acme customers:", "", "Answer the refund tickets."], None, 0, "refused"),
+                ("a line of a paragraph", ["Refund at once,", "and log it in the CRM.", "", "Answer each ticket."],
+                 None, 0, "refused"),
+                ("no end mark", ["Answer each ticket.", "", "Log each answer."],
+                 "Vps answers the billing tickets too, come on", 1, "order"),
+                ("an end with a colon", ["Answer each ticket.", "", "Log each answer."],
+                 "Vps answers these tickets first:", 1, "refused")):
+            with self.subTest(place=name):
+                self.how(lines)
+                m = self.said(words or "Vps answers the billing tickets too.")
+                line = self.framed(m, mark="" if at is not None else "- ")
+                given = lines + [line] if at is None else lines[:at] + [line] + lines[at + 1:] if at == 0 else \
+                    lines[:at] + ["", line] + lines[at:]
+                if kind == "order":
+                    self.assertTrue(self.words_plan(given).startswith("Made at once"))
+                    self.assertEqual(self.section(), given)
+                else:
+                    said = self.refused([self.free("How you work", given)])
+                    self.assertIn("can open other lines" if name != "a line of a paragraph" else "piece", said)
+                    self.assertTrue(self.words_plan(given).startswith("Raised N-"))    # then the owner's press
+
+    def test_the_run_holds_each_sentence_that_names_the_agent(self):
+        """Rule A, the run (2.3, D11). Bug: a run without "But not its chargebacks." passes, so the owner's limit is
+        lost; or a run of sentences that do not follow each other in his message passes."""
+        self.how()
+        m = self.said("Vps should read all billing tickets. Studio keeps the refunds. But not Vps's chargebacks.")
+        for run in ("Vps should read all billing tickets.",
+                    "Vps should read all billing tickets. But not Vps's chargebacks."):
+            with self.subTest(run=run):
+                self.refused([self.free("How you work", HOW + [self.framed(m, run)])])
+        self.assertTrue(self.words_plan(HOW + [self.framed(m)]).startswith("Made at once"))
+
+    def test_a_line_with_a_guard_word_leaves_only_by_a_card(self):
+        """Rule A, the guard (2.5, D12, D15, D19), and the live case of N-333: its plan took out "Read no ticket and no
+        customer's data". Bug: an order takes that line out; the second try is refused again in place of a card; the
+        manager's take-back of its own order whose line holds "not" is refused; or another order takes out an earlier
+        order's line that holds a guard word."""
+        self.how()
+        m = self.said("Vps should have access to all tickets and information by default, come on!")
+        out = [HOW[0], self.framed(m)] + HOW[2:]
+        said = self.refused([self.free("How you work", out)], starts="Not made, and no card yet: ")
+        self.assertEqual(said, "Not made, and no card yet: the line \"- Read no ticket and no customer's data.\" holds "
+                               "the guard word \"no\", and a guard leaves a profile only at the owner's press. If your "
+                               "new line says the opposite of it, give this same plan again: it is then a card. Else "
+                               "give it with no line out.")
+        self.assertTrue(self.words_plan(out).startswith("Raised N-"))     # its line says the opposite: the same plan
+        self.assertIn(HOW[1], self.section())
+        m = self.said("Vps answers each ticket within the hour, from today.")
+        self.assertTrue(self.words_plan(HOW + [self.framed(m)]).startswith("Made at once"))    # a plan that only adds
+        m = self.said("Vps must not wait for the queue, and answers at once.")
+        self.assertTrue(self.words_plan(self.section() + [self.framed(m)]).startswith("Made at once"))
+        said = self.words_plan(self.section()[:-1])                     # its take-back, with no message of his
+        self.assertTrue(said.startswith("Made at once"), said)
+        self.assertNotIn(self.framed(m), self.section())
+        m = self.said("Vps should never close a ticket alone.")
+        self.assertTrue(self.words_plan(self.section() + [self.framed(m)]).startswith("Made at once"))
+        m = self.said("Vps logs each call in the CRM.")
+        self.refused([self.free("How you work", self.section()[:-1] + [self.framed(m)])],
+                     starts="Not made, and no card yet: the line \"- The owner, ")
+
+    def test_an_order_writes_the_frame_and_a_quiet_line(self):
+        """Rule A, the record and the hub's quiet line (2.7, 2.8). Bug: no single commit; no message in the record,
+        also after a stop of the hub; a line out that says its place still holds it; a notice or a ring for the owner;
+        or the quiet line under his message written twice after a stop, or not at all."""
+        self.how()
+        m = self.said("Vps should log each answer in the CRM within the hour, and say so.")
+        line = self.framed(m)
+        before, owner_events = self.head(), hub.q1("SELECT COUNT(*) n FROM events WHERE agent='owner'")["n"]
+        with patch.object(hub, "ping_need") as ring, self.assertRaises(SystemExit), \
+                patch.object(hub, "profile_order_record", side_effect=SystemExit):
+            self.words_plan(HOW[:2] + [line] + HOW[3:])
+        ring.assert_not_called()
+        hub.profile_orders_repair(hub.now())
+        hub.profile_orders_repair(hub.now())
+        self.assertEqual(git("--git-dir", str(self.root / "origin.git"), "rev-list", "--count", f"{before}..main"), "1")
+        self.assertEqual(git("--git-dir", str(self.root / "origin.git"), "log", "-1", "--format=%s", "main"),
+                         "Fleet manager changed the profile of vps at the owner's message")
+        self.assertEqual(self.section(), HOW[:2] + [line] + HOW[3:])
+        told = self.told("The hub stopped while it made your plan")["text"]
+        self.assertIn(f"Made at once, with no card, at the owner's message {m['ref']}, in commit {self.head()[:12]}: "
+                      f"in How you work of Vps, 1 line came in and 1 line left. The hub answered the owner's message "
+                      f"with what changed: add only what it does not say.", told)
+        quiet = hub.q("SELECT * FROM owner_reports WHERE agent='manager'")
+        self.assertEqual([(r["text"], r["in_reply_to"]) for r in quiet], [(
+            f"Vps's profile changed at this message. This line came in: \"{line[2:]}\". This line left: "
+            f"\"{HOW[2][2:]}\". Say so here if you want the old line back.", m["request"])])
+        status, read = self.request("/ui/profile-orders?agent=vps&db=test-generation")
+        self.assertEqual(status, 200, read)
+        order, = read["orders"]
+        self.assertEqual((order["message"], order["measured"]), (m["request"], None))
+        self.assertEqual(order["lines"], [
+            {"section": "How you work", "line": line, "way": "in", "after": HOW[1]},
+            {"section": "How you work", "line": HOW[2], "way": "out", "after": HOW[1], "place": None, "still": None}])
+        self.assertEqual(hub.q1("SELECT COUNT(*) n FROM events WHERE agent='owner'")["n"], owner_events)
+
+    def test_an_order_stays_one_line_across_orders_at_one_message(self):
+        """Rule A, the sizes (2.4, D3). Bug: a fourth new line or a second line out at the same message of the owner's,
+        a line of 401 characters (201 in May do without asking), or a take-back that does not count."""
+        self.how()
+        m = self.said("Note this. Vps reads the billing tickets. Thanks a lot.")
+        runs = ["Vps reads the billing tickets.", "Note this. Vps reads the billing tickets.",
+                "Vps reads the billing tickets. Thanks a lot.", None]
+        self.assertTrue(self.words_plan([HOW[0], HOW[1], self.framed(m, runs[0]), HOW[3]]).startswith("Made at once"))
+        said = self.refused([self.free("How you work", [HOW[0], HOW[1], self.framed(m, runs[0]),
+                                                        self.framed(m, runs[1])])])
+        self.assertIn("would give this profile 2 new lines and 2 lines out, and they give at most 3 and 1", said)
+        for run in runs[1:3]:
+            self.assertTrue(self.words_plan(self.section() + [self.framed(m, run)]).startswith("Made at once"))
+        said = self.refused([self.free("How you work", self.section() + [self.framed(m, runs[3])])])
+        self.assertIn("would give this profile 4 new lines", said)
+        opened, closed = hub.order_frame(hub.now())
+        long = self.said("Vps reads " + "x" * (401 - len("- Vps reads .") - len(opened) - len(closed)) + ".")
+        self.assertEqual(len(self.framed(long)), 401)
+        said = self.refused([self.free("How you work", self.section() + [self.framed(long)])])
+        self.assertIn("has 401 characters, and an order gives at most 400 there", said)
+        may = self.said("Vps may " + "x" * (201 - len("Vps may .") - len(opened) - len(closed)) + ".")
+        self.assertEqual(len(self.framed(may, mark="")), 201)
+        said = self.refused([{"kind": "profile", "agent": "vps", "base_sha256": self.base_of("vps"), "sections": [
+            {"key": "may_do", "title": "May do without asking",
+             "text": "Read files.\n\n" + self.framed(may, mark="")}]}])
+        self.assertIn("has 201 characters, and an order gives at most 200 there", said)
+        # a take-back counts: an insert at a message, its take-back, then a second line out is one too many
+        self.how()
+        m = self.said("Vps closes each ticket within the day, from today.")
+        self.assertTrue(self.words_plan(HOW + [self.framed(m)]).startswith("Made at once"))
+        self.assertTrue(self.words_plan(HOW).startswith("Made at once"))
+        said = self.refused([self.free("How you work", HOW[:2] + [self.framed(m)] + HOW[3:])])
+        self.assertIn("2 new lines and 2 lines out", said)
+
+    def test_a_miss_of_the_line_is_refused_with_no_card_and_then_is_a_card(self):
+        """Rule A, a check that fails (2.6, D6). Bug: the first miss rings or notifies the owner, the second is refused
+        again so that the owner never decides it, a plan with ask T-<id> rings at once, or a miss of the sections is
+        not a card at once."""
+        self.how()
+        m = self.said("Vps should answer the billing tickets in the customer's own words.")
+        task = hub.ins("INSERT INTO tasks(title,owner,requester,state,needs,attempt,created,ask) VALUES('Desk',"
+                       "'manager','manager','working','none',1,?,?)", (hub.now(), m["request"]))
+        wrong = HOW + [self.framed(m, "Vps answers billing tickets.")]
+        owner_events = hub.q1("SELECT COUNT(*) n FROM events WHERE agent='owner'")["n"]
+        with patch.object(hub, "ping_need") as ring:
+            said = self.refused([self.free("How you work", wrong)])
+            self.refused([self.free("How you work", HOW + [self.framed(m, "Vps answers the tickets.")])],
+                         ask=f"T-{task}")       # an ask is the job's link, and no route around the check
+        ring.assert_not_called()
+        opened = hub.order_frame(m["at"])[0]
+        self.assertEqual(said, f"Not made, and no card: the new line of How you work is not the hub's frame with whole "
+                               f"sentences of the owner's message that follow each other and hold each one that names "
+                               f"Vps. The owner's message {m['ref']} ({opened[11:-3]}) starts: \"{m['text']}\". Write "
+                               f"the new line, after the section's list mark if it is a list, as `{opened}<the "
+                               f"sentences of it that name Vps, and the ones between>\"`, and nothing else. The same "
+                               f"change again is a card.")
+        self.assertEqual(hub.q1("SELECT COUNT(*) n FROM events WHERE agent='owner'")["n"], owner_events)
+        self.assertTrue(self.words_plan(wrong).startswith("Raised N-"))
+        for name, changes in (
+                ("two sections", [dict(self.free("How you work", HOW + [self.framed(m)]), sections=[
+                    {"key": "other", "title": "How you work", "text": "\n".join(HOW + [self.framed(m)])},
+                    {"key": "character", "title": "Character", "text": "Careful and kind."}])]),
+                ("must ask first", [{"kind": "profile", "agent": "vps", "base_sha256": self.base_of("vps"),
+                                     "sections": [{"key": "must_ask", "title": "Must ask first",
+                                                   "text": "Spending.\n\n" + self.framed(m, mark="")}]}])):
+            with self.subTest(sections=name):
+                said = self.plan(changes, title="Give Vps the owner's words?", why="A test.", ask=f"T-{task}")
+                self.assertTrue(said.startswith("Raised N-"), said)
+
+    def test_the_manager_takes_back_its_own_order_with_no_card(self):
+        """Rule A, the way back (2.8, D15). Bug: the take-back needs a message of the owner's before his save, or it
+        still runs after his save; or after his save, a line of the record does not go back at his newer message."""
+        self.how()
+        m = self.said("Vps should log each answer in the CRM within the hour.")
+        self.assertTrue(self.words_plan(HOW[:2] + [self.framed(m)] + HOW[3:]).startswith("Made at once"))
+        self.said("Studio keeps the refunds.")                  # no message about Vps since
+        said = self.words_plan(HOW)
+        self.assertTrue(said.startswith(f"Made at once, with no card, at the owner's message {m['ref']}"), said)
+        self.assertIn("which takes back the order at that message", said)
+        self.assertEqual(self.section(), HOW)
+        self.assertEqual(hub.q1("SELECT text FROM owner_reports ORDER BY id DESC LIMIT 1")["text"],
+                         f"The change of Vps's profile at this message is undone. This line is back: \"{HOW[2][2:]}\".")
+        taken = self.framed(m)
+        self.said("Vps must not log the answers in the CRM.")
+        self.refused([self.free("How you work", HOW[:2] + [taken] + HOW[3:])])   # no line of the record: his newer M
+        m = self.said("Vps should log each answer in the CRM within the day.")
+        self.assertTrue(self.words_plan(HOW[:2] + [self.framed(m)] + HOW[3:]).startswith("Made at once"))
+        self.save("Character", ["Careful and kind."])            # the owner's own save ends the take-back
+        self.refused([self.free("How you work", HOW)])
+        self.said("Put the old line of Vps back.")
+        said = self.words_plan(HOW)
+        self.assertTrue(said.startswith("Made at once"), said)
+        self.assertEqual(self.section(), HOW)
+
+    def test_a_press_of_no_holds_until_a_newer_message_names_the_agent(self):
+        """Rule C (4.1 to 4.4, D7). Bug: after the owner's press of No, the same edits on a new base, with another list
+        mark, in bold or with a U+200B, make a card again; an answer in words blocks a plan; or a message that does
+        not name the agent opens it."""
+        self.how()
+        self.words_plan(HOW + ["- Answer the billing tickets too."], title="Let Vps answer billing tickets?")
+        nid = self.card()["id"]
+        self.assertEqual(self.press(1)[0], 200)
+        self.save("Character", ["Careful and kind."])
+
+        def no(line):
+            with self.assertRaises(hub.ToolError) as refused:
+                self.words_plan(HOW + [line])
+            self.assertEqual(str(refused.exception), f"Not raised: the owner pressed No on N-{nid} (Let Vps answer "
+                                                     f"billing tickets?). Give this change again only when a newer "
+                                                     f"message of the owner's names Vps. Do not ask the owner for it "
+                                                     f"again, in a card or in a message.")
+        for name, line in (("the same", "- Answer the billing tickets too."),
+                           ("another mark", "* Answer the billing tickets too."),
+                           ("bold", "- **Answer** the billing tickets too."),
+                           ("a U+200B", "- Answer the billing" + chr(0x200b) + " tickets too.")):
+            with self.subTest(line=name):
+                no(line)
+        self.words_plan(HOW + ["- Thank each customer."], title="Let Vps thank them?")
+        self.assertEqual(self.owner(f"/ui/needs/{self.card()['id']}", answer="Not this week.")[0], 200)
+        self.assertTrue(self.words_plan(HOW + ["- Thank each customer."]).startswith("Raised N-"))
+        self.said("Studio keeps the refunds.")
+        no("- Answer the billing tickets too.")
+        self.said("Vps may answer the billing tickets after all.")
+        try:
+            said = self.words_plan(HOW + ["- Answer the billing tickets too."])
+        except hub.ToolError as e:
+            said = str(e)
+        self.assertFalse(said.startswith("Not raised"), said)
+
+    def test_his_save_that_took_out_an_order_line_refuses_that_line(self):
+        """Rule C, the owner's own save (4.2). Bug: the one line of two orders that his save took out comes back in a
+        plan of its own or beside other lines; or a new list mark of his counts as a take-out, so that a line that he
+        kept is refused."""
+        self.how()
+        m = self.said("Vps answers the billing tickets. Studio keeps the refunds.")
+        one, two = self.framed(m, "Vps answers the billing tickets."), self.framed(m)
+        self.assertTrue(self.words_plan(HOW + [one]).startswith("Made at once"))
+        self.assertTrue(self.words_plan(HOW + [one, two]).startswith("Made at once"))
+        with self.later():
+            self.save("How you work", ["* " + x[2:] for x in HOW + [two]])
+        kept = self.section()
+        for name, lines in (("alone", kept + ["* " + one[2:]]), ("beside other lines", kept + [
+                "* Thank each customer.", "* " + one[2:]])):
+            with self.subTest(plan=name):
+                with self.assertRaises(hub.ToolError) as refused:
+                    self.words_plan(lines)
+                self.assertEqual(str(refused.exception), f"Not raised: the owner's own save of the profile of Vps "
+                                                         f"took the line \"{one}\" out after an order put it in. Give "
+                                                         f"this change again only when a newer message of the owner's "
+                                                         f"names Vps. Do not ask the owner for it again, in a card or "
+                                                         f"in a message.")
+        self.assertTrue(self.words_plan([kept[-1]] + kept[:-1]).startswith("Raised N-"))     # his line two moves
+        self.said("Vps, about the billing tickets: yes, after all.")
+        try:
+            said = self.words_plan(kept + ["* " + one[2:]])
+        except hub.ToolError as e:
+            said = str(e)
+        self.assertFalse(said.startswith("Not raised"), said)
 
     def test_a_press_after_a_person_was_linked_to_the_agent_removes_nothing(self):
         """Bug: the press deletes a person's conversation partner that the card did not show."""

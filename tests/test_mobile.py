@@ -12,6 +12,7 @@ import hashlib
 import inspect
 import json
 import re
+import sys
 import threading
 import time
 import unittest
@@ -792,6 +793,51 @@ class Devices(test_ui_api.OwnerAPI):
     def test_a_code_for_an_unknown_device_is_refused(self):
         status, body = self.code("ipad")
         self.assertEqual((status, body["error"]), (404, "no such owner device"))
+
+    # ---- an owner's device code never has the form of a Teams member's join code (the join wire v16, limit 11)
+    def test_an_owners_device_code_with_a_members_form_is_drawn_again(self):
+        """An app reads a code by its form: 8 of the 20 letters of a Teams member's code, with a right check letter,
+        go to the mailbox's find, and not to the owner's enrollment. The codes are those of the vectors' group join2
+        (app/vectors/agent-sharing-vectors.json). Bugs: Core's copy of the rule misses a code that the member form
+        takes, so the hub gives a code that an app sends to find; or it takes a code that the form refuses (a wrong
+        check letter, a swap, a vowel, a Y, a digit, 7 or 9 letters), so the hub draws again for nothing."""
+        for raw in ("KTPDQXMJ", "MHRVDJZX", "BBBBBBBB", "ZZZZZZZZ", "GSNVHCTK", "HCTKGSNV", "HGRQJPKD", "FLBDZFFS",
+                    "HVWJCTTH"):
+            self.assertTrue(hub.member_form(raw), raw)
+        for raw in ("KTPDQXMR", "TKPDQXMJ", "KTPDQNMJ", "KTPAQXMJ", "KTPDQXMY", "KTPDQXM1", "KTPDQXM", "KTPDQXMJB",
+                    "QXMJKTPD"):
+            self.assertFalse(hub.member_form(raw), raw)
+        draws = self.symbol_source("KTPDQXMJ" "MHRVDJZX" "KTPDQXMR")   # two member codes, then a code that is not
+        self.assertEqual(hub.owner_device_raw(draws), "KTPDQXMR")
+
+    def symbol_source(self, symbols):
+        """A source of symbols for hub.owner_device_raw: the symbols of `symbols`, in order. It fails the test when the
+        hub draws from another alphabet than LINK_ALPHABET (an owner's device code from MEMBER_LETTERS is always a
+        code of 8 member letters)."""
+        symbols = iter(symbols)
+
+        def choice(alphabet):
+            self.assertEqual(alphabet, hub.LINK_ALPHABET)
+            return next(symbols)
+        return choice
+
+    def test_both_routes_draw_an_owners_device_code_again_on_a_hub_with_no_teams_part(self):
+        """Core cannot call a Teams file, and the redraw must hold on a fleet with no Teams: no part is loaded, and an
+        import of teams_links fails. Bugs: the redraw stands behind the Teams part (teams_part, an import of
+        teams_links), so such a fleet gives an owner's device code of a member's form; or one of the two routes
+        draws its code with no redraw; or the hub keeps the SHA-256 of a code that it did not give."""
+        real = hub.owner_device_raw
+        with patch.dict(hub.TEAMS_CODE, clear=True), patch.dict(hub.TEAMS_PARTS, clear=True), \
+                patch.dict(sys.modules, {"teams_links": None}):
+            for device, make in (("iphone", lambda: hub.new_device_code("iphone")),
+                                 (hub.NEW_DEVICE, hub.new_phone_code)):
+                with self.subTest(device=device):
+                    draws = self.symbol_source("KTPDQXMJ" "MHRVDJZX" "KTPDQXMR")
+                    with patch.object(hub, "owner_device_raw", lambda: real(draws)):
+                        made = make()
+                    self.assertEqual(made["code"], "KTPD-QXMR")
+                    row = hub.q1("SELECT sha256 FROM owner_device_codes WHERE device=? AND used IS NULL", (device,))
+                    self.assertEqual(row["sha256"], hashlib.sha256(b"KTPDQXMR").hexdigest())
 
     # ---- a phone added with a code alone (device_by_code: Add device shows the QR at once)
     def new_code(self, source=MAC, token=None):

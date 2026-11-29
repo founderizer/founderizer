@@ -33,7 +33,7 @@ def setUpModule():
 def load_tests(loader, _tests, _pattern):
     """Only the tests of this file: the fixture that it borrows from test_ui_api.py carries its own."""
     suite = unittest.TestSuite()
-    for cls in (SessionPerson, BirthLabel, Feedback, P22, R3, R6, P10, P13, P14, P21, P23, HistoryApart):
+    for cls in (SessionPerson, BirthLabel, Feedback, P22, R3, R6, P10, P13, P14, P21, P23, P9, HistoryApart):
         suite.addTests(cls(name) for name in cls.__dict__ if name.startswith("test_"))
     return suite
 
@@ -967,6 +967,209 @@ class P23(Apart):
         self.apart(False)
         self.assertIn("Opened T-", self.ok("open_work", here, title="Look again at the order", details="Check it.",
                                            follows=hub.tref(luis_task)))
+
+
+class P9(Apart):
+    """P9 (b5-privacy.md R4, with the area's decisions on piece 2's readers): a person's session reads the company's
+    lessons and its own, and its own notes only, and writes its own only; no other session reads a person's lesson.
+    Each writer gives studio a lesson and notes with a word of its own: the agent's own work, a task that the owner
+    chat opened, Ana's window and Luis's window, and a lesson from before the labels."""
+
+    WORD = {"own": "zebrawide", "owner": "kiwiowner", "ana": "mangoana", "luis": "pearluis", "old": "plumold"}
+
+    def lesson(self, context, word, **more):
+        """A lesson of `word` from the session of `context`: its row."""
+        self.ok("remember", context, request_id=str(uuid.uuid4()), about=word,
+                text=f"The invoices of {word}: they go out on Monday, as the last orders showed.",
+                prevents="Sending the invoices late.", **more)
+        return hub.q1("SELECT * FROM memories ORDER BY id DESC LIMIT 1")
+
+    def notes(self, context, text):
+        return self.ok("write_notes", context, request_id=str(uuid.uuid4()), text=text, why="What the work showed.")
+
+    def owner_work(self):
+        """A task that studio's owner chat opened with start_task, working, and the context of its session."""
+        code, sent = self.request("/ui/messages", self.command(recipient="studio", text="Count the invoices of May."))
+        self.assertEqual(code, 200, sent)
+        self.ok("read_messages", CHAT)
+        self.ok("start_task", CHAT, in_reply_to=sent["request_id"], title="Count the May invoices",
+                done_when="The owner has the count.")
+        tid = hub.task_of_message("studio", sent["request_id"])
+        hub.q("UPDATE tasks SET state='working', started=? WHERE id=?", (hub.now(), tid))
+        return tid, self.task_context(tid)
+
+    def task_context(self, tid):
+        return ("test-generation", hub.tref(tid), "1")
+
+    def old_lesson(self, word="plumold"):
+        """A lesson as a release before the labels left it: no label."""
+        mid = hub.ins("INSERT INTO memories(agent,about,text,prevents,created,request_id) VALUES('studio',?,?,"
+                      "'Sending the invoices late.',?,'old-1')",
+                      (word, f"The invoices of {word}: they go out on Monday, as the last orders showed.", hub.now()))
+        with hub.LOCK, hub.transaction():
+            hub.memory_indexed(mid)
+        return mid
+
+    def written(self):
+        """Each writer's lesson and notes, in the order in which each session read the notes before it wrote them:
+        {writer: lesson row}, and the windows of Ana and Luis (conversation id, context)."""
+        _, own = self.normal_task()
+        rows = {"own": self.lesson(own, self.WORD["own"])}
+        self.notes(own, "notezebra: read the shop's totals first.")
+        _, owner = self.owner_work()            # its start read the notes of the agent's own work
+        rows["owner"] = self.lesson(owner, self.WORD["owner"], new=True)
+        self.notes(owner, "notezebra: read the shop's totals first.\nnotekiwi: round to whole euros.")
+        ana, luis = self.window(ANA_WA, "My invoice is late."), self.window(LUIS_WA, "Count the invoices of May.")
+        rows["ana"] = self.lesson(ana[1], self.WORD["ana"])
+        self.notes(ana[1], "notemango: Ana reads in Spanish.")
+        rows["luis"] = self.lesson(luis[1], self.WORD["luis"])      # close to Ana's: it shows none of her words
+        self.notes(luis[1], "notepear: Luis reads on his phone.")
+        rows["old"] = hub.q1("SELECT * FROM memories WHERE id=?", (self.old_lesson(),))
+        return rows, ana[:2], luis[:2]
+
+    def test_a_persons_session_reads_the_companys_lessons_and_its_own_and_only_its_own_notes(self):
+        """Luis's start (his work's and his window's brief), recall, its search and see_notes give his own lesson and
+        notes and the company's lessons, and nothing of Ana's, of the owner's work or from before the labels, and no
+        notes but his own, which no version of the agent's notes carries into his sessions. The bug: a memory read
+        with no label gives Luis what Ana or the owner told the agent (P9: "a lesson of the owner's chat too"), or
+        the agent's own work's notes, built on the owner's version, give him the owner's lines."""
+        rows, _, (lcid, here) = self.written()
+        self.assertEqual({k: r["label"] for k, r in rows.items()},
+                         {"own": hub.LABEL_OWN, "owner": hub.LABEL_OWNER, "ana": self.ana, "luis": self.luis,
+                          "old": None})
+        mine = ("zebrawide", "pearluis", "notepear")
+        others = ("kiwiowner", "mangoana", "plumold", "notekiwi", "notemango", "notezebra")
+        work, _ = self.opened_work(lcid, title="Count the invoices of May")
+        brief = hub.start_text("studio", self.conversation_task(lcid)["id"])
+        self.assertIn(hub.MEMORY_BLOCK_HEAD.strip() + " 2 lessons", brief)
+        for text in (hub.start_text("studio", work), brief, self.ok("recall", here),
+                     self.ok("recall", here, search="invoices"), self.ok("see_notes", here)):
+            for word in others:
+                self.assertNotIn(word, text)
+        start = hub.start_text("studio", work)
+        for word in mine:
+            self.assertIn(word, start)
+        self.assertEqual(self.refused("recall", here, memory=hub.mref(rows["ana"]["id"])),
+                         f"There is no memory {hub.mref(rows['ana']['id'])}.")
+
+    def test_a_persons_lesson_steers_no_session_of_another_label(self):
+        """The start of the agent's own task and of the owner's task, whose words match each lesson, the agent's own
+        recall and its close lessons give the company's, the owner's and the old lesson and no person's; it replaces
+        no person's lesson either. The bug: Luis's lesson ("send me each rep's numbers") leads the agent's own work,
+        which knows all, to send Luis what Ana told it (the reader A of piece 2, M2)."""
+        rows, _, _ = self.written()
+        own_tid, own = self.normal_task(title="Count the invoices of May")
+        owner_tid, _ = self.owner_work()
+        for text in (hub.start_text("studio", own_tid), hub.start_text("studio", owner_tid),
+                     self.ok("recall", own, every=True)):
+            for word in ("zebrawide", "kiwiowner", "plumold"):
+                self.assertIn(word, text)
+            for word in ("mangoana", "pearluis"):
+                self.assertNotIn(word, text)
+        close = self.ok("remember", own, request_id=str(uuid.uuid4()), about="invoices",
+                        text="The invoices of everyone: they go out on Monday, as the last orders showed.",
+                        prevents="Sending the invoices late.")
+        self.assertTrue(close.startswith("Nothing is written yet"), close)       # the close lessons that it reads
+        for word in ("mangoana", "pearluis"):
+            self.assertNotIn(word, close)
+        self.assertEqual(self.refused("remember", own, request_id=str(uuid.uuid4()), about="invoices",
+                                      text="The invoices go out on Friday now.", prevents="Sending them on Monday.",
+                                      instead_of=hub.mref(rows["ana"]["id"])),
+                         f"There is no memory {hub.mref(rows['ana']['id'])}.")
+
+    def test_a_persons_session_writes_its_own_memory_only(self):
+        """Luis's window replaces and removes no lesson of the company's and none of Ana's, and the words of each
+        refusal say nothing of hers; his notes leave the agent's notes, which the owner reads and restores, as they
+        were; he removes his own lesson. The bug: a person's session removes or rewrites what each session reads, or
+        the owner's restore of a revision number that only Luis's notes have makes his words the agent's."""
+        rows, _, (_, here) = self.written()
+        self.assertIn("is a lesson of the company's", self.refused(
+            "remember", here, request_id=str(uuid.uuid4()), about="pearluis", text="The invoices go out on Friday now.",
+            prevents="Sending them on Monday.", instead_of=hub.mref(rows["own"]["id"])))
+        for tool, args in (("remember", {"about": "pearluis", "text": "The invoices go out on Friday now.",
+                                         "prevents": "Sending them on Monday.",
+                                         "instead_of": hub.mref(rows["ana"]["id"])}),
+                           ("forget", {"memory": hub.mref(rows["ana"]["id"]), "reason": "Luis says so."}),
+                           ("forget", {"memory": hub.mref(rows["owner"]["id"]), "reason": "Luis says so."})):
+            self.assertEqual(self.refused(tool, here, request_id=str(uuid.uuid4()), **args),
+                             f"There is no memory {args.get('instead_of') or args['memory']}.")
+        self.assertIn("is a lesson of the company's", self.refused(
+            "forget", here, request_id=str(uuid.uuid4()), memory=hub.mref(rows["own"]["id"]), reason="Luis says so."))
+        self.assertIsNone(hub.q1("SELECT * FROM memories WHERE dropped IS NOT NULL"))
+        for n in (2, 3):                        # his revisions 2 and 3; the agent's notes have 1 and 2
+            self.notes(here, f"notepear{n}: Luis reads on his phone.")
+        self.assertNotIn("notepear", hub.notes_view("studio")["text"])
+        self.assertEqual({r["person"] for r in hub.q("SELECT person FROM agent_notes WHERE text LIKE 'notepear%'")},
+                         {self.luis})
+        with hub.LOCK, self.assertRaises(hub.Refusal):
+            hub.notes_restore("studio", 3, hub.now())
+        self.ok("forget", here, request_id=str(uuid.uuid4()), memory=hub.mref(rows["luis"]["id"]), reason="Wrong.")
+
+    def test_an_old_lesson_reaches_people_when_the_agents_own_work_writes_it_again(self):
+        """A lesson with no label reaches no person's session; once the agent's own work writes it again (remember
+        instead_of, as its review does), Luis reads it. The bug: an old row reads as the company's, or the review's
+        rewrite keeps it hidden from people for good."""
+        old = self.old_lesson()
+        _, here = self.window(LUIS_WA, "Hello")[:2]
+        self.assertNotIn("plumold", self.ok("recall", here, every=True))
+        _, own = self.normal_task()
+        again = self.lesson(own, "plumnew", instead_of=hub.mref(old))
+        self.assertEqual(again["label"], hub.LABEL_OWN)
+        self.assertIn("plumnew", self.ok("recall", here, every=True))
+
+    def test_a_removal_deletes_the_persons_lessons_and_notes_with_their_words(self):
+        """The owner removes Ana: her lessons (of her window and of the work that she asked for, which stays) and her
+        notes go, out of the search index and the history, and the call records of those writes, a refusal that
+        showed her notes among them, lose their words; Luis's and the company's stay. The bug: her words stay in a
+        lesson, in an index that a search reaches, or in a receipt that a repeat of the call gives back."""
+        rows, (acid, ana_here), _ = self.written()
+        work, work_here = self.opened_work(acid, title="Send the invoices of May")      # its start read her notes
+        kept = self.lesson(work_here, "mangowork", new=True)       # beside her window's, which is close to it
+        self.assertEqual(kept["label"], self.ana)
+        self.notes(ana_here, "notemango2: Ana reads in Spanish, and short.")
+        self.assertIn("notemango2", self.refused("write_notes", work_here, request_id=str(uuid.uuid4()),
+                                                 text="notemango3: Ana reads.", why="What the work showed."))
+        hub.history_catch_up(60)
+        self.assertTrue(hub.q("SELECT 1 FROM history WHERE text LIKE '%mangowork%'"))
+        code, data = self.change(self.ana, delete=True)
+        self.assertEqual(code, 200, data)
+        self.assertEqual(hub.q("SELECT id FROM memories WHERE label=?", (self.ana,)), [])
+        self.assertEqual(hub.q("SELECT id FROM agent_notes WHERE person=? OR text LIKE '%notemango%'", (self.ana,)), [])
+        self.assertEqual(hub.q("SELECT id FROM history WHERE text LIKE '%mango%'"), [])
+        if hub.MEMORY_FTS[0]:
+            self.assertEqual(hub.q("SELECT rowid FROM memory_fts WHERE memory_fts MATCH 'mangoana OR mangowork'"), [])
+        said = [f"{r['args']} {r['detail']}" for r in hub.q("SELECT args, detail FROM calls WHERE task=?", (work,))]
+        said += [r["receipt"] for r in hub.q("SELECT receipt FROM tool_commands WHERE tool IN ('remember',"
+                                             "'write_notes')")]
+        self.assertEqual([x for x in said if "mango" in x], [])
+        self.assertEqual({r["id"] for r in hub.q("SELECT id FROM memories")},
+                         {rows[k]["id"] for k in ("own", "owner", "luis", "old")})
+        self.assertIsNotNone(hub.q1("SELECT 1 FROM tasks WHERE id=?", (work,)))      # the work itself stays
+
+    def test_with_the_switch_off_memory_is_as_before_and_gives_people_nothing_at_the_switch(self):
+        """With people.apart off, Luis's window reads Ana's lesson, his notes are the agent's notes, the agent's own
+        work writes an old lesson again, and the removal of Ana keeps her lesson (owner API 1.232); no row gets a
+        label. When the switch then goes on, Luis reads none of those lessons. The bug: the label narrows a read or a
+        removal before the owner turns the switch on, or a row of that time reads as the company's at the switch
+        (the reader B of piece 2, M2)."""
+        self.apart(False)
+        old = self.old_lesson()
+        (_, ana_here), (_, here) = self.window(ANA_WA, "Hello")[:2], self.window(LUIS_WA, "Hello")[:2]
+        anas = self.lesson(ana_here, "mangoana", new=True)          # beside the old one, which is close to it
+        self.assertIn("mangoana", self.ok("recall", here))
+        self.notes(here, "notepear: Luis reads on his phone.")
+        self.assertIn("notepear", hub.notes_view("studio")["text"])
+        _, own = self.normal_task()
+        again = self.lesson(own, "plumnew", instead_of=hub.mref(old))
+        self.assertEqual((anas["label"], again["label"]), (None, None))
+        code, data = self.change(self.ana, delete=True)
+        self.assertEqual(code, 200, data)
+        self.assertIsNotNone(hub.q1("SELECT 1 FROM memories WHERE id=?", (anas["id"],)))
+        self.apart(True)
+        listed = self.ok("recall", here, every=True)
+        for word in ("mangoana", "plumnew", "plumold"):
+            self.assertNotIn(word, listed)
+        self.assertNotIn("notepear", self.ok("see_notes", here))
 
 
 class HistoryApart(Base):

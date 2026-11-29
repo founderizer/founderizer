@@ -804,13 +804,60 @@ class CloseFromWork(Base):
 
 
 class Keeping(Base):
-    def test_nothing_in_this_feature_deletes_a_row(self):
-        """Phase 1 of AUTONOMY.md P7 keeps the row of a removed lesson: a purge is a later choice."""
+    def test_no_row_of_memory_is_deleted_but_a_removed_persons_own(self):
+        """Two rules. Phase 1 of AUTONOMY.md P7 keeps the row of a removed lesson: a purge is a later choice. And
+        b5-privacy.md R4: while people.apart is on, the owner's removal of a person deletes that person's own lessons
+        and notes, with their words. So no statement written as a string in hub.py deletes from a table of lessons or
+        notes, or takes a lesson out of the search index, outside memory_removed_rows and notes_removed_rows (the
+        removal of an agent, AGENT_REMOVAL, deletes all of that agent's rows with a statement that it builds from
+        its table names); person_remove alone calls them, and only under people.apart; and they delete the rows of
+        that person's label and no other (a lesson of another person, of the agent's own work, of the owner's and
+        one with no label, and another person's notes and the agent's). The bugs: a purge that P7 does not allow, a
+        removal that takes another person's or the company's memory, or one while the setting is off."""
+        import ast
         import re as _re
-        source = open(hub.__file__).read()
-        # inside a string literal, so the comment that says there is none does not count as one
-        self.assertEqual(_re.findall(r"[\"']\s*DELETE\s+FROM\s+memor\w*", source, _re.I), [])
-        self.assertNotIn("MEMORY_KEEP", source)
+        tree = ast.parse(open(hub.__file__).read())
+        parent = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+
+        def above(node, kind):
+            while node in parent:
+                node = parent[node]
+                if isinstance(node, kind):
+                    yield node
+        # in a string of the code, so that a comment does not count as a statement
+        deletes = _re.compile(r"DELETE\s+FROM\s+(memor\w*|agent_notes)\b|memory_fts\s*\(\s*memory_fts\b", _re.I)
+        where = {next((f.name for f in above(n, ast.FunctionDef)), None) for n in ast.walk(tree)
+                 if isinstance(n, ast.Constant) and isinstance(n.value, str) and deletes.search(n.value)}
+        self.assertEqual(where, {"memory_removed_rows", "notes_removed_rows"})
+        calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+                 and n.func.id in where]
+        self.assertEqual(sorted(c.func.id for c in calls), ["memory_removed_rows", "notes_removed_rows"])
+        for c in calls:
+            self.assertEqual(next(f.name for f in above(c, ast.FunctionDef)), "person_remove")
+            self.assertTrue(any(isinstance(i.test, ast.Call) and getattr(i.test.func, "id", None) == "people_apart"
+                                for i in above(c, ast.If)), c.func.id)
+        # (a name that holds it: the whole source in a failure's message hides which line)
+        self.assertEqual(_re.findall(r"\w*MEMORY_KEEP\w*", open(hub.__file__).read()), [])
+        mine, other = 7, 8
+        lessons = {}
+        for label in (mine, other, hub.LABEL_OWN, hub.LABEL_OWNER, None):
+            lessons[label] = hub.ins("INSERT INTO memories(agent,about,text,prevents,created,request_id,label) "
+                                     "VALUES('vps','invoices',?,'Sending them late.',?,'r',?)",
+                                     (f"The invoices of {label} go out on Monday.", hub.now(), label))
+            with hub.LOCK, hub.transaction():
+                hub.memory_indexed(lessons[label])
+        notes = {key: hub.ins("INSERT INTO agent_notes(agent,text,revision,created,by,why,person) "
+                              "VALUES('vps',?,1,?,'vps','work',?)", (f"Notes of {key}.", hub.now(), key))
+                 for key in (mine, other, None)}
+        with hub.LOCK, hub.transaction():
+            hub.memory_removed_rows(mine)
+            hub.notes_removed_rows(mine)
+        self.assertEqual({r["id"] for r in hub.q("SELECT id FROM memories")},
+                         {lessons[k] for k in (other, hub.LABEL_OWN, hub.LABEL_OWNER, None)})
+        self.assertEqual({r["id"] for r in hub.q("SELECT id FROM agent_notes")}, {notes[other], notes[None]})
+        if hub.MEMORY_FTS[0]:           # the others are still found by their words
+            self.assertEqual({r["rowid"] for r in hub.q("SELECT rowid FROM memory_fts WHERE memory_fts MATCH "
+                                                        "'invoices'")}, set(lessons.values()) - {lessons[mine]})
 
     def test_the_hub_removes_nothing_by_itself(self):
         """No sweep archives, folds or removes a lesson: a contradicted one and an old one go to the agent's review,
@@ -1354,7 +1401,11 @@ class Migration(unittest.TestCase):
       text TEXT NOT NULL, prevents TEXT NOT NULL, created REAL NOT NULL, by_task INTEGER, request_id TEXT NOT NULL,
       recalls INTEGER NOT NULL DEFAULT 0, recalled REAL, dropped REAL, dropped_by TEXT, drop_reason TEXT);"""
     NEW = ("responsibility", "prevents_key", "contradicted", "contradicted_at", "reinforced", "reinforced_at",
-           "read_untrusted", "folded_into", "archived", "kind", "cost_minutes", "recheck")
+           "read_untrusted", "folded_into", "archived", "kind", "cost_minutes", "recheck", "label")
+    # the notes table as it was until b5-privacy.md R4 gave it the person whose own notes a version is
+    NOTES_BEFORE = """CREATE TABLE agent_notes(id INTEGER PRIMARY KEY, agent TEXT NOT NULL, text TEXT NOT NULL,
+      revision INTEGER NOT NULL, created REAL NOT NULL, by TEXT NOT NULL, task INTEGER, duty_case INTEGER,
+      why TEXT NOT NULL);"""
 
     def build(self, before=None):
         import sqlite3
@@ -1384,10 +1435,13 @@ class Migration(unittest.TestCase):
         self.assertFalse({"removed_at", "removed_why"} & self.columns())
 
     def test_the_table_of_the_first_push_is_migrated_and_refuses_no_step(self):
+        """Also the label of b5-privacy.md R4 in the lessons, and the person of a version of the notes: a column in
+        SCHEMA alone would make each remember and write_notes of an older database fail."""
         self.assertEqual(self.build(self.FIRST_PUSH + "\nINSERT INTO memories(agent,about,text,prevents,created,"
-                                                      "request_id) VALUES('vps','x','The old lesson.','z',1,'r');"),
-                         [])
+                                                      "request_id) VALUES('vps','x','The old lesson.','z',1,'r');\n"
+                                    + self.NOTES_BEFORE), [])
         self.assertTrue(set(self.NEW) <= self.columns())
+        self.assertIn("person", {r["name"] for r in hub.q("PRAGMA table_info(agent_notes)")})
         self.assertIn("memory_claim", self.indexes())
         # the lesson written before the columns existed still stands, and every count starts at zero
         m = hub.q1("SELECT * FROM memories WHERE id=1")
