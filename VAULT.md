@@ -147,6 +147,23 @@ The vault protects the value of each secret. The design gives these results:
 - It uses the fingerprints to find a value in a text. It refuses a text with a registered value when an agent writes
   it. It removes the value from each tool answer before the answer reaches a session. It masks each text of a
   session's record when it stores it (`hub.py`).
+- An agent's own vault registers the fingerprints of a login that it reads or that a job of its made. Each new row stays
+  as long as the hub, and the search for logins searches each text that it holds for it again. So the hub takes at most
+  30 new rows of one agent's vault in an hour, and adds none that would make one login hold more than 24 rows. A value
+  whose row is there always passes. The first registration of a login that a job made or captured passes those two
+  bounds, so that a key that a session saw is masked at once, but not 120 new rows of one agent's vault in an hour: an
+  agent that may make logins makes a job at each call. The owner's own save of a value has no bound. A vault that the
+  bound refuses does not use that login and says only that it could not protect it; the hub writes its words into the
+  agent's log, the first refusal of each hour only (and the first of each login's bound): when to try again, or that the
+  owner saves the value again in the app (`hub.py`, `HELPER_PRINTS_HOUR`, `HELPER_PRINTS_LOGIN`). Two limits: the rows
+  of a login count from every agent and from the owner, and no route removes them, so one agent that may read a shared
+  login can fill its 24 rows with hashes of nothing, and then every other agent's vault needs the owner's save for each
+  new value of that login; and the hour counts for each agent, so a fleet of many agents adds more rows in an hour in
+  all. A connected MCP server that rotates its refresh token keeps only the newest 4 rows of its token
+  (`MCP_TOKEN_ROWS`), because the one before ends at each rotation; a Connect drops none. A limit: a provider that does
+  not end the old refresh token at a rotation leaves a token of 5 or more refreshes before still valid and no longer
+  masked, and a rotation also drops the rows of older Connects past the newest 4. The hub holds those tokens and no
+  agent sees them, so this matters only for a token that leaked earlier.
 - After the owner replaced a value, the hub keeps the fingerprints of the new value as the central vault named them,
   the time, and the number of the newest delivery of then. It ends each sealed copy that still waits, and it sends a
   new sealed copy to each machine whose store holds the old value, and to the door. From its record of the replace

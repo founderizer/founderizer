@@ -643,8 +643,11 @@ class CallApi(CreateLogin):
         self.assertEqual((code, data["login"], data["created_by"]["request_id"], data["created_by"]["label"]),
                          (200, MADE, RID, "Shop newsletter"))
         salt = data["fingerprint_salts"]["password"]
-        code, stored = self.request("/helper/vault/seo/fingerprints", {"job": job, "fingerprints": [
-            {"kind": "password", "hash": hashlib.sha256((salt + "another-stand-in-0001").encode()).hexdigest(), "len": 21}]})
+        body = {"job": job, "fingerprints": [
+            {"kind": "password", "hash": hashlib.sha256((salt + "another-stand-in-0001").encode()).hexdigest(), "len": 21}]}
+        with patch.object(hub, "HELPER_PRINTS_HOUR", 0):     # a request's login has the bound of new rows
+            self.assertEqual(self.request("/helper/vault/seo/fingerprints", body)[0], 429)
+        code, stored = self.request("/helper/vault/seo/fingerprints", body)
         self.assertEqual(code, 200, stored)                 # the fingerprints of the login, as for a sign-in
         self.says(job, ok=True, status=200, text="HTTP 200", body="ok")
         thread.join()

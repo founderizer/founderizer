@@ -340,6 +340,96 @@ class Grants(VaultAccess):
         self.assertEqual(self.request("/helper/vault/filer/read", {}, source=hub.address_of("filer")),
                          (200, {"ok": True, "secrets": []}))    # alone on its machine, without a key: the address rule
 
+    def test_the_vault_route_takes_few_new_fingerprints_of_one_agent_and_of_one_login(self):
+        """An agent's own machine registers the fingerprints of a login that its vault reads, and each new row is
+        searched for in every text that the hub holds and stays as long as the hub. So the route takes at most
+        HELPER_PRINTS_HOUR new rows of one agent's vault in an hour, and none past HELPER_PRINTS_LOGIN rows of one
+        login (the security reader's fourth SHOULD on the practice key window, 28 November 2026). Bugs: a loop of
+        posts from one machine adds a row each time; the bound counts a value that the hub holds, so a vault that
+        reads its login again is refused and its work stops; one agent's posts use up another's hour; the hour never
+        ends; the owner's own save is bounded too, so a login past the bound can never be protected again."""
+        self.grant(KEY, "alpha", "read")
+        self.grant(KEY, "beta", "read")
+        post = lambda agent, n: self.vault_call(agent, "fingerprints", {"login": KEY, "fingerprints": self.prints(
+            KEY, f"sk-test-value-{n:04d}")})
+        salts = self.request(f"/ui/secrets/salts?db=test-generation&login={KEY}")[1]
+        three = [{"kind": kind, "hash": hashlib.sha256((salts[kind] + f"sk-test-three-{kind}{n}").encode()).hexdigest(),
+                  "len": 21} for kind, n in (("password", 0), ("totp", 1), ("totp", 2))]
+        clock = [1000.0]
+        with patch.object(hub, "now", lambda: clock[0]), patch.object(hub, "HELPER_PRINTS_LOGIN", 1000):
+            code, answer = self.vault_call("alpha", "fingerprints", {"login": KEY, "fingerprints": three})
+            self.assertEqual((code, answer.get("stored")), (200, 3), answer)    # three new rows count three
+            for n in range(hub.HELPER_PRINTS_HOUR - 3):
+                self.assertEqual(post("alpha", n)[0], 200, n)
+            self.assertEqual(len(json.loads(hub.kv_get(hub.HELPER_PRINTS_KV + "alpha"))), hub.HELPER_PRINTS_HOUR)
+            code, answer = post("alpha", 999)
+            self.assertEqual(code, 429, answer)
+            self.assertIn("try again in 60 minutes", answer["error"])
+            clock[0] += 1800.5
+            self.assertIn("try again in 30 minutes", post("alpha", 999)[1]["error"])      # rounded up
+            clock[0] -= 1800.5
+            said = hub.q1("SELECT COUNT(*) AS n FROM log WHERE agent='alpha' AND what LIKE 'the hub refused%'")["n"]
+            self.assertEqual(said, 1)                           # a loop of refused posts writes one line an hour
+            made = "bws://91111111-2222-4333-8444-55555555555b"
+            item = [{"kind": "password", "hash": "d" * 64, "len": 20}]
+            with hub.LOCK:                                      # a made login's first registration passes the 30
+                self.assertIsNone(hub.helper_prints_refusal("alpha", made, item, clock[0], first_free=True))
+                hub.kv_set(hub.HELPER_PRINTS_KV + "alpha", json.dumps([clock[0]] * hub.HELPER_PRINTS_HOUR_MOST))
+                refused = hub.helper_prints_refusal("alpha", made, item, clock[0], first_free=True)
+                self.assertEqual(refused[0], 429, refused)       # but not the most of an hour: jobs come in a loop
+                hub.kv_set(hub.HELPER_PRINTS_KV + "alpha", json.dumps([clock[0]] * hub.HELPER_PRINTS_HOUR))
+            code, answer = post("alpha", 0)
+            self.assertEqual((code, answer.get("stored"), answer.get("known")), (200, 0, 1), answer)
+            self.assertEqual(post("beta", 500)[0], 200)         # another agent's vault has an hour of its own
+            clock[0] += 3599
+            self.assertEqual(post("alpha", 998)[0], 429)
+            clock[0] += 1
+            self.assertEqual(post("alpha", 998)[0], 200)        # the hour of the first rows has ended
+        # another login's rows count for that login alone
+        hub.register_fingerprints(LOGIN, [{"kind": "password", "hash": f"{n:064x}", "len": 20} for n in range(3)])
+        held = hub.q1("SELECT COUNT(*) AS n FROM secrets WHERE label LIKE ?", (KEY + " %",))["n"]
+        with patch.object(hub, "now", lambda: clock[0] + 7200), patch.object(hub, "HELPER_PRINTS_LOGIN", held + 1):
+            self.assertEqual(post("alpha", 996)[0], 200)
+            code, answer = post("alpha", 997)
+            self.assertEqual(code, 409, answer)
+            self.assertIn("saves its value again", answer["error"])
+            self.assertEqual(post("alpha", 995)[0], 409)        # its 409 again in this hour writes no line
+            hub.register_fingerprints(NEW, [{"kind": "password", "hash": f"{n:064x}", "len": 20}
+                                            for n in range(100, 101 + held)])
+            with hub.LOCK:                                      # but another login's 409 writes one of its own
+                self.assertEqual(hub.helper_prints_refusal("alpha", NEW, [{"kind": "password", "hash": "e" * 64,
+                                                                           "len": 20}], clock[0] + 7200)[0], 409)
+            said = hub.q1("SELECT COUNT(*) AS n FROM log WHERE agent='alpha' AND what LIKE 'the hub refused%'")["n"]
+            self.assertEqual(said, 3)                           # the hour's 429, and one 409 of each login
+            self.assertEqual(post("alpha", 3)[0], 200)          # a value that the hub holds goes on
+            owner = self.request("/ui/secrets/fingerprints", {"request_id": str(uuid.uuid4()), "db": "test-generation",
+                                                              "login": KEY, "fingerprints": self.prints(
+                                                                  KEY, "sk-test-value-0997")})
+            self.assertEqual(owner[0], 200, owner)              # the owner's own save has no bound
+            code, answer = post("alpha", 997)
+            self.assertEqual((code, answer.get("known")), (200, 1), answer)
+
+    def test_a_server_that_rotates_its_token_keeps_only_the_newest_rows_of_it(self):
+        """A connected MCP server that rotates its refresh token gives a new one at each refresh, and the one before
+        ends then. Each new token is a login of the hub's, which every text is searched for again, so only the newest
+        MCP_TOKEN_ROWS of one server's token stay (the security reader of the fingerprint route's bound, 28 November
+        2026). A Connect drops none: the token before it may still be valid at the server. Bugs: each refresh adds a
+        row for ever; the newest token is not masked; another server's token, the server's client secret or a token
+        of a Connect goes too."""
+        token = lambda n: f"rotated-refresh-token-{n:04d}"
+        with hub.LOCK:
+            hub.mcp_fingerprints("crm", token(0), "crm-client-secret-0001")          # its Connect
+            for n in range(6):                                  # a server's Connects: the one before may be valid
+                hub.mcp_fingerprints("shop", f"shop-refresh-token-{n:04d}", "")
+            for n in range(1, 10):
+                hub.mcp_fingerprints("crm", token(n), "", rotated=True)
+        rows = lambda kind: hub.q1("SELECT COUNT(*) AS n FROM secrets WHERE label=?", (f"mcp {kind}",))["n"]
+        self.assertEqual((rows("token crm"), rows("client-secret crm"), rows("token shop")), (hub.MCP_TOKEN_ROWS, 1, 6))
+        self.assertTrue(hub.secret_hit("the token is " + token(9)))
+        self.assertTrue(hub.secret_hit("the token is shop-refresh-token-0000"))
+        self.assertTrue(hub.secret_hit("the secret is crm-client-secret-0001"))
+        self.assertFalse(hub.secret_hit("the token is " + token(0)))         # ended at its rotation
+
     def test_team_json_takes_two_kinds_and_grants_of_the_catalog_only(self):
         team = json.loads(json.dumps(TEAM))
         hub.validate_team(team)

@@ -20016,6 +20016,85 @@ def fingerprint_salt(label):
     return hmac.new(bytes.fromhex(key), label.encode(), hashlib.sha256).hexdigest()[:32]
 
 
+# The fingerprint route of an agent's vault (helper_vault_fingerprints) takes new rows within two bounds, so that an
+# agent's own machine cannot grow the table of logins for ever: each new row is searched for in every text that the
+# search's cache holds (SpanCache keeps the logins that a text was searched for by row), and it stays as long as the
+# hub does. A vault adds a row only for a value that the hub has no fingerprint of (the first use of a made login, or a
+# value that changed outside the hub), so a fleet's own work stays far below both (the security reader's fourth SHOULD
+# on the practice key window, 28 November 2026: 50 posts made 50 rows and 50 new searches of every large text). A value
+# whose row is there is always taken (known), and the owner's own save of a value (POST /ui/secrets/add, save_secret,
+# POST /ui/secrets/fingerprints) has no bound.
+HELPER_PRINTS_HOUR = 30         # new rows of one agent's vault in one hour
+HELPER_PRINTS_HOUR_MOST = 120   # and with the first registrations of made logins, which pass HELPER_PRINTS_HOUR
+HELPER_PRINTS_LOGIN = 24        # rows of one login, of both kinds, past which a vault adds none
+HELPER_PRINTS_KV = "helper_prints:"    # + agent: the times of its vault's new rows in the last hour, as JSON
+HELPER_PRINTS_SAID_KV = "helper_prints_said:"   # + agent: when its log last got a refusal: {"hour" | login: time}
+
+
+def helper_prints_refusal(agent, login, items, t0, first_free=False):
+    """Inside LOCK: None when the vault of `agent` may register these fingerprints of `login` now, else (status,
+    words): 429 when the new items would pass HELPER_PRINTS_HOUR new rows of that vault in the hour before `t0`, 409
+    when they would make that login hold more than HELPER_PRINTS_LOGIN rows. Only the items that the hub holds no row
+    of count, as register_fingerprints stores them. first_free: a login that a job made or captured, whose first
+    registration passes HELPER_PRINTS_HOUR and HELPER_PRINTS_LOGIN when the hub holds no row of it yet, so that a key
+    that a session saw is masked at once, but not HELPER_PRINTS_HOUR_MOST: an agent that may make logins makes a job
+    at each call, and its own machine names a new login for each (the reader of round 2). The vault passes no words
+    on (vault.protect), so the first refusal of an hour is also written into the agent's log."""
+    new = 0
+    for x in items:
+        salt = fingerprint_salt(fingerprint_label(login, x["kind"]))
+        if not q1("SELECT 1 FROM secrets WHERE salt=? AND hash=? AND len=?", (salt, x["hash"], x["len"])):
+            new += 1
+    if not new:
+        return None
+    salts = tuple(fingerprint_salt(fingerprint_label(login, kind)) for kind in ("password", "totp"))
+    held = q1("SELECT COUNT(*) AS n FROM secrets WHERE salt IN (?,?)", salts)["n"]
+    free = first_free and not held
+    most = HELPER_PRINTS_HOUR_MOST if free else HELPER_PRINTS_HOUR
+    times = helper_prints_times(agent, t0)
+    over = len(times) + new - most
+    refused = None
+    if over > 0:
+        wait = 60 if over > len(times) else max(1, int(-(-(times[over - 1] + 3600 - t0) // 60)))
+        refused = 429, (f"the hub takes at most {most} new fingerprints of one agent's vault in an hour, and "
+                        f"{agent}'s vault sent {len(times)}: this login was not protected, so try again in {wait} "
+                        f"minute{'' if wait == 1 else 's'}")
+    elif not free and held + new > HELPER_PRINTS_LOGIN:
+        refused = 409, (f"the hub holds {held} fingerprints of {login} already, and a vault adds none past "
+                        f"{HELPER_PRINTS_LOGIN}: the owner saves its value again in the app, which registers it")
+    if refused:
+        # one line an hour for the hour's bound, and one for each login's bound, which needs the owner's save
+        try:
+            said = json.loads(kv_get(HELPER_PRINTS_SAID_KV + agent) or "{}")
+        except ValueError:
+            said = {}
+        said = {k: v for k, v in (said.items() if isinstance(said, dict) else ())
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= t0 - v < 3600}
+        mark = "hour" if refused[0] == 429 else login
+        if mark not in said:
+            kv_set(HELPER_PRINTS_SAID_KV + agent, json.dumps(dict(said, **{mark: t0})))
+            log(agent, f"the hub refused its vault's new fingerprints of {login}: {refused[1]} (a refusal again in "
+                       f"this hour writes no line)")
+    return refused
+
+
+def helper_prints_times(agent, t0):
+    """The times of the new rows of the vault of `agent` in the hour before `t0`, oldest first (HELPER_PRINTS_KV): in
+    the database, so a restart of the hub does not start the hour again."""
+    try:
+        times = json.loads(kv_get(HELPER_PRINTS_KV + agent) or "[]")
+    except ValueError:
+        times = []
+    return sorted(min(t, t0) for t in (times if isinstance(times, list) else ())        # a clock that went back
+                  if isinstance(t, (int, float)) and not isinstance(t, bool) and t0 - t < 3600)
+
+
+def helper_prints_taken(agent, stored, t0):
+    """Inside LOCK: the times of the `stored` new rows of the vault of `agent` (helper_prints_refusal)."""
+    if stored:
+        kv_set(HELPER_PRINTS_KV + agent, json.dumps(helper_prints_times(agent, t0) + [t0] * stored))
+
+
 def handover_key(name):
     """The public key that locks a handover for this agent: for an agent with broker access, the key of its vault
     broker (team.json `vault_recipient`) only when the owner's kept pin of its machine names that same key; else the key
@@ -78964,7 +79043,8 @@ AGENT_KV = ("account_refused:",     # account_refused, 23 November 2026
             "profile_changed:",     # when the owner's save or a pressed plan last changed its profile (PROFILE_CHANGED)
             "default_browser:", "browser_closed_told:",     # build plan 04: BROWSER_DEFAULT and BROWSER_CLOSED_TOLD
             "sign_in_unread:",      # F6, piece 1: its runtimes of a card refused for want of a reading (SIGN_IN_UNREAD)
-            "first_agent:")         # P5 piece J: the fleet's first agent (FIRST_AGENT)
+            "first_agent:",         # P5 piece J: the fleet's first agent (FIRST_AGENT)
+            "helper_prints:", "helper_prints_said:")    # the fingerprint route's hour and its log marks (Vault)
 # The same, with more after the name: `<prefix><agent>:<window, task or item>`.
 AGENT_KV_SCOPED = ("listed:", "untaken:", "chased:")
 # Keys that hold two agents' names, in their sorted order: `<prefix><one>:<two>` (agent_limit's talk guard).
@@ -82379,6 +82459,7 @@ def save_repo_reached(body, _waited):
 MCP_FILE = os.path.expanduser("~/.fleet/mcp.json")
 MCP_PENDING = 900               # seconds that a Connect waits for its finish
 MCP_REFRESH = 300               # seconds: an access token with less time left is refreshed first
+MCP_TOKEN_ROWS = 4              # the newest rows of one server's token that stay (mcp_fingerprints)
 MCP_STALE = refusal_words.words("connect_stale")     # the one sentence of Google's Connect too: one code (rule 8)
 MCP_NO_OAUTH = "This MCP server does not use the hub's Connect: its auth is not oauth."
 MCP_UNCONNECTED = "The owner has not connected this MCP server yet."
@@ -82458,7 +82539,7 @@ def mcp_store(data):
         raise
 
 
-def mcp_fingerprints(name, token, client_secret):
+def mcp_fingerprints(name, token, client_secret, rotated=False):
     """At Connect: the salted fingerprints of the token that the hub keeps for this server (its refresh token, or its
     access token when the server gives no refresh token) and of its client secret, as for a Google account, so that
     every text check refuses or masks them."""
@@ -82470,6 +82551,14 @@ def mcp_fingerprints(name, token, client_secret):
         items.append({"kind": kind, "len": len(value), "hash": hashlib.sha256((salt + value).encode()).hexdigest()})
     if items:
         register_fingerprints("mcp", items)
+    if rotated:
+        # A server that rotates its refresh token gives a new one at each refresh, and the one before ends then: only
+        # the newest MCP_TOKEN_ROWS of the server's token stay, so the logins do not grow with each refresh, and each
+        # text is not searched again for every token that the server ever gave. A Connect (no rotation) drops none:
+        # the token before may still be valid at the server.
+        salt = fingerprint_salt(fingerprint_label("mcp", f"token {name}"))
+        q("DELETE FROM secrets WHERE salt=? AND id NOT IN (SELECT id FROM secrets WHERE salt=? ORDER BY id DESC "
+          "LIMIT ?)", (salt, salt, MCP_TOKEN_ROWS))
 
 
 def mcp_why(e):
@@ -82523,7 +82612,7 @@ def mcp_access(name):
             servers = dict(saved["servers"])
             servers[name] = dict(servers[name], refresh_token=got["refresh_token"])
             mcp_store(dict(saved, servers=servers))
-            mcp_fingerprints(name, got["refresh_token"], "")
+            mcp_fingerprints(name, got["refresh_token"], "", rotated=True)
             print_name = hashlib.sha256(got["refresh_token"].encode()).hexdigest()
     with MCP_LOCK:
         MCP["tokens"][name] = {"access_token": got["access_token"], "expires_at": got["expires_at"],
@@ -102762,7 +102851,12 @@ class Handler(BaseHTTPRequestHandler):
             with LOCK:
                 if agents()[agent].get("vault") == "none" or ref not in dict(read_secrets(agent)):
                     return self.json(409, {"error": f"{agent} may not read this secret"})
+                t0 = now()                          # inside LOCK: the bound's hour and its record agree
+                refused = helper_prints_refusal(agent, ref, items, t0)
+                if refused:
+                    return self.json(refused[0], {"error": refused[1]})
                 stored, known = register_fingerprints(ref, items)
+                helper_prints_taken(agent, stored, t0)
             log(agent, f"vault registered {stored} new fingerprint(s) for {ref} (read)")
             return self.json(200, {"ok": True, "login": ref, "stored": stored, "known": known})
         valid = (isinstance(f, dict) and set(f) == {"job", "fingerprints"} and isinstance(f["job"], int)
@@ -102773,10 +102867,15 @@ class Handler(BaseHTTPRequestHandler):
         job = f["job"]
         with LOCK:
             row = q1("SELECT * FROM jobs WHERE id=? AND agent=?", (job, agent))
-            if row and row["kind"] in SAVE_KINDS:   # the made login of a confirmed job. Nothing stops
-                if not row["login"]:                # its protection: not an ended task, and not a removed access
-                    return self.json(409, {"error": "this job has no made login"})
+            if row and row["kind"] in SAVE_KINDS:   # the made login of a confirmed job. Nothing stops its first
+                if not row["login"]:                # protection: not an ended task, not a removed access, and not
+                    return self.json(409, {"error": "this job has no made login"})     # the bound of new rows
+                t0 = now()
+                refused = helper_prints_refusal(agent, row["login"], items, t0, first_free=True)
+                if refused:
+                    return self.json(refused[0], {"error": refused[1]})
                 stored, known = register_fingerprints(row["login"], items)
+                helper_prints_taken(agent, stored, t0)
                 log(agent, f"vault registered {stored} new fingerprint(s) for {row['login']} ({row['kind']} job {job})")
                 return self.json(200, {"ok": True, "job": job, "stored": stored, "known": known})
             if row and agents()[agent].get("vault") != "broker":
@@ -102796,7 +102895,12 @@ class Handler(BaseHTTPRequestHandler):
                                     row["target"] or "", confirm=True)
             if refused:
                 return self.json(409, {"error": refused})
+            t0 = now()
+            refused = helper_prints_refusal(agent, row["login"], items, t0)
+            if refused:
+                return self.json(refused[0], {"error": refused[1]})
             stored, known = register_fingerprints(row["login"], items)
+            helper_prints_taken(agent, stored, t0)
         log(agent, f"vault broker registered {stored} new fingerprint(s) for {row['login']} (job {job})")
         return self.json(200, {"ok": True, "job": job, "stored": stored, "known": known})
 

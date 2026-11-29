@@ -470,7 +470,11 @@ class CreateLogin(Capacity):
         code, data = self.created(job, OTHER)
         self.assertEqual((code, data["error"]), (409, "this job already has another login"))
         self.assertEqual(self.job()["login"], MADE)
-        self.assertEqual(fingerprints()[1]["stored"], 1)
+        with patch.object(hub, "HELPER_PRINTS_HOUR", 0):     # its first protection has no bound of new rows
+            self.assertEqual(fingerprints()[1]["stored"], 1)
+            other = self.request("/helper/vault/seo/fingerprints", {"job": job, "fingerprints": [
+                {"kind": "password", "hash": "c" * 64, "len": 20}]})
+            self.assertEqual(other[0], 429, other)                      # but another new value of it has
         self.assertEqual(fingerprints()[1]["known"], 1)
         second = str(uuid.uuid4())                                      # another job cannot report the same login
         self.ask(request_id=second)
