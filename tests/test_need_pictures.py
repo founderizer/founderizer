@@ -52,7 +52,7 @@ PDF = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n<< /Root 1 0 R
 def load_tests(loader, _tests, _pattern):
     """Only this file's checks: the harness comes from test_mobile, whose own tests stay in their own file."""
     suite = unittest.TestSuite()
-    for cls in (Draws, Questions, Items):
+    for cls in (Draws, Questions, Items, StepsGuard):
         suite.addTests(cls(name) for name in cls.__dict__ if name.startswith("test_"))
     return suite
 
@@ -777,6 +777,43 @@ class Items(PicturesCase):
         self.assertFalse(self.raise_item(None, ["Plan B of the two", "Version A, as agreed in March"])[1])
         self.assertFalse(self.raise_item([a, b], ["Ad with 3 bottles", "A dark one"])[1])
         self.assertFalse(self.raise_item(self.three()[:2], ["Anuncio con 3 botellas", "Versión de marzo"])[1])
+
+
+class StepsGuard(PicturesCase):
+    """Owner API 1.404: a card with steps has the guard of pictures, with its own name (need_steps): the hub takes
+    steps only while the app on the owner's computer and the app on each device with a key said that it draws them."""
+
+    def test_while_an_app_does_not_draw_steps_no_card_takes_them_and_no_tool_names_them(self):
+        """The believable bugs: the guard asks the computer alone, or reads need_pictures, so a card with steps reaches
+        a phone whose app draws only its first question, and its press of a yes is refused while the owner never sees
+        the second question; or the manager of such a fleet reads of steps in its tool, and gets a refusal for each
+        card that it tries."""
+        fields = lambda: next(t for t in hub.tools_for("manager")
+                              if t["name"] == "raise_needs_you")["inputSchema"]["properties"]
+        steps = [{"label": "Vendor", "options": ["Use Postmark", "No"], "recommended": "Use Postmark", "ends": ["No"]},
+                 {"label": "Plan", "question": "Which plan?", "options": ["Monthly", "Yearly"],
+                  "recommended": "Yearly"}]
+        args = {"title": "Switch the mail vendor?", "why": "Sends fail twice a week.", "reason": "money",
+                "steps": steps}
+        refused = lambda: self.assertEqual(self.refused("manager", "raise_needs_you", args), hub.STEPS_NOT_DRAWN)
+        logged = lambda: [r["what"] for r in hub.q("SELECT what FROM log WHERE agent='manager'")]
+        self.read(draws=NAME)                                   # the Mac draws pictures, and no steps
+        self.assertNotIn("steps", fields())
+        self.assertNotIn(hub.STEPS_TODO_CLAUSE, fields()["what_to_do"]["description"])
+        refused()
+        self.assertIn("raise_needs_you: steps refused, the owner's computer does not draw them", logged())
+        self.read(draws=f"{NAME},{hub.NEED_STEPS}")
+        self.assertIn("steps", fields())
+        phone = self.enrolled()                                 # a phone takes its key, and its app says nothing
+        self.assertNotIn("steps", fields())
+        refused()
+        self.assertIn("raise_needs_you: steps refused, the owner device iphone does not draw them", logged())
+        self.assertEqual(self.count("needs"), 0)
+        self.read(PHONE, phone, draws=hub.NEED_STEPS, path="/ui/mobile")
+        self.assertIn("steps", fields())
+        self.assertIn(hub.STEPS_TODO_CLAUSE, fields()["what_to_do"]["description"])
+        self.assertIn("Raised N-1.", self.ok("manager", "raise_needs_you", args))
+        self.assertEqual(hub.need_steps(hub.q1("SELECT * FROM needs WHERE id=1"))[1]["question"], "Which plan?")
 
 
 if __name__ == "__main__":

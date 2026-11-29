@@ -1931,6 +1931,23 @@ class Tools(Socket):
         self.assertTrue(said.startswith(f"[owner via app:Claude] Answer to Needs-you N-{plain} "), said)
         self.assertEqual([r["outcome"] for r in hub.q("SELECT outcome FROM capp_receipts ORDER BY id")],
                          ["refused", "refused", "refused", "ok"])
+        # owner API 1.404: a card with steps takes a whole press from the connector, and steps with words are no
+        # answer of it (card_words_from_tool). Bug: steps leaves the schema or the bodies of answer_need, and the
+        # owner's connector cannot answer such a card, or its words close one
+        stepped = hub.ins("INSERT INTO needs(title,why,todo,raised,by,options,recommended,step_list) "
+                          "VALUES('Switch the mail vendor?','w','',?,'manager',?,'Use Postmark',?)",
+                          (hub.now(), json.dumps(["Use Postmark", "No"]),
+                           json.dumps([{"label": "Vendor", "ends": ["No"]},
+                                       {"label": "Plan", "question": "Which plan?", "options": ["Monthly", "Yearly"],
+                                        "recommended": "Yearly"}])))
+        status, _, answer = self.call(act, "answer_need", need=stepped, steps=[0, 1], answer="Yearly, I think")
+        self.assertTrue(answer["result"]["isError"], answer)
+        self.assertIsNone(hub.q1("SELECT answer FROM needs WHERE id=?", (stepped,))["answer"])
+        status, _, answer = self.call(act, "answer_need", need=stepped, steps=[0, 1])
+        self.assertFalse(answer["result"]["isError"], answer)
+        row = hub.q1("SELECT answer, chosen, step_chose FROM needs WHERE id=?", (stepped,))
+        self.assertEqual((row["answer"], row["chosen"], json.loads(row["step_chose"])),
+                         ("Vendor: Use Postmark\nPlan: Yearly", 0, [0, 1]))
 
     def test_steer_and_control_say_where_they_came_from(self):
         _, connection, act, _ = self.signed_in("act")

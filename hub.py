@@ -2384,6 +2384,10 @@ UI_FEATURES = ["direct_chat", "corrections", "thread_events", "task_controls", "
                "need_pictures",     # the owner, 20 November 2026 ("the idea would be that Needs You shows multiple
                                     # options as images too"): this hub reads X-Fleet-Draws, and an item can have
                                     # `pictures`, one for each option (UI-API.md 1.285)
+               "need_steps",        # the owner, 28 November 2026 ("B: steps": "For the same question, one card can be
+                                    # enough"): an item can have `steps`, two or three questions of one job that the
+                                    # owner answers in order on one card, and POST /ui/needs/<id> takes `steps`, while
+                                    # each app of the owner's says need_steps in X-Fleet-Draws (UI-API.md 1.404)
                "need_updates",      # the owner, 22 November 2026 ("Yes, as drawn" to the pictures of a card that the
                                     # agent updates after his Needs clarification): an item's `awaits`, `versions` and
                                     # `since`, and a close of the card that answers his message is a reply under it
@@ -3307,7 +3311,8 @@ def keep_owner_computer(digest, kind, can):
 DRAWS_HEADER = "X-Fleet-Draws"
 APP_DRAWS = {"need_pictures": "pictures as the options of a Needs-you item",     # name -> what such an app draws
              # the Mac only, and a word of readiness that opens nothing: the press still needs the signed grant itself
-             "key_give": "the owner key's signature of the grant that a card's Give of a key gives"}
+             "key_give": "the owner key's signature of the grant that a card's Give of a key gives",
+             "need_steps": "steps on a Needs-you item"}         # owner API 1.404: two or three questions, one card
 DRAWS_NAME = re.compile(r"[a-z_]{1,40}")
 DRAWS_NAMES_MOST = 16           # names in one header
 DRAWS_CHARS = 512               # characters of one header
@@ -3666,9 +3671,12 @@ def ping_payload(need, generation, seal=None, badge=None, reply=None):
     # and none for a GitHub App card or an Add device card, whose first option starts on the Mac (a GitHub page, the
     # Add device picture): a press of it on the lock screen closed the card and started nothing
     on_mac = any(k in need.keys() and need[k] for k in ("github_app", "add_device"))
+    # owner API 1.404: and none for a card with steps, whose options are step 1's: a press of one that goes on would be
+    # refused, and a tap opens the card at its first question
+    stepped = "step_list" in need.keys() and need["step_list"]
     if 2 <= len(options) <= NEED_OPTIONS_MAX and all(len(o) <= PUSH_BUTTON for o in options) \
             and scrub(options) == options and need_give_view(need) is None and not door_run and not pictured \
-            and not on_mac:
+            and not on_mac and not stepped:
         said["options"] = options         # the phone's notification content extension draws one button for each
     return sealed_ping(payload, said, seal)
 
@@ -4481,7 +4489,7 @@ def need_chain_rows():
     """Every item that another took the place of (replaced_by), as {the item that took its place: [its row]}, read
     once for all the items (owner API 1.316)."""
     chain = {}
-    for r in q("SELECT id, title, why, options, recommended, raised, answered, replaced_by FROM needs "
+    for r in q("SELECT id, title, why, options, recommended, raised, answered, replaced_by, step_list FROM needs "
                "WHERE replaced_by IS NOT NULL ORDER BY id"):
         chain.setdefault(r["replaced_by"], []).append(r)
     return chain
@@ -4490,9 +4498,10 @@ def need_chain_rows():
 def need_versions(nid, chain):
     """The earlier versions of item `nid` (owner API 1.316, feature need_updates): the items that it took the place of,
     and the items that those took the place of, oldest first, each {id, title, why, options, recommended, raised,
-    ended}. The owner, 22 November 2026: "updating the same card seems correct, so it carries the entire context of
-    what was changed and why". A version never changes after its raise, so an app draws the chain as one card with its
-    history. chain: need_chain_rows(). An item that took no place, or whose earlier item was removed, has []."""
+    ended, steps} (steps: owner API 1.404, need_steps). The owner, 22 November 2026: "updating the same card seems
+    correct, so it carries the entire context of what was changed and why". A version never changes after its raise,
+    so an app draws the chain as one card with its history. chain: need_chain_rows(). An item that took no place, or
+    whose earlier item was removed, has []."""
     rows, seen, todo = [], {nid}, [nid]
     while todo:
         for r in chain.get(todo.pop(), []):
@@ -4501,7 +4510,7 @@ def need_versions(nid, chain):
                 rows.append(r)
                 todo.append(r["id"])
     return [{"id": r["id"], "title": r["title"], "why": r["why"], "options": need_options(r),
-             "recommended": r["recommended"], "raised": r["raised"], "ended": r["answered"]}
+             "recommended": r["recommended"], "raised": r["raised"], "ended": r["answered"], "steps": need_steps(r)}
             for r in sorted(rows, key=lambda r: r["id"])]
 
 
@@ -4654,6 +4663,11 @@ def need_view(row, reads=None):
         view["answer"] = row["answer"][:-len(": " + said["text"])]
     # owner API 1.285: one picture for each option, in the order of `options`, or null: never the row's own text
     view["pictures"] = need_pictures_view(row, None if reads is None else reads[3].get(row["id"], []))
+    # owner API 1.404: the card's steps, each {label, question, options, recommended, ends}, and the indexes that the
+    # owner pressed, or null: never the row's own step_list and step_chose
+    view["steps"], view["steps_chosen"] = need_steps(row), need_steps_chosen(row)
+    view.pop("step_list", None)
+    view.pop("step_chose", None)
     # owner feature need_clarify: the card takes the owner's message under it (POST /ui/needs/<id>/talk), and his
     # talk with the manager there is `talk` (owner API 1.272)
     view["clarify"] = need_unclarified(row) is None
@@ -10817,7 +10831,12 @@ def migrate():
                   # F6, piece 1: the agent and the runtime of the sign-in that the item asks for, in the hub's own
                   # words (need_sign_in), which closes it by itself when the hub reads it signed in, and the server
                   # that its step names, which closes it when the agent runs on another one (need_sign_in_closes)
-                  "sign_in_agent": "TEXT", "sign_in_runtime": "TEXT", "sign_in_server": "TEXT"},
+                  "sign_in_agent": "TEXT", "sign_in_runtime": "TEXT", "sign_in_server": "TEXT",
+                  # owner API 1.404 (the owner's "B: steps", 28 November 2026): an item's steps after the first, as
+                  # JSON (need_step_list: each label, step 1's ends, and each later step's question, options and
+                  # recommended; step 1's options and recommended are the row's own), and the indexes that the owner
+                  # pressed, one for each step pressed, as a JSON list (need_step_answer). Null on every other item
+                  "step_list": "TEXT", "step_chose": "TEXT"},
         # owner API 1.316: the hand of a message of the owner's under a card that the owner did not type (an AI
         # session's or a program's, request_hand), else null: the hub's ask and its second look say that such words are
         # not the owner's, as the line that told them did (NEED_TALK_NOT_HIS). The row keeps it when the talk moves to
@@ -21803,9 +21822,11 @@ CARD_PLAIN = str.maketrans({"‘": "'", "’": "'", "“": '"', "”": '"', "–
 CARD_LINK = re.compile(r"\[([^\]\n]*)\]\([^)\n]*\)")
 # a row of ui_requests that the owner typed: a message, or the answer in words of an item that is no key request and
 # no run, and no row that a connected app sent or an AI session sent through the owner tools (request_hand "tool": the
-# review of 20 November 2026, issue 4); the words of a pressed option are the manager's
+# review of 20 November 2026, issue 4); the words of a pressed option are the manager's, and no answer on a card with
+# steps is typed (owner API 1.404): each line holds the manager's label, which a label of 20 characters would let
+# through as the owner's words, so his words there are quoted only from a message of his own
 CARD_TYPED = ("u.connection IS NULL AND (u.hand IS NULL OR u.hand IN ('app', 'device', 'chat')) AND "
-              "(u.need_id IS NULL OR (n.chosen IS NULL AND n.chose IS NULL AND "
+              "(u.need_id IS NULL OR (n.chosen IS NULL AND n.chose IS NULL AND n.step_list IS NULL AND "
               "COALESCE(n.kind, '') != 'secret' AND n.run_command IS NULL AND (n.recommended IS NULL OR "
               "u.text IS NOT n.recommended)))")      # the press of an agent's recommended words is its words
 CARD_REASON_REFUSAL = (
@@ -23525,6 +23546,21 @@ def t_raise_needs_you(agent, a):
                                                                f"the owner device {blind.split('/', 1)[1]}") +
                 " does not draw them")
             raise ToolError(PICTURES_NOT_DRAWN)
+    # owner API 1.404, before each other check too: an item takes steps only while each of the owner's apps draws them
+    # (apps_draw), and steps take the place of options, recommended and what_to_do on a plain choice
+    steps = None
+    if a.get("steps") not in (None, []):
+        blind = app_not_drawing(NEED_STEPS)
+        if blind:
+            log(agent, "raise_needs_you: steps refused, " + ("the owner's computer" if blind == DRAWS_COMPUTER else
+                                                            f"the owner device {blind.split('/', 1)[1]}") +
+                " does not draw them")
+            raise ToolError(STEPS_NOT_DRAWN)
+        apart = next((k for k in STEPS_NOT_WITH if a.get(k) not in (None, "", [], False)), None)
+        if apart:
+            raise ToolError(f"steps take the place of options, recommended and what_to_do, on a plain choice: leave "
+                            f"{apart} out. Nothing was raised.")
+        steps = need_steps_given(a.get("steps"))
     title = str(a.get("title") or "").strip()
     why = str(a.get("why") or "").strip()
     todo = str(a.get("what_to_do") or "").strip()
@@ -23532,11 +23568,13 @@ def t_raise_needs_you(agent, a):
     sign_in = need_sign_in(a)   # F6, piece 1: a runtime's sign-in, whose title and step are the hub's own
     if sign_in:
         title, todo = sign_in["title"], sign_in["todo"]
-    if not title or not why or not (todo or give):
-        raise ToolError("A Needs-you item needs a title, a why and what_to_do: the one thing that only the owner "
-                        "can do or decide now. If there is no such thing, it is not a Needs-you item: news that the "
-                        "owner must have now goes to message_owner, and the rest waits for the next message that they "
-                        "need.")
+    if not title or not why or not (todo or give or steps):
+        # owner API 1.404: the words name steps only to a manager whose tool has them (tools_for)
+        raise ToolError("A Needs-you item needs a title, a why and what_to_do" +
+                        (", or steps in place of what_to_do" if apps_draw(NEED_STEPS) else "") +
+                        ": the one thing that only the owner can do or decide now. If there is no such thing, it is "
+                        "not a Needs-you item: news that the owner must have now goes to message_owner, and the rest "
+                        "waits for the next message that they need.")
     # owner API 1.285: one picture for each option, only on a plain choice: the hub's own kinds of card have fixed
     # answers, and the owner's Mac signs some of them.
     pictures = picture_ids(a.get("pictures"), "Nothing was raised.")
@@ -23609,6 +23647,15 @@ def t_raise_needs_you(agent, a):
         if repos:
             todo = f"Press Give: it gives {role} {give['level']} access to " + \
                 (f"{repos[0]}." if len(repos) == 1 else f"the {len(repos)} repositories under Details.")
+    if steps:       # owner API 1.404: the row keeps step 1's options, so that each reader of before reads step 1
+        options = json.dumps(steps[0]["options"])
+
+    def offered():
+        """The options that the owner reads: on a card with steps, every step's (owner API 1.404); else the item's
+        options as they stand at the check that asks."""
+        return [o for step in steps for o in step["options"]] if steps else json.loads(options) if options else []
+    # and every step's other words get the checks of a title: its label, and each later question
+    step_texts = [step["label"] for step in steps] + [step["question"] for step in steps[1:]] if steps else []
     multi = a.get("multi")
     if multi is not None and not isinstance(multi, bool):
         raise ToolError("multi is true when the owner may tick several of the options, and false or left out when "
@@ -23642,7 +23689,7 @@ def t_raise_needs_you(agent, a):
     rest = NEED_WHY_REST_SCRIPT if a.get("door_script") is not None or a.get("door_host") is not None else \
         NEED_WHY_REST_NONE if sign_in or a.get("key_swap_server") is not None else NEED_WHY_REST
     wrong = need_words("" if door_title or swap_title or sign_in else title, why, todo,
-                       json.loads(options) if options else (), details, rest=rest)
+                       offered() + step_texts, details, rest=rest)
     if wrong:
         raise ToolError(wrong)
     replaces = None if a.get("replaces") in (None, "") else parse_id(a.get("replaces"), "Needs-you item")
@@ -23750,13 +23797,13 @@ def t_raise_needs_you(agent, a):
     # so no new item takes one (card_route). An item raised before keeps its Run.
     if a.get("run_command") is not None or a.get("run_on") is not None:
         raise ToolError(CARD_ROUTE_REFUSAL)
-    notice = need_is_notice(title, why, todo, *(json.loads(options) if options else ()))
+    notice = need_is_notice(title, why, todo, *step_texts, *offered())
     if notice:
         raise ToolError(notice)
     # the details as the manager wrote them, which the card shows behind Details, as steps, and the options, for the
-    # answer only
-    secret = need_asks_secret(title, why, todo, steps=(str(a.get("details") or ""),),
-                              answer_only=json.loads(options) if options else ())
+    # answer only; a later step's question is a text, so "Send the Stripe API key" there is refused
+    secret = need_asks_secret(title, why, todo, *step_texts, steps=(str(a.get("details") or ""),),
+                              answer_only=offered())
     if secret:
         raise ToolError(secret)
     # The item about a server's key swap names that server, which a manager may give to an agent: it asks for the
@@ -23777,7 +23824,7 @@ def t_raise_needs_you(agent, a):
     # held resource that they name by its short name ("the GitHub App" beside the GitHub MCP server) is no grant that
     # it asks for (the pool default's test run of 25 November 2026)
     asked = str(a.get("needs_access") or "").strip()
-    guard(agent, title, why, todo, details, *(json.loads(options) if options else ()))
+    guard(agent, title, why, todo, details, *offered(), *step_texts)
     if give and fixed:
         raise ToolError("needs_agent goes on an item for access, with no door_call, door_host, github_app, add_device, "
                         "github_key or key_swap_server.")
@@ -23795,14 +23842,15 @@ def t_raise_needs_you(agent, a):
                         f"{NEED_ALSO_CHARS} characters. Nothing was raised.")
     if also:
         guard(agent, also)
-    listed = json.loads(options) if options else ()
+    listed = offered() if steps else json.loads(options) if options else ()
     # the hub's own title and step of a runtime's sign-in say "on your Mac" and name a server, which can be "deploy-1":
-    # only the manager's words are read for fleet work
-    if door_call is None and door_host is None and card_route("" if sign_in else title, why, "" if sign_in else todo,
-                                                              details, listed):
+    # only the manager's words are read for fleet work. A step's label and question are read as a title is
+    if door_call is None and door_host is None and (
+            card_route("" if sign_in else title, why, "" if sign_in else todo, details, listed) or
+            any(card_route(text, "", "", "", ()) for text in step_texts)):
         raise ToolError(CARD_ROUTE_REFUSAL)     # the door's card shows the call that the owner's yes lets through
     # a runtime's sign-in is a person's step, in the hub's own words, which card_reason would read as the manager's
-    reason = "person" if sign_in else None if fixed else card_reason(a, title, why, todo, listed)
+    reason = "person" if sign_in else None if fixed else card_reason(a, title, why, todo, list(listed) + step_texts)
     # after card_reason's own access check (card_access), whose words come first: an agent that holds it does that
     # part, and the door's refusal of the product's own repositories stands, also where the default gives the rest
     mine = None if key_swap_server is not None or sign_in or not about_access else \
@@ -23811,7 +23859,9 @@ def t_raise_needs_you(agent, a):
     if mine:
         raise ToolError(mine)
     ask = need_ask(agent, a.get("ask"))     # owner feature asks: the ask whose work waits for this item
-    recommended = need_recommended(a.get("recommended"), listed, give=give is not None)
+    # owner API 1.404: a card with steps keeps step 1's recommended on its row; each later step's is in step_list
+    recommended = steps[0]["recommended"] if steps else need_recommended(a.get("recommended"), listed,
+                                                                         give=give is not None)
     if recommended and not listed:          # the free words get every check that an option gets
         wrong = need_words("", "", "", (recommended,)) or need_is_notice(recommended) or \
             need_asks_secret(recommended)
@@ -23884,8 +23934,8 @@ def t_raise_needs_you(agent, a):
         nid = ins("INSERT INTO needs(id,title,why,todo,raised,by,options,question,door_call,door_host,github_app,"
                   "add_device,github_key,details,multi,door_script,door_task,door_task_id,key_swap_server,give_agent,"
                   "give_level,give_repos,give_resource,recommended,pictures,sign_in_agent,sign_in_runtime,"
-                  "sign_in_server,questions) "
-                  "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                  "sign_in_server,questions,step_list) "
+                  "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                   (unused_id("needs"), title, why, todo, t0, agent, options, qu["id"] if qu else None, door_call,
                    door_host, github_app, 1 if add_device else None, github_key, details or None,
                    1 if multi else None, door_script, door_task, asking["id"] if asking else None, key_swap_server,
@@ -23895,7 +23945,8 @@ def t_raise_needs_you(agent, a):
                    json.dumps([row["id"] for row in picture_files]) if picture_files else None,
                    sign_in["agent"] if sign_in else None, sign_in["runtime"] if sign_in else None,
                    sign_in["server"] if sign_in else None,
-                   json.dumps([each["id"] for each in qus]) if len(qus) > 1 else None))
+                   json.dumps([each["id"] for each in qus]) if len(qus) > 1 else None,
+                   need_step_list(steps) if steps else None))
         need_takes_pictures(nid, picture_files, t0, old)
         # owner feature asks: the ask that the agent named, else the ask of the item that this one replaces, else the
         # ask of the task whose question it carries to the owner
@@ -23929,6 +23980,14 @@ def t_raise_needs_you(agent, a):
     picks = (" The owner sees your options and presses one: " + ", ".join(json.loads(options)) +
              ". The owner's answer is the words of the one they press, or anything else they write "
              "instead.") if options else ""
+    if steps:                   # owner API 1.404: one question at a time, and one line for each in the answer
+        ends = steps[0]["ends"]
+        picks = (" The owner sees one question at a time: " + "; then ".join(
+            step["label"] + (f", \"{step['question']}\"" if step["question"] else "") +
+            f" ({', '.join(step['options'])})" for step in steps) + ". A press of an option of the last question" +
+            (f", or of {' or '.join(ends)} at the first," if ends else "") + " sends the answer, and the owner's "
+            "own words at any question end the card there. The answer has one line for each question answered: "
+            "\"<label>: <option or the owner's words>\".")
     if picture_files:           # owner API 1.285: which picture stands over which option
         picks += " The card shows each picture over its option: " + ", ".join(
             f"A-{row['id']} over \"{option}\"" for row, option in zip(picture_files, json.loads(options))) + "."
@@ -29681,7 +29740,7 @@ def owner_message_replace(previous, value, request_id, t0, device=False, mention
 def owner_message_rows(request_id, kind, need, value, client, recipient, replaces, t0, origin=None, files=(),
                        chosen=None, task=None, quiet=False, note="", device=False, connection=None, about=None,
                        pictured="", mentions=(), unsure=(), session=None, skills=(), place=NO_OWNER_PLACE,
-                       ask=None, lead="", voice=None):
+                       ask=None, lead="", voice=None, step_chose=None):
     """Inside a transaction: one owner message or answer, from the app (POST /ui/messages, /ui/needs/<id>) or from a
     chat app (origin): the answer of the need, one event and one ui_requests row. The caller checked everything.
     Returns the event ID. task: the task whose session the answer of a secret request goes to (answer_secret), and
@@ -29706,7 +29765,9 @@ def owner_message_rows(request_id, kind, need, value, client, recipient, replace
     (owner_place), which ui_requests.device keeps, so that only a request from the same place corrects or edits it
     (phone_submit); a caller that names none gives a row that no request acts on (NO_OWNER_PLACE). A message that came
     through the hub itself (origin, connection) has the owner's computer's place, whatever the caller names. lead: the
-    hub's line before his words of a message (owner_message_text), never in his stored message."""
+    hub's line before his words of a message (owner_message_text), never in his stored message. step_chose: on a card
+    with steps (owner API 1.404), the indexes that the owner pressed (need_step_answer), which the item keeps beside
+    chosen, the index of his press of step 1."""
     in_transaction("owner_message_rows")
     if origin or connection:
         place = OWNER_COMPUTER_PLACE
@@ -29732,7 +29793,8 @@ def owner_message_rows(request_id, kind, need, value, client, recipient, replace
         said = VOICE_NOTES.get(voice)       # owner feature voice_notes: as in the header of a message
         text = f"[owner{mark}" + (f", {said}" if said else "") + \
             f"] Answer to Needs-you N-{need['id']} ({need['title']}): {value}"
-        DB.execute("UPDATE needs SET answer=?,answered=?,chosen=? WHERE id=?", (value, t0, chosen, need["id"]))
+        DB.execute("UPDATE needs SET answer=?,answered=?,chosen=?,step_chose=? WHERE id=?",
+                   (value, t0, chosen, json.dumps(step_chose) if step_chose else None, need["id"]))
         key_swap_answered_rows(need, chosen, t0)        # a press of an answer of a server's key swap item
         if need["conversation"] and DB.execute("SELECT 1 FROM conversations WHERE id=?",
                                                (need["conversation"],)).fetchone():
@@ -47917,6 +47979,193 @@ def question_picture(agent, row):
     return qu if qu and (agent == qu["asker"] or may_answer(agent, qu, t)) else None
 
 
+# ---- steps on a Needs-you item (owner API 1.404; the owner's "B: steps" of 28 November 2026, with his note "For the
+# same question, one card can be enough... sometimes the agent has multiple questions and answers, so there are too
+# many options!"): two or three questions of one job on one card, which the owner answers in order. One question
+# stays one card with options. The row keeps step 1 in options and recommended, so that each reader of before reads
+# step 1, and the rest in step_list (not "steps": a hub of before gives each column as it is, and an app reads `steps`
+# as a list); the indexes that the owner pressed go into step_chose, and `chose` keeps its one meaning, the options
+# that he ticked. The hub takes steps only while each of the owner's apps said that it draws them (apps_draw), and the
+# answer is one text with a line for each step answered, "<label>: <option or his words>", always with its label.
+NEED_STEPS = "need_steps"               # the name in APP_DRAWS and in UI_FEATURES
+STEPS_MOST = 3                          # questions of one card
+STEP_LABEL_CHARS = 20                   # a step's label: one or two words beside its mark
+STEP_FIELDS = ("label", "question", "options", "recommended", "ends")
+STEPS_TODO_CLAUSE = " Leave it out with steps too."      # in what_to_do's words; tools_for drops it with the field
+# What raise_needs_you says of steps while an app of the owner's does not draw them (apps_draw). One yes for each
+# combination is the card that the owner called confusing, so the words send the manager to one question at a time.
+# They name no app and no device: the hub's log does.
+STEPS_NOT_DRAWN = ("The owner's apps do not show a card with steps yet. Nothing was raised. Raise the first question "
+                   "now, and the next one after the owner's answer.")
+# The fields that an item with steps does not take: steps take the place of the first three, and the rest are ticks,
+# pictures, a grant, a sign-in and the hub's own kinds of card, whose answers are fixed
+STEPS_NOT_WITH = ("options", "recommended", "what_to_do", "multi", "pictures", "needs_agent", "sign_in", "door_call",
+                  "door_host", "door_script", "github_app", "add_device", "github_key", "key_swap_server")
+# The refusals of an answer on a card with steps (need_step_answer) that only a program, a connected app or an AI
+# session meets: the owner's own apps send a whole press, and send typed words that are an option's words as that
+# option's press, by the same compare (door_answer_words; app/vectors/answer-words.json)
+STEPS_PRESS_WORDS = "Press that option: typing its words is no answer."
+STEPS_PRESS_WITH = ("This card has more questions: answer it with steps, the index of the option that the owner "
+                    "pressed at each question.")
+
+
+def need_steps_given(raw, own=()):
+    """The steps of raise_needs_you, checked: [{label, question, options, recommended, ends}], or a ToolError, and
+    nothing is raised. Step 1's question is the title (None here); each later step has its own, with the rules of a
+    title. own: the options that the hub writes itself (a team plan's yes), which keep NEED_OPTION_CHARS. The caller
+    (t_raise_needs_you) gives each label and each later question the checks of a title's words, and every step's
+    options the checks of options' words (need_words, need_is_notice, need_asks_secret, guard, card_route)."""
+    if not isinstance(raw, list) or not 2 <= len(raw) <= STEPS_MOST or not all(isinstance(s, dict) for s in raw):
+        raise ToolError(f"steps is a list of 2 to {STEPS_MOST} questions of one job, each with label, options and "
+                        f"recommended, and question after the first. One question is one card with options, never "
+                        f"steps. Nothing was raised.")
+    out, seen = [], set()
+    for k, step in enumerate(raw, 1):
+        extra = sorted(str(x) for x in set(step) - set(STEP_FIELDS))
+        if extra:
+            raise ToolError(f"A step has label, question, options, recommended and ends, and not {', '.join(extra)}. "
+                            f"Nothing was raised.")
+        label = step.get("label").strip() if isinstance(step.get("label"), str) else ""
+        if not label or len(label) > STEP_LABEL_CHARS or ":" in label or any(ord(c) < 32 or ord(c) == 127
+                                                                             for c in label):
+            raise ToolError(f"The label of step {k} is one or two words beside its mark: 1 to {STEP_LABEL_CHARS} "
+                            f"characters on one line, with no \":\", which the answer puts after it. Nothing was "
+                            f"raised.")
+        if label.casefold() in seen:
+            raise ToolError(f"Two steps have the label {label}: each label is its own, so that each asker finds its "
+                            f"line in the answer. Nothing was raised.")
+        seen.add(label.casefold())
+        question = step.get("question")
+        if k == 1:
+            if question not in (None, ""):
+                raise ToolError("The first step has no question: its question is the title. Nothing was raised.")
+        else:
+            question = question.strip() if isinstance(question, str) else ""
+            if not question or len(question) > NEED_TITLE_CHARS or any(ord(c) < 32 or ord(c) == 127
+                                                                       for c in question):
+                raise ToolError(f"Step {k} needs its question, as a title: one line of 1 to {NEED_TITLE_CHARS} "
+                                f"characters. Nothing was raised.")
+        options = check_need_options(step.get("options"), own=own)
+        if options is None:
+            raise ToolError(f"Step {k} needs its options: 2 to {NEED_OPTIONS_MAX}, each at most {ADVICE_OPTION_CHARS} "
+                            f"characters. Nothing was raised.")
+        options = json.loads(options)
+        recommended = need_recommended(step.get("recommended"), options)
+        if recommended is None:
+            raise ToolError(f"Step {k} needs recommended: the one of its options that you recommend. Nothing was "
+                            f"raised.")
+        ends = step.get("ends")
+        if ends in (None, []):
+            ends = []
+        elif k > 1:
+            raise ToolError("ends goes on the first step only: its options that end the card, such as No. Nothing was "
+                            "raised.")
+        elif not isinstance(ends, list) or not all(isinstance(e, str) for e in ends):
+            raise ToolError("ends is a list of options of the first step, word for word, for example [\"No\"]. Nothing "
+                            "was raised.")
+        else:       # matched as recommended is: in any case, and kept in the option's own words
+            found = [next((o for o in options if o.casefold() == e.strip().casefold()), None) for e in ends]
+            if None in found:
+                raise ToolError("ends names options of the first step, word for word: " + "; ".join(options) +
+                                ". Nothing was raised.")
+            ends = [o for o in options if o in found]
+            if len(ends) == len(options):
+                raise ToolError("ends cannot hold every option of the first step: one of them goes on to the next "
+                                "question. Nothing was raised.")
+        out.append({"label": label, "question": question if k > 1 else None, "options": options,
+                    "recommended": recommended, "ends": ends})
+    return out
+
+
+def need_step_list(steps):
+    """needs.step_list of checked steps (need_steps_given, a team plan's): each step's label, step 1's ends, and each
+    later step's question, options and recommended, as JSON. Step 1's options and recommended are the row's own."""
+    return json.dumps([{"label": steps[0]["label"], "ends": list(steps[0]["ends"])}] +
+                      [{"label": s["label"], "question": s["question"], "options": list(s["options"]),
+                        "recommended": s["recommended"]} for s in steps[1:]], ensure_ascii=False)
+
+
+def need_steps(row):
+    """The steps of a Needs-you item as the apps read them (owner API 1.404): each {label, question, options,
+    recommended, ends}, step 1's question the title and its options and recommended the row's, and ends [] where a step
+    has none, never null. None for an item with no steps, which is each item of before, and for a row whose step_list
+    cannot be read."""
+    keys = row.keys() if hasattr(row, "keys") else ()
+    raw = row["step_list"] if "step_list" in keys else None
+    try:
+        kept = json.loads(raw) if raw else None
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(kept, list) or len(kept) < 2 or not all(isinstance(s, dict) for s in kept):
+        return None
+    return [{"label": str(kept[0].get("label") or ""), "question": row["title"], "options": need_options(row),
+             "recommended": row["recommended"], "ends": [str(e) for e in kept[0].get("ends") or []]}] + \
+        [{"label": str(s.get("label") or ""), "question": str(s.get("question") or ""),
+          "options": [str(o) for o in s.get("options") or []], "recommended": s.get("recommended"), "ends": []}
+         for s in kept[1:]]
+
+
+def need_steps_chosen(row):
+    """The indexes that the owner pressed on a card with steps, one for each step pressed (owner API 1.404), or None:
+    an item with no steps, one with no answer, and an answer in words at step 1."""
+    keys = row.keys() if hasattr(row, "keys") else ()
+    raw = row["step_chose"] if "step_chose" in keys else None
+    try:
+        got = json.loads(raw) if raw else None
+    except (ValueError, TypeError):
+        return None
+    return got if isinstance(got, list) and all(isinstance(i, int) and not isinstance(i, bool) for i in got) else None
+
+
+def need_step_answer(need, steps, stepped=None, choice=None, words=None, phone=False, own_app=True):
+    """The owner's answer on a card with steps (owner API 1.404), for POST /ui/needs/<id> (phone_submit) and for the
+    board, both under LOCK: (text, step_chose), or a Refusal, and nothing is written. Each line of the text has its
+    step's label. One of four ways:
+    - choice: an option of step 1 that ends the card (No): "<label 1>: No", and [choice]. An option that goes on is
+      the press of an app that shows no steps: its 400 has the catalog's words for the owner's own apps (own_app:
+      steps_newest_app), and words that name steps for a connected app, an AI session or a program;
+    - stepped and no words: a whole press, one index for each step, and a line for each: "<label>: <option>";
+    - stepped and words: the lines of the steps pressed, then "<label k>: <words>" at the step after them;
+    - words alone: "<label 1>: <words>", and no step_chose.
+    Words at step k that are an option of step k (door_answer_words), other than an option of step 1 that ends the
+    card, are refused, so that a typed "Yes" never closes a card with half a decision; the words are compared before the label
+    is put before them. On a team card the refusal is today's, by the device (phone: TEAM_PRESS_WHERE, else
+    TEAM_PRESS_WORDS). The caller checked the body's shape: stepped a list of whole numbers of 0 or more, choice an
+    index of step 1's options, words stripped."""
+    labels, first = [s["label"] for s in steps], steps[0]
+    if choice is not None:
+        option = first["options"][choice]
+        if option not in first["ends"]:
+            if own_app:
+                raise Refusal(400, code="steps_newest_app")
+            raise Refusal(400, STEPS_PRESS_WITH)
+        return f"{labels[0]}: {option}", [choice]
+    pressed = list(stepped or [])
+    if len(pressed) > len(steps):
+        raise Refusal(400, f"steps holds at most one index for each of the {len(steps)} questions of this card")
+    for k, index in enumerate(pressed):
+        if index >= len(steps[k]["options"]):
+            raise Refusal(400, f"steps: the index of question {k + 1} is 0 to {len(steps[k]['options']) - 1}")
+    if pressed and first["options"][pressed[0]] in first["ends"]:
+        raise Refusal(400, f"\"{first['options'][pressed[0]]}\" ends the card, so its press is a choice, not steps")
+    lines = [f"{labels[k]}: {steps[k]['options'][index]}" for k, index in enumerate(pressed)]
+    if words is None:
+        if len(pressed) < len(steps):
+            raise Refusal(400, "a press of an option that goes on to the next question sends nothing: steps holds an "
+                               "index for each question, or the indexes before the owner's words in answer")
+        return "\n".join(lines), pressed
+    if len(pressed) == len(steps):
+        raise Refusal(400, "steps holds an index for each question, so the answer carries no words")
+    if not words:
+        raise Refusal(400, "on a card with steps, files go with words: the answer carries the owner's words")
+    k, said = len(pressed), door_answer_words(words)
+    if said and any(said == door_answer_words(o) for o in steps[k]["options"] if k or o not in first["ends"]):
+        if team_card(need) is not None:
+            raise Refusal(409, TEAM_PRESS_WHERE if phone else TEAM_PRESS_WORDS)
+        raise Refusal(409, STEPS_PRESS_WORDS)
+    return "\n".join(lines + [f"{labels[k]}: {words}"]), pressed or None
+
+
 # ---- pictures on a Needs-you item (owner API 1.285): the manager puts one picture on each option, in the order of
 # the options. The options stay plain words, and a press of an option's words is the answer, so an app of before draws
 # the card of today and sends the answer of today. The hub takes pictures only while each of the owner's apps said
@@ -57780,17 +58029,22 @@ def grant_resource(by, rid, agent, level, phrase, folder=None):
 
 def need_names_server(row, server):
     """True when the owner pressed or ticked an option of this Needs-you item that names `server` as a whole name
-    (box-1 is not box-10). A typed answer names nothing here: the manager's options carry the names."""
+    (box-1 is not box-10). A typed answer names nothing here: the manager's options carry the names. On a card with
+    steps (owner API 1.404) each step's pressed option is read in that step's own options: step 1's by chosen, each
+    later one's from step_chose."""
     options = need_options(row)
     keys = row.keys() if hasattr(row, "keys") else ()
-    picked = [row["chosen"]] if row["chosen"] is not None else []
+    picked = [(options, row["chosen"])] if row["chosen"] is not None else []
     try:
-        picked += json.loads(row["chose"]) if "chose" in keys and row["chose"] else []
+        picked += [(options, i) for i in (json.loads(row["chose"]) if "chose" in keys and row["chose"] else [])]
     except (ValueError, TypeError):
         pass
+    steps = need_steps(row)
+    if steps is not None:
+        picked += [(steps[k]["options"], i) for k, i in enumerate(need_steps_chosen(row) or []) if 0 < k < len(steps)]
     pattern = re.compile(rf"(?<![A-Za-z0-9._-]){re.escape(server)}(?![A-Za-z0-9._-])")
-    return any(isinstance(i, int) and not isinstance(i, bool) and 0 <= i < len(options) and pattern.search(options[i])
-               for i in picked)
+    return any(isinstance(i, int) and not isinstance(i, bool) and 0 <= i < len(listed) and pattern.search(listed[i])
+               for listed, i in picked)
 
 
 def t_move_agent(agent, a):
@@ -58314,16 +58568,18 @@ def team_manager_refusal():
     return None
 
 
-def team_plan_effect(changes, name=None, shown=True):
+def team_plan_effect(changes, name=None, shown=True, steps=False):
     """What a plan does, from the fleet as it stands, with no write: a TeamPassing for a change that cannot be made now
     but can later, a ToolError for one that cannot be made, else {team, files, job, after, details, options, names,
-    said, digest, sizes, profiles, rev, access}; sizes: (role, characters before, after) of each profile that it
-    changes; profiles: each profile change as profile_order reads it. name: the name that the owner pressed for the new
-    agent of an add, which is the one name checked; without it every name is checked, and the first stands in. The
-    digest is of the plan and of the facts that the card shows (the agents, people, accounts, access and files that it
-    touches, and the value before of each field that it changes), never of the time, of the names' own state or of the
-    rest of the fleet: a check at the press finds the same digest exactly when nothing that the card showed changed.
-    shown=False: no card shows it (an order, F15), so its Details may be longer than a card shows."""
+    said, digest, sizes, profiles, rev, access, steps}; steps=True: the owner's apps draw steps (owner API 1.404), so
+    an add of 2 to STEPS_MOST names gets its card's two steps (team_card_steps), whose Details name no name; else steps
+    is None. sizes: (role, characters before, after) of each profile that it changes; profiles: each profile change as
+    profile_order reads it. name: the name that the owner pressed for the new agent of an add, which is the one name
+    checked; without it every name is checked, and the first stands in. The digest is of the plan and of the facts that
+    the card shows (the agents, people, accounts, access and files that it touches, and the value before of each field
+    that it changes), never of the time, of the names' own state or of the rest of the fleet: a check at the press finds
+    the same digest exactly when nothing that the card showed changed. shown=False: no card shows it (an order, F15), so
+    its Details may be longer than a card shows."""
     rev = kit_revision(fresh=True)
     passing = team_unread()
     if not rev:
@@ -58335,11 +58591,11 @@ def team_plan_effect(changes, name=None, shown=True):
     before = json.loads(json.dumps(team))
     ctx = {"rev": rev, "team": team, "mgr": manager_name(), "name": name, "files": {}, "facts": [], "parts": [],
            "access": [], "said": [], "job": None, "names": [], "phrases": [], "sizes": [], "profiles": [],
-           "after": {"profiles": False, "moved": [], "left": [], "removed": None, "added": None}}
-    steps = {"add": team_add, "remove": team_remove, "profile": team_profile, "settings": team_settings,
-             "lines": team_lines, "owner_file": team_owner_file}
+           "after": {"profiles": False, "moved": [], "left": [], "removed": None, "added": None}, "steps": steps}
+    makers = {"add": team_add, "remove": team_remove, "profile": team_profile, "settings": team_settings,
+              "lines": team_lines, "owner_file": team_owner_file}
     for c in changes:
-        steps[c["kind"]](ctx, c)
+        makers[c["kind"]](ctx, c)
     try:
         validate_team(ctx["team"])
     except ValueError as e:
@@ -58354,7 +58610,24 @@ def team_plan_effect(changes, name=None, shown=True):
                                        default=str).encode()).hexdigest()
     return {"team": ctx["team"], "files": ctx["files"], "job": ctx["job"], "after": ctx["after"], "details": details,
             "options": team_plan_options(ctx), "names": ctx["names"], "said": ctx["said"], "digest": digest,
-            "sizes": ctx["sizes"], "profiles": ctx["profiles"], "rev": rev, "access": ctx["access"]}
+            "sizes": ctx["sizes"], "profiles": ctx["profiles"], "rev": rev, "access": ctx["access"],
+            "steps": team_card_steps(ctx) if team_card_stepped(ctx) else None}
+
+
+def team_card_stepped(ctx):
+    """True when a plan's card has steps (owner API 1.404): the owner's apps draw them (team_plan_effect's steps), and
+    it adds an agent of 2 to STEPS_MOST names. One name, or apps that do not draw steps: the card of before."""
+    return bool(ctx.get("steps")) and 2 <= len(ctx["names"]) <= STEPS_MOST
+
+
+def team_card_steps(ctx):
+    """The two steps of a team card (owner API 1.404), as need_steps_given gives steps: Add, the one yes with no name
+    and No, which ends the card; then Name, "Which name?", the names as the owner's apps write them, the first
+    recommended, as the plan marks its first name (owner API 1.269)."""
+    yes = team_plan_options(ctx, named=False)
+    names = [agent_name(n, (ctx.get("team") or {}).get("agents") or {}) for n in ctx["names"]]
+    return [{"label": "Add", "question": None, "options": yes, "recommended": yes[0], "ends": ["No"]},
+            {"label": "Name", "question": "Which name?", "options": names, "recommended": names[0], "ends": []}]
 
 
 def team_details_fit(details):
@@ -58365,15 +58638,18 @@ def team_details_fit(details):
                         f"other.")
 
 
-def team_plan_options(ctx):
+def team_plan_options(ctx, named=True):
     """The card's options, each in at most NEED_OPTION_CHARS characters, and No: one yes for each name of a new agent,
-    else one yes. A yes names an add or a removal first, whatever the order of the plan, because those are what a
-    press does that the owner most needs to see, and then, after "; also", each other change in words, never as a
-    count (the owner, 26 November 2026, of "Yes: add nico, ..., and 1 more change": "what do you mean by "1 more
-    change"??? very confusing!"). The first words that fit: the first change's longest words with the long words of
-    the rest, then with their short words, then its shorter words in the same two ways; else its longest words that
-    fit with "; also more under Details", which always fits. Equal short words of two changes say it once ("change 2
-    knowledge files"). An agent is named as the owner's apps name it (agent_name, with the owner's spelling)."""
+    else one yes. named=False: the one yes of a card with steps (owner API 1.404), whose add names no name, because the
+    owner presses the name at the next question, and no title, which the card's title says: "add it on <server><apps>",
+    else "add it<apps>", as his pictures B and P draw it. A yes names an add or a removal first, whatever the order of
+    the plan, because those are what a press does that the owner most needs to see, and then, after "; also", each other
+    change in words, never as a count (the owner, 26 November 2026, of "Yes: add nico, ..., and 1 more change": "what do
+    you mean by "1 more change"??? very confusing!"). The first words that fit: the first change's longest words with
+    the long words of the rest, then with their short words, then its shorter words in the same two ways; else its
+    longest words that fit with "; also more under Details", which always fits. Equal short words of two changes say it
+    once ("change 2 knowledge files"). An agent is named as the owner's apps name it (agent_name, with the owner's
+    spelling)."""
     phrases = sorted(ctx["phrases"], key=lambda p: p[0])     # stable: the rest in the plan's order
     add = ctx.get("add_phrase")
     tail = "; also more under Details"
@@ -58404,6 +58680,8 @@ def team_plan_options(ctx):
                                      "MCP servers"), ("repo", "a repository", "repositories")) if k in kinds]
         apps = f", with {', '.join(said[:-1]) + ' and ' + said[-1] if len(said) > 1 else said[0]}" if said else ""
         rest = [p for p in phrases if p is not add]
+        if not named:
+            return [yes([f"add it on {add_to['server']}{apps}", f"add it{apps}"], rest), "No"]
         return [yes([f"add {agent_name(n, agents_now)}, {add_to['title']}, on {add_to['server']}{apps}",
                      f"add {agent_name(n, agents_now)} on {add_to['server']}{apps}",
                      f"add {agent_name(n, agents_now)}{apps}"], rest)
@@ -58669,8 +58947,10 @@ def team_add(ctx, c):
     whole = "\n\n".join((f"**{s['title']}.**\n\n{s['text']}" if BLOCK_START.match(s["text"]) else
                          f"**{s['title']}.** {s['text']}") for s in sections)
     ctx["parts"].append(
-        f"**Add {title} on {server}**\n\n"
-        f"- Its name: the one that you press ({', '.join(names)}).\n"
+        f"**Add {title} on {server}**\n\n" +
+        # owner API 1.404: a card with steps names no name in its Details: the owner presses it at the question Name
+        ("" if ctx.get("steps") and 2 <= len(names) <= STEPS_MOST else
+         f"- Its name: the one that you press ({', '.join(names)}).\n") +
         f"- Server: {server}, with {len(here)} agent{'' if len(here) == 1 else 's'} now and "
         f"{gb(free)} GB of memory free.\n"
         f"- AI: {runtime_label(runtime)}. After your yes it installs. Then its page in Founderizer asks for your "
@@ -60311,11 +60591,19 @@ def t_change_team(agent, a):
             raise ask_refused
     with LOCK:
         team_plan_busy()
-        effect = team_plan_effect(changes)
+        # owner API 1.404: an add of two or three names is a card with steps while the owner's apps draw them
+        effect = team_plan_effect(changes, steps=apps_draw(NEED_STEPS))
+        steps = effect["steps"]
+        named = next((n for n in effect["names"] if re.search(rf"(?<![A-Za-z0-9-]){re.escape(n)}(?![A-Za-z0-9-])",
+                                                              f"{title}\n{why}", re.I)), None) if steps else None
+        if named:               # the title of the owner's card with steps names nobody, as his picture B draws it
+            raise ToolError(f"{agent_name(named)} is one of the names: name nobody in the title or the why, because "
+                            f"the owner chooses the name in the card")
         details = effect["details"] + (f"\n\n**{shown_role(agent)}'s words**\n\n{team_quote(words)}" if words else "")
         if len(details) > TEAM_PLAN_DETAILS_CHARS:
             raise ToolError("The card cannot show this plan with your words: shorten words, or split the plan.")
-        options = check_need_options(effect["options"], own=effect["options"])     # the hub's own yes and No
+        shown = steps[0]["options"] if steps else effect["options"]
+        options = check_need_options(shown, own=shown)          # the hub's own yes and No
         said_no = team_plan_said_no(agent, changes, effect)        # rule C: the owner's No holds
         if said_no:
             raise ToolError(said_no)
@@ -60327,11 +60615,19 @@ def t_change_team(agent, a):
         # owner API 1.269: the plan is the manager's own, so the card marks its first yes, the yes of the first of a
         # new agent's names, as the answer that the manager recommends (the owner, 20 November 2026: one recommended
         # answer on every card)
-        text = (f"Raised N-{nid}. The owner's card shows your title and why, and the hub's options ("
+        head = (f"Raised N-{nid}. The owner's card shows your title and why, and the hub's options ("
                 + "; ".join(picks) + "; No), the first marked as the answer that you recommend, and Details. Only a "
                 "press of a yes option, in Founderizer on the Mac or a "
                 "PC, makes the change: the hub checks it again then, makes it, and tells you what it did. No, or an "
-                "answer in words, changes nothing, and its words come to you." +
+                "answer in words, changes nothing, and its words come to you.")
+        if steps:               # owner API 1.404: the two questions, the yes with no name and then the name
+            head = (f"Raised N-{nid}. The owner's card shows your title and why, Details, and two questions: Add, "
+                    f"with the hub's options ({picks[0]}; No), then Name, \"Which name?\", with the names ("
+                    + "; ".join(steps[1]["options"]) + "), the first of each marked as the answer that you recommend. "
+                    "Only a press of the yes and then of a name, in Founderizer on the Mac or a PC, makes the change "
+                    "with that name: the hub checks it again then, makes it, and tells you what it did. No, or an "
+                    "answer in words at either question, changes nothing, and its words come to you.")
+        text = (head +
                 (f" It replaces N-{old['id']}." if old else "") +
                 " A new plan replaces this card; withdraw_need closes it." +
                 # the Founderizer team, 21 November 2026: a card "Shorten Marketing's profile" moved its method to a
@@ -60342,9 +60638,11 @@ def t_change_team(agent, a):
                          "an empty text, which removes it; a required section takes shorter words." if size > was
                          else "") for role, was, size in effect["sizes"]))
         with transaction():
-            DB.execute("INSERT INTO needs(id,title,why,todo,raised,by,options,details,team_plan,ask,recommended) "
-                       "VALUES(?,?,?,?,?,?,?,?,?,?,?)", (nid, title, why, "", t0, agent, options, details, kept,
-                                                         ask or (old["ask"] if old and not own else None), picks[0]))
+            DB.execute("INSERT INTO needs(id,title,why,todo,raised,by,options,details,team_plan,ask,recommended,"
+                       "step_list) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                       (nid, title, why, "", t0, agent, options, details, kept,
+                        ask or (old["ask"] if old and not own else None), picks[0],
+                        need_step_list(steps) if steps else None))
             if old:     # the old card leaves, and the owner's talk under it moves along, as at a replaces
                 DB.execute("UPDATE needs SET answer=?, answered=?, answered_by=?, replaced_by=? WHERE id=? AND "
                            "answer IS NULL", (f"Replaced by {shown_role(agent)} with a new plan: {title}", t0, agent, nid,
@@ -60486,29 +60784,38 @@ def team_plan_moved_close(need, why, reason):
         team_plan_close(need, reason)
 
 
-def team_press(need, choice, value, device, connection):
+def team_press(need, choice, value, device, connection, stepped=None):
     """The owner's answer of a team card, under the answer's lock and before it is written (phone_submit): None for an
     answer that goes on as every answer does (No, or words that are not a yes option), a (status, answer) that refuses
     it, or {"name"} for a press of a yes option that passed the plan's second check. A client that shows no Details
     is refused first, for words that are a yes option's own words too. A refusal that can pass by itself leaves the
     card for a later press; any other, and a fact of the card that changed, closes it, so the owner never sees a yes
     that did nothing. device: the owner device that the route checked (phone_submit), None for the owner's computer,
-    whose class decides: never a lookup of the address after the answer's wait."""
+    whose class decides: never a lookup of the address after the answer's wait.
+    stepped: the indexes of a card with steps (owner API 1.404), whose step 1 is the yes with no name and No, and step
+    2 the names: a yes is the whole press [0, k], and its name is the plan's k-th. No (choice 1) and words close the
+    card and change nothing; need_step_answer refused words that are an option's words before this."""
     plan = team_card(need)
     if plan is None:
         return None
-    yes = need_options(need)[:-1]
-    if choice is None:
-        said = door_answer_words(value or "")
-        if not (said and any(said == door_answer_words(p) for p in yes)):
-            return None                 # words of the owner's own, which close the card and change nothing
-    elif choice >= len(yes):
-        return None                     # No: the card closes with the owner's answer, and nothing changes
+    if need_steps(need) is not None:
+        if not stepped or len(stepped) != 2 or stepped[0] != 0:
+            return None                 # No, or the owner's words at either question
+        named = stepped[1]
+    else:
+        yes = need_options(need)[:-1]
+        if choice is None:
+            said = door_answer_words(value or "")
+            if not (said and any(said == door_answer_words(p) for p in yes)):
+                return None             # words of the owner's own, which close the card and change nothing
+        elif choice >= len(yes):
+            return None                 # No: the card closes with the owner's answer, and nothing changes
+        named = choice
     if connection is not None or owner_device_class(device) not in TEAM_PRESS_CLIENTS:
         return (409, {"error": TEAM_PRESS_WHERE})
-    if choice is None:
+    if named is None:
         return (409, {"error": TEAM_PRESS_WORDS})
-    name = plan["names"][choice] if plan.get("names") else None
+    name = plan["names"][named] if plan.get("names") else None
     try:
         effect = team_plan_effect(plan["changes"], name)
         reason = None if effect["digest"] == plan["digest"] else TEAM_PLAN_CHANGED
@@ -60528,14 +60835,23 @@ def team_press(need, choice, value, device, connection):
     return (409, {"error": TEAM_PRESS_CHANGED.format(by=shown_role(need["by"]))})
 
 
-def team_answer_note(need, choice):
+def team_answer_note(need, choice, stepped=None):
     """The hub's words after the owner's answer of a team card, for the manager's event (owner_message_rows note), or
-    None for every other item: what happens now, so that the manager does not do it a second time."""
+    None for every other item: what happens now, so that the manager does not do it a second time. stepped: the
+    indexes of a card with steps (owner API 1.404): a whole press [0, k] is a yes, which team_press checked; a list
+    that ends before the names is words at the question Name."""
     plan = team_card(need)
     if plan is None:
         return None
-    if choice is not None and choice < len(need_options(need)) - 1:
+    steps = need_steps(need)
+    made = (stepped is not None and len(stepped) == len(steps) and stepped[0] == 0) if steps is not None else \
+        choice is not None and choice < len(need_options(need)) - 1
+    if made:
         return " The hub makes this plan now, and tells you what it did: do nothing for it yourself."
+    if steps is not None and stepped:
+        return (" Nothing changed: the owner wrote their own words at the question Name. If their words are a name for "
+                "the new agent, write a new plan (change_team) with that name in names; if they ask for another "
+                "change, write a new plan; if they ask you something, answer in a new item.")
     return (" Nothing changed. If the owner's words ask for another change, write a new plan (change_team); if they "
             "ask you something, answer in a new item.")
 
@@ -66308,7 +66624,7 @@ TOOLS = [
                        "step: the exact steps (each page as its full address, with what to click there by the words "
                        "on its buttons; what the hand does at a machine; a numbered list for more than one step), and "
                        "never a command. If there is none, do not raise the item. With needs_agent (Give is the step) "
-                       "or sign_in, leave it out: the hub writes it."},
+                       "or sign_in, leave it out: the hub writes it." + STEPS_TODO_CLAUSE},
         "reason": {"type": "string", "enum": list(CARD_REASONS), "description": "Why only the owner can do it, for "
                    "every item but the door's, an App's, a phone's, an App key's and a key swap's: money, access "
                    "(with needs_access), decision (with owner_words) or person."},
@@ -66356,6 +66672,18 @@ TOOLS = [
                                     f"the answer reads right with no picture: \"Dark, the bottle\", never \"Option "
                                     f"1\". With pictures, one option is enough. Not on an item with needs_agent, "
                                     f"door_call, door_host, github_app, add_device, github_key or key_swap_server."},
+        # owner API 1.404; tools_for takes the field away while an app of the owner's does not draw steps. The words
+        # say "question": "step" names the owner's own hand step in this tool
+        "steps": {"type": "array", "minItems": 2, "maxItems": STEPS_MOST, "items": {"type": "object", "properties": {
+            "label": {"type": "string"}, "question": {"type": "string"},
+            "options": {"type": "array", "items": {"type": "string"}}, "recommended": {"type": "string"},
+            "ends": {"type": "array", "items": {"type": "string"}}}, "required": ["label", "options", "recommended"]},
+                  "description": "In place of options, recommended and what_to_do, for two or three questions of one "
+                                 "job: one step each, which the owner answers in order on one card. One question is "
+                                 "one card with options, never steps. Each step: label (one or two words), options, "
+                                 "recommended, and after the first, question (the first's is the title). ends: "
+                                 "options of step 1 that end the card, such as No. The answer has one line for each "
+                                 "step answered: \"<label>: <option or the owner's words>\"."},
         "question_id": {"type": "string", "description": "The question with you that only the owner can settle, "
                         "for example Q-4: the item quotes its asker behind Details, the owner's answer and its files go back to it as the answer, "
                         "and the item closes by itself when the question is answered another way or, with no default, "
@@ -68187,6 +68515,17 @@ def tools_for(agent, context=None, cut=True):
         tools = [dict(t, inputSchema=dict(t["inputSchema"], properties={
             k: v for k, v in t["inputSchema"]["properties"].items() if k != "pictures"}))
             if t["name"] == "raise_needs_you" else t for t in tools]
+    # And the guard of an item's steps (owner API 1.404), the same way: no `steps`, and no word of them in what_to_do,
+    # while one of the owner's apps does not draw them
+    if any(t["name"] == "raise_needs_you" for t in tools) and not apps_draw(NEED_STEPS):
+        def unstepped(fields):
+            out = {k: v for k, v in fields.items() if k != "steps"}
+            if "what_to_do" in out:
+                out["what_to_do"] = dict(out["what_to_do"], description=out["what_to_do"]["description"].replace(
+                    STEPS_TODO_CLAUSE, ""))
+            return out
+        tools = [dict(t, inputSchema=dict(t["inputSchema"], properties=unstepped(t["inputSchema"]["properties"])))
+                 if t["name"] == "raise_needs_you" else t for t in tools]
     # A session one of whose tools takes pictures reads where a picture can go, in the words of attach_file and of
     # that tool: no other session reads of a field that it does not have.
     takes = [t["name"] for t in tools if t["name"] in PICTURE_TOOLS and "pictures" in t["inputSchema"]["properties"]]
@@ -95713,22 +96052,24 @@ NEED_TOOL_RULE = (" If it asks for a rule, put the rule's words on a card, and t
                   "why answers what it asked.")
 
 
-def need_words_note(need, choice, ticked, value=None, hand=None):
+def need_words_note(need, choice, ticked, value=None, hand=None, pressed=False):
     """The hub's words after an answer that the owner typed to a Needs-you item of the manager's: their own words are
     also their one reply on the card (the owner, 13 November 2026: "lets use the free-type text input as the general
     reply too, so we can remove the discuss option completely"). The words close the item as every answer does, so a
     question back gets its reply as a new item, where the owner answered. And words that say the item went the wrong
     way send the manager to the line that sent it (the owner, 17 November 2026: a card is the last step). "" for an option, ticked options, a person's
     question and an item of another agent. hand: request_hand of the answer; an AI session's answer ("tool") says so to
-    every agent's item, pressed or in words, and never "The owner wrote this in their own words" (NEED_TOOL_WORDS)."""
+    every agent's item, pressed or in words, and never "The owner wrote this in their own words" (NEED_TOOL_WORDS).
+    pressed: a whole press of a card with steps (owner API 1.404), which is a press as a choice is; its list with words
+    is words."""
     if not owner_force(hand) and need is not None and not need["conversation"]:
         tool = hand == "tool"
-        if choice is not None or ticked is not None:
+        if choice is not None or ticked is not None or pressed:
             return NEED_TOOL_PRESSED if tool else NEED_PROGRAM_PRESSED
         return (" Words give nothing on a card with Give: the access was not given."
                 if need_give_view(need) is not None else "") + (NEED_TOOL_WORDS if tool else NEED_PROGRAM_WORDS) + \
             (NEED_TOOL_RULE if need["by"] == manager_name() else "")
-    if need is None or choice is not None or ticked is not None or need["conversation"] or \
+    if need is None or choice is not None or ticked is not None or pressed or need["conversation"] or \
             need["by"] != manager_name():
         return ""
     if "recommended" in need.keys() and need["recommended"] and value == need["recommended"]:
@@ -95776,7 +96117,7 @@ JOB_NOTE = ("[hub] The release job on the owner's Mac sent this message. The own
 JOB_QUOTE_MARKS = '"\u201c\u201d\u201e\u201f\u2033\u00ab\u00bb\u2039\u203a\uff02\u301d\u301e\u301f'
 JOB_QUOTES = str.maketrans(dict.fromkeys(JOB_QUOTE_MARKS, "'") | {"\\": "/"})
 JOB_ONLY = ("attachments", "about", "mentions", "skills", "replaces_request_id", "choice", "choices", "ran",
-            "statement", "signature")       # each other part of a message, and each part of an answer
+            "statement", "signature", "steps")      # each other part of a message, and each part of an answer
 JOB_ONLY_WORDS = ("a message of the release job is its text alone: it carries no attachments, about, mentions, skills, "
                   "replaces_request_id or part of an answer")
 JOB_RECIPIENT_WORDS = "a message of the release job goes to the fleet's manager only: send it with no recipient"
@@ -95972,6 +96313,22 @@ def phone_submit(data, client, need_id=None, address=None, connection=None, sess
         # a login that the output printed is in no row and no message; a mask can make the text longer, so the end is
         # cut again after it
         ran_output = need_run_tail(mask_secrets(output), NEED_RUN_OUTPUT_CHARS)
+    # owner API 1.404: the owner's presses on a card with steps, one index for each question that he pressed, in order;
+    # with answer, his words at the question after them. A whole press has no answer (step_pressed), and keeps choice
+    # None: need_step_answer writes its text and its indexes under LOCK
+    stepped, step_chose = data.get("steps"), None
+    if stepped is not None:
+        if need_id is None or choice is not None or ticked is not None or ran is not None or yes is not None or \
+                signed is not None:
+            return (400, {"error": "steps answers a Needs-you item with steps, with no choice, choices, ran, "
+                                   "statement or signature"})
+        if not isinstance(stepped, list) or not stepped or len(stepped) > STEPS_MOST or \
+                any(isinstance(i, bool) or not isinstance(i, int) or i < 0 for i in stepped):
+            return (400, {"error": "steps is the list of the indexes of the options that the owner pressed, one for "
+                                   "each question in order"})
+        if files and data.get("answer") is None:
+            return (400, {"error": "files go with the owner's words: an answer with steps and files carries answer"})
+    step_pressed = stepped is not None and data.get("answer") is None
     if choice is not None:
         if need_id is None:
             return (400, {"error": "choice answers a Needs-you item"})
@@ -95980,7 +96337,7 @@ def phone_submit(data, client, need_id=None, address=None, connection=None, sess
         if data.get("answer") is not None:
             return (400, {"error": "an answer by choice carries no answer text: the words of the option "
                                    "are the answer"})
-    elif ticked is None and ran is None:
+    elif ticked is None and ran is None and not step_pressed:
         if value is None and (files or gives):
             value = ""                  # the files, or the skills that he gives, are the message
         if not isinstance(value, str) or len(value) > 16000 or (not value.strip() and not files and not gives):
@@ -96142,6 +96499,27 @@ def phone_submit(data, client, need_id=None, address=None, connection=None, sess
                 value = "; ".join(picks[c] for c in ticked)
                 if secret_hit(value):
                     return (422, refusal_words.answer("login_as_text"))
+            # owner API 1.404: an answer on a card with steps is one text with a line for each question answered, and
+            # the indexes that he pressed (need_step_answer), made here from the body and the row alone, so that the
+            # replay below compares the same text. Its refusals come before team_press
+            steps = need_steps(need)
+            if stepped is not None and steps is None:
+                return (400, {"error": "steps answers a card with steps, and this owner request has none"})
+            if steps is not None and ran is None and (choice is not None or stepped is not None or
+                                                      isinstance(value, str)):
+                try:
+                    value, step_chose = need_step_answer(
+                        need, steps, stepped, choice, None if choice is not None or step_pressed else value,
+                        phone=connection is not None or owner_device_class(device) not in TEAM_PRESS_CLIENTS,
+                        own_app=hand in ("app", "device"))
+                except Refusal as e:
+                    if choice is not None and team_card(need) is not None:
+                        # an app of before that a device enrolled after the raise: the manager's records name the card
+                        log(need["by"], f"REFUSED a press of the team card N-{need_id} that goes on to its next "
+                                        f"question: the owner's app that sent it shows no steps")
+                    return (e.status, refusal_body(e))
+                if secret_hit(value):
+                    return (422, refusal_words.answer("login_as_text"))
         old = DB.execute("SELECT * FROM ui_requests WHERE request_id=?", (request_id,)).fetchone()
         if old:
             had = [r["id"] for r in DB.execute("SELECT id FROM attachments WHERE message=? ORDER BY id",
@@ -96179,7 +96557,7 @@ def phone_submit(data, client, need_id=None, address=None, connection=None, sess
             except Refusal as e:
                 return (e.status, refusal_body(e))
         if need is not None and not owner_force(hand) and choice is None and ticked is None and ran is None and \
-                need_options(need):
+                not step_pressed and need_options(need):
             # the review of 20 November 2026, issue 4: a session's words closed card N-230, which had three options,
             # and approved a production change with a new rule of the owner's; its words are no answer of such a card,
             # and the card stays open for the owner, while a message carries the session's words
@@ -96196,7 +96574,7 @@ def phone_submit(data, client, need_id=None, address=None, connection=None, sess
                 phone = connection is not None or owner_device_class(device) not in TEAM_PRESS_CLIENTS
                 return (409, {"error": TEAM_PRESS_WHERE if phone else TEAM_PRESS_WORDS})
         # owner API 1.214: a team card's yes counts as a press on the Mac or a PC, after its plan's second check
-        pressed = team_press(need, choice, value, device, connection) if need is not None else None
+        pressed = team_press(need, choice, value, device, connection, stepped) if need is not None else None
         if isinstance(pressed, tuple):
             return pressed
         previous = None
@@ -96281,13 +96659,14 @@ def phone_submit(data, client, need_id=None, address=None, connection=None, sess
                 event_id, created = previous["event_id"], previous["created"]
             else:
                 event_id = owner_message_rows(request_id, kind, need, value, client, recipient, replaces, created,
-                                              files=rows, chosen=None if ticked is not None else choice,
+                                              files=rows, chosen=None if ticked is not None else
+                                              stepped[0] if stepped else choice, step_chose=step_chose,
                                               device=via, connection=connection, about=about,
                                               session=session, place=owner_place(device),
                                               mentions=mentions, unsure=unsure, skills=skills, ask=card,
                                               note=need_run_note(need, ran["status"], ran_output) if ran is not None
-                                              else team_answer_note(need, choice) or given or
-                                              need_words_note(need, choice, ticked, value, hand),
+                                              else team_answer_note(need, choice, stepped) or given or
+                                              need_words_note(need, choice, ticked, value, hand, step_pressed),
                                               pictured=need_picture_note(need, choice, ticked), voice=voice)
                 if isinstance(pressed, dict):       # owner API 1.214: kept for the plan's steps after this transaction
                     team_plan_pressed_rows(need, pressed, created)
@@ -96306,7 +96685,7 @@ def phone_submit(data, client, need_id=None, address=None, connection=None, sess
    created=created, read_at=None, replayed=False, client=client, edited=edited,
    message_request_id=previous["request_id"] if edited else request_id,
    recipient=recipient, replaces_request_id=replaces, attachments=[r["id"] for r in rows],
-   chosen=choice, mentions=mentions, skills=skills))
+   chosen=stepped[0] if stepped else choice, mentions=mentions, skills=skills))
     if need is not None and not edited and need["key_swap_server"]:
         key_swap_answered()     # the owner's press of a server's key swap item: after LOCK, in the turn (kit_lock)
     if isinstance(pressed, dict):
@@ -96399,12 +96778,14 @@ CAPP_TOOLS = (
      "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}},
     {"name": "answer_need", "level": "act", "route": ("/ui/needs/1", "POST"),
      "description": "Answer one open Needs-you item as the owner, with one of: answer (words), choice (the index of "
-                    "one of its options) or choices (the indexes of the options, where they combine). An item that "
+                    "one of its options), choices (the indexes of the options, where they combine) or steps (on an "
+                    "item with steps, the index of the option pressed at each step, every step). An item that "
                     "asks for a key, a login, a door call, a GitHub App, a phone or a key renewal is answered on the "
                     "owner's Mac.",
      "inputSchema": capp_schema({"need": {"type": ["integer", "string"]}, "answer": {"type": "string"},
                                  "choice": {"type": "integer"},
-                                 "choices": {"type": "array", "items": {"type": "integer"}}}, ("need",)),
+                                 "choices": {"type": "array", "items": {"type": "integer"}},
+                                 "steps": {"type": "array", "items": {"type": "integer"}}}, ("need",)),
      "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}},
     {"name": "control_task", "level": "act", "route": ("/ui/tasks/1/control", "POST"),
      "description": "Pause, stop or resume one task as the owner. action: pause, stop, resume, or resume_check (it "
@@ -96475,9 +96856,11 @@ def capp_act(connection, tool, args):
         return request_id, phone_submit(data, client, None, None, who, device=None)   # no device: the hub's socket
     if tool == "answer_need":
         need_id = capp_need_arg(args.get("need"))
-        given = [k for k in ("answer", "choice", "choices") if args.get(k) is not None]
+        # owner API 1.404: steps alone, a whole press of a card with steps; a connected app's words close no card that
+        # has options (card_words_from_tool), so steps with answer is no answer here
+        given = [k for k in ("answer", "choice", "choices", "steps") if args.get(k) is not None]
         if len(given) != 1:
-            raise ValueError("give one of answer, choice or choices")
+            raise ValueError("give one of answer, choice, choices or steps")
         need = q1("SELECT * FROM needs WHERE id=?", (need_id,))
         if need and (need["kind"] == "secret" or any(k in need.keys() and need[k] for k in CAPP_NEED_OWN_ROUTE)):
             return request_id, (409, {"error": f"N-{need_id} is answered on the owner's Mac: it asks for a key, a "
@@ -104817,7 +105200,21 @@ class Handler(BaseHTTPRequestHandler):
                     index = int(form["choice"])
                     if index < len(picks):
                         chosen, answer = index, picks[index]
-                if answer and secret_hit(answer):
+                # owner API 1.404: the board draws step 1 of a card with steps. Its No and its words are written as the
+                # route writes them (need_step_answer: "Add: No" and [index], the label before the words); a press that
+                # goes on, and words that are an option's words, are refused here. The board makes no team plan
+                steps = need_steps(row) if row and answer and row["answer"] is None else None
+                step_chose, step_refused = None, None
+                if steps is not None:
+                    try:
+                        answer, step_chose = need_step_answer(row, steps, choice=chosen,
+                                                              words=None if chosen is not None else answer,
+                                                              own_app=False)
+                    except Refusal as e:
+                        step_refused = str(e)
+                if step_refused is not None:
+                    log("owner", f"REFUSED an answer on the board to N-{nid}, a card with steps: {step_refused}")
+                elif answer and secret_hit(answer):
                     log("owner", "BLOCKED an answer that contained a login")
                 elif row and answer and row["answer"] is None and row["kind"] == "secret":
                     log("owner", f"REFUSED an answer in words to the secret request N-{nid}")      # never the words
@@ -104852,8 +105249,8 @@ class Handler(BaseHTTPRequestHandler):
                 elif row and answer and row["answer"] is None:
                     t0 = now()
                     with transaction():         # and a question that the item took to the owner gets the answer (A2)
-                        DB.execute("UPDATE needs SET answer=?, answered=?, chosen=? WHERE id=?",
-                                   (answer, t0, chosen, nid))
+                        DB.execute("UPDATE needs SET answer=?, answered=?, chosen=?, step_chose=? WHERE id=?",
+                                   (answer, t0, chosen, json.dumps(step_chose) if step_chose else None, nid))
                         pictured = need_picture_note(row, chosen)   # owner API 1.285: the picture of that option
                         given = need_question_rows(row, answer, t0, more=pictured, via=request_via(board_hand()))
                         passed = pictured + need_given_words(row, given) + need_door_task_rows(row, chosen, answer, t0)

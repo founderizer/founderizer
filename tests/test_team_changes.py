@@ -214,6 +214,91 @@ class TeamChanges(Remove):
         self.assertEqual(said, f"Yes: remove Support and its service on {'b' * 40}; also more under Details")
         self.assertLessEqual(len(said), hub.NEED_OPTION_CHARS)
 
+    # ---- a card with steps (owner API 1.404, the owner's picture B): the yes with no name, then the name
+    def draws(self, names=hub.NEED_STEPS):
+        """The Mac app says what it draws on its read of the state's head (X-Fleet-Draws, owner API 1.285)."""
+        status, body = self.request("/ui/state?head=1", headers={"Content-Type": "application/json",
+                                                                "X-Fleet-Client": "founderizer-swift/1/test",
+                                                                "X-Fleet-Draws": names}, source=OWNER)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(hub.apps_draw(hub.NEED_STEPS), hub.NEED_STEPS in names)
+
+    def three_names(self, title="Add a second Support agent on box2?"):
+        self.box2()
+        return self.plan([{"kind": "add", "server": "box2", "names": ["nova", "lia", "tess"],
+                           "title": "Customer Support 2", "runtime": "codex", "profile": SECTIONS}], title=title)
+
+    def test_a_card_of_three_names_asks_the_name_at_its_second_question_and_each_name_makes_its_plan(self):
+        """Bugs (the design's readers, M1 and M6): the press of the second or the third name closes the card as No, is
+        refused, or adds the first name; the manager hears "Nothing changed" while the hub makes the plan; the title
+        names one of the names that the owner chooses; the Details still say "the one that you press"."""
+        self.draws()
+        with self.assertRaisesRegex(hub.ToolError, "Lia is one of the names: name nobody in the title or the why"):
+            self.three_names(title="Add lia on box2?")
+        said = self.three_names()
+        card = self.card()
+        yes = "Yes: add it on box2"                                 # as his pictures B and P draw it
+        self.assertEqual((json.loads(card["options"]), card["recommended"]), ([yes, "No"], yes))
+        self.assertEqual(hub.need_view(card)["steps"], [
+            {"label": "Add", "question": "Add a second Support agent on box2?", "options": [yes, "No"],
+             "recommended": yes, "ends": ["No"]},
+            {"label": "Name", "question": "Which name?", "options": ["Nova", "Lia", "Tess"], "recommended": "Nova",
+             "ends": []}])
+        self.assertNotIn("Its name: the one that you press", card["details"])
+        self.assertIn("then Name, \"Which name?\", with the names (Nova; Lia; Tess)", said)
+        for k, name in enumerate(("nova", "lia", "tess")):
+            self.assertEqual(hub.team_press(card, None, None, None, None, [0, k]), {"name": name})
+        status, answer = self.owner(f"/ui/needs/{card['id']}", steps=[0, 2])
+        self.assertEqual((status, answer.get("chosen")), (200, 0), answer)
+        self.assertEqual([n in self.origin_team()["agents"] for n in ("nova", "lia", "tess")], [False, False, True])
+        card = self.card()
+        self.assertEqual((card["answer"], json.loads(card["step_chose"])), (f"Add: {yes}\nName: Tess", [0, 2]))
+        self.assertIn("The hub makes this plan now", self.told("Answer to Needs-you")["text"])
+
+    def test_a_name_typed_at_the_second_question_is_refused_and_other_words_change_nothing(self):
+        """Bugs: "lia" typed at the question Name closes the card with no plan, or makes one from a phone, which shows
+        no Details; the yes typed at the first question passes as words; an app that shows no steps presses the yes
+        with no name, and the hub adds the first name, or writes nothing that names the card; other words at Name close
+        the card, and the manager is not told that a name of the owner's own needs a new plan."""
+        self.draws()
+        self.add_plan()                                             # Nova or Lia
+        card = self.card()
+        path = f"/ui/needs/{card['id']}"
+        for body in ({"steps": [0], "answer": "lia"}, {"answer": "Yes: add it on box2"}):
+            status, answer = self.owner(path, **body)
+            self.assertEqual((status, answer.get("error")), (409, hub.TEAM_PRESS_WORDS), body)
+        with self.from_device("iphone"):
+            status, answer = self.owner(path, steps=[0], answer="Lia")
+        self.assertEqual((status, answer.get("error")), (409, hub.TEAM_PRESS_WHERE))
+        status, answer = self.owner(path, choice=0)
+        self.assertEqual((status, answer.get("code")), (400, "steps_newest_app"), answer)
+        self.assertTrue(any(f"REFUSED a press of the team card N-{card['id']} that goes on" in r["what"]
+                            for r in hub.q("SELECT what FROM log WHERE agent='manager'")))
+        self.assertIsNone(self.card()["answer"])
+        status, answer = self.owner(path, steps=[0], answer="Call it Max")
+        self.assertEqual(status, 200, answer)
+        self.assertEqual(self.card()["answer"], "Add: Yes: add it on box2\nName: Call it Max")
+        self.assertFalse({"nova", "lia", "max"} & set(self.origin_team()["agents"]))
+        self.assertIn("Nothing changed: the owner wrote their own words at the question Name",
+                      self.told("Answer to Needs-you")["text"])
+
+    def test_with_an_app_that_does_not_draw_steps_or_with_one_name_the_team_card_is_todays(self):
+        """Bugs: the guard reads need_pictures, or no app, so a card with steps reaches an app that draws its first
+        question alone; or a plan of one name gets a question with one answer."""
+        self.draws(hub.NEED_PICTURES)                               # the Mac draws pictures, and no steps
+        self.add_plan()
+        card = self.card()
+        self.assertEqual(json.loads(card["options"]), ["Yes: add Nova, Customer Support 2, on box2",
+                                                       "Yes: add Lia, Customer Support 2, on box2", "No"])
+        self.assertEqual((hub.need_view(card)["steps"], card["step_list"]), (None, None))
+        self.assertIn("- Its name: the one that you press (nova, lia).", card["details"])
+        self.draws()
+        self.plan([{"kind": "add", "server": "box2", "names": ["nova"], "title": "Customer Support 2",
+                    "runtime": "codex", "profile": SECTIONS}], title="Add a second Support agent on box2?")
+        card = self.card()
+        self.assertEqual((json.loads(card["options"]), card["step_list"]),
+                         (["Yes: add Nova, Customer Support 2, on box2", "No"], None))
+
     def test_no_closes_the_card_and_changes_nothing(self):
         """Bug: an off-by-one makes No a yes."""
         self.plan([{"kind": "remove", "agent": "scout"}])

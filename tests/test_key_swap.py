@@ -964,7 +964,9 @@ class Proxy(unittest.TestCase):
             answers[name] = self.get("Authorization: Bearer " + PLACE, target="/v1/" + name, method="POST", body="{}")
 
         def until(test):
-            for _ in range(100):
+            # a wait for a state, not a time: under the load of a ship run's parallel modules a thread may take
+            # many seconds to reach it, so the bound is only a stop for a fault that never comes
+            for _ in range(600):
                 if test():
                     return
                 time.sleep(0.1)
@@ -1040,7 +1042,7 @@ class Proxy(unittest.TestCase):
         return proxy
 
     def settled(self, proxy):
-        for _ in range(100):
+        for _ in range(1200):            # a wait for a state, with a bound only for a fault (60 s under a ship run's load)
             if not proxy.trying:
                 return
             time.sleep(0.05)

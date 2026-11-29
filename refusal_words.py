@@ -71,6 +71,10 @@ WORDS = {
     "card_words_from_tool": "This card has its own answers: an AI session or a program answers it only with one of "
                             "them, the one that the owner chose. Send other words to the agent as a message; the card "
                             "stays open for the owner.",
+    # the press of an app that shows no steps, of an option that goes on to the next question of a card with steps
+    # (hub.need_step_answer, UI-API.md 1.404): an older app of the owner's. A connected app and an AI session get
+    # other words, as their Founderizer is the newest
+    "steps_newest_app": "This card has more questions: answer it in the newest Founderizer.",
     "request_unknown": "owner request does not exist",
     "request_unknown_ended": "owner request does not exist: a request whose task ended is gone with it",
     # a phone that calls from an address that no owner device has

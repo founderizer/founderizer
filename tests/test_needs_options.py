@@ -1,8 +1,11 @@
 """Owner API 1.18: the options of a Needs-you item. The agent writes the options with the question, the owner
 presses one, and its own words become the item's answer on the path every answer already takes. An in-process hub
 with the owner API's harness; no fleet, no network and no AI call."""
+import base64
 import hashlib
 import json
+import os
+import re
 import unittest
 import urllib.error
 import urllib.parse
@@ -11,9 +14,19 @@ import uuid
 from unittest import mock
 
 import hub
+import leftovers
+import push
 from test_ui_api import OwnerAPI
 
 OWNER = "127.0.0.1"             # the owner's Mac, as OwnerAPI sets it
+# A card with steps (owner API 1.404): which vendor, and then which plan. "no" names the option No in another case
+STEPS = [{"label": "Vendor", "options": ["Use Postmark", "Use Mailgun", "No"], "recommended": "Use Postmark",
+          "ends": ["no"]},
+         {"label": "Plan", "question": "Which plan?", "options": ["Monthly", "Yearly", "Two years"],
+          "recommended": "Yearly"}]
+TOOL = {"Content-Type": "application/json", "X-Fleet-Client": "founderizer-cli/1/test",
+        "X-Fleet-Session": "claude-code/0d8aa41c"}         # an AI session, through the owner tools
+SEAL_KEY = bytes(range(32))                                 # a phone's own key for the sealed part of a ping
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -25,9 +38,19 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 def load_tests(loader, _tests, _pattern):
     """Only this file's checks: the harness comes from OwnerAPI, its own tests stay in its own file."""
     suite = unittest.TestSuite()
-    for cls in (Options, Choice, Board, Talk):
+    for cls in (Options, Choice, Board, Talk, Steps):
         suite.addTests(cls(name) for name in cls.__dict__ if name.startswith("test_"))
     return suite
+
+
+def draws_steps(case):
+    """The Mac app says that it draws steps, on its read of the state's head (X-Fleet-Draws), as each app of the
+    owner's does (owner API 1.404). This test hub has no device with a key, so the Mac's word opens the guard."""
+    code, body = case.request("/ui/state?head=1", headers={"Content-Type": "application/json",
+                                                          "X-Fleet-Client": "founderizer-swift/1/test",
+                                                          "X-Fleet-Draws": hub.NEED_STEPS})
+    case.assertEqual(code, 200, body)
+    case.assertTrue(hub.apps_draw(hub.NEED_STEPS))
 
 
 class NeedsCase(OwnerAPI):
@@ -397,6 +420,22 @@ class Board(NeedsCase):
         page = self.page()
         self.assertNotIn("name='choice'", page)
         self.assertIn("name='answer'", page)
+
+    def test_the_board_takes_the_no_of_a_card_with_steps_with_its_label_and_no_press_that_goes_on(self):
+        """Owner API 1.404: the board draws step 1 of a card with steps. Bugs: its press of Use Postmark, or those words
+        typed, close the card with half a decision; its No writes "No" with no label and no indexes, so the manager
+        and each asker find no line of their own, and the apps read the press as words."""
+        draws_steps(self)
+        hub.t_raise_needs_you("manager", {"title": "Switch the mail vendor?", "why": "Sends fail twice a week.",
+                                          "reason": "money", "steps": STEPS})
+        self.assertEqual(self.form("/needs/1", {"choice": "0"}), 303)
+        self.assertEqual(self.form("/needs/1", {"answer": "use postmark"}), 303)
+        self.assertIsNone(self.row()["answer"])
+        self.assertEqual(self.form("/needs/1", {"choice": "2"}), 303)
+        row = self.row()
+        self.assertEqual((row["answer"], row["chosen"], json.loads(row["step_chose"])), ("Vendor: No", 2, [2]))
+        self.assertIn("Answer to Needs-you N-1 (Switch the mail vendor?): Vendor: No",
+                      hub.t_read_messages("manager", {}))
 
 
 if __name__ == "__main__":
@@ -962,9 +1001,9 @@ class Talk(NeedsCase):
         first, second = self.row(1), self.row(2)
         self.assertEqual(self.item(3)["versions"], [
             {"id": 1, "title": "Which name?", "why": "The owner names it", "options": ["A", "B"], "recommended": None,
-             "raised": first["raised"], "ended": first["answered"]},
+             "raised": first["raised"], "ended": first["answered"], "steps": None},
             {"id": 2, "title": "Which name now?", "why": "With the third way.", "options": ["A", "B", "C"],
-             "recommended": None, "raised": second["raised"], "ended": second["answered"]}])
+             "recommended": None, "raised": second["raised"], "ended": second["answered"], "steps": None}])
         self.assertEqual(self.item(3)["since"], first["raised"])
         self.assertEqual(hub.mobile_state("test-generation")["needs"][0]["versions"], self.item(3)["versions"])
         # a replaced item gives none: its newest version gives the chain, which would else grow as n squared
@@ -1086,3 +1125,209 @@ class Talk(NeedsCase):
         # bug: details that quote the question with the hub's words get a second copy of it (the validation, S4)
         self.assertEqual(quoted(f"Is T-{later} done?", details="Dev asks: is “Fix the weekly report” done?")[0],
                          "Dev asks: is “Fix the weekly report” done?")
+
+
+class Steps(NeedsCase):
+    """Owner API 1.404 (the owner's "B: steps", 28 November 2026): two or three questions of one job on one card, which
+    the owner answers in order, while each app of his draws them. The answer is one text with a line for each question
+    answered, each with its label, and the indexes that he pressed stay apart from chose."""
+
+    def setUp(self):
+        super().setUp()
+        draws_steps(self)
+        hub.TEAM["agents"]["dev"] = {"role": "worker", "runtime": "claude", "machine": "m-dev", "can": ["shell"]}
+
+    def raise_steps(self, steps=STEPS, **extra):
+        return hub.t_raise_needs_you("manager", dict({"title": "Switch the mail vendor?", "why": "Sends fail twice a "
+                                                      "week.", "reason": "money", "steps": steps}, **extra))
+
+    def answer(self, nid=1, headers=None, **body):
+        return self.request(f"/ui/needs/{nid}", dict({"request_id": str(uuid.uuid4()), "db": "test-generation"},
+                                                     **body), headers=headers)
+
+    def test_a_whole_press_answers_each_question_on_its_own_line_and_keeps_its_indexes_apart(self):
+        """Bugs (the design's readers, M1 to M3): the press writes the first question's option alone; its indexes go
+        into chose, which is the options that the owner ticked; the view gives the row's own JSON text, or no ends;
+        an asker of the card reads another text than the manager; the same press sent again is a second answer."""
+        task = hub.ins("INSERT INTO tasks(title, owner, requester, state, created) VALUES(?,?,?,?,?)",
+                       ("Mail setup", "dev", "manager", "input-required", hub.now()))
+        asked = [hub.ins("INSERT INTO questions(task, asker, requester, text, asked) VALUES(?,?,?,?,?)",
+                         (task, "dev", "manager", words, hub.now())) for words in ("Which vendor?", "Which plan?")]
+        said = self.raise_steps(question_ids=[f"Q-{q}" for q in asked])
+        self.assertIn(" The owner sees one question at a time: Vendor (Use Postmark, Use Mailgun, No); then Plan, "
+                      "\"Which plan?\" (Monthly, Yearly, Two years). A press of an option of the last question, or of "
+                      "No at the first, sends the answer", said)
+        item = self.item()
+        self.assertEqual(item["steps"], [
+            {"label": "Vendor", "question": "Switch the mail vendor?", "options": ["Use Postmark", "Use Mailgun", "No"],
+             "recommended": "Use Postmark", "ends": ["No"]},
+            {"label": "Plan", "question": "Which plan?", "options": ["Monthly", "Yearly", "Two years"],
+             "recommended": "Yearly", "ends": []}])
+        self.assertEqual((item["options"], item["recommended"], item["todo"], item["steps_chosen"]),
+                         (["Use Postmark", "Use Mailgun", "No"], "Use Postmark", "", None))
+        self.assertFalse({"step_list", "step_chose"} & set(item))
+        body = {"request_id": str(uuid.uuid4()), "db": "test-generation", "steps": [0, 2]}
+        code, receipt = self.request("/ui/needs/1", body)
+        self.assertEqual((code, receipt.get("chosen")), (200, 0), receipt)
+        text = "Vendor: Use Postmark\nPlan: Two years"
+        row = self.row()
+        self.assertEqual((row["answer"], row["chosen"], json.loads(row["step_chose"]), row["chose"]),
+                         (text, 0, [0, 2], None))
+        self.assertEqual((self.item()["steps_chosen"], self.item()["chose"]), ([0, 2], None))
+        # the manager reads each line whole and in order, on a line of its own, two spaces in as each line of every
+        # message of a read (stand_in), so that no line of the owner's answer stands where only the hub writes
+        self.assertIn("Answer to Needs-you N-1 (Switch the mail vendor?): Vendor: Use Postmark\n  Plan: Two years",
+                      hub.t_read_messages("manager", {}))
+        self.assertEqual([hub.q1("SELECT answer FROM questions WHERE id=?", (q,))["answer"] for q in asked],
+                         [text, text])
+        code, again = self.request("/ui/needs/1", body)
+        self.assertEqual((code, again["replayed"], again["chosen"]), (200, True, 0), again)
+        self.assertEqual(self.count("ui_requests"), 1)
+
+    def test_a_press_that_goes_on_and_each_body_that_does_not_fit_the_card_write_nothing(self):
+        """Bugs: a press of an option that goes on closes the card with half a decision; an index is read in another
+        question's options; No sent as steps is a second form of No; a whole press with words, or files with no words,
+        writes one of them; steps reach a card that has none."""
+        self.raise_steps()
+        self.raise_item(options=["Tide", "Harbour"])                # N-2, a card with no steps
+        for body in ({"steps": [0]}, {"steps": [1]}, {"steps": []}, {"steps": [True, 0]}, {"steps": [-1, 0]},
+                     {"steps": "0,1"}, {"steps": [0, 3]}, {"steps": [3, 0]}, {"steps": [2, 0]}, {"steps": [0, 1, 0]},
+                     {"steps": [0, 1], "answer": "Yearly, but ask me"}, {"steps": [0, 1], "choice": 0},
+                     {"steps": [0, 1], "choices": [0]}, {"steps": [0], "attachments": [1]}):
+            code, refused = self.answer(**body)
+            self.assertEqual(code, 400, (body, refused))
+        code, refused = self.answer(2, steps=[0, 1])
+        self.assertEqual(code, 400, refused)
+        self.assertEqual([(self.row(n)["answer"], self.row(n)["step_chose"]) for n in (1, 2)],
+                         [(None, None), (None, None)])
+        self.assertEqual(self.dispatched(), (0, 0))
+
+    def test_an_app_that_shows_no_steps_presses_no_option_that_goes_on_and_no_ends_the_card_with_its_label(self):
+        """Bugs: an older app's press of Use Postmark (choice 0) closes the card with no plan chosen; its refusal has
+        no words of the catalog for the owner's screen, or tells an AI session to update an app that is the newest;
+        the press of No writes "No" with no label, so an asker finds no line of its own, and no indexes, so the apps
+        read the press as words."""
+        self.raise_steps()
+        code, refused = self.answer(choice=0)
+        self.assertEqual((code, refused.get("code"), refused.get("error")),
+                         (400, "steps_newest_app", hub.refusal_words.WORDS["steps_newest_app"]), refused)
+        code, refused = self.answer(choice=1, headers=TOOL)
+        self.assertEqual((code, refused.get("code"), refused.get("error")), (400, None, hub.STEPS_PRESS_WITH))
+        self.assertEqual((self.row()["answer"], self.dispatched()), (None, (0, 0)))
+        code, receipt = self.answer(choice=2)
+        self.assertEqual((code, receipt.get("chosen")), (200, 2), receipt)
+        row = self.row()
+        self.assertEqual((row["answer"], row["chosen"], json.loads(row["step_chose"])), ("Vendor: No", 2, [2]))
+        self.assertEqual(self.item()["steps_chosen"], [2])
+
+    def test_words_end_the_card_with_their_label_and_an_options_own_words_are_refused(self):
+        """Bugs: "use postmark!" typed at the first question closes the card with half a decision, and "yearly" typed
+        at the second is taken as words; words at the second question lose the press before them; an AI session's
+        steps with words close a card that has options (the review of 20 November 2026, issue 4), or its whole press
+        is refused."""
+        self.raise_steps()
+        for body in ({"answer": "use postmark!"}, {"steps": [1], "answer": " yearly. "}):
+            code, refused = self.answer(**body)
+            self.assertEqual((code, refused.get("error")), (409, hub.STEPS_PRESS_WORDS), body)
+        code, refused = self.answer(steps=[1], answer="Monthly, if it is cheap", headers=TOOL)
+        self.assertEqual((code, refused.get("code")), (409, "card_words_from_tool"), refused)
+        self.assertEqual((self.row()["answer"], self.dispatched()), (None, (0, 0)))
+        code, receipt = self.answer(steps=[1], answer="Ask me next week")
+        self.assertEqual((code, receipt.get("chosen")), (200, 1), receipt)
+        row = self.row()
+        self.assertEqual((row["answer"], row["chosen"], json.loads(row["step_chose"])),
+                         ("Vendor: Use Mailgun\nPlan: Ask me next week", 1, [1]))
+        self.assertIn("The owner wrote this in their own words", hub.t_read_messages("manager", {}))
+        self.raise_steps()                                          # N-2: an AI session's whole press is a press
+        code, receipt = self.answer(2, steps=[0, 0], headers=TOOL)
+        self.assertEqual((code, self.row(2)["answer"]), (200, "Vendor: Use Postmark\nPlan: Monthly"), receipt)
+        self.assertIn(hub.NEED_TOOL_PRESSED, hub.t_read_messages("manager", {}))
+
+    def test_no_answer_on_a_card_with_steps_is_a_source_of_the_owners_words(self):
+        """Bug (the readers' round 2): words at the first question are stored after the manager's label, and a label
+        of up to 20 characters then passes as the owner's own words that keep a decision for him (owner_words)."""
+        self.raise_steps([dict(STEPS[0], label="Hire them freely"), STEPS[1]])
+        self.assertEqual(self.answer(answer="not sure yet")[0], 200)
+        self.assertEqual((self.row()["answer"], self.row()["chosen"], self.row()["step_chose"]),
+                         ("Hire them freely: not sure yet", None, None))
+        self.assertIsNone(hub.owner_words_source("Hire them freely"))
+        self.raise_item(title="Name?")                              # N-2, no steps: his words are his own, as before
+        self.assertEqual(self.answer(2, answer="Hire them freely, all of them")[0], 200)
+        self.assertIsNotNone(hub.owner_words_source("Hire them freely"))
+
+    def test_the_notice_of_a_card_with_steps_has_no_answer_buttons(self):
+        """Bug: the phone's notice offers Use Postmark, whose press goes on to a question that a notice does not show,
+        and the hub refuses it on his lock screen."""
+        self.raise_item(options=["Tide", "Harbour"])
+        self.raise_steps()
+        seal = base64.b64encode(SEAL_KEY).decode()
+        opened = lambda nid: json.loads(push.open_sealed(SEAL_KEY, base64.b64decode(
+            hub.ping_payload(self.row(nid), "test-generation", seal=seal)["sealed"])))
+        self.assertEqual(opened(1)["options"], ["Tide", "Harbour"])
+        said = opened(2)
+        self.assertNotIn("options", said)
+        self.assertEqual((said["need"], said["body"]), (2, "Switch the mail vendor?"))
+
+    def test_move_agent_reads_each_server_in_the_options_of_the_question_that_named_it(self):
+        """Bug (reader A's M2): the index of the second question is read in the first question's options, so
+        move_agent goes to a server that the owner did not choose, or refuses the one that he chose."""
+        self.raise_steps([{"label": "Move", "options": ["Yes, move it", "No"], "recommended": "Yes, move it",
+                           "ends": ["No"]},
+                          {"label": "Where", "question": "Which server?", "options": ["To box-1", "To box-2"],
+                           "recommended": "To box-1"}], title="Move the mail agent?")
+        self.raise_steps([{"label": "Server", "options": ["Move it to box-1", "Move it to box-2", "No"],
+                           "recommended": "Move it to box-1", "ends": ["No"]},
+                          {"label": "When", "question": "When does it move?", "options": ["Now", "Tonight"],
+                           "recommended": "Tonight"}], title="Move the web agent?")
+        self.assertEqual(self.answer(1, steps=[0, 1])[0], 200)
+        self.assertEqual(self.answer(2, steps=[0, 1])[0], 200)
+        self.assertEqual([hub.need_names_server(self.row(1), s) for s in ("box-1", "box-2")], [False, True])
+        self.assertEqual([hub.need_names_server(self.row(2), s) for s in ("box-1", "box-2")], [True, False])
+
+    def test_each_questions_words_get_the_checks_of_a_title_and_its_options_those_of_options(self):
+        """Bugs (reader A's M4, and the code reader's S1): the checks read the first question alone, so a code in a
+        later question or label reaches the owner, a later question that asks for a key in words makes him type it
+        into an answer, a later question of a person's card asks him to sign an agent in to its runtime, which the
+        hub's own sign_in card does, or a later option in the manager's voice that deploys passes; and a card that the
+        apps cannot draw in one way is raised. Nothing is raised for any of them."""
+        def later(**step):
+            return [STEPS[0], dict(STEPS[1], **step)]
+        for steps, words, *more in (
+                (later(question="Which T-61 plan?"), "Say T-61 in plain words"),
+                (later(label="Q-4"), "Say Q-4 in plain words"),
+                (later(question="Send the Stripe API key"), "Not raised: this item asks the owner for a key"),
+                (later(question="Sign in to Claude Code on worker-1?"), hub.CARD_RUNTIME_SIGN_IN_REFUSAL,
+                 {"reason": "person"}),
+                (later(options=["I will deploy it tonight", "Monthly"], recommended="Monthly"),
+                 hub.CARD_ROUTE_REFUSAL),
+                (later(label="vendor"), "Two steps have the label vendor"),
+                (later(label="Plan: the price"), "with no \":\""),
+                (later(question=None), "Step 2 needs its question"),
+                (later(recommended=None), "Step 2 needs recommended"),
+                (later(ends=["Monthly"]), "ends goes on the first step only"),
+                ([dict(STEPS[0], ends=["Use Postmark", "Use Mailgun", "No"]), STEPS[1]],
+                 "ends cannot hold every option"),
+                ([dict(STEPS[0], question="Which vendor?"), STEPS[1]], "The first step has no question"),
+                ([STEPS[0]], "steps is a list of 2 to 3 questions")):
+            with self.assertRaisesRegex(hub.ToolError, re.escape(words)):
+                self.raise_steps(steps, **(more[0] if more else {}))
+        for field, value in (("what_to_do", "Press one"), ("options", ["A", "B"]), ("recommended", "A"),
+                             ("multi", True)):
+            with self.assertRaisesRegex(hub.ToolError, f"leave {field} out"):
+                self.raise_steps(**{field: value})
+        self.assertEqual(self.count("needs"), 0)
+
+    @unittest.skipUnless(os.path.isdir(os.path.join(leftovers.ROOT, "app")),
+                         "the apps' folder app/ is not in this tree (the published repository has none)")
+    def test_the_hubs_compare_of_typed_words_is_the_one_that_the_apps_read(self):
+        """app/vectors/answer-words.json, which the owner's apps read to send typed words that are an option's words
+        as that option's press. Bug: the hub's compare and the file drift apart, so his own app sends words that the
+        hub refuses, and his screen shows a refusal that no app of his should show."""
+        path = os.path.join(leftovers.ROOT, "app", "vectors", "answer-words.json")
+        with open(path, encoding="ascii") as f:
+            pairs = json.load(f)["pairs"]
+        self.assertTrue(any(p["same"] for p in pairs) and not all(p["same"] for p in pairs))
+        for p in pairs:
+            said, offered = hub.door_answer_words(p["typed"]), hub.door_answer_words(p["option"])
+            self.assertEqual((said, offered, bool(said) and said == offered),
+                             (p["typed_words"], p["option_words"], p["same"]), p)

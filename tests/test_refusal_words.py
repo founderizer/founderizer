@@ -57,6 +57,7 @@ OLD = {
     "card_words_from_tool": "This card has its own answers: an AI session or a program answers it only with one of "
                             "them, the one that the owner chose. Send other words to the agent as a message; the card "
                             "stays open for the owner.",
+    "steps_newest_app": "This card has more questions: answer it in the newest Founderizer.",
     "request_unknown": "owner request does not exist",
     "request_unknown_ended": "owner request does not exist: a request whose task ended is gone with it",
     "not_owner_device": '{address} is not an owner device. See "owner_devices" in team.json.',
@@ -214,6 +215,7 @@ SITES = {
     # where an agent can move
     'move_findings': {'agent_mid_turn': 1, 'agent_open_signin': 1, 'server_no_service': 1, 'server_silent': 1},
     'need_give_press': {'request_answered': 1},  # the lane "Give on a card": a Give whose agent left the fleet
+    'need_step_answer': {'steps_newest_app': 1},  # an older app's press on a card with steps (UI-API.md 1.404)
     'need_teams': {'teams_off': 1, 'teams_part_missing': 1},     # a Teams part (teams-design-1, 3.8)
     'new_invite_code': {'agent_no_telegram_bot': 1, 'bot_name_unknown': 1, 'no_such_person': 1, 'person_blocked': 1,
                         'person_handles_most': 1},     # a person's Telegram invite
@@ -572,7 +574,7 @@ class Places(unittest.TestCase):
                 for function, codes in sorted(SITES.items()) for code, count in sorted(codes.items())
                 if found.get(function, {}).get(code, 0) < count]
         self.assertEqual(lost, [])
-        self.assertEqual(sum(sum(codes.values()) for codes in SITES.values()), 229)
+        self.assertEqual(sum(sum(codes.values()) for codes in SITES.values()), 230)
 
     def test_the_english_of_a_sentence_of_the_table_is_written_nowhere_else_in_hub_py(self):
         """One code for each sentence: a place that writes the sentence by hand again has no code. A new place of one
