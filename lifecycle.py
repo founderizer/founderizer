@@ -1826,15 +1826,32 @@ def app_server_task(conf, needs):
                                      and conf.get("role") in ("worker", "lead"))
 
 
+# The mark that a join leaves when macOS refused it Chrome's own folder (offer_extension): the Founderizer installer, as
+# root after the join, then writes the same file into Chrome's folder for all users of the Mac (app/Installer/setup.sh).
+EXTENSION_WANTED = os.path.join(".fleet", "chrome-extension-wanted")
+
+
 def offer_extension(home):
     """Chrome's own way to take an extension from its Web Store: this file. Chrome fetches the extension at its next
     start and asks once, on this Mac's screen, to enable it. The file stays, so a Chrome profile that is removed gets the
     extension back at the next start (the owner, 28 October 2026: "a mac studio server should come by default with
-    computer and browser use")."""
+    computer and browser use"). True when the file is there. macOS 27.2 keeps a user's own Chrome folder for Chrome
+    alone (App Data: "Operation not permitted" to the installer's root step, the owner's Mac mini of 28 November 2026):
+    then nothing is written there, the join goes on, and the mark EXTENSION_WANTED says that the extension is wanted,
+    for the installer's step for all users. False then. Any refusal of the file system counts (OSError): where the
+    folder is there from before, makedirs's own look at it is refused too, and it raises FileExistsError."""
     folder = os.path.join(home, "Library", "Application Support", "Google", "Chrome", "External Extensions")
-    os.makedirs(folder, exist_ok=True)
-    with open(os.path.join(folder, CLAUDE_EXTENSION + ".json"), "w", encoding="utf-8") as f:
-        f.write('{"external_update_url": "https://clients2.google.com/service/update2/crx"}\n')
+    try:
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, CLAUDE_EXTENSION + ".json"), "w", encoding="utf-8") as f:
+            f.write('{"external_update_url": "https://clients2.google.com/service/update2/crx"}\n')
+        return True
+    except OSError:
+        mark = os.path.join(home, EXTENSION_WANTED)
+        os.makedirs(os.path.dirname(mark), exist_ok=True)
+        with open(mark, "w", encoding="utf-8") as f:
+            f.write(CLAUDE_EXTENSION + "\n")
+        return False
 
 
 def chrome_extension(home):

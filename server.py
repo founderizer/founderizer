@@ -346,8 +346,13 @@ def cmd_join(args):
     install_service()
     print("Founderizer: the server service runs", flush=True)
     if args.kind == "mac" and answer.get("extension", True):    # a sitting for ChatGPT alone shows no Claude prompt
-        lifecycle.offer_extension(HOME)
-        print("Founderizer: Claude's extension: Chrome fetches it at its next start and asks once to enable it", flush=True)
+        if lifecycle.offer_extension(HOME):
+            print("Founderizer: Claude's extension: Chrome fetches it at its next start and asks once to enable it",
+                  flush=True)
+        else:
+            print("Founderizer: Claude's extension: macOS keeps Chrome's own folder for Chrome alone, so the "
+                  "Founderizer installer writes it for all users of this Mac, or it comes from its page in Chrome's "
+                  "Web Store", flush=True)
 
 
 def install_service(run=subprocess.run, platform=sys.platform):

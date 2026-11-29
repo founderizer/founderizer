@@ -8,11 +8,13 @@ because `hubsetup.py agent-users` is the one place that makes the user.
 """
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import lifecycle
 from test_hub_install import run_shell, shell_function
@@ -531,6 +533,48 @@ class MacChrome(unittest.TestCase):
         written = self.home / "Library/Application Support/Google/Chrome/External Extensions" / (lifecycle.CLAUDE_EXTENSION + ".json")
         self.assertEqual(json.loads(written.read_text()),
                          {"external_update_url": "https://clients2.google.com/service/update2/crx"})
+
+    def test_a_folder_that_macos_keeps_for_chrome_leaves_a_mark_and_the_join_goes_on(self):
+        """macOS 27.2 keeps a user's own Chrome folder for Chrome alone (App Data: "Operation not permitted" to the
+        installer's root step, the owner's Mac mini of 28 November 2026). The join then must not stop after the Mac has
+        joined: offer_extension gives False, writes nothing there, and leaves the mark that the installer reads to write
+        the file for all users. A bug here: the refusal ends server.py's join, so the installer's line fails three times
+        and says that the vault did not install; or no mark, so no profile ever gets the extension."""
+        real = os.makedirs
+        # a folder made new, and one there from before, whose look by makedirs is refused too (the Vault area's read)
+        for error in (PermissionError(1, "Operation not permitted"), FileExistsError(17, "File exists")):
+            def refused(path, *args, error=error, **kwargs):
+                if "Google" in str(path):
+                    raise error
+                return real(path, *args, **kwargs)
+            with self.subTest(type(error).__name__), patch.object(lifecycle.os, "makedirs", refused):
+                self.assertFalse(lifecycle.offer_extension(str(self.home)))
+                self.assertFalse((self.home / "Library").exists())
+                self.assertEqual((self.home / lifecycle.EXTENSION_WANTED).read_text(),
+                                 lifecycle.CLAUDE_EXTENSION + "\n")
+                (self.home / lifecycle.EXTENSION_WANTED).unlink()
+        self.assertTrue(lifecycle.offer_extension(str(self.home)))         # a folder that Chrome lets the join write
+
+    @unittest.skipUnless((KIT / "app").is_dir(), "the apps' folder app/ is not in this tree (the published repository "
+                                                 "has none)")
+    def test_the_installer_writes_nothing_into_chrome_s_own_folder_and_offers_it_for_all_users(self):
+        """The installer's root step may neither make nor read the user's own Chrome folder on macOS 27.2, and a bare
+        failure under set -e ended it with no words (28 November 2026). So Chrome makes its own folder at its first
+        start, and after the join the installer writes Claude's extension for all users when the join left its mark. A
+        bug here: a mkdir or a touch in Chrome's folder again, a first start with --no-first-run (so the extension's
+        start is Chrome's first run), the mark read before the join, or another extension id than lifecycle's."""
+        setup = (KIT / "app/Installer/setup.sh").read_text()
+        first = setup[setup.index("chrome_first_start() {"):setup.index("chrome_extension_for_all() {")]
+        first = "\n".join(line.split("#")[0] for line in first.splitlines())        # its commands, not its words
+        self.assertNotRegex(first, r"(mkdir|touch|>)[^\n]*\$chrome")
+        # Chrome writes its own "First Run" mark at this start; with --no-first-run it writes none, and the next start,
+        # where the extension's prompt must come, would be Chrome's first run (Chromium's own words for that flag)
+        self.assertNotIn("--no-first-run", first)
+        self.assertIn(f"CLAUDE_EXTENSION={lifecycle.CLAUDE_EXTENSION} ", setup)
+        self.assertIn(f'"$home/{lifecycle.EXTENSION_WANTED}"', setup)
+        self.assertIn('"/Library/Application Support/Google/Chrome/External Extensions"', setup)
+        steps = setup[setup.rindex("\ndeveloper_tools\n"):]
+        self.assertLess(steps.index("\njoin\n"), steps.index("\nchrome_extension_for_all"))
 
     def test_the_server_join_writes_it_and_join_sh_does_not(self):
         self.assertNotIn("External Extensions", TEXT)

@@ -1438,42 +1438,49 @@ host.
     repository's `write` and `deploy`, and a Gmail's `send`, come only with the owner's own level on its row: to trust
     one repository, the owner sets its row's "At most" from Read (the default, with "You and the fleet manager") to
     Write in Settings, one choice, and the manager then gives write of it with no card for each grant. That level is
-    the owner's own risk, as above. Two limits of that choice: a repository that only the App reaches and that no
-    agent holds has no row until the manager's first grant of it (`resource_ids`), so the owner cannot set its level
-    before; and once an agent that holds a server through the door holds a repository at a level that may be one of the
-    door's commit targets, the manager gives it to that agent only with the owner's own write or deploy on its row, and
-    to other agents only with a level of the owner's own on it (limit 32; a repository that the door made has its own
-    rule, new-projects plan N3). A repository counts as one that the fleet holds also when the newest reading of
-    the fleet's GitHub App reaches it (`github_reaches`: by its name, or by an account whose installation has all of its
-    repositories; since 26 November 2026), and one that an agent holds counts with no reading of the App too. So with an
-    installation of all of an account's repositories, each private repository of that account is in the pool at read
-    from the start (it has no row before its first grant, above): the owner narrows one with "Only you" on its row after
-    that grant, or leaves it out of the App on GitHub's own page. A repository of such an account counts only when the
-    hub's list of the last minute names it (`github_repo_list`), so a name that does not exist is not in the pool, and
-    an account with more repositories than the hub reads counts only by those that it read. The product's private source
-    (`product_source`: `founderizer-source` under any account, also after a transfer) is in no default, ever: developer
-    agents get it through the agents' own App, and it is kept as the owner's (`source`), so the owner's own level on its
-    row, or their Give on a card, gives it. A plan of `change_team` is refused a repository of an all-repositories
-    account that the hub's list of the last minute does not name; with no list it passes, while the default gives such a
-    repository only once the list names it. The hub reads that list before a lock in a thread of its own, waits for it
-    at most 4 seconds, and reads it at most once a minute, also after a failed read (`github_repo_list_ahead`).
-    A repository that the door made keeps new-projects plan N3: the manager
+    the owner's own risk, as above.
+    Two limits of that choice: a repository that only the App reaches and that no agent holds has no row until the
+    manager's first grant of it (`resource_ids`), so the owner cannot set its level before; and once an agent that holds
+    a server through the door holds a repository at a level that may be one of the door's commit targets, the manager
+    gives it to that agent only with the owner's own write or deploy on its row, and to other agents only with a level
+    of the owner's own on it (limit 32; a repository that the door made has its own rule, new-projects plan N3). To
+    trust every repository of one GitHub account, the owner sets one level for the account (`repo:<account>/*`, since 28
+    November 2026), with their own Claude (the owner tool `share_resource`) or the owner API: each repository of it that
+    the fleet holds or reaches and that has no row of its own takes that level, a repository's own row wins (an "Only
+    you" too), and a kept repository stays kept. It is the owner's own level, so it also opens, at that level, each
+    repository of the account that the door commits to for an Operator (the Door area's yes of 28 November 2026); a
+    repository that the door made keeps its own rule (write at most, never to an Operator). The first limit does not
+    hold for an account's level, which covers each repository that the App reaches. A repository counts as one that the
+    fleet holds also when the newest reading of the fleet's GitHub App reaches it (`github_reaches`: by its name, or by
+    an account whose installation has all of its repositories; since 26 November 2026), and one that an agent holds
+    counts with no reading of the App too. So with an installation of all of an account's repositories, each private
+    repository of that account is in the pool at read from the start (it has no row before its first grant, above): the
+    owner narrows one with "Only you" on its row after that grant, or leaves it out of the App on GitHub's own page. A
+    repository of such an account counts only when the hub's list of the last minute names it (`github_repo_list`), so a
+    name that does not exist is not in the pool, and an account with more repositories than the hub reads counts only by
+    those that it read. The product's private source (`product_source`: `founderizer-source` under any account, also
+    after a transfer) is in no default, ever: developer agents get it through the agents' own App, and it is kept as the
+    owner's (`source`), so the owner's own level on its row, or their Give on a card, gives it. A plan of `change_team`
+    is refused a repository of an all-repositories account that the hub's list of the last minute does not name; with no
+    list it passes, while the default gives such a repository only once the list names it. The hub reads that list
+    before a lock in a thread of its own, waits for it at most 4 seconds, and reads it at most once a minute, also after
+    a failed read (`github_repo_list_ahead`). A repository that the door made keeps new-projects plan N3: the manager
     gives it up to write to an agent that holds no server, and its workflow files go through the door. An agent that
-    holds a server through the door gets any other repository only under the owner's own level of write or deploy,
-    because the door commits for it to each repository that it holds, at any level. That check is at the grant only.
-    Since the Door area's commit targets (`door_commit_holds`, owner API 1.364), the hub names to the Mac app as commit
-    targets only a hold at write or deploy, or one whose newest `resource_grants` row is not of the level that it holds
-    now. So a read that the default or the manager gave, and an owner's Give at read, stay reads, also once the agent
-    has a server and also for an Operator whose business has no ready host. The owner's page writes no row, so a read
-    that the owner sets there stays a commit target (the supervisor's decision of 26 November 2026), also when it lowers
-    a write that a row records. Known limits: a row that a stop of the hub left out (the same Give press, or the same
-    grant_access request, again writes it), a database older than its `team.json`, and a revert or an undo of
-    `team.json` to an older state: each such hold whose newest row is of another level, or that no row names, reads as
-    the owner's own and is a commit target. A Mac app from before owner API 1.364 reads no targets and makes every hold
-    of an Operator a commit target, until it takes the release. Holds at write or deploy that the
-    default gave from hub 2026.11.812 to this release stay as they are (none on the owner's fleet). On 26 November
-    2026 the default had given no repository at write or deploy since it came (hub 2026.11.812), so nothing was taken
-    back. The hub reads the door's targets from `team.json`, not from the door's file, so a target that the file
+    holds a server through the door gets any other repository only under the owner's own level of write or deploy (on
+    its row or its account's), because the door commits for it to each repository that it holds, at any level. That
+    check is at the grant only. Since the Door area's commit targets (`door_commit_holds`, owner API 1.364), the hub
+    names to the Mac app as commit targets only a hold at write or deploy, or one whose newest `resource_grants` row is
+    not of the level that it holds now. So a read that the default or the manager gave, and an owner's Give at read,
+    stay reads, also once the agent has a server and also for an Operator whose business has no ready host. The owner's
+    page writes no row, so a read that the owner sets there stays a commit target (the supervisor's decision of 26
+    November 2026), also when it lowers a write that a row records. Known limits: a row that a stop of the hub left out
+    (the same Give press, or the same grant_access request, again writes it), a database older than its `team.json`, and
+    a revert or an undo of `team.json` to an older state: each such hold whose newest row is of another level, or that
+    no row names, reads as the owner's own and is a commit target. A Mac app from before owner API 1.364 reads no
+    targets and makes every hold of an Operator a commit target, until it takes the release. Holds at write or deploy
+    that the default gave from hub 2026.11.812 to this release stay as they are (none on the owner's fleet). On 26
+    November 2026 the default had given no repository at write or deploy since it came (hub 2026.11.812), so nothing was
+    taken back. The hub reads the door's targets from `team.json`, not from the door's file, so a target that the file
     holds with no such grant (an Operator with no ready host, a target with fields of its own after its grant ended, a
     hand-written one) is not kept (none on 24 November 2026).
 
@@ -1490,7 +1497,8 @@ host.
     Operators too. A repository that the door syncs (`door.gitops`) and one of the product's own stay kept with no
     level. Like a money key's level, the owner's entry lives in `team.json`, so a `team.json` that someone pushes to the
     configuration ref with such an entry opens the row too, until only the hub's own commits steer the fleet (Hub core's
-    work on the configuration ref).
+    work on the configuration ref). An account's level (`repo:<account>/*`) is such an entry for every repository of
+    that account at once, so such a push opens far more.
 
     Each `unpool` that the Mac's round signs lasts as the owner's own does: only their own `pool` puts it back (it fails
     closed). A secret out of the catalog gets one too, because the hub reads that as their removal and the vault removes

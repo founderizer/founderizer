@@ -19403,6 +19403,11 @@ def capacity_text(view, filters, needs, restricted=False, parent=None, caller=No
                        f"repository of an agent that holds a server through the door, which needs their own level of "
                        f"write on its row.")
         for p in pool:
+            if p.get("account"):        # the owner's level for every repository of a GitHub account (REPO_ACCOUNT)
+                out.append(f"  {p['resource']} ({p['title']}): the owner's own level: "
+                           f"{ACCOUNT_LEVEL_WORDS.format(level=p['max'])}. Give one repository of it, as "
+                           f"repo:{p['account']}/<name>.")
+                continue
             held = ", ".join(f"{n} {lvl}" for n, lvl in p["held_by"].items()) or "no agent"
             out.append(f"  {p['resource']} ({p['title']}): the owner's own level, up to {p['max']}, to " +
                        "any worker or lead" +
@@ -54876,7 +54881,10 @@ def resource_kept(rid, team=None):
         entry = (team.get("resources") or {}).get(rid)
         if isinstance(entry, dict) and entry.get("max"):
             return None
-        return "door_target"
+        if isinstance(entry, dict) or not repo_account_entry(what, team):
+            return "door_target"
+        # the owner's level for its account (REPO_ACCOUNT) opens it as their own level does (Door, 28 Nov); the checks
+        # below still keep a repository with a GitHub App of its own and the product's source
     entry = (team.get("resources") or {}).get(rid)
     if isinstance(entry, dict) and entry.get("owner") is True:
         return "owner"
@@ -54942,6 +54950,11 @@ def resource_standing(rid, team=None):
         return {"max": entry["max"], "to": entry.get("to", RESOURCE_AUDIENCE), "by": "owner"}
     if not resource_held(kind, what, team):
         return None
+    account = repo_account_entry(what, team) if kind == "repo" else None
+    if account and door_made(what):     # N3 stays: a door-made repository takes no account level (a read of the
+        account = None                  # database, only where an account row is there)
+    if account:         # the owner's level for each repository of its account (REPO_ACCOUNT)
+        return {"max": account["max"], "to": account["to"], "by": "owner", "account": account["account"]}
     return {"max": default_top(kind), "to": RESOURCE_AUDIENCE, "by": "default"}
 
 
@@ -55009,6 +55022,35 @@ def resource_parts(rid):
     return (kind, what) if kind in RESOURCE_LEVELS and what else (None, None)
 
 
+# The owner's level for every repository of one GitHub account (the owner's "once and for all" of 28 November 2026, the
+# supervisor's piece 1 of it): a "resources" row repo:<account>/*. A repository of that account with no row of its own
+# takes that level where the fleet holds or reaches it, as the default does (resource_standing); the repository's own
+# row wins, an "Only you" too, and a kept repository stays kept (resource_kept comes first). One choice for each account
+# in place of one card for each repository, at the owner's own risk, as a repository's own level is. The row is no
+# repository: no grant gives it (grant_check), the owner's page lists it apart (resources_view "repo_accounts"), and the
+# manager's pool names it as every repository of that account (grant_pool).
+# What the owner's level for an account lets the manager give, in the words of the manager's line and pool line.
+ACCOUNT_LEVEL_WORDS = ("you may give each repository of it that has no row of its own up to {level}, to any worker or "
+                       "lead; an Operator gets one only while the account's level is write or deploy, and then the "
+                       "door commits there for it; the commit targets of the door open at that level too; one that "
+                       "the door made goes at write at most and never to an Operator, and a kept one stays the owner's")
+REPO_ACCOUNT = re.compile(r"([a-z0-9][a-z0-9-]{0,38})/\*")         # the account part of lifecycle.REPO_NAME
+
+
+def repo_account_entry(what, team=None):
+    """The owner's level for the GitHub account of repository `what` ({"max", "to", "account"}), or None: team.json
+    "resources" repo:<account>/* with a max. None for the account's own row."""
+    team = TEAM if team is None else team
+    what = str(what or "").lower()
+    if "/" not in what or REPO_ACCOUNT.fullmatch(what):
+        return None
+    account = what.split("/", 1)[0]
+    entry = (team.get("resources") or {}).get(f"repo:{account}/*")
+    if not isinstance(entry, dict) or not entry.get("max"):
+        return None
+    return {"max": entry["max"], "to": entry.get("to", RESOURCE_AUDIENCE), "account": account}
+
+
 def resource_known(kind, what, team, carried=()):
     """True when team.json can see this resource: a secret of the catalog, a tool of the catalog, a repository name, or
     an email for a Google service. A repository and an account are not listed anywhere else, so their form is the
@@ -55032,13 +55074,17 @@ def resource_entry(rid, entry, team, carried=()):
     if not kind or rid != rid.lower():
         raise ValueError(f"resource {rid!r} must be <kind>:<what> in lower case, with a kind of "
                          f"{', '.join(sorted(RESOURCE_LEVELS))}")
-    if not resource_known(kind, what, team, carried):
+    account = kind == "repo" and bool(REPO_ACCOUNT.fullmatch(what))     # an owner's row only, never a card's need
+    if not account and not resource_known(kind, what, team, carried):
         raise ValueError(f"resource {rid!r}: {what!r} is no email address" if kind in ("drive", "gmail") else
                          f"resource {rid!r}: {what!r} is no {RESOURCE_WORDS[kind]} that this team has")
     if kind == "server":
         raise ValueError(f"resource {rid!r}: a server is the owner's alone to give: their app gives each server to the "
                          f"DevOps agent of the business whose Tailscale tag it carries, or to the manager while the "
                          f"business has none, and no pool holds it")
+    if entry == {"owner": True} and kind == "repo" and REPO_ACCOUNT.fullmatch(what):
+        raise ValueError(f"resource {rid!r}: an account takes a level for all of its repositories; \"Only you\" "
+                         f"goes on one repository's own row")
     if entry == {"owner": True}:
         return {"owner": True}      # only the owner gives it (pool_default: their narrowing of the default)
     if not isinstance(entry, dict) or not entry or set(entry) - {"max", "to"}:
@@ -55077,6 +55123,8 @@ def resource_title(kind, what, team=None):
 
 def resource_phrase(kind, what, team=None):
     """One resource named in a sentence: "the GitHub repository acme/web", "Gmail of a@b.com"."""
+    if kind == "repo" and REPO_ACCOUNT.fullmatch(str(what)):
+        return f"every GitHub repository of the account {what[:-2]}"
     name = resource_title(kind, what, team)
     return f"{RESOURCE_WORDS[kind]} of {name}" if kind in ("drive", "gmail") else f"the {RESOURCE_WORDS[kind]} {name}"
 
@@ -55158,13 +55206,16 @@ def resource_view(rid, team, accounts):
     standing = resource_standing(rid, team)     # the owner's own, or the default (owner feature pool_default)
     uses, credential = resource_uses(kind, what, team)
     ready = True if kind not in ("drive", "gmail") else kind in accounts.get(what, ())
-    return dict({"id": rid, "kind": kind, "what": what, "title": resource_title(kind, what, team),
+    view = dict({"id": rid, "kind": kind, "what": what, "title": resource_title(kind, what, team),
                  "needs": RESOURCE_NEEDS[kind], "levels": list(RESOURCE_LEVELS[kind]), "uses": uses,
                  "credential": credential, "connected": ready,
                  "grant": standing and {"max": standing["max"], "to": standing["to"], "by": standing["by"]},
                  "kept": kept_word(resource_kept(rid, team)),
                  "holders": resource_holders(kind, what, team), "history": resource_history(rid)},
                 **({"folders": drive_folders_view(what, team, ready)} if kind == "drive" else {}))
+    if standing and standing.get("account"):    # the owner's level for its account (REPO_ACCOUNT)
+        view["grant"]["account"] = standing["account"]
+    return view
 
 
 def drive_folders_view(account, team, connected=True):
@@ -55246,7 +55297,8 @@ def resource_ids(team, accounts):
                 if isinstance(got, dict) and got.get("account")}
         if isinstance(a.get("drive_folders"), dict) and a["drive_folders"].get("account"):
             ids.add(f"drive:{a['drive_folders']['account']}")      # an account whose agents hold folders of it only
-    ids |= {rid for rid in (team.get("resources") or {}) if resource_parts(rid)[0]}
+    ids |= {rid for rid in (team.get("resources") or {}) if resource_parts(rid)[0] and
+            not (rid.startswith("repo:") and REPO_ACCOUNT.fullmatch(resource_parts(rid)[1]))}     # no repository
     return sorted(ids, key=lambda rid: (list(RESOURCE_LEVELS).index(resource_parts(rid)[0]), rid))
 
 
@@ -55257,7 +55309,13 @@ def resources_view(team):
                        "levels": list(levels), "needs": RESOURCE_NEEDS[kind]}
                       for kind, levels in RESOURCE_LEVELS.items() if kind != "server"],     # the app gives these
             "audience": RESOURCE_AUDIENCE, "limit": RESOURCE_LIMIT,
-            "resources": [resource_view(rid, team, accounts) for rid in resource_ids(team, accounts)]}
+            "resources": [resource_view(rid, team, accounts) for rid in resource_ids(team, accounts)],
+            # the owner's level for each repository of a GitHub account (REPO_ACCOUNT): no row of the page's list
+            "repo_accounts": [{"account": resource_parts(rid)[1][:-2], "max": entry["max"],
+                               "to": entry.get("to", RESOURCE_AUDIENCE)}
+                              for rid, entry in sorted((team.get("resources") or {}).items())
+                              if rid.startswith("repo:") and REPO_ACCOUNT.fullmatch(resource_parts(rid)[1])
+                              and isinstance(entry, dict) and entry.get("max")]}
 
 
 def save_resource(body):
@@ -55268,6 +55326,8 @@ def save_resource(body):
     refuse each grant from it; one from before can be taken out, and validate_team keeps it."""
     rid, policy = body["resource"], body["policy"]
     kind, what = resource_parts(rid)
+    if policy is None and kind == "repo" and REPO_ACCOUNT.fullmatch(what):
+        policy = "default"      # an account has no "Only you": the owner tools' null takes its row back
 
     def change(team):
         pool = dict(team.get("resources") or {})
@@ -55295,6 +55355,9 @@ def save_resource(body):
     if result["changed"]:
         said = f"you may give it to {entry['to']}, at most {entry['max']}" if (entry or {}).get("max") else \
             "only the owner gives it now"
+        if kind == "repo" and REPO_ACCOUNT.fullmatch(what):
+            said = ACCOUNT_LEVEL_WORDS.format(level=entry["max"]) if (entry or {}).get("max") else \
+                "each repository of it goes by its own row, or by the default, again"
         emit(manager_name(), "say", f"[hub] The owner changed the standing of {resource_phrase(kind, what)}: {said}." +
              (team_no_holder_for(rid) if (entry or {}).get("max") else ""))
     return dict(result, resource=rid, policy=entry)
@@ -55368,6 +55431,11 @@ def grant_pool(names, team=None):
                 continue        # grant_check refuses it: the account does not allow that service now
         if resource_kept(rid, team):
             continue        # the fleet runs on it: its entry from before gives nothing (resource_kept)
+        if kind == "repo" and REPO_ACCOUNT.fullmatch(what):     # every repository of that account (REPO_ACCOUNT)
+            pool.append({"resource": rid, "kind": kind, "title": resource_phrase(kind, what, team),
+                         "max": entry["max"], "to": entry.get("to", RESOURCE_AUDIENCE), "by": "owner",
+                         "levels": list(RESOURCE_LEVELS[kind]), "account": what[:-2], "eligible": [], "held_by": {}})
+            continue
         pool.append({"resource": rid, "kind": kind, "title": resource_title(kind, what, team),
                      "max": entry["max"], "to": entry.get("to", RESOURCE_AUDIENCE), "by": "owner",
                      "levels": list(RESOURCE_LEVELS[kind]),
@@ -55395,7 +55463,7 @@ def grant_default(team=None):
             "words": "You may give each resource that the fleet holds to a worker or a lead with grant_access, up to "
                      "the default's top of its kind (top), unless resources gives the owner's own level for it or kept "
                      "names it. Write and deploy of a repository, and send of a Gmail, come only with the owner's own "
-                     "level.",
+                     "level: on its row, or for a repository on its account's row (repo:<account>/*).",
             "kept": kept}
 
 
@@ -55413,6 +55481,9 @@ def grant_check(agent, rid, level, folder=False):
     if not kind:
         raise ToolError(f"resource must be <kind>:<what>, with a kind of {', '.join(sorted(RESOURCE_LEVELS))}, for "
                         f"example repo:acme/web or secret:bws://<uuid>.")
+    if kind == "repo" and REPO_ACCOUNT.fullmatch(what):
+        raise ToolError(f"repo:{what} is the owner's level for every repository of the account {what[:-2]}, not a "
+                        f"repository: give one repository of it, as repo:{what[:-2]}/<name>.")
     a = agents().get(agent)
     if a is None:
         raise ToolError(f"There is no agent {agent}.")
@@ -55435,7 +55506,8 @@ def grant_check(agent, rid, level, folder=False):
                 f"which does it through the door, and raise no Needs-you item that asks the owner to do the step by "
                 f"hand.")
     entry = resource_standing(rid) or {}
-    if entry.get("by") != "owner" and not resource_kept(rid) and kind == "repo" and door_made(what):
+    if (entry.get("by") != "owner" or entry.get("account")) and not resource_kept(rid) and kind == "repo" and \
+            door_made(what):    # N3 holds under an account's level too: only the repository's own row lifts it
         # new-projects plan N3: a repository that the door made is the manager's to give, up to write, to an agent that
         # holds no server through the door; its workflow files go through the door, and nobody gets deploy there
         if a.get("servers"):
@@ -55450,7 +55522,8 @@ def grant_check(agent, rid, level, folder=False):
     if entry.get("max") and operator_needs_owner(a, kind, entry):
         return (f"{agent} holds a server through the door, and the door may commit for it to each repository that "
                 f"it holds, at any level (a Mac app from before the door's commit targets does): that is a write, so "
-                f"only the owner's own level of write or deploy on the row of {what} lets you give it. " +
+                f"only the owner's own level of write or deploy on the row of {what}, or of its account, lets you "
+                f"give it. " +
                 owner_level_route(agent, rid, kind, what, level))
     if not entry.get("max"):
         own = own_hold_covers(agent, kind, what, level)

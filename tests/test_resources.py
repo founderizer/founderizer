@@ -345,6 +345,84 @@ class Resources(OwnerAPI):
         self.assertEqual(self.entry(f"secret:{KEY}")["kept"], "owner")
         self.assertEqual(self.entry(f"secret:{LOGIN}")["grant"]["by"], "default")      # another secret: the default
 
+    def test_one_level_of_the_owners_opens_every_repository_of_an_account(self):
+        """The owner's "once and for all" (28 November 2026): one level for every repository of a GitHub account
+        (repo:<account>/*) in place of one card for each repository. A repository with no row of its own takes it,
+        its own row wins ("Only you" too), a kept one stays kept, and the row is no repository: the page lists it
+        apart and no grant gives it. Bugs: each write of a project's developer stays a card; the account's level
+        opens a repository that the owner narrowed, or the door's GitOps one; the manager grants repo:<account>/*
+        as a repository; the owner's page shows the account as one more row of its list."""
+        reached = patch.object(hub, "team_repo_owner_step", lambda what: False)
+        reached.start()
+        self.addCleanup(reached.stop)
+        self.refused("dev", "repo:acme/web", "write")                       # the default gives read at most
+        code, receipt = self.stand("repo:acme/*", {"max": "deploy"})
+        self.assertEqual(code, 200, receipt)
+        page = self.pool()
+        self.assertEqual(page["repo_accounts"], [{"account": "acme", "max": "deploy", "to": hub.RESOURCE_AUDIENCE}])
+        self.assertNotIn("repo:acme/*", [r["id"] for r in page["resources"]])
+        grant = self.entry("repo:acme/web")["grant"]
+        self.assertEqual((grant["max"], grant["by"], grant.get("account")), ("deploy", "owner", "acme"))
+        self.granted("dev", "repo:acme/web", "write")                       # no card
+        self.assertIn("not a repository", self.refused("dev", "repo:acme/*", "read"))
+        listed = [p for p in hub.grant_pool(["dev", "lead"]) if p.get("account")]
+        self.assertEqual([(p["account"], p["max"], p["title"], p["eligible"]) for p in listed],
+                         [("acme", "deploy", "every GitHub repository of the account acme", [])])
+        # the repository's own row wins: the owner's "Only you" on it
+        self.assertEqual(self.stand("repo:acme/web", None)[0], 200)
+        self.refused("lead", "repo:acme/web", "read")
+        self.assertEqual(self.stand("repo:acme/web", "default")[0], 200)
+        self.assertEqual(hub.resource_standing("repo:acme/web")["max"], "deploy")
+        # its own row wins both ways: the owner lowers one repository to read under the account's deploy
+        self.assertEqual(self.stand("repo:acme/web", {"max": "read"})[0], 200)
+        self.assertEqual(hub.resource_standing("repo:acme/web")["max"], "read")
+        self.assertEqual(self.stand("repo:acme/web", "default")[0], 200)
+        # a commit target of the door (an Operator holds it) opens at the account's level too, for an Operator as for
+        # a worker (the Door area's yes of 28 November 2026); with no account level it stays kept
+        hub.TEAM["agents"]["shopper"]["servers"] = {"web-1": "fix"}
+        self.assertIsNone(hub.resource_kept("repo:acme/web"))
+        self.assertIsNone(hub.grant_check("lead", "repo:acme/web", "deploy"))
+        self.assertIsNone(hub.grant_check("shopper", "repo:acme/web", "write"))     # operator_needs_owner passes
+        without = dict(hub.TEAM, resources={})
+        self.assertEqual(hub.resource_kept("repo:acme/web", without), "door_target")
+        with patch.object(hub, "product_source", lambda what: True):     # the kept checks after it still hold
+            self.assertEqual(hub.resource_kept("repo:acme/web"), "source")
+        with patch.object(hub, "repo_apps_kept", lambda: {"acme/web"}):  # a repository with an App of its own
+            self.assertIsNone(hub.resource_standing("repo:acme/web"))
+        hub.TEAM["resources"]["repo:acme/web"] = {"owner": True}         # its own "Only you" keeps a commit target
+        self.assertEqual(hub.resource_kept("repo:acme/web"), "door_target")
+        hub.TEAM["resources"]["repo:acme/web"] = {"max": "read"}         # its own read: the Operator waits for write
+        self.assertIn("holds a server through the door", hub.grant_check("shopper", "repo:acme/web", "read") or "")
+        del hub.TEAM["resources"]["repo:acme/web"]
+        hub.TEAM["resources"]["repo:acme/*"] = {"max": "read"}           # the account at read: no Operator
+        self.assertIn("holds a server through the door", hub.grant_check("shopper", "repo:acme/web", "read") or "")
+        hub.TEAM["resources"]["repo:acme/*"] = {"max": "deploy"}
+        # a repository that the door made keeps N3 under the account's level: write at most, and no Operator
+        with patch.object(hub, "door_made", lambda repo: True):
+            self.assertEqual(hub.resource_standing("repo:acme/web")["by"], "default")       # no account level
+            self.assertIn("write at most", hub.grant_check("lead", "repo:acme/web", "deploy") or "")
+            self.assertIn("holds a server through the door", hub.grant_check("shopper", "repo:acme/web", "read") or "")
+        hub.TEAM["agents"]["shopper"].pop("servers")
+        # a kept repository stays kept: the door syncs it
+        hub.TEAM["door"] = {"gitops": {"acme/web": {"sync": "argocd", "agents": ["shopper"]}}}
+        self.assertIsNone(hub.resource_standing("repo:acme/web"))
+        hub.TEAM.pop("door")
+        self.assertIsNone(hub.repo_account_entry("other/web"))              # another account keeps the default
+        for near in ("acme-x/web", "acmex/web"):
+            self.assertIsNone(hub.repo_account_entry(near), near)           # an exact account, no prefix
+        self.assertIsNone(hub.resource_standing("repo:acme/never-held"))    # nothing the fleet does not hold or reach
+        import door_targets
+        with patch.object(door_targets, "vendor", lambda repo: True):
+            self.assertIsNone(hub.resource_standing("repo:acme/web"))       # one of the product's own: kept
+        self.assertFalse(hub.resource_known("repo", "acme/*", hub.TEAM))    # no card or plan names an account row
+        self.assertEqual(self.stand("repo:acme/*", {"owner": True})[0], 400)   # an account takes a level
+        self.assertEqual(self.stand("repo:ACME/*", {"max": "read"})[0], 200)    # the route keeps it in lower case
+        self.assertEqual(self.pool()["repo_accounts"],
+                         [{"account": "acme", "max": "read", "to": hub.RESOURCE_AUDIENCE}])
+        self.assertEqual(self.stand("repo:acme/*", None)[0], 200)            # the owner tools' null takes it back
+        self.assertEqual(self.pool()["repo_accounts"], [])
+        self.assertEqual(hub.resource_standing("repo:acme/web")["by"], "default")
+
     def test_the_defaults_words_and_reach_stay_inside_what_the_work_asked(self):
         """The Door area's read of the pool default, 24 November 2026: the words name the level that the work asked
         for, else the lowest, never the top by itself; the door's GitOps repository stays the owner's (a direct token
