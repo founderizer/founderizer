@@ -837,7 +837,13 @@ host.
   the door). This machine's own Tailscale address, tailscaled's own address `100.100.100.100` and Tailscale's IPv6
   range, which has no such rule, stay with the gate. Each DNS
   question, to any name server, goes to the gate's resolver; each other TCP connection goes to the gate; every other
-  packet of an agent user is refused (UDP other than DNS, ICMP). Each packet of a sub-uid of an agent user
+  packet of an agent user is refused (UDP other than DNS, ICMP). Each IGMP packet, of any user or of none, is dropped:
+  the kernel itself sends the report of a multicast group that an agent's program joins (Chrome's mDNS responder
+  does), from no socket, so no rule of the agent's UID meets it. MLD, IPv6's report of the same kind, is not dropped,
+  because IPv6's neighbour discovery announces its groups with it, and one MLDv2 report holds those groups together
+  with the agent's own. This is an open hole: an agent user can still join an IPv6 multicast group with no privilege,
+  and the kernel then sends that group's address (16 bytes) in an MLD report to the server's own link, where each
+  host of that link can read it; it reaches no host past the link. Each packet of a sub-uid of an agent user
   (`/etc/subuid`) is refused: `newuidmap` can give a process of the agent such a UID in a user namespace of its own,
   in the server's network, where none of the agent's rules would match it. The UID of each user of the server is cut
   out of a range that holds it. A connection that was open before the rules loaded goes on to its end. Root's unit

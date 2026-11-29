@@ -6004,6 +6004,13 @@ def egress_table(conf=None):
       the agent that newuidmap gave such a UID in a user namespace of its own, in this machine's network, would
       otherwise meet none of the agent's rules (a review of 17 November 2026).
     - relay_out: the swap proxy's user reaches the gate's relay port, and nothing else, also no name server.
+    - filter_out drops each IGMP packet first, of any user or of none. When an agent's program joins a multicast
+      group (Chrome's mDNS responder does, for a page with WebRTC), the kernel itself sends the IGMP report on the
+      server's network, from no socket, so no rule of the agent's UID meets it (the Door's live proof of the Linux
+      browser's step B5, November 2026). IPv4 finds its neighbours by ARP, which is no IP; a service that receives
+      IPv4 multicast through a switch or a router that reads IGMP would lose it, and none of six servers with the gate
+      had one (29 November 2026). MLD, IPv6's report of the same kind, stays: the kernel announces the groups of IPv6
+      neighbour discovery with it, and one MLDv2 report holds those groups together with an agent's.
 
     Two limits for each agent user, in the kernel, so that one agent's flood of new connections or DNS questions
     never reaches the gate as more than its share: past them a new TCP connection gets a reset and a question is
@@ -6060,6 +6067,9 @@ table inet founderizer_egress {{
   }}
   chain filter_out {{
     type filter hook output priority 0; policy accept;
+    # IGMP of any user or of none: the kernel itself sends the report of a multicast group that a socket joins, with
+    # no socket owner, so no skuid rule of the agents matches it
+    meta nfproto ipv4 meta l4proto igmp drop
     meta skuid @agents jump agent_out
     meta skuid @subagents jump sub_out
     meta skuid @relays jump relay_out

@@ -515,6 +515,16 @@ class Texts(unittest.TestCase):
         self.assertLess(nat.index(direct), nat.index("redirect to :877"))
         self.assertLess(out.index(direct), out.index("meta l4proto tcp reject with tcp reset"))
         self.assertNotIn("fd7a:115c:a1e0", text)
+        # The kernel itself sends the IGMP report of a group that an agent's program joins (Chrome's mDNS responder
+        # did on eth0 in the Door's live proof of the Linux browser), from no socket, so no rule of a user meets it:
+        # the drop is the first rule of the output hook's filter chain, before each jump to a user's rules, for IPv4
+        # only. MLD stays: IPv6's neighbour discovery announces its groups with it.
+        rules = [line.strip() for line in text[text.index("chain filter_out"):text.index("chain agent_out")].split("\n")
+                 if line.strip() and not line.strip().startswith("#")]
+        self.assertEqual(rules[1:3], ["type filter hook output priority 0; policy accept;",
+                                      "meta nfproto ipv4 meta l4proto igmp drop"])
+        self.assertEqual(text.count("igmp"), 1)
+        self.assertNotIn("icmpv6", text)
 
     def test_a_load_is_the_whole_table_with_the_elements_of_its_sets(self):
         folder = tempfile.mkdtemp(prefix="egress-elements-")

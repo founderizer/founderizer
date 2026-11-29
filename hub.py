@@ -42258,10 +42258,11 @@ SEALED_PREFIX = ".sealed."      # the temporary files of a write of a part's sea
 
 def sealed_read(path, name):
     """(what a part's sealed file holds, problem, form): {} with no problem and form None when there is no file; the
-    data and "sealed"; the data and "plain" for a plain JSON object (a file of an earlier build, which its part seals
-    at its start); or None and the problem: google_file_mode (not a regular file of the hub's user with mode 600),
-    google_file_unreadable, google_file_key (its key cannot be read now) or google_file_lost (its key does not open
-    it). `name` is what the file is, in its associated bytes (sealed_aad). It writes nothing."""
+    data and "sealed"; or None and the problem: google_file_mode (not a regular file of the hub's user with mode 600),
+    google_file_unreadable (form "plain" for a JSON object that is not sealed), google_file_key (its key cannot be read
+    now) or google_file_lost (its key does not open it). A file that is not sealed is a fault, never data: no build
+    wrote one, so it holds what a party that writes the folder and holds no key put there (the join wire, version 22).
+    `name` is what the file is, in its associated bytes (sealed_aad). It writes nothing."""
     try:
         st = os.lstat(path)
     except FileNotFoundError:
@@ -42277,7 +42278,7 @@ def sealed_read(path, name):
     if not isinstance(envelope, dict):
         return None, refusal_words.words("google_file_unreadable"), None
     if "sealed" not in envelope:
-        return envelope, None, "plain"
+        return None, refusal_words.words("google_file_unreadable"), "plain"
     plain, problem = sealed_plain(envelope, name)
     if problem:
         return None, problem, "sealed"
