@@ -690,6 +690,162 @@ class Callers(unittest.TestCase):
         self.assertIn("not kept for their own users: nft did not load it. An agent's user on this server could answer "
                       "as the hub", stop)
 
+    def test_the_apps_step_installs_the_rule_only_where_it_does_not_hold_and_reads_it_again(self):
+        """`hubsetup.py ports --keep`, the root step that the owner's Mac app runs on a hub that runs (FleetCore
+        HubPorts): it reads the rule, installs it only when it does not hold, reads it again, and says PORTS_KEPT only
+        when that second reading holds, with the hub's port from the hub user's own team.json. Bugs it catches (the
+        Door area, 28 November 2026): a hub from before ports.py, or after `nft flush ruleset`, that the step leaves
+        with no rule, so an agent's user on the hub's machine answers as the hub in a restart of fleet-hub; a step that
+        says the rule holds when its install did not take; a rule made for 8765 on a hub that runs on another port, or
+        for the port of another team.json than the hub's own; a running hub whose team.json a later release would
+        refuse, which then never gets the rule; and a step that makes a rule for a port that it could not read."""
+        folder = Path(tempfile.mkdtemp(prefix="ports-keep-"))
+        self.addCleanup(shutil.rmtree, folder, True)
+        (folder / "checkout").mkdir()
+        team_path = folder / "checkout" / "team.json"         # the hub's checkout in its home (hub_checkout)
+        held_in_run = []
+
+        def step(readings, team={"hub": {"port": 8800}, "mcp": {"an-old-entry": {"url": "a later release refuses"}}},
+                 lines=(), agents=frozenset(), uid=None):
+            """The step against a stand-in of ports.py: each --check answers the next of `readings`, with `lines` as
+            the holder's. Gives the commands, what the step said, and its end (its answer or its stop)."""
+            commands, said, left = [], [], list(readings)
+            if team is not None and not team_path.is_symlink() and not team_path.is_fifo():
+                team_path.write_text(team if isinstance(team, str) else json.dumps(team), encoding="utf-8")
+
+            def run(command, timeout=None):
+                commands.append(command)
+                probe = os.open(folder / "lock", os.O_RDWR)       # the step holds its lock through each command
+                try:
+                    fcntl.flock(probe, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    held_in_run.append(False)
+                except BlockingIOError:
+                    held_in_run.append(True)
+                finally:
+                    os.close(probe)
+                if "--check" not in command:       # an install that only ended a listener says "there"
+                    return 0, json.dumps({"ok": True, "state": "there", "lines": []}), ""
+                ok = left.pop(0)
+                return 0, json.dumps({"ok": ok, "state": "there" if ok else "would make", "lines": list(lines),
+                                      "problems": [] if ok else ["the kernel's sets are not there"]}), ""
+            with patch.object(hubsetup, "say", lambda text: said.append(text)), \
+                    patch.object(hubsetup, "hub_checkout", lambda home: os.path.join(home, "checkout")):
+                try:
+                    end = hubsetup.ports_keep(kit="/kit", run=run, lock=str(folder / "lock"), agents=agents,
+                                              account=lambda user: {"home": str(folder),
+                                                                    "uid": os.getuid() if uid is None else uid})
+                except hubsetup.Stop as e:
+                    end = f"stop: {e}"
+            return commands, said, end
+
+        install = "python3 -I /kit/ports.py install --hub-user fleet --hub-port 8800"
+        # the rule holds: one reading, nothing installed; a team.json entry that a later release refuses is no stop
+        commands, said, end = step([True])
+        self.assertEqual((commands, end), ([install + " --check"], "there"))
+        self.assertEqual(said[-1], hubsetup.PORTS_KEPT + " (port 8800, 9418 and 127.0.0.1:8767; already)")
+        # no rule (a hub from before ports.py): read, install, read again
+        commands, said, end = step([False, True])
+        self.assertEqual((commands, end), ([install + " --check", install, install + " --check"], "made"))
+        self.assertTrue(said[-1].startswith(hubsetup.PORTS_KEPT) and said[-1].endswith("; made now)"), said)
+        # an install whose reading after it does not hold: a stop with the reading's problems, and no line that says
+        # the rule holds
+        commands, said, end = step([False, False])
+        self.assertEqual(len(commands), 3)
+        self.assertEqual(end, "stop: the hub's ports are not kept for their own users after their step: the kernel's "
+                              "sets are not there.")
+        self.assertFalse([line for line in said if line.startswith(hubsetup.PORTS_KEPT)], said)
+        # the port as the hub reads it: none named is 8765, its digits are the number, a hub that is an address
+        for team, port in (({"hub": {}}, 8765), ({"hub": {"port": "8800"}}, 8800),
+                           ({"hub": "http://100.80.1.2:8801"}, 8801), ({"hub": "http://CHANGE-ME:8801"}, 8765)):
+            commands, _, end = step([True], team=team)
+            self.assertEqual((commands, end), ([f"python3 -I /kit/ports.py install --hub-user fleet --hub-port {port} "
+                                                f"--check"], "there"), team)
+        # a port that is no port of a hub's (ports.py's own rule), or no JSON: a stop, and no command at all
+        for team in ({"hub": {"port": "8765; reboot"}}, {"hub": {"port": True}}, {"hub": {"port": 70000}},
+                     {"hub": {"port": 1024}}, {"hub": {"port": 9418}}, "{not json", "[" * 200000):
+            commands, said, end = step([True], team=team)
+            self.assertEqual(commands, [], team)
+            self.assertTrue(end.startswith("stop: ") and "its ports get no rule" in end, (team, end))
+        # root reads a plain file of the hub's user: no file, a link, a pipe, a file of another user, a file too big
+        team_path.unlink()
+        commands, _, end = step([True], team=None)
+        self.assertEqual(commands, [])
+        self.assertTrue(end.startswith(f"stop: {team_path} cannot be read"), end)
+        good = folder / "good.json"
+        good.write_text(json.dumps({"hub": {"port": 8800}}), encoding="utf-8")
+        team_path.symlink_to(good)
+        commands, _, end = step([True])
+        self.assertEqual(commands, [])
+        team_path.unlink()
+        os.mkfifo(team_path)
+        commands, _, end = step([True])
+        self.assertEqual(commands, [])
+        self.assertIn("is not a plain file of the hub's user", end)
+        team_path.unlink()
+        commands, _, end = step([True], uid=os.getuid() + 1)
+        self.assertEqual(commands, [])
+        self.assertIn("is not a plain file of the hub's user", end)
+        with patch.object(hubsetup, "TEAM_MOST", 10):
+            commands, _, end = step([True])
+        self.assertEqual(commands, [])
+        self.assertIn("of at most 0 MiB", end)
+        # a listener of a user that is neither the hub's nor an agent's: no install, which would end it
+        held = ["port 8800: held by postgres, not ended (only root ends it)", "port 9418: own (fleet)", "port 8767: free"]
+        commands, said, end = step([False, True], lines=held, agents={"fleet-manager"})
+        self.assertEqual(commands, [install + " --check"])
+        self.assertTrue(end.startswith("stop: postgres listens on a port of the hub's (8800, 9418 or "
+                                       "127.0.0.1:8767)"), end)
+        # an agent's listener is what the step is for: the install ends it; so is one of a uid with no account of its
+        # own (an agent's process in a user namespace of its sub-uid range), which could else keep the rule away
+        for holder in ("fleet-manager", "100001"):
+            held = [f"port 8800: held by {holder}, not ended (only root ends it)", "port 9418: own (fleet)"]
+            commands, _, end = step([False, True], lines=held, agents={"fleet-manager"})
+            self.assertEqual((len(commands), end), (3, "made"), holder)
+        # one run at a time: the step holds its lock, alone, through each command, and a second run waits for the
+        # first one's lock (two Macs of one owner); a shared lock of another run keeps it out too
+        self.assertTrue(held_in_run and all(held_in_run), held_in_run)
+        fd = os.open(folder / "lock", os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        got = []
+        worker = __import__("threading").Thread(target=lambda: got.append(step([True])))
+        worker.start()
+        worker.join(0.5)
+        self.assertEqual(got, [])
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+        worker.join(30)
+        self.assertEqual(got[0][2], "there")
+        # the words: --keep takes no --check and no --hub-port, and runs the step with the hub's user
+        calls, printed = [], []
+        with patch.object(hubsetup.platform, "system", lambda: "Linux"), \
+                patch.object(hubsetup, "ports_keep", lambda **kw: calls.append(kw)), \
+                patch("builtins.print", lambda *a, **k: printed.append(" ".join(map(str, a)))):
+            self.assertEqual(hubsetup.main(["ports", "--keep", "--check"]), 1)
+            self.assertEqual(hubsetup.main(["ports", "--keep", "--hub-port", "8800"]), 1)
+            self.assertEqual(calls, [])
+            self.assertEqual(hubsetup.main(["ports", "--keep"]), 0)
+        self.assertEqual(calls, [{"hub_user": "fleet"}])
+        self.assertTrue(any("--keep reads, installs where it must and reads again" in line for line in printed), printed)
+        self.assertTrue(any("so it takes no --hub-port" in line for line in printed), printed)
+
+    def test_the_steps_agents_are_the_members_of_the_agents_group_and_the_users_whose_group_it_is(self):
+        """The agents whose listener `ports --keep` ends (agent_user_names): the members of fleet-agents and the users
+        whose own group it is; none on a machine with no such group. Bug it catches: a set that misses an agent, so
+        that agent's listener on the hub's port stops the step at every release and the hub never gets the rule."""
+        group = type("Group", (), {"gr_mem": ["fleet-ana"], "gr_gid": 1003})()
+        users = [type("User", (), {"pw_name": name, "pw_gid": gid})() for name, gid in
+                 (("fleet-manager", 1003), ("fleet", 1002), ("root", 0))]
+        import grp
+        import pwd
+        with patch.object(grp, "getgrnam", lambda name: group if name == hubsetup.AGENT_GROUP else None), \
+                patch.object(pwd, "getpwall", lambda: users):
+            self.assertEqual(hubsetup.agent_user_names(), {"fleet-ana", "fleet-manager"})
+
+        def no_group(name):
+            raise KeyError(name)
+        with patch.object(grp, "getgrnam", no_group), patch.object(pwd, "getpwall", lambda: users):
+            self.assertEqual(hubsetup.agent_user_names(), set())
+
     def test_the_root_command_takes_no_argument_and_its_sudo_line_says_so(self):
         """sudo runs a command written with no argument list with any arguments, so each line ends with "", and the
         command refuses an argument itself as well. Bug it catches: a root command that a broken hub could give a

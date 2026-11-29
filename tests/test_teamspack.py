@@ -655,13 +655,110 @@ class Seam(Folders):
 
     def test_a_part_s_own_folder_stands_beside_the_records_with_mode_700(self):
         """teams_data_dir is where design 4's key file stands: beside the records, so a test's hub writes in its own
-        folder, mode 700 also when the folder was there with another mode, and never outside teams-data. The bug:
-        other users of the server read a part's key file."""
+        folder, mode 700 also when the folder was there with another mode, and never outside teams-data. A link, a
+        link to nothing or a file at the part's name, or a link at teams-data/, changes nothing and raises nothing.
+        The bugs: other users of the server read a part's key file; a link at the name sends the mode's change to a
+        folder elsewhere, or makes each pass of the part raise before its own look."""
         made = Path(hub.teams_data_dir("person_links"))
         self.assertEqual(made, Path(self.path).parent / "teams-data" / "person_links")
+        lines = lambda: [r["what"] for r in hub.q("SELECT what FROM log WHERE what LIKE 'set the folder of %'")]
+        self.assertEqual(lines(), [])               # a folder made with 700 changes no mode
         for one in (made, made.parent):
             one.chmod(0o755)
         self.assertEqual(hub.teams_data_dir("person_links"), str(made))
+        self.assertEqual({stat.S_IMODE(one.stat().st_mode) for one in (made, made.parent)}, {0o700})
+        self.assertEqual(lines(), ["set the folder of the Teams parts' files to 700 (it was 755)",
+                                   "set the folder of the Teams part person_links to 700 (it was 755)"])
+        made.chmod(0o300)                           # a folder that its owner cannot read
+        self.assertEqual(hub.teams_data_dir("person_links"), str(made))
+        self.assertEqual((stat.S_IMODE(made.stat().st_mode), lines()[-1]),
+                         (0o700, "set the folder of the Teams part person_links to 700 (it was 300)"))
+        made.chmod(0o755)                           # a fault at the chmod: nothing raised, nothing changed, no line
+        with patch.object(os, "chmod", side_effect=OSError(1, "Operation not permitted")):
+            self.assertEqual(hub.teams_data_dir("person_links"), str(made))
+        self.assertEqual((stat.S_IMODE(made.stat().st_mode), len(lines())), (0o755, 3))
+        # the branch of a system with no O_PATH (a Mac), as this server can run it: the folder's own descriptor through
+        # its parent's and fchmod; a folder that its owner cannot read, by its name, where chmod has a form that
+        # follows no link (else nothing changes, and one line says so once); a chmod form that the system lacks
+        # (NotImplementedError) raises nothing
+        cannot = lambda: [r["what"] for r in hub.q("SELECT what FROM log WHERE what LIKE 'the hub cannot set %'")]
+        real_open = os.open
+
+        def unreadable(path, flags, *args, dir_fd=None, **kwargs):
+            if dir_fd is not None and path == "person_links":
+                raise PermissionError(13, "Permission denied")
+            return real_open(path, flags, *args, dir_fd=dir_fd, **kwargs)
+        lacking = unittest.mock.Mock(side_effect=NotImplementedError("chmod: follow_symlinks unavailable"))
+        with patch.dict(os.__dict__), patch.object(hub, "OWNER_FOLDER_SAID", set()):
+            os.__dict__.pop("O_PATH", None)
+            self.assertEqual(hub.teams_data_dir("person_links"), str(made))
+            self.assertEqual((stat.S_IMODE(made.stat().st_mode), lines()[-1]),
+                             (0o700, "set the folder of the Teams part person_links to 700 (it was 755)"))
+            made.chmod(0o755)
+            with patch.object(os, "open", side_effect=unreadable), patch.object(os, "supports_follow_symlinks", set()):
+                for _ in range(2):
+                    self.assertEqual(hub.teams_data_dir("person_links"), str(made))
+            self.assertEqual((stat.S_IMODE(made.stat().st_mode), cannot()),
+                             (0o755, ["the hub cannot set the mode of the folder of the Teams part person_links: this "
+                                      "system's chmod has no form that follows no link"]))
+            with patch.object(os, "open", side_effect=unreadable), patch.object(os, "chmod", lacking), \
+                    patch.object(os, "supports_follow_symlinks", {lacking}), \
+                    patch.object(os, "supports_dir_fd", {lacking}):
+                self.assertEqual(hub.teams_data_dir("person_links"), str(made))
+            self.assertEqual((stat.S_IMODE(made.stat().st_mode), lacking.call_count), (0o755, 1))
+            refused = unittest.mock.Mock(side_effect=ValueError("chmod: an ENOTSUP of fchmodat"))
+            with patch.object(os, "open", side_effect=unreadable), patch.object(os, "chmod", refused), \
+                    patch.object(os, "supports_follow_symlinks", {refused}), \
+                    patch.object(os, "supports_dir_fd", {refused}):
+                self.assertEqual(hub.teams_data_dir("person_links"), str(made))
+            self.assertEqual((stat.S_IMODE(made.stat().st_mode), refused.call_count), (0o755, 1))
+        # the folder of the records as a link to a real folder (a ~/.fleet moved to another disk): teams-data/ and the
+        # part's folder are made with 700 there, on this server's branch and on the one of a system with no O_PATH
+        real = Path(self.path).parent / "records-on-another-disk"
+        real.mkdir()
+        linked = Path(self.path).parent / "records-link"
+        linked.symlink_to(real)
+        for no_path in (False, True):
+            with patch.dict(os.__dict__), patch.dict(hub.CFG, {"db_path": str(linked / "fleet.db")}):
+                if no_path:
+                    os.__dict__.pop("O_PATH", None)
+                self.assertEqual(hub.teams_data_dir("person_links"), str(linked / "teams-data" / "person_links"))
+            there = real / "teams-data" / "person_links"
+            self.assertEqual({stat.S_IMODE(one.stat().st_mode) for one in (there, there.parent)}, {0o700}, no_path)
+            shutil.rmtree(real / "teams-data")
+        # a fault of the log's write after a change of a mode raises nothing
+        with patch.object(hub, "log_row", side_effect=sqlite3.OperationalError("database is locked")), \
+                patch.object(hub, "print_fault"):
+            self.assertEqual(hub.teams_data_dir("person_links"), str(made))
+        self.assertEqual(stat.S_IMODE(made.stat().st_mode), 0o700)
+        # both folders at 700 and the part's folder gone: it is made, also while each chmod would fail (no chmod is
+        # asked of a folder that has 700 already)
+        made.rmdir()
+        with patch.object(os, "chmod", side_effect=OSError(1, "Operation not permitted")):
+            self.assertEqual(hub.teams_data_dir("person_links"), str(made))
+        self.assertEqual(stat.S_IMODE(made.stat().st_mode), 0o700)
+        # a link at the part's name, also one to nothing, and a file there: the path comes back, nothing is raised and
+        # nothing changes, so a link never sets the mode of a folder elsewhere; teams-data/ as a link likewise
+        elsewhere = Path(self.path).parent / "elsewhere"
+        elsewhere.mkdir(mode=0o755)
+        elsewhere.chmod(0o755)
+        shutil.rmtree(made)
+        for kind in ("link", "nothing", "file"):
+            if kind == "link":
+                made.symlink_to(elsewhere)
+            elif kind == "nothing":
+                made.symlink_to(Path(self.path).parent / "gone")
+            else:
+                made.write_text("")
+            self.assertEqual(hub.teams_data_dir("person_links"), str(made), kind)
+            self.assertEqual((made.is_symlink(), stat.S_IMODE(elsewhere.stat().st_mode)), (kind != "file", 0o755))
+            made.unlink()
+        shutil.rmtree(made.parent)
+        made.parent.symlink_to(elsewhere)
+        self.assertEqual(hub.teams_data_dir("person_links"), str(made))
+        self.assertEqual((stat.S_IMODE(elsewhere.stat().st_mode), list(elsewhere.iterdir())), (0o755, []))
+        made.parent.unlink()
+        self.assertEqual(hub.teams_data_dir("person_links"), str(made))         # no folder: both are made, mode 700
         self.assertEqual({stat.S_IMODE(one.stat().st_mode) for one in (made, made.parent)}, {0o700})
         for wrong in ("../x", "a/b", "", "Person", None):
             self.assertRaises(ValueError, hub.teams_data_dir, wrong)

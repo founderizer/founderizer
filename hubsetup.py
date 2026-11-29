@@ -2476,6 +2476,128 @@ def ports_install(hub_user="fleet", kit=None, check=False, run=None, hub_port=87
     return answer.get("state")
 
 
+# The last line of `ports --keep` when the rule holds: the owner's Mac app reads it as the step's end (HubPorts.held).
+PORTS_KEPT = "the hub's ports answer only as their own users"
+PORTS_KEEP_LOCK = "/run/founderizer-ports-keep.lock"     # one run of the step at a time: two Macs of one owner
+TEAM_MOST = 16 * 1024 * 1024                            # the largest team.json that the step reads
+
+
+def hub_port_of_team(path, hub_uid):
+    """The hub's port in the hub's own team.json, read as the hub reads it (hub.hub_address: `hub.port`, a number or
+    its digits, 8765 when it names none; or the port of a `hub` that is an address), with ports.py's own rule for a
+    hub's port (hub_port_of). The hub's user writes that folder: root reads a regular file of that user's or of root's,
+    never a link or a pipe as the file itself (as kit_clone reads release.json), and no more than TEAM_MOST; a link
+    among the folders above it is the hub user's own choice of its port, which that user writes in any case. The file
+    is not checked as a team.json beyond its port: a running hub can keep entries that a later release refuses
+    (validate_team's kept), and the port is all that the step takes from it. Stops when the port is not known."""
+    no_rule = "so the hub's port is not known and its ports get no rule from this step."
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as e:
+        raise Stop(f"{path} cannot be read ({e.strerror or e}), {no_rule}")
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid not in (hub_uid, 0) or info.st_size > TEAM_MOST:
+            raise Stop(f"{path} is not a plain file of the hub's user of at most {TEAM_MOST // (1024 * 1024)} MiB, "
+                       f"{no_rule}")
+        data = b""
+        while len(data) <= TEAM_MOST:
+            chunk = os.read(fd, 1 << 20)
+            if not chunk:
+                break
+            data += chunk
+        if len(data) > TEAM_MOST:
+            raise Stop(f"{path} grew past {TEAM_MOST // (1024 * 1024)} MiB while it was read, {no_rule}")
+        team = json.loads(data.decode("utf-8"))
+    except (OSError, ValueError, RecursionError) as e:
+        raise Stop(f"{path} is not JSON that can be read ({str(e)[:200]}), {no_rule}")
+    finally:
+        os.close(fd)
+    entry = team.get("hub") if isinstance(team, dict) else None
+    if isinstance(entry, dict):
+        port = entry.get("port") or 8765
+    else:
+        found = re.match(r"https?://([^:/]+)(?::(\d+))?", str(entry or ""))
+        port = found.group(2) if found and found.group(2) and "CHANGE" not in found.group(1) else 8765
+    if isinstance(port, str) and re.fullmatch(r"[0-9]{1,5}", port.strip()):
+        port = int(port.strip())
+    import ports as ports_program        # root's clone: the program next to this one
+    try:
+        return ports_program.hub_port_of(port)
+    except ports_program.Refused as e:
+        raise Stop(f"the hub's port in {path}: {e}, so its ports get no rule from this step.")
+
+
+def ports_foreign(answer, agents):
+    """The users of a reading's lines (ports.py holder_round, `port <n>: held by <user>, not ended (...)`) that hold one
+    of the hub's ports, have an account of their own on this machine and are not agents of it (a port's own user is
+    "own" in its line, never "held by"): the install would end their listener, which can be a hub that runs as another
+    user. An agent's listener is what the step is for, so it is
+    no stop; nor is a uid with no account (ports.py name_of gives its number, and an account's name is never all
+    digits): a hub runs as a user of its own, while an agent's process in a user namespace of its sub-uid range has such
+    a uid, and must not keep the rule away by listening."""
+    found = []
+    for line in answer.get("lines") or []:
+        for part in str(line).partition(": ")[2].split("; "):
+            if part.startswith("held by "):
+                user = part[len("held by "):].split(",", 1)[0].strip()
+                if user and not user.isdigit() and user not in agents and user not in found:
+                    found.append(user)
+    return found
+
+
+def agent_user_names():
+    """The names of this machine's agents' users: the members of AGENT_GROUP, and the users whose own group it is. An
+    empty set on a machine with no such group (one from before the agents' users, 17 October 2026)."""
+    import grp
+    try:
+        group = grp.getgrnam(AGENT_GROUP)
+    except KeyError:
+        return set()
+    return set(group.gr_mem) | {user.pw_name for user in pwd.getpwall() if user.pw_gid == group.gr_gid}
+
+
+def ports_keep(hub_user="fleet", kit=None, run=None, account=None, lock=None, agents=None):
+    """**The kernel rule of the hub's ports, kept on a hub that runs** (the Door area, 28 November 2026): root's step
+    that the owner's Mac app runs on the hub's machine once for each release of the hub (FleetCore `HubPorts`), from
+    root's own clone, with no word of the hub's or of a page in its command. A hub installed before ports.py (23
+    November 2026) never got the rule, a release runs no code as root, and a flush by hand (`nft flush ruleset`) takes
+    it away: then an agent's user on the hub's machine can take the hub's port while fleet-hub restarts and answer as
+    the hub. So the step reads the rule first (ports.py install --check), installs it only when it does not hold
+    (ports_install, the step of hub.sh's firewall and of one-server), and reads it again: it says PORTS_KEPT only when
+    the second reading holds, and else stops. The hub's port is its team.json's (hub_port_of_team). A listener on one
+    of the ports of a user that is neither the port's own nor an agent's stops the step before the install, which would
+    end it: a hub that runs as another user than `hub_user` gets no rule that locks it out. A listener of root's is
+    never ended, so it stops the step at the reading after the install. One run at a time, under
+    PORTS_KEEP_LOCK: two Macs of one owner take the same release in the same minute. Returns "there" or "made"."""
+    import fcntl
+    run = run or _shell
+    info = (account or hub_account)(hub_user)
+    team_path = os.path.join(hub_checkout(info["home"]), "team.json")
+    port = hub_port_of_team(team_path, info["uid"])
+    fd = os.open(lock or PORTS_KEEP_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        first = ports_install(hub_user, kit=kit, run=run, hub_port=port, check=True)
+        made = "there"
+        if first.get("ok") is not True:
+            foreign = ports_foreign(first, agent_user_names() if agents is None else agents)
+            if foreign:
+                raise Stop(f"{', '.join(foreign)} listens on a port of the hub's ({port}, 9418 or 127.0.0.1:8767) and is "
+                           f"neither {hub_user} nor an agent's user, so the rule's step, which would end that listener, "
+                           f"did not run. Find out what that program is first.")
+            ports_install(hub_user, kit=kit, run=run, hub_port=port)     # stops when the rule does not hold
+            made = "made"
+            again = ports_install(hub_user, kit=kit, run=run, hub_port=port, check=True)
+            if again.get("ok") is not True:
+                raise Stop(f"the hub's ports are not kept for their own users after their step: "
+                           f"{'; '.join(again.get('problems') or []) or 'the reading after it does not hold'}.")
+    finally:
+        os.close(fd)
+    say(f"{PORTS_KEPT} (port {port}, 9418 and 127.0.0.1:8767; {'made now' if made == 'made' else 'already'})")
+    return made
+
+
 def keep_fleet_id(db=None):
     """This fleet's own id in the hub's key store: sixteen hex characters, made once and never again.
 
@@ -4869,7 +4991,15 @@ def cmd_ports(args):
     """ports: the hub's ports for their own users (ports_install). hub.sh runs it as root in its firewall step."""
     if platform.system() != "Linux":
         raise Stop("the hub's ports have a kernel rule on a Linux server, and this machine is not one.")
-    done = ports_install(hub_user=args.hub_user, check=args.check, hub_port=args.hub_port)
+    if args.keep:
+        if args.check:
+            raise Stop("--keep reads, installs where it must and reads again, so it takes no --check.")
+        if args.hub_port is not None:
+            raise Stop("--keep takes the hub's port from its team.json, so it takes no --hub-port.")
+        ports_keep(hub_user=args.hub_user)
+        return
+    done = ports_install(hub_user=args.hub_user, check=args.check,
+                         hub_port=8765 if args.hub_port is None else args.hub_port)
     if args.check and not done.get("ok"):
         raise Stop("the hub's ports are not kept for their own users: the lines above say what is missing.")
 
@@ -5069,8 +5199,11 @@ def main(argv=None):
     eg.set_defaults(fn=cmd_egress)
     po = sub.add_parser("ports", help="as root: only the hub's user and root answer on the hub's ports (ports.py)")
     po.add_argument("--hub-user", default="fleet", help="the user the hub and its git service run as")
-    po.add_argument("--hub-port", type=int, default=8765, help="the hub's own port (hub.sh --port)")
+    po.add_argument("--hub-port", type=int, default=None, help="the hub's own port (hub.sh --port; 8765)")
     po.add_argument("--check", action="store_true", help="change nothing; say whether the rule holds")
+    po.add_argument("--keep", action="store_true", help="on a hub that runs: read the rule, install it when it does "
+                                                        "not hold, and read it again, with the hub's port from its "
+                                                        "team.json (the owner's Mac app's step, ports_keep)")
     po.set_defaults(fn=cmd_ports)
     fw = sub.add_parser("firewall")
     fw.add_argument("--check", action="store_true", help="say what it would do, change nothing")

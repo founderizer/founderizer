@@ -1373,10 +1373,26 @@ host.
     processes sending SIGCONT to the stopped holders, or that traces them, can fork past the command's looks, and a
     socket that waits only in a UNIX socket's queue has no process to end: both keep the program's port taken, also a
     denial only; a flush of the kernel's rules by hand (`nft flush ruleset`) takes the rule away until the next change
-    of `/etc/passwd`, the next start of the gate or the next start of the server; a sub-uid range of an agent that holds
-    the hub user's UID lets a process of that agent take that UID (the outgoing gate's step names such a range); and a
-    hub's server that no root step reached since this release has no rule until its next one (`hubsetup.py one-server`,
-    or `hub.sh` again). Where the step cannot take back a file of sshd's that sshd refused, that file stays in sshd's
+    of `/etc/passwd`, the next start of the gate, the next start of the server or the hub's next release (the owner's
+    Mac app's run below); a sub-uid range of an agent that holds the hub user's UID lets a process of that agent take
+    that UID (the outgoing gate's step names such a range); and a hub's server that no root step reached since this
+    release has no rule until its next one (`hubsetup.py one-server`, `hub.sh` again, or the owner's Mac app's own root
+    run on the hub's machine, `hubsetup.py ports --keep`, which the app makes once for each release of the hub over the
+    owner's SSH connection, from root's own clone, one run at a time on that machine: it reads the rule, installs it
+    only where it does not hold, reads it again, and takes the hub's port from the hub's own team.json as the hub reads
+    it, from a regular file of the hub's user or of root's, never a link or a pipe as the file itself). That run stops,
+    with a line in the Mac app's log and nothing on a page, when it cannot read that port, when a user with an account
+    of its own that is neither that port's own user nor an agent's listens on one of the ports (the install would end
+    that listener: a hub that runs as another user than `fleet` gets no rule that locks it out; a listener of root's is
+    never ended, so it stops the run at the reading after the install), and after six failed tries it waits for the
+    hub's next release or the app's next start; no run is made while the hub's reading names no fleet or no release, a
+    release with no such step (also one from before `ports`) gets one run, and a release whose `hubsetup.py` gives not
+    even its own help is one more try; a Mac that cannot reach the hub's machine, or an owner with no Mac app, leaves
+    such a hub with no rule. Its first install on such a hub does what the step does on a new hub: the users' services,
+    cron, at and the vault broker then require the rule's unit at each start; the holder gets its sudoers line for the
+    hub's user; sshd's `DenyGroups` of the agents' group ends an agent user's own SSH login on that machine; apt puts
+    nftables there where it is missing; and an agent's listener on one of the ports is ended. Where the step cannot take
+    back a file of sshd's that sshd refused, that file stays in sshd's
     folder, and the step's words say that it could not be taken back; sshd then does not start again until root removes
     it; and `--check` reads sshd's files, not the running sshd, which takes them at the step's next run. A `Match` block
     of sshd's settings that sets `DenyGroups` again for some connections (for example `Match Address 127.0.0.1` with

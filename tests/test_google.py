@@ -913,6 +913,38 @@ class GoogleHub(OwnerAPI):
         envelope = json.loads(open(path, "rb").read())
         return envelope["key"], envelope["key_id"]
 
+    def test_a_parts_folder_is_set_to_700_on_this_system_also_when_its_owner_cannot_read_it(self):
+        """teams_data_dir sets a part's folder to mode 700 on the Mac, which has no O_PATH (owner_folder's other branch,
+        which no Linux test server runs): through the folder's own descriptor, and by its name in its parent for a
+        folder that its owner cannot read (mode 300); a symbolic link at the name keeps its target's mode; a folder of
+        the records that is a link still gets teams-data/ and the part's folder. The bugs: a Mac's hub that raises at
+        each read of a part's files, or leaves a folder that others can read; a link that sends the change to a folder
+        elsewhere; a ~/.fleet moved to another disk with a link, where no part's folder is ever made."""
+        hub.CFG["db_path"] = self.path
+        self.addCleanup(hub.CFG.pop, "db_path", None)
+        made = Path(hub.teams_data_dir("person_links"))
+        for mode in (0o755, 0o300):
+            made.chmod(mode)
+            self.assertEqual(hub.teams_data_dir("person_links"), str(made))
+            self.assertEqual(stat.S_IMODE(made.stat().st_mode), 0o700, oct(mode))
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        elsewhere.chmod(0o755)
+        shutil.rmtree(made)
+        made.symlink_to(elsewhere)
+        self.assertEqual(hub.teams_data_dir("person_links"), str(made))
+        self.assertEqual(stat.S_IMODE(elsewhere.stat().st_mode), 0o755)
+        made.unlink()
+        # the folder of the records as a link to a real folder (a ~/.fleet moved to another disk)
+        real = self.root / "records-on-another-disk"
+        real.mkdir()
+        linked = self.root / "records-link"
+        linked.symlink_to(real)
+        hub.CFG["db_path"] = str(linked / "fleet.db")
+        self.assertEqual(hub.teams_data_dir("person_links"), str(linked / "teams-data" / "person_links"))
+        there = real / "teams-data" / "person_links"
+        self.assertEqual({stat.S_IMODE(one.stat().st_mode) for one in (there, there.parent)}, {0o700})
+
     def test_a_parts_sealed_file_follows_each_key_of_the_vault_with_the_google_file_and_without_it(self):
         """A Teams part's sealed file (links.key, decision D10) is sealed with the key of the Google file. When the
         central vault takes that key, and when the vault makes its key again, the part's file is sealed again with the

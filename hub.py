@@ -28,6 +28,7 @@ import collections
 import contextlib
 import datetime
 import dis
+import errno
 import fcntl
 import functools
 import hashlib
@@ -42942,32 +42943,65 @@ def google_saved():
     return google_read()[:2]
 
 
+def owner_file_bytes(path):
+    """(bytes, fault) of a file that only the hub's user writes (the Google file, a Teams part's sealed file), read with
+    no wait: (its bytes, None); (None, None) when there is no such name; (None, "mode") for a name that is no regular
+    file of the hub's user with no bit for its group or for others, a symbolic link too, which is never followed; and
+    (None, the OSError) for an open or a read that failed; an open that fails at a name that its lstat shows as no
+    such file (a socket, another user's file) is "mode" too. The name is opened with O_NOFOLLOW and O_NONBLOCK and then
+    checked by its own descriptor (fstat), never by a stat of the name before an open of it: a party that can write
+    the folder and puts a FIFO at the name between the two would else stop the thread, under LOCK the whole hub, until
+    a writer comes. The descriptor is closed on each path."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return None, None
+    except OSError as e:
+        if e.errno == errno.ELOOP:      # a symbolic link at the name, which is never followed
+            return None, "mode"
+        try:            # another error of the open (a socket: ENXIO or EOPNOTSUPP; another user's file: EACCES)
+            st = os.lstat(path)
+        except OSError:
+            return None, e
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+            return None, "mode"
+        return None, e
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+            return None, "mode"
+        with os.fdopen(fd, "rb") as f:
+            fd = None           # the file object closes it now
+            return f.read(), None
+    except OSError as e:
+        return None, e
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
 def google_read():
     """(the saved Google file, problem or None, form): form is "sealed", "plain" (the form of a hub from before 1.202,
     which google_seal_plain seals at the hub's start), or None for no file or a file that is neither."""
     path = CFG.get("google_file") or GOOGLE_FILE
-    try:
-        st = os.lstat(path)
-    except FileNotFoundError:
+    raw, fault = owner_file_bytes(path)
+    if raw is None and fault is None:
         return {}, None, None
-    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+    if fault == "mode":
         return {}, refusal_words.words("google_file_mode"), None
     try:
-        with open(path, "rb") as f:
-            raw = f.read()
-        data = json.loads(raw)
-    except (OSError, ValueError):
+        data = json.loads(raw) if raw is not None else None     # a read that failed: data None, as before
+    except ValueError:
         data = None
     if isinstance(data, dict) and "sealed" in data:
         data, problem = google_opened(raw, data)
         if problem == refusal_words.words("google_file_lost"):
             # A write under LOCK can seal the file again with another key between this read of its bytes and the
             # read of its key (a move to the vault, a new key of the vault): such a file is read once more.
+            again, _fault = owner_file_bytes(path)
             try:
-                with open(path, "rb") as f:
-                    again = f.read()
-                envelope = json.loads(again) if again != raw else None
-            except (OSError, ValueError):
+                envelope = json.loads(again) if again is not None and again != raw else None
+            except ValueError:
                 envelope = None
             if isinstance(envelope, dict) and "sealed" in envelope:
                 data, problem = google_opened(again, envelope)
@@ -43034,11 +43068,12 @@ def google_opened(raw, envelope):
 
 def google_holder(path):
     """The holder that a sealed Google file's header names ("vault" or "file"), or None for a plain file or one that
-    cannot be read. Its header only: no key is read."""
+    cannot be read. Its header only: no key is read. Read with no follow of a link and no wait (owner_file_bytes): a
+    copy of the backup reads it under LOCK."""
+    raw, _fault = owner_file_bytes(path)
     try:
-        with open(path, "rb") as f:
-            envelope = json.loads(f.read())
-    except (OSError, ValueError):
+        envelope = json.loads(raw) if raw is not None else None
+    except ValueError:
         return None
     holder = envelope.get("key") if isinstance(envelope, dict) and "sealed" in envelope else None
     return holder if holder in GOOGLE_HOLDERS else None
@@ -43468,21 +43503,28 @@ SEALED_PREFIX = ".sealed."      # the temporary files of a write of a part's sea
 def sealed_read(path, name):
     """(what a part's sealed file holds, problem, form): {} with no problem and form None when there is no file; the
     data and "sealed"; or None and the problem: google_file_mode (not a regular file of the hub's user with mode 600),
-    google_file_unreadable (form "plain" for a JSON object that is not sealed), google_file_key (its key cannot be read
-    now) or google_file_lost (its key does not open it). A file that is not sealed is a fault, never data: no build
-    wrote one, so it holds what a party that writes the folder and holds no key put there (the join wire, version 22).
-    `name` is what the file is, in its associated bytes (sealed_aad). It writes nothing."""
-    try:
-        st = os.lstat(path)
-    except FileNotFoundError:
+    google_file_unreadable, google_file_key (its key cannot be read now) or google_file_lost (its key does not open it).
+    google_file_unreadable comes with one of these forms: "damaged" for an open or a read that failed with an error of
+    the file's own data (EIO, EUCLEAN, EBADMSG); "failed" for each other open or read that failed (a passing fault, too
+    many open files); None for bytes that were read whole and do not parse, or that are no JSON object; "plain" for a
+    JSON object that is not sealed, a fault and never data: no build wrote one, so it holds what a party that writes the
+    folder and holds no key put there (the join wire, version 22); "sealed" for a sealed file whose content is no JSON
+    object. A refusal of access at the open or the read (EACCES, EPERM) is google_file_mode (sealed_read_fault). So a
+    Teams part sets aside no file for a passing fault (the join wire, build design (a), section 8, the store's rules 4
+    and 7). The name is opened with no follow of a link and no wait, and checked by its descriptor (owner_file_bytes): a
+    FIFO or a symbolic link at the name gives google_file_mode at once, and an open that fails with another error than
+    "no such file" is sorted as a read that failed. `name` is what the file is, in its associated bytes (sealed_aad). It
+    writes nothing."""
+    raw, fault = owner_file_bytes(path)
+    if raw is None and fault is None:
         return {}, None, None
-    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+    if fault == "mode":
         return None, refusal_words.words("google_file_mode"), None
+    if fault is not None:       # an OSError of the open or the read, sorted by its errno (no errno travels)
+        return sealed_read_fault(fault)
     try:
-        with open(path, "rb") as f:
-            raw = f.read()
         envelope = json.loads(raw)
-    except (OSError, ValueError, RecursionError):
+    except (ValueError, RecursionError):
         return None, refusal_words.words("google_file_unreadable"), None
     if not isinstance(envelope, dict):
         return None, refusal_words.words("google_file_unreadable"), None
@@ -43500,6 +43542,23 @@ def sealed_read(path, name):
     return data, None, "sealed"
 
 
+SEALED_DAMAGED = {errno.EIO} | {getattr(errno, one) for one in ("EUCLEAN", "EBADMSG") if hasattr(errno, one)}
+SEALED_REFUSED = {errno.EACCES, errno.EPERM}
+
+
+def sealed_read_fault(e):
+    """sealed_read's answer for an OSError of the open or the read of a part's sealed file (the join wire, build design
+    (a), section 8, the store's rule 4, version 24): an error of the file's own data (EIO, and EUCLEAN and EBADMSG
+    where the system has them) is google_file_unreadable with the form "damaged"; a refusal of access (EACCES, EPERM)
+    is google_file_mode, as a wrong owner or mode; each other error is google_file_unreadable with the form
+    "failed". No errno travels further."""
+    if e.errno in SEALED_DAMAGED:
+        return None, refusal_words.words("google_file_unreadable"), "damaged"
+    if e.errno in SEALED_REFUSED:
+        return None, refusal_words.words("google_file_mode"), None
+    return None, refusal_words.words("google_file_unreadable"), "failed"
+
+
 def sealed_write(path, name, data, folder_sync=True):
     """A part's file `path` written sealed (sealed_envelope), whole, mode 600, in its folder: the JSON object `data`
     under the name `name`. A GoogleKeyError when no key can be used, and an OSError when the disk refuses: the file
@@ -43508,7 +43567,12 @@ def sealed_write(path, name, data, folder_sync=True):
     the folder's sync is the caller's (google_folder_sync), one time after the last file of its op, as a Teams part's
     store of small files writes several files in one op (the join wire, build design (a), section 8, the key file's
     rules 4 and 6), and as sealed_parts_moved syncs each folder, strictly, before an old key may go; until that sync a
-    power cut can lose the rename."""
+    power cut can lose the rename. The file's folder and the folder above it (a part's folder and teams-data/) must be
+    real folders: a symbolic link or no folder there is an OSError, and nothing is written through it (teams_data_dir
+    gives the path back for such a name, and the part's own look of its files then says wait)."""
+    for folder in (os.path.dirname(path), os.path.dirname(os.path.dirname(path))):
+        if not stat.S_ISDIR(os.lstat(folder).st_mode):
+            raise OSError(f"{folder} is a link or no folder: no sealed file is written through it")
     envelope, _held = sealed_envelope(name, json.dumps(data, sort_keys=True).encode(), name)
     sealed_file_put(path, (json.dumps(envelope) + "\n").encode(), SEALED_PREFIX)
     # GOOGLE_OPENED["key"] stays as it was: only a write of the Google file itself changes it (google_store), so that a
@@ -43526,52 +43590,85 @@ def sealed_part_files(headers=True):
     listed, checked or read, or a file that does not parse whole. With a reason, no key that a file can need goes
     (google_key_drop). With headers false, no file is read: each regular file of those folders, with no header, which
     is enough to know that a part has a file (google_vault_turn's check at each tick). No folder is made, and no folder
-    there is no file. Empty for a process that keeps no records in a folder."""
+    there is no file. teams-data/, or an entry of it that does not start with ".", that is a symbolic link or no folder
+    is a reason: its files can be elsewhere, so no key that they need may go. Each folder is listed, and each file
+    looked at and read, through descriptors that follow no link and wait for nothing, so that a name swapped after a
+    look is not followed. Empty for a process that keeps no records in a folder."""
     records = CFG.get("db_path")
     if not records:
         return [], None
     root = os.path.join(os.path.dirname(os.path.abspath(os.path.expanduser(records))), TEAMS_DATA)
-
-    def kind(path):         # the stat of a path, None when it is not there; an OSError for each other fault
-        try:
-            return os.lstat(path).st_mode
-        except FileNotFoundError:
-            return None
+    # each folder is listed, and each file looked at and read, through descriptors that follow no link, so that a
+    # name swapped after a look is not followed: the list runs under LOCK at a move of the key
+    folder_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    not_folder = (errno.ELOOP, errno.ENOTDIR)       # a symbolic link at the name, or another kind of file
     found = []
     try:
-        features = sorted(os.listdir(root))
+        root_fd = os.open(root, folder_flags)
     except FileNotFoundError:
         return [], None
     except OSError as e:
+        if e.errno in not_folder:       # its files are elsewhere: no key that they need may go
+            return [], "the folder of the Teams parts' files is a link or no folder"
         return [], f"could not list the folder of the Teams parts' files: {e.strerror or e}"
-    for feature in features:
-        folder = os.path.join(root, feature)
+    try:
         try:
-            mode = kind(folder)
-            if mode is None or not stat.S_ISDIR(mode):
-                continue
-            names = sorted(os.listdir(folder))
+            features = sorted(os.listdir(root_fd))
         except OSError as e:
-            return found, f"could not list the files of the Teams part {feature}: {e.strerror or e}"
-        for name in names:
-            path = os.path.join(folder, name)
-            if name.startswith(".") or SET_ASIDE_NAME.search(name):     # a copy that went aside needs no key that goes
+            return [], f"could not list the folder of the Teams parts' files: {e.strerror or e}"
+        for feature in features:
+            if feature.startswith("."):
                 continue
             try:
-                mode = kind(path)
-                if mode is None or not stat.S_ISREG(mode):
-                    continue
-                if not headers:
-                    found.append((path, name, None))
-                    continue
-                with open(path, "rb") as f:
-                    envelope = json.loads(f.read())
+                folder_fd = os.open(feature, folder_flags, dir_fd=root_fd)
+            except FileNotFoundError:
+                continue
             except OSError as e:
-                return found, f"could not read {name} of the Teams part {feature}: {e.strerror or e}"
-            except (ValueError, RecursionError):
-                return found, f"{name} of the Teams part {feature} does not parse"
-            if isinstance(envelope, dict) and "sealed" in envelope:
-                found.append((path, name, (envelope.get("key"), envelope.get("key_id"))))
+                if e.errno in not_folder:   # a part's files moved and a link left, or another kind of file: a reason
+                    return found, f"the folder of the Teams part {feature} is a link or no folder"
+                return found, f"could not list the files of the Teams part {feature}: {e.strerror or e}"
+            try:
+                try:
+                    names = sorted(os.listdir(folder_fd))
+                except OSError as e:
+                    return found, f"could not list the files of the Teams part {feature}: {e.strerror or e}"
+                for name in names:
+                    path = os.path.join(root, feature, name)
+                    if name.startswith(".") or SET_ASIDE_NAME.search(name):     # an aside copy needs no key that goes
+                        continue
+                    try:
+                        try:
+                            mode = os.lstat(name, dir_fd=folder_fd).st_mode
+                        except FileNotFoundError:
+                            continue
+                        if not stat.S_ISREG(mode):
+                            continue
+                        if not headers:
+                            found.append((path, name, None))
+                            continue
+                        # opened with no follow and no wait, and checked again by its descriptor: a name that became
+                        # a FIFO after the lstat stops nothing (owner_file_bytes)
+                        file_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                                          dir_fd=folder_fd)
+                        try:
+                            f = os.fdopen(file_fd, "rb")
+                        except BaseException:   # the descriptor is closed also when no file object takes it
+                            os.close(file_fd)
+                            raise
+                        with f:
+                            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                                continue
+                            envelope = json.loads(f.read())
+                    except OSError as e:
+                        return found, f"could not read {name} of the Teams part {feature}: {e.strerror or e}"
+                    except (ValueError, RecursionError):
+                        return found, f"{name} of the Teams part {feature} does not parse"
+                    if isinstance(envelope, dict) and "sealed" in envelope:
+                        found.append((path, name, (envelope.get("key"), envelope.get("key_id"))))
+            finally:
+                os.close(folder_fd)
+    finally:
+        os.close(root_fd)
     return found, None
 
 
@@ -107777,11 +107874,109 @@ def teams_folder(given):
     return folder
 
 
+def owner_folder(path, what, parent_link=False):
+    """True when `path` is a real folder of the hub's user, now with mode 700: made (os.mkdir, mode 700) where no name
+    is, and its mode set with no path that a swap of the name can send to another folder, also on a folder that its
+    owner cannot read (mode 300). Linux: a descriptor of the name itself (O_PATH, O_DIRECTORY, O_NOFOLLOW), checked by
+    fstat, and the chmod through /proc/self/fd. A Mac, which has no O_PATH: the folder's own descriptor through its
+    parent's (O_DIRECTORY, O_NOFOLLOW), fstat and fchmod; the parent is opened with no follow of a link, but with
+    parent_link true (teams-data/, whose parent is the folder of the records, which can be a link that the hub's user
+    made: a ~/.fleet moved to another disk); for a folder that its owner cannot read, an lstat of the name
+    in the parent and a chmod there that follows no link (a chmod of a user who is not root changes only that user's
+    own files), where this system's chmod has that form (else nothing changes, and one line of the log says so, once
+    in this process). Each change of a mode writes one line of the hub's log, with `what` (the folder's words) and
+    the mode that it had, so that a party that loosens it again leaves a trace. A symbolic link (also one to nothing),
+    a file, another owner's folder, or an OSError, a NotImplementedError or a ValueError at any step (the look, the
+    mkdir, the open, the stat, the chmod) changes nothing more, raises nothing, and gives False; a fault of the log's
+    write raises nothing either."""
+    parent, name = os.path.split(path)
+    for _ in range(2):              # a name that another process made between the look and the mkdir: look again
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
+            try:
+                os.mkdir(path, 0o700)
+            except FileExistsError:
+                continue
+            except OSError:
+                return False
+        except OSError:
+            return False
+        try:
+            if hasattr(os, "O_PATH"):
+                fd = os.open(path, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                try:
+                    st = os.fstat(fd)
+                    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+                        return False
+                    had = stat.S_IMODE(st.st_mode)
+                    if had != 0o700:
+                        os.chmod(f"/proc/self/fd/{fd}", 0o700)
+                finally:
+                    os.close(fd)
+            else:
+                follow = 0 if parent_link else os.O_NOFOLLOW
+                fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | follow)
+                try:
+                    try:        # the folder's own descriptor, through its parent's, and fchmod
+                        own = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+                    except PermissionError:     # a folder that its owner cannot read (mode 300): by its name
+                        own = None
+                    if own is not None:
+                        try:
+                            st = os.fstat(own)
+                            if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+                                return False
+                            had = stat.S_IMODE(st.st_mode)
+                            if had != 0o700:
+                                os.fchmod(own, 0o700)
+                        finally:
+                            os.close(own)
+                    else:
+                        if not (os.chmod in os.supports_dir_fd and os.chmod in os.supports_follow_symlinks):
+                            owner_folder_said(f"the hub cannot set the mode of {what}: this system's chmod has no "
+                                              f"form that follows no link")
+                            return False
+                        st = os.lstat(name, dir_fd=fd)
+                        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+                            return False
+                        had = stat.S_IMODE(st.st_mode)
+                        if had != 0o700:    # a chmod of a user who is not root changes only that user's own files
+                            os.chmod(name, 0o700, dir_fd=fd, follow_symlinks=False)
+                finally:
+                    os.close(fd)
+        except (OSError, NotImplementedError, ValueError):     # a chmod form that this system lacks, or ENOTSUP
+            return False
+        if had != 0o700:
+            owner_folder_said(f"set {what} to 700 (it was {had:o})", again=True)
+        return True
+    return False
+
+
+OWNER_FOLDER_SAID = set()       # the lines of owner_folder that are said once in this process
+
+
+def owner_folder_said(line, again=False):
+    """One line of the hub's log for owner_folder, inside the caller's transaction when one is open; with again False,
+    once in this process."""
+    if not again and line in OWNER_FOLDER_SAID:
+        return
+    OWNER_FOLDER_SAID.add(line)
+    try:            # the line never makes the call raise (a fault of the records, a lock that went)
+        with contextlib.nullcontext() if getattr(TX, "open", 0) else transaction():
+            log_row("hub", line)
+    except Exception:
+        print_fault()
+
+
 def teams_data_dir(feature):
     """The folder of the part `feature`'s own files (a key file of design 4): `teams-data/<feature>/` beside the hub's
-    records, mode 700, made when it is not there. It is no folder of a package: no release, no cancel and no step of
-    the seam removes it. ValueError for a name that is no part's name; RuntimeError for a process that keeps no records
-    in a folder (CFG["db_path"]: the schema check of a release has none, so a part's migrate does not use it)."""
+    records, mode 700, made when it is not there (owner_folder, for teams-data/ and then for the part's folder). It is
+    no folder of a package: no release, no cancel and no step of the seam removes it. A name there that is a symbolic
+    link, a file or another owner's folder changes nothing and raises nothing: the path comes back, and the caller's
+    own look of its files decides (a part's read then waits, or gives the mode's problem). ValueError for a name that
+    is no part's name; RuntimeError for a process that keeps no records in a folder (CFG["db_path"]: the schema check
+    of a release has none, so a part's migrate does not use it)."""
     if not isinstance(feature, str) or not TEAMS_FEATURE.fullmatch(feature):
         raise ValueError(f"{feature!r} is no name of a Teams part")
     records = CFG.get("db_path")
@@ -107789,9 +107984,8 @@ def teams_data_dir(feature):
         raise RuntimeError("this process keeps no records in a folder, so a Teams part has no folder of its own here")
     root = os.path.join(os.path.dirname(os.path.abspath(os.path.expanduser(records))), TEAMS_DATA)
     folder = os.path.join(root, feature)
-    os.makedirs(folder, mode=0o700, exist_ok=True)
-    for one in (root, folder):
-        os.chmod(one, 0o700)
+    if owner_folder(root, "the folder of the Teams parts' files", parent_link=True):
+        owner_folder(folder, f"the folder of the Teams part {feature}")
     return folder
 
 

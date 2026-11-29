@@ -87,6 +87,13 @@ EARLY_KEY_FILE = "early-key.pub"    # the keys of the early track, which a fleet
 ENTITLEMENT_KEY_FILE = "entitlement-key.pub"    # the entitlement public keys: another key, and its own file (4.2)
 
 CHANNEL_TIMEOUT = 10        # seconds for GET /releases/latest: a channel that does not answer changes nothing
+# Who asks the channel, by User-Agent. The website gives the early track of a fleet release to a hub only for a fleet
+# that it names by the hub's signed licence token, and only when the agent is exactly HUB_AGENT (founderizer-web,
+# src/lib/releases.ts, servedTrack): so a hub must send exactly this word, never a variant with a version in it (that
+# would give every customer's hub the early track again), and the owner's release programs must send another one, or
+# the website shuts them out of the early track (RELEASE_AGENT for the release server; autopublish.channel's own).
+HUB_AGENT = "founderizer-hub"
+RELEASE_AGENT = "founderizer-release"
 SELFTEST_WAIT = 300         # seconds for selftest.py, as verify.py gives it
 VERIFY_WAIT = 420           # seconds for fleet.py verify; the run's own selftest.py comes before it, and it runs none
 SCHEMA_WAIT = 120           # seconds for the released code's schema against a copy of this fleet's database
@@ -692,7 +699,7 @@ def _post(url, token, body, timeout=CHANNEL_TIMEOUT):
     except OSError as e:            # this machine's certificates for TLS
         return 0, str(e)[:300]
     payload = json.dumps(body, separators=(",", ":")).encode()
-    headers = {"Accept": "application/json", "Content-Type": "application/json", "User-Agent": "founderizer-hub"}
+    headers = {"Accept": "application/json", "Content-Type": "application/json", "User-Agent": HUB_AGENT}
     if token is not None:       # the claim (claim) carries its key in the body and sends no bearer
         headers["Authorization"] = "Bearer " + token
     ended, late = threading.Event(), f"it did not answer whole in {timeout:g} seconds"
@@ -831,7 +838,7 @@ def claim(url, key, fleet, *, timeout=CLAIM_WAIT):
 
 # ---------------------------------------------------------------- GET /releases/latest
 
-def _fetch(url, token=None, timeout=CHANNEL_TIMEOUT):
+def _fetch(url, token=None, timeout=CHANNEL_TIMEOUT, agent=HUB_AGENT):
     """(status, body, headers). status 0 and the reason in the body when the channel did not answer. The
     entitlement goes as a bearer when this fleet holds one, and nothing else of this fleet goes with it; a fleet with
     none sends no Authorization header.
@@ -841,7 +848,7 @@ def _fetch(url, token=None, timeout=CHANNEL_TIMEOUT):
     the licence to wherever it pointed. The release still follows a redirect, without the bearer, because the
     channel answers every fleet with no token and the signature is the whole trust of a release: a fleet that holds
     a token keeps its releases if the channel ever moves to another address."""
-    request = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "founderizer-hub"})
+    request = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": agent})
     if token:
         request.add_unredirected_header("Authorization", "Bearer " + token)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -855,7 +862,8 @@ def _fetch(url, token=None, timeout=CHANNEL_TIMEOUT):
         return 0, str(getattr(e, "reason", e))[:300], {}
 
 
-def latest(channel, keys, token=None, *, fetch=_fetch, timeout=CHANNEL_TIMEOUT, revision=None, early=False):
+def latest(channel, keys, token=None, *, fetch=_fetch, timeout=CHANNEL_TIMEOUT, revision=None, early=False,
+           agent=None):
     """Poll the release channel once.
 
     Returns {"status", "manifest", "says", "entitlement"}: the manifest when one verified, else None with the one
@@ -866,9 +874,10 @@ def latest(channel, keys, token=None, *, fetch=_fetch, timeout=CHANNEL_TIMEOUT, 
     its minimum (hub.poll_release). A manifest of any other revision is not taken.
 
     With `early` it asks for the early track (`?track=early`), whose releases the early key signs as they are
-    published; `keys` must then hold the early keys too, or every early release is refused."""
+    published; `keys` must then hold the early keys too, or every early release is refused. `agent`: the User-Agent
+    of a caller that is not a hub (RELEASE_AGENT); a hub sends none and asks as HUB_AGENT."""
     url = (channel or DEFAULT_CHANNEL).rstrip("/") + "/releases/" + (revision or "latest") + ("?track=early" if early else "")
-    status, body, _headers = fetch(url, token, timeout)
+    status, body, _headers = fetch(url, token, timeout, agent=agent) if agent else fetch(url, token, timeout)
     if status == 0:
         return {"status": 0, "manifest": None, "entitlement": None, "says": "the release channel did not answer: " + body}
     if status in (401, 403):        # the channel asks for no account: only an older channel or a filter answers so
@@ -1256,7 +1265,7 @@ def download(url, path, *, most=BUNDLE_MOST, wait=BUNDLE_WAIT, read_wait=BUNDLE_
     opener = opener or urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
     deadline, got, why = clock() + wait, 0, None
     try:
-        request = urllib.request.Request(url, headers={"User-Agent": "founderizer-hub"})
+        request = urllib.request.Request(url, headers={"User-Agent": HUB_AGENT})
         with opener.open(request, timeout=min(read_wait, wait)) as answer, open(path, "wb") as out:
             length = str(answer.headers.get("Content-Length") or "").strip()
             if length.isdigit() and int(length) > most:
