@@ -660,8 +660,13 @@ class RealHub(test_ui_api.OwnerAPI):
 
     def start(self):
         """The owner pastes the token in the app; the bridge connects to the stand-in."""
-        code, data = self.owner_post(f"/ui/chat-apps/{ACCOUNT}/token", token=TOKEN)
-        self.assertEqual((code, data["set"]), (200, True), data)
+        # the app's own Save on the bot's token page, with its mark, which confirms the token (UI-API.md 1.395)
+        card = {"Content-Type": "application/json", "X-Fleet-Client": "founderizer-swift/1/test",
+                "X-Fleet-From-Card": "1"}
+        code, data = self.request(f"/ui/chat-apps/{ACCOUNT}/token", dict(request_id=str(uuid.uuid4()),
+                                                                         db="test-generation", token=TOKEN), card,
+                                  source=OWNER_IP)
+        self.assertEqual((code, data["set"], data["confirmed"]), (200, True, True), data)
         path = os.path.join(self.folder, ACCOUNT + ".json")
         self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
         self.bridge = channels.Bridge(self.folder, self.base, telegram_api=self.api.url)
@@ -811,7 +816,8 @@ class RealHub(test_ui_api.OwnerAPI):
         code, data = self.owner_post("/ui/people", name="Ana Ruiz", role="customer", agents=["sales"])
         self.assertEqual(code, 200, data)
         pid = data["person"]["id"]
-        # a person's invite is no owner code: an AI session makes it through the owner tools too (UI-API.md 1.400)
+        # a person's invite is no owner code: an AI session makes it through the owner tools too, for a person of a
+        # closed role whom nothing bound (UI-API.md 1.400 and 1.395)
         tool = {"Content-Type": "application/json", "X-Fleet-Client": "founderizer-mcp/1/test",
                 "X-Fleet-Session": "claude-code/0d8aa41c"}
         code, invite = self.request("/ui/people/codes", dict(request_id=str(uuid.uuid4()), db="test-generation",

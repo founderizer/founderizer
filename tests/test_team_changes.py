@@ -178,6 +178,26 @@ class TeamChanges(Remove):
         self.assertEqual(self.stands(), (hub.TEAM_MADE, None))
         self.assertIn("need_marks", hub.ui_features())
 
+    def test_a_tool_presses_no_plan_that_takes_an_agents_chat_accounts(self):
+        """UI-API.md 1.395: a plan's removal of an agent takes its own chat accounts, which deletes a bot's token and
+        logs a WhatsApp number out, as the removal of an account does. Bug: an AI session that a page's words steer
+        presses the manager's plan (a card's own answer, which a tool may give), and the fleet's number goes."""
+        team = self.origin_team()
+        team["chat_apps"] = {"wa1": {"app": "whatsapp", "label": "Scout's number", "agents": ["scout"],
+                                     "unknown": "ignore", "enabled": True}}
+        self.write({}, team)
+        self.plan([{"kind": "remove", "agent": "scout"}], title="Remove scout?")
+        tool = {"Content-Type": "application/json", "X-Fleet-Client": "founderizer-mcp/1/test",
+                "X-Fleet-Session": "claude-code/0d8aa41c"}
+        status, answer = self.request(f"/ui/needs/{self.card()['id']}", dict(request_id=str(uuid.uuid4()),
+                                                                             db="test-generation", choice=0), tool,
+                                      source=OWNER)
+        self.assertEqual((status, answer.get("code")), (409, "chat_account_from_tool"), answer)
+        self.assertIsNone(self.card()["answer"])                    # the card stays for the owner's own press
+        self.assertIn("wa1", self.origin_team()["chat_apps"])
+        self.assertEqual(self.press(0)[0], 200)
+        self.assertNotIn("wa1", self.origin_team().get("chat_apps") or {})
+
     def test_the_card_marks_the_managers_own_plan_as_the_answer_that_it_recommends(self):
         """Bug: a team card marks no answer, No, or another name than the manager's first as the answer that the
         manager recommends, so the owner's badge stands on a choice that the manager did not make (owner API 1.269)."""

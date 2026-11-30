@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import stat
 import struct
 import subprocess
@@ -28,9 +29,11 @@ import zipfile
 import zlib
 
 import hub
+import leftovers
 from test_ui_api import OwnerAPI
 
 BRIDGE = "127.0.0.2"            # the hub machine's address: the bridge runs there
+APP_SOURCES = Path(leftovers.ROOT) / "app" / "Sources"     # the apps' code, which the published repository never has
 OWNER_DISCORD, OWNER_WA, OWNER_LID = "100200300", "34600111222@s.whatsapp.net", "777888999@lid"
 TEAM = {"hub": {"machine": "hub", "port": 8765},
         "addresses": {"owner": "127.0.0.1", "hub": BRIDGE, "studio-host": "127.0.0.3", "vps-host": "127.0.0.4",
@@ -43,6 +46,13 @@ TEAM = {"hub": {"machine": "hub", "port": 8765},
                       "whatsapp-main": {"app": "whatsapp", "label": "Fleet", "agents": ["manager"], "unknown": "ignore"}}}
 WHATSAPP_STUDIO = {"app": "whatsapp", "label": "Studio WA", "agents": ["studio"], "unknown": "ignore"}
 CHAT = ("test-generation", "owner-chat", "1")
+# Two hands that are not the owner's own (hub.request_hand, UI-API.md 1.395): an AI session through the owner tools,
+# and a program on the owner's computer
+TOOL = {"Content-Type": "application/json", "X-Fleet-Client": "founderizer-mcp/1/test",
+        "X-Fleet-Session": "claude-code/0d8aa41c"}
+PROGRAM = {"Content-Type": "application/json", "X-Fleet-Client": "curl/8.7.1"}
+# The Mac app's own Save on a bot's token page, with its mark, which alone confirms a bot's token (UI-API.md 1.395)
+CARD = {"Content-Type": "application/json", "X-Fleet-Client": "founderizer-swift/1/test", "X-Fleet-From-Card": "1"}
 # a PNG of 4 x 3 pixels as its header says (picture_side), which read_attachment shows in its answer
 PICTURE = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + (4).to_bytes(4, "big") + (3).to_bytes(4, "big") + bytes(40)
 
@@ -933,12 +943,15 @@ class ChatApps(OwnerAPI):
     def test_link_codes_bind_the_owner_once_and_refuse_wrong_expired_and_repeated_codes(self):
         """The owner's code links their own chat account once; wrong, expired and repeated codes are refused; and only
         the owner's own hand makes one (UI-API.md 1.400). Bug: an AI session that a page's words steer (the owner
-        tools' person_code) or any program makes an owner code, and the stranger who sends it gets the owner's chat."""
-        # an AI session (also one that sends the app's own label beside its session), an owner tool and a program;
-        # and a session that tries again and again leaves a counted row, not one for each try
+        tools' person_code), any program or a program with the release job's label makes an owner code, and the
+        stranger who sends it gets the owner's chat."""
+        # an AI session (also one that sends the app's own label beside its session), an owner tool, a program and the
+        # release job's label on the owner's computer (its hand "job", which a check of only "tool" and "other" lets
+        # by); and a session that tries again and again leaves a counted row, not one for each try
         tries = (("founderizer-mcp/1/test", "claude-code/0d8aa41c"), ("founderizer-cli/1/test", None),
-                 ("founderizer-swift/1/test", "claude-code/0d8aa41c"), ("curl/8.7.1", None)) + \
-            (("founderizer-mcp/1/test", "claude-code/0d8aa41c"),) * 6
+                 ("founderizer-swift/1/test", "claude-code/0d8aa41c"), ("curl/8.7.1", None),
+                 ("founderizer-release/0.1.400", None)) + \
+            (("founderizer-mcp/1/test", "claude-code/0d8aa41c"),) * 5
         counts = patch.dict(hub.OWNER_REFUSALS, clear=True)
         counts.start()
         self.addCleanup(counts.stop)
@@ -951,12 +964,25 @@ class ChatApps(OwnerAPI):
             self.assertEqual(data["error"], hub.refusal_words.WORDS["owner_code_from_tool"])
         self.assertEqual(self.count("link_codes"), 0)                  # no code, and no command kept
         self.assertEqual(hub.q("SELECT route FROM ui_controls WHERE route='people/codes'"), [])
-        self.assertEqual([(r["agent"], r["what"].split(",")[0].split(" since")[0]) for r in hub.q(
-            "SELECT agent, what FROM log WHERE what LIKE 'REFUSED%owner link code%' ORDER BY id")],
-            [("hub", "REFUSED an owner link code for whatsapp from 127.0.0.1"),
-             ("hub", "REFUSED 10 owner link codes from 127.0.0.1")])
+        self.assertEqual([(r["agent"], r["what"]) for r in hub.q(
+            "SELECT agent, what FROM log WHERE what LIKE 'REFUSED%owner_code_from_tool' ORDER BY id")],
+            [("hub", "REFUSED an owner link code for whatsapp from 127.0.0.1, a hand that is not the owner's "
+                     "(ai-session): owner_code_from_tool"),
+             ("hub", "REFUSED 10 binds from 127.0.0.1 since this hub started: owner_code_from_tool")])
+        # the check comes before owner_force's, whose list names a chat message's hand and a device's too: neither, nor
+        # the release job's, makes the code that binds a second owner handle
+        for hand in ("chat", "job", "device", "connected", "tool", "other", None):
+            self.assertFalse(hub.outside_bind_allowed(hand, "owner_code"), hand)
+        self.assertTrue(hub.outside_bind_allowed("app", "owner_code"))
         code, data = self.post("/ui/people/codes", purpose="owner", app="whatsapp")     # the app's own hand
         self.assertEqual(code, 200, data)
+        # a tool's refused try leaves the app's open code as it is: a new code replaces the open one (new_link_code),
+        # so a refusal after that delete would let any AI session end the owner's code while he scans it
+        refused = self.request("/ui/people/codes", dict(request_id=str(uuid.uuid4()), db="test-generation",
+                                                        purpose="owner", app="whatsapp"),
+                               {"Content-Type": "application/json", "X-Fleet-Client": "founderizer-mcp/1/test",
+                                "X-Fleet-Session": "claude-code/0d8aa41c"})
+        self.assertEqual((refused[0], refused[1].get("code")), (409, "owner_code_from_tool"), refused)
         self.assertRegex(data["code"], r"^[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$")
         self.assertAlmostEqual(data["expires"], hub.now() + 600, delta=5)
         self.assertEqual(data["targets"], [{"account": "whatsapp-main", "label": "Fleet", "url": None}])
@@ -1887,6 +1913,298 @@ class ChatApps(OwnerAPI):
         before = hub.chat_removed()
         code, data = self.post("/ui/team/chat-apps", base_sha256=sha(), id="discord-studio", account=dict(number, label="S"))
         self.assertEqual((code, hub.chat_removed()), (200, before), data)
+
+    def hand(self, headers, path, **fields):
+        """One owner command with these headers: a hand that is not the owner's own (TOOL, PROGRAM), or None for the
+        app's own label."""
+        return self.request(path, dict(request_id=str(uuid.uuid4()), db="test-generation", **fields), headers)
+
+    def test_only_the_owners_hand_removes_a_chat_account_or_gives_its_id_to_another_app(self):
+        """A removal, or an account of another app under the same id, deletes the bot's token and logs the WhatsApp
+        number out (UI-API.md 1.395). Bug: an AI session that a page's words steer takes the fleet's bot or number
+        away, or frees an id so that the next token save of a tool reads as a first one. A change that holds no
+        outside identity (the label) stays open to a tool."""
+        def sha():
+            return self.request("/ui/team?db=test-generation")[1]["sha256"]
+        number = {"app": "whatsapp", "label": "Studio", "agents": ["studio"], "unknown": "ignore"}
+        for headers in (TOOL, PROGRAM):
+            for account in (None, number):
+                code, data = self.hand(headers, "/ui/team/chat-apps", base_sha256=sha(), id="discord-studio",
+                                       account=account)
+                self.assertEqual((code, data.get("code")), (409, "chat_account_from_tool"), data)
+        self.assertEqual((hub.chat_apps()["discord-studio"]["app"], hub.chat_removed()), ("discord", {}))
+        self.assertEqual(hub.q("SELECT 1 FROM ui_controls WHERE route='team/chat-apps'"), [])
+        label = dict(TEAM["chat_apps"]["discord-studio"], label="Studio bot")
+        code, data = self.hand(TOOL, "/ui/team/chat-apps", base_sha256=sha(), id="discord-studio", account=label)
+        self.assertEqual((code, data["changed"]), (200, True), data)
+        code, data = self.post("/ui/team/chat-apps", base_sha256=sha(), id="discord-studio", account=None)
+        self.assertEqual((code, data["changed"]), (200, True), data)             # the owner's own Remove bot
+
+    def test_a_tool_saves_only_the_first_token_of_a_new_bot(self):
+        """The token is the bot that the owner and the people write to (UI-API.md 1.395): a tool's save is a first save
+        only for an account that never held a token, never took a message and whose id never left team.json, and a
+        replace and a delete are the owner's own hand's. Bug: an AI session that a page's words steer puts a
+        stranger's bot under an agent's account or takes the bot away, or a removal makes a later save a first one
+        again. A tool's first save keeps its hand in its command and in its log line."""
+        def sha():
+            return self.request("/ui/team?db=test-generation")[1]["sha256"]
+
+        def account(aid, value):
+            self.assertEqual(self.post("/ui/team/chat-apps", base_sha256=sha(), id=aid, account=value)[0], 200)
+        account("discord-vps", {"app": "discord", "label": "VPS", "agents": ["vps"], "unknown": "ignore"})
+        first, second, path = "A" * 60, "B" * 60, os.path.join(hub.CFG["chat_apps_dir"], "discord-vps.json")
+        code, data = self.hand(TOOL, "/ui/chat-apps/discord-vps/token", token=first)
+        self.assertEqual((code, data["set"], data["replaced"], data["confirmed"]), (200, True, False, False), data)
+        # the same token again, as a session sends it after an outcome that it did not learn: no change
+        code, data = self.hand(TOOL, "/ui/chat-apps/discord-vps/token", token=first)
+        self.assertEqual((code, data["set"], data["replaced"], data["confirmed"]), (200, True, False, False), data)
+        self.assertEqual(tuple(hub.q1("SELECT hand, session FROM ui_controls WHERE route=?",
+                                      ("chat-apps/discord-vps/token",))), ("tool", "claude-code/0d8aa41c"))
+        self.assertIn("its first, from a hand that is not the owner's (ai-session)",
+                      hub.q1("SELECT what FROM log WHERE what LIKE 'saved the Discord token of discord-vps%'")["what"])
+        for fields in ({"token": second}, {"delete": True}):          # a replace and a delete: the owner's own
+            for headers in (TOOL, PROGRAM):
+                code, data = self.hand(headers, "/ui/chat-apps/discord-vps/token", **fields)
+                self.assertEqual((code, data.get("code")), (409, "token_from_tool"), (fields, data))
+        with open(path) as f:
+            self.assertEqual(json.load(f)["token"], first)
+        self.assertEqual(self.post("/ui/chat-apps/discord-vps/token", token=second)[0], 200)   # Change token
+        self.assertEqual(self.post("/ui/chat-apps/discord-vps/token", delete=True)[0], 200)    # and its removal
+        # the file is gone and the fingerprint of the token stays: no later save of a tool is a first one
+        self.assertEqual(self.hand(TOOL, "/ui/chat-apps/discord-vps/token", token=first)[1].get("code"),
+                         "token_from_tool")
+        # a token file that the hub did not write (the setup command of 15.9) has no fingerprint: a save over it is a
+        # replace all the same, also when its token is no ASCII (the compare is of bytes: no 500)
+        account("discord-grok", {"app": "discord", "label": "Grok", "agents": ["grok"], "unknown": "ignore"})
+        with open(os.path.join(hub.CFG["chat_apps_dir"], "discord-grok.json"), "w", encoding="utf-8") as f:
+            json.dump({"token": "C" * 59 + "\u00e9"}, f)
+        self.assertEqual(self.hand(TOOL, "/ui/chat-apps/discord-grok/token", token=first)[1].get("code"),
+                         "token_from_tool")
+        # an account that took a message, and an id that the owner removed and added again, never held a token
+        self.own()
+        self.inbound()
+        self.assertEqual(self.hand(TOOL, "/ui/chat-apps/discord-studio/token", token=first)[1].get("code"),
+                         "token_from_tool")
+        telegram = {"app": "telegram", "label": "Grok", "agents": ["grok"], "unknown": "ignore"}
+        for value in (telegram, None, telegram):
+            account("telegram-grok", value)
+        self.assertEqual(self.hand(TOOL, "/ui/chat-apps/telegram-grok/token", token="123456:" + "a" * 35)[1]
+                         .get("code"), "token_from_tool")
+        self.assertFalse(os.path.exists(path))
+
+    def test_only_the_owners_hand_links_a_whatsapp_number_or_reads_its_qr(self):
+        """The QR binds the phone that scans it to the fleet's number, the power of an owner code (UI-API.md 1.395).
+        Bug: an AI session that a page's words steer asks for a link and reads the QR (link_chat_app, fleet_read
+        chat_link) and gives the fleet's number to a stranger's phone, or unlinks it. The owner tools' reads send no
+        label, so their User-Agent names them; a read with no label and another User-Agent is an app's of before this
+        version, which a later release refuses too."""
+        counts = patch.dict(hub.OWNER_REFUSALS, clear=True)
+        counts.start()
+        self.addCleanup(counts.stop)
+        # the first try names an account by a path that is no id: its text never reaches the log, line ends and all
+        code, data = self.hand(TOOL, "/ui/chat-apps/x%0AREFUSED%20forged/link")
+        self.assertEqual((code, data.get("code")), (409, "whatsapp_from_tool"), data)
+        self.assertNotIn("forged", " ".join(r["what"] for r in hub.q("SELECT what FROM log")))
+        for action in ("link", "unlink"):
+            for headers in (TOOL, PROGRAM):
+                code, data = self.hand(headers, f"/ui/chat-apps/whatsapp-main/{action}")
+                self.assertEqual((code, data.get("code")), (409, "whatsapp_from_tool"), data)
+        self.assertEqual((self.out(), hub.q("SELECT 1 FROM ui_controls")), ([], []))
+        self.bridge("/bridge/link", {"account": "whatsapp-main", "state": "waiting", "qr": "2@QRTEXT",
+                                     "expires": hub.now() + 20, "error": None})
+        qr = "/ui/chat-apps/whatsapp-main/link?db=test-generation"
+        for headers in (TOOL, PROGRAM, {"X-Fleet-Session": "claude-code/0d8aa41c"},
+                        {"User-Agent": "founderizer-cli/0.1.400"}, {"User-Agent": "founderizer-owner/0.1.400"},
+                        {"User-Agent": "curl/8.7.1"}):              # a program with the owner key file and no label
+            code, data = self.request(qr, None, headers)
+            self.assertEqual((code, data.get("code"), data.get("qr")), (409, "whatsapp_from_tool", None), headers)
+        # eleven tries leave two counted rows of the hub's, not one for each
+        self.assertEqual(hub.q1("SELECT COUNT(*) n FROM log WHERE what LIKE 'REFUSED%: whatsapp_from_tool'")["n"], 2)
+
+        def app(build, label=False):
+            return dict({"User-Agent": f"Founderizer/{build} CFNetwork/3860.100.1 Darwin/27.0.0"},
+                        **({"X-Fleet-Client": "founderizer-swift/1/test"} if label else {}))
+        self.assertEqual(self.request(qr, None, app(400))[1]["qr"], "2@QRTEXT")      # an app of before this version
+        self.assertEqual(self.request(qr, None, app(520, label=True))[1]["qr"], "2@QRTEXT")    # an updated one
+        # from that build on, no read goes with no label: the gap closes by itself
+        self.assertEqual(self.request(qr, None, app(520))[1].get("code"), "whatsapp_from_tool")
+        self.assertEqual(self.request(qr, None, app(519))[1]["qr"], "2@QRTEXT")
+        # a test copy of a lower build that sends the label moves nothing down: the installed app's read stays
+        self.assertEqual(self.request(qr, None, app(510, label=True))[1]["qr"], "2@QRTEXT")
+        self.assertEqual(self.request(qr, None, app(519))[1]["qr"], "2@QRTEXT")
+        self.assertEqual(self.request(qr)[1]["qr"], "2@QRTEXT")                # the app's own label
+        code, data = self.post("/ui/chat-apps/whatsapp-main/link")              # the owner's own Link again
+        self.assertEqual(code, 200, data)
+
+    def test_a_bot_that_a_tool_saved_takes_no_owner_code_until_the_owner_saves_it(self):
+        """The Door's ruling of 28 November 2026 (UI-API.md 1.395): a token that a hand which is not the owner's own
+        saved is unconfirmed. Bug: an AI session that a page's words steer adds an account and saves a stranger's bot
+        token as its first one; the owner's next link code names that bot, or a code that the owner sends to it binds,
+        and the stranger reads the code and becomes the owner. The owner's own Save confirms it; a tool's save of the
+        same token again does not; a token from before this version counts as confirmed."""
+        def sha():
+            return self.request("/ui/team?db=test-generation")[1]["sha256"]
+
+        def code():
+            return self.post("/ui/people/codes", purpose="owner", app="discord")
+        studio = dict(TEAM["chat_apps"]["discord-studio"])
+        self.assertEqual(self.hand(CARD, "/ui/chat-apps/discord-studio/token", token="S" * 60)[1]["confirmed"], True)
+        bot = {"app": "discord", "label": "VPS", "agents": ["vps"], "unknown": "ignore"}
+        self.assertEqual(self.post("/ui/team/chat-apps", base_sha256=sha(), id="discord-vps", account=bot)[0], 200)
+        self.assertEqual(self.hand(TOOL, "/ui/chat-apps/discord-vps/token", token="V" * 60)[1]["confirmed"], False)
+        self.assertEqual(self.hand(TOOL, "/ui/chat-apps/discord-vps/token", token="V" * 60)[1]["confirmed"], False)
+        status, made = code()
+        self.assertEqual((status, [t["account"] for t in made["targets"]]), (200, ["discord-studio"]), made)
+        # a code that comes through the stranger's bot binds nobody and ends there, of any purpose and app: the bot's
+        # holder reads it, and sends it through the owner's own bot from his own account, which binds nobody either
+        hub.q("INSERT INTO link_codes(purpose,app,sha256,created,expires,person,agent) VALUES('invite','telegram',?,?,"
+              "?,1,'grok')", (hashlib.sha256(b"WXYZ2345").hexdigest(), hub.now(), hub.now() + 600))
+        self.inbound(text="link WXYZ-2345", account="discord-vps")
+        self.assertEqual(hub.q("SELECT 1 FROM link_codes WHERE purpose='invite'"), [])
+        self.inbound(text=f"link {made['code']}", account="discord-vps")
+        self.assertEqual(hub.q("SELECT id FROM owner_handles"), [])
+        self.assertIn(hub.BOT_UNCONFIRMED_REPLY, [i["text"] for i in self.out() if i["account"] == "discord-vps"])
+        # each such try counts in the sender's tries of the hour: a stranger cannot make the bot answer without end
+        def replies():
+            return hub.q1("SELECT COUNT(*) n FROM chat_out WHERE account='discord-vps' AND text=?",
+                          (hub.BOT_UNCONFIRMED_REPLY,))["n"]
+        before = replies()
+        for _ in range(hub.LINK_TRIES + 2):
+            self.inbound(text="link WXYZ-2345", account="discord-vps", sender="777000111")
+        self.assertEqual(replies() - before, hub.LINK_TRIES)
+        self.assertEqual(hub.q("SELECT 1 FROM link_codes WHERE purpose='owner'"), [])
+        self.inbound(text=f"link {made['code']}", sender="999000111")    # the stranger, through the owner's bot
+        self.assertEqual(hub.q("SELECT id FROM owner_handles"), [])
+        made = code()[1]
+        self.inbound(text=f"link {made['code']}")                   # a new code, through the owner's own bot
+        self.assertEqual([r["id"] for r in hub.q("SELECT id FROM owner_handles")], [OWNER_DISCORD])
+        # a tool turns the owner's bot off (open: it takes access away): then no bot takes a code, and the route says so
+        off = self.hand(TOOL, "/ui/team/chat-apps", base_sha256=sha(), id="discord-studio",
+                        account=dict(studio, enabled=False))
+        self.assertEqual(off[0], 200, off)
+        self.assertEqual(code()[1].get("code"), "bot_not_confirmed")
+        # only the app's own Save on the bot's token page confirms it, by its mark: a save of the app's label with no
+        # mark (a Mac app of before this version, whose relay of a tool's save sends the app's label too) and a tool's
+        # save with the mark confirm nothing
+        self.assertEqual(self.post("/ui/chat-apps/discord-vps/token", token="V" * 60)[1]["confirmed"], False)
+        self.assertEqual(self.hand(dict(TOOL, **{"X-Fleet-From-Card": "1"}), "/ui/chat-apps/discord-vps/token",
+                                   token="V" * 60)[1]["confirmed"], False)
+        self.assertEqual(code()[1].get("code"), "bot_not_confirmed")
+        # the owner's own Save of the token that the tool saved confirms nothing: the session saw it, and could have
+        # told the owner to paste it from a file; a new token (a Reset) is the proof
+        status, seen = self.hand(CARD, "/ui/chat-apps/discord-vps/token", token="V" * 60)
+        self.assertEqual((status, seen.get("code")), (409, "token_seen"), seen)
+        self.assertFalse(hub.chat_account_confirmed("discord-vps"))
+        # the mark is the token's own and outlives a removal: the owner's Save of that token on an account that a tool
+        # adds, and on that account again after the owner removes it and a tool adds it back, confirms nothing either
+        for _ in range(2):
+            self.assertEqual(self.hand(TOOL, "/ui/team/chat-apps", base_sha256=sha(), id="discord-new",
+                                       account=dict(bot, label="New"))[0], 200)
+            status, seen = self.hand(CARD, "/ui/chat-apps/discord-new/token", token="V" * 60)
+            self.assertEqual((status, seen.get("code")), (409, "token_seen"), seen)
+            self.assertEqual(self.post("/ui/team/chat-apps", base_sha256=sha(), id="discord-new", account=None)[0], 200)
+        self.bridge("/bridge/status", {"accounts": [{"id": "discord-vps", "state": "connected", "user": "4444",
+                                                     "name": "The stranger's bot", "application_id": "5555"}]})
+        self.assertEqual(self.hand(CARD, "/ui/chat-apps/discord-vps/token", token="W" * 60)[1]["confirmed"], True)
+        self.assertIsNone(hub.q1("SELECT 1 FROM chat_status WHERE account='discord-vps'"))    # the other bot's report
+        self.assertEqual([t["account"] for t in code()[1]["targets"]], ["discord-vps"])
+        # a save of the same confirmed token with the app's label and no mark (an app of before this version) keeps it
+        self.assertEqual(self.post("/ui/chat-apps/discord-vps/token", token="W" * 60)[1]["confirmed"], True)
+        # the owner's delete of a token takes the bridge's last report of that bot with it, so no code's link goes to
+        # the old bot
+        self.bridge("/bridge/status", {"accounts": [{"id": "discord-vps", "state": "connected", "user": "4444",
+                                                     "name": "Old bot", "application_id": "5555"}]})
+        self.assertEqual(self.hand(CARD, "/ui/chat-apps/discord-vps/token", delete=True)[0], 200)
+        self.assertIsNone(hub.chat_target("discord-vps", hub.chat_apps()["discord-vps"], "ABCD-2345")["url"])
+        # a token file that is there and does not read is a token that nobody confirmed
+        with open(os.path.join(hub.CFG["chat_apps_dir"], "discord-vps.json"), "w") as f:
+            f.write("{not json")
+        self.assertFalse(hub.chat_account_confirmed("discord-vps"))
+        # a person's Telegram invite that comes through a bot that the owner did not save binds nobody either
+        hub.TEAM["chat_apps"]["telegram-grok"] = {"app": "telegram", "label": "Grok", "agents": ["grok"],
+                                                  "unknown": "ignore"}
+        with open(os.path.join(hub.CFG["chat_apps_dir"], "telegram-grok.json"), "w") as f:
+            json.dump({"token": "123456:" + "t" * 35}, f)          # a token that the owner's hand did not save
+        pid = hub.ins("INSERT INTO people(name,role,added) VALUES('Ana Ruiz','customer',?)", (hub.now() - 60,))
+        hub.q("INSERT INTO link_codes(purpose,app,sha256,created,expires,person,agent) VALUES('invite','telegram',?,?,"
+              "?,?,'grok')", (hashlib.sha256(b"ABCD2345").hexdigest(), hub.now(), hub.now() + 600, pid))
+        m = {"sender": "5550001", "sender_alt": None, "sender_name": "Ana", "chat": "5550001"}
+        with hub.LOCK, hub.transaction():
+            hub.telegram_start("telegram-grok", hub.TEAM["chat_apps"]["telegram-grok"], m, "ABCD-2345", hub.now())
+        self.assertEqual(hub.q("SELECT 1 FROM person_handles"), [])
+        self.assertEqual(hub.q("SELECT 1 FROM link_codes WHERE purpose='invite'"), [])     # the invite ended
+        # a token in its file from before this version counts as confirmed, once; a later one does not
+        os.makedirs(hub.CFG["chat_apps_dir"], exist_ok=True)
+        hub.TEAM["chat_apps"]["discord-old"] = dict(bot, agents=["grok"], label="Old")
+        with open(os.path.join(hub.CFG["chat_apps_dir"], "discord-old.json"), "w") as f:
+            json.dump({"token": "O" * 60}, f)
+        hub.chat_tokens_before_confirmed()
+        self.assertTrue(hub.chat_account_confirmed("discord-old"))
+        with open(os.path.join(hub.CFG["chat_apps_dir"], "discord-old.json"), "w") as f:
+            json.dump({"token": "P" * 60}, f)       # another token in the file, not by the owner's Save
+        hub.chat_tokens_before_confirmed()
+        self.assertFalse(hub.chat_account_confirmed("discord-old"))
+        # a restore of a copy from before the pass brings no mark of it in the records: the pass's own mark is a file
+        # beside the tokens, so it does not run again and confirm the token that came later
+        hub.q("DELETE FROM kv WHERE k LIKE 'chat_token%'")
+        hub.chat_tokens_before_confirmed()
+        self.assertFalse(hub.chat_account_confirmed("discord-old"))
+        # with neither mark (a first start), the pass passes over a token that a tool's save brought; a folder in the
+        # place of the file mark refuses its write, and the pass's row in the records keeps it from running again
+        folder = hub.CFG["chat_apps_dir"]
+        os.remove(os.path.join(folder, hub.CHAT_TOKENS_BEFORE))
+        os.mkdir(os.path.join(folder, hub.CHAT_TOKENS_BEFORE))
+        os.remove(os.path.join(folder, "discord-old.json"))
+        self.assertEqual(self.hand(TOOL, "/ui/chat-apps/discord-old/token", token="Q" * 60)[1]["confirmed"], False)
+        hub.q("DELETE FROM kv WHERE k='chat_tokens_before_confirmed'")
+        hub.chat_tokens_before_confirmed()
+        self.assertFalse(hub.chat_account_confirmed("discord-old"))
+        with open(os.path.join(folder, "discord-old.json"), "w") as f:
+            json.dump({"token": "R" * 60}, f)       # a token in the file by another way, after that first start
+        hub.chat_tokens_before_confirmed()
+        self.assertFalse(hub.chat_account_confirmed("discord-old"))
+
+    def test_a_copy_of_the_fleet_carries_no_whatsapp_qr(self):
+        """The QR binds the phone that scans it to the fleet's number (UI-API.md 1.395). Bug: a copy of the fleet
+        (Save a copy, take_backup) carries the live QR, and whoever reads the copy links a stranger's phone."""
+        self.bridge("/bridge/link", {"account": "whatsapp-main", "state": "waiting", "qr": "2@QRTEXT",
+                                     "expires": hub.now() + 20, "error": None})
+        folder = tempfile.mkdtemp(prefix="fleet-copy-")
+        self.addCleanup(shutil.rmtree, folder, True)
+        path = hub.records_file(hub.DB, folder)
+        with open(path, "rb") as f:
+            self.assertNotIn(b"2@QRTEXT", f.read())
+        copy = sqlite3.connect(path)
+        self.addCleanup(copy.close)
+        self.assertEqual(copy.execute("SELECT state, qr FROM chat_link").fetchall(), [("waiting", None)])
+        self.assertEqual(hub.q1("SELECT qr FROM chat_link")["qr"], "2@QRTEXT")      # the hub's own records keep it
+
+    @unittest.skipUnless(APP_SOURCES.is_dir(), "the apps' folder app/ is not in this tree (the published repository "
+                                               "has none)")
+    def test_the_mac_app_relays_a_tools_save_with_the_tools_hand_and_reads_the_qr_with_its_label(self):
+        """UI-API.md 1.395, the Mac app's two changes, which no Python run reaches: the relay of save_bot_token sends
+        the owner tools' fixed label and the caller's session, and the WhatsApp steps read the QR with the app's own
+        label. Bugs: the relay goes back to the app's installation label (the hub then reads a tool's save as the
+        owner's, and confirms it), and the QR read goes with no label (the hub refuses it once a labelled build read
+        it)."""
+        app = APP_SOURCES
+        relay = (app / "Founderizer" / "LinkTools.swift").read_text()
+        desk = relay[relay.index("let desk = SaveBotToken.Desk"):relay.index("board.add(set: OwnerSetupTools.set, "
+                                                                              "tool: SaveBotToken.name")]
+        self.assertIn("client: ClientLabel.relay", desk)
+        self.assertIn("session: OwnerChannel.callerSession", desk)
+        self.assertIn("session: place.session", desk)
+        self.assertNotIn("store.installation", desk)
+        self.assertNotIn("fromCard", desk)                  # the relay never sends the mark of the owner's own Save
+        for page in ("DiscordBotPage.swift", "TelegramBotPage.swift"):
+            self.assertRegex((app / "Founderizer" / page).read_text(),
+                             r"client\.saveToken\(hub: store\.hub, database: db, client: store\.installation, account: "
+                             r"id, token: pasted,\s+fromCard: true\)")
+        steps = (app / "Founderizer" / "ChannelSetupPage.swift").read_text()
+        self.assertRegex(steps, r"client\.linkState\(hub: store\.hub, database: db, client: store\.installation,")
+        client = (app / "FleetCore" / "ChatApps.swift").read_text()
+        self.assertRegex(client, r"get\(\"ui/chat-apps/\\\(account\)/link\", hub: hub,\s+"
+                                 r"database: database, client: client\)")
 
     def test_owner_views_of_the_accounts_and_the_whatsapp_link(self):
         self.own()

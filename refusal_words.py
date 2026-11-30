@@ -75,6 +75,41 @@ WORDS = {
     # (hub.need_step_answer, UI-API.md 1.404): an older app of the owner's. A connected app and an AI session get
     # other words, as their Founderizer is the newest
     "steps_newest_app": "This card has more questions: answer it in the newest Founderizer.",
+    # a bind of an outside identity to the owner or to a person, from a hand that is not the owner's own (an AI
+    # session or a program: the Door's ruling of 28 November 2026, UI-API.md 1.395). Each one names the place of the
+    # Founderizer app where the owner does it
+    "handle_from_tool": "A person's chat handle is given only in Founderizer on the owner's computer (People: Add on "
+                        "a sender that wrote and was not answered), never by an AI session or a program.",
+    "invite_from_tool": "An AI session or a program makes a Telegram invite only for a person who has a closed role "
+                        "and never had a chat handle. The owner gives a wider role later, on the person's page in "
+                        "Founderizer on the owner's computer.",
+    "role_from_tool": "A role with the agent's tools goes to a person who has, or had, a chat handle or an open invite "
+                      "only in Founderizer on the owner's computer (the person's page, or the role's page), never by "
+                      "an AI session or a program.",
+    "unblock_from_tool": "A blocked person is unblocked only in Founderizer on the owner's computer (the person's "
+                         "page), never by an AI session or a program.",
+    "chat_account_from_tool": "A chat account is removed, or moved to another chat app, only in Founderizer on the "
+                              "owner's computer (Remove bot or Remove number on its card), never by an AI session or a "
+                              "program.",
+    "token_from_tool": "An AI session or a program saves only the first token of a new bot. This bot's token is "
+                       "replaced or removed only in Founderizer on the owner's computer (Change token or Remove bot on "
+                       "the bot's card).",
+    # a bot whose token an AI session or a program saved: no owner code and no invite goes to it (UI-API.md 1.395)
+    "bot_not_confirmed": "No bot here takes this code or invite yet: its token came from a save that was not the "
+                         "owner's own Save in the updated app. The bot works for its agent, and nothing is broken. The "
+                         "owner resets the token in their own account (Discord: Developer Portal, the app, Bot, Reset "
+                         "Token; Telegram: @BotFather, /revoke for the bot, then its new token), then updates "
+                         "Founderizer, opens the bot's card in it, presses Change token, pastes the new token and "
+                         "presses Save. The old token stops working.",
+    # the owner's Save of a token that a save which confirmed nothing brought (UI-API.md 1.395): a tool's, or his own
+    # in an older app
+    "token_seen": "This token was saved once without the Save of the updated Founderizer, so a paste of it proves "
+                  "nothing. Reset it and paste the new token here, then press Save. Discord: Developer Portal, the "
+                  "app, Bot, Reset Token. Telegram: @BotFather, /revoke for the bot, then its new token. The old "
+                  "token stops working.",
+    "whatsapp_from_tool": "A WhatsApp number is linked or unlinked, and its QR read, only in Founderizer on the "
+                          "owner's computer (the WhatsApp card of the agent's People page), never by an AI session or "
+                          "a program.",
     "request_unknown": "owner request does not exist",
     "request_unknown_ended": "owner request does not exist: a request whose task ended is gone with it",
     # a phone that calls from an address that no owner device has

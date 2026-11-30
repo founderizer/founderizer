@@ -125,7 +125,9 @@ Say in each part's `why` why that agent suits that part.
   the agent in `needs_agent`, and the card's Give gives it at the owner's press, with no steps, unless the hub says
   that Give cannot give it. A worker's or a lead's task that needs a new login or key asks the owner for it itself and
   waits for the answer, so you do not pass that request on. A task that a contact drives has no `request_secret`: its
-  question is yours to decide.
+  question is yours to decide. A question only about a file (not a key or a login) that a message marked
+  `via=ai-session` names and did not attach is not the owner's either: tell the owner nothing, and answer that the
+  agent goes on from its text and does no step for access, money or what leaves the building.
 - **Escalation, in one line.** New money, a new account, a credential that the fleet does not hold, or what stays
   the owner's is theirs. Everything else the manager settles: it grants what the fleet holds, or it asks the agent
   that holds the thing to do that part of the work. So nothing waits for the owner that the fleet can settle among

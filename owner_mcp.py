@@ -498,12 +498,17 @@ def client_session(info):
         CLIENT_SESSION["label"] = f"{runtime}/mcp-{uuid.uuid4().hex}"
 
 
+CLIENT_LABEL = re.compile(r"founderizer-mcp/[A-Za-z0-9._:/-]{1,100}")     # this tool's own label, and nothing else
+
+
 def client_label():
     """`X-Fleet-Client` for every command: this installation's own public label, kept across runs as the app keeps
-    its installation UUID. It is a record of the source, not authentication (UI-API.md, "Submit a goal or answer")."""
+    its installation UUID. It is a record of the source, not authentication (UI-API.md, "Submit a goal or answer").
+    A saved label of another form (the app's own label, which the hub reads as the owner's hand, or a line end that
+    would start another header) is no label of this tool's: a new one takes its place (UI-API.md 1.395)."""
     try:
         saved = CLIENT_FILE.read_text(encoding="utf-8").strip()
-        if saved:
+        if CLIENT_LABEL.fullmatch(saved):
             return saved
     except OSError:
         pass
@@ -1098,7 +1103,9 @@ PAGES = {
                                              "whether it still does, and each line that came back. save_profile puts "
                                              "a line back"),
     "chat_link": ("/ui/chat-apps/{name}/link", "one WhatsApp account's link state and its current QR text (give "
-                                               "name, the account id). The QR is only here, and it dies in seconds"),
+                                               "name, the account id). The QR links the phone that scans it to the "
+                                               "fleet's number, so only the owner reads it, in the Founderizer app: "
+                                               "the hub answers this page 409 whatsapp_from_tool (UI-API.md 1.395)"),
 }
 PAGE_QUERY = ("path", "agent", "person", "expertise", "needs", "login",      # the words these routes narrow by
               "after", "before", "since", "limit")                           # and the cursors they page with
@@ -6162,7 +6169,14 @@ def tools():
                             "scopes in that write name only an agent that the person has after the set and the "
                             "agents of that write are written, else the hub refuses the whole write. This tool and "
                             "save_role are the only writers of the "
-                            "people tables, so nothing a person says can widen their own access.",
+                            "people tables, so nothing a person says can widen their own access. Only the owner binds "
+                            "a stranger's account to a person, in the Founderizer app on the owner's computer "
+                            "(UI-API.md 1.395): handles of a new person (but a Founderizer row) get 409 "
+                            "handle_from_tool; a role with tools (a deputy's or a manager's too) for a person who has "
+                            "or had a chat handle or an open invite gets 409 role_from_tool; blocked false of a "
+                            "blocked person gets 409 unblock_from_tool. Give such a person no handles, and tell the "
+                            "owner what to press (People: Add on a sender that wrote and was not answered; the "
+                            "person's page for a role or an unblock). A removal and a block work.",
              {"id": S["int"], "name": S["text"], "role": S["text"], "agents": {"type": "array", "items": S["text"]},
               "note": {"type": ["string", "null"], "description": "Null takes the note away."},
               "daily": {"type": ["integer", "null"]}, "blocked": S["bool"],
@@ -6186,7 +6200,10 @@ def tools():
                           "holds) or to a list as scopes of save_person. It replaces the whole set. Each person who "
                           "holds the role takes the change, but for a pair that the owner changed by hand: "
                           "fleet_read(page=\"roles\") names who differs. {} takes from them what the set gave. "
-                          "null takes the set away and changes nobody. Leave access out unless you change the set.",
+                          "null takes the set away and changes nobody. Leave access out unless you change the set. "
+                          "A change that takes a person who has or had a chat handle or an open invite from a closed "
+                          "role to one with tools is the owner's own, on the role's page in the Founderizer app: "
+                          "this tool gets 409 role_from_tool for it (UI-API.md 1.395).",
              {"name": S["text"], "prompt": S["text"], "tools": S["bool"], "daily": {"type": ["integer", "null"]},
               "rename": S["text"], "delete": S["bool"],
               "access": {"type": ["object", "null"], "additionalProperties": {"type": ["object", "null"]}}, **rid},
@@ -6194,17 +6211,24 @@ def tools():
              plain("/ui/roles", ("name", "prompt", "tools", "daily", "rename", "delete", "access"), "this role")),
         tool("People",
              "person_handle", "One chat handle of one person: add it, or remove it with delete true. A handle "
-                              "belongs to one person only, and never to the owner.",
+                              "belongs to one person only, and never to the owner. A handle binds a stranger's "
+                              "account to the person, so only the owner adds one, in the Founderizer app on the "
+                              "owner's computer (People: Add on a sender that wrote and was not answered): this tool "
+                              "gets 409 handle_from_tool for an add (UI-API.md 1.395), "
+                              "but for a Founderizer row, which binds nothing until the owner's invite. A removal "
+                              "works.",
              {"person": S["int"], "app": S["text"], "handle": S["text"], "name": S["text"], "delete": S["bool"],
               **rid}, ("person", "app"),
              plain("/ui/people/{person}/handles", ("app", "handle", "name", "delete"), "this person's handle")),
         tool("People",
              "person_code", "A person's Telegram invite (purpose invite, app telegram, with person and agent): a "
                             "link to that agent's bot for 7 days and one use, which binds the Telegram account that "
-                            "presses Start to that person. A new invite of a person replaces their open one. The code "
-                            "that links the owner's own chat account (purpose owner) comes only from the Founderizer "
-                            "app on the owner's computer: this tool gets 409 owner_code_from_tool for it. The hub "
-                            "keeps no code: a repeat gives code null.",
+                            "presses Start to that person. A new invite of a person replaces their open one. The hub "
+                            "keeps no code: a repeat gives code null. This tool's invite is only for a person whose "
+                            "role is closed and who never had a chat handle, else 409 invite_from_tool (UI-API.md "
+                            "1.395): the owner gives a wider role later, on the person's page in the Founderizer app. "
+                            "The code that links the owner's own chat account (purpose owner) comes only from the "
+                            "Founderizer app on the owner's computer: this tool gets 409 owner_code_from_tool for it.",
              {"app": S["text"], "purpose": S["text"], "person": S["int"], "agent": S["text"], **rid}, ("app",),
              plain("/ui/people/codes", ("app", "purpose", "person", "agent"), "a link code")),
         tool("People",
@@ -6222,7 +6246,10 @@ def tools():
                                   "account null to remove it. This is the account and not its sign-in: a Discord "
                                   "bot token is never a field; with save_bot_token the app's program takes it from "
                                   "a file or a pipe on this Mac, or the app reads the clipboard; or the owner pastes "
-                                  "it in the app.",
+                                  "it in the app. A removal (account null), or an account of another app under the "
+                                  "same id, ends the bot's token and the WhatsApp number's link, so only the owner "
+                                  "does it, with Remove bot or Remove number on the account's card in the app: this "
+                                  "tool gets 409 chat_account_from_tool for it (UI-API.md 1.395).",
              {"id": S["text"], "account": {"type": ["object", "null"]}, "base_sha256": S["record_base"], **rid},
              ("id", "account"),
              with_base("/ui/team/chat-apps", ("id", "account"), "this chat app account")),
@@ -6232,8 +6259,11 @@ def tools():
              {"paused": S["bool"], **rid}, ("paused",),
              plain("/ui/chat-apps/pause", ("paused",), "Pause all")),
         tool("People",
-             "link_chat_app", "Link or unlink one WhatsApp account. The QR itself is in "
-                              "fleet_read(page=\"chat_link\"), and only the owner's own phone can scan it.",
+             "link_chat_app", "Link or unlink one WhatsApp account. The QR binds the phone that scans it to the "
+                              "fleet's number, so only the owner links or unlinks one, in the Founderizer app on the "
+                              "owner's computer (the WhatsApp card of the agent's People page: Connect, Link again "
+                              "or Unlink): this tool gets 409 whatsapp_from_tool (UI-API.md 1.395), and tells the "
+                              "owner what to press.",
              {"account": S["text"], "action": {"type": "string", "enum": ["link", "unlink"]}, **rid},
              ("account", "action"),
              plain("/ui/chat-apps/{account}/{action}", (), "this link")),

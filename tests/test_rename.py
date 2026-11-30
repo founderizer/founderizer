@@ -586,6 +586,8 @@ class Columns(unittest.TestCase):
         "check_fails:": "a wake-up rule", "check_lost:": "a run of a check", "check_running:": "a machine check",
         "check_after:": "a machine check", "check_probe:": "a machine check",
         "check_queued:": "a machine check", "chat_removed:": "a chat app account",
+        "chat_token_confirmed:": "a chat app account: the mark of the token that the owner's own hand saved "
+                                 "(UI-API.md 1.395)",
         "conversation_brief:": "a conversation",
         "labels_filled:": "a kind of rows of the start's label fill: tasks or messages (b5-privacy.md, R1)",
         "outcome_seen:": "the first turn end after an unread question of an outcome check (an event id)",

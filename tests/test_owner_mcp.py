@@ -570,7 +570,7 @@ class FromNothing(WithServer):
             if "{agent}" in path:
                 args["agent"] = "manager"
             if "{name}" in path:
-                args["name"] = "nothing"        # no chat app account on this fleet: the hub's own 404
+                args["name"] = "nothing"        # the QR: the hub refuses it to the owner tools (UI-API.md 1.395)
             if page == "knowledge":
                 args["path"] = "knowledge/owner/none.md"
             if page in ("agent_messages", "kpis"):
@@ -580,7 +580,10 @@ class FromNothing(WithServer):
             except Refused as e:
                 missing[page] = str(e)
         for page, words in missing.items():                 # a route that answered, about a thing that is not there
-            self.assertRegex(words, r"\((400|404)\)", f"{page}: {words}")
+            # but the WhatsApp QR, whose read the hub refuses to the owner tools, which send no label on a read: by
+            # their User-Agent (UI-API.md 1.395)
+            self.assertRegex(words, r"\(409\): A WhatsApp number is linked" if page == "chat_link" else
+                             r"\((400|404)\)", f"{page}: {words}")
         # Only a page about one named thing may be missing on this fleet, and every list must come back.
         self.assertLessEqual(set(missing), {"trigger", "conversation", "events", "artifacts", "knowledge",
                                             "chat_link"}, missing)
@@ -3306,8 +3309,13 @@ class Admin(WithServer):
         account = {"app": "discord", "label": "The bot", "agents": ["vps"], "unknown": "ignore", "enabled": True}
         client.call("save_chat_account", id="discord-vps", account=account)
         self.assertIn("discord-vps", self.team_file().get("chat_apps") or {})
-        client.call("save_chat_account", id="discord-vps", account=None)
-        self.assertNotIn("discord-vps", self.team_file().get("chat_apps") or {})
+        # the null reaches the hub: a removal of a chat account is the owner's own hand's (UI-API.md 1.395), and the
+        # hub's own 409 says so; a null left out would be its 400 for an account that is no object
+        with self.assertRaises(Refused) as caught:
+            client.call("save_chat_account", id="discord-vps", account=None)
+        self.assertIn("(409): A chat account is removed, or moved to another chat app, only in Founderizer",
+                      str(caught.exception))
+        self.assertIn("discord-vps", self.team_file().get("chat_apps") or {})
         client.call("agent_settings", agent="vps", title="Night shift")
         self.assertEqual(self.team_file()["agents"]["vps"].get("title"), "Night shift")
         client.call("agent_settings", agent="vps", title=None)
@@ -3388,16 +3396,20 @@ class Admin(WithServer):
         client.call("save_knowledge", path=made["path"], delete=True)
         self.assertFalse((self.kit / made["path"]).exists())
 
-    def test_it_adds_a_person_with_a_handle_blocks_them_and_removes_them(self):
+    def test_it_adds_a_person_blocks_them_and_removes_them_and_gives_no_handle(self):
+        """A chat handle binds a stranger's account to the person, so only the owner gives one (UI-API.md 1.395): the
+        tool's add is the hub's 409, in its own words, and the person has no handle."""
         client = self.started()
         made = client.call("save_person", name="Ana Ruiz", role="customer", agents=["studio"])
         pid = made["person"]["id"]
-        client.call("person_handle", person=pid, app="whatsapp", handle="34600111222", name="Ana")
+        with self.assertRaises(Refused) as caught:
+            client.call("person_handle", person=pid, app="whatsapp", handle="34600111222", name="Ana")
+        self.assertIn("(409): A person's chat handle is given only in Founderizer", str(caught.exception))
         people = client.call("fleet_read", page="people")
         person = next(p for p in people["people"] if p["id"] == pid)
         self.assertEqual((person["name"], person["role"]), ("Ana Ruiz", "customer"))
         self.assertEqual([a["agent"] for a in person["agents"]], ["studio"])
-        self.assertEqual([h["handle"] for h in person["handles"]], ["34600111222"])
+        self.assertEqual(person["handles"], [])
         client.call("save_person", id=pid, blocked=True)
         self.assertTrue(next(p for p in client.call("fleet_read", page="people")["people"]
                              if p["id"] == pid)["blocked"])
@@ -6486,6 +6498,13 @@ class Table(unittest.TestCase):
         self.assertTrue(label.startswith("founderizer-mcp/"), label)
         self.assertEqual((own["X-fleet-client"], own["X-fleet-session"]), (label, "claude-code/0d8aa41c"))
         self.assertEqual(job, dict(own, **{"X-fleet-client": "founderizer-release/1/test"}))
+        # UI-API.md 1.395: a saved label that is not this tool's own (the app's, which the hub reads as the owner's
+        # hand, or one with a line end) is no label of the tool's: a new one of its own prefix takes its place
+        for saved in ("founderizer-swift/1/x", "founderizer-mcp/1/a\nX-Fleet-Session: b"):
+            (scratch / "client").write_text(saved + "\n")
+            with patch.object(owner_mcp, "HOME", scratch), patch.object(owner_mcp, "CLIENT_FILE", scratch / "client"):
+                again = owner_mcp.client_label()
+            self.assertTrue(owner_mcp.CLIENT_LABEL.fullmatch(again) and again != saved, (saved, again))
 
     def test_attach_file_takes_the_lock_for_its_upload(self):
         scratch = pathlib.Path(tempfile.mkdtemp(prefix="fleet-attach-lock-"))

@@ -512,11 +512,16 @@ CREATE TABLE IF NOT EXISTS chat_places(account TEXT NOT NULL, chat TEXT NOT NULL
 CREATE TABLE IF NOT EXISTS agent_messages(id INTEGER PRIMARY KEY, sender TEXT NOT NULL, sender_task INTEGER,
   recipient TEXT NOT NULL, text TEXT NOT NULL, in_reply_to INTEGER, created REAL NOT NULL, read_at REAL,
   request_id TEXT NOT NULL, depth INTEGER NOT NULL DEFAULT 0, event_id INTEGER, UNIQUE(sender, request_id));
--- Other people who may message an agent (CHAT-APPS.md section 7). Only the owner writes these tables, from the app:
--- no agent, no tool and no message of a person reaches them. They are in the database and never in git, because they
--- hold other people's names, handles and words, and every agent reads the checkout.
+-- Other people who may message an agent (CHAT-APPS.md section 7). The owner's routes write these tables (POST
+-- /ui/people, /ui/people/<id>/handles, /ui/roles), and the owner tools reach them too, so a bind of an outside identity
+-- there takes the owner's own hand (outside_bind_allowed, UI-API.md 1.395). Two more writers, each the identity's own
+-- proof: a Telegram invite's Start (telegram_start) adds its sender's handle, and a member device's own Leave
+-- (teams_person_links) takes its Founderizer row away. No agent reaches them. They are in the database and never in
+-- git, because they hold other people's names, handles and words, and every agent reads the checkout.
+-- bound: since when an outside identity was bound to the person, kept when that handle goes (the trigger
+-- person_bound_kept, person_bound): a removal never makes a later bind of theirs a first one (UI-API.md 1.395).
 CREATE TABLE IF NOT EXISTS people(id INTEGER PRIMARY KEY, name TEXT NOT NULL, role TEXT NOT NULL, note TEXT,
-  daily INTEGER, blocked REAL, added REAL NOT NULL);
+  daily INTEGER, blocked REAL, added REAL NOT NULL, bound REAL);
 CREATE TABLE IF NOT EXISTS person_handles(app TEXT NOT NULL, handle TEXT NOT NULL, person INTEGER NOT NULL,
   alias TEXT, name TEXT, added REAL NOT NULL, PRIMARY KEY(app, handle));
 CREATE TABLE IF NOT EXISTS person_agents(person INTEGER NOT NULL, agent TEXT NOT NULL, added REAL NOT NULL,
@@ -2558,6 +2563,9 @@ def owner_device_class(device):
 # A label is the client's own claim (SECURITY.md): this tells an honest AI session from the owner's hand, never a
 # program that lies about itself.
 OWNER_TOOL_LABELS = ("founderizer-cli/", "founderizer-mcp/")
+# The User-Agent of the owner tools' two programs (founderizer-cli in the app, owner_mcp.py), whose reads send no label:
+# GET /ui/chat-apps/<id>/link reads a request with no label by it (UI-API.md 1.395). As a label, it is a claim.
+OWNER_TOOL_AGENTS = ("founderizer-cli/", "founderizer-owner/")
 # The release job's label (owner API 1.325). Until then the job sent the owner tools' own label, so its message to the
 # manager was the owner's own bubble in his apps, and the manager read "[owner via ai-session]".
 OWNER_JOB_LABELS = ("founderizer-release/",)
@@ -11147,6 +11155,9 @@ def migrate():
         # the join wire (build design (a), section 8): the kind of a link's device, and its name in the person's list
         # of devices (SCHEMA, person_links)
         "person_links": {"kind": "TEXT", "ref": "TEXT"},
+        # the Door's ruling of 28 November 2026, 1 b: since when an outside identity was bound to the person
+        # (person_bound; the trigger below keeps it when the handle goes)
+        "people": {"bound": "REAL"},
     }.items():
         try:
             have = {r["name"] for r in q(f"PRAGMA table_info({table})")}
@@ -11156,6 +11167,20 @@ def migrate():
         for column, spec in columns.items():
             if column not in have:
                 sql_step(f"ALTER TABLE {table} ADD COLUMN {column} {spec}", problems)
+    # Each removal of a person's handle, by any path (the owner's or a tool's delete, a member device's own leave, a
+    # later one), leaves the mark that a bind was there: a removal never makes a later bind of that person a first one
+    # (person_bound), and so does a move of a handle to another person. Triggers, so that no path of a later change can
+    # forget it. Each is made again only when its words differ from PERSON_BOUND_TRIGGERS, so that a start that changes
+    # nothing runs no statement of a trigger (test_older_rows), as older_schema does; and only while people has its
+    # column bound: a trigger that names a column which a refused step did not add would make every removal of a
+    # handle fail.
+    column = "bound" in {r["name"] for r in q("PRAGMA table_info(people)")}
+    for name, words in PERSON_BOUND_TRIGGERS.items():
+        kept = q1("SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?", (name,))
+        if kept is not None and (not column or kept["sql"] != words):
+            sql_step(f"DROP TRIGGER {name}", problems)
+        if column and (kept is None or kept["sql"] != words):
+            sql_step(words, problems)
     # A duty is a title, a sentence and an agent that holds it (owner direction, 19 October 2026). A database that
     # still carries the reaction time and the two authority lists loses those columns here.
     try:
@@ -31059,15 +31084,33 @@ def chat_command(m, person=None):
     return None
 
 
+# The reply to a code that arrives through a bot whose token the owner's own hand did not save (UI-API.md 1.395)
+BOT_UNCONFIRMED_REPLY = ("This bot takes no code yet, and that code is ended: make a new one. The owner confirms the bot "
+                         "first: reset its token, update Founderizer, then its card, Change token, paste the new token, "
+                         "Save.")
+
+
 def chat_link_attempt(account, acc, m, code, t0):
     """Inside a transaction: a link message (15.7). The right code binds the sender (and sender_alt as its alias) to
     the owner. After 5 wrong codes from one sender in one hour, the hub ignores that sender's codes."""
     in_transaction("chat_link_attempt")
     app, sender = acc["app"], m["sender"]
+    unconfirmed = not chat_account_confirmed(account, acc)
+    if unconfirmed:
+        # UI-API.md 1.395: a code that arrives through a bot whose token the owner did not save binds nobody, and it
+        # ends here: the bot's holder reads it (Discord's history of the bot's messages, Telegram's webhook), and would
+        # send it through another bot of the app
+        DB.execute("DELETE FROM link_codes WHERE sha256=? AND used IS NULL",
+                   (hashlib.sha256(code.upper().replace("-", "").encode()).hexdigest(),))
     DB.execute("DELETE FROM link_failures WHERE ts<=?", (t0 - 3600,))
     if DB.execute("SELECT COUNT(*) n FROM link_failures WHERE app=? AND sender=?", (app, sender)).fetchone()["n"] \
             >= LINK_TRIES:
         return "ignored"
+    if unconfirmed:         # a try that counts, so that a sender cannot make the bot answer without end
+        DB.execute("INSERT INTO link_failures(app,sender,ts) VALUES(?,?,?)", (app, sender, t0))
+        person = None if owner_handle(app, sender, m["sender_alt"]) else person_at(app, sender, m["sender_alt"])
+        chat_reply(account, m["chat"], BOT_UNCONFIRMED_REPLY, t0, person["id"] if person else None)
+        return "stored"
     digest = hashlib.sha256(code.upper().replace("-", "").encode()).hexdigest()
     row = DB.execute("SELECT id FROM link_codes WHERE purpose='owner' AND app=? AND sha256=? AND used IS NULL AND expires>?",
                      (app, digest, t0)).fetchone()
@@ -32353,6 +32396,10 @@ def new_link_code(app):
     accounts = sorted((aid, acc) for aid, acc in chat_apps().items() if acc["app"] == app and chat_enabled(acc))
     if not accounts:
         raise Refusal(409, f"there is no enabled {CHAT_APP_NAMES[app]} account in chat_apps")
+    # UI-API.md 1.395: a bot whose token the owner's own hand did not save is no target: its holder reads the code
+    accounts = [(aid, acc) for aid, acc in accounts if chat_account_confirmed(aid, acc)]
+    if not accounts:
+        raise Refusal(409, code="bot_not_confirmed")
     t0 = now()
     raw = "".join(secrets.choice(LINK_ALPHABET) for _ in range(8))
     code = f"{raw[:4]}-{raw[4:]}"
@@ -32423,6 +32470,7 @@ def forget_removed_chat_accounts(ids, t0):
         DB.execute("UPDATE chat_out SET state='expired', updated=? WHERE account=? AND state='queued'", (t0, aid))
         DB.execute("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
                    (CHAT_REMOVED + aid, repr(t0)))
+        DB.execute("DELETE FROM kv WHERE k=?", (CHAT_TOKEN_CONFIRMED + aid,))      # UI-API.md 1.395
 
 
 def forget_chat_token(aid):
@@ -32442,8 +32490,152 @@ def forget_chat_token(aid):
     return True
 
 
+# The Door's ruling of 28 November 2026 on a tool's first token save (UI-API.md 1.395): a bot's token that a hand
+# which is not the owner's own saved is unconfirmed. Its account carries the agents' messages as before, but it is no
+# target of an owner link code or of a person's invite, and a code that arrives through it binds nobody: a stranger's
+# bot would read the owner's own code. kv CHAT_TOKEN_CONFIRMED + id holds chat_token_mark of the token that the owner's
+# own hand saved (or that was there before this version: chat_tokens_before_confirmed), so a token that anything else
+# put in the file, a later one too, is unconfirmed.
+CHAT_TOKEN_CONFIRMED = "chat_token_confirmed:"
+# The one mark of the start pass (chat_tokens_before_confirmed): a file beside the token files, outside the records, so
+# that a restore of a copy from before the pass does not run it again and confirm a token that a tool saved since
+CHAT_TOKENS_BEFORE = ".tokens-before-confirmed"
+CHAT_TOKENS_BEFORE_KV = "chat_tokens_before_confirmed"      # kv: the same mark in the records
+# The mark of the Mac app's own Save on a bot's token page (DiscordBotPage, TelegramBotPage: ChatAppsClient.saveToken
+# with fromCard), which its relay of a tool's save_bot_token never sends (LinkTools): only a save of the owner's hand
+# with it confirms a token. A Mac app of before this version sends none, with its own Save and with its relay of a tool
+# alike, so neither confirms, and that window closes by itself when the app updates. A header, which a hub of before
+# this version passes over, so that the app's Save works on it as before.
+TOKEN_FROM_CARD = "X-Fleet-From-Card"
+
+
+CHAT_TOKEN_SEEN = "chat_token_seen:"        # kv: + a SHA-256 of a token that a save which confirmed nothing brought
+
+
+def chat_token_seen_key(token):
+    """The kv key that marks a token as one that a save which confirmed nothing brought (UI-API.md 1.395): its saver saw
+    it, so the owner's Save of it confirms nothing, on any account (a tool can add another), and the mark stays when an
+    account goes, so that a removal and an add do not clear it."""
+    return CHAT_TOKEN_SEEN + hashlib.sha256(f"{CHAT_TOKEN_SEEN}{token}".encode()).hexdigest()
+
+
+def chat_token_mark(aid, token):
+    """The mark of one account's token in kv: a SHA-256 that names the account, never the token in a form that a read
+    gives back."""
+    return hashlib.sha256(f"{CHAT_TOKEN_CONFIRMED}{aid}:{token}".encode()).hexdigest()
+
+
+def chat_token_now(aid):
+    """(there, token) of this account's token file (ui_chat_token writes it): there is False only when the file is not
+    there (or the hub has no folder for it); token is its token, or None for a file that does not read or holds none,
+    which the bridge can still have read, so it counts as a token that nobody confirmed."""
+    folder = CFG.get("chat_apps_dir")
+    if not folder:
+        return False, None
+    try:
+        with open(os.path.join(folder, aid + ".json"), encoding="utf-8") as f:
+            token = json.load(f).get("token")
+    except FileNotFoundError:
+        return False, None
+    except (OSError, ValueError, AttributeError):
+        return True, None
+    return True, (token if isinstance(token, str) and token else None)
+
+
+def chat_account_confirmed(aid, acc=None):
+    """True when an owner link code or a person's invite may go to this account, and a code that arrives through it may
+    bind (UI-API.md 1.395): a WhatsApp number, which only the owner's own hand links; a Discord or Telegram account
+    whose file holds no token (no bot, so nothing to confirm, and nothing comes through it); and one whose token in its
+    file is the one that the owner's own hand saved (CHAT_TOKEN_CONFIRMED). read_row only: safe inside chat_route's
+    transaction."""
+    acc = acc or chat_apps().get(aid)
+    if not isinstance(acc, dict):
+        return False
+    if acc.get("app") not in ("discord", "telegram"):
+        return True
+    there, token = chat_token_now(aid)
+    if not there:
+        return True
+    row = read_row("SELECT v FROM kv WHERE k=?", (CHAT_TOKEN_CONFIRMED + aid,))
+    return bool(token and row and hmac.compare_digest(str(row["v"]).encode(), chat_token_mark(aid, token).encode()))
+
+
+def chat_tokens_before_confirmed():
+    """At the hub's start, once: each Discord or Telegram token that is in its file then counts as confirmed, because
+    it came before this rule (UI-API.md 1.395), so the owner's bots keep taking his codes. A token of a later day (a
+    tool's, the setup command's of CHAT-APPS.md 15.9) is confirmed only by the owner's own Save. The pass runs only while
+    neither of its marks is there: a file beside the token files (CHAT_TOKENS_BEFORE), which a restore of the records
+    does not take away, and a row in kv, which holds when the file cannot be written. It never confirms a token that a
+    save which confirmed nothing brought (chat_token_seen_key)."""
+    folder = CFG.get("chat_apps_dir")
+    if not folder or os.path.isfile(os.path.join(folder, CHAT_TOKENS_BEFORE)) or kv_get(CHAT_TOKENS_BEFORE_KV):
+        return
+    with transaction():
+        for aid, acc in sorted(chat_apps().items()):
+            token = chat_token_now(aid)[1] if isinstance(acc, dict) and acc.get("app") in ("discord", "telegram") \
+                else None
+            # a token that a save which confirmed nothing brought is never one of before (an unconfirmed save deleted
+            # its confirm row, which this INSERT would write)
+            if token and not DB.execute("SELECT 1 FROM kv WHERE k=?", (chat_token_seen_key(token),)).fetchone():
+                DB.execute("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO NOTHING",
+                           (CHAT_TOKEN_CONFIRMED + aid, chat_token_mark(aid, token)))
+        DB.execute("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                   (CHAT_TOKENS_BEFORE_KV, repr(now())))
+    try:
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        with open(os.path.join(folder, CHAT_TOKENS_BEFORE), "w", encoding="utf-8") as f:
+            f.write(repr(now()) + "\n")
+    except OSError as e:        # the start goes on; the row in kv keeps the pass from running again
+        log("hub", f"could not write the mark of the pass of the bot tokens of before ({type(e).__name__})")
+
+
+def shown_account(aid):
+    """A chat account's id for a line of the log, which a route took from its path: the id when it is one
+    (CHAT_ACCOUNT), else words, so that a caller writes no text of its own into the log."""
+    return aid if isinstance(aid, str) and CHAT_ACCOUNT.fullmatch(aid) else "an account of no such id"
+
+
+# GET /ui/chat-apps/<id>/link (UI-API.md 1.395): the User-Agent of the Mac app's own reads (URLSession's, from its
+# bundle), and the newest build of it that read the QR with its label, from which on no read goes without one
+QR_OLD_APP = re.compile(r"Founderizer/([0-9]{1,9}) CFNetwork/")
+QR_LABEL_BUILD = "qr_label_build"
+
+
+def qr_label_build():
+    """The newest build of the Mac app that read the QR with its own label, or one past every build while none did."""
+    held = kv_get(QR_LABEL_BUILD)
+    return int(held) if held and held.isdigit() else 10 ** 10
+
+
+def qr_label_build_seen(build):
+    """A read of the QR with the app's own label came from this build: no read of it or of a later build goes with no
+    label from now on. It moves only up, so a test copy of a lower build number that sends the label never ends the
+    installed app's read."""
+    held = kv_get(QR_LABEL_BUILD)
+    if not (held and held.isdigit()) or build > int(held):
+        kv_set(QR_LABEL_BUILD, str(build))
+
+
+def chat_token_first(aid):
+    """True when a token for this chat account would be its first bind (the Door's ruling of 28 November 2026, UI-API.md
+    1.395), the one token save that a tool may make: the account never held a token (no fingerprint of chat-app:<aid>,
+    which stays when the token and the account go: forget_chat_token), no message ever came in through its ID (chat_in,
+    whose rows a removal keeps: no handle wrote through it and no conversation began there), and its ID never left
+    team.json (CHAT_REMOVED), so that a removal never makes a later save a first one. The token file of now is the
+    caller's to check. Each mark is a record that the hub kept already: this rule adds no state. read_row only."""
+    return not (read_row("SELECT 1 FROM secrets WHERE label=? LIMIT 1",
+                         (fingerprint_label(f"chat-app:{aid}", "token"),)) or
+                read_row("SELECT 1 FROM chat_in WHERE account=? LIMIT 1", (aid,)) or
+                read_row("SELECT 1 FROM kv WHERE k=?", (CHAT_REMOVED + aid,)))
+
+
 def save_chat_app(body):
-    """POST /ui/team/chat-apps: create, replace or remove (account null) one chat app account in team.json."""
+    """POST /ui/team/chat-apps: create, replace or remove (account null) one chat app account in team.json.
+
+    A removal, or an account of another app under the same ID, deletes the bot's token file and makes the bridge log
+    the WhatsApp number out (apply_team): so only the owner's own hand does it (outside_bind_allowed, UI-API.md
+    1.395), and an AI session or a program gets 409 chat_account_from_tool. A new account and a change of its label,
+    agents, unknown or enabled hold no outside identity, and stay open to each hand."""
     aid, account = body["id"], body["account"]
     left = []
 
@@ -32455,6 +32647,9 @@ def save_chat_app(body):
         # The account leaves the fleet, or an account of the other app takes its ID: what the hub and the bridge hold
         # of it is not the new account's (apply_team).
         if isinstance(was, dict) and (account is None or account.get("app") != was.get("app")):
+            if not outside_bind_allowed(CALL.hand, "chat_account"):
+                hand_refused(CALL.hand, "chat_account_from_tool", f"a removal of the chat account {aid}")
+                raise Refusal(409, code="chat_account_from_tool")
             left.append(aid)
         if account is None:
             conf.pop(aid)
@@ -37237,6 +37432,126 @@ def person_handle_free(h, pid):
         raise Refusal(409, code="handle_taken", names={"app": CHAT_APP_NAMES.get(h["app"], h["app"])})
 
 
+# ---------------------------------------------------------------- binds of outside identities (UI-API.md 1.395)
+#
+# The Door's ruling of 28 November 2026 (founderizer-plans, chat-apps-identity-binding-sweep-2026-11-28.md, and its
+# finding agent-binding-finding-2026-11-28.md, rows A17 to A20): a session that holds the owner tools can be steered by
+# the words of a page or an email. A bind of an outside identity to a person (a chat handle; a Telegram invite, but of
+# a closed role whom nothing ever bound; a role with tools after a bind) or to the fleet's own chat accounts (a bot's
+# token, but a new account's first; a WhatsApp link) takes the owner's own hand: of the hands that reach these routes,
+# the Founderizer app on the owner's computer. A removal that only takes
+# access away stays open to a tool, and its command keeps its hand (ui_controls); it never makes a later bind a first
+# one (person_bound, chat_token_first). Every such check is outside_bind_allowed's, in one place, so that a later rule
+# (a statement that only a press on the app's screen signs, Door's rules 1 and 3) changes that one function.
+#
+# The limit of a rule by hand (Door's finding, and SECURITY.md): the hand is the client's own label. It stops an AI
+# session that goes through the owner tools and an honest program. A session that reads the owner key file of this
+# Mac (~/.founderizer/owner-keys/<hub>, the owner's own user's) and sends the app's label with no session header
+# passes it, and so does a session with computer use that presses the app's own buttons.
+
+OUTSIDE_BINDS = ("handle", "telegram_invite", "teams_invite", "role_tools", "unblock", "chat_account", "bot_token",
+                 "whatsapp_link", "owner_code")
+# The hands that make an owner link code (UI-API.md 1.400 and 1.395): the Founderizer app's own on the owner's computer,
+# the one caller (the Mac app's makeCode). A narrower list than owner_force's: not a chat message's hand, as no chat
+# route makes the code that binds a second owner handle, and not an owner device's, which device_may keeps off the route
+# today, so that a later DEVICE_PATHS entry gives no program on an enrolled computer a code.
+OWNER_CODE_HANDS = ("app",)
+
+
+def outside_bind_allowed(hand, kind, person=None, after=None, account=None, first=False, closed=None):
+    """True when a request of this hand (request_hand) may make this bind of an outside identity (UI-API.md 1.395),
+    the one check of every such bind. The owner's own hand (owner_force) makes each kind but owner_code, an owner link
+    code, whose first sender becomes an owner handle with the owner's own chat (UI-API.md 1.400): only the hand of
+    OWNER_CODE_HANDS makes it, checked before owner_force, whose list also names a chat message's hand and a device's.
+    Another hand (an AI session, a program) makes only:
+      - telegram_invite: an invite of `person` (their row) whose role is closed (role_closed) and to whom no outside
+        identity is or ever was bound (person_bound): a closed role gives a stranger little, and a "remove, then add"
+        is no first bind;
+      - role_tools: a role change of `person` (their row before it) to `after` (their row after it) that leaves a
+        person whom a bind or an open invite holds in a closed role, or changes nothing of their role: a tool never
+        gives such a person a role with tools, a deputy's or a manager's (a stranger's account would get it); `closed`
+        is whether their role was closed before it, for a caller that reads after a write of the roles table
+        (role_closed reads the table as it is), else role_closed(person);
+      - bot_token: a `first` save (no delete, no token file now) for an `account` whose token would be its first bind
+        (chat_token_first).
+    handle (a person's chat handle of a chat app), teams_invite (a member's Founderizer invite, whose line never
+    reaches a transcript, D68 e), unblock (a person whom the owner blocked writes again), chat_account (the removal of
+    a chat account, or another app under its id, also with its agent) and whatsapp_link (a link, an unlink and a read
+    of its QR) take the owner's own hand always."""
+    if kind not in OUTSIDE_BINDS:
+        raise ValueError(f"no such bind: {kind}")
+    if kind == "owner_code":
+        return hand in OWNER_CODE_HANDS
+    if owner_force(hand):
+        return True
+    if kind == "telegram_invite":
+        return role_closed(person) and not person_bound(person["id"])
+    if kind == "role_tools":
+        was, will = role_closed(person) if closed is None else closed, role_closed(after)
+        changes = after["role"] != person["role"] or was != will
+        return not (changes and not will and person_bound(person["id"], invites=True))
+    if kind == "bot_token":
+        return first and chat_token_first(account)
+    return False
+
+
+def hand_refused(hand, code, what, where=None):
+    """A REFUSED row of the hub's in the log for a bind that a hand which is not the owner's own asked for
+    (owner_force), before its caller raises Refusal(409, code=code), so that no command of it is kept. It is counted
+    as refuse_counted counts, by the code and the caller's address `where` (the first try, then each tenth up to the
+    hundredth, then each hundredth), the owner code's refusal (owner_code_from_tool) too: a tool that tries again
+    and again does not fill the log, and the board's count of refusals takes the rows. where None: the owner's
+    computer, the one address that reaches an owner route's act, as a device reaches none of these (device_may)."""
+    where = where or address_of("owner") or "?"
+    with REFUSED_LOCK:
+        count = OWNER_REFUSALS[(code, where)] = OWNER_REFUSALS.get((code, where), 0) + 1
+    if count == 1:
+        log("hub", f"REFUSED {what} from {where}, a hand that is not the owner's "
+                   f"({request_via(hand) or hand or 'none'}): {code}")
+    elif count % 100 == 0 or (count < 100 and count % 10 == 0):
+        log("hub", f"REFUSED {count} binds from {where} since this hub started: {code}")
+
+
+def role_closed(person):
+    """True when this person's role is a closed, customer-level one (the Door's ruling, 2): their conversations run
+    with no tools, and they decide nothing for the owner. The switch is the one that the licence counts (licence_tools),
+    so it reads the same on both sides of contacts.v2: an employee, a supervisor or a deputy of the old names reads as
+    the peer or the manager that contacts.v2 makes of them. A deputy decides for the owner whatever the table says
+    (PERSON_DECIDES), so a deputy is never closed. Reads only."""
+    return person["role"] != PERSON_DECIDES and not licence_tools(person)
+
+
+class RoleWidens(Exception):
+    """Inside POST /ui/roles's transaction, which it rolls back: the change would take a person whom a bind holds
+    from a closed role to one with tools, and the hand is not the owner's own (role_from_tool)."""
+
+
+# The triggers of people.bound (migrate): their words as SQLite keeps them, which migrate compares. A handle that goes,
+# and a handle that moves to another person, leave the mark on the person who had it.
+PERSON_BOUND_TRIGGERS = {
+    "person_bound_kept": "CREATE TRIGGER person_bound_kept AFTER DELETE ON person_handles BEGIN "
+                         "UPDATE people SET bound = OLD.added WHERE id = OLD.person AND bound IS NULL; END",
+    "person_bound_moved": "CREATE TRIGGER person_bound_moved AFTER UPDATE OF person ON person_handles BEGIN "
+                          "UPDATE people SET bound = OLD.added WHERE id = OLD.person AND bound IS NULL; END"}
+
+
+def person_bound(pid, invites=False):
+    """True when an outside identity is bound to this person, or ever was (the Door's ruling, 1 b): a handle of theirs
+    now, of any app (a Founderizer row too), the mark that the removal of one left (people.bound, which the trigger
+    person_bound_kept writes), or an invite of theirs that a Telegram account took. So a tool's "remove, then add"
+    takes the owner's hand. invites: an open invite of theirs counts too, for a role change, which must not widen what
+    the person gets before a stranger takes it. read_row only: safe inside a transaction.
+    Not counted yet: an open code of the join wire (invite_codes, a person's or a role's), which no code writes before
+    a4b. Core reads that table by no SELECT (TEAMS_TABLES, test_publish.TeamsFiles), so a4b gives it to this check
+    through a read-only call of the part person_links."""
+    if read_row("SELECT 1 FROM people WHERE id=? AND bound IS NOT NULL", (pid,)) or \
+            read_row("SELECT 1 FROM person_handles WHERE person=? LIMIT 1", (pid,)):
+        return True
+    return read_row("SELECT 1 FROM link_codes WHERE purpose='invite' AND person=? AND (used IS NOT NULL" +
+                    (" OR expires>?)" if invites else ")") + " LIMIT 1",
+                    (pid, now()) if invites else (pid,)) is not None
+
+
 def links_gone_rows(person=None, link=None):
     """Inside the caller's transaction, before the rows of person_handles go (Founderizer for Teams, design 4, S8;
     decision D24): Core's own delete of the rows of the Teams part person_links, of each link of the `person` whom the
@@ -40508,11 +40823,20 @@ def telegram_invite_read(handler, data):
 def new_invite_code(body):
     """POST /ui/people/codes, purpose invite (19.4): a one-time code for one person, for 7 days, in a deep link to the
     agent's own bot. When the person opens it and presses Start, the hub binds their Telegram ID to their record
-    (telegram_start). The hub keeps only its SHA-256, and a new invite of the same person replaces the open one."""
+    (telegram_start). The hub keeps only its SHA-256, and a new invite of the same person replaces the open one.
+
+    The Telegram account that presses Start becomes that person, with their access, and whoever holds the link can
+    give it to a stranger. So an invite from a hand that is not the owner's own (an AI session, a program) is only for
+    a person whose role is closed and to whom no outside identity is or ever was bound (outside_bind_allowed): else
+    409 invite_from_tool (the Door's ruling of 28 November 2026, 2; UI-API.md 1.395). A role with tools comes after
+    the bind, from the owner's own hand (role_from_tool)."""
     pid, agent = body["person"], body["agent"]
     p = q1("SELECT * FROM people WHERE id=?", (pid,))
     if not p:
         raise Refusal(404, code="no_such_person")
+    if not outside_bind_allowed(CALL.hand, "telegram_invite", person=p):
+        hand_refused(CALL.hand, "invite_from_tool", f"a Telegram invite for P-{pid}")
+        raise Refusal(409, code="invite_from_tool")
     if p["blocked"] is not None:
         raise Refusal(409, code="person_blocked")
     accounts = sorted(aid for aid, acc in chat_apps().items()
@@ -40520,6 +40844,9 @@ def new_invite_code(body):
     if not accounts:
         raise Refusal(409, code="agent_no_telegram_bot",
                       names={"agent": agent_display(agent) if agent in agents() else agent})
+    accounts = [aid for aid in accounts if chat_account_confirmed(aid)]     # UI-API.md 1.395
+    if not accounts:
+        raise Refusal(409, code="bot_not_confirmed")
     if q1("SELECT COUNT(*) n FROM person_handles WHERE person=?", (pid,))["n"] >= PERSON_HANDLES_MAX:
         raise Refusal(409, code="person_handles_most", names={"most": PERSON_HANDLES_MAX})
     if not any(telegram_link(aid, "TEST-CODE") for aid in accounts):     # the open invite stays until a link can be
@@ -40550,10 +40877,18 @@ def telegram_start(account, acc, m, code, t0):
     if invite is None:
         return chat_link_attempt(account, acc, m, code, t0)
     sender = m["sender"]
+    unconfirmed = not chat_account_confirmed(account, acc)
+    if unconfirmed:                         # UI-API.md 1.395, as chat_link_attempt: the invite ends
+        DB.execute("DELETE FROM link_codes WHERE id=?", (invite["id"],))
     DB.execute("DELETE FROM link_failures WHERE ts<=?", (t0 - 3600,))
     if DB.execute("SELECT COUNT(*) n FROM link_failures WHERE app='telegram' AND sender=?", (sender,)).fetchone()["n"] \
             >= LINK_TRIES:
         return "ignored"
+    if unconfirmed:                         # a try that counts, as chat_link_attempt's
+        DB.execute("INSERT INTO link_failures(app,sender,ts) VALUES('telegram',?,?)", (sender, t0))
+        known = None if owner_handle("telegram", sender) else person_at("telegram", sender, m["sender_alt"])
+        chat_reply(account, m["chat"], BOT_UNCONFIRMED_REPLY, t0, known["id"] if known else None)
+        return "stored"
     person = DB.execute("SELECT * FROM people WHERE id=?", (invite["person"],)).fetchone()
     taken = DB.execute("SELECT person FROM person_handles WHERE app='telegram' AND handle=?", (sender,)).fetchone()
     # the person whom a reply goes to, as chat_link_attempt's (owner API 1.232: person_remove takes their chat ids by
@@ -62238,7 +62573,20 @@ def team_plan_moved_close(need, why, reason):
         team_plan_close(need, reason)
 
 
-def team_press(need, choice, value, device, connection, stepped=None):
+def team_press_hand(effect, hand):
+    """None when a press of a team card's yes may make this effect with this hand (request_hand), else the 409 that
+    refuses it: a plan that removes an agent with its chat accounts takes the owner's own hand, as the removal of an
+    agent or of an account does (outside_bind_allowed, UI-API.md 1.395). The card stays for the owner's press. At the
+    press only, for each effect that it makes: the plan's own, and the plan that rule B moved (team_plan_rebase). The
+    steps after the press (team_plan_steps) can move the plan again with no hand, which holds while rule B moves only a
+    plan of profile changes, which removes no agent."""
+    if effect["after"].get("left") and not outside_bind_allowed(hand, "chat_account"):
+        hand_refused(hand, "chat_account_from_tool", "a team plan's removal of an agent with its chat accounts")
+        return (409, refusal_words.answer("chat_account_from_tool"))
+    return None
+
+
+def team_press(need, choice, value, device, connection, stepped=None, hand=None):
     """The owner's answer of a team card, under the answer's lock and before it is written (phone_submit): None for an
     answer that goes on as every answer does (No, or words that are not a yes option), a (status, answer) that refuses
     it, or {"name"} for a press of a yes option that passed the plan's second check. A client that shows no Details
@@ -62248,7 +62596,9 @@ def team_press(need, choice, value, device, connection, stepped=None):
     whose class decides: never a lookup of the address after the answer's wait.
     stepped: the indexes of a card with steps (owner API 1.404), whose step 1 is the yes with no name and No, and step
     2 the names: a yes is the whole press [0, k], and its name is the plan's k-th. No (choice 1) and words close the
-    card and change nothing; need_step_answer refused words that are an option's words before this."""
+    card and change nothing; need_step_answer refused words that are an option's words before this.
+    hand: the answer's own (request_hand): a plan that removes an agent with its chat accounts takes the owner's own
+    hand, as the removal of an agent or of an account does (outside_bind_allowed, UI-API.md 1.395)."""
     plan = team_card(need)
     if plan is None:
         return None
@@ -62278,13 +62628,13 @@ def team_press(need, choice, value, device, connection, stepped=None):
     except ToolError as e:
         reason = str(e)
     if reason is None:
-        return {"name": name}
+        return team_press_hand(effect, hand) or {"name": name}
     try:        # rule B: a profile that the owner changed in other lines takes the same change
         moved, why = team_plan_rebase(plan, need_options(need), name)
     except TeamPassing as e:
         return (409, {"error": TEAM_PRESS_LATER.format(why=e.owner)})
     if moved:
-        return {"name": name, "plan": moved}
+        return team_press_hand(why, hand) or {"name": name, "plan": moved}
     team_plan_moved_close(need, why, reason)
     return (409, {"error": TEAM_PRESS_CHANGED.format(by=shown_role(need["by"]))})
 
@@ -84780,10 +85130,15 @@ def remove_agent(agent, body):
         validate_team(new)
     except ValueError as e:
         raise Refusal(400, str(e)) from None
+    # UI-API.md 1.395: the removal takes the agent's own chat accounts with it, which deletes a bot's token and logs a
+    # WhatsApp number out, as a removal of the account does: the owner's own hand's (outside_bind_allowed)
+    left = [aid for aid in (team.get("chat_apps") or {}) if aid not in (new.get("chat_apps") or {})]
+    if left and not outside_bind_allowed(CALL.hand, "chat_account"):
+        hand_refused(CALL.hand, "chat_account_from_tool", f"a removal of {agent} with its chat accounts")
+        raise Refusal(409, code="chat_account_from_tool")
     data = (json.dumps(new, indent=2) + "\n").encode()
     commit = commit_kit_file("team.json", data, f"Owner deleted agent {agent}", more=removed_files(rev, agent) or None)
-    job = removed_after(new, agent, a, server, serviced, commit, t0,
-                        [aid for aid in (team.get("chat_apps") or {}) if aid not in (new.get("chat_apps") or {})],
+    job = removed_after(new, agent, a, server, serviced, commit, t0, left,
                         f"[hub] The owner deleted {agent}: it is no longer in the fleet. Its duties are retired; give "
                         f"their work to another agent if it is still needed.")
     return {"agent": agent, "server": server if serviced else None, "job": job, "revision": commit,
@@ -91408,7 +91763,11 @@ def records_file(source, folder):
     whole records either way, and a hub that takes the copy puts them in WAL mode again at its start. Three numbers of
     its first 100 bytes, the change counter, its copy and the schema cookie, are those of a new file, and no restore
     reads them. Never inside a write of DB: SQLite's backup answers "busy" to a source in a write, and Python asks
-    again for ever."""
+    again for ever.
+
+    The copy carries no QR of a WhatsApp link that waits (chat_link.qr): it binds the phone that scans it to the fleet's
+    number, so only the owner's own hand reads it (UI-API.md 1.395), and a copy goes to a folder and to a tool's
+    take_backup. secure_delete writes its text over in the copy's pages."""
     if source is DB and DB.in_transaction:
         raise RuntimeError("records_file runs outside a transaction")
     path = os.path.join(folder, COPY_RECORDS)
@@ -91421,6 +91780,12 @@ def records_file(source, folder):
         if f.read(20)[18:20] == b"\x02\x02":
             f.seek(18)
             f.write(b"\x01\x01")
+    # the QR, in the file of rollback mode now: no WAL file beside it, and nothing written where no QR waits
+    with contextlib.closing(sqlite3.connect(path)) as target:
+        for pragma in ("journal_mode=OFF", "synchronous=OFF", "secure_delete=ON"):
+            target.execute(f"PRAGMA {pragma}")
+        target.execute("UPDATE chat_link SET qr=NULL WHERE qr IS NOT NULL")
+        target.commit()
     return path
 
 
@@ -98216,7 +98581,7 @@ def phone_submit(data, client, need_id=None, address=None, connection=None, sess
                 phone = connection is not None or owner_device_class(device) not in TEAM_PRESS_CLIENTS
                 return (409, {"error": TEAM_PRESS_WHERE if phone else TEAM_PRESS_WORDS})
         # owner API 1.214: a team card's yes counts as a press on the Mac or a PC, after its plan's second check
-        pressed = team_press(need, choice, value, device, connection, stepped) if need is not None else None
+        pressed = team_press(need, choice, value, device, connection, stepped, hand) if need is not None else None
         if isinstance(pressed, tuple):
             return pressed
         previous = None
@@ -102255,7 +102620,11 @@ class Handler(BaseHTTPRequestHandler):
         return self.ui_command(route, read, save, unlocked=True)
 
     def owner_hand(self):
-        """request_hand of this owner request: its client's label, its address and its session."""
+        """request_hand of this owner request: its client's label, its address and its session. Also the hand of a
+        route's read step that refuses a bind from a hand which is not the owner's own (outside_bind_allowed, UI-API.md
+        1.395) before any command is kept: the hand that ui_command gives command_run. ui_allowed and the check of the
+        session's form came first, and the device of the address comes from the same lookup as ui_allowed's
+        (owner_device_at), made again here."""
         session = (self.headers.get("X-Fleet-Session") or "").strip() or None
         return request_hand(self.headers.get("X-Fleet-Client", "").strip(), owner_device_at(self.client_address[0]),
                             None, None, session)
@@ -104713,9 +105082,17 @@ class Handler(BaseHTTPRequestHandler):
         return self.ui_command("chat-apps/pause", read, act)
 
     def ui_chat_link(self, aid, action):
-        """POST /ui/chat-apps/<id>/link and /unlink: one link or unlink item for the bridge (WhatsApp only)."""
+        """POST /ui/chat-apps/<id>/link and /unlink: one link or unlink item for the bridge (WhatsApp only). A link's
+        QR binds the phone that scans it to the fleet's number, and an unlink takes the number's link away, so only the
+        owner's own hand asks for either (outside_bind_allowed; the Door's ruling of 28 November 2026, UI-API.md 1.395):
+        an AI session or a program gets 409 whatsapp_from_tool."""
         def read(data):
             self.only(data, ())
+            hand = self.owner_hand()
+            if not outside_bind_allowed(hand, "whatsapp_link"):
+                hand_refused(hand, "whatsapp_from_tool", f"a WhatsApp {action} of {shown_account(aid)}",
+                             self.client_address[0])
+                raise Refusal(409, code="whatsapp_from_tool")
             return {"account": aid, "action": action}
 
         def act(body):
@@ -104733,9 +105110,35 @@ class Handler(BaseHTTPRequestHandler):
         return self.ui_command(f"chat-apps/{aid}/{action}", read, act)
 
     def ui_chat_link_state(self, aid, query):
-        """GET /ui/chat-apps/<id>/link: the link state and the current QR text. The QR text is only here."""
+        """GET /ui/chat-apps/<id>/link: the link state and the current QR text. The QR text is only here.
+
+        The QR binds the phone that scans it to the fleet's WhatsApp number, the power of an owner code, so only the
+        owner's own hand reads it (outside_bind_allowed; the Door's ruling of 28 November 2026, UI-API.md 1.395): a
+        request whose label or session is an AI session's or a program's gets 409 whatsapp_from_tool, and so does one
+        with no label, the owner tools' reads (OWNER_TOOL_AGENTS) and a program's alike. The release order: the Mac
+        app of before this release reads the QR with no label at all, so a read with no label is still served to the
+        old app's own User-Agent (QR_OLD_APP), below the newest build of the app that read it with its label
+        (qr_label_build): the gap closes by itself once the updated app has opened the WhatsApp page, for honest
+        programs only (a program that sends an old build's User-Agent still reads it)."""
         if not self.ui_allowed():
             return
+        label = self.headers.get("X-Fleet-Client", "").strip()
+        session = self.request_session()
+        if session is False:
+            return
+        agent_words = self.headers.get("User-Agent", "")
+        older = QR_OLD_APP.match(agent_words)
+        if label or session:
+            hand = request_hand(label, self.ui_device, None, None, session)
+            if owner_force(hand) and older:         # this build of the app sends its label: no later one goes without
+                qr_label_build_seen(int(older.group(1)))
+        else:
+            hand = None if older and int(older.group(1)) < qr_label_build() else \
+                "tool" if agent_words.startswith(OWNER_TOOL_AGENTS) else "other"
+        if hand is not None and not outside_bind_allowed(hand, "whatsapp_link"):
+            hand_refused(hand, "whatsapp_from_tool", f"a read of the WhatsApp QR of {shown_account(aid)}",
+                         self.client_address[0])
+            return self.json(409, refusal_words.answer("whatsapp_from_tool"))
         generation = kv_get("db_id")
         if query.get("db") != generation:
             return self.json(409, refusal_words.answer("hub_changed"))
@@ -104755,7 +105158,14 @@ class Handler(BaseHTTPRequestHandler):
         delete: true. The hub
         writes <chat-apps>/<id>.json (mode 600, a temp file and a rename) and registers the token's fingerprint, so that
         guard refuses it in every text. The token is never logged, returned or kept: the command receipt keeps only the
-        SHA-256 of the body, for the replay check."""
+        SHA-256 of the body, for the replay check.
+
+        The token is the bot that the account's people and the owner write to, so a save that replaces a token, a
+        delete, and a save for an account that held a token or took a message are the owner's own hand's
+        (outside_bind_allowed; the Door's ruling of 28 November 2026, UI-API.md 1.395): an AI session or a program gets
+        409 token_from_tool.
+        A tool's first save of a new account's token (chat_token_first) stays open, for the owner tools' guide, and
+        both its command (hand, ui_controls) and its log line keep the hand."""
         made = {}
 
         def read(data):
@@ -104785,7 +105195,31 @@ class Handler(BaseHTTPRequestHandler):
             folder = CFG["chat_apps_dir"]
             path = os.path.join(folder, aid + ".json")
             replaced = os.path.exists(path)
+            # The Door's ruling of 28 November 2026 (UI-API.md 1.395): a tool's save is the account's first bind only
+            # (chat_token_first); a replace and a delete are the owner's own
+            owner = owner_force(CALL.hand)
+            held = None if body.get("delete") else chat_token_now(aid)[1]
+            same = held is not None and hmac.compare_digest(held.encode(), made["token"].encode())
+            if same and not owner:
+                # the same token again, as a session sends it after an outcome that it did not learn (save_bot_token's
+                # words): no change, and nothing is written; the owner's own Save of it confirms it (below)
+                return {"id": aid, "set": True, "replaced": False, "confirmed": chat_account_confirmed(aid, acc)}
+            if not outside_bind_allowed(CALL.hand, "bot_token", account=aid,
+                                        first=not body.get("delete") and not replaced):
+                hand_refused(CALL.hand, "token_from_tool", f"a {CHAT_APP_NAMES[acc['app']]} token of {aid}",
+                             self.client_address[0])
+                raise Refusal(409, code="token_from_tool")
+            marked = owner and self.headers.get(TOKEN_FROM_CARD, "").strip() == "1"
+            if marked and not body.get("delete") and read_row("SELECT 1 FROM kv WHERE k=?",
+                                                              (chat_token_seen_key(made["token"]),)):
+                # the Door's ruling of 28 November 2026: the token of an unconfirmed save was seen by whoever saved it,
+                # and a session that a page's words steer can tell the owner to paste it from a file, so its paste is no
+                # proof: the owner resets it and pastes the new one. Nothing is written.
+                raise Refusal(409, code="token_seen")
             if body.get("delete"):
+                kv_set(CHAT_TOKEN_CONFIRMED + aid, None)
+                # UI-API.md 1.395: the bridge's last report names the bot that goes, and a code's link would go to it
+                q("DELETE FROM chat_status WHERE account=?", (aid,))
                 if replaced:
                     os.remove(path)
                 log("owner", f"removed the {CHAT_APP_NAMES[acc['app']]} token of {aid}" if replaced else
@@ -104793,6 +105227,7 @@ class Handler(BaseHTTPRequestHandler):
                 return {"id": aid, "set": False, "replaced": replaced}
             import tempfile
             token = made["token"]
+            before = chat_token_now(aid)[1]
             label = fingerprint_label(f"chat-app:{aid}", "token")
             salt = fingerprint_salt(label)
             register_fingerprints(f"chat-app:{aid}", [{"kind": "token", "len": len(token),
@@ -104810,9 +105245,27 @@ class Handler(BaseHTTPRequestHandler):
                 with contextlib.suppress(OSError):
                     os.remove(tmp)
                 raise
+            # UI-API.md 1.395: only the owner's own Save on the bot's token page confirms a token (its mark,
+            # TOKEN_FROM_CARD); a save of any other hand, and one of the app's label with no mark (an app of before this
+            # version, whose relay of a tool's save sends the app's label too), saves it and confirms nothing
+            confirms = marked
+            if confirms:
+                kv_set(CHAT_TOKEN_CONFIRMED + aid, chat_token_mark(aid, token))
+            elif not (before is not None and hmac.compare_digest(before.encode(), token.encode()) and
+                      chat_account_confirmed(aid, acc)):
+                # a save that confirms nothing: the mark goes, but for the same token that was confirmed already (an
+                # app of before this version saves it again), and the token is one that its saver saw
+                kv_set(CHAT_TOKEN_CONFIRMED + aid, None)
+                kv_set(chat_token_seen_key(token), repr(now()))
+            if before is None or not hmac.compare_digest(before.encode(), token.encode()):
+                # UI-API.md 1.395: the bridge's last report names the bot of the token before, and a code made before
+                # its next report would name that bot
+                q("DELETE FROM chat_status WHERE account=?", (aid,))
             log("owner", f"saved the {CHAT_APP_NAMES[acc['app']]} token of {aid}" +
-                (" in place of the earlier one" if replaced else ""))
-            return {"id": aid, "set": True, "replaced": replaced}
+                (" in place of the earlier one" if replaced else "") +
+                ("" if owner else f", its first, from a hand that is not the owner's ({request_via(CALL.hand)})") +
+                ("" if confirms else ", unconfirmed"))
+            return {"id": aid, "set": True, "replaced": replaced, "confirmed": chat_account_confirmed(aid, acc)}
         return self.ui_command(f"chat-apps/{aid}/token", read, act)
 
     def ui_github_app(self):
@@ -104940,11 +105393,13 @@ class Handler(BaseHTTPRequestHandler):
         keeps no code; a repeat gives code null.
 
         Whoever sends an owner code first becomes an owner handle, with the owner's own chat. So only the owner's own
-        hand makes one (owner_force): of the hands that reach this route, that is the Founderizer app on the owner's
-        computer (Mac or PC), as no enrolled device (device_may) and no chat message reaches it. An AI session (a
-        session's header, or the owner tools' person_code), a program and no hand get 409 owner_code_from_tool, with a
-        REFUSED row of the hub's in the log (counted, as refuse_counted counts), and no code is made or kept (the Door's finding of 27 November 2026: a session that a page's
-        words steer could give the owner's chat to a stranger). An invite of a person stays as it is, for each hand.
+        hand makes one (outside_bind_allowed, kind owner_code): of the hands that reach this route, that is the
+        Founderizer app on the owner's computer (Mac or PC), as no enrolled device (device_may) and no chat message
+        reaches it. An AI session (a session's header, or the owner tools' person_code), a program, the release job's
+        label and no hand get 409 owner_code_from_tool, with a REFUSED row of the hub's in the log (counted:
+        hand_refused), and no code is made or kept (the Door's finding of 27 November 2026: a session that a page's
+        words steer could give the owner's chat to a stranger). A person's invite takes the gate of its kind
+        (telegram_invite_read: outside_bind_allowed, kind telegram_invite, UI-API.md 1.395).
 
         The hole that stays open: the hand is the client's own label (SECURITY.md), so this stops an AI session that
         goes through the owner tools and an honest program. A program that sends the app's label with no session
@@ -104961,20 +105416,11 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("purpose must be owner or invite")
             if data.get("app") not in CHAT_APP_NAMES:
                 raise ValueError("app must be discord, telegram or whatsapp")
-            if not owner_force(hand):
-                # a REFUSED row of the hub's, which the board's count of refusals takes, counted as refuse_counted
-                # counts: the first try of an address, then each tenth up to the hundredth, then each hundredth, so
+            if not outside_bind_allowed(hand, "owner_code"):
+                # a REFUSED row of the hub's, which the board's count of refusals takes, counted (hand_refused), so
                 # that a tool that tries again and again does not fill the log
-                where = self.client_address[0]
-                with REFUSED_LOCK:
-                    count = OWNER_REFUSALS[("owner_code_from_tool", where)] = \
-                        OWNER_REFUSALS.get(("owner_code_from_tool", where), 0) + 1
-                if count == 1:
-                    log("hub", f"REFUSED an owner link code for {data['app']} from {where}, a hand that is not the "
-                               f"owner's ({request_via(hand) or hand or 'none'}): owner_code_from_tool")
-                elif count % 100 == 0 or (count < 100 and count % 10 == 0):
-                    log("hub", f"REFUSED {count} owner link codes from {where} since this hub started: "
-                               f"owner_code_from_tool")
+                hand_refused(hand, "owner_code_from_tool", f"an owner link code for {data['app']}",
+                             self.client_address[0])
                 raise Refusal(409, code="owner_code_from_tool")
             return {"purpose": "owner", "app": data["app"]}
 
@@ -104983,14 +105429,29 @@ class Handler(BaseHTTPRequestHandler):
         return self.ui_command("people/codes", read, act, keep=hide_code)
 
     def ui_person(self):
-        """POST /ui/people: the owner adds a person, changes one, or removes one. The owner's two routes, this one and
-        POST /ui/roles (a role's set of access, Founderizer for Teams), are the only writers of the people tables: no
-        agent, no tool and no message of a person reaches them, so nothing a person says can widen their own access.
+        """POST /ui/people: the owner adds a person, changes one, or removes one. The writers of the people tables are
+        the owner's routes, this one, POST /ui/people/<id>/handles and POST /ui/roles (a role's set of access too,
+        Founderizer for Teams), and two proofs of the identity itself: a Telegram invite's Start (telegram_start), which
+        adds its sender's handle, and a member device's own Leave (teams_person_links), which takes its Founderizer row
+        away. No agent reaches them, and nothing that a person writes widens their own access. The owner tools (an AI
+        session on the owner's computer) reach the owner's routes, so a bind of an outside identity there takes the
+        owner's own hand (below).
 
         Founderizer for Teams, design 3 (3.3, 3.7): a person who gets a role (a new person, a change of `role`) gets
         the role's set whole, when it has one, before the other fields of the write (`agents`, `scopes`) are written
         on top as by hand; `role_access: true` gives a person who is there their role's set again. With no part
-        (role_sets), each of these writes what it wrote before, and role_access is design 1's refusal."""
+        (role_sets), each of these writes what it wrote before, and role_access is design 1's refusal.
+
+        Binds (the Door's ruling of 28 November 2026, UI-API.md 1.395): a new person's chat handles bind strangers'
+        accounts to a person of the fleet, so only the owner's own hand gives them (outside_bind_allowed; a
+        Founderizer row binds nothing until the owner's invite, so it stays open); an AI session or a program gets 409
+        handle_from_tool. A change of role that takes a person from a closed role to one with tools (role_closed), for
+        a person whom a bind or an open invite holds (person_bound), is the owner's too (409 role_from_tool): else a
+        tool's invite of a customer, and a role with tools after it, would give a stranger staff access. So is the
+        unblock of a blocked person (409 unblock_from_tool). A removal and a block stay open to each hand, and the
+        command keeps the hand (ui_controls). The limit: the hand is the client's own
+        label, so a session that reads the owner key file of this Mac and sends the app's label passes these
+        checks (outside_bind_allowed says more)."""
         def read(data):
             self.only(data, ("id", "name", "role", "agents", "note", "daily", "blocked", "delete", "handles", "scopes",
                              "role_access"))
@@ -105029,6 +105490,11 @@ class Handler(BaseHTTPRequestHandler):
                 if not new:
                     raise ValueError("a handle of a person who is already there goes to POST /ui/people/<id>/handles")
                 body["handles"] = person_handle_list(data["handles"])
+                hand = self.owner_hand()
+                if any(h["app"] != BUILT_IN_APP for h in body["handles"]) and \
+                        not outside_bind_allowed(hand, "handle"):
+                    hand_refused(hand, "handle_from_tool", "a new person's chat handles", self.client_address[0])
+                    raise Refusal(409, code="handle_from_tool")
             if "scopes" in data:        # person access plan, sections 2 and 6
                 if new:
                     raise ValueError("a person's access with an agent is set once they are there: send scopes with "
@@ -105066,6 +105532,14 @@ class Handler(BaseHTTPRequestHandler):
             p = q1("SELECT * FROM people WHERE id=?", (body["id"],))
             if not p:
                 raise Refusal(404, code="no_such_person")
+            if "role" in body and not outside_bind_allowed(CALL.hand, "role_tools", person=p,
+                                                          after=dict(p, role=body["role"])):
+                hand_refused(CALL.hand, "role_from_tool", f"a role with tools for P-{p['id']}", self.client_address[0])
+                raise Refusal(409, code="role_from_tool")
+            if body.get("blocked") is False and p["blocked"] is not None and \
+                    not outside_bind_allowed(CALL.hand, "unblock"):
+                hand_refused(CALL.hand, "unblock_from_tool", f"an unblock of P-{p['id']}", self.client_address[0])
+                raise Refusal(409, code="unblock_from_tool")
             changed = sorted(set(body) - {"id"})
             done = ([], [], [])
             with transaction():
@@ -105115,6 +105589,12 @@ class Handler(BaseHTTPRequestHandler):
                 if data["delete"] is not True:
                     raise ValueError("delete must be true")
                 body["delete"] = True
+            # UI-API.md 1.395: a handle binds a stranger's account to the person, so only the owner's own hand adds
+            # one (a Founderizer row binds nothing until the owner's invite); a removal stays open to each hand
+            hand = self.owner_hand()
+            if not body.get("delete") and body["app"] != BUILT_IN_APP and not outside_bind_allowed(hand, "handle"):
+                hand_refused(hand, "handle_from_tool", f"a chat handle for P-{pid}", self.client_address[0])
+                raise Refusal(409, code="handle_from_tool")
             return dict(body, person=pid)
 
         def act(body):
@@ -105256,26 +105736,42 @@ class Handler(BaseHTTPRequestHandler):
             changed = sorted([k for k in ("prompt", "tools", "daily") if not old or
                               role[k] != (bool(old[k]) if k == "tools" else old[k])] + (["name"] if new != name else []))
             wrote = {"changed": False, "people": []}
-            with transaction():
-                if not old:
-                    DB.execute("INSERT INTO roles(name,prompt,tools,daily,created,updated) VALUES(?,?,?,?,?,?)",
-                               (name, role["prompt"], int(role["tools"]), role["daily"], t0, t0))
-                elif changed:
-                    DB.execute("UPDATE roles SET name=?, prompt=?, tools=?, daily=?, updated=? WHERE name=?",
-                               (new, role["prompt"], int(role["tools"]), role["daily"], t0, name))
-                if new != name:             # a rename keeps the people who hold the role, and its set of access
-                    DB.execute("UPDATE people SET role=? WHERE role=?", (new, name))
-                    DB.execute("UPDATE role_sets SET role=? WHERE role=?", (new, name))
-                    DB.execute("UPDATE invite_codes SET role=? WHERE role=? AND kind='role'", (new, name))  # join codes
-                if old and "tools" in changed and contacts_v2():
-                    conversation_sessions_end(t0, "their role's tools changed", role=new)     # lane L2
-                if sets is not None:        # the set under the role's name of now, into its people's records
-                    wrote = sets.set_write(new, access, t0)
-                    if wrote["changed"]:
-                        changed = sorted(changed + ["access"])
-                log_row("owner", f"added the role {name}" if not old else
-                        f"changed the role {name}{' to ' + new if new != name else ''}: "
-                        f"{', '.join(changed) or 'nothing'}")
+            # The Door's ruling of 28 November 2026 (UI-API.md 1.395): a change that takes a person whom a bind or an
+            # open invite holds from a closed role to one with tools is the owner's own hand's. The writes below say
+            # what each person reads after them, so they run, and a widening rolls them back (RoleWidens).
+            held = [(p, role_closed(p)) for p in read_rows("SELECT * FROM people")]     # each read before the write
+            try:
+                with transaction():
+                    if not old:
+                        DB.execute("INSERT INTO roles(name,prompt,tools,daily,created,updated) VALUES(?,?,?,?,?,?)",
+                                   (name, role["prompt"], int(role["tools"]), role["daily"], t0, t0))
+                    elif changed:
+                        DB.execute("UPDATE roles SET name=?, prompt=?, tools=?, daily=?, updated=? WHERE name=?",
+                                   (new, role["prompt"], int(role["tools"]), role["daily"], t0, name))
+                    if new != name:             # a rename keeps the people who hold the role, and its set of access
+                        DB.execute("UPDATE people SET role=? WHERE role=?", (new, name))
+                        DB.execute("UPDATE role_sets SET role=? WHERE role=?", (new, name))
+                        DB.execute("UPDATE invite_codes SET role=? WHERE role=? AND kind='role'",
+                                   (new, name))     # join codes
+                    # UI-API.md 1.395: no person whom a bind or an open invite holds gets a role that is not closed here
+                    # (a rename to deputy too), but by the owner's own hand (role_from_tool)
+                    if not all(outside_bind_allowed(CALL.hand, "role_tools", person=p, closed=was,
+                                                    after=read_row("SELECT * FROM people WHERE id=?", (p["id"],)))
+                               for p, was in held):
+                        raise RoleWidens()
+                    if old and "tools" in changed and contacts_v2():
+                        conversation_sessions_end(t0, "their role's tools changed", role=new)     # lane L2
+                    if sets is not None:        # the set under the role's name of now, into its people's records
+                        wrote = sets.set_write(new, access, t0)
+                        if wrote["changed"]:
+                            changed = sorted(changed + ["access"])
+                    log_row("owner", f"added the role {name}" if not old else
+                            f"changed the role {name}{' to ' + new if new != name else ''}: "
+                            f"{', '.join(changed) or 'nothing'}")
+            except RoleWidens:
+                hand_refused(CALL.hand, "role_from_tool", f"a change of the role {name} that gives tools to a person "
+                                                          f"whom a bind or an invite holds", self.client_address[0])
+                raise Refusal(409, code="role_from_tool") from None
             for done in wrote["people"]:        # after the commit, as POST /ui/people does for each changed person
                 person_scope_done(*done)
             # as POST /ui/people answers: the role, and what a change changed; and with access, how many people it
@@ -109864,6 +110360,7 @@ def main():
     # hubsetup.py's claim writes it (owner_key_dir): a hub that holds none there keeps the address rule
     CFG["owner_key_dir"] = os.path.dirname(os.path.abspath(db_path))
     ensure_bridge_key()
+    chat_tokens_before_confirmed()      # UI-API.md 1.395: the tokens of before count as confirmed, once
     settle_stopped_calls(restored)
     settle_pings()
     settle_kit_push()           # before the release asks the machines, so they follow the commit that undoes it

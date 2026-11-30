@@ -58,6 +58,36 @@ OLD = {
                             "them, the one that the owner chose. Send other words to the agent as a message; the card "
                             "stays open for the owner.",
     "steps_newest_app": "This card has more questions: answer it in the newest Founderizer.",
+    # a bind of an outside identity from a hand that is not the owner's own (UI-API.md 1.395)
+    "handle_from_tool": "A person's chat handle is given only in Founderizer on the owner's computer (People: Add on "
+                        "a sender that wrote and was not answered), never by an AI session or a program.",
+    "invite_from_tool": "An AI session or a program makes a Telegram invite only for a person who has a closed role "
+                        "and never had a chat handle. The owner gives a wider role later, on the person's page in "
+                        "Founderizer on the owner's computer.",
+    "role_from_tool": "A role with the agent's tools goes to a person who has, or had, a chat handle or an open "
+                      "invite only in Founderizer on the owner's computer (the person's page, or the role's page), "
+                      "never by an AI session or a program.",
+    "unblock_from_tool": "A blocked person is unblocked only in Founderizer on the owner's computer (the person's "
+                         "page), never by an AI session or a program.",
+    "bot_not_confirmed": "No bot here takes this code or invite yet: its token came from a save that was not the "
+                         "owner's own Save in the updated app. The bot works for its agent, and nothing is broken. The "
+                         "owner resets the token in their own account (Discord: Developer Portal, the app, Bot, Reset "
+                         "Token; Telegram: @BotFather, /revoke for the bot, then its new token), then updates "
+                         "Founderizer, opens the bot's card in it, presses Change token, pastes the new token and "
+                         "presses Save. The old token stops working.",
+    "token_seen": "This token was saved once without the Save of the updated Founderizer, so a paste of it proves "
+                  "nothing. Reset it and paste the new token here, then press Save. Discord: Developer Portal, the "
+                  "app, Bot, Reset Token. Telegram: @BotFather, /revoke for the bot, then its new token. The old "
+                  "token stops working.",
+    "chat_account_from_tool": "A chat account is removed, or moved to another chat app, only in Founderizer on the "
+                              "owner's computer (Remove bot or Remove number on its card), never by an AI session or "
+                              "a program.",
+    "token_from_tool": "An AI session or a program saves only the first token of a new bot. This bot's token is "
+                       "replaced or removed only in Founderizer on the owner's computer (Change token or Remove bot "
+                       "on the bot's card).",
+    "whatsapp_from_tool": "A WhatsApp number is linked or unlinked, and its QR read, only in Founderizer on the "
+                          "owner's computer (the WhatsApp card of the agent's People page), never by an AI session "
+                          "or a program.",
     "request_unknown": "owner request does not exist",
     "request_unknown_ended": "owner request does not exist: a request whose task ended is gone with it",
     "not_owner_device": '{address} is not an owner device. See "owner_devices" in team.json.',
@@ -217,7 +247,8 @@ SITES = {
     'need_give_press': {'request_answered': 1},  # the lane "Give on a card": a Give whose agent left the fleet
     'need_step_answer': {'steps_newest_app': 1},  # an older app's press on a card with steps (UI-API.md 1.404)
     'need_teams': {'teams_off': 1, 'teams_part_missing': 1},     # a Teams part (teams-design-1, 3.8)
-    'new_invite_code': {'agent_no_telegram_bot': 1, 'bot_name_unknown': 1, 'no_such_person': 1, 'person_blocked': 1,
+    'new_invite_code': {'agent_no_telegram_bot': 1, 'bot_name_unknown': 1, 'bot_not_confirmed': 1,
+                        'invite_from_tool': 1, 'no_such_person': 1, 'person_blocked': 1,
                         'person_handles_most': 1},     # a person's Telegram invite
     'older_read': {'hub_changed': 1},              # GET /ui/tasks/older (owner API 1.254)
     'owner_catalog': {'knowledge_unread': 1},
@@ -236,7 +267,7 @@ SITES = {
     'prepare_server_agent': {'no_such_agent': 1, 'no_such_server': 1, 'server_no_service': 1, 'server_silent': 1},
     'profile_unknown_file': {'knowledge_unread': 1},
     'refresh_page': {'knowledge_unread': 1},
-    'remove_agent': {'no_such_agent': 1, 'team_changed': 1},
+    'remove_agent': {'chat_account_from_tool': 1, 'no_such_agent': 1, 'team_changed': 1},
     'remove_server': {'no_such_server': 1, 'team_changed': 1},
     'removed_files': {'profile_unread': 1, 'revision_unreadable': 1},     # a removal waits for its files' read
     'rename_agent': {'agent_open_signin': 1, 'no_such_agent': 1, 'profile_unread': 2, 'revision_unreadable': 2,
@@ -278,8 +309,12 @@ SITES = {
     'ui_backup': {'hub_changed': 1},
     'ui_capacity': {'hub_changed': 1},
     'ui_chat_apps': {'hub_changed': 1},
-    'ui_chat_link_state': {'hub_changed': 1},
-    'ui_chat_token': {'token_bot_account': 1},
+    'ui_chat_link_state': {'hub_changed': 1, 'whatsapp_from_tool': 1},
+    'ui_chat_token': {'token_bot_account': 1, 'token_from_tool': 1, 'token_seen': 1},
+    # a bind of an outside identity from a hand that is not the owner's own (UI-API.md 1.395)
+    'save_chat_app': {'chat_account_from_tool': 1}, 'ui_chat_link': {'whatsapp_from_tool': 1},
+    'new_link_code': {'bot_not_confirmed': 1}, 'team_press_hand': {'chat_account_from_tool': 1},
+    'ui_role': {'role_from_tool': 1},
     'ui_checks': {'hub_changed': 1},
     'ui_connect': {'hub_changed': 1},
     'ui_conversation': {'hub_changed': 1},
@@ -307,9 +342,9 @@ SITES = {
     'ui_owner_devices': {'hub_changed': 1},
     'ui_owner_enroll': {'not_owner_device': 1},
     'ui_people': {'hub_changed': 1},
-    'ui_person': {'no_such_person': 1},
+    'ui_person': {'handle_from_tool': 1, 'no_such_person': 1, 'role_from_tool': 1, 'unblock_from_tool': 1},
     'ui_people_code': {'owner_code_from_tool': 1},      # an owner link code from a hand that is not the owner's
-    'ui_person_handles': {'no_such_person': 1, 'person_handles_most': 1},
+    'ui_person_handles': {'handle_from_tool': 1, 'no_such_person': 1, 'person_handles_most': 1},
     'ui_profile_save': {'no_such_agent': 1},
     'ui_profiles': {'hub_changed': 1, 'profile_unread': 1, 'revision_unreadable': 1},
     'ui_releases': {'hub_changed': 1},
@@ -574,7 +609,7 @@ class Places(unittest.TestCase):
                 for function, codes in sorted(SITES.items()) for code, count in sorted(codes.items())
                 if found.get(function, {}).get(code, 0) < count]
         self.assertEqual(lost, [])
-        self.assertEqual(sum(sum(codes.values()) for codes in SITES.values()), 230)
+        self.assertEqual(sum(sum(codes.values()) for codes in SITES.values()), 245)
 
     def test_the_english_of_a_sentence_of_the_table_is_written_nowhere_else_in_hub_py(self):
         """One code for each sentence: a place that writes the sentence by hand again has no code. A new place of one

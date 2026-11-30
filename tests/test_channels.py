@@ -2344,6 +2344,7 @@ class RealHub(test_ui_api.OwnerAPI):
         self.gw, self.rest = Gateway(), Rest()
         with open(os.path.join(self.folder, "discord-studio.json"), "w") as f:
             json.dump({"token": TOKEN}, f)
+        fleet_hub.chat_tokens_before_confirmed()    # as the hub's start does for a token that was there (UI-API 1.395)
         open(os.path.join(self.folder, "whatsapp-main.db"), "w").close()
         ctl = os.path.join(root, "stub")
         env = patch.dict(os.environ, make_wa_link(ctl, os.path.join(self.folder, "journal")))

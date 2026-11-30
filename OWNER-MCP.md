@@ -146,7 +146,8 @@ founderizer-cli write <tool> ['<json object>']
 kind is `swift`, a read that the program's own code wrote: `fleet_overview`, `fleet_read`,
 `search_history` and `see_costs`. A tool that the table builds and that a table marked as a read by
 mistake is sent by neither verb. `call` leaves out one page of `fleet_read`, `chat_link`, whose QR
-links a WhatsApp account to the fleet: the owner reads that QR in the app, and `call` says so.
+links a WhatsApp account to the fleet: the owner reads that QR in the app, and `call` says so. The hub
+refuses that page to the MCP form too (409 `whatsapp_from_tool`, UI-API.md 1.395).
 Since 14 November 2026 `call` also takes the setup tools `setup_state` and `setup_show` by
 name (below, "The link to the running app"), and the read `setup_diagnosis` on the same link.
 `write` takes each other tool that the
@@ -1682,15 +1683,15 @@ People who write to agents, and chat apps.
 
 | Tool | Route | What it does |
 | --- | --- | --- |
-| `save_person` / `person_handle` | `/ui/people`, `/ui/people/<id>/handles` | The people who may write to an agent, and their chat handles. `scopes` gives a person All of an agent, or only some of its repositories and secrets (the person access plan). `role_access` true gives a person their role's set again (Founderizer for Teams; a fleet with no Teams answers `teams_off`). |
-| `save_role` | `/ui/roles` | The roles those people hold: a name, a prompt in the owner's words, tools on or off, a daily limit for a closed role. A held role is not deleted. `access` is the role's set of access (Founderizer for Teams), in the shape of `scopes`, which the hub writes into each person of the role who is as the role gave it; `null` takes the set away. A fleet with no Teams answers `teams_off`. |
-| `person_code` / `remove_owner_handle` | `/ui/people/codes`, `/ui/people/handles` | Make a person's Telegram invite; remove one of the owner's handles. The code that links the owner's own chat account comes only from the Founderizer app on the owner's computer: the tool gets 409 `owner_code_from_tool` for it (UI-API.md 1.400). |
+| `save_person` / `person_handle` | `/ui/people`, `/ui/people/<id>/handles` | The people who may write to an agent, and their chat handles. `scopes` gives a person All of an agent, or only some of its repositories and secrets (the person access plan). `role_access` true gives a person their role's set again (Founderizer for Teams; a fleet with no Teams answers `teams_off`). A chat handle binds a stranger's account to the person, so the tools get 409 `handle_from_tool` for a new person's `handles` and for an add (a Founderizer row stays open), 409 `role_from_tool` for a role that is not closed (a deputy's or a manager's too) for a person who has or had a handle or an open invite, and 409 `unblock_from_tool` for an unblock (UI-API.md 1.395); the owner does these in the app. A removal and a block work. |
+| `save_role` | `/ui/roles` | The roles those people hold: a name, a prompt in the owner's words, tools on or off, a daily limit for a closed role. A held role is not deleted. `access` is the role's set of access (Founderizer for Teams), in the shape of `scopes`, which the hub writes into each person of the role who is as the role gave it; `null` takes the set away. A fleet with no Teams answers `teams_off`. A change of `tools` that takes a person who has or had a handle or an open invite from a closed role to one with tools gets 409 `role_from_tool` (UI-API.md 1.395). |
+| `person_code` / `remove_owner_handle` | `/ui/people/codes`, `/ui/people/handles` | Make a person's Telegram invite; remove one of the owner's handles. The tools' invite is only for a person whose role is closed and who never had a chat handle: else 409 `invite_from_tool` (UI-API.md 1.395). The code that links the owner's own chat account comes only from the Founderizer app on the owner's computer: the tool gets 409 `owner_code_from_tool` for it (UI-API.md 1.400). |
 | `control_conversation` | `/ui/conversations/<id>` | Pause one conversation with a person, or let it run again. |
-| `save_chat_account` | `/ui/team/chat-apps` | One chat app account. The account, never its bot token. |
+| `save_chat_account` | `/ui/team/chat-apps` | One chat app account. The account, never its bot token. A removal, or another app under the same id, gets 409 `chat_account_from_tool`: the owner presses Remove bot or Remove number on the card (UI-API.md 1.395). |
 | `pause_chat_apps` | `/ui/chat-apps/pause` | Pause all: every inbound message and every outbound item at once. |
-| `link_chat_app` | `/ui/chat-apps/<id>/link`, `/unlink` | Link or unlink a WhatsApp account. The QR is a read. |
+| `link_chat_app` | `/ui/chat-apps/<id>/link`, `/unlink` | Link or unlink a WhatsApp account. The QR is a read. Both, and the read (`fleet_read` page `chat_link`), get 409 `whatsapp_from_tool`: only the owner links a number, in the app (UI-API.md 1.395). |
 | `send_again` | `/ui/outbound/<id>/again` | Send one chat message again, for an unknown or failed one. |
-| `save_bot_token` | the link to the running app | The program's own: a Discord or Telegram bot's token to the hub, from a file, a pipe or the clipboard of this Mac, or its delete. Never the token in a field. |
+| `save_bot_token` | the link to the running app | The program's own: a Discord or Telegram bot's token to the hub, from a file, a pipe or the clipboard of this Mac, or its delete. Never the token in a field. The app sends it with the program's own label, and the hub takes only the first token of a new account from it, and the same token again as no change: a replace or a delete gets 409 `token_from_tool`. The bot it saved is unconfirmed (`confirmed` false, with `note`): no owner code and no invite goes to it until the owner confirms it: reset the token, update Founderizer, then open the bot's card, Change token, paste the new token, Save. The owner's Save of the token that the tool saved confirms nothing (409 `token_seen`): the session saw it (UI-API.md 1.395). |
 
 ### Releases
 

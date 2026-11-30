@@ -15,6 +15,7 @@ import threading
 import time
 import unittest
 from unittest.mock import patch
+import uuid
 
 import hub
 import hubsetup
@@ -133,6 +134,16 @@ class Remove(Servers):
             with unread:
                 status, answer = self.remove()
             self.assertEqual((status, answer.get("code"), answer.get("names")), (503, code, names), answer)
+        self.assertEqual(self.head(), before)
+        # UI-API.md 1.395: the removal takes scout's own chat account, which logs its WhatsApp number out, so an AI
+        # session's removal of scout is refused and changes nothing (a removal of an agent with none is open to it)
+        tool = {"Content-Type": "application/json", "X-Fleet-Client": "founderizer-mcp/1/test",
+                "X-Fleet-Session": "claude-code/0d8aa41c"}
+        status, answer = self.request("/ui/team/agents/scout/remove", dict(request_id=str(uuid.uuid4()),
+                                                                          db="test-generation",
+                                                                          base_sha256=self.team_sha()), tool,
+                                      source=OWNER)
+        self.assertEqual((status, answer.get("code")), (409, "chat_account_from_tool"), answer)
         self.assertEqual(self.head(), before)
         status, receipt = self.remove()
         self.assertEqual(status, 200, receipt)

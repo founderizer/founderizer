@@ -77,6 +77,13 @@ it.
 file, as it can read the owner's SSH keys. A guest to which the owner gives the folder `~/.founderizer`, or the whole
 home folder, can read it too. To the hub, each of these is the owner.
 
+**Which hand sent a call.** Among the calls of the owner's computer, the hub tells the app's own screen from an AI
+session through the owner tools and from another program by the label that each one sends (`X-Fleet-Client`,
+`X-Fleet-Session`; `hub.py`, `request_hand`). A label is the client's own claim. So a rule by hand, such as a bind of an
+outside identity that only the owner's own hand makes (UI-API.md 1.395, `outside_bind_allowed`), stops an AI session
+that goes through the owner tools and an honest program. A session or a program that reads the key file and sends the
+app's label with no session passes it, and so does a session with computer use that presses the app's own buttons.
+
 **How a computer gets its key.** At the claim of a new hub, the computer sends the SHA-256 with the one-time code, and
 the claim keeps it before it names the owner. On a fleet from before the key, Founderizer registers one by itself: the
 hub writes a one-time value into a file of its own server, and the computer reads that file over its own SSH

@@ -6,6 +6,7 @@ in-process hub with a temporary database and git repository; no bridge, no platf
 import base64
 import hashlib
 import json
+import os
 import sqlite3
 import unittest
 import uuid
@@ -41,7 +42,7 @@ def register(value, salt="test-salt"):
 def load_tests(loader, _tests, _pattern):
     """Only the tests of this file: the chat apps fixture that it borrows carries its own."""
     suite = unittest.TestSuite()
-    for cls in (People, Conversations, Roles, JoinTables):
+    for cls in (People, Conversations, Roles, JoinTables, Binds):
         suite.addTests(cls(name) for name in cls.__dict__ if name.startswith("test_"))
     return suite
 
@@ -2245,6 +2246,167 @@ class JoinTables(unittest.TestCase):
                          ("link-1", 7, "active", None, None))
         self.assertEqual(self.start(), [])
         self.assertEqual(self.columns("invite_codes"), self.CODES)
+
+
+class Binds(Roles):
+    """The Door's ruling of 28 November 2026 (UI-API.md 1.395): a bind of a stranger's chat account to a person, and a
+    role with tools for a person whom a bind holds, take the owner's own hand (an AI session through the owner tools,
+    or a program, gets a 409 with a code); a removal stays open to each hand."""
+
+    def setUp(self):
+        super().setUp()
+        counts = patch.dict(hub.OWNER_REFUSALS, clear=True)
+        counts.start()
+        self.addCleanup(counts.stop)
+
+    def hand(self, headers, path, **fields):
+        """One owner command with these headers: TOOL, PROGRAM, or None for the app's own label."""
+        body = dict(self.command(), **fields)
+        body.pop("text", None)
+        return self.request(path, body, headers)
+
+    def test_only_the_owners_hand_gives_a_person_a_chat_handle(self):
+        """Bug: an AI session that a page's words steer adds a person with a stranger's handle, or gives the handle to
+        a person who is there (save_person, person_handle), and the stranger then writes with that person's access. A
+        removal only takes access away: a tool makes it, its command keeps the hand, and the person keeps the mark of
+        the bind (people.bound), so that no later bind of theirs is a first one."""
+        handles = [{"app": "whatsapp", "handle": ANA}]
+        job = {"Content-Type": "application/json", "X-Fleet-Client": "founderizer-release/1/test"}  # the release job
+        for headers in (test_chat_apps.TOOL, test_chat_apps.PROGRAM, job):
+            code, data = self.hand(headers, "/ui/people", name="Ana Ruiz", role="customer", agents=["studio"],
+                                   handles=handles)
+            self.assertEqual((code, data.get("code")), (409, "handle_from_tool"), data)
+        self.assertEqual(self.count("people"), 0)
+        code, data = self.hand(test_chat_apps.TOOL, "/ui/people", name="Ana Ruiz", role="customer", agents=["studio"])
+        self.assertEqual(code, 200, data)               # a person with no handle binds nobody
+        pid = data["person"]["id"]
+        code, data = self.hand(test_chat_apps.TOOL, f"/ui/people/{pid}/handles", app="whatsapp", handle=ANA)
+        self.assertEqual((code, data.get("code")), (409, "handle_from_tool"), data)
+        self.assertEqual(self.count("person_handles"), 0)
+        self.assertEqual(hub.q1("SELECT COUNT(*) n FROM log WHERE what LIKE 'REFUSED%: handle_from_tool'")["n"], 1)
+        self.assertEqual(self.handle(pid)[0], 200)                              # the app's own hand
+        self.assertIsNone(hub.q1("SELECT bound FROM people WHERE id=?", (pid,))["bound"])
+        code, data = self.hand(test_chat_apps.TOOL, f"/ui/people/{pid}/handles", app="whatsapp", handle=ANA,
+                               delete=True)
+        self.assertEqual((code, data["deleted"]), (200, True), data)
+        self.assertEqual(hub.q1("SELECT hand FROM ui_controls WHERE route=? AND body LIKE '%\"delete\": true%'",
+                                (f"people/{pid}/handles",))["hand"], "tool")
+        self.assertIsNotNone(hub.q1("SELECT bound FROM people WHERE id=?", (pid,))["bound"])
+        self.assertTrue(hub.person_bound(pid))
+
+    def test_a_tool_gives_no_role_with_tools_to_a_person_whom_a_bind_or_an_invite_holds(self):
+        """Bug: a tool's Telegram invite of a customer (open: a closed role gives a stranger little), and then a role
+        with tools for that person, by the person's role (save_person) or by the role's own switch (save_role), give
+        the stranger staff access; an open invite must not widen first and bind later. A person whom nothing holds
+        stays a tool's to widen, and the owner's own hand widens any."""
+        bound = self.person_with_handle(name="Ana Ruiz")["id"]
+        invited = self.add(name="Ben Ortiz")["id"]
+        hub.q("INSERT INTO link_codes(purpose,app,sha256,created,expires,person,agent) "
+              "VALUES('invite','telegram',?,?,?,?,'studio')", ("0" * 64, hub.now(), hub.now() + 600, invited))
+        free = self.add(name="Cy Moreno")["id"]
+        for pid in (bound, invited):
+            code, data = self.hand(test_chat_apps.TOOL, "/ui/people", id=pid, role="employee")
+            self.assertEqual((code, data.get("code")), (409, "role_from_tool"), data)
+        self.assertEqual([r["role"] for r in hub.q("SELECT role FROM people ORDER BY id")], ["customer"] * 3)
+        self.assertEqual(self.hand(test_chat_apps.TOOL, "/ui/people", id=free, role="employee")[0], 200)
+        code, data = self.hand(test_chat_apps.TOOL, "/ui/roles", name="customer", tools=True)
+        self.assertEqual((code, data.get("code")), (409, "role_from_tool"), data)
+        self.assertEqual(hub.q1("SELECT tools FROM roles WHERE name='customer'")["tools"], 0)
+        self.assertEqual(hub.q("SELECT 1 FROM ui_controls WHERE route='roles'"), [])
+        for fields in ({"prompt": "A supplier of the shop.", "tools": False}, {"tools": True}):     # held by nobody
+            self.assertEqual(self.hand(test_chat_apps.TOOL, "/ui/roles", name="supplier", **fields)[0], 200)
+        self.assertEqual(self.change(bound, role="employee")[0], 200)              # the owner's own hand
+        # a person who holds a role with tools already gets no deputy's or other role with tools from a tool either,
+        # and a closed one stays a tool's to give; a person whom nothing holds becomes a deputy by a tool's hand
+        for role, status in (("deputy", 409), ("supervisor", 409), ("employee", 200), ("customer", 200)):
+            self.assertEqual(self.hand(test_chat_apps.TOOL, "/ui/people", id=bound, role=role)[0], status, role)
+        self.assertEqual(self.hand(test_chat_apps.TOOL, "/ui/people", id=free, role="deputy")[0], 200)
+        self.assertEqual(self.role(name="customer", tools=True)[0], 200)
+
+    def test_only_the_owners_hand_unblocks_a_person(self):
+        """Bug: an AI session that a page's words steer unblocks a person whom the owner blocked, and the stranger who
+        took that person's chat account writes with their access again. A block takes access away: a tool makes it."""
+        pid = self.person_with_handle()["id"]
+        self.assertEqual(self.change(pid, blocked=True)[0], 200)                    # the owner blocks Ana
+        code, data = self.hand(test_chat_apps.TOOL, "/ui/people", id=pid, blocked=False)
+        self.assertEqual((code, data.get("code")), (409, "unblock_from_tool"), data)
+        self.assertIsNotNone(hub.q1("SELECT blocked FROM people WHERE id=?", (pid,))["blocked"])
+        self.assertEqual(self.change(pid, blocked=False)[0], 200)                   # the owner's own hand
+        self.assertEqual(self.hand(test_chat_apps.TOOL, "/ui/people", id=pid, blocked=True)[0], 200)
+
+    def test_the_mark_of_a_bind_comes_from_its_own_triggers_and_only_with_its_column(self):
+        """people.bound is kept by triggers that migrate makes from PERSON_BOUND_TRIGGERS. Bugs: a start keeps a
+        trigger of other words (an older release's, or one written by hand), so a removal or a move of a handle leaves
+        no mark; or a start makes a trigger while the column is not there (an ALTER that the records refused), and
+        every removal of a handle then fails."""
+        for name in hub.PERSON_BOUND_TRIGGERS:
+            hub.q(f"DROP TRIGGER {name}")
+            hub.q(f"CREATE TRIGGER {name} AFTER DELETE ON person_handles BEGIN SELECT 1; END")
+        self.assertEqual(hub.migrate(), [])
+        self.assertEqual({r["name"]: r["sql"] for r in hub.q("SELECT name, sql FROM sqlite_master WHERE type='trigger' "
+                                                             "AND name LIKE 'person\\_bound\\_%' ESCAPE '\\'")},
+                         hub.PERSON_BOUND_TRIGGERS)
+        ana, ben = self.person_with_handle()["id"], self.add(name="Ben Ortiz")["id"]
+        hub.q("UPDATE person_handles SET person=? WHERE person=?", (ben, ana))        # a handle that moves
+        self.assertIsNotNone(hub.q1("SELECT bound FROM people WHERE id=?", (ana,))["bound"])
+        # the records with no column bound: no trigger, and a removal of a handle works
+        hub.older_unwatch("people")
+        for name in hub.PERSON_BOUND_TRIGGERS:
+            hub.q(f"DROP TRIGGER {name}")
+        hub.q("ALTER TABLE people DROP COLUMN bound")
+        real = hub.sql_step
+        with patch.object(hub, "sql_step", lambda sql, problems: problems.append(sql) if "COLUMN bound" in sql
+                          else real(sql, problems)):
+            hub.migrate()
+        self.assertEqual(hub.q("SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'person_bound%'"), [])
+        self.assertEqual(self.handle(ben, delete=True)[0], 200)
+
+    def test_a_tool_invites_on_telegram_only_a_person_of_a_closed_role_whom_nothing_ever_bound(self):
+        """Bug: an AI session that a page's words steer makes a Telegram invite for a staff person or a deputy, or for
+        a customer after it removed their handle ("remove, then add"), and gives the link to a stranger, who then
+        speaks as that person. This fleet has no Telegram bot, so an invite that passes the rule is refused for that
+        (agent_no_telegram_bot), after it."""
+        def invite(pid, headers=None):
+            code, data = self.hand(headers, "/ui/people/codes", purpose="invite", app="telegram", person=pid,
+                                   agent="studio")
+            self.assertEqual(code, 409, data)
+            return data["code"]
+        fresh = self.add(name="Ana Ruiz")["id"]
+        staff = self.add(name="Ben Ortiz", role="employee")["id"]
+        had = self.person_with_handle(name="Cy Moreno")["id"]
+        self.assertEqual(self.hand(test_chat_apps.TOOL, f"/ui/people/{had}/handles", app="whatsapp", handle=ANA,
+                                   delete=True)[0], 200)
+        self.assertEqual(invite(fresh, test_chat_apps.TOOL), "agent_no_telegram_bot")
+        for pid in (staff, had):
+            self.assertEqual(invite(pid, test_chat_apps.TOOL), "invite_from_tool", pid)
+            self.assertEqual(invite(pid), "agent_no_telegram_bot", pid)          # the owner's own hand
+        # a deputy decides for the owner whatever the table says: after contacts.v2's one conversion an old name reads
+        # as the table holds it, and the table holds no deputy
+        hub.kv_set("contacts_v2_roles", "1")
+        deputy = self.add(name="Dee Lopez", role="deputy")["id"]
+        self.assertEqual(invite(deputy, test_chat_apps.TOOL), "invite_from_tool")
+        # a bot whose token the owner's own hand did not save takes no invite (UI-API.md 1.395), and the route says so;
+        # the owner's Save of its token makes it the invite's bot
+        hub.TEAM["chat_apps"]["telegram-studio"] = {"app": "telegram", "label": "Studio", "agents": ["studio"],
+                                                    "unknown": "ignore"}
+        token = "123456:" + "s" * 35
+        os.makedirs(hub.CFG["chat_apps_dir"], exist_ok=True)
+        with open(os.path.join(hub.CFG["chat_apps_dir"], "telegram-studio.json"), "w") as f:
+            json.dump({"token": token}, f)
+        self.assertEqual(invite(fresh), "bot_not_confirmed")
+        self.assertEqual(self.hand(test_chat_apps.CARD, "/ui/chat-apps/telegram-studio/token", token=token)[0], 200)
+        self.assertEqual(invite(fresh), "bot_name_unknown")
+
+    def test_a_tool_renames_no_role_of_a_bound_person_into_one_that_decides(self):
+        """Bug: a tool's save_role name=peer rename=deputy, while the table has no deputy row, makes each bound peer a
+        deputy (PERSON_DECIDES), who answers the owner's Needs-you cards; POST /ui/people refuses the same act."""
+        self.switch_on()
+        pid = self.person_with_handle(role="peer")["id"]
+        code, data = self.hand(test_chat_apps.TOOL, "/ui/roles", name="peer", rename="deputy")
+        self.assertEqual((code, data.get("code")), (409, "role_from_tool"), data)
+        self.assertEqual((hub.q1("SELECT role FROM people WHERE id=?", (pid,))["role"],
+                          hub.q1("SELECT COUNT(*) n FROM roles WHERE name='peer'")["n"]), ("peer", 1))
+        self.assertEqual(self.role(name="peer", rename="deputy")[0], 200)          # the owner's own hand
 
 
 if __name__ == "__main__":
