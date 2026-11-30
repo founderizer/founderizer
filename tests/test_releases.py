@@ -1146,8 +1146,38 @@ class Repositories(unittest.TestCase):
 
 class Updates(Repositories):
     def test_a_good_release_is_merged_checked_published_and_followed(self):
+        """The merge commit's author and committer are the release job's also where the machine's git configuration
+        names another author (author.*, which git takes over user.*) and its environment others (GIT_AUTHOR_* and
+        GIT_COMMITTER_*, which git takes over each -c; Release's reader 1 of round 3), and in the release's clone no
+        program of the machine's configuration runs (Hub core's readers, 29 November 2026; Release's reader 2 of round
+        4, one for each pin): a template's hook, or its filter, which only --template= stops; a hook of core.hooksPath;
+        a monitor of files (core.fsmonitor). Bugs: the merge commits of a fleet get the author mail of a mark that its
+        helper reads (lifecycle.SKILL_GIFT_MAIL); a program of the machine runs on the release before its checks, or
+        changes the index that the merge's tree is written from."""
         released = self.publish(self.code(2), "Developer changed the hub")
-        answer = self.update(released)
+        # Each program leaves the folder that it ran in, in a log of its own: the release's clone is the only folder of
+        # "founderizer-release-" (Update.in_clone); the kit's own git and lifecycle's copies may run them.
+        logs = {kind: self.root / f"{kind}.log" for kind in ("template", "hook", "monitor")}
+        template, hooks = self.root / "a-template", self.root / "hooks"
+        (template / "hooks").mkdir(parents=True)
+        (template / "info").mkdir()
+        (template / "hooks" / "post-checkout").write_text(f"#!/bin/sh\npwd >> {logs['template']}\n")
+        (template / "info" / "attributes").write_text("* filter=planted\n")      # with the template's config: a
+        (template / "config").write_text(f'[filter "planted"]\n\tsmudge = "pwd >> {logs["template"]}; cat"\n')
+        hooks.mkdir()                                       # filter at the clone's checkout, which no -c stops
+        (hooks / "post-checkout").write_text(f"#!/bin/sh\npwd >> {logs['hook']}\n")
+        (hooks / "monitor").write_text(f"#!/bin/sh\npwd >> {logs['monitor']}\nexit 1\n")
+        for program in (template / "hooks" / "post-checkout", hooks / "post-checkout", hooks / "monitor"):
+            program.chmod(0o755)
+        another = {"GIT_CONFIG_COUNT": "5", "GIT_CONFIG_KEY_0": "author.name", "GIT_CONFIG_VALUE_0": "somebody",
+                   "GIT_CONFIG_KEY_1": "author.email", "GIT_CONFIG_VALUE_1": "owner@fleet.invalid",
+                   "GIT_CONFIG_KEY_2": "init.templateDir", "GIT_CONFIG_VALUE_2": str(template),
+                   "GIT_CONFIG_KEY_3": "core.hooksPath", "GIT_CONFIG_VALUE_3": str(hooks),
+                   "GIT_CONFIG_KEY_4": "core.fsmonitor", "GIT_CONFIG_VALUE_4": str(hooks / "monitor"),
+                   "GIT_AUTHOR_NAME": "somebody", "GIT_AUTHOR_EMAIL": "owner@fleet.invalid",
+                   "GIT_COMMITTER_NAME": "somebody", "GIT_COMMITTER_EMAIL": "owner@fleet.invalid"}
+        with patch.dict(os.environ, another):
+            answer = self.update(released)
         self.assertEqual((answer["state"], answer["step"]), (releases.DONE, "follow"), answer["says"])
         self.assertEqual(answer["pinned"], self.pinned)
         reached = answer["reached"]
@@ -1157,6 +1187,11 @@ class Updates(Repositories):
         self.assertEqual((self.kit / "hub.py").read_text(), "# the hub\nVERSION = 2\n")
         self.assertEqual(git("rev-parse", reached + "^1", cwd=self.kit), self.pinned)
         self.assertEqual(git("rev-parse", reached + "^2", cwd=self.kit), released)
+        self.assertEqual(git("log", "-1", "--format=%an <%ae>|%cn <%ce>", reached, cwd=self.kit),
+                         "Founderizer <releases@founderizer.invalid>|Founderizer <releases@founderizer.invalid>")
+        for kind, log in logs.items():
+            ran = log.read_text().splitlines() if log.exists() else []
+            self.assertFalse([one for one in ran if "founderizer-release-" in one], (kind, ran))
         self.assertEqual(self.ref("main"), self.seeded)              # the code branch of origin is not touched
         self.assertIn("Blue, and the owner's own.", (self.kit / "knowledge/owner/brand.md").read_text())
 
@@ -1170,6 +1205,38 @@ class Updates(Repositories):
         verify = [argv for argv in self.ran if "verify" in argv]
         self.assertEqual(len(verify), 1)
         self.assertIn("--no-selftest", verify[0])
+
+    def test_a_merge_whose_tree_is_not_the_one_it_gave_git_is_refused(self):
+        """The merge writes its tree from an index of the release's clone, and a hook or a monitor of files could
+        change that index before git writes the tree, or the commit after it (Hub core's readers, 29 November 2026):
+        then the tree of the merge is not the release's own plus the fleet's data, and the fleet stays where it was.
+        Bugs: a merge that commits a file that neither the release nor the fleet holds; one that a rewrite after its
+        commit changed."""
+        released = self.publish(self.code(2))
+
+        def planted(clone):
+            blob = releases._run(["git", "-C", clone, "hash-object", "-w", "--stdin"], input="planted\n")[1]
+            return releases._run(["git", "-C", clone, "update-index", "--add", "--cacheinfo",
+                                  f"100644,{blob},PLANTED"])[0]
+        for step in ("write-tree", "reset"):
+            inner = self.runner()
+
+            def run(argv, timeout=None, cwd=None, input=None):
+                clone = argv[argv.index("-C") + 1] if argv[0] == "git" and "-C" in argv else None
+                if step == "write-tree" and clone and "write-tree" in argv:
+                    self.assertEqual(planted(clone), 0)            # the index changes before git writes the tree
+                answer = inner(argv, timeout=timeout, cwd=cwd, input=input)
+                if step == "reset" and clone and "reset" in argv and "--hard" in argv:
+                    self.assertEqual(planted(clone), 0)            # and the commit after it: a rewrite of HEAD
+                    tree = releases._run(["git", "-C", clone, "write-tree"])[1]
+                    made = releases._run(["git", "-C", clone, "-c", "user.name=t", "-c", "user.email=t@t",
+                                          "commit-tree", tree, "-p", "HEAD", "-m", "a rewrite"])[1]
+                    releases._run(["git", "-C", clone, "update-ref", "HEAD", made])
+                return answer
+            answer = self.update(released, run=run)
+            self.assertEqual((answer["state"], answer["step"]), (releases.ROLLED_BACK, "merge"), (step, answer["says"]))
+            self.assertIn("the tree that git wrote is not the one that the merge gave it", answer["says"], step)
+            self.unchanged(answer)
 
     def test_a_release_that_fails_selftest_leaves_the_fleet_at_the_pinned_revision(self):
         released = self.publish(self.code(2))

@@ -92,6 +92,8 @@ class Remove(Servers):
               (key, agent, t0))
         hub.q("INSERT INTO act_presses(via,request,act,code,at) VALUES(?,?,?,'answered',?)",
               ("app:" + "a" * 32, f"press-{agent}", key, t0))
+        # P2 piece 2: a person's choice of how the agent sends their emails
+        hub.q("INSERT INTO mail_choices(person,agent,choice,act,at) VALUES(1,?,'first',?,?)", (agent, key, t0))
 
     def count(self, agent):
         return {table: hub.q1(f"SELECT COUNT(*) c FROM {table} WHERE {column}=?", (agent,))["c"]

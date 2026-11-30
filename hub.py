@@ -178,6 +178,7 @@ class Call(threading.local):
     folder = None
     heads = ()              # the conversations whose words this tool call's answer gives (conversation_head)
     hand = None             # the hand of the owner command whose act runs now (command_run, command_actor)
+    mail_kept = False       # P2 piece 2: this gmail_send is the repeat of one whose receipt is kept (mail_send_kept)
 
 
 CALL = Call()
@@ -622,6 +623,15 @@ CREATE TABLE IF NOT EXISTS act_presses(via TEXT NOT NULL, request TEXT NOT NULL,
   at REAL NOT NULL, PRIMARY KEY(via, request));
 -- the presses of an act, which a removal deletes with the person's acts (person_remove: act IN (...))
 CREATE INDEX IF NOT EXISTS act_press_of_act ON act_presses(act);
+-- P2 piece 2 (p2-front-door.md section 6 (b)): each person's choice of how an agent sends their emails, where the
+-- owner's grant of its mailbox is send, which the hub keeps from the person's press of the mail question
+-- (mail_choice_rows). A setting of the person's, never a standing item. person: people.id, or MAIL_OWNER for the owner,
+-- whose answer holds for the owner's own chat and requests only. choice: 'first' (show me first: no session that
+-- works for them has gmail_send) or 'self' (send them yourself); NULL until their first press. act: the newest mail
+-- question of the pair (mail_ask_rows), whose press alone sets the choice. at: the time of the last write. Core, as
+-- acts: a chat app's press works with no Teams.
+CREATE TABLE IF NOT EXISTS mail_choices(person INTEGER NOT NULL, agent TEXT NOT NULL, choice TEXT, act TEXT,
+  at REAL NOT NULL, PRIMARY KEY(person, agent));
 CREATE TABLE IF NOT EXISTS join_codes(id INTEGER PRIMARY KEY, sha256 TEXT NOT NULL, name TEXT NOT NULL,
   kind TEXT NOT NULL, created REAL NOT NULL, expires REAL NOT NULL, used REAL, canceled REAL, address TEXT,
   key_sha256 TEXT);
@@ -10782,7 +10792,12 @@ def migrate():
                              "outside_reads": "INTEGER",        # F15: duty_save, which says what it counts
                              # W1 (designs/w1-own-work.md 2.1): the person of a duty that only the hub writes, from
                              # that person's press, and the work in their words; NULL for every other duty (w1_duty)
-                             "person": "INTEGER", "what": "TEXT"},
+                             "person": "INTEGER", "what": "TEXT",
+                             # P2 piece 2: the person whose standing request the duty came from (set_duty's
+                             # standing_request; the first one stays), whose mail choice its sessions keep
+                             # (duty_person); 0 (NO_PERSON) after their removal, so that no session of it sends as the
+                             # agent's own work. Not W1's `person`, which marks a duty of the person's own press
+                             "request_person": "INTEGER"},
         # the owner's message at which an order of rule A changed a profile (profile_order_words)
         "profile_orders": {"message": "TEXT"},
         # the hand of the owner command that made a hold, only for the fleet manager's own `admin` (MANAGER_HAND):
@@ -35096,6 +35111,9 @@ def person_agents_rows(p, agents, t0):
     person lost stays in person_scopes, as after an untick by hand."""
     in_transaction("person_agents_rows")
     DB.execute("DELETE FROM person_agents WHERE person=?", (p["id"],))
+    # P2 piece 2: the mail choice of each agent that the person lost goes, so that a later return asks again
+    DB.execute(f"DELETE FROM mail_choices WHERE person=? AND agent NOT IN ({','.join('?' * len(agents))})"
+               if agents else "DELETE FROM mail_choices WHERE person=?", (p["id"], *agents))
     for agent in agents:
         DB.execute("INSERT INTO person_agents(person,agent,added) VALUES(?,?,?)", (p["id"], agent, t0))
     standing_person_rows(p["id"], f"{p['name']} no longer writes to that agent", t0, agents)
@@ -37455,6 +37473,9 @@ def person_remove(pid, t0):
         DB.execute("DELETE FROM act_presses WHERE act IN (SELECT id FROM acts WHERE person=?)", (pid,))
         draft_receipts_forget_rows(pid)         # P1 T6: and the mail's text that the receipts of their drafts keep
         DB.execute("DELETE FROM acts WHERE person=?", (pid,))
+        DB.execute("DELETE FROM mail_choices WHERE person=?", (pid,))      # P2 piece 2: their choice for each agent
+        # and the duties of their standing requests keep NO_PERSON: no session of them sends as the agent's own work
+        DB.execute("UPDATE responsibilities SET request_person=? WHERE request_person=?", (NO_PERSON, pid))
         DB.execute("DELETE FROM conversations WHERE person=?", (pid,))
         if people_apart():          # b5-privacy.md R4: their own lessons and notes, with their words
             memory_removed_rows(pid)
@@ -39091,8 +39112,10 @@ def act_press_take(act, option, via, request, person, t0, day, drawn=None):
                       (option, f"P-{person['id']}", via, t0, act["id"])).rowcount:
         return "answered", None
     chat_count(day[0], "inbound", t0, 1)
-    return "ok", act_press_record(act, via, request, person, t0, json.loads(act["options"])[option - 1],
-                                  act_press_line(person, act, option))
+    # P2 piece 2: a press of the mail question sets this one person's choice for the agent, and its task reads it
+    line = act_press_line(person, act, option) + \
+        mail_chose_words(person, mail_choice_rows(act["id"], act["agent"], person["id"], option, t0))
+    return "ok", act_press_record(act, via, request, person, t0, json.loads(act["options"])[option - 1], line)
 
 
 def act_press_record(act, via, request, person, t0, text, line):
@@ -40172,7 +40195,8 @@ def contact_route(agent, person, row_of=q1):
     as on Discord, the person's own handle on an enabled Telegram account of this agent. None when there is no such
     way. row_of(sql, args) reads one row: read_row inside a transaction, as a start text is (contacts_start_text),
     which reads and writes nothing else; q1 elsewhere. Its name is no function's of the hub, so that the commit check
-    of test_write_atomic, which follows calls by name, follows none from here."""
+    of test_write_atomic, which follows calls by name, follows none from here. mail_reaches passes read_row: tools_for
+    reads it for the mail question."""
     conf = chat_apps()
 
     def serves(aid):
@@ -40237,8 +40261,14 @@ def t_message_contact(agent, a):
                 not draft_format_free(text):
             raise ToolError(DRAFT_LINE_ONE)
         waits = True
-    # P1 T2: the labels that the person can press, as the hub keeps them (act_options), and the recommended one
-    options, recommended = act_options(agent, a.get("options"), a.get("recommended"), waits)
+    # P1 T2: the labels that the person can press, as the hub keeps them (act_options), and the recommended one; P2
+    # piece 2: for the mail question (mail_choice), the hub's own two (mail_options)
+    mail_question = a.get("mail_choice")
+    if mail_question is not None and draft_id is not None:
+        raise ToolError("A draft takes no mail_choice: ask the mail question in a message of its own. Nothing "
+                        "was sent.")
+    options, recommended = mail_options(mail_question, a.get("options"), a.get("recommended"), waits) \
+        if mail_question is not None else act_options(agent, a.get("options"), a.get("recommended"), waits)
     if not contacts_v2():
         raise ToolError("message_contact works once contacts.v2 is on.")
     with LOCK:
@@ -40273,12 +40303,19 @@ def t_message_contact(agent, a):
                                    {"person": person["id"], "text": text, **({"waits": True} if waits else {}),
                                     **({"files": list(ids)} if ids else {}),
                                     **({"options": options, "recommended": recommended} if options else {}),
-                                    **({"draft": draft_id} if draft_id is not None else {})})
+                                    **({"draft": draft_id} if draft_id is not None else {}),
+                                    **({"mail_choice": mail_question} if mail_question is not None else {})})
         if old:
             return old["text"]
         if waits and other:
             raise ToolError(f"Your session is another person's, so {person['name']}'s answer goes to their own "
                             f"conversation and not here: send it without waits. Nothing was sent.")
+        if mail_question is not None:
+            # P2 piece 2, after a repeat got its first answer: whether anybody is asked now, and one open mail
+            # question for each person and agent, so that their press of it is the one that sets their choice
+            why = mail_ask_refusal(agent, person)
+            if why:
+                raise ToolError(why)
         if person["blocked"] is not None:
             raise ToolError(f"The owner blocked {person['name']}. Nothing was sent.")
         if not person_access(person)["tools"]:
@@ -40395,8 +40432,10 @@ def t_message_contact(agent, a):
                     act_offer_rows("draft", person["id"], agent, conv["id"], cm, t["id"], t0,
                                    json.dumps(list(DRAFT_OPTIONS)), None, mail, record)
                 else:
-                    act_offer_rows("question", person["id"], agent, conv["id"], cm, t["id"], t0, options,
-                                   recommended)
+                    key = act_offer_rows("question", person["id"], agent, conv["id"], cm, t["id"], t0, options,
+                                         recommended)
+                    if mail_question is not None:        # P2 piece 2: the act whose press sets their choice
+                        mail_ask_rows(person["id"], agent, key, t0)
             DB.execute("UPDATE conversations SET last=? WHERE id=?", (t0, conv["id"]))
             DB.execute("INSERT INTO log(ts,agent,what) VALUES(?,?,?)",
                        (t0, agent, f"{cm_ref(cm)} to P-{person['id']} in C-{conv['id']} from {tref(t['id'])}"))
@@ -45878,7 +45917,8 @@ def t_gmail_draft(agent, a):
                                 "text": (
         f"Saved the draft in the Gmail of {email} to {', '.join(to)}, subject \"{subject}\". Draft ID "
         f"{r.get('draft_id')}, message ID {r.get('message_id')}, thread {r.get('thread')}: "
-        f"https://mail.google.com/mail/#drafts?compose={r.get('message_id')}")})
+        f"https://mail.google.com/mail/#drafts?compose={r.get('message_id')}" +
+        mail_drafts_words(agent, email))})       # P2 piece 2: the person's sentence on a grant of drafts only
 
 
 def gmail_labels(a, key):
@@ -45972,6 +46012,9 @@ def t_gmail_send(agent, a):
     raw = google.mime_message(to, cc, bcc, subject, body, reply)
 
     def limit():
+        why = mail_send_refusal(agent)      # P2 piece 2: again under LOCK, so a press since call_tool's gate holds
+        if why:
+            raise ToolError(why)
         cap = gmail_send_limit()
         if cap and gmail_sends_today(agent) >= cap:
             raise ToolError(f"This agent sent {cap} emails today, the daily limit that the owner set (team.json "
@@ -45990,6 +46033,346 @@ def t_gmail_send(agent, a):
         raise ToolError(google_end(command, {"state": "failed", "text": f"Not sent: {google_why(e)}."})) from None
     return google_end(command, {"state": "done", "text": f"Sent from {email} to {', '.join(to)}, subject \"{subject}\". "
                                                          f"Gmail ID {r.get('id')}, thread {r.get('thread')}."})
+
+
+# ---- P2 piece 2: each person's choice of how the agent sends their emails (p2-front-door.md section 6 and row 2 of
+# section 12; p1-today.md section 5, point 2)
+#
+# Two things, kept apart. The owner's grant of the agent's mailbox (read, write = drafts, send) is access, and it holds
+# for everybody: gmail_send is a tool only of an agent whose grant is send (google_allowed), and on a grant of drafts
+# only each draft for a person tells the agent the sentence that the person reads (mail_drafts_words). Where the grant
+# is send, each person chooses once, with a press of the mail question (a `question` act of message_contact with
+# mail_choice, whose two answers are the hub's), whether the agent sends their emails itself or shows each one first.
+# While their choice is "show me first", no session that works for them is offered gmail_send, and call_tool refuses
+# it at each call; before their first press the call is refused with the words that ask the question. For a person
+# whose role has its tools off (nobody can ask them) that cut holds with people.apart alone: their work never sends an
+# email by itself, and a draft of it is sent by the owner or the team. A session works for a person by B5's label
+# (session_person: their windows, the tasks that their conversation opened, the parts and follow-ups of those) and by
+# the duty that does their standing request (responsibilities.request_person, duty_person). The owner is one of these
+# persons: the owner's choice holds for the owner's own chat and requests (the label "owner"), never for anybody else's
+# sessions. The owner's question and press come with the owner chat's acts (P5 A0), which call mail_ask_rows and
+# mail_choice_rows with MAIL_OWNER; until that press, the owner's sessions send as the grant allows.
+#
+# Dormant until each of its halves is there (mail_live): B5 piece 6's switch people.apart (while it is off a person's
+# shell holds the agent's key, decision 49, so a choice could not hold), T6's held Send (its `draft` act in
+# ACT_PRESS_KINDS: only then does "show me first" end in a Send), and P2 piece 4's answer in words in a chat app (the
+# name chat_act_words of MAIL_SEAMS: a person on WhatsApp must be able to answer the question). Until then nobody is
+# asked, and the grant alone decides.
+
+MAIL_FIRST, MAIL_SELF = "first", "self"     # mail_choices.choice: show me first, or send them yourself
+MAIL_VALUES = (MAIL_FIRST, MAIL_SELF)       # the mail question's options in this order: option 1 is show me first
+MAIL_LABELS = {"en": ("Show me first", "Send them yourself"), "es": ("Enséñamelos antes", "Envíalos tú")}
+# The question in the owner's approved words (section 6 (b)), which the hub gives the agent for its first ask
+MAIL_QUESTION = {"en": "Before I send it: should I send your emails myself from now on, or show you each one first? "
+                       "You can change this later: just tell me.",
+                 "es": "Antes de enviarlo: ¿envío yo tus correos a partir de ahora o te enseño cada uno antes? "
+                       "Puedes cambiarlo cuando quieras: solo dímelo."}
+MAIL_OWNER = LABEL_OWNER    # mail_choices.person of the owner; no people.id is negative
+# The refusal for a session that works for a person whom this agent cannot ask: it names nobody, since the agent may
+# not have them on its list
+MAIL_UNREACHED = ("Not sent: you cannot ask the person of this work how you send their emails, so no session for it "
+                  "sends one. Make it with gmail_draft: the team sends it from the Drafts.")
+# The names of the other halves, as W1's OWN_WORK_SEAMS: B5's label and switch, and P2 piece 4's reading of a chat app
+# person's answer in words (section 7's table), which presses the act that it answers
+MAIL_SEAMS = ("people_apart", "session_person", "chat_act_words")
+
+
+def mail_live():
+    """True when the mail choice holds: each name of MAIL_SEAMS is in this hub, T6's `draft` act is one that a press
+    answers, and B5's people.apart is on. Else nobody is asked and the grant alone decides. read_row only."""
+    return all(name in globals() for name in MAIL_SEAMS) and "draft" in ACT_PRESS_KINDS and people_apart()
+
+
+def duty_person(tid):
+    """The person (people.id) whose work a duty does, for task `tid`: responsibilities.request_person (the standing
+    request that set_duty's standing_request names), or W1's responsibilities.person (a duty of the person's own
+    press). The duty of the task (tasks.responsibility), of its case (duty_cases) or of its wake-up rule
+    (triggers.responsibility), on the task, on a task above it (tasks.parent) or on a task that one of them follows
+    (tasks.follows: a follow-up's start carries that task's result, P22), the nearest first. At most TASK_WALK tasks;
+    a ring of links ends it; at that cap NO_PERSON, as task_person gives, and never the agent's own work. None for
+    none. read_row only."""
+    seen, todo = set(), [tid]
+    while todo:
+        at = todo.pop(0)
+        if not at or at in seen:
+            continue
+        if len(seen) >= TASK_WALK:
+            return NO_PERSON
+        seen.add(at)
+        row = read_row("SELECT t.parent, t.follows, COALESCE(t.responsibility, c.responsibility, g.responsibility) "
+                       "duty FROM tasks t LEFT JOIN duty_cases c ON c.id=t.duty_case LEFT JOIN triggers g ON "
+                       "g.id=t.trigger_id WHERE t.id=?", (at,))
+        if row is None:
+            continue
+        duty = read_row("SELECT * FROM responsibilities WHERE id=?", (row["duty"],)) if row["duty"] else None
+        # W1's `person` (a duty of the person's own press) is that person's own work too
+        person = None if duty is None else duty["request_person"] if duty["request_person"] is not None else \
+            duty["person"]
+        if person is not None:
+            return person
+        todo += [row["parent"], row["follows"]]
+    return None
+
+
+def mail_person(agent, context=None):
+    """The person whose work the session that calls does, as mail_choices.person: MAIL_OWNER for B5's label "owner",
+    a person's id (NO_PERSON too, which names nobody and so has no choice), or None for the agent's own work. B5's
+    label first (session_person), then the duty of a person's standing request (duty_person). read_row only."""
+    label = session_person(agent, context)
+    if label == "owner":
+        return MAIL_OWNER
+    if is_person(label):
+        return label
+    kind, ref = session_place(agent, context)
+    return duty_person(ref) if kind == "task" else None
+
+
+def mail_choice_of(person, agent):
+    """The stored choice of one person (or MAIL_OWNER) for one agent: MAIL_FIRST, MAIL_SELF, or None before their first
+    press. read_row only."""
+    row = read_row("SELECT choice FROM mail_choices WHERE person=? AND agent=?", (person, agent))
+    return row["choice"] if row and row["choice"] in MAIL_VALUES else None
+
+
+def mail_sends(agent):
+    """True when the owner's grant of the agent's mailbox is send. Where it is less, gmail_send is no tool of the agent
+    (google_allowed), no press sends through it, and nobody is asked."""
+    return google_grant(agent, "gmail")[1] == "send"
+
+
+def mail_closed(person):
+    """The people row of `person` when their role has its tools off, so that nobody can ask them: their work never
+    sends an email by itself. None for each other person, the owner and NO_PERSON. read_row only."""
+    row = read_row("SELECT * FROM people WHERE id=?", (person,)) if is_person(person) else None
+    return row if row is not None and not person_access(row)["tools"] else None
+
+
+def mail_listed(person, agent):
+    """True when `agent` is on the list of `person` (people.id). read_row only."""
+    return read_row("SELECT 1 FROM person_agents WHERE person=? AND agent=?", (person, agent)) is not None
+
+
+def mail_reaches(person, agent):
+    """True when `agent` can ask `person` (a people.id; MAIL_OWNER, whom each agent asks in the owner's chat) its mail
+    question now, as message_contact with options and waits takes it: contacts.v2 is on and Pause all is off, the
+    person is there and not blocked, the agent is on their list and its Shell box is on, the pair has no narrowed list,
+    and there is a route to them (contact_route) through an open conversation or none yet. A person who has only the
+    Founderizer app has no route until P2 piece 4b routes message_contact there. Else no session of the agent that
+    works for them has gmail_send, whatever they chose before: a choice holds only while it can be asked again.
+    read_row only."""
+    if person == MAIL_OWNER:
+        return True
+    paused = read_row("SELECT v FROM kv WHERE k='chat_apps_paused'")      # Pause all (chat_paused, with no commit)
+    row = read_row("SELECT * FROM people WHERE id=?", (person,)) if is_person(person) else None
+    if not contacts_v2() or (paused is not None and paused["v"] == "1") or row is None or \
+            row["blocked"] is not None or shell_off(agent) or not mail_listed(person, agent) or \
+            person_scope(person, agent) is not None:
+        return False
+    route = contact_route(agent, row, read_row)
+    return route is not None and (route[0] is None or route[0]["state"] == "open")
+
+
+def mail_send_offered(agent, context=None):
+    """tools_for's gate of gmail_send. While people.apart is on: False for a session that works for a person whose role
+    has its tools off, or for one whom no row names (NO_PERSON). While the mail choice holds too: False for one that
+    works for a person whom this agent cannot ask now (mail_reaches: off its list, blocked, narrowed, with no route),
+    whatever they chose before, and for one whose choice for this agent is show me first. True for the repeat of a
+    gmail_send whose receipt call_tool found (CALL.mail_kept): it only reads its first answer. read_row only."""
+    if getattr(CALL, "mail_kept", False) or not mail_sends(agent) or not people_apart():
+        return True
+    person = mail_person(agent, context)
+    if person is None:
+        return True
+    if person != MAIL_OWNER and (mail_closed(person) is not None or
+                                 read_row("SELECT 1 FROM people WHERE id=?", (person,)) is None):
+        return False                        # with people.apart alone: nobody can ask them
+    if not mail_live():
+        return True
+    return mail_reaches(person, agent) and mail_choice_of(person, agent) != MAIL_FIRST
+
+
+def mail_send_kept(agent, args):
+    """True when this gmail_send's request_id has a kept receipt of gmail_send (google_begin keeps one before its call
+    to Google): its repeat gets its first answer from t_gmail_send (google_receipt, or the refusal of other fields with
+    the same request_id), and never sends. read_row only."""
+    try:
+        rid = request_ref(args)
+    except ToolError:
+        return False
+    row = read_row("SELECT tool FROM tool_commands WHERE agent=? AND request_id=?", (agent, rid))
+    return bool(row and row["tool"] == "gmail_send")
+
+
+def mail_send_refusal(agent, context=None):
+    """call_tool's gate of gmail_send, read at each call with the choice of now, and again under LOCK just before the
+    send (t_gmail_send): None when this session may send an email, else the words of the refusal. While people.apart
+    is on, a session that works for a person whose role has its tools off, or for one whom the hub cannot name, sends
+    none. While the mail choice holds too, a session that works for a person sends only after their press of "send
+    them yourself"; the owner's sessions send until the owner's press of "show me first".
+    A session that a list of tools started before a change of the choice is held here, and a name that a model types
+    with no offer too. read_row only."""
+    if not mail_sends(agent) or not people_apart():
+        return None
+    person = mail_person(agent, context)
+    if person is None:
+        return None
+    live = mail_live()
+    choice = mail_choice_of(person, agent) if live else None
+    if person == MAIL_OWNER:
+        return None if choice != MAIL_FIRST else (
+            "Not sent: the owner chose to see each email first, so no session for the owner's requests sends one. "
+            "Make it with gmail_draft, and show it to the owner.")
+    row = read_row("SELECT * FROM people WHERE id=?", (person,))
+    if row is None:
+        return "Not sent: this session works for a person whom the hub cannot name, so it sends no email."
+    name = " ".join(row["name"].split())
+    if not person_access(row)["tools"]:
+        return (f"Not sent: {name}'s role has its tools off, so no email goes by itself for their work. Make it with "
+                f"gmail_draft: the owner or the team sends it from the Drafts. Tell {name} in your own words that the "
+                f"team will answer, and name no person.") if mail_listed(person, agent) else MAIL_UNREACHED
+    if not live:
+        return None
+    if not mail_reaches(person, agent):
+        return MAIL_UNREACHED
+    if choice == MAIL_SELF:
+        return None
+    if choice == MAIL_FIRST:
+        return (f"Not sent: {name} chose to see each email first, so no session that works for them sends one. Make "
+                f"it with gmail_draft, and show it to {name}: only their own Send sends it.")
+    return (f"Not sent: {name} has not chosen yet how you send their emails, so none goes. Ask them once: "
+            f"message_contact with person P-{person}, waits=true, mail_choice \"en\" or \"es\" (their language), and "
+            f"as text these words in their language: \"{MAIL_QUESTION['en']}\" or \"{MAIL_QUESTION['es']}\" The hub "
+            f"adds its two answers and keeps their press. Then do as they chose.")
+
+
+def mail_options(lang, given, recommended, waits):
+    """The fields of message_contact's mail question (mail_choice): (the hub's two labels in the person's language, as
+    JSON, None: no recommended answer, because nothing sets a default), or a ToolError for fields of another shape.
+    What the hub's state allows is mail_ask_refusal's, after a repeat got its first answer."""
+    if lang not in MAIL_LABELS:
+        raise ToolError("mail_choice is en or es: the person's language, in which the hub writes the two answers. "
+                        "Nothing was sent.")
+    if given not in (None, []) or recommended not in (None, ""):
+        raise ToolError("With mail_choice the hub writes the two answers itself: send no options and no recommended. "
+                        "Nothing was sent.")
+    if not waits:
+        raise ToolError("The mail question waits for a press: send it with waits=true. Nothing was sent.")
+    return json.dumps(MAIL_LABELS[lang], ensure_ascii=False), None
+
+
+def mail_ask_refusal(agent, person):
+    """The refusal of a new mail question of `agent` to `person` (their people row) now, or None: nobody is asked while
+    the mail choice does not hold, where the grant is less than send, and while their mail question of this agent is
+    open, so that their one press is the one that sets their choice. read_row only."""
+    if not mail_live():
+        return "Nobody is asked how you send their emails yet: your Gmail grant alone decides. Nothing was sent."
+    if not mail_sends(agent):
+        return ("Your Gmail grant is not send, so no press sends an email through you, and nobody is asked. Nothing "
+                "was sent.")
+    asked = read_row("SELECT a.cm FROM mail_choices c JOIN acts a ON a.id=c.act WHERE c.person=? AND c.agent=? AND "
+                     "a.state='open'", (person["id"], agent))
+    if asked:
+        return (f"{person['name']} has an open mail question of yours already ({cm_ref(asked['cm'])}): their press of "
+                f"it sets their choice. Nothing was sent.")
+    return None
+
+
+def mail_kept_rows(person, kept):
+    """Inside the owner's save of a person (ui_person), after all its writes of their agents: the mail choice of each
+    agent that the whole save keeps on their list comes back as it was, so that a write of the list in the middle of
+    the save (a role's set before the owner's ticks) takes no choice away. `kept`: their mail_choices rows before
+    the save."""
+    in_transaction("mail_kept_rows")
+    for r in kept:
+        if DB.execute("SELECT 1 FROM person_agents WHERE person=? AND agent=?", (person, r["agent"])).fetchone():
+            DB.execute("INSERT OR REPLACE INTO mail_choices(person,agent,choice,act,at) VALUES(?,?,?,?,?)",
+                       (r["person"], r["agent"], r["choice"], r["act"], r["at"]))
+
+
+def mail_ask_rows(person, agent, key, t0):
+    """Inside the caller's transaction: the act `key` is the newest mail question of `person` (people.id, or MAIL_OWNER)
+    for `agent`, whose press alone sets their choice (mail_choice_rows). The choice that they had stays until then."""
+    in_transaction("mail_ask_rows")
+    DB.execute("INSERT INTO mail_choices(person,agent,choice,act,at) VALUES(?,?,NULL,?,?) ON CONFLICT(person,agent) "
+               "DO UPDATE SET act=excluded.act", (person, agent, key, t0))
+
+
+def mail_choice_rows(key, agent, person, option, t0):
+    """Inside the caller's transaction, after the press is taken (act_press_take; for the owner, P5 A0's press): the
+    press of option `option` of the act `key` by `person` (people.id, or MAIL_OWNER) sets that one person's choice for
+    `agent`, when `key` is their newest mail question. Any other press, and a press of another person, changes no
+    choice. The choice that it set, or None."""
+    in_transaction("mail_choice_rows")
+    if isinstance(option, bool) or not isinstance(option, int) or not 1 <= option <= len(MAIL_VALUES):
+        return None
+    choice = MAIL_VALUES[option - 1]
+    done = DB.execute("UPDATE mail_choices SET choice=?, at=? WHERE person=? AND agent=? AND act=?",
+                      (choice, t0, person, agent, key)).rowcount
+    return choice if done else None
+
+
+def mail_chose_words(person, choice):
+    """What the task that asked the mail question reads after rule 5's line of the press: the choice that the hub keeps
+    now, and what it means for the agent. A session's list of tools is fixed at its start (listChanged false), so a
+    session that started with show me first gets gmail_send only at the next start. "" for a press of any other
+    question."""
+    name = " ".join(person["name"].split())
+    if choice == MAIL_SELF:
+        return (f" The hub keeps it as {name}'s choice for the emails that you send for them: you send them yourself, "
+                f"and tell them what went. If this session has no gmail_send, the next session that works for them "
+                f"has it.")
+    if choice == MAIL_FIRST:
+        return (f" The hub keeps it as {name}'s choice for the emails that you send for them: from now on no session "
+                f"that works for them sends one. Make each email with gmail_draft, and show it to them.")
+    return ""
+
+
+def mail_drafts_words(agent, email):
+    """t_gmail_draft's words for a session that works for a person, also while the mail choice does not hold (section 6
+    (a)): on a grant of drafts only, the one sentence that the person reads with each draft, for the agent to give
+    them in their language; for a person whose role has its tools off, where no email goes by itself for their work
+    (a grant of drafts only, or of send while people.apart is on), that the team answers, with no person named.
+    "" for each other session and for the owner's. With no owner's name, the sentence is English only: a Spanish form
+    for "the owner of this fleet" waits for the owner's yes. read_row only."""
+    person = mail_person(agent)
+    row = read_row("SELECT * FROM people WHERE id=?", (person,)) if is_person(person) else None
+    level = google_grant(agent, "gmail")[1]
+    if row is None or not mail_listed(person, agent):     # no name to an agent off their list
+        return ""
+    name = " ".join(row["name"].split())
+    if not person_access(row)["tools"]:
+        if level == "write" or (level == "send" and people_apart()):
+            return (f"\n\n{name}'s role has its tools off, so no email goes by itself for their work: the owner or the "
+                    f"team sends it from the Drafts. Tell {name} in your own words that the team will answer, and name "
+                    f"no person.")
+        return ""
+    if level != "write":
+        return ""
+    who, owner = agent_display(agent), " ".join(str(setting("owner.name") or "").split())
+    en = (f"{who} can only prepare drafts. Your mail is in the Drafts of {email}: to send it, ask "
+          f"{owner or 'the owner of this fleet'}.")
+    es = (f" or \"{who} solo puede preparar borradores. Tu correo está en Borradores de {email}: para enviarlo, habla "
+          f"con {owner}.\"") if owner else ""
+    return (f"\n\nYour Gmail grant is drafts only, so this email goes only when somebody sends it from the Drafts. "
+            f"Tell {name} so with this draft, in their language, in these words: \"{en}\"{es}")
+
+
+def duty_request_person(value, caller):
+    """set_duty's standing_request: the person (people.id) whose report_up of kind standing_request (UP-<id>) the duty
+    does, by B5's label of the report's own task, or None with no value. Only the manager, or the agent that the
+    person asked, names a request: the link between a duty and a request is its word. The duty's holder can be another
+    agent: its sessions then keep the person's choice for that holder (mail_choices is for each person and agent).
+    A ToolError, which names nobody, for a report that is no standing request for a person, or of another agent's,
+    named by any other caller. read_row only."""
+    if value in (None, ""):
+        return None
+    r = read_row("SELECT kind, from_agent, from_task FROM reports WHERE id=?", (parse_report(value),))
+    label = task_person(r["from_task"]) if r and r["kind"] == STANDING_REQUEST and r["from_task"] and \
+        (caller == manager_name() or r["from_agent"] == caller) else None
+    if not is_person(label) or label == NO_PERSON:
+        raise ToolError(f"standing_request is the UP-<id> of a report_up of kind standing_request for a person, sent "
+                        f"by you, or by any agent when the manager names it: {value} is not one.")
+    return label
 
 # ---- owner attachments (owner feature attachments)
 # The owner sends files with a message, from the Mac app or from the phone. The bytes never enter git: the hub keeps
@@ -49913,13 +50296,15 @@ def duty_save_rows(body, want, by, t0, old=None, reads=0, command=None):
         new_id = DB.execute(
             "INSERT INTO responsibilities(agent,text,"
             "state,revision,created,updated,created_by,request_id,tools,servers,lists,report_to,outside_reads,"
-            "person,what) VALUES(?,?,'active',1,?,?,?,?,?,?,?,?,?,?,?)",
+            "person,what,request_person) VALUES(?,?,'active',1,?,?,?,?,?,?,?,?,?,?,?,?)",
             (body["agent"], body["text"], t0, t0, by if person is None else f"P-{person}",
              body.get("request_id") or "",
              None if body.get("tools") is None else json.dumps(body["tools"]),
              None if body.get("servers") is None else json.dumps(body["servers"]), body.get("lists"),
              None if body.get("report_to") is None else json.dumps(body["report_to"]), reads, person,
-             body.get("what") if person is not None else None)).lastrowid
+             body.get("what") if person is not None else None,
+             # P2 piece 2: the person of the standing request that set_duty names; never on a W1 duty
+             body.get("request_person") if person is None else None)).lastrowid
         DB.execute("INSERT INTO duty_history(responsibility,ts,by,kind,detail) VALUES(?,?,?,'created',?)",
                    (new_id, t0, by, duty_name(body["text"])))
     else:
@@ -49927,13 +50312,15 @@ def duty_save_rows(body, want, by, t0, old=None, reads=0, command=None):
         changed = [k for k in ("agent", "text", "tools", "servers", "lists", "report_to")
                    if body.get(k) != before[k]]
         # the count follows the words: a save of the watches alone vouches for no words (a NULL stays NULL)
+        # P2 piece 2: a change keeps the person of the first standing request; one with none sets it (set_duty)
         DB.execute("UPDATE responsibilities SET agent=?, text=?, tools=?, servers=?, lists=?, report_to=?, "
                    "revision=revision+1, updated=?, outside_reads=CASE WHEN ? THEN "
-                   "MAX(COALESCE(outside_reads,0),?) ELSE outside_reads END WHERE id=?",
+                   "MAX(COALESCE(outside_reads,0),?) ELSE outside_reads END, "
+                   "request_person=COALESCE(request_person, ?) WHERE id=?",
                    (body["agent"], body["text"], None if body.get("tools") is None else json.dumps(body["tools"]),
                     None if body.get("servers") is None else json.dumps(body["servers"]), body.get("lists"),
                     None if body.get("report_to") is None else json.dumps(body["report_to"]), t0,
-                    int("text" in changed), reads, new_id))
+                    int("text" in changed), reads, body.get("request_person"), new_id))
         DB.execute("INSERT INTO duty_history(responsibility,ts,by,kind,detail) VALUES(?,?,?,'edited',?)",
                    (new_id, t0, by, ", ".join(changed) or "no field"))
     keep_command(command, {"responsibility": new_id, "revision": (old["revision"] + 1) if old else 1,
@@ -53357,7 +53744,16 @@ def t_set_duty(agent, a):
     except ValueError as e:
         raise ToolError(f"{e}.") from None
     guard(agent, data.get("text", ""))
-    fields = {"responsibility": duty_id, **{k: body[k] for k in sorted(body)}}
+    # P2 piece 2: the person whose standing request this duty does, whose mail choice its sessions keep; a duty keeps
+    # the person of its first request, so that a later write never moves it to another person
+    person = duty_request_person(a.get("standing_request"), agent)
+    # (a W1 duty, of a person's own press, takes none: the W1 refusal above comes first)
+    held_row = duty_row(duty_id) if duty_id is not None and person is not None else None
+    if held_row is not None and held_row["request_person"] not in (None, person):
+        raise ToolError(f"{rref(duty_id)} does the standing request of another person already, and keeps it: set a "
+                        f"new duty for this one.")
+    fields = {"responsibility": duty_id, **{k: body[k] for k in sorted(body)},
+              **({"request_person": person} if person is not None else {})}
     command, stored = agent_write(agent, "set_duty", a, fields)
     if stored:
         return stored["text"]
@@ -53375,8 +53771,8 @@ def t_set_duty(agent, a):
             rule_title(w["title"], trigger_row(w["trigger"]) if w["trigger"] is not None else None, "watch.title",
                        None)
     try:
-        r = duty_save(dict(body, request_id=command[1]), agent, now(),
-                      duty_id=duty_id, command=command)
+        r = duty_save(dict(body, request_id=command[1], **({"request_person": person} if person is not None else {})),
+                      agent, now(), duty_id=duty_id, command=command)
     except Refusal as e:
         raise ToolError(str(e)) from None
     duty_seen_set(key, {r["id"]: duty_mark_after(seen, before, duty_read_mark(r))})     # its own write: read
@@ -67444,6 +67840,9 @@ TOOLS = [
         "draft": {"type": "string", "description": "The Draft ID of your gmail_draft, with Gmail send: the person "
                                                    "reads the hub's text of it and presses Send or Not now, and this "
                                                    "task waits. text: your words beside it, at most 400 characters"},
+        "mail_choice": {"type": "string", "enum": sorted(MAIL_LABELS),
+                        "description": "Only when gmail_send tells you to ask: the person's language, for the hub's "
+                                       "two answers"},
         "files": CHAT_FILES_FIELD},
        ["person", "text", "request_id"])),
     ("manager", "create_task", t_create_task,
@@ -68398,6 +68797,8 @@ TOOLS = [
         "report_to": {"type": "array", "items": {"type": "string"}, "description": "Only for a holder whose Shell "
                       "box is off: at most 4 duties, for example R-5, that the sessions of its cases may send a "
                       "typed report to (report_defect). Each one's holder must have its Shell box on."},
+        "standing_request": {"type": "string", "description": "For a duty that does a person's standing request: "
+                             "its report, UP-<id>. Its sessions then keep that person's choices"},
         "task_id": TASK_ID}, ["request_id"])),
     ("manager", "grant_access", t_grant_access,
      "Give one agent one thing that the owner already brought into the fleet: a repository, a secret, a Google "
@@ -69603,7 +70004,9 @@ def tools_for(agent, context=None, cut=True):
             # call_api: only for an agent whose machine has the vault broker
             (name != "call_api" or agents()[agent].get("vault") == "broker") and
             # owner feature google: the tools of the agent's levels in team.json now
-            (name not in GOOGLE_TOOLS or google_allowed(agent, name))]
+            (name not in GOOGLE_TOOLS or google_allowed(agent, name)) and
+            # P2 piece 2: no gmail_send for a person who chose to see each email first (call_tool holds the call too)
+            (name != "gmail_send" or mail_send_offered(agent, context))]
     # CHAT-APPS.md 20: a session that can send no file up, other than the owner's own chat, names none, so its message
     # tools have no `files` (a closed or a narrowed conversation, a Shell-off agent's sessions): chat_files_refused
     # refuses it there all the same.
@@ -69883,6 +70286,17 @@ def call_tool(agent, name, args, context=None):
         conversation = conversation_context(agent, context)
         if conversation:
             conv, person = conversation_fence(agent, context)   # a window that the owner closed says STOP, not "no such tool"
+        if name == "gmail_send":
+            # P2 piece 2 (p2-front-door.md section 6): only the hub sends for a person who chose to see each email
+            # first, and nothing goes before their choice. Read at the call, with the choice of now, whatever list
+            # the session got at its start, and for a name that a model typed with no offer too. A repeat of a send
+            # whose receipt is kept reads its first answer (mail_send_kept). The words go to a session with the
+            # agent's Gmail tools, whose gmail_draft they name; any other session gets the words of no such tool
+            CALL.mail_kept = mail_send_kept(agent, args)
+            why = None if CALL.mail_kept else mail_send_refusal(agent, context)
+            if why:
+                raise ToolError(why if any(t["name"] == "gmail_draft" for t in tools_for(agent, context)) else
+                                f"You have no tool named {name}.")
         if not any(t["name"] == name for t in tools_for(agent, context)):
             raise ToolError(apart_refusal(agent, name, context) or f"You have no tool named {name}.")
         if conversation and name not in CONVERSATION_WORK_TOOLS and conversation_works(person, agent):
@@ -69994,6 +70408,7 @@ def call_tool(agent, name, args, context=None):
     finally:
         CALL.context = CALL.folder = None
         CALL.heads = ()
+        CALL.mail_kept = False
 
 
 # ---------------------------------------------------------------- overview and board
@@ -83364,7 +83779,8 @@ AGENT_COLUMNS = (
     ("link_codes", "agent"),                # Telegram (CHAT-APPS.md 19.4): the agent whose bot a person's invite opens
     ("action_yes", "agent"), ("action_yes", "by"),     # D143: the owner's yes for a customer action of the agent
     ("profile_orders", "agent"),            # F15 piece 2: the orders that put its profile in order with no card
-    ("acts", "agent"))                      # P1 T1: whose act waits for a person (p1-today.md section 4)
+    ("acts", "agent"),                      # P1 T1: whose act waits for a person (p1-today.md section 4)
+    ("mail_choices", "agent"))              # P2 piece 2: the agent whose emails a person's choice is for
 # The tables with one row for each agent. A row under the new name is what an agent of that name left before it
 # was removed by hand, so it goes first, and the renamed agent's own row takes the name.
 AGENT_ROWS = {"agents": "name", "agent_usage": "name", "machine_status": "agent", "machine_updates": "agent",
@@ -83376,7 +83792,9 @@ AGENT_ROWS = {"agents": "name", "agent_usage": "name", "machine_status": "agent"
               # that name: they go, so that no person and no role gets the renamed agent, which the owner never gave
               # them, and a pair that both agents name does not stop the rename (PRIMARY KEY). rename_agent refuses a
               # name of the team and a name with a row in `agents`, so these are rows of a gone agent only.
-              "person_agents": "agent", "person_scopes": "agent", "role_sets": "agent"}
+              "person_agents": "agent", "person_scopes": "agent", "role_sets": "agent",
+              # P2 piece 2: a person's choice for an earlier agent of that name, which they never made for this one
+              "mail_choices": "agent"}
 # The hub's own notes about one agent in kv, each kept under a prefix and the agent's name. test_rename reads every
 # kv key the code builds from a value, so a new prefix is placed here or named there with what it holds.
 AGENT_KV = ("account_refused:",     # account_refused, 23 November 2026
@@ -84158,7 +84576,9 @@ AGENT_REMOVAL = {
     ("profile_orders", "agent"): "delete",      # F15 piece 2: the orders of its profile, which leaves with it
     # P1 T1: its acts, which no press or answer reaches once it is gone, and never a new agent of its name; their
     # presses go with them (remove_rows)
-    ("acts", "agent"): "delete"}
+    ("acts", "agent"): "delete",
+    # P2 piece 2: each person's choice of how it sends their emails, which no new agent of its name takes
+    ("mail_choices", "agent"): "delete"}
 REMOVAL_WHERE = {
     ("triggers", "agent"): "state='deleted'",       # remove_rows has put each of its rules in that state
     # an item that a conversation raised is that conversation's, and a conversation with no message is no history
@@ -104649,6 +105069,9 @@ class Handler(BaseHTTPRequestHandler):
             changed = sorted(set(body) - {"id"})
             done = ([], [], [])
             with transaction():
+                # P2 piece 2: the mail choices as they were, for the agents that the whole save keeps (a role's set
+                # and the owner's ticks write the list one after the other, and each write drops what it leaves out)
+                kept = DB.execute("SELECT * FROM mail_choices WHERE person=?", (p["id"],)).fetchall()
                 for field in ("name", "role", "note", "daily"):
                     if field in body:
                         DB.execute(f"UPDATE people SET {field}=? WHERE id=?", (body[field], p["id"]))
@@ -104668,6 +105091,7 @@ class Handler(BaseHTTPRequestHandler):
                     person_agents_rows(p, body["agents"], t0)
                 if "scopes" in body:        # person access plan, sections 2 and 7
                     done = tuple(one + more for one, more in zip(done, person_scope_rows(p, body["scopes"], t0)))
+                mail_kept_rows(p["id"], kept)
             # after the commit, as person_remove ends a removed person's work: the open work that a newly narrowed
             # conversation opened before its list, and the tokens that the hub kept for the changed conversations
             person_scope_done(p, *done)

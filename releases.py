@@ -1404,6 +1404,15 @@ def unconfirmed(version):
             f"itself.")
 
 
+MERGE_IDENTITY = "Founderizer <releases@founderizer.invalid>"     # the author and committer of each merge (merge)
+# No hook and no monitor of files runs in the release's clone (Hub core's readers, 29 November 2026): the hooks of
+# core.hooksPath, and a post-checkout hook that init.templateDir puts into a new clone, run as programs at a checkout
+# or a reset, and a monitor of files (core.fsmonitor) could change the index that the merge's tree is written from.
+# The clone is made with no template, and each git command in it has these. The push and the fetch keep their own
+# argv: a hook there can only refuse them.
+HOOKLESS = ("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=")
+
+
 class Update:
     """One update run of one fleet.
 
@@ -1550,16 +1559,19 @@ class Update:
 
     def in_clone(self):
         """The merge and the three checks, in a clone, then the push and this checkout's own fast-forward."""
-        code, _, err = self.run(["git", "clone", "-q", "--shared", self.kit, self.clone])
+        # HOOKLESS before `clone` for its own checkout (a -c of git beats GIT_CONFIG_* of the environment), and after
+        # it for the clone's own config, which beats a global file of git's configuration at each later command
+        code, _, err = self.run(["git", *HOOKLESS, "clone", "-q", "--shared", "--template=", *HOOKLESS, self.kit,
+                                 self.clone])
         if code == 0:
-            code, _, err = self.git("checkout", "-q", self.pinned, cwd=self.clone, timeout=60)
+            code, _, err = self.clone_git("checkout", "-q", self.pinned)
         if code != 0:
             return self.answer(ROLLED_BACK, "clone", f"the update could not be prepared: {err[-200:]}",
                                room_cause(code, err))
         answer = self.merge()
         if answer:
             return answer
-        code, merged, _ = self.git("rev-parse", "HEAD", cwd=self.clone, timeout=60)
+        code, merged, _ = self.clone_git("rev-parse", "HEAD")
         if code != 0 or not REVISION.fullmatch(merged):
             return self.answer(ROLLED_BACK, "merge", "the merge left no commit")
         answer = self.checks() or self.take(self.pinned, merged)
@@ -1568,7 +1580,7 @@ class Update:
         return self.publish(merged)
 
     def clone_git(self, *args, timeout=60):
-        return self.git(*args, cwd=self.clone, timeout=timeout)
+        return self.git(*HOOKLESS, *args, cwd=self.clone, timeout=timeout)
 
     def merge(self, base=None):
         """The release onto this fleet's configuration ref, in the clone: one commit whose parents are `base` and the
@@ -1587,7 +1599,6 @@ class Update:
         import lifecycle
         base = base or self.pinned
         version, revision = self.manifest["version"], self.manifest["revision"]
-        author = ["-c", "user.name=Founderizer", "-c", "user.email=releases@founderizer.invalid"]
         entries = []
         for rev, data in ((revision, False), (base, True)):
             code, out, err = self.clone_git("ls-tree", "-r", "-z", "--full-tree", rev)
@@ -1599,20 +1610,43 @@ class Update:
                 if path and path != lifecycle.RELEASE_FILE and lifecycle.data_path(path) == data:
                     entries.append(line)
         for args, given in ((["hash-object", "-w", "--stdin"], self.release_text()), (["read-tree", "--empty"], None)):
-            code, out, err = self.run(["git", "-C", self.clone, *args], timeout=60, input=given)
+            code, out, err = self.run(["git", "-C", self.clone, *HOOKLESS, *args], timeout=60, input=given)
             if code != 0:
                 return self.answer(ROLLED_BACK, "merge", f"release {version} could not be put together: "
                                                          f"{_line(err or out)}. The fleet stays at {self.pinned[:12]}.",
                                    room_cause(code, err, out))
             if given is not None:
                 entries.append(f"{lifecycle.DATA_MODE} blob {out}\t{lifecycle.RELEASE_FILE}")
-        code, out, err = self.run(["git", "-C", self.clone, "update-index", "-z", "--index-info"], timeout=60,
+        code, out, err = self.run(["git", "-C", self.clone, *HOOKLESS, "update-index", "-z", "--index-info"],
+                                  timeout=60,
                                   input="".join(one + "\0" for one in entries))
         tree = self.clone_git("write-tree")[1] if code == 0 else ""
-        commit = self.run(["git", "-C", self.clone, *author, "commit-tree", tree, "-p", base, "-p", revision, "-m",
-                           f"Take release {version} ({revision[:12]})"], timeout=60)[1] if REVISION.fullmatch(tree) \
-            else ""
+        # The commit is written whole (hash-object), with the release job's identity in it: commit-tree took the author
+        # and the committer from git's configuration (author.* over user.*) and from GIT_AUTHOR_* and GIT_COMMITTER_* of
+        # the environment over any -c, so a machine's own could give the merge commits of its fleet the author mail of
+        # a mark that its helper reads (lifecycle.SKILL_GIFT_MAIL; Release's readers of 28 and 29 November 2026).
+        read = self.clone_git("rev-parse", f"{base}^{{commit}}", f"{revision}^{{commit}}") \
+            if REVISION.fullmatch(tree) else (1, "", "")
+        parents = read[1].split() if read[0] == 0 else []
+        stamp = f"{int(time.time())} +0000"
+        # The tree that git wrote holds exactly the entries that the merge gave its index: else a hook or a monitor of
+        # files changed the index in between, and the merge stops before its commit.
+        changed = f"release {version} could not be committed onto this fleet: the tree that git wrote is not the " \
+                  f"one that the merge gave it (a hook or another program changed it). The fleet stays at " \
+                  f"{self.pinned[:12]}."
+        written = self.clone_git("ls-tree", "-r", "-z", "--full-tree", tree) if REVISION.fullmatch(tree) \
+            else (1, "", "")
+        if REVISION.fullmatch(tree) and (written[0] != 0 or set(filter(None, written[1].split("\0"))) != set(entries)):
+            return self.answer(ROLLED_BACK, "merge", changed)
+        commit = self.run(["git", "-C", self.clone, *HOOKLESS, "hash-object", "-t", "commit", "-w", "--stdin"],
+                          timeout=60,
+                          input=f"tree {tree}\n" + "".join(f"parent {one}\n" for one in parents)
+                          + f"author {MERGE_IDENTITY} {stamp}\ncommitter {MERGE_IDENTITY} {stamp}\n\n"
+                          f"Take release {version} ({revision[:12]})\n")[1] \
+            if len(parents) == 2 and all(REVISION.fullmatch(one) for one in parents) else ""
         reset = self.clone_git("reset", "-q", "--hard", commit) if REVISION.fullmatch(commit) else (1, "", "")
+        if reset[0] == 0 and self.clone_git("rev-parse", "HEAD^{tree}")[1] != tree:     # a rewrite after the commit
+            return self.answer(ROLLED_BACK, "merge", changed)
         if reset[0] != 0:
             return self.answer(ROLLED_BACK, "merge", f"release {version} could not be committed onto this fleet: "
                                                      f"{_line(err or out) or 'git made no commit'}. The fleet stays "
