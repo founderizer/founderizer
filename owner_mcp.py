@@ -1293,7 +1293,8 @@ FILES_WITH_A_CHOICE = ("A choice or choices carries no file, as in the Founderiz
 def answer_need(args):
     if args.get("attachments") and (args.get("choice") is not None or args.get("choices") is not None):
         raise Refused(FILES_WITH_A_CHOICE)
-    body = {k: args[k] for k in ("answer", "choice", "choices", "attachments") if args.get(k) is not None}
+    # steps: the whole press of a card with steps (owner API 1.404), one index for each question, as the app sends it
+    body = {k: args[k] for k in ("answer", "choice", "choices", "steps", "attachments") if args.get(k) is not None}
     return command(f"/ui/needs/{whole_number(args, 'need')}", body, "the answer", args.get("request_id"))
 
 
@@ -5600,7 +5601,9 @@ def tools():
              "answer_needs_you", "Answer one Needs-you item: words only for an item with no options (the hub "
                                  "refuses an AI session's words to an item that has them), or choice, the index of "
                                  "one option the item offers, or choices, the indexes of the options it lets the owner tick together "
-                                 "(its multi). Not for a secret's value, which never goes through a tool. When the "
+                                 "(its multi), or steps on an item with steps, one index for each of its questions in "
+                                 "one press (an ends option of question 1 goes as choice). Not for a secret's value, "
+                                 "which never goes through a tool. When the "
                                  "item has pictures, see each one with read_attachment before you choose. Words "
                                  "that ask something back are an answer too: the item closes, "
                                  "and the manager replies with a new item. A yes of a team card (the manager's plan) "
@@ -5613,6 +5616,7 @@ def tools():
                                  "on the page conversation.",
              {"need": S["int"], "answer": S["text"], "choice": S["int"],
               "choices": {"type": "array", "items": {"type": "integer"}},
+              "steps": {"type": "array", "items": {"type": "integer"}},
               "attachments": {"type": "array", "items": {"type": "integer"}}, **rid}, ("need",), answer_need),
         tool("Needs you",
              "clarify_needs_you", "Send the owner's message to the manager under one open Needs-you item, before "

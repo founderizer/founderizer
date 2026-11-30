@@ -713,6 +713,26 @@ class FromNothing(WithServer):
         self.assertIsNone(hub.q1("SELECT answer FROM needs WHERE id=?", (nid,))["answer"])
         self.assertTrue(client.call("answer_needs_you", need=nid, choice=1)["ok"])
         self.assertEqual(hub.q1("SELECT answer FROM needs WHERE id=?", (nid,))["answer"], "Stay at 70")
+        # Piece S of the steps card (owner API 1.404): an AI session's whole press of a card with steps is the app's
+        # press, a line for each question with its label, the first index as chosen and the list apart; with words it
+        # is no press, and the card stays open. A bug here drops steps on the way, and the card cannot be answered
+        # from an AI session once the cards come.
+        with patch.object(hub, "app_not_drawing", lambda name: None):       # each app of the owner's draws steps
+            raised, error = hub.call_tool("manager", "raise_needs_you", {
+                "title": "Switch the mail vendor?", "why": "Sends fail twice a week.", "reason": "money",
+                "steps": [{"label": "Vendor", "options": ["Use Postmark", "Use Mailgun", "No"],
+                           "recommended": "Use Postmark", "ends": ["No"]},
+                          {"label": "Plan", "question": "Which plan?", "options": ["Monthly", "Yearly", "Two years"],
+                           "recommended": "Yearly"}]})
+            self.assertFalse(error, raised)
+            nid = hub.q1("SELECT id FROM needs ORDER BY id DESC")["id"]
+            with self.assertRaises(Refused):
+                client.call("answer_needs_you", need=nid, steps=[0], answer="Later, after the review.")
+            self.assertIsNone(hub.q1("SELECT answer FROM needs WHERE id=?", (nid,))["answer"])
+            self.assertTrue(client.call("answer_needs_you", need=nid, steps=[0, 2])["ok"])
+        row = hub.q1("SELECT answer, chosen, step_chose, chose FROM needs WHERE id=?", (nid,))
+        self.assertEqual((row["answer"], row["chosen"], json.loads(row["step_chose"]), row["chose"]),
+                         ("Vendor: Use Postmark\nPlan: Two years", 0, [0, 2], None))
 
         self.assertEqual(client.call("goal_state", id=goal, action="pause", note="later")["goal"]["state"], "paused")
         self.assertEqual(client.call("duty_state", id=duty, action="pause")["responsibility"]["state"], "paused")
@@ -4833,6 +4853,7 @@ def parity_cases():
     case("answer_needs_you: a choice", "answer_needs_you", {"need": 4, "choice": 1}, app_lists=True)
     case("answer_needs_you: choices", "answer_needs_you", {"need": 4.0, "choices": [0, 2]})
     case("answer_needs_you: words", "answer_needs_you", {"need": "5", "answer": "Yes, but later."})
+    case("answer_needs_you: steps", "answer_needs_you", {"need": 6, "steps": [0, 2]})
     # Files go with words or alone, as in the app; beside a choice or choices they are refused before any request, and
     # an empty list is no file (Python's truth, which the program inside the app copies).
     case("answer_needs_you: words with files", "answer_needs_you",
