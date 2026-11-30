@@ -31207,16 +31207,17 @@ OWNER_FILE_WAIT = 2        # seconds that the owner's upload waits for another f
 
 
 def owner_file_checked(data):
-    """The owner's own file from his apps (POST /ui/attachments): no registered login in any text that its bytes give,
-    searched as a chat app's file is (inbound_texts_searched), the entries of a ZIP included: his apps send a file whose
-    bytes pass no check of its type, and are no UTF-8 text, in a ZIP of their own (zip_pieces, owner API 1.399).
-    Unlike a person's file, a file whose search would cost more than its bounds, or whose reader meets one of its own
-    (ReaderBound: what a PDF, an Office file, a PNG or a ZIP unpacks), is taken, searched up to them, and not refused
-    (TooCostly): it is his own work, and a refusal that he cannot act on (a large PDF on a hub with many saved logins,
-    a spreadsheet of 10 MB with 100 MB of sheets) would stop it, while the bounds are there so that a stranger's file
-    never holds the hub. For the same reason his check waits at most OWNER_FILE_WAIT
-    seconds for another file's check (CHAT_FILE_CHECKS) and is skipped after that: his app's upload ends after 10
-    seconds."""
+    """The owner's own file from the owner's apps (POST /ui/attachments): no registered login in any text that its
+    bytes give, searched as a chat app's file is (inbound_texts_searched), the entries of a ZIP included: the owner's
+    apps send a file whose bytes pass no check of its type, and are no UTF-8 text, in a ZIP of their own (zip_pieces,
+    owner API 1.399). Unlike a person's file, a file whose search would cost more than its bounds, or whose reader
+    meets one of its own (ReaderBound: what a PDF, an Office file, a PNG or a ZIP unpacks), is taken, searched up to
+    them, and not refused (TooCostly): it is the owner's own work, and a refusal that the owner cannot act on (a large
+    PDF on a hub with many saved logins, a spreadsheet of 10 MB with 100 MB of sheets) would stop it, while the bounds
+    are there so that a stranger's file never holds the hub. For the same reason the owner's check waits at most
+    OWNER_FILE_WAIT seconds for another file's check (CHAT_FILE_CHECKS) and is skipped after that: the owner's apps
+    wait at least 30 seconds with no data for the answer after the last bytes of an upload
+    (MessageAttachment.uploadIdle in FleetCore), and the owner's upload must not wait behind a stranger's file."""
     if not CHAT_FILE_CHECKS.acquire(timeout=OWNER_FILE_WAIT):
         return
     try:
