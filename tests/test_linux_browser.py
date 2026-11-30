@@ -3,18 +3,24 @@ MCP server that a browser task's session gets, the closes and starts at waits, t
 ended, and `Helper.sweep_browser` (S2a), which stops an agent's browser and screen-sharing units where no open task
 holds them. The live checks of 17 November 2026 on a throwaway x86 Ubuntu 24.04 server ran the real Claude Code
 2.1.311 and Codex 0.169.0 through all of it; these tests keep what those checks found."""
+import ast
 import contextlib
+import inspect
 import io
+import ipaddress
 import json
 import os
 import re
+import select
 import shlex
+import signal
 import socket
 import sqlite3
 import struct
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 import types
@@ -25,6 +31,7 @@ from unittest.mock import patch
 import fleet
 import hub
 import lifecycle
+import server
 from leftovers import scratch_home
 
 STOPS = [["systemctl", "--user", "--no-block", "stop", "fleet_browser.service"],
@@ -126,6 +133,25 @@ class SweepBrowser(unittest.TestCase):
         self.assertEqual((stops, at), (STOPS, 5000.0 - fleet.PLACES_EVERY + 60))
         self.assertEqual(self.sweep(["T-1"], [], at=at, now=5059.0), ([], at))
         self.assertEqual(self.sweep(["T-1"], [], at=at, now=5060.0)[0], STOPS)
+
+    def test_an_untick_keeps_the_browser_data_while_a_browser_step_has_not_ended(self):
+        """B5 piece 4: a Browser box that went off ends each browser step first, and its browser data goes only once
+        systemd says that each step's scope ended; until then the sweep comes again a minute later."""
+        run_dir = tempfile.mkdtemp(prefix="fleet-step-run-")
+        self.addCleanup(lambda: __import__("shutil").rmtree(run_dir, True))
+        step = Path(run_dir, lifecycle.STEP_FOLDER, "T-9-1")
+        (step / "profile").mkdir(parents=True)
+        gone = []
+        with patch.dict(os.environ, {"XDG_RUNTIME_DIR": run_dir}):
+            with patch.object(fleet, "systemctl_user", step_systemd(active="active")[1]):
+                self.assertEqual(self.sweep(["T-1"], can=("shell",), gone=gone),
+                                 (STOPS, 5000.0 - fleet.PLACES_EVERY + 60))
+            self.assertEqual((gone, step.exists()), ([], True))
+            calls, call = step_systemd()
+            with patch.object(fleet, "systemctl_user", call):
+                self.sweep(["T-1"], can=("shell",), gone=gone)
+        self.assertEqual((gone, step.exists()), ([1], False))
+        self.assertIn(("stop", "fleet-step-T-9-1.scope"), calls)
 
     def test_an_untick_takes_the_agents_own_browser_data_away_once_its_units_ended(self):
         """The owner, 18 November 2026: "Yes, delete them". An agent whose Browser box is off keeps no Chrome profile
@@ -305,6 +331,35 @@ class ToolServer(unittest.TestCase):
         pages = [[{"name": "list_pages", "inputSchema": {}}], [{"name": "evaluate_script", "inputSchema": {}}]]
         tools = fleet.mcp_tool_list(sys.executable, ["-c", SERVER, json.dumps(pages)], timeout=20)
         self.assertEqual([t["name"] for t in tools], ["list_pages", "evaluate_script"])
+
+    def test_a_server_that_ends_says_its_own_reason_in_the_refusal(self):
+        """A tool server that ends before it answers (a browser step's filter where the hub's name has no address, or
+        whose step port is taken) is said to have ended, with its last line of standard error, which goes up the
+        line, and with no long wait. One that runs
+        but does not answer in time gives none: its usual words there are no cause."""
+        code = "import sys; sys.stderr.write('a first line\\nstep-browser: the hub has no address now\\n'); sys.exit(1)"
+        with self.assertRaises(fleet.Refused) as said:
+            fleet.mcp_tool_list(sys.executable, ["-c", code], timeout=20)
+        self.assertEqual(str(said.exception), "the browser's tool server ended before it answered initialize: "
+                                              "step-browser: the hub has no address now")
+
+        def broken(argv, stdin=None, stdout=None, stderr=None, env=None):     # its input broke as it ended (EPIPE)
+            stderr.write(b"step-browser: the step port 9501 is taken\n")
+            stderr.flush()
+            read, write = os.pipe()
+            os.close(write)
+            pipe = types.SimpleNamespace(write=lambda data: (_ for _ in ()).throw(BrokenPipeError(32, "Broken pipe")),
+                                         flush=lambda: None, close=lambda: None)
+            return types.SimpleNamespace(stdin=pipe, stdout=os.fdopen(read, "rb"), kill=lambda: None,
+                                         wait=lambda timeout=None: 1, poll=lambda: 1)
+        with self.assertRaises(fleet.Refused) as said:
+            fleet.mcp_tool_list(sys.executable, [], timeout=20, popen=broken)
+        self.assertEqual(str(said.exception), "the browser's tool server ended before it answered initialize: "
+                                              "step-browser: the step port 9501 is taken")
+        code = "import sys, time; sys.stderr.write('turning off usage statistics\\n'); time.sleep(30)"
+        with self.assertRaises(fleet.Refused) as said:
+            fleet.mcp_tool_list(sys.executable, ["-c", code], timeout=2)
+        self.assertTrue(str(said.exception).endswith("gave no answer to initialize in 2 s"), said.exception)
 
     def test_a_tool_or_an_input_that_is_not_pinned_gives_no_browser(self):
         schema = {"type": "object", "properties": {"url": {"type": "string"}}}
@@ -1739,6 +1794,1086 @@ class HubWaits(unittest.TestCase):
             hub.q("INSERT INTO agent_limits(agent,since,until,reset_known) VALUES('ivy',?,?,1)",
                   (hub.now(), hub.now() + 3600))
             self.assertEqual(hub.browser_waits("ivy"), {secret: "limit", colleague: "limit", working: "limit"})
+
+
+# ---- a colleague's browser step: a Chrome of its own (B5 piece 4, R7b; the five conditions of the area "Door and
+# security", 28 November 2026). The live part (a real Chrome against P19's cases) is part 2, on a throwaway server.
+
+STEP_NAMES = ["click", "close_page", "drag", "emulate", "fill", "fill_form", "get_console_message", "get_css_styles",
+              "handle_dialog", "hover", "list_console_messages", "list_pages", "navigate_page", "new_page", "press_key",
+              "resize_page", "select_page", "take_snapshot", "type_text", "wait_for"]
+CLOSED = {"role": "worker", "runtime": "claude", "can": [], "vault": "none",
+          "start": "claude --permission-mode dontAsk {chrome} {settings} {prompt}"}
+
+
+def step_systemd(units="", active="inactive"):
+    """A stand-in for systemctl_user for the step units: (its calls, the function). is-active says `active` for each
+    unit that it names; list-units lists `units`."""
+    calls = []
+
+    def call(*args, timeout=30):
+        calls.append(args)
+        if args[0] == "list-units":
+            return 0, units, ""
+        if args[0] == "is-active":
+            return (0 if active == "active" else 3), f"{active}\n" * (len(args) - 1), ""
+        return 0, "", ""
+    return calls, call
+
+
+class BrowserStep(unittest.TestCase):
+    """Helper.step_browser_start, step_browser_end and sweep_steps, and what each runtime offers a step's session."""
+
+    def setUp(self):
+        self.run_dir = tempfile.mkdtemp(prefix="fleet-step-run-")
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.run_dir, True))
+        self.root = Path(self.run_dir, lifecycle.STEP_FOLDER)
+        for p in (patch.dict(os.environ, {"XDG_RUNTIME_DIR": self.run_dir}),
+                  patch.object(fleet.sys, "platform", "linux")):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def start(self, h=None, reading="ready", fault=None, platform="linux", port=9512):
+        """One step_browser_start of T-1's attempt 2: (systemd's calls, what the tool check ran, each path that the
+        start wrote, the result or the refusal)."""
+        calls, call = step_systemd()
+        checked, wrote = {}, []
+
+        def tool_list(command, args, env=None, **_):
+            checked.update(command=command, args=list(args))
+            calls.append(("tool list",))
+            return [{"name": "list_pages", "inputSchema": {}}]
+
+        def tools_fault(tools):
+            checked["tools"] = tools
+            return fault
+
+        def mark(real, writes=lambda args: True):
+            def wrapped(path, *args, **kwargs):
+                if writes(args):
+                    wrote.append(os.path.abspath(path))
+                return real(path, *args, **kwargs)
+            return wrapped
+        writing = lambda args: bool(args and args[0] & (os.O_WRONLY | os.O_RDWR | os.O_CREAT))
+        real_open = open
+
+        def opened(path, mode="r", *args, **kwargs):
+            if any(m in mode for m in "wax+"):
+                wrote.append(os.path.abspath(path))
+            return real_open(path, mode, *args, **kwargs)
+        h = h or helper(CLOSED)
+        with patch.object(fleet.lifecycle, "browser_reading", lambda: {"state": reading}), \
+                patch.object(fleet, "package_ready", lambda package: {"program": ["/opt/node", "/opt/mcp.js"],
+                                                                      "path": "/bin"}), \
+                patch.object(fleet, "mcp_tool_list", tool_list), \
+                patch.object(fleet, "step_tools_fault", tools_fault), patch.object(fleet, "systemctl_user", call), \
+                patch.object(fleet, "step_port", lambda: port), \
+                patch.object(fleet.sys, "platform", platform), \
+                patch.object(os, "mkdir", mark(os.mkdir)), patch.object(os, "open", mark(os.open, writing)), \
+                patch.object(os, "chmod", mark(os.chmod)), patch.object(os, "replace", mark(os.replace)), \
+                patch("builtins.open", opened):
+            try:
+                result = fleet.Helper.step_browser_start(h, "T-1", 2)
+            except fleet.Refused as e:
+                result = e
+        return calls, checked, wrote, result
+
+    def test_the_step_s_tools_are_an_exact_allow_list_with_no_tool_that_reads_or_writes_a_file(self):
+        """Door's condition 3: the list names its tools one by one, each with the pin's input, and none of the tools
+        that take a file path; the step's server may give those five besides (the three trace tools its flag drops),
+        and a server that gives any other tool, or another input for one, gives no step."""
+        self.assertEqual(sorted(fleet.STEP_BROWSER_TOOLS), STEP_NAMES)
+        self.assertEqual({n: fleet.BROWSER_MCP_TOOLS[n] for n in STEP_NAMES}, fleet.STEP_BROWSER_TOOLS)
+        self.assertEqual(set(fleet.STEP_BROWSER_TOOLS) | set(fleet.STEP_BROWSER_CUT), set(fleet.BROWSER_MCP_TOOLS))
+        self.assertFalse(set(fleet.STEP_BROWSER_CUT) & set(fleet.STEP_BROWSER_TOOLS))
+        self.assertEqual(set(fleet.STEP_SERVER_TOOLS) - set(STEP_NAMES),
+                         {"lighthouse_audit", "screencast_start", "screencast_stop", "take_screenshot", "upload_file"})
+        schema = {"type": "object", "properties": {"url": {"type": "string"}}}
+        tools = [{"name": "new_page", "inputSchema": schema}, {"name": "upload_file", "inputSchema": {}}]
+        pinned = {t["name"]: fleet.tool_schema_hash(t["inputSchema"]) for t in tools}
+        self.assertIsNone(fleet.browser_tools_fault(tools, pinned))
+        self.assertIn("more ['evaluate_script']",
+                      fleet.browser_tools_fault(tools + [{"name": "evaluate_script", "inputSchema": {}}], pinned))
+        wider = dict(schema, properties=dict(schema["properties"], filePath={"type": "string"}))
+        self.assertIn("new_page", fleet.browser_tools_fault([dict(tools[0], inputSchema=wider), tools[1]], pinned))
+
+    def test_a_start_gives_a_chrome_of_the_step_s_own_with_no_devtools_port_and_writes_only_its_own_folder(self):
+        """Interface item 1 and 2: the tool in browser_tool's shape, with the step's tools; the server starts the
+        step's Chrome itself (no --browserUrl, no DevTools port) on a fresh profile in the step's own folder of mode
+        700, each folder in it 700 too, also under a umask that gives a group its writes (the live proof's 775), each
+        request through a proxy, also for loopback, WebRTC only through it and with no mDNS responder, no window, no
+        file: address, only http, https, ws and wss addresses (that a WebSocket to a public site then goes to the
+        proxy is the live re-check's claim; this test checks the flags), no name that Chrome's own resolver finds
+        (each one goes to the proxy), no download of Chrome's own components into the folder in memory; downloads
+        denied in that profile. The session's server is the step's filter, whose proxy takes the agent's step port,
+        with the server as its child, in the step's scope; the check ran it so and read what the session sees
+        (step_tools_fault), and the check's own scope ended right after it, so that the session's start finds the
+        scope's name free. Its server fetches no source map of its own, and Chrome's disk cache is capped: the step's
+        folder is in memory. Each path that the start wrote is in the step's folder: none in Chrome's managed policy
+        folder, which every Chrome of the server reads (Door's condition 1)."""
+        umask = os.umask(0o002)                # the user manager's own umask, under which the proof made 775
+        try:
+            calls, checked, wrote, tool = self.start()
+        finally:
+            os.umask(umask)
+        folder = str(self.root / "T-1-2")
+        self.assertEqual(set(tool), {"custom", "package", "args", "settings", "tools", "step"})
+        self.assertEqual((tool["package"], tool["settings"], tool["tools"]),
+                         (fleet.BROWSER_MCP_PACKAGE, fleet.BROWSER_MCP_SETTINGS, STEP_NAMES))
+        args = tool["args"]
+        self.assertFalse([a for a in args if a.split("=")[0] in ("--browserUrl", "--wsEndpoint", "--autoConnect",
+                                                                 "--isolated") or "remote-debugging" in a])
+        self.assertFalse([a for a in args if a.startswith("--proxyServer")])     # the filter's own proxy gives it
+        for arg in (f"--executablePath={fleet.BROWSER_CHROME}", f"--userDataDir={folder}/profile",
+                    "--chromeArg=--proxy-bypass-list=<-loopback>",
+                    "--chromeArg=--force-webrtc-ip-handling-policy=disable_non_proxied_udp", "--headless",
+                    "--fileNavigations=false", "--categoryPerformance=false", "--allowedUrlPattern=http://*:*/*",
+                    "--allowedUrlPattern=https://*:*/*", "--allowedUrlPattern=ws://*:*/*",
+                    "--allowedUrlPattern=wss://*:*/*", "--no-source-maps", "--chromeArg=--disable-component-update",
+                    "--chromeArg=--disable-features=WebRtcHideLocalIpsWithMdns,PersistentHistograms",
+                    "--chromeArg=--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
+                    f"--chromeArg=--disk-cache-size={fleet.STEP_CACHE}", *fleet.BROWSER_MCP_ARGS):
+            self.assertIn(arg, args)
+        for part in ("", "home", "tmp", "run", "profile", "profile/Default"):
+            self.assertEqual(os.stat(os.path.join(folder, part)).st_mode & 0o777, 0o700, part)
+        prefs = json.loads(Path(folder, "profile", "Default", "Preferences").read_text())
+        self.assertEqual(prefs["download_restrictions"], 3)
+        self.assertEqual(prefs["webrtc"]["ip_handling_policy"], "disable_non_proxied_udp")
+        self.assertEqual(checked["args"][checked["args"].index("--") + 1:],
+                         [sys.executable, *fleet.isolated_python(), os.path.join(fleet.KIT, "fleet.py"), "step-browser",
+                          folder,
+                          fleet.urllib.parse.urlsplit(fleet.HUB).hostname or "", "9512", "/opt/node", "/opt/mcp.js"] +
+                         args)
+        self.assertIn(f"--step={folder}", checked["args"])
+        self.assertEqual(checked["tools"], [{"name": "list_pages", "inputSchema": {}}])
+        self.assertEqual(calls[calls.index(("tool list",)) + 1], ("stop", "fleet-step-T-1-2.scope"))
+        self.assertTrue(wrote)
+        self.assertEqual([p for p in wrote if not p.startswith(str(self.root))], [])
+
+    def test_no_step_on_a_mac_without_its_own_user_its_parts_or_the_pinned_tools_and_a_failed_start_ends_whole(self):
+        """Interface item 1 and Door's condition 5: a Mac, an agent with no OS user of its own, a server whose
+        browser parts are not ready, and an agent with no step port in root's ports file (the gate would send its
+        Chrome's requests to its own handler, whom the proxy refuses) make nothing; nothing falls back to the agent's
+        own Chrome. A server that gives another tool leaves no folder, no scope and no proxy."""
+        for kwargs, h in ((dict(platform="darwin"), None), ({}, helper(CLOSED, own_user=lambda: False)),
+                          (dict(reading="missing"), None), (dict(port=None), None)):
+            calls, _, _, result = self.start(h=h, **kwargs)
+            self.assertIsInstance(result, fleet.Refused, kwargs)
+            self.assertFalse(self.root.exists(), kwargs)
+        self.assertEqual(str(result), fleet.STEP_NO_PORT)
+        calls, _, _, result = self.start(fault="its tools are not the pinned ones: more ['evaluate_script']")
+        self.assertIsInstance(result, fleet.Refused)
+        self.assertIn("evaluate_script", str(result))
+        self.assertEqual(calls[calls.index(("tool list",)) + 1:][:2],
+                         [("stop", "fleet-step-T-1-2.scope"), ("stop", "fleet-step-T-1-2.scope")])
+        self.assertEqual(os.listdir(self.root), [])
+
+    def test_a_step_of_another_task_of_the_agent_waits_and_a_new_attempt_does_not(self):
+        """A1: one step port gives one step at a time for each agent. While a step of another task of the agent has its
+        folder, a start is refused with D9's words, and makes nothing: no second session starts with no browser. A
+        new attempt of the same task ends its older step first and starts."""
+        (self.root / "T-9-1" / "profile").mkdir(parents=True)
+        calls, _, _, result = self.start()
+        self.assertEqual(str(result), "another browser step of this agent runs; this one starts when it ends")
+        self.assertEqual((sorted(os.listdir(self.root)), [c for c in calls if c[0] != "is-active"]), (["T-9-1"], []))
+        __import__("shutil").rmtree(self.root / "T-9-1")
+        (self.root / "T-1-1" / "profile").mkdir(parents=True)
+        calls, _, _, tool = self.start()
+        self.assertIsInstance(tool, dict)
+        self.assertEqual(sorted(os.listdir(self.root)), ["T-1-2"])
+        self.assertIn(("stop", "fleet-step-T-1-1.scope"), calls)
+
+    def test_a_step_ends_whole_once_and_again_with_nothing_left(self):
+        """Interface item 3: the end stops the scope (the filter with its proxy, the server and its Chrome), and its
+        folder goes only once systemd says that it ended; a second end finds nothing and says so. The end of a task's
+        steps takes each attempt of that task and no step of another task whose number starts the same."""
+        for key in ("T-1-1", "T-1-2", "T-10-1"):
+            (self.root / key / "profile").mkdir(parents=True)
+        h = helper(CLOSED)
+        calls, call = step_systemd(active="active")
+        with patch.object(fleet, "systemctl_user", call):
+            self.assertFalse(fleet.Helper.step_browser_end(h, "T-1", 1))       # a stop that systemd did not take
+        self.assertTrue((self.root / "T-1-1").exists())
+        calls, call = step_systemd()
+        with patch.object(fleet, "systemctl_user", call):
+            self.assertTrue(fleet.Helper.step_browser_end(h, "T-1"))
+            self.assertTrue(fleet.Helper.step_browser_end(h, "T-1"))
+            self.assertTrue(fleet.Helper.step_browser_end(h, "T-1", 1))
+        self.assertEqual(os.listdir(self.root), ["T-10-1"])
+        stops = [c for c in calls if c[0] == "stop"]
+        self.assertEqual(stops[:2], [("stop", "fleet-step-T-1-1.scope"), ("stop", "fleet-step-T-1-2.scope")])
+        self.assertNotIn("fleet-step-T-10-1.scope", [u for c in calls for u in c])
+
+    def test_the_sweep_ends_each_step_whose_session_ended_and_what_a_crash_left(self):
+        """Interface item 3, Vault's answer 1: at the helper's start and then at each poll, a step ends where its
+        task is not open, its task's window is gone, or the window runs another attempt; a scope that a crash left
+        with no folder ends at the start's reading of systemd. A step of an open task stays while tmux does not
+        answer, and nothing is decided before the hub named the open tasks."""
+        for key in ("T-1-1", "T-2-1", "T-3-1", "T-4-2"):
+            (self.root / key / "profile").mkdir(parents=True)
+        units = "fleet-step-T-5-1.scope loaded active running\nfleet-T-7.service loaded active running\n"
+
+        def sweep(open_tasks, answer):
+            h = helper(CLOSED, open_tasks=open_tasks)
+            calls, call = step_systemd(units)
+
+            def tmux(*args):
+                return answer(args)
+            with patch.object(fleet, "systemctl_user", call), patch.object(fleet, "tmux", tmux):
+                fleet.Helper.sweep_steps(h)
+            return sorted(c[1].split(".")[0][len("fleet-step-"):] for c in calls if c[0] == "stop")
+        lines = "T-1\tg1:1\nT-3x\tg1:1\nT-4\tg1:3\n"
+        listed = lambda args: subprocess.CompletedProcess(args, 0, lines, "")
+        silent = lambda args: subprocess.CompletedProcess(args, 124, "", "")
+        self.assertEqual(sweep(False, listed), [])
+        self.assertEqual(sweep(None, listed), [])
+        self.assertEqual(sweep(["T-1", "T-3", "T-4"], silent), ["T-2-1", "T-5-1"])
+        self.assertEqual(sweep(["T-1", "T-3", "T-4"], listed), ["T-3-1", "T-4-2", "T-5-1"])
+        self.assertEqual(sorted(os.listdir(self.root)), ["T-1-1"])
+        called = {n.func.attr for n in ast.walk(ast.parse(inspect.getsource(fleet.cmd_run)))
+                  if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)}
+        self.assertIn("sweep_steps", called)            # the helper's loop runs it at each poll
+
+    def test_a_step_s_task_gets_its_own_chrome_and_never_the_agent_s(self):
+        """Vault's answer 2: a closed start of a task of needs none whose extra block says browser_step true gets the
+        step's tool for its attempt, never the agent's own Chrome; a step in a start that is not closed, or of a task
+        that needs another browser, gets none and starts nothing, so that no step's Chrome reaches a session with
+        the agent's shell. A start without browser_step is as before."""
+        got = []
+        h = helper(CLOSED, step_browser_start=lambda task, attempt: got.append(("step", task, attempt)) or "step",
+                   browser_start=lambda task, **kwargs: got.append(("own", task)) or "own")
+        locked = {"locked": True, "built_ins": []}
+        self.assertEqual(fleet.Helper.task_browser(h, "T-1", {"browser_step": True, "attempt": 2, "shell_off": locked},
+                                                   "none"), "step")
+        for extra, needs in (({"browser_step": True, "attempt": 2}, "none"),
+                             ({"browser_step": True, "attempt": 2, "shell_off": True}, "none"),
+                             ({"browser_step": True, "attempt": 2, "shell_off": locked}, "browser")):
+            with self.assertRaises(fleet.Refused):
+                fleet.Helper.task_browser(h, "T-1", extra, needs)
+        self.assertEqual(fleet.Helper.task_browser(h, "T-1", {"attempt": 1}, "browser"), "own")
+        self.assertIsNone(fleet.Helper.task_browser(h, "T-1", {"browser_step": "yes"}, "none"))
+        self.assertEqual(got, [("step", "T-1", 2), ("own", "T-1")])
+
+    def handled(self, event, h=None, active="inactive", **patches):
+        """One Helper.handle of `event` on a helper of the agent ivy: (systemd's calls, the refusal or None)."""
+        calls, call = step_systemd(active=active)
+        h = h or fleet.Helper("ivy", dict(CLAUDE))
+        with patch.object(h, "look", return_value=[]), patch.object(h, "say"), patch.object(h, "sync_checkout"), \
+                patch.object(fleet, "systemctl_user", call), patch("fleet.http", return_value=(200, {})), \
+                patch("fleet.tmux", return_value=subprocess.CompletedProcess([], 0, "", "")), \
+                patch("fleet.start_refusal", lambda *a, **k: None), patch("fleet.programs_wait", lambda *a, **k: None):
+            with contextlib.ExitStack() as stack:
+                for name, value in patches.items():
+                    stack.enter_context(patch.object(fleet, name, value))
+                try:
+                    h.handle(event)
+                except Exception as e:      # a Refused, or the fault of a start
+                    return calls, e
+        return calls, None
+
+    def test_a_stop_a_move_and_a_failed_start_end_the_task_s_step(self):
+        """Interface item 3, Vault's answer 2: the stop of a task ends each of its steps, and says so again while
+        systemd has not ended its scope (the event comes again); an agent that moved away leaves no step; a start
+        whose session cannot start after the step's start ends that step, and never closes the agent's own Chrome."""
+        (self.root / "T-7-2" / "profile").mkdir(parents=True)
+        stop = {"id": 4, "kind": "stop", "task": "T-7", "extra": {"needs": "none", "generation": "g"}}
+        calls, refused = self.handled(stop, active="active")
+        self.assertIn("browser step", str(refused))
+        self.assertTrue((self.root / "T-7-2").exists())
+        calls, refused = self.handled(stop)
+        self.assertIsNone(refused)
+        self.assertIn(("stop", "fleet-step-T-7-2.scope"), calls)
+        self.assertFalse((self.root / "T-7-2").exists())
+        (self.root / "T-8-1" / "profile").mkdir(parents=True)
+        h = helper(CLOSED, agent="ivy", session="fleet-ivy", browser_data_gone=lambda: None)
+        calls, call = step_systemd()
+        with patch.object(fleet, "systemctl_user", call), patch.object(fleet, "tmux", lambda *a, **k: None), \
+                patch.object(fleet, "stop_browser_units", lambda *a: True), \
+                patch.object(fleet, "browser_units_ended", lambda *a: True), \
+                patch.object(fleet, "SESSIONS", str(Path(self.run_dir, "sessions"))), \
+                patch.object(fleet.subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(argv, 0, "", "")):
+            h.moved_away()
+        self.assertIn(("stop", "fleet-step-T-8-1.scope"), calls)
+        self.assertFalse((self.root / "T-8-1").exists())
+        ended, closed = [], []
+
+        def no_hub(*args, **kwargs):
+            raise OSError("the hub did not answer")
+        start = {"id": 9, "kind": "task", "task": "T-7", "text": "Read the page",
+                 "extra": {"generation": "g", "attempt": 2, "needs": "none", "browser_step": True,
+                           "shell_off": {"locked": True, "built_ins": []}}}
+        with patch.object(fleet.Helper, "step_browser_start", lambda self, task, attempt: {"tools": []}), \
+                patch.object(fleet.Helper, "step_browser_end",
+                             lambda self, task, attempt=None: ended.append((task, attempt)) or True), \
+                patch.object(fleet.Helper, "browser_close", lambda self: closed.append(1) or True):
+            calls, refused = self.handled(start, closed_program=lambda *a: None, closed_start=lambda *a: None,
+                                          session_credential=no_hub)
+        self.assertEqual((ended, closed), ([("T-7", 2)], []))
+
+    def test_the_step_s_server_runs_in_its_scope_with_its_own_home_and_no_session_bus(self):
+        """Door's condition 4: mcp-start runs a step's server through systemd-run, in the scope that step_end stops,
+        with one browser place of memory and no swap, and the kernel's end of one of its processes at that cap ends
+        all of them (OOMPolicy=kill); the server and its Chrome get the step's own HOME and TMPDIR
+        and no session bus (through which Chrome leaves the scope), and no other variable of the session. A folder
+        that is not a step's own starts nothing."""
+        step = self.root / "T-1-2"
+        for part in ("home", "tmp", "run"):
+            (step / part).mkdir(parents=True)
+        cwd = os.getcwd()
+        self.addCleanup(os.chdir, cwd)
+        ran = []
+        lifecycle.mcp_start([], "/bin", str(step / "run"), ["/opt/node", "/opt/mcp.js"],
+                            environ={"HOME": "/home/ivy", "GH_TOKEN": "gho_x", "DBUS_SESSION_BUS_ADDRESS": "unix:x"},
+                            execve=lambda program, argv, env: ran.append((argv, env)), step=str(step))
+        (argv, env), = ran
+        self.assertEqual(argv[0], lifecycle.SYSTEMD_RUN)
+        for word in ("--user", "--scope", "--unit=fleet-step-T-1-2.scope",
+                     f"--property=MemoryMax={fleet.BROWSER_PLACE}", "--property=MemorySwapMax=0",
+                     "--property=OOMPolicy=kill", "--description=Founderizer browser step"):
+            self.assertIn(word, argv[:argv.index("--")])
+        self.assertEqual(argv[argv.index("--") + 1:], [lifecycle.ENV_PROGRAM, "DBUS_SESSION_BUS_ADDRESS=disabled:",
+                                                       "/opt/node", "/opt/mcp.js"])
+        self.assertEqual((env["HOME"], env["TMPDIR"]), (str(step / "home"), str(step / "tmp")))
+        self.assertFalse({"GH_TOKEN", "DBUS_SESSION_BUS_ADDRESS"} & set(env))
+        with self.assertRaises(ValueError):
+            lifecycle.mcp_start([], "/bin", str(step / "run"), ["/opt/node"], environ={}, step=str(self.root),
+                                execve=lambda *a: ran.append(a))
+        self.assertEqual(len(ran), 1)
+
+
+def free_step_port():
+    """A port of the step ports' range (9500 to 9599) that no program of this machine holds now."""
+    for port in range(9500, 9600):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            with contextlib.suppress(OSError):
+                sock.bind(("127.0.0.1", port))
+                return port
+    raise unittest.SkipTest("each port of 9500 to 9599 is taken here")
+
+
+class StepPorts(unittest.TestCase):
+    """The part "the step port": the step lines of root's ports file (`<user> step <port>`), which Setup's step writes,
+    the gate passes direct and the port rule keeps, by the rule of the area "Door and security"."""
+
+    ROWS = "fleet-ann 9301 5911\nfleet-bob 9302 5912\n"
+
+    def test_a_step_line_keeps_each_row_and_a_faulty_one_goes_alone(self):
+        """A step line is no row: each row of a file with step lines is the row of the same file with none (before this
+        reader, a step line voided the whole file, and with it each agent's DevTools port). A step line with a fault
+        goes alone, and each row and each other step line stay: more or fewer than three words, a port outside 9500 to
+        9599, the broker or a name that is not of an agent user's form, a port that this machine keeps for the hub's own
+        programs (the hub's port among them), and a later line of a user or of a port that an earlier kept line has,
+        while a voided line claims nothing."""
+        good = "fleet-ann step 9501\n"
+        self.assertEqual(lifecycle.browser_ports(self.ROWS + good), lifecycle.browser_ports(self.ROWS))
+        self.assertEqual(lifecycle.browser_step_ports(self.ROWS + good), {"fleet-ann": 9501})
+        kept = lifecycle.kept_ports({"hub_port": 9505})
+        for bad, said in (("fleet-bob step 9600\n", {}), ("fleet-bob step 9499\n", {}), ("fleet-bob step 95x1\n", {}),
+                          ("fleet-bob step 9502 9503\n", {}), ("fleet-bob step\n", {}),
+                          ("fleet-vault step 9502\n", {}), ("root step 9502\n", {}), ("fleet-Bob step 9502\n", {}),
+                          ("fleet-bob step 9505\n", {}),                                  # the hub's own port
+                          ("fleet-bob step 9502\nfleet-bob step 9503\n", {"fleet-bob": 9502}),
+                          ("fleet-bob step 9501\nfleet-cyd step 9503\n", {"fleet-cyd": 9503}),
+                          ("fleet-bob step 9600\nfleet-bob step 9503\n", {"fleet-bob": 9503})):
+            with self.subTest(bad):
+                text = self.ROWS + good + bad
+                self.assertEqual(lifecycle.browser_ports(text), lifecycle.browser_ports(self.ROWS))
+                self.assertEqual(lifecycle.browser_step_ports(text, kept=kept), dict({"fleet-ann": 9501}, **said))
+        self.assertEqual(lifecycle.browser_step_ports("fleet-ann 9301\nfleet-ann step 9501\n"), {})   # no contract
+        # a voided line claims nothing: the line of a user who has a kept line voids no later line of its port
+        text = self.ROWS + "fleet-ann step 9500\nfleet-ann step 9501\nfleet-bob step 9501\n"
+        self.assertEqual(lifecycle.browser_step_ports(text), {"fleet-ann": 9500, "fleet-bob": 9501})
+
+    def test_the_server_s_reading_gives_the_step_ports_beside_the_same_rows(self):
+        """A3: the server's reading of the browser parts gives the step ports under a key of their own (`step_ports`,
+        {user: port}), never in the rows, so that a reader of the rows (the Mac's ServerBrowser.assign, which writes the
+        file whole from them) sees the same rows as before, and the hub's check (browser_step_rows) takes them. The
+        reading and each helper name the feature `step_port_lines`, under which a writer may write a step line."""
+        folder = Path(tempfile.mkdtemp(prefix="fleet-reading-"))
+        self.addCleanup(lambda: __import__("shutil").rmtree(folder, True))
+        Path(folder, "etc").mkdir()
+        Path(folder, "etc", "os-release").write_text('ID=ubuntu\nVERSION_ID="24.04"\n')
+        ports = Path(folder, lifecycle.BROWSER_PARTS["ports"].lstrip("/"))
+        ports.parent.mkdir(parents=True)
+
+        def read(text):
+            ports.write_text(text)
+            return lifecycle.browser_reading("linux", root=str(folder), run=lambda argv: (0, "", ""),
+                                             machine=lambda: "x86_64", broker=lambda: 4099)
+        plain, stepped = read(self.ROWS), read(self.ROWS + "fleet-ann step 9501\nfleet-bob step 9600\n")
+        import ports as kept    # B4: the ports that ports.py keeps are read under the same root, never this machine's
+        conf = Path(folder, kept.CONF.lstrip("/"))
+        conf.parent.mkdir(parents=True)
+        conf.write_text(kept.conf_text("fleet", hub_port=9505))
+        conf.chmod(0o644)
+        with patch.object(kept, "OWNER", os.getuid()):
+            self.assertEqual(read(self.ROWS + "fleet-ann step 9505\nfleet-bob step 9506\n")["step_ports"],
+                             {"fleet-bob": 9506})
+        self.assertEqual((plain["ports"], plain["step_ports"]), (lifecycle.browser_ports(self.ROWS), {}))
+        self.assertEqual((stepped["ports"], stepped["step_ports"]), (plain["ports"], {"fleet-ann": 9501}))
+        self.assertEqual(lifecycle.browser_step_rows(stepped["step_ports"]), {"fleet-ann": 9501})
+        for value in ([], {"fleet-ann": "9501"}, {"fleet-ann": 9600}, {"fleet-vault": 9501},
+                      {"fleet-ann": 9501, "fleet-bob": 9501}):
+            self.assertIsNone(lifecycle.browser_step_rows(value), value)
+        self.assertIn("step_port_lines", lifecycle.FEATURES)
+        named = {n.id for n in ast.walk(ast.parse(textwrap.dedent(inspect.getsource(server.Service.reading))))
+                 if isinstance(n, ast.Name)}
+        self.assertEqual(server.STEP_PORT_LINES, "step_port_lines")
+        self.assertIn("STEP_PORT_LINES", named)          # the server's reading names it among its features
+
+    def test_the_ports_that_this_machine_keeps_come_from_ports_py(self):
+        """The ports that a step port may not be: ports.py's own list (ports_of), with the hub's port of root's
+        configuration on the hub's server, else ports.py's defaults; and the file of the step lines is root's file."""
+        import ports
+        folder = Path(tempfile.mkdtemp(prefix="fleet-ports-"))
+        self.addCleanup(lambda: __import__("shutil").rmtree(folder, True))
+        conf = folder / "ports.json"
+        conf.write_text(ports.conf_text("fleet", hub_port=9505))
+        conf.chmod(0o644)
+        with patch.object(ports, "CONF", str(conf)), patch.object(ports, "OWNER", os.getuid()):
+            self.assertEqual(lifecycle.kept_ports(), {9505, ports.GIT_PORT, ports.GATE_PORT})
+            file = folder / "ports"
+            file.write_text(self.ROWS + "fleet-ann step 9505\nfleet-bob step 9506\n")
+            self.assertIsNone(lifecycle.browser_step_port("fleet-ann", ports=str(file)))
+            self.assertEqual(lifecycle.browser_step_port("fleet-bob", ports=str(file)), 9506)
+        with patch.object(ports, "CONF", str(folder / "none.json")):
+            self.assertEqual(lifecycle.kept_ports(), {ports.HUB_PORT, ports.GIT_PORT, ports.GATE_PORT})
+
+
+def lookup(table):
+    """A stand-in for getaddrinfo: each name's addresses, in their order."""
+    def resolve(name, port, type=None, **_):
+        if name not in table:
+            raise socket.gaierror(socket.EAI_NONAME, "no such name")
+        return [(socket.AF_INET6 if ":" in ip else socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                 (ip, port or 0, 0, 0) if ":" in ip else (ip, port or 0)) for ip in table[name]]
+    return resolve
+
+
+class StepProxyWall(unittest.TestCase):
+    """StepProxy (B5 piece 4; Door's condition 2): the wall of a step's Chrome."""
+
+    REFUSED = ["0.0.0.0", "0.1.2.3", "10.1.2.3", "100.64.0.1", "100.100.100.100", "127.0.0.1", "127.9.9.9",
+               "169.254.169.254", "169.254.1.1", "172.16.0.1", "172.31.255.254", "192.0.0.9", "192.0.2.1",
+               "192.88.99.1", "192.168.1.1", "198.18.0.1", "198.51.100.1", "203.0.113.1", "224.0.0.1",
+               "239.255.255.250", "240.0.0.1", "255.255.255.255"]
+
+    def test_only_a_global_unicast_address_that_is_neither_the_hub_s_nor_this_server_s_passes(self):
+        """Interface item 5: each range, also as ::ffff:, NAT64 and 6to4 forms of it; the IPv6 ranges outside
+        global unicast and the ones inside it that are not global; the hub's and this server's own addresses, in
+        each form. A public address passes, in each form."""
+        for four in self.REFUSED:
+            n = int(ipaddress.IPv4Address(four))
+            for text in (four, f"::ffff:{four}", str(ipaddress.IPv6Address((0x64ff9b << 96) | n)),
+                         str(ipaddress.IPv6Address((0x2002 << 112) | (n << 80) | 1))):
+                self.assertIsNotNone(fleet.step_address_refusal(text), text)
+        for six in ("::", "::1", "::127.0.0.1", "fe80::1", "fe80::1%eth0", "fc00::1", "fd00:ec2::254", "ff02::1",
+                    "2001:db8::1", "2001::1", "3fff::1", "64:ff9b:1::a9fe:a9fe", "100::1", "5f00::1", "fec0::1"):
+            self.assertIsNotNone(fleet.step_address_refusal(six), six)
+        for public in ("8.8.8.8", "1.1.1.1", "::ffff:8.8.8.8", "64:ff9b::808:808", "2002:808:808::1",
+                       "2606:4700:4700::1111"):
+            self.assertIsNone(fleet.step_address_refusal(public), public)
+        hub = fleet.step_addresses("hub.example.test", lookup({"hub.example.test": ["9.9.9.9"]}))
+        own = frozenset({ipaddress.ip_address("1.0.0.1")})
+        for text in ("9.9.9.9", "::ffff:9.9.9.9", "64:ff9b::909:909"):
+            self.assertIn("the hub's", fleet.step_address_refusal(text, hub, own))
+        self.assertIn("this server's", fleet.step_address_refusal("::ffff:1.0.0.1", hub, own))
+        self.assertIsNone(fleet.step_address_refusal("8.8.8.8", hub, own))
+
+    def proxy(self, table, peer=None, hub="hub.example.test", resolve=None):
+        """A step's proxy on a port of its own, in a thread: (its port, the sites that it connected to as
+        [(address, the site's end)], the names that it looked up after its start)."""
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(8)
+        self.addCleanup(listener.close)
+        sites, asked = [], []
+        resolve = resolve or lookup(table)
+
+        def connect(family, sockaddr):
+            ours, theirs = socket.socketpair()
+            self.addCleanup(theirs.close)
+            sites.append((sockaddr, theirs))
+            return ours
+        proxy = fleet.StepProxy(hub, uid=4100, resolve=lambda *a, **k: asked.append(a[0]) or resolve(*a, **k),
+                                connect=connect, peer=peer or (lambda conn: 4100), own=())
+        asked.clear()
+        threading.Thread(target=proxy.serve, args=(listener,), daemon=True).start()
+        return listener.getsockname()[1], sites, asked
+
+    def ask(self, port, head, answered=True):
+        """A client's request head and the start of the proxy's answer (b"" where it closed with none, and where
+        `answered` is False, which reads none)."""
+        client = socket.create_connection(("127.0.0.1", port), timeout=10)
+        self.addCleanup(client.close)
+        with contextlib.suppress(BrokenPipeError, ConnectionResetError):   # a refused peer may be closed already
+            client.sendall(head)
+        answer = b""
+        if not answered:
+            return client, answer
+        with contextlib.suppress(socket.timeout, ConnectionResetError):     # a refused peer: closed with no byte
+            while b"\r\n\r\n" not in answer:
+                part = client.recv(4096)
+                if not part:
+                    break
+                answer += part
+        return client, answer
+
+    def test_a_new_address_of_the_hub_during_a_step_is_refused_too(self):
+        """Nit A: the proxy looks the hub's name up again once its last lookup is STEP_HUB_EVERY seconds old, and
+        refuses each address that the hub's name had since the step's start; a lookup that fails takes none away."""
+        table = {"hub.example.test": ["9.9.9.9"], "alias.example.test": ["8.8.4.4"], "old.example.test": ["9.9.9.9"]}
+        proxy = fleet.StepProxy("hub.example.test", uid=4100, resolve=lookup(table), connect=lambda f, a: "site",
+                                peer=lambda conn: 4100, own=())
+        self.assertEqual(proxy.reach("alias.example.test", 443), ("site", None))
+        table["hub.example.test"] = ["8.8.4.4"]
+        self.assertEqual(proxy.reach("alias.example.test", 443), ("site", None))     # its last lookup is fresh
+        with patch.object(fleet, "STEP_HUB_EVERY", 0):
+            self.assertEqual(proxy.reach("alias.example.test", 443), (None, "its address is the hub's"))
+            del table["hub.example.test"]
+            self.assertEqual(proxy.reach("old.example.test", 443), (None, "its address is the hub's"))
+            self.assertEqual(proxy.reach("alias.example.test", 443), (None, "its address is the hub's"))
+
+    def test_a_new_address_of_this_server_during_a_step_is_refused_too(self):
+        """Fault 5 of the live proof: the proxy reads this server's own addresses again once its last reading is
+        STEP_HUB_EVERY seconds old, as a union, so that an address that the server gets during a long step is refused
+        too, and one that it lost stays refused."""
+        readings = iter([{ipaddress.ip_address("8.8.4.4")}, {ipaddress.ip_address("8.8.8.8")}, set()])
+        table = {"old.example.test": ["8.8.4.4"], "new.example.test": ["8.8.8.8"]}
+        proxy = fleet.StepProxy("", uid=4100, resolve=lookup(table), connect=lambda f, a: "site",
+                                peer=lambda conn: 4100, read_own=lambda: frozenset(next(readings)))
+        self.assertEqual(proxy.reach("old.example.test", 443), (None, "its address is this server's"))
+        self.assertEqual(proxy.reach("new.example.test", 443), ("site", None))      # its last reading is fresh
+        with patch.object(fleet, "STEP_HUB_EVERY", 0):
+            self.assertEqual(proxy.reach("new.example.test", 443), (None, "its address is this server's"))
+            self.assertEqual(proxy.reach("old.example.test", 443), (None, "its address is this server's"))
+
+    def test_two_lookups_of_the_hub_at_one_time_lose_no_address(self):
+        """Nit N1: one lookup of the hub's name at a time, so that two requests whose lookups give different answers
+        keep both. The first lookup here waits up to half a second for the second one to start, which only a lock
+        keeps from starting."""
+        count, second = [0], threading.Event()
+
+        def resolve(name, port, type=None, **_):
+            count[0] += 1
+            n = count[0]
+            if n == 2:
+                second.wait(0.5)
+            if n == 3:
+                second.set()
+            ip = {1: "9.9.9.9", 2: "8.8.4.4", 3: "8.8.8.8"}[n]
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port or 0))]
+        proxy = fleet.StepProxy("hub.example.test", uid=4100, resolve=resolve, connect=lambda f, a: None,
+                                peer=lambda conn: 4100, own=())
+        with patch.object(fleet, "STEP_HUB_EVERY", 0):
+            first = threading.Thread(target=proxy.hub_addresses)
+            first.start()
+            for _ in range(200):
+                if count[0] >= 2:
+                    break
+                time.sleep(0.005)
+            other = threading.Thread(target=proxy.hub_addresses)
+            other.start()
+            first.join(10)
+            other.join(10)
+        self.assertLessEqual({ipaddress.ip_address(ip) for ip in ("9.9.9.9", "8.8.4.4", "8.8.8.8")}, proxy.hub)
+
+    def test_many_refusals_write_a_bounded_number_of_lines(self):
+        """Security nit: a page can make many refusals; the proxy's log has each kind at most once a minute, with the
+        count of the lines held back, and each refusal still gets its answer."""
+        proxy = fleet.StepProxy("hub.example.test", uid=4100,
+                                resolve=lookup({"hub.example.test": ["9.9.9.9"], "inner.example.test": ["10.0.0.1"]}),
+                                connect=lambda f, a: None, peer=lambda conn: 4100, own=())
+        sent, now, log = [], [1000.0], io.StringIO()
+        conn = types.SimpleNamespace(sendall=sent.append)
+        with patch.object(fleet.time, "monotonic", lambda: now[0]), contextlib.redirect_stderr(log):
+            for _ in range(50):
+                proxy.answer(conn, b"CONNECT inner.example.test:443 HTTP/1.1", b"")
+                proxy.answer(conn, b"CONNECT nowhere.example.test:443 HTTP/1.1", b"")
+            now[0] += fleet.STEP_LOG_EVERY
+            proxy.answer(conn, b"CONNECT inner.example.test:443 HTTP/1.1", b"")
+        lines = log.getvalue().splitlines()
+        self.assertEqual((len(sent), len(lines)), (101, 3))
+        self.assertIn("(49 more of this kind since its last line)", lines[-1])
+        self.assertFalse([line for line in lines if "example.test" in line or "10.0.0.1" in line])
+
+    def test_a_tunnel_and_a_plain_request_go_to_the_address_that_the_proxy_checked(self):
+        """Interface item 5: one lookup, and a connection to the one address of the name that passed, never to
+        the private one beside it; a CONNECT tunnel carries both ways; a plain http request reaches the site in its
+        origin form, with no proxy header and no second request on its connection."""
+        port, sites, asked = self.proxy({"www.example.test": ["10.0.0.7", "93.184.215.14"]})
+        client, answer = self.ask(port, b"CONNECT www.example.test:443 HTTP/1.1\r\nHost: www.example.test:443\r\n\r\n")
+        self.assertTrue(answer.startswith(b"HTTP/1.1 200 "), answer)
+        (address, site), = sites
+        self.assertEqual((address, asked), (("93.184.215.14", 443), ["www.example.test"]))
+        client.sendall(b"ping")
+        site.settimeout(10)
+        self.assertEqual(site.recv(4), b"ping")
+        site.sendall(b"pong")
+        self.assertEqual(client.recv(4), b"pong")
+        client, _ = self.ask(port, b"GET http://www.example.test/a?b=1 HTTP/1.1\r\nHost: www.example.test\r\n"
+                                   b"Proxy-Connection: keep-alive\r\nAccept: */*\r\n\r\n", answered=False)
+        for _ in range(100):
+            if len(sites) == 2:
+                break
+            time.sleep(0.05)
+        (address, site) = sites[1]
+        site.settimeout(10)
+        head = b""
+        while b"\r\n\r\n" not in head:
+            head += site.recv(4096)
+        self.assertEqual(address, ("93.184.215.14", 80))
+        self.assertTrue(head.startswith(b"GET /a?b=1 HTTP/1.1\r\n"), head)
+        self.assertIn(b"\r\nHost: www.example.test\r\n", head)
+        self.assertIn(b"\r\nConnection: close\r\n", head)
+        self.assertNotIn(b"Proxy-Connection", head)
+
+    def test_a_websocket_goes_to_an_address_that_passes_and_is_refused_at_one_that_does_not(self):
+        """Door's condition for ws and wss (fix 1 of the live proof): a WebSocket goes through the same wall. Chrome
+        tunnels it with CONNECT: refused with the same words at a blocked target, and to an allowed one the
+        handshake and its frames pass both ways, to the checked address. Its handshake as a plain request (GET ws://
+        with Upgrade), which another client could send, takes the same checks and words, and reaches the site with its
+        Upgrade and Connection headers, so that it can become a WebSocket."""
+        port, sites, _ = self.proxy({"www.example.test": ["93.184.215.14"], "inner.example.test": ["10.0.0.7"]})
+
+        def body(client, answer):
+            client.settimeout(10)
+            with contextlib.suppress(OSError):
+                while True:
+                    part = client.recv(4096)
+                    if not part:
+                        break
+                    answer += part
+            return answer.partition(b"\r\n\r\n")[2]
+
+        def read(sock, size):
+            sock.settimeout(10)
+            got = b""
+            while len(got) < size:
+                part = sock.recv(4096)
+                if not part:
+                    break
+                got += part
+            return got
+        refused = fleet.STEP_REFUSED_WORDS.encode() + b"\n"
+        client, answer = self.ask(port, b"CONNECT inner.example.test:80 HTTP/1.1\r\nHost: inner.example.test:80\r\n"
+                                        b"Proxy-Connection: keep-alive\r\n\r\n")
+        self.assertTrue(answer.startswith(b"HTTP/1.1 403 "), answer)
+        self.assertEqual(body(client, answer), refused)
+        client, answer = self.ask(port, b"GET ws://inner.example.test/chat HTTP/1.1\r\nHost: inner.example.test\r\n"
+                                        b"Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+        self.assertTrue(answer.startswith(b"HTTP/1.1 403 "), answer)
+        self.assertEqual(body(client, answer), refused)
+        self.assertEqual(sites, [])
+        handshake = (b"GET /chat HTTP/1.1\r\nHost: www.example.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                     b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+        switched = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n\x81\x02hi"
+        client, answer = self.ask(port, b"CONNECT www.example.test:80 HTTP/1.1\r\nHost: www.example.test:80\r\n\r\n")
+        self.assertTrue(answer.startswith(b"HTTP/1.1 200 "), answer)
+        (address, site), = sites
+        self.assertEqual(address, ("93.184.215.14", 80))
+        client.sendall(handshake)
+        self.assertEqual(read(site, len(handshake)), handshake)
+        site.sendall(switched)
+        self.assertEqual(read(client, len(switched)), switched)
+        client.sendall(b"\x81\x82" + b"\0" * 4 + b"ho")         # a frame of the page's, after the handshake
+        self.assertEqual(read(site, 8), b"\x81\x82" + b"\0" * 4 + b"ho")
+        self.ask(port, b"GET ws://www.example.test/chat HTTP/1.1\r\nHost: www.example.test\r\nUpgrade: websocket\r\n"
+                       b"Connection: Upgrade\r\nProxy-Connection: keep-alive\r\n\r\n", answered=False)
+        for _ in range(100):
+            if len(sites) == 2:
+                break
+            time.sleep(0.05)
+        address, site = sites[1]
+        head = read(site, 1)
+        while b"\r\n\r\n" not in head:
+            head += read(site, 1)
+        self.assertEqual(address, ("93.184.215.14", 80))
+        self.assertTrue(head.startswith(b"GET /chat HTTP/1.1\r\n"), head)
+        for line in (b"\r\nUpgrade: websocket\r\n", b"\r\nConnection: Upgrade\r\n"):
+            self.assertIn(line, head)
+        self.assertNotIn(b"Connection: close", head)
+        self.assertNotIn(b"Proxy-Connection", head)
+
+    def test_a_name_of_the_hub_a_private_answer_and_another_user_get_no_connection(self):
+        """Interface item 5: the hub by its name and by another name of its address, and a name whose addresses are
+        loopback and private, and one with no address, get a 403 and no connection, all with the same words: they tell
+        the page nothing of the hub's addresses or of a name's lookup. A connection of another OS user gets no byte
+        and no lookup."""
+        port, sites, asked = self.proxy({"hub.example.test": ["9.9.9.9"], "alias.example.test": ["9.9.9.9"],
+                                         "inner.example.test": ["127.0.0.1", "::ffff:10.0.0.1"]})
+        bodies = set()
+        for name in (b"hub.example.test", b"alias.example.test", b"inner.example.test", b"nowhere.example.test"):
+            client, answer = self.ask(port, b"CONNECT " + name + b":443 HTTP/1.1\r\n\r\n")
+            self.assertTrue(answer.startswith(b"HTTP/1.1 403 "), (name, answer))
+            client.settimeout(10)
+            with contextlib.suppress(OSError):
+                while True:
+                    part = client.recv(4096)
+                    if not part:
+                        break
+                    answer += part
+            bodies.add(answer.partition(b"\r\n\r\n")[2])
+        self.assertEqual(bodies, {fleet.STEP_REFUSED_WORDS.encode() + b"\n"})
+        self.assertEqual(sites, [])
+        port, sites, asked = self.proxy({"www.example.test": ["93.184.215.14"]}, peer=lambda conn: 4242)
+        _, answer = self.ask(port, b"CONNECT www.example.test:443 HTTP/1.1\r\n\r\n")
+        self.assertEqual((answer, sites, asked), (b"", [], []))
+
+    def test_p19_s_loopback_and_metadata_forms_get_no_connection_by_the_real_lookup(self):
+        """P19's own forms of loopback, the unspecified address and the metadata address, as Chrome can send them
+        in a CONNECT or a plain request, through the machine's real lookup: no connection."""
+        port, sites, _ = self.proxy({}, hub="", resolve=socket.getaddrinfo)
+        for target in (b"127.0.0.1:80", b"2130706433:80", b"0.0.0.0:80", b"localhost:80", b"[::1]:80",
+                       b"[::ffff:127.0.0.1]:80", b"169.254.169.254:80", b"[::ffff:a9fe:a9fe]:80",
+                       b"[64:ff9b::a9fe:a9fe]:80"):
+            _, answer = self.ask(port, b"CONNECT " + target + b" HTTP/1.1\r\n\r\n")
+            self.assertTrue(answer.startswith(b"HTTP/1.1 403 "), (target, answer))
+        _, answer = self.ask(port, b"GET http://[::1]:9300/json/list HTTP/1.1\r\nHost: [::1]:9300\r\n\r\n")
+        self.assertTrue(answer.startswith(b"HTTP/1.1 403 "), answer)
+        self.assertEqual(sites, [])
+
+    def test_the_peer_is_the_user_of_the_other_end_by_the_kernel_s_table(self):
+        """Interface item 5: the user of a connection is read from the kernel's table of sockets, by the row whose
+        ends are this connection's seen from the other side; a row of another user names that user, and no row
+        names nobody."""
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        self.addCleanup(listener.close)
+        client = socket.create_connection(listener.getsockname(), timeout=10)
+        self.addCleanup(client.close)
+        conn, _ = listener.accept()
+        self.addCleanup(conn.close)
+        if os.path.exists("/proc/net/tcp"):
+            self.assertEqual(fleet.tcp_peer_uid(conn), os.getuid())
+        form = lambda end: "%08X" % int.from_bytes(socket.inet_aton(end[0]), sys.byteorder) + ":%04X" % end[1]
+        with tempfile.NamedTemporaryFile("w", suffix=".tcp", delete=False) as f:
+            f.write("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+                    f"   0: {form(conn.getsockname())} {form(conn.getpeername())} 01 0:0 00:0 0 {os.getuid()} 0 1\n"
+                    f"   1: {form(conn.getpeername())} {form(conn.getsockname())} 01 0:0 00:0 0 4242 0 2\n")
+        self.addCleanup(os.remove, f.name)
+        self.assertEqual(fleet.tcp_peer_uid(conn, tables=((f.name, False),)), 4242)
+        self.assertIsNone(fleet.tcp_peer_uid(conn, tables=((os.devnull, False),)))
+
+
+# The stand-in server of the step's filter: it says its arguments in a file, answers each request with its own method,
+# and asks the session for roots and for a model's words at its start.
+STEP_SERVER = r"""
+import json, os, sys
+with open(sys.argv[1] + ".new", "w") as f:
+    json.dump({"args": sys.argv[2:], "pid": os.getpid(), "proxy": os.environ.get("HTTPS_PROXY"),
+               "node": os.environ.get("NODE_USE_ENV_PROXY")}, f)
+os.replace(sys.argv[1] + ".new", sys.argv[1])
+print(json.dumps({"jsonrpc": "2.0", "id": "r1", "method": "roots/list"}), flush=True)
+print(json.dumps({"jsonrpc": "2.0", "id": "s1", "method": "sampling/createMessage", "params": {}}), flush=True)
+for line in sys.stdin:
+    message = json.loads(line)
+    if "method" in message and "id" in message:
+        print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": {"method": message["method"]}}),
+              flush=True)
+    elif "method" not in message:
+        with open(sys.argv[1] + ".answers", "a") as f:
+            f.write(line)
+"""
+
+
+class StepFilterWall(unittest.TestCase):
+    """StepFilter (B5 piece 4; Door's condition 3): the filter between a step's session and its tool server."""
+
+    SNAPSHOT = {"type": "object", "properties": {"verbose": {"type": "boolean"}, "filePath": {"type": "string"}},
+                "required": ["filePath"]}
+    NAVIGATE = {"type": "object", "properties": {"url": {"type": "string"}, "type": {"type": "string"}}}
+    UPLOAD = {"type": "object", "properties": {"uid": {"type": "string"}, "filePaths": {"type": "array"}}}
+
+    def setUp(self):
+        tools = {"take_snapshot": self.SNAPSHOT, "navigate_page": self.NAVIGATE, "new_page": self.NAVIGATE,
+                 "upload_file": self.UPLOAD}
+        self.tools = [{"name": n, "inputSchema": schema} for n, schema in tools.items()]
+        pinned = {n: fleet.tool_schema_hash(schema) for n, schema in tools.items()}
+        for p in (patch.object(fleet, "STEP_SERVER_TOOLS", pinned),
+                  patch.object(fleet, "STEP_BROWSER_TOOLS", {n: pinned[n] for n in pinned if n != "upload_file"})):
+            p.start()
+            self.addCleanup(p.stop)
+        self.server, self.session, self.exits = io.BytesIO(), io.BytesIO(), []
+        self.f = fleet.StepFilter("/run/user/4100/fleet-step/T-1-2", types.SimpleNamespace(stdin=self.server),
+                                  io.BytesIO(), self.session, exit=self.exits.append)
+
+    def said(self, stream):
+        """Each message that the filter wrote to a side since the last look."""
+        out = [json.loads(line) for line in stream.getvalue().splitlines()]
+        stream.seek(0)
+        stream.truncate()
+        return out
+
+    def client(self, **message):
+        self.f.from_client(json.dumps(dict({"jsonrpc": "2.0"}, **message)).encode() + b"\n")
+
+    def answer(self, **message):
+        self.f.from_server(json.dumps(dict({"jsonrpc": "2.0"}, **message)).encode() + b"\n")
+
+    def listed(self, tools):
+        self.client(id=1, method="tools/list")
+        self.answer(id=1, result={"tools": tools})
+        self.said(self.server)
+        return self.said(self.session)
+
+    def test_the_session_sees_only_the_step_s_tools_with_no_file_field_and_a_server_with_more_gives_none(self):
+        """The server's own list must be the pin; the session sees the step's tools only, and take_snapshot with no
+        filePath. A server that gives one more tool gives the session an error and no call passes, also in an answer
+        to no tools/list of the session's, and so does an answer to one that holds no list of tools."""
+        (got,) = self.listed(self.tools)
+        shown = {t["name"]: t["inputSchema"] for t in got["result"]["tools"]}
+        self.assertEqual(sorted(shown), ["navigate_page", "new_page", "take_snapshot"])
+        self.assertEqual(shown["take_snapshot"], {"type": "object", "properties": {"verbose": {"type": "boolean"}},
+                                                  "required": []})
+        self.assertIsNone(fleet.step_tools_fault(got["result"]["tools"]))
+        self.answer(id="not-asked", result={"tools": self.tools + [{"name": "evaluate_script", "inputSchema": {}}]})
+        (got,) = self.said(self.session)
+        self.assertIn("evaluate_script", got["error"]["message"])
+        for result in ({"tools": "all of them"}, ["take_snapshot"], {"tools": [self.tools[0], "upload_file"]}):
+            self.listed(self.tools)
+            self.client(id=3, method="tools/list")
+            self.said(self.server)
+            self.answer(id=3, result=result)
+            (got,) = self.said(self.session)
+            self.assertIn("gives no browser", got["error"]["message"], result)
+        self.client(id=2, method="tools/call",
+                    params={"name": "navigate_page", "arguments": {"url": "https://a.test/"}})
+        self.assertEqual(self.said(self.server), [])
+        self.assertTrue(self.said(self.session)[0]["result"]["isError"])
+
+    def test_a_tool_outside_the_list_a_file_path_and_an_address_that_is_not_http_are_refused(self):
+        """Each refused call gets the filter's own error answer and never reaches the server: a call before the
+        list was checked, a tool outside the list, a file path at any depth, a field that the tool does not take, and
+        new_page or navigate_page to file:, chrome:, view-source:, javascript: or an address with a space before it.
+        An http or https address passes."""
+        self.client(id=9, method="tools/call", params={"name": "new_page", "arguments": {"url": "https://a.test/"}})
+        self.assertEqual(self.said(self.server), [])
+        self.listed(self.tools)
+        refused = [("upload_file", {"uid": "1", "filePaths": ["/home/ivy/.ssh/id_ed25519"]}),
+                   ("evaluate_script", {}), ("take_snapshot", {"filePath": "/home/ivy/notes.md"}),
+                   ("take_snapshot", {"verbose": True, "extra": {"outputPath": "/tmp/x"}}),
+                   ("navigate_page", {"url": "https://a.test/", "initScript": "1"})] + \
+            [(tool, {"url": url}) for tool in ("new_page", "navigate_page")
+             for url in ("file:///etc/passwd", "chrome://history", "view-source:https://a.test/", "javascript:1",
+                         " file:///etc/passwd", "https:a.test", "devtools://devtools/bundled/inspector.html",
+                         "http://[x")]
+        for number, (name, arguments) in enumerate(refused, 10):
+            self.client(id=number, method="tools/call", params={"name": name, "arguments": arguments})
+            (got,) = self.said(self.session)
+            self.assertEqual((got["id"], got["result"]["isError"]), (number, True), (name, arguments))
+        self.assertEqual(self.said(self.server), [])
+        for number, (name, arguments) in enumerate([("new_page", {"url": "https://a.test/x?y=1"}),
+                                                    ("navigate_page", {"url": "HTTP://a.test/"}),
+                                                    ("navigate_page", {"type": "back"}),
+                                                    ("take_snapshot", {"verbose": True})], 40):
+            self.client(id=number, method="tools/call", params={"name": name, "arguments": arguments})
+        self.assertEqual([m["id"] for m in self.said(self.server)], [40, 41, 42, 43])
+        self.assertEqual(self.said(self.session), [])
+
+    def test_the_filter_answers_roots_itself_and_gives_the_session_no_request_of_the_server(self):
+        """The server gets the step's own tmp folder as its one root, from the filter; a request of the server for a
+        model's words or a person's answer gets an error, and none of them reaches the session. The session's
+        initialize offers the server roots and nothing else; a request that the server should not answer gets the
+        filter's error, and only the server's notifications of its own list pass."""
+        self.client(id=1, method="initialize", params={"protocolVersion": "2025-06-18", "capabilities": {
+            "roots": {"listChanged": True}, "sampling": {}, "elicitation": {}}})
+        (sent,) = self.said(self.server)
+        self.assertEqual(sent["params"]["capabilities"], {"roots": {"listChanged": False}})
+        self.answer(id="r1", method="roots/list")
+        self.answer(id="s1", method="sampling/createMessage", params={"messages": []})
+        self.answer(id="e1", method="elicitation/create", params={"message": "your password?"})
+        roots, sampling, elicitation = self.said(self.server)
+        self.assertEqual(roots, {"jsonrpc": "2.0", "id": "r1", "result": {"roots": [
+            {"uri": "file:///run/user/4100/fleet-step/T-1-2/tmp", "name": "step"}]}})
+        self.assertEqual((sampling["id"], elicitation["id"]), ("s1", "e1"))
+        self.assertIn("error", sampling)
+        self.assertIn("error", elicitation)
+        self.assertEqual(self.said(self.session), [])
+        self.client(id=2, method="resources/list")
+        self.client(method="notifications/roots/list_changed")
+        self.assertEqual(self.said(self.server), [])
+        self.assertIn("error", self.said(self.session)[0])
+        self.answer(method="notifications/resources/updated", params={"uri": "file:///home/ivy/notes.md"})
+        self.answer(method="notifications/message", params={"level": "info", "data": "x"})
+        self.assertEqual([m["method"] for m in self.said(self.session)], ["notifications/message"])
+
+    def test_the_end_leaves_no_process_of_the_step_s_scope_and_none_of_another(self):
+        """The filter's end ends its server, then each other process of its own step scope, by the kernel's list of
+        that scope, once; where it runs in another scope, it ends nothing there."""
+        def sleeper():
+            return subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], stdin=subprocess.PIPE)
+        server, chrome = sleeper(), sleeper()
+        for p in (server, chrome):
+            self.addCleanup(lambda p=p: (p.kill(), p.wait()))
+        folder = Path(tempfile.mkdtemp(prefix="fleet-scope-"))
+        self.addCleanup(lambda: __import__("shutil").rmtree(folder, True))
+        scope = "/user.slice/app.slice/fleet-step-T-1-2.scope"
+        (folder / "cgroup").write_text(f"0::{scope}\n")
+        Path(folder, *scope.split("/"), "cgroup.procs").parent.mkdir(parents=True)
+        Path(folder, *scope.split("/"), "cgroup.procs").write_text(f"{os.getpid()}\n{chrome.pid}\n")
+        fleet.step_scope_kill("T-1-3", cgroup=str(folder / "cgroup"), root=str(folder))
+        self.assertIsNone(chrome.poll())
+        real = fleet.step_scope_kill
+        kill = lambda key: real(key, cgroup=str(folder / "cgroup"), root=str(folder))
+        f = fleet.StepFilter("/run/user/4100/fleet-step/T-1-2", server, io.BytesIO(), io.BytesIO(),
+                             exit=self.exits.append)
+        with patch.object(fleet, "step_scope_kill", kill):
+            f.end(0)
+            f.end(1)
+        self.assertEqual(self.exits, [0])
+        self.assertIsNotNone(server.wait(10))
+        self.assertIsNotNone(chrome.wait(10))
+
+    def test_a_second_end_waits_in_another_thread_and_returns_in_the_same_one(self):
+        """The end runs once, to its kill of the scope's processes: an end that another thread starts meanwhile (the
+        session's input ends while the server's side ends the step) waits, so that Python's own exit never cuts the
+        first one short with Chrome still running; one in the same thread (a signal during the end) returns."""
+        release, killed, exits, inner = threading.Event(), [], [], []
+
+        class Server:
+            stdin = io.BytesIO()
+
+            def terminate(self):
+                pass
+
+            def wait(self, timeout=None):
+                step.end(1)                 # a signal in this thread, during the end
+                inner.append("returned")
+                release.wait(10)
+        step = fleet.StepFilter("/run/user/4100/fleet-step/T-1-2", Server(), io.BytesIO(), io.BytesIO(),
+                                exit=exits.append)
+        with patch.object(fleet, "step_scope_kill", killed.append):
+            first = threading.Thread(target=step.end, args=(0,), daemon=True)
+            first.start()
+            for _ in range(200):
+                if inner:
+                    break
+                time.sleep(0.01)
+            second = threading.Thread(target=step.end, args=(0,), daemon=True)
+            second.start()
+            second.join(0.5)
+            self.assertTrue(second.is_alive())
+            release.set()
+            first.join(10)
+        self.assertEqual((inner, killed, exits), (["returned"], ["T-1-2"], [0]))
+        self.assertTrue(second.is_alive())
+
+    def test_an_end_whose_streams_a_signal_left_locked_still_ends_the_scope(self):
+        """A signal in the middle of a write leaves its stream locked: its close and its flush raise RuntimeError. The
+        end goes on: the scope's processes end, and so does the process."""
+        class Locked:
+            def write(self, data):
+                return len(data)
+
+            def close(self):
+                raise RuntimeError("reentrant call inside <_io.BufferedWriter name='<stdout>'>")
+
+            flush = close
+        killed, exits = [], []
+        server = types.SimpleNamespace(stdin=Locked(), terminate=lambda: None, wait=lambda timeout=None: 0)
+        step = fleet.StepFilter("/run/user/4100/fleet-step/T-1-2", server, io.BytesIO(), Locked(), exit=exits.append)
+        with patch.object(fleet, "step_scope_kill", killed.append):
+            step.end(0)
+        self.assertEqual((killed, exits), (["T-1-2"], [0]))
+
+    def test_no_filter_starts_where_the_hub_s_name_has_no_address(self):
+        """Interface item 5: with no address of the hub's name at the filter's start, the hub's number would pass the
+        proxy, so the step has no browser at all: no server and no Chrome start."""
+        folder = Path(tempfile.mkdtemp(prefix="fleet-filter-"), "T-1-2")
+        folder.mkdir()
+        self.addCleanup(lambda: __import__("shutil").rmtree(folder.parent, True))
+        started = []
+
+        def no_name(*args, **kwargs):
+            raise socket.gaierror(socket.EAI_NONAME, "no such name")
+        with patch.object(fleet.socket, "getaddrinfo", no_name), \
+                patch.object(fleet.subprocess, "Popen", lambda *a, **k: started.append(a)):
+            for hub in ("hub.example.test", ""):
+                with self.assertRaises(SystemExit):
+                    fleet.cmd_step_browser([str(folder), hub, "9550", sys.executable])
+        self.assertEqual(started, [])
+
+    def test_a_step_port_that_another_program_holds_gives_no_browser(self):
+        """The part "the step port": the proxy listens only on the agent's own step port, never on another; where
+        another program holds that port, the filter does not start, and neither do its server and its Chrome, which
+        would send the step's requests to that program (fail closed)."""
+        folder = Path(tempfile.mkdtemp(prefix="fleet-filter-"), "T-1-2")
+        folder.mkdir()
+        self.addCleanup(lambda: __import__("shutil").rmtree(folder.parent, True))
+        port, started = free_step_port(), []
+        squatter = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.addCleanup(squatter.close)
+        squatter.bind(("127.0.0.1", port))
+        squatter.listen(1)
+        with patch.object(fleet.subprocess, "Popen", lambda *a, **k: started.append(a)):
+            with self.assertRaises(SystemExit) as said:                     # a whole and right list of words
+                fleet.cmd_step_browser([str(folder), "127.0.0.1", str(port), sys.executable])
+            self.assertIn(f"the step port {port} is taken", str(said.exception.code))
+            for port in ("9600", "0"):                                       # no step port, the kernel's choice
+                with self.assertRaises(SystemExit, msg=port) as said:
+                    fleet.cmd_step_browser([str(folder), "127.0.0.1", port, sys.executable])
+                self.assertIn("needs the folder of a browser step", str(said.exception.code))
+        self.assertEqual(started, [])
+
+    def test_the_filter_holds_the_step_s_proxy_and_its_server_gets_that_proxy(self):
+        """`fleet.py step-browser`: the server starts with --proxyServer at the end of its arguments, at the filter's
+        own proxy on the agent's step port that it was given, which refuses loopback (where the kernel's table of
+        sockets is there to say who asks: on a Mac the proxy answers nobody), and with that proxy for its own requests;
+        the filter answers the server's roots and sampling itself and passes the session's requests. It ends with its
+        server when the session's input ends, and when a signal comes."""
+        for ending in ("input", "signal"):
+            folder = Path(tempfile.mkdtemp(prefix="fleet-filter-"), "T-1-2")
+            (folder / "tmp").mkdir(parents=True)
+            self.addCleanup(lambda folder=folder: __import__("shutil").rmtree(folder.parent, True))
+            said, fixed = folder / "server-args", free_step_port()
+            step = subprocess.Popen([sys.executable, "-E", "-s", os.path.join(fleet.KIT, "fleet.py"), "step-browser",
+                                     str(folder), "127.0.0.1", str(fixed), sys.executable, "-c", STEP_SERVER,
+                                     str(said)],
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            self.addCleanup(lambda step=step: (step.kill(), step.wait()))
+            for _ in range(400):
+                if said.exists() and said.read_text():
+                    break
+                time.sleep(0.05)
+            server = json.loads(said.read_text())
+            self.assertEqual(server["args"][-1], f"--proxyServer=127.0.0.1:{fixed}", ending)
+            port = fixed
+            self.assertEqual((server["proxy"], server["node"]), (f"http://127.0.0.1:{port}", "1"))
+            with socket.create_connection(("127.0.0.1", port), timeout=10) as client:
+                answer = b""
+                with contextlib.suppress(ConnectionResetError, BrokenPipeError):
+                    client.sendall(b"CONNECT 127.0.0.1:22 HTTP/1.1\r\n\r\n")
+                    answer = client.recv(64)
+            self.assertTrue(answer.startswith(b"HTTP/1.1 403 ") or
+                            (answer == b"" and not os.path.exists("/proc/net/tcp")), answer)
+            step.stdin.write(b'{"jsonrpc":"2.0","id":5,"method":"ping"}\n')
+            step.stdin.flush()
+            self.assertTrue(select.select([step.stdout], [], [], 20)[0])
+            self.assertEqual(json.loads(step.stdout.readline()),
+                             {"jsonrpc": "2.0", "id": 5, "result": {"method": "ping"}})
+            answered = Path(str(said) + ".answers")
+            for _ in range(100):
+                if answered.exists() and len(answered.read_text().splitlines()) == 2:
+                    break
+                time.sleep(0.05)
+            answers = [json.loads(line) for line in answered.read_text().splitlines()]
+            self.assertEqual([a["id"] for a in answers], ["r1", "s1"])
+            self.assertEqual(answers[0]["result"]["roots"][0]["uri"], (folder / "tmp").as_uri())
+            if ending == "input":
+                step.stdin.close()
+            else:
+                step.send_signal(signal.SIGTERM)
+            self.assertEqual(step.wait(20), 0, ending)
+            for _ in range(100):
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(server["pid"], 0)
+                    time.sleep(0.05)
+                    continue
+                break
+            with self.assertRaises(ProcessLookupError):
+                os.kill(server["pid"], 0)
 
 
 if __name__ == "__main__":

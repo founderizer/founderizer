@@ -77461,7 +77461,8 @@ def browser_status(value):
     server.Service.browser_proof: how many agents got each verdict, and whether the service could keep the verdicts
     for their helpers), or None. Like
     load_reading, an optional field of a newer reading: a value of another shape is dropped whole and never refuses
-    the status."""
+    the status. Its step ports (`step_ports`, lifecycle.browser_step_rows) are {} where a service sent none or sent
+    another shape: they drop nothing else."""
     if not isinstance(value, dict) or value.get("state") not in BROWSER_STATES:
         return None
     if value["state"] == "unsupported":
@@ -77481,7 +77482,10 @@ def browser_status(value):
         return None
     return {"state": value["state"], "chrome": chrome, "missing": sorted(set(missing)), "files": dict(files),
             "unit": unit, "ports": ports, "added": value["added"], "broker": value.get("broker"),
-            "worker": value.get("worker"), "proof": proof, "proof_kept": kept}
+            "worker": value.get("worker"), "proof": proof, "proof_kept": kept,
+            # B5 piece 4: the agents' step ports beside the rows, never in them, for the Mac's writer of the ports file;
+            # {} from an older service or for a value of another shape, which never drops the rest
+            "step_ports": lifecycle.browser_step_rows(value.get("step_ports")) or {}}
 
 
 def room_status(value):

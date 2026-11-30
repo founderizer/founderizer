@@ -2702,7 +2702,8 @@ def session_command(agent, conf, prompt, task=None, needs="none", attempt=1, gen
     what the hub said of a closed start (support plan F1), and minted: {server: token} of its mint servers (F3,
     mint_tokens).
     browser: the catalog tool of the agent's own browser on Linux (Helper.browser_start), which the session gets as
-    the MCP server BROWSER_SERVER, in place of Claude Code's --chrome (build plan 04, S2)."""
+    the MCP server BROWSER_SERVER, in place of Claude Code's --chrome (build plan 04, S2); or a colleague's browser
+    step's own (Helper.step_browser_start, B5 piece 4), which only a closed start gets (Helper.task_browser)."""
     if resume and (task or conf.get("runtime") not in MANAGER_RUNTIMES or not session):
         raise Refused("only the standing Claude or Codex session continues a conversation")
     if task and (shell_off(conf) or isinstance(closed, dict)):     # this checkout's box, or the hub's start says so
@@ -5468,6 +5469,8 @@ class Helper:
                 time.sleep(0.5)
             if browser_units_ended():   # plan 04, S5: its sign-ins here go too, so that a move back finds none
                 self.browser_data_gone()
+            for key in step_folders():  # and each browser step of its colleagues (B5 piece 4)
+                step_end(key)
         try:
             names = os.listdir(SESSIONS)
         except OSError:
@@ -5953,7 +5956,12 @@ class Helper:
             self.browser_at -= PLACES_EVERY - 60
         elif "browser" not in (self.conf.get("can") or []):     # its Browser box is off: its browser data goes once
             if browser_units_ended(stop):                       # its units have ended, and Chrome writes no more
-                self.browser_data_gone()
+                # and each browser step (B5 piece 4) ends first: one that systemd has not ended keeps the data for a
+                # later round, a minute away
+                if all([step_end(key) for key in step_folders()]):
+                    self.browser_data_gone()
+                else:
+                    self.browser_at -= PLACES_EVERY - 60
             else:
                 self.browser_at -= PLACES_EVERY - 60            # a stop that systemd still runs: again in a minute
 
@@ -6039,18 +6047,7 @@ class Helper:
             raise Refused(f"another browser task of this agent ({others[0]}) has its browser: one browser task for "
                           f"each agent at a time, so this one starts when that one ends")
         tool = browser_tool(port)
-        try:
-            package = lifecycle.mcp_package(BROWSER_SERVER, tool["package"])
-        except ValueError as e:
-            raise Refused(f"the browser's tool server cannot be installed: {e}")
-        if not package_ready(package):
-            install = PACKAGE_INSTALLS.get(package_folder(package))
-            if install and install["error"]:
-                PACKAGE_INSTALLS.pop(package_folder(package))       # the next start tries the install again
-                raise Refused(f"the browser's tool server could not be installed: {install['error']}")
-            package_install(package)
-            raise Installing(f"the browser's tool server {package['name']} {package['version']} is being "
-                             f"installed on this machine")
+        package = browser_package(tool)
         command, args = program_start(tool)
         try:
             installed = os.path.getmtime(os.path.join(package_folder(package), "ready.json"))
@@ -6172,6 +6169,121 @@ class Helper:
         if task in self.fresh_tasks():          # its pages are its own from now on (S3)
             self.fresh_tasks(self.fresh_tasks() - {task})
         return tool
+
+    def task_browser(self, task, extra, needs):
+        """The browser of a task's session, or None. A colleague's browser step (its start's extra block says
+        `browser_step: true`, B5 piece 4) gets a Chrome of its own (step_browser_start), and never the agent's own;
+        it starts only as the hub gives it, in a closed start (its extra block's shell_off) of a task of needs none,
+        so that no step's Chrome ever reaches a session with the agent's shell. A browser task on Linux gets the
+        agent's own (browser_start); any other task none."""
+        if extra.get("browser_step") is True:
+            if not isinstance(extra.get("shell_off"), dict) or needs != "none":
+                raise Refused("a browser step starts only as a closed session of a task of needs none")
+            return self.step_browser_start(task, extra.get("attempt", 1))
+        if linux_browser(needs):
+            return self.browser_start(task, closed=isinstance(extra.get("shell_off"), dict) or shell_off(self.conf),
+                                      run=task not in self.browser_waits_seen)
+        return None
+
+    def step_browser_start(self, task, attempt):
+        """**A colleague's browser step gets a Chrome of its own** (B5 piece 4, R7b; the five conditions of the area
+        "Door and security", 28 November 2026): the tool of its session, in the shape of browser_tool, under the
+        name BROWSER_SERVER. The step is one attempt of one task (step_key). It refuses (Refused, with the reason) a
+        Mac, an agent with no OS user of its own, a server whose browser parts are not ready, an agent with no step
+        port in root's ports file (step_port), on which its proxy listens, and a step while one of another task of
+        the agent has its folder: one step port gives one step at a time, and the second start is a refusal, never a
+        session with no browser (a new attempt of the same task gets its own, below); the hub is to
+        refuse a step where no browser place of D6 is free, and nothing falls back to the agent's own Chrome. A
+        start ends each earlier step of the same task first, so that a new attempt gets a fresh Chrome. Then: the
+        step's folder in the agent's runtime folder (mode 700) with a fresh, empty profile (step_make), and one run of
+        its tool server as the session will run it, in the step's scope and behind its filter, which holds the step's
+        proxy (StepFilter): the filter takes only a server that gives exactly STEP_SERVER_TOOLS, and the session must
+        see exactly the step's own tools (step_tools_fault). The server starts its Chrome itself at the session's first
+        browser call, over a pipe, with no DevTools port. Anything that fails on the way ends what the start made."""
+        if sys.platform == "darwin":
+            raise Refused("a browser step runs only on a Linux server, and this agent runs on a Mac")
+        key = step_key(task, attempt)
+        if not self.own_user():
+            raise Refused("a browser step needs an OS user of this agent's own on its server, and this agent has none")
+        if (lifecycle.browser_reading() or {}).get("state") != "ready":
+            raise Refused("this server's browser parts are not ready, so a browser step cannot start here")
+        if not step_port():         # the port on which its proxy listens, which the gate and the port rule keep
+            raise Refused(STEP_NO_PORT)
+        if any(lifecycle.STEP_KEY.fullmatch(other).group(1) != task for other in step_folders()):
+            # one step port for each agent: a second step at a time would find it taken (D9's rule for a browser)
+            raise Refused("another browser step of this agent runs; this one starts when it ends")
+        browser_package(step_browser_tool(os.path.join(step_root(), key)))
+        if not self.step_browser_end(task) or not step_end(key):    # also units of this key that lost their folder
+            raise Refused("an earlier browser step of this task has not ended yet, so this one waits for it")
+        folder = os.path.join(step_root(), key)
+        try:
+            step_make(folder)
+            tool = step_browser_tool(folder)
+            command, args = program_start(tool)
+            try:
+                tools = mcp_tool_list(command, args, env=dict(os.environ, **tool["settings"]))
+            finally:        # the check's own server: its scope's name is the session's
+                systemctl_user("stop", lifecycle.STEP_SCOPE.format(key=key), timeout=30)
+            fault = step_tools_fault(tools)
+            if fault:
+                raise Refused(f"the browser step's tool server gives no browser: {fault}")
+        except BaseException:
+            self.step_browser_end(task, attempt)
+            raise
+        return tool
+
+    def step_browser_end(self, task, attempt=None):
+        """**A browser step ends whole** (B5 piece 4; Door's condition 4): its scope, with its tool server and its
+        Chrome, its proxy, and its folder with the profile (step_end), for one attempt of the task, or for each
+        attempt whose folder is there (None). It does nothing where nothing is left, so it can be called again at
+        each end: the session's end, a start that failed, a stop, a cancel and the time limit. True once nothing of
+        them is left; False where systemd has not said that a unit ended, and then the sweep tries again."""
+        return steps_end(task, attempt)
+
+    def sweep_steps(self):
+        """**No browser step outlives its session** (B5 piece 4): at each poll, each step whose task is not open, or
+        whose task's window is gone or runs another attempt, ends (step_end). At the first poll of each start of
+        the helper, and then every PLACES_EVERY seconds, it also reads the step units of this user's systemd, so
+        that a scope or a proxy that a crash left with no folder ends too. On Linux only, where the helper runs as
+        its agent's own OS user; nothing is decided before the hub named the open tasks, and a step of an open task
+        stays while tmux does not answer. A step that does not end is said once, and tried again at the next poll."""
+        if sys.platform == "darwin" or not isinstance(self.open_tasks, list) or not self.own_user():
+            return
+        keys = step_folders()
+        listed = self.__dict__.get("steps_listed")
+        if listed is None or time.monotonic() - listed >= PLACES_EVERY:
+            units = step_units()
+            if units is not None:
+                keys |= units
+                self.steps_listed = time.monotonic()
+        if not keys:
+            return
+        r = tmux("list-windows", "-t", f"={self.session}:", "-F", "#{window_name}\t#{@fleet_attempt}")
+        if r.returncode == 0:
+            windows = dict(line.split("\t", 1) for line in r.stdout.splitlines() if "\t" in line)
+        elif r.returncode == 1 and any(w in r.stderr for w in NO_SESSION):
+            windows = {}
+        else:
+            windows = None          # tmux did not answer: no window is known to be gone
+        told = self.__dict__.setdefault("steps_told", set())
+        for key in sorted(keys):
+            task, attempt = lifecycle.STEP_KEY.fullmatch(key).groups()
+            if task in self.open_tasks:
+                if windows is None:
+                    continue
+                seen = windows.get(task)
+                if seen == "":          # a window whose option tmux did not take: as it started (window_attempt)
+                    try:
+                        seen = self.window_attempt(task)
+                    except Silent:
+                        continue
+                if seen is not None and seen.rsplit(":", 1)[-1] == attempt:
+                    continue
+            if step_end(key):
+                told.discard(key)
+            elif key not in told:
+                told.add(key)
+                self.say(f"{task}: its browser step {key} has not ended yet; the next round tries again")
 
     def fresh_tasks(self, tasks=None):
         """**The tasks whose session started with no Chrome** (S3, browser_start's `run=False`) while the profile held
@@ -7775,10 +7887,9 @@ class Helper:
                     if program:     # AUTONOMY.md P10, as a closed conversation: no browser, credential or mint token
                         closed_program(*program)    # while the program that it runs downloads (Installing)
                     # build plan 04 (S2): on Linux, the agent's own browser runs before its session starts, and ends
-                    # again when the rest of the start fails, so that no Chrome waits for a session that never comes
-                    browser = self.browser_start(task, closed=isinstance(extra.get("shell_off"), dict) or
-                                                 shell_off(self.conf),
-                                                 run=task not in self.browser_waits_seen) if linux_browser(needs) else None
+                    # again when the rest of the start fails, so that no Chrome waits for a session that never comes;
+                    # a colleague's browser step gets a Chrome of its own instead (B5 piece 4, task_browser)
+                    browser = self.task_browser(task, extra, needs)
                     try:
                         token = session_credential(self.agent, "task", extra.get("generation", ""), task=task,
                                                    attempt=extra.get("attempt", 1))
@@ -7796,8 +7907,10 @@ class Helper:
                                                else {} if shell_off(self.conf) else None, held=self.jobs_held))
                     except BaseException:
                         # a Chrome that this start kept as it ran keeps the task's pages for its next try, and the
-                        # sweep stops it where no window comes (sweep_browser)
-                        if browser and self.__dict__.get("browser_kept") != task:
+                        # sweep stops it where no window comes (sweep_browser); a browser step ends whole
+                        if extra.get("browser_step") is True:
+                            self.step_browser_end(task, extra.get("attempt", 1))
+                        elif browser and self.__dict__.get("browser_kept") != task:
                             self.browser_close()
                         raise
                 self.start(task, command, extra.get("attempt",1), extra.get("generation",""), session, needs=needs,
@@ -7844,6 +7957,8 @@ class Helper:
                 self.say(f"{task}: finished, session closed")
             if linux_browser(extra.get("needs")) and self.own_user() and not self.browser_close():
                 raise Refused(f"{task}: its browser has not ended yet")     # build plan 04, D10: the event comes again
+            if not steps_end(task):         # B5 piece 4: a browser step ends with its task (Helper.step_browser_end)
+                raise Refused(f"{task}: its browser step has not ended yet")
             if desktop and generation:
                 quiet, ended, left = self.quiesce(task, generation, keep_runtime=False, also=before)
                 if not quiet:
@@ -10468,10 +10583,46 @@ BROWSER_MCP_TOOLS = {     # chrome-devtools-mcp 1.12.0 with BROWSER_MCP_ARGS, re
     "upload_file": "6753d5cfcc6ba27bea1f7de7d540b8f1456c89a88cb8f84930dec41532892ea4",
     "wait_for": "516e59f22dbd2398daadb7b4b0a63c3ff2a4c3fb497ed1e4fffee61735b8979a"
 }
+# A colleague's browser step (B5 piece 4, R7b): the tools of BROWSER_MCP_TOOLS that its session may call, each by its
+# name and its input, written out here so that no new pin adds a tool to a step or a field to one of its tools
+# without a change of this list (Door's condition 3). Each tool that reads or writes a file path is cut
+# (STEP_BROWSER_CUT): the step's server runs as the agent's user, and a stranger's page could take a file of that
+# user (upload_file) or write one (the screenshot, screencast, audit and trace paths).
+STEP_BROWSER_TOOLS = {
+    "click": "d607ae2f9744c7206202ac28884cce22636bf91313d310f229ad589a5854e35c",
+    "close_page": "4dd8f2c6def9d29f424ceb2425e0ccfc62a5f228111c04876fb88d4bb6959042",
+    "drag": "4657f22eabd55238c458cb843a87d3cbee851e1195025958ccb4e0d360b8594a",
+    "emulate": "8dcb17abb2a8d00fb810433055d9bd3ddfc24b3fd77c1513cb43685982d5f089",
+    "fill": "02c4fa7845b25952f0a94c4ad76ccc253edc85fad905e7003c58c9ccf79f71e1",
+    "fill_form": "9992ca135e79cb42934c76f2c1156fc163756bce9a6cee8919efd7dd6c54f2b2",
+    "get_console_message": "2ff0917d561b22f4f770182f79bf63d08ede0f19ef0ebd40c829b70050b34007",
+    "get_css_styles": "f6f3134bfb054138d7eb214758872c9e8911673100952dca8446a75cf889bfaf",
+    "handle_dialog": "c50c3253fd8d612feb23c9c3027fe17ca5418252ca083797cdf4bb44b0747229",
+    "hover": "5d77b0fcc66a5cc14adecc7a5b3266b15324639b30a178079b4125e880727015",
+    "list_console_messages": "5536f8a6b5cbea2dc4380adde1d53b893223e5352eb6ec3f915b13e601198290",
+    "list_pages": "71fc596a20f27da3dec80050e5d1f553eba34aea24c2853b853488a811e6b892",
+    "navigate_page": "0a7eabf34eff9e057243ae44844eebadd04b639db2d0828873a739f661b8a6e7",
+    "new_page": "8e94580b1e45e9a84de471093deef9c2285602e5f3d71d7f88e4dd1161c090d7",
+    "press_key": "3b048d268032ece8c1289f3153a5a12fbb0925f4b5f3d81051041c66bb908759",
+    "resize_page": "bbbf02209ee63c903b625062ec7df9c96fbaa9279543f80bda30b8309c3025cc",
+    "select_page": "e27120315084bc9bda4f610d7ccdee9bb105de7a94cbea41511ce9e36fca5215",
+    "take_snapshot": "7f8ba09ecd3286173bc772ff2241c87a99b53fc25a7f5d79ef52e9507917df43",
+    "type_text": "c1e5421817377e6777a07eb4d8a803bac8750848451c6c6d9cb776d3627a18ab",
+    "wait_for": "516e59f22dbd2398daadb7b4b0a63c3ff2a4c3fb497ed1e4fffee61735b8979a",
+}
+# The step's server drops the three trace tools itself (--categoryPerformance=false). The other five share their
+# category with tools that a step needs, so the server still gives them: the step's filter shows them to no session
+# and refuses each call of them (StepFilter), each runtime's own list refuses them too (the locked start's
+# closed_task_command, settings_arg, codex_server), and the filter takes a server that gives nothing else.
+STEP_BROWSER_CUT = ("lighthouse_audit", "performance_analyze_insight", "performance_start_trace",
+                    "performance_stop_trace", "screencast_start", "screencast_stop", "take_screenshot", "upload_file")
+STEP_SERVER_TOOLS = dict(STEP_BROWSER_TOOLS, **{name: BROWSER_MCP_TOOLS[name] for name in
+                                               ("lighthouse_audit", "screencast_start", "screencast_stop",
+                                                "take_screenshot", "upload_file")})
 # The agent's own browser in a session's MCP configuration (Claude Code's tools: mcp__fleet_browser__*): no owner's
 # MCP server can have this name, because lifecycle.MCP_NAME has no "_".
 BROWSER_SERVER = "fleet_browser"
-BROWSER_PLACE = "1G"            # the browser unit's MemoryMax: one place is 1 GiB of Chrome (D6), its server beside it
+BROWSER_PLACE = lifecycle.BROWSER_PLACE     # the browser unit's MemoryMax: one place is 1 GiB of Chrome (D6)
 BROWSER_CHROME = "/opt/google/chrome/google-chrome"
 BROWSER_PROFILE_MOST = 1 << 30  # bytes of a profile above which a task's start takes its caches away (S2)
 BROWSER_PROOF_AGE = lifecycle.BROWSER_PROOF_AGE     # seconds: a live proof older than this proves nothing
@@ -10921,7 +11072,10 @@ def program_start(tool):
     `lifecycle.py mcp-start`, which gives the program its own settings and keys only, in ~/.fleet/programs/run. A
     package's program is the one that its install left (package_ready); a command is found as a task session finds
     it, with the helper's own PATH. keep: each setting by its name, and each key as the program's variable=the key's
-    session variable, so the session itself never holds a variable of the program's own name."""
+    session variable, so the session itself never holds a variable of the program's own name. A browser step's tool
+    (step_browser_tool) starts in the step's own folder and scope (lifecycle.step_scope_program), behind the step's
+    filter (StepFilter), whose proxy takes the agent's step port of the ports file (step_port); Refused where it has
+    none."""
     keep = sorted(tool.get("settings") or {}) + [own if own == source else f"{own}={source}"
                                                 for own, source in sorted((tool.get("env") or {}).items())]
     if tool.get("package"):
@@ -10930,9 +11084,17 @@ def program_start(tool):
     else:
         program = [exe(tool["command"]) or tool["command"]]
         path = os.environ.get("PATH") or PROGRAM_PATH
+    step = tool.get("step")
+    run = ["--folder=" + os.path.join(step, "run"), f"--step={step}"] if step else \
+        ["--folder=" + os.path.join(programs_dir(), "run")]
+    if step:                # the step's filter is the session's server, and the program its child (StepFilter)
+        port = step_port()
+        if not port:
+            raise Refused(STEP_NO_PORT)
+        program = [sys.executable, *isolated_python(), os.path.join(KIT, "fleet.py"), "step-browser", step,
+                   urllib.parse.urlsplit(HUB).hostname or "", str(port)] + program
     return sys.executable, [*isolated_python(), os.path.join(KIT, "lifecycle.py"), "mcp-start"] + \
-        [f"--keep={k}" for k in keep] + [f"--path={path}", "--folder=" + os.path.join(programs_dir(), "run"), "--"] + \
-        program + list(tool.get("args") or [])
+        [f"--keep={k}" for k in keep] + [f"--path={path}"] + run + ["--"] + program + list(tool.get("args") or [])
 
 
 # ---- the agent's own browser on a Linux server (build plan 04, S2)
@@ -10973,14 +11135,37 @@ def tool_schema_hash(schema):
 
 def mcp_tool_list(command, args, env=None, timeout=90, popen=subprocess.Popen):
     """[{name, inputSchema}] of a stdio MCP server, by its own protocol: initialize, then each page of tools/list.
-    Raises Refused where it gives no whole list in time. Its lines are read from the pipe into a buffer of this
-    function's own: a server that writes two lines at once leaves the second one in no buffer that select sees."""
+    Raises Refused where it gives no whole list in time, or where it ended first, with the last line that the server
+    wrote to its standard error then (a browser step's filter says there why it does not start). Its lines are
+    read from the pipe into a buffer of this function's own: a server that writes two lines at once leaves the second
+    one in no buffer that select sees. Its standard error goes to a file, which no amount of it can fill and stop."""
+    errors = tempfile.TemporaryFile()
     try:
-        proc = popen([command] + list(args), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                     stderr=subprocess.DEVNULL, env=env)
+        proc = popen([command] + list(args), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors, env=env)
     except OSError as e:
+        errors.close()
         raise Refused(f"the browser's tool server did not start: {e}")
-    end, held = time.monotonic() + timeout, [b""]
+    end, held, asked = time.monotonic() + timeout, [b""], ["initialize"]       # asked: the request that waits
+
+    def ended():
+        """True where the server has ended, within half a second."""
+        try:
+            proc.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            return False
+        return True
+
+    def last_error():
+        """': ' and the last line of the server's standard error, in plain characters, where the server ended; else
+        ''. A server that runs but is slow writes its usual words there, which are no cause."""
+        if not ended():
+            return ""
+        with contextlib.suppress(OSError, ValueError):
+            errors.seek(max(0, errors.seek(0, os.SEEK_END) - 4096))
+            lines = [x for x in errors.read().decode("utf-8", "replace").splitlines() if x.strip()]
+            if lines:
+                return ": " + re.sub(r"[\x00-\x1f\x7f]", " ", lines[-1]).strip()[:200]
+        return ""
 
     def line():
         while b"\n" not in held[0]:
@@ -11000,6 +11185,7 @@ def mcp_tool_list(command, args, env=None, timeout=90, popen=subprocess.Popen):
         proc.stdin.flush()
 
     def ask(number, method, params):
+        asked[0] = method
         send({"jsonrpc": "2.0", "id": number, "method": method, "params": params})
         while time.monotonic() < end:
             one = line()
@@ -11009,12 +11195,17 @@ def mcp_tool_list(command, args, env=None, timeout=90, popen=subprocess.Popen):
                 message = json.loads(one)
                 if isinstance(message, dict) and message.get("id") == number:
                     if not isinstance(message.get("result"), dict):
-                        raise Refused(f"the browser's tool server refused {method}")
+                        said = message.get("error") if isinstance(message.get("error"), dict) else {}
+                        raise Refused(f"the browser's tool server refused {method}" +
+                                      (f": {said['message'][:300]}" if isinstance(said.get("message"), str) else ""))
                     return message["result"]
+        if ended():     # a browser step's filter that does not start, for one: its own words say why
+            raise Refused(f"the browser's tool server ended before it answered {method}{last_error()}")
         raise Refused(f"the browser's tool server gave no answer to {method} in {timeout} s")
     try:
         ask(1, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
                               "clientInfo": {"name": "founderizer-helper", "version": "1"}})
+        asked[0] = "tools/list"     # initialize has its answer: an end from here on comes before the tool list
         send({"jsonrpc": "2.0", "method": "notifications/initialized"})
         tools, cursor = [], None
         for page in range(2, 12):
@@ -11025,31 +11216,894 @@ def mcp_tool_list(command, args, env=None, timeout=90, popen=subprocess.Popen):
                 return tools
         raise Refused("the browser's tool server gave more pages of tools than any server of its kind")
     except (OSError, ValueError) as e:
+        if ended():     # a pipe that broke as the server ended: the same words as an answer that never came
+            raise Refused(f"the browser's tool server ended before it answered {asked[0]}{last_error()}") from None
         raise Refused(f"the browser's tool server ended: {e}")
     finally:
         with contextlib.suppress(OSError):
             proc.kill()
         with contextlib.suppress(OSError, subprocess.SubprocessError):
             proc.wait(timeout=10)
-        for pipe in (proc.stdin, proc.stdout):
+        for pipe in (proc.stdin, proc.stdout, errors):
             with contextlib.suppress(OSError, AttributeError):
                 pipe.close()
 
 
-def browser_tools_fault(tools):
-    """None where a DevTools MCP server gives exactly BROWSER_MCP_TOOLS, each by its name and its input schema; else
-    the words of the first difference."""
+def browser_tools_fault(tools, pinned=None):
+    """None where a DevTools MCP server gives exactly the pinned tools (BROWSER_MCP_TOOLS, or a browser step's
+    STEP_SERVER_TOOLS), each by its name and its input schema; else the words of the first difference."""
+    pinned = BROWSER_MCP_TOOLS if pinned is None else pinned
     names = [t.get("name") for t in tools]
     if not all(isinstance(n, str) for n in names) or len(set(names)) != len(names):
         return "its tools have a name that is not text, or a name twice"
     given = {t.get("name"): t.get("inputSchema") for t in tools}
-    if set(given) != set(BROWSER_MCP_TOOLS):
-        more, fewer = sorted(set(given) - set(BROWSER_MCP_TOOLS), key=str), sorted(set(BROWSER_MCP_TOOLS) - set(given))
+    if set(given) != set(pinned):
+        more, fewer = sorted(set(given) - set(pinned), key=str), sorted(set(pinned) - set(given))
         return f"its tools are not the pinned ones: more {more or 'none'}, fewer {fewer or 'none'}"
     for name in sorted(given):
-        if tool_schema_hash(given[name]) != BROWSER_MCP_TOOLS[name]:
+        if tool_schema_hash(given[name]) != pinned[name]:
             return f"its tool {name} takes another input than the pinned one"
     return None
+
+
+def browser_package(tool):
+    """The pinned package of a DevTools MCP tool, installed on this machine. Installing while its install runs in a
+    thread of its own; Refused where it cannot be installed (the next start tries an install that failed again)."""
+    try:
+        package = lifecycle.mcp_package(BROWSER_SERVER, tool["package"])
+    except ValueError as e:
+        raise Refused(f"the browser's tool server cannot be installed: {e}")
+    if not package_ready(package):
+        install = PACKAGE_INSTALLS.get(package_folder(package))
+        if install and install["error"]:
+            PACKAGE_INSTALLS.pop(package_folder(package))       # the next start tries the install again
+            raise Refused(f"the browser's tool server could not be installed: {install['error']}")
+        package_install(package)
+        raise Installing(f"the browser's tool server {package['name']} {package['version']} is being "
+                         f"installed on this machine")
+    return package
+
+
+# ---- a colleague's browser step on a Linux server (B5 piece 4, R7b)
+#
+# Day 1's code read of chrome-devtools-mcp 1.12.0 showed that the server does not stay in a new context of the
+# agent's own Chrome: a plain new_page opens a page in its default context, list_pages reaches every context, and a
+# context that new_page makes has no proxy. So a step runs in a Chrome of its own, which the pinned server starts
+# itself over a pipe, with no DevTools port: a fresh profile in the step's own folder, nothing of the agent's in it,
+# the step's proxy for the whole process, and the policies of the step's Chrome as switches and as preferences of
+# that profile only, never in /etc/opt/chrome/policies/managed, which every Chrome of the server reads (Door's
+# condition 1). Between the session and the server runs the step's filter (StepFilter, `fleet.py step-browser`),
+# which also holds the proxy (StepProxy), so that neither outlives the other. It ends with its step
+# (Helper.step_browser_end), and the helper's sweep ends what a crash left.
+
+STEP_PROXY_PATIENCE = 10    # seconds for a request head, a name's lookup and a connect at the step's proxy
+STEP_PROXY_MOST = 256       # connections at a time at one step's proxy
+STEP_PROXY_HEAD = 65536     # bytes of one request head at most
+STEP_PROXY_TRIES = 4        # addresses of one name that the proxy tries at most
+STEP_END_WAIT = 3           # seconds that the step's server has to close its Chrome when its filter ends
+STEP_CACHE = 32 << 20       # bytes of Chrome's disk cache in a step, in the step's folder in memory
+# Chrome's own switches for a step, beside its proxy and its WebRTC policy (the live proof of 29 November 2026, faults
+# 2 and 3 of 12-b5-piece4-proof-part2.md):
+# - --disable-component-update: in 2 minutes Chrome's component updater put 100 MB into the fresh profile, on the
+#   agent's tmpfs, which counts against the scope's MemoryMax (component_crx_cache 46 MB, WasmTtsEngine 24 MB,
+#   CertificateRevocation 9.4 MB, OnDeviceHeadSuggestModel 7.6 MB). Puppeteer's --disable-background-networking
+#   does not stop it.
+# - --disable-features=WebRtcHideLocalIpsWithMdns,PersistentHistograms: the first is Chrome's feature that hides a
+#   host candidate behind an mDNS name, for which the network service starts an mDNS responder: it bound UDP
+#   224.0.0.251:5353, 0.0.0.0 and [::] outside the proxy and joined the group on eth0 (2 IGMP reports went out),
+#   while disable_non_proxied_udp gives no host candidate to hide. The second keeps the 4 MB file of the metrics'
+#   own histograms (BrowserMetrics-spare.pma) out of the folder. Puppeteer joins these to its own --disable-features
+#   into one switch. A name that Chrome does not know changes nothing, so the live re-check must confirm: with the
+#   page /webrtc, no socket of port 5353 (ss -uanp), no group in /proc/net/igmp and no IGMP report on eth0; and the
+#   step's folder no larger than its profile, its cache and the files of its pages after some minutes.
+# - --host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 (Door's DNS condition): Chrome's own resolver finds no
+#   name, so every name goes to the proxy, which looks it up itself (a page's, a prefetch's, WebRTC's STUN servers',
+#   Chrome's secure DNS): Chrome makes no DNS query of its own. The proxy is 127.0.0.1, a number that the rule leaves
+#   alone (EXCLUDE): MAP * maps each host, numbers too, so without it Chrome would reach no proxy and no page. The
+#   live re-check must count no DNS query of the step's Chrome (no connect of its processes to port 53 or to
+#   127.0.0.53, by auditd) while its pages load through the proxy.
+STEP_CHROME_ARGS = ("--disable-component-update", "--disable-features=WebRtcHideLocalIpsWithMdns,PersistentHistograms",
+                    "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1")
+STEP_HUB_EVERY = 30         # seconds that the step's proxy keeps its last lookup of the hub's name, and its last
+                            # reading of this server's own addresses
+STEP_LOG_EVERY = 60         # seconds between two lines of the proxy's log of one kind of refusal
+# The words of each refusal that a page can see: one sentence for all, so that they tell the page nothing of the
+# hub's addresses or of a name's lookup. The proxy's own log has the reason, with no name and no address.
+STEP_REFUSED_WORDS = "this browser step reaches public addresses only"
+
+
+STEP_NO_PORT = "this agent has no step port on this server yet"
+
+
+def step_port():
+    """This agent's step port by root's ports file (lifecycle.browser_step_port), with each port that this machine
+    keeps for the hub's own programs and the hub's own port voided as a step port, or None."""
+    try:
+        hub = urllib.parse.urlsplit(HUB).port
+    except ValueError:
+        hub = None
+    return lifecycle.browser_step_port(kept=lifecycle.kept_ports() | ({hub} if hub else set()))
+
+
+def step_key(task, attempt):
+    """The key of the browser step of one attempt of one task (lifecycle.STEP_KEY), or Refused."""
+    key = f"{task}-{attempt}"
+    if not isinstance(task, str) or type(attempt) is not int or not lifecycle.STEP_KEY.fullmatch(key):
+        raise Refused("a browser step needs the number of its task and of its attempt")
+    return key
+
+
+def step_root():
+    """The folder of this agent's browser steps, in its runtime folder (a reboot clears it)."""
+    return os.path.join(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}", lifecycle.STEP_FOLDER)
+
+
+def step_folders():
+    """The keys of the step folders that are there now."""
+    try:
+        return {name for name in os.listdir(step_root()) if lifecycle.STEP_KEY.fullmatch(name)}
+    except OSError:
+        return set()
+
+
+def step_units():
+    """The keys of the step units that this user's systemd has loaded, or None where it did not answer."""
+    code, out, _ = systemctl_user("list-units", "--all", "--plain", "--no-legend", "fleet-step-T-*", timeout=10)
+    if code != 0:
+        return None
+    return {found.group(1) for line in out.splitlines() for word in line.split()[:2]      # a mark can come first
+            for found in [lifecycle.STEP_UNIT.fullmatch(word)] if found}
+
+
+def step_preferences(folder):
+    """The preferences of a step's fresh Chrome profile, written before its Chrome starts: no download at all
+    (download_restrictions 3, the pref of Chrome's own DownloadRestrictions), and a save that came through anyway lands
+    in the step's own folder; WebRTC only through the proxy, as the switch also says (L9)."""
+    tmp = os.path.join(folder, "tmp")
+    return {"download_restrictions": 3, "download": {"default_directory": tmp, "prompt_for_download": False},
+            "savefile": {"default_directory": tmp},
+            "webrtc": {"ip_handling_policy": "disable_non_proxied_udp", "multiple_routes_enabled": False,
+                       "nonproxied_udp_enabled": False}}
+
+
+def step_make(folder):
+    """A new step folder of mode 700, with the HOME, TMPDIR and working folder of its server and a fresh Chrome
+    profile with its preferences. Fails where the folder is there already: a start ends the old one first."""
+    os.makedirs(os.path.dirname(folder), mode=0o700, exist_ok=True)
+    os.chmod(os.path.dirname(folder), 0o700)
+    os.mkdir(folder, 0o700)
+    os.chmod(folder, 0o700)
+    for part in ("home", "tmp", "run", "profile", os.path.join("profile", "Default")):     # each one 700 itself:
+        os.mkdir(os.path.join(folder, part), 0o700)          # makedirs gives the umask's mode to the folders above
+        os.chmod(os.path.join(folder, part), 0o700)
+    write_private(os.path.join(folder, "profile", "Default", "Preferences"), json.dumps(step_preferences(folder)))
+
+
+def step_browser_args(folder):
+    """The pinned server's flags for a step: it starts the step's Chrome itself over a pipe (no --browserUrl, no
+    DevTools port), with the fresh profile, each request of each context through the step's proxy, also for loopback
+    (<-loopback>; the filter adds --proxyServer with its proxy's port, StepFilter), WebRTC only through that proxy
+    and no mDNS responder of WebRTC (STEP_CHROME_ARGS), no window; no file: address and no trace tool; only http,
+    https, ws and wss addresses (--allowedUrlPattern, which Puppeteer checks before each goto of new_page and
+    navigate_page, and which Chrome 149 and later also hold for each request of each page it attached: with http
+    and https alone, Chrome stopped each WebSocket, also to a public site, before the proxy, measured live; the proxy
+    refuses a WebSocket's CONNECT to a target of P19 as any other); its file roots in the step's folder; nothing
+    that Chrome would download for itself into the step's folder (STEP_CHROME_ARGS), and a disk cache of STEP_CACHE
+    bytes at most, because the step's folder is in memory (logind's tmpfs) and counts against the scope's MemoryMax
+    (the server's own DiskCacheSize policy, where it is set, wins over the switch, and caps it too); and the fleet's
+    own flags (BROWSER_MCP_ARGS: no source map that the server's own process would fetch)."""
+    return [f"--executablePath={BROWSER_CHROME}", "--userDataDir=" + os.path.join(folder, "profile"),
+            "--chromeArg=--proxy-bypass-list=<-loopback>", f"--chromeArg=--disk-cache-size={STEP_CACHE}",
+            "--chromeArg=--force-webrtc-ip-handling-policy=disable_non_proxied_udp"] + \
+        [f"--chromeArg={arg}" for arg in STEP_CHROME_ARGS] + \
+        ["--headless", "--fileNavigations=false", "--categoryPerformance=false"] + \
+        [f"--allowedUrlPattern={scheme}://*:*/*" for scheme in ("http", "https", "ws", "wss")] + \
+        ["--filesystemRoot=" + os.path.join(folder, "tmp")] + BROWSER_MCP_ARGS
+
+
+def step_browser_tool(folder):
+    """A browser step's DevTools MCP server as a catalog tool, in the shape of browser_tool, for claude_server,
+    codex_server and program_start: the pinned package, the step's flags, the fixed variables, the step's tools only,
+    and its folder, in whose scope and behind whose filter program_start runs it."""
+    return {"custom": True, "package": dict(BROWSER_MCP_PACKAGE), "args": step_browser_args(folder),
+            "settings": dict(BROWSER_MCP_SETTINGS), "tools": sorted(STEP_BROWSER_TOOLS), "step": folder}
+
+
+def step_end(key):
+    """True once a step's scope (its filter and proxy, its server and its Chrome) has ended and its folder is gone. Its
+    folder goes only after systemd says that the scope ended, so that no Chrome of it writes there any more; the next
+    sweep tries again."""
+    scope = lifecycle.STEP_SCOPE.format(key=key)
+    systemctl_user("stop", scope, timeout=30)
+    if systemctl_user("is-active", scope, timeout=10)[1].strip() not in ("inactive", "failed"):
+        return False
+    folder = os.path.join(step_root(), key)
+    shutil.rmtree(folder, ignore_errors=True)
+    return not os.path.lexists(folder)
+
+
+def steps_end(task, attempt=None):
+    """Helper.step_browser_end: True once nothing is left of the step of this attempt of the task, or of each step of
+    the task whose folder is there (attempt None)."""
+    if sys.platform == "darwin":
+        return True
+    keys = [step_key(task, attempt)] if attempt is not None else \
+        sorted(key for key in step_folders() if lifecycle.STEP_KEY.fullmatch(key).group(1) == task)
+    return all([step_end(key) for key in keys])
+
+
+# The addresses that a step's proxy refuses, beside each address that is no global unicast by Python's own table: the
+# IPv4 ranges of IANA's special-purpose registry (multicast too, which Python counts as global), and the IPv6 ranges
+# inside 2000::/3 that are not global. An IPv6 address outside 2000::/3 is refused, unless it is an IPv4 address in an
+# IPv6 form (STEP_INNER), which is read as that IPv4 address.
+STEP_REFUSED_V4 = tuple(ipaddress.ip_network(n) for n in (
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24",
+    "192.0.2.0/24", "192.88.99.0/24", "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24",
+    "224.0.0.0/4", "240.0.0.0/4"))
+STEP_GLOBAL_V6 = ipaddress.ip_network("2000::/3")
+STEP_REFUSED_V6 = tuple(ipaddress.ip_network(n) for n in ("2001::/23", "2001:db8::/32", "3fff::/20"))
+STEP_NAT64 = ipaddress.ip_network("64:ff9b::/96")
+
+
+def step_inner(ip):
+    """The IPv4 address inside an IPv6 form of it (::ffff:a.b.c.d, NAT64's 64:ff9b::/96, 6to4's 2002::/16), else the
+    address itself."""
+    if ip.version == 6:
+        if ip.ipv4_mapped:
+            return ip.ipv4_mapped
+        if ip in STEP_NAT64:
+            return ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+        if ip.sixtofour:
+            return ip.sixtofour
+    return ip
+
+
+def step_address_refusal(text, hub=frozenset(), own=frozenset()):
+    """Why a step's proxy does not connect to this address (text, as the name's lookup gave it), or None for a global
+    unicast address that is none of the hub's (`hub`) and none of this server's (`own`). Both sets hold each address
+    as it is and as step_inner reads it. The words name no address; they go to the proxy's own log, and the page
+    gets STEP_REFUSED_WORDS."""
+    try:
+        ip = ipaddress.ip_address(text.split("%", 1)[0])
+    except ValueError:
+        return "it has no address"
+    inner = step_inner(ip)
+    if ip in hub or inner in hub:
+        return "its address is the hub's"
+    if ip in own or inner in own:
+        return "its address is this server's"
+    if inner.version == 4:
+        public = inner.is_global and not any(inner in net for net in STEP_REFUSED_V4)
+    else:
+        public = inner in STEP_GLOBAL_V6 and inner.is_global and not any(inner in net for net in STEP_REFUSED_V6)
+    return None if public else "its address is not public"
+
+
+def step_addresses(host, resolve=socket.getaddrinfo):
+    """Each address of a name (the hub's), as it is and as step_inner reads it; none where it has no address."""
+    found = set()
+    try:
+        for *_, sockaddr in resolve(host, None, type=socket.SOCK_STREAM) if host else []:
+            ip = ipaddress.ip_address(sockaddr[0].split("%", 1)[0])
+            found |= {ip, step_inner(ip)}
+    except (OSError, UnicodeError, ValueError):
+        pass
+    return frozenset(found)
+
+
+def own_addresses(inet6="/proc/net/if_inet6", trie="/proc/net/fib_trie"):
+    """Each address of this server's own interfaces, as the kernel lists them (each IPv6 one, and each IPv4 one that its
+    local table names a host of its own), and as step_inner reads it: a step's page reaches none of them, also where
+    the cloud's firewall would keep the world out of a service that listens there."""
+    found = set()
+    with contextlib.suppress(OSError, ValueError):
+        with open(inet6, encoding="ascii") as f:
+            for line in f:
+                if line.split():
+                    found.add(ipaddress.IPv6Address(int(line.split()[0], 16)))
+    with contextlib.suppress(OSError, ValueError):
+        with open(trie, encoding="ascii") as f:
+            last = None
+            for line in f:
+                named = re.search(r"\|-- ([0-9.]+)\s*$", line)
+                if named:
+                    last = named.group(1)
+                elif last and "/32 host LOCAL" in line:
+                    found.add(ipaddress.IPv4Address(last))
+    return frozenset(found | {step_inner(ip) for ip in found})
+
+
+def tcp_peer_uid(conn, tables=(("/proc/net/tcp", False), ("/proc/net/tcp6", True))):
+    """The OS user of the program at the other end of a TCP connection of this machine over IPv4, by the kernel's
+    table of sockets: the socket whose two ends are this connection's, seen from the other side (a program with one
+    socket for both IP versions is in the IPv6 table, with the IPv4 address in its mapped form). None where no row has
+    both."""
+    try:
+        (peer_ip, peer_port), (own_ip, own_port) = conn.getpeername()[:2], conn.getsockname()[:2]
+        one, two = socket.inet_aton(peer_ip), socket.inet_aton(own_ip)
+    except (OSError, ValueError):
+        return None
+
+    def form(raw, port, mapped):
+        four = "%08X" % int.from_bytes(raw, sys.byteorder)
+        return ("0000000000000000" + ("FFFF0000" if sys.byteorder == "little" else "0000FFFF") + four
+                if mapped else four) + ":%04X" % port
+    for table, mapped in tables:
+        local, remote = form(one, peer_port, mapped), form(two, own_port, mapped)
+        try:
+            with open(table, encoding="ascii") as f:
+                for row in f:
+                    parts = row.split()
+                    if len(parts) > 7 and parts[1] == local and parts[2] == remote and parts[7].isdigit():
+                        return int(parts[7])
+        except OSError:
+            continue
+    return None
+
+
+STEP_LINE = re.compile(rb"([A-Z]{1,16}) ([\x21-\x7e]{1,8190}) HTTP/1\.[01]")
+STEP_AUTHORITY = re.compile(r"\[([0-9A-Fa-f:.]{2,45})\]:([0-9]{1,5})|([A-Za-z0-9._-]{1,253}):([0-9]{1,5})")
+STEP_HOP = (b"connection", b"keep-alive", b"proxy-connection", b"proxy-authorization", b"proxy-authenticate", b"te",
+            b"trailer", b"upgrade")
+
+
+class StepProxy:
+    """**A browser step's proxy: the wall of its Chrome** (B5 piece 4, R7b; Door's condition 2). A plain HTTP proxy on
+    127.0.0.1 with CONNECT, as the agent's own user, in a thread of the step's filter (StepFilter). It answers a
+    connection only of this OS user (tcp_peer_uid): another agent's program gets nothing. For each request it looks the
+    name up itself, takes only an address that step_address_refusal passes (global unicast, none of the hub's, none of
+    this server's, an IPv4 address inside an IPv6 form read as that address), and connects to the address that it
+    checked, with no second lookup. A plain http request goes on in the origin's form, with no hop header and with
+    Connection: close to the site; the connection ends with the site's answer, and a second request that Chrome sends on
+    it before that goes to the same checked address, never to another. CONNECT carries https, WebRTC's TCP and each
+    WebSocket, ws and wss: Chrome tunnels a WebSocket through an HTTP proxy with CONNECT, as RFC 6455 asks. A
+    WebSocket's handshake as a plain request (GET ws:// or http:// with Upgrade: websocket), which another client could
+    send, takes the same checks and the same refusal, and keeps its Upgrade and Connection headers, so that the
+    connection then carries the WebSocket both ways, to the checked address only. A refusal is a 403 with the same words
+    for each (STEP_REFUSED_WORDS), and its reason goes to the filter's standard error with no name and no address: it
+    keeps no record of what the step opened. The hub's addresses are those of its name at its start (where it has none
+    then, the step's filter does not start, cmd_step_browser) and of each lookup since, which runs again at a check
+    STEP_HUB_EVERY seconds after the last, so that a change of the hub's addresses during a long step is refused too."""
+
+    def __init__(self, hub, uid=None, resolve=None, connect=None, peer=None, own=None, read_own=None):
+        self.uid = os.getuid() if uid is None else uid
+        self.resolve = resolve or socket.getaddrinfo
+        self.connect = connect or step_connect
+        self.peer = peer or tcp_peer_uid
+        self.hub_name = (hub or "").strip("[]").rstrip(".").lower()
+        self.hub, self.hub_at = step_addresses(self.hub_name, self.resolve), time.monotonic()
+        self.hub_lock, self.told_lock = threading.Lock(), threading.Lock()
+        self.told = {}          # each kind of refusal: (when its last line went to the log, the lines held back since)
+        # this server's own addresses: read again, as a union, as the hub's are (own_now); `own` a fixed set of a test's
+        self.read_own = read_own or (own_addresses if own is None else (lambda: frozenset(own)))
+        self.own, self.own_at = self.read_own(), time.monotonic()
+        self.room = threading.BoundedSemaphore(STEP_PROXY_MOST)
+
+    def serve(self, listener):
+        """Answers each connection in a thread of its own, at most STEP_PROXY_MOST at a time, until its listener is
+        closed. An accept that fails another way (no file left) is tried again a moment later."""
+        while True:
+            try:
+                conn, _ = listener.accept()
+            except OSError:
+                if listener.fileno() == -1:
+                    return
+                time.sleep(0.1)
+                continue
+            if not self.room.acquire(blocking=False):
+                conn.close()
+                continue
+            threading.Thread(target=self.one, args=(conn,), daemon=True).start()
+
+    def one(self, conn):
+        """One connection, to its end."""
+        try:
+            with conn:
+                if self.peer(conn) != self.uid:
+                    return
+                conn.settimeout(STEP_PROXY_PATIENCE)
+                head, rest = step_head(conn)
+                if head is None:
+                    return
+                self.answer(conn, head, rest)
+        except (OSError, ValueError):
+            pass
+        finally:
+            self.room.release()
+
+    def answer(self, conn, head, rest):
+        """The answer to one request head, and the bytes of both ways after it."""
+        lines = head.split(b"\r\n")
+        found = STEP_LINE.fullmatch(lines[0])
+        if not found:
+            return step_say(conn, b"400 Bad Request", "this proxy takes HTTP/1.1 requests only")
+        method, target = found.groups()
+        if method == b"CONNECT":
+            authority = STEP_AUTHORITY.fullmatch(target.decode("ascii"))
+            if not authority:
+                return step_say(conn, b"400 Bad Request", "CONNECT names no host and port")
+            host, port = authority.group(1) or authority.group(3), int(authority.group(2) or authority.group(4))
+            first = None
+        else:
+            try:
+                parts = urllib.parse.urlsplit(target.decode("ascii"))
+                host, port = (parts.hostname, parts.port or 80) if parts.scheme in ("http", "ws") else (None, 0)
+            except ValueError:
+                host = None
+            if not host:
+                return step_say(conn, b"400 Bad Request",
+                                "this proxy takes http:// and ws:// addresses and CONNECT only")
+            path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+            named = [(line.split(b":", 1)[0].strip().lower(), line) for line in lines[1:]]
+            websocket = any(name == b"upgrade" and b"websocket" in line.lower() for name, line in named)
+            hop = tuple(h for h in STEP_HOP if not websocket or h not in (b"connection", b"upgrade"))
+            kept = [line for name, line in named if name not in hop]
+            first = b"\r\n".join([method + b" " + path.encode("ascii") + b" HTTP/1.1"] + kept +
+                                 ([] if websocket else [b"Connection: close"])) + b"\r\n\r\n"
+        if not 1 <= port <= 65535:
+            return step_say(conn, b"400 Bad Request", "the port is not a port")
+        site, why = self.reach(host, port)
+        if site is None:
+            self.tell(why)
+            return step_say(conn, b"403 Forbidden", STEP_REFUSED_WORDS)
+        with site:
+            conn.settimeout(None)
+            if first is None:
+                conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            step_both(conn, site, (first or b"") + rest)
+
+    def tell(self, why):
+        """One line of the proxy's log for a refusal: each kind at most once in STEP_LOG_EVERY seconds, with the count
+        of the lines of that kind held back since its last one, so that a page that makes many refusals fills no log."""
+        now = time.monotonic()
+        with self.told_lock:
+            last, held = self.told.get(why, (None, 0))
+            if last is not None and now - last < STEP_LOG_EVERY:
+                self.told[why] = (last, held + 1)
+                return
+            self.told[why] = (now, 0)
+        more = f" ({held} more of this kind since its last line)" if held else ""
+        print(f"fleet step-browser: the proxy refused a request: {why}{more}", file=sys.stderr, flush=True)
+
+    def hub_addresses(self):
+        """The hub's addresses that this proxy knows: those of its start and of each lookup since, which runs again
+        once the last is STEP_HUB_EVERY seconds old. A lookup that fails takes nothing away. One lookup at a time,
+        under a lock, so that no thread's new addresses are lost to another's; a request waits for a lookup that is
+        due, and is then checked against its answer too."""
+        with self.hub_lock:
+            if self.hub_name and time.monotonic() - self.hub_at >= STEP_HUB_EVERY:
+                self.hub_at = time.monotonic()
+                self.hub = self.hub | step_addresses(self.hub_name, self.resolve)
+            return self.hub
+
+    def own_now(self):
+        """This server's own addresses that this proxy knows: those of its start and of each reading since, which runs
+        again once the last is STEP_HUB_EVERY seconds old, so that an address that the server gets during a long step
+        (a new interface, a new IPv6 address) is refused too. A reading takes none away. One at a time, under the
+        hub's lock."""
+        with self.hub_lock:
+            if time.monotonic() - self.own_at >= STEP_HUB_EVERY:
+                self.own_at = time.monotonic()
+                self.own = self.own | self.read_own()
+            return self.own
+
+    def reach(self, host, port):
+        """(a connection to the first address of this name that passes, None), or (None, the reason for the proxy's
+        own log, which names no name and no address)."""
+        name = host.strip("[]").rstrip(".").lower()
+        if self.hub_name and name == self.hub_name:
+            return None, "the hub by its name"
+        try:
+            found = self.resolve(name, port, type=socket.SOCK_STREAM)
+        except (OSError, UnicodeError):
+            return None, "a name with no address"
+        why, hub, own = None, self.hub_addresses(), self.own_now()
+        for family, _, _, _, sockaddr in found[:STEP_PROXY_TRIES]:
+            refused = step_address_refusal(sockaddr[0], hub, own)
+            if refused:
+                why = why or refused
+                continue
+            site = self.connect(family, sockaddr)
+            if site is not None:
+                return site, None
+            why = why or "an address that did not answer"
+        return None, why or "a name with no address"
+
+
+def step_connect(family, sockaddr):
+    """A TCP connection to exactly this address (a lookup's own), or None."""
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    sock.settimeout(STEP_PROXY_PATIENCE)
+    try:
+        sock.connect(sockaddr)
+    except OSError:
+        sock.close()
+        return None
+    sock.settimeout(None)
+    return sock
+
+
+def step_head(sock):
+    """(the bytes before the first empty line, the bytes after it), or (None, b"") for a head above STEP_PROXY_HEAD
+    bytes or one that ends early."""
+    data = b""
+    while b"\r\n\r\n" not in data:
+        if len(data) > STEP_PROXY_HEAD:
+            return None, b""
+        chunk = sock.recv(8192)
+        if not chunk:
+            return None, b""
+        data += chunk
+    head, _, rest = data.partition(b"\r\n\r\n")
+    return (head, rest) if len(head) <= STEP_PROXY_HEAD else (None, b"")
+
+
+def step_say(sock, status, words):
+    """One answer of the proxy's own: its status and one sentence."""
+    body = (words + "\n").encode("utf-8", "replace")
+    with contextlib.suppress(OSError):
+        sock.sendall(b"HTTP/1.1 " + status + b"\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: " +
+                     str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
+
+
+def step_both(client, site, first=b""):
+    """The bytes of both ways until both ended; first: the client's bytes that go before the rest."""
+    def relay(source, target):
+        with contextlib.suppress(OSError, ValueError):
+            while True:
+                data = source.recv(65536)
+                if not data:
+                    break
+                target.sendall(data)
+        with contextlib.suppress(OSError, ValueError):
+            target.shutdown(socket.SHUT_WR)
+
+    def up():
+        with contextlib.suppress(OSError, ValueError):
+            if first:
+                site.sendall(first)
+            relay(client, site)
+    other = threading.Thread(target=up, daemon=True)
+    other.start()
+    relay(site, client)
+    for sock in (client, site):         # the answer ended: the other way ends with it
+        with contextlib.suppress(OSError, ValueError):
+            sock.shutdown(socket.SHUT_RDWR)
+    other.join()
+
+
+# The words of a key of a call's arguments, or of a field of a tool's input, that names a file path: none of the step's
+# own tools has one but take_snapshot's filePath, and a key of a header (emulate's extraHttpHeaders) of such a name is
+# refused too, which costs a step nothing.
+STEP_FILE_KEY = re.compile(r"(?i).*(file|path|folder|directory).*")
+# The requests of the session that the filter passes to the server. Any other gets an error from the filter itself:
+# the server answers only these, and a later version could answer more.
+STEP_CLIENT_METHODS = ("initialize", "ping", "tools/list", "tools/call", "logging/setLevel")
+STEP_CLIENT_NOTES = ("notifications/initialized", "notifications/cancelled")
+# The notifications of the server that the session gets; the filter drops each other one (one that a later version
+# adds, a resource's or a prompt's), as it gives the session no request of the server.
+STEP_SERVER_NOTES = ("notifications/message", "notifications/progress", "notifications/cancelled",
+                     "notifications/tools/list_changed")
+STEP_URL = re.compile(r"(?i)https?://[^\x00-\x20\x7f]+")
+
+
+def step_url_refusal(url):
+    """Why a step's new_page or navigate_page does not open this address, or None for an http or https address with a
+    host and no space or control character (a JavaScript URL parser drops those at the ends: " file:///x" is file:)."""
+    try:
+        if isinstance(url, str) and STEP_URL.fullmatch(url) and urllib.parse.urlsplit(url).netloc:
+            return None
+    except ValueError:          # an address that Python's parser cannot read, such as http://[x
+        pass
+    return "a browser step opens http and https addresses only"
+
+
+def step_file_keys(value):
+    """True where a call's arguments have a key that names a file path, at any depth."""
+    if isinstance(value, dict):
+        return any((isinstance(k, str) and STEP_FILE_KEY.fullmatch(k)) or step_file_keys(v) for k, v in value.items())
+    if isinstance(value, list):
+        return any(step_file_keys(v) for v in value)
+    return False
+
+
+def step_schema(schema):
+    """A tool's input schema as a step's session sees it: no field that names a file path (take_snapshot's filePath)."""
+    if not isinstance(schema, dict) or not isinstance(schema.get("properties"), dict):
+        return schema
+    kept = {k: v for k, v in schema["properties"].items() if not STEP_FILE_KEY.fullmatch(k)}
+    out = dict(schema, properties=kept)
+    if isinstance(schema.get("required"), list):
+        out["required"] = [k for k in schema["required"] if k in kept]
+    return out
+
+
+def step_tools_fault(tools):
+    """None where a step's filter shows its session exactly STEP_BROWSER_TOOLS, each with the pin's input, and none
+    with a field that names a file path; else the words of the first difference. The filter itself checks the
+    server's own list against the pin (StepFilter.listed), and takes take_snapshot's filePath out of it, so that tool
+    alone is checked for its fields here."""
+    names = [t.get("name") for t in tools]
+    if not all(isinstance(n, str) for n in names) or len(set(names)) != len(names):
+        return "its tools have a name that is not text, or a name twice"
+    if set(names) != set(STEP_BROWSER_TOOLS):
+        more, fewer = sorted(set(names) - set(STEP_BROWSER_TOOLS)), sorted(set(STEP_BROWSER_TOOLS) - set(names))
+        return f"its tools are not the step's: more {more or 'none'}, fewer {fewer or 'none'}"
+    for tool in tools:
+        schema = tool.get("inputSchema")
+        if step_schema(schema) != schema:
+            return f"its tool {tool['name']} still takes a file path"
+        if tool["name"] != "take_snapshot" and tool_schema_hash(schema) != STEP_BROWSER_TOOLS[tool["name"]]:
+            return f"its tool {tool['name']} takes another input than the pinned one"
+    return None
+
+
+def step_scope_kill(key, cgroup="/proc/self/cgroup", root="/sys/fs/cgroup"):
+    """SIGKILL each other process of the step's own scope (its server's Chrome, with all its children), where this
+    process runs in that scope: read from the kernel's own list of the scope's processes, never by a name."""
+    try:
+        with open(cgroup, encoding="ascii") as f:
+            path = next(line.split(":", 2)[2].strip() for line in f if line.startswith("0::"))
+    except (OSError, StopIteration, IndexError, UnicodeDecodeError):
+        return
+    if os.path.basename(path) != lifecycle.STEP_SCOPE.format(key=key):
+        return
+    for _ in range(5):
+        try:
+            with open(f"{root}{path}/cgroup.procs", encoding="ascii") as f:
+                others = [int(pid) for pid in f.read().split() if int(pid) != os.getpid()]
+        except (OSError, ValueError, UnicodeDecodeError):
+            return
+        if not others:
+            return
+        for pid in others:
+            with contextlib.suppress(OSError):
+                os.kill(pid, signal.SIGKILL)
+        time.sleep(0.1)
+
+
+class StepFilter:
+    """**The filter between a browser step's session and its tool server** (B5 piece 4; Door's condition 3, as the
+    area "Door and security" wrote it): the session's MCP server is this process (`fleet.py step-browser`, in the
+    step's scope), and chrome-devtools-mcp is its child, to which it passes the JSON-RPC lines of both ways.
+
+    - **tools/list:** the server's own list must be exactly STEP_SERVER_TOOLS, by name and input (else the session
+      gets an error and no tool, and each call is refused); the session sees only STEP_BROWSER_TOOLS, with no field
+      that names a file path (take_snapshot's filePath goes, step_schema).
+    - **tools/call:** refused, by the filter's own answer, before any list was checked, for a tool outside that list,
+      for a key that names a file path at any depth or a key that the tool's input does not have, and for a url of
+      new_page or navigate_page that is not http or https (step_url_refusal).
+    - **roots/list** of the server: the filter answers it with the step's own tmp folder alone and never passes it on,
+      so no folder of the session becomes a path that the server's tools may touch. The session's initialize offers the
+      server roots and nothing else. Every other request of the server to the session (sampling, elicitation) gets an
+      error and never reaches the session: a stranger's page drives this server, and through such a request it would
+      write to the session's own model or to the person.
+    - Any other request of the session gets an error; its notifications pass, but for roots, which do not change.
+
+    It also holds the step's proxy (StepProxy), in a thread: the proxy cannot end while the server and its Chrome run.
+    At its end (its session's input ends, its server ends, a signal) it ends its server, which closes Chrome, and then
+    ends each process that is left in the step's scope (step_scope_kill), all while the proxy still runs; so no
+    Chrome of the step runs without its proxy. A stop of the scope sends its SIGTERM to this process too, which ends
+    Chrome so before it ends itself. The kernel's end of a process at the scope's memory cap takes the whole scope at
+    once (OOMPolicy=kill, lifecycle.step_scope_program). One window is left: a SIGKILL of this process alone, which only
+    the agent's own user can send, frees the proxy's port while Chrome may still run, until the session's end or the
+    helper's sweep stops the scope. `exit` ends the process (a test's own)."""
+
+    def __init__(self, folder, child, client_in, client_out, exit=os._exit):
+        self.folder, self.key, self.child = folder, os.path.basename(folder), child
+        self.client_in, self.client_out, self.exit = client_in, client_out, exit
+        self.session_lock, self.server_lock = threading.Lock(), threading.Lock()
+        self.ending, self.ended = threading.RLock(), False   # the end: its thread holds it, and a signal there too
+        self.schemas = None     # each tool's input as the session sees it, once the server's list passed
+        self.asked = set()      # the ids of the session's tools/list requests that wait for their answer
+
+    @staticmethod
+    def ident(message):
+        return json.dumps(message.get("id"), sort_keys=True)
+
+    def write(self, stream, lock, message):
+        with lock:
+            stream.write(json.dumps(message, separators=(",", ":")).encode() + b"\n")
+            stream.flush()
+
+    def to_session(self, message):
+        try:
+            self.write(self.client_out, self.session_lock, message)
+        except (OSError, ValueError):
+            self.end(0)
+
+    def to_server(self, message):
+        with contextlib.suppress(OSError, ValueError):
+            self.write(self.child.stdin, self.server_lock, message)
+
+    def run(self):
+        """Passes both ways until either side ends, then ends the step's processes (end)."""
+        threading.Thread(target=self.from_server_all, name="step-server", daemon=True).start()
+        try:
+            self.relay(self.client_in, self.from_client)
+        finally:            # also after a fault of this code: no server and no Chrome of the step stays
+            self.end(0)
+
+    def from_server_all(self):
+        try:
+            self.relay(self.child.stdout, self.from_server)
+        finally:
+            self.end(0)
+
+    @staticmethod
+    def relay(stream, one):
+        """Each line of a stream to `one`, until the stream ends. A line that the filter cannot read is dropped, and
+        the step goes on."""
+        with contextlib.suppress(OSError, ValueError):
+            for line in iter(stream.readline, b""):
+                try:
+                    one(line)
+                except Exception as e:      # a fault of this code on one line drops that line only
+                    print(f"fleet step-browser: a line was dropped: {type(e).__name__}", file=sys.stderr, flush=True)
+
+    def from_client(self, line):
+        """One line of the session."""
+        try:
+            message = json.loads(line)
+        except ValueError:
+            return
+        if not isinstance(message, dict) or not isinstance(message.get("method"), str):
+            return              # no batch (MCP has none), and no answer: the session gets no request of the server
+        method = message["method"]
+        if "id" not in message:
+            if method in STEP_CLIENT_NOTES:
+                self.to_server(message)
+            return
+        if method not in STEP_CLIENT_METHODS:
+            return self.to_session({"jsonrpc": "2.0", "id": message["id"],
+                                    "error": {"code": -32601, "message": f"a browser step has no {method}"}})
+        if method == "initialize":
+            params = message.get("params") if isinstance(message.get("params"), dict) else {}
+            message = dict(message, params=dict(params, capabilities={"roots": {"listChanged": False}}))
+        elif method == "tools/list":
+            self.asked.add(self.ident(message))
+        elif method == "tools/call":
+            refused = self.call_refusal(message.get("params"))
+            if refused:
+                return self.to_session({"jsonrpc": "2.0", "id": message["id"],
+                                        "result": {"content": [{"type": "text", "text": refused}], "isError": True}})
+        self.to_server(message)
+
+    def call_refusal(self, params):
+        """Why the filter refuses this tools/call, or None."""
+        if not isinstance(params, dict) or not isinstance(params.get("name"), str):
+            return "a call names its tool"
+        name, arguments = params["name"], params.get("arguments")
+        arguments = {} if arguments is None else arguments
+        if self.schemas is None:
+            return "this browser step's tools have not been listed and checked yet"
+        if name not in self.schemas:
+            return f"a browser step has no tool {name}"
+        if not isinstance(arguments, dict):
+            return f"{name} takes its arguments by name"
+        if step_file_keys(arguments):
+            return "a browser step reads and writes no file"
+        unknown = sorted(set(arguments) - set((self.schemas[name] or {}).get("properties") or {}))
+        if unknown:
+            return f"{name} takes no {unknown[0]}"
+        if name in ("new_page", "navigate_page") and "url" in arguments:
+            return step_url_refusal(arguments["url"])
+        return None
+
+    def from_server(self, line):
+        """One line of the server."""
+        try:
+            message = json.loads(line)
+        except ValueError:
+            return
+        if not isinstance(message, dict):
+            return
+        method = message.get("method")
+        if method is not None and "id" in message:          # a request of the server: never to the session
+            if method == "roots/list":
+                tmp = "file://" + urllib.parse.quote(os.path.join(self.folder, "tmp"))
+                answer = {"result": {"roots": [{"uri": tmp, "name": "step"}]}}
+            elif method == "ping":
+                answer = {"result": {}}
+            else:
+                answer = {"error": {"code": -32601, "message": f"a browser step's session answers no {method}"}}
+            return self.to_server(dict({"jsonrpc": "2.0", "id": message["id"]}, **answer))
+        if method is not None and method not in STEP_SERVER_NOTES:
+            return
+        if method is None:      # an answer: a list of tools, to the session's tools/list or with any other id
+            asked = self.ident(message) in self.asked
+            self.asked.discard(self.ident(message))
+            if (asked and "error" not in message) or (isinstance(message.get("result"), dict) and
+                                                       "tools" in message["result"]):
+                message = self.listed(message)
+        self.to_session(message)
+
+    def listed(self, message):
+        """The server's answer to a tools/list, as the session sees it (the class's words). A result that is not an
+        object, or a `tools` that is not a list, is no list of the pin's."""
+        result = message.get("result")
+        tools = result.get("tools") if isinstance(result, dict) else None
+        if not isinstance(tools, list):
+            fault = "its answer holds no list of tools"
+        elif result.get("nextCursor"):
+            fault = "its tools come in more than one page"
+        else:
+            fault = browser_tools_fault(tools, STEP_SERVER_TOOLS) if all(isinstance(t, dict) for t in tools) else \
+                "its list of tools holds an entry that is not a tool"
+        if fault:
+            self.schemas = None
+            print(f"fleet step-browser: the tool server gives no browser: {fault}", file=sys.stderr, flush=True)
+            return {"jsonrpc": "2.0", "id": message.get("id"),
+                    "error": {"code": -32603, "message": f"the browser step's tool server gives no browser: {fault}"}}
+        shown = [dict(t, inputSchema=step_schema(t.get("inputSchema"))) for t in tools
+                 if t.get("name") in STEP_BROWSER_TOOLS]
+        self.schemas = {t["name"]: t["inputSchema"] for t in shown}
+        return dict(message, result=dict(result, tools=shown))
+
+    def end(self, code):
+        """Ends the server (its input closes, then SIGTERM; SIGKILL after STEP_END_WAIT seconds), then each process
+        left in the step's scope, then this process, once. A second end in another thread waits for ever: the first
+        one ends the process (os._exit), so Python's own exit never cuts it short while Chrome still runs. A second
+        end in the same thread (a signal during the first) returns. A signal in the middle of a write leaves its
+        stream locked (RuntimeError), and the end goes on without it."""
+        if not self.ending.acquire(blocking=False):     # another thread runs the end, which ends the process
+            threading.Event().wait()
+        if self.ended:          # a signal in the thread of the end, during it
+            self.ending.release()
+            return
+        self.ended = True
+        with contextlib.suppress(OSError, ValueError, RuntimeError):
+            self.child.stdin.close()
+        with contextlib.suppress(OSError):
+            self.child.terminate()
+        try:
+            self.child.wait(STEP_END_WAIT)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(OSError):
+                self.child.kill()
+        step_scope_kill(self.key)
+        with contextlib.suppress(OSError, ValueError, RuntimeError):
+            self.client_out.flush()
+        self.exit(code)
+
+
+def cmd_step_browser(argv):
+    """`fleet.py step-browser <step folder> <hub's host> <step port> <server> [its arguments]`: a browser step's filter,
+    as the session's MCP server, in the step's scope (program_start, lifecycle.step_scope_program). It starts the
+    step's proxy on the agent's own step port of 127.0.0.1, the one of root's ports file that program_start gave it:
+    the outgoing gate passes that port direct to the agent's Chrome (every other port of 127.0.0.1 goes to the gate's
+    own handler, which dials as the gate's user, whom the proxy refuses), and the port rule keeps it for the agent.
+    Where another program holds it, the step has no browser: no server and no Chrome start. It starts the server with
+    --proxyServer at that port and with that proxy for the server's own requests, and passes the lines of both ways
+    (StepFilter). It does not start where the hub's name has no address: the proxy could not refuse the hub's number
+    then."""
+    if len(argv) < 4 or not lifecycle.STEP_KEY.fullmatch(os.path.basename(argv[0])) or \
+            not os.path.isabs(argv[0]) or not os.path.isdir(argv[0]) or not lifecycle.STEP_PORT.fullmatch(argv[2]) or \
+            not os.path.isabs(argv[3]):
+        sys.exit("step-browser needs the folder of a browser step, the hub's host, the step port and the server's "
+                 "program")
+    folder, hub, port, program = argv[0], argv[1], int(argv[2]), argv[3:]
+    proxy = StepProxy(hub)
+    if not proxy.hub:       # the hub by a name that has no address now: its number would pass the proxy
+        sys.exit("step-browser: the hub's name has no address now, so this browser step has no browser")
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)     # an earlier step's closed connections only
+    try:
+        listener.bind(("127.0.0.1", port))
+    except OSError as e:
+        sys.exit(f"step-browser: the step port {port} is taken ({e.strerror}), so this browser step has no browser")
+    listener.listen(128)
+    threading.Thread(target=proxy.serve, args=(listener,), name="step-proxy", daemon=True).start()
+    # the server's own requests too (Node 24.5 and later take NODE_USE_ENV_PROXY; the pin is NODE_VERSION)
+    env = {k: v for k, v in os.environ.items() if k.lower() != "no_proxy"}
+    env.update({name: f"http://127.0.0.1:{port}" for name in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy",
+                                                             "https_proxy")}, NODE_USE_ENV_PROXY="1")
+    child = subprocess.Popen(program + [f"--proxyServer=127.0.0.1:{port}"], stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, env=env)
+    step = StepFilter(folder, child, sys.stdin.buffer, sys.stdout.buffer)
+    for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(number, lambda *_: step.end(0))
+    step.run()
 
 
 def browser_folder():
@@ -11899,6 +12953,7 @@ def cmd_run(args):
                 # runs on to the end of its turn either (hold_now, owner API 1.336)
                 h.close_held(now=data.get("hold_now") is True)
             h.sweep_browser()       # before this round's starts: a unit that no open task holds goes first
+            h.sweep_steps()         # and a browser step whose session ended (B5 piece 4)
             h.browser_waits(data.get("waits"))      # build plan 04, D10: a wait closes the browser, its end opens it
             h.keep_places(data.get("browser_places"))       # D6: the setup check says a server with no room
             h.handle_events(data.get("events", []))
@@ -13330,6 +14385,8 @@ def cmd_gh(words):
 def main():
     if sys.argv[1:2] == ["gh"]:         # every word after it is gh's own, also one that starts with "-"
         return cmd_gh(sys.argv[2:])
+    if sys.argv[1:2] == ["step-browser"]:   # B5 piece 4: the words after the folder and the hub are the server's
+        return cmd_step_browser(sys.argv[2:])
     ap = argparse.ArgumentParser(description="Founderizer helper")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("addresses"); p.add_argument("pairs", nargs="*", metavar="name=address")

@@ -71,6 +71,10 @@ KEY_FEATURE = "rename_key"      # its rename job moves the agent's key file (car
 INSTALL_KEY = "install_key"     # its install job registers the new agent's key (key_step): hub.INSTALL_KEY
 MODEL_ACCOUNTS = "model_accounts"  # its install job takes an agent of a model account with no sign-in and a pinned
                                   # program (install): lifecycle.FEATURES has the same name for the helper
+# its reading of the browser parts reads the step lines of root's ports file and keeps the rows beside them
+# (lifecycle.browser_reading, `step_ports`): a writer of the file writes one only then; lifecycle.FEATURES has the same
+# name for the helper
+STEP_PORT_LINES = "step_port_lines"
 POLL = 5                        # seconds between looks for a job
 CHROME_SETTLES = 30             # seconds from Chrome's start to the reading that says whether it answers
 SIGN_IN_WAIT = 900              # seconds a sign-in may take
@@ -664,7 +668,7 @@ class Service:
                 "runtimes": self.runtimes(), "load": lifecycle.machine_load(self.platform),
                 "access": dict(life.access(), user=pwd.getpwuid(os.getuid()).pw_name, uid=os.getuid()),
                 "agents": self.agent_users(), "browser": browser, "room": lifecycle.room_reading(self.platform),
-                "features": [JOB_HEARTBEAT, NAMES_FEATURE, KEY_FEATURE, INSTALL_KEY, MODEL_ACCOUNTS]}
+                "features": [JOB_HEARTBEAT, NAMES_FEATURE, KEY_FEATURE, INSTALL_KEY, MODEL_ACCOUNTS, STEP_PORT_LINES]}
 
     # ---- the live proof of the agents' browser ports (build plan 04, D11)
 

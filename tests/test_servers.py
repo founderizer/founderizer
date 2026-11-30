@@ -386,13 +386,21 @@ class Servers(OwnerAPI):
         status, answer = self.service("/server/box/status", {
             "revision": hub.kit_revision(fresh=True), "os": {"name": "Ubuntu 24.04.1 LTS"}, "access": {"user": "fleet"},
             "agents": {"vps": {"user": "fleet-vps", "uid": 1002}, "gone": {"user": "fleet-gone", "uid": 1003}},
-            "browser": dict(self.PARTS, missing=["xvfb", "xvfb"]), "room": room})
+            "browser": dict(self.PARTS, missing=["xvfb", "xvfb"], step_ports={"fleet-vps": 9500}), "room": room})
         self.assertEqual(status, 200, answer)
         reading = self.servers()[1]["box"]["reading"]
-        self.assertEqual(reading["browser"], dict(self.PARTS, missing=["xvfb"]))
+        self.assertEqual(reading["browser"], dict(self.PARTS, missing=["xvfb"], step_ports={"fleet-vps": 9500}))
         self.assertEqual(reading["agents"], {"vps": {"user": "fleet-vps", "uid": 1002}})
         self.assertNotIn("room", reading)
         self.assertEqual(json.loads(hub.q1("SELECT data FROM server_status WHERE server='box'")["data"])["room"], room)
+        # B5 piece 4: the step ports reach the Mac beside the rows; an older service's reading, and one of another
+        # shape, give none, and the rest of the parts stands
+        for steps in (None, {"fleet-vps": "9500"}, {"fleet-vps": 9600}, {"fleet-vault": 9500}, [9500],
+                      {"fleet-vps": 9500, "fleet-web": 9500}):
+            parts = dict(self.PARTS, **({} if steps is None else {"step_ports": steps}))
+            self.service("/server/box/status", {"revision": hub.kit_revision(fresh=True),
+                                                "os": {"name": "Ubuntu 24.04.1 LTS"}, "browser": parts})
+            self.assertEqual(self.servers()[1]["box"]["reading"]["browser"], dict(self.PARTS, step_ports={}), steps)
         # A server outside version 1 says only that.
         self.service("/server/box/status", {"revision": hub.kit_revision(fresh=True), "os": {"name": "Debian 13"},
                                             "browser": dict(self.PARTS, state="unsupported")})

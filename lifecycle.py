@@ -408,6 +408,13 @@ FEATURES = ["trigger_check", "agent_setup", "trigger_code", "screen_model", "age
             # build plan 04, S6: it opens the sharing of its agent's screen on a Linux server for the owner's take-over
             # (takeover_open) and stops it at his answer (takeover_close)
             "takeover_screen",
+            # B5 piece 4 (R7b): a start whose extra block says browser_step true gets a Chrome of its own, behind its
+            # filter and its proxy, in a scope of its own, never the agent's (fleet.Helper.step_browser_start)
+            "browser_step",
+            # B5 piece 4, the step port: it reads the step lines of root's ports file (`<user> step <port>`) and keeps
+            # each agent's DevTools and screen ports beside them (browser_ports, browser_step_ports); a writer of the
+            # ports file writes a step line only where this machine's helpers and its server service say so
+            "step_port_lines",
             # its usage report gives each session's tokens by model, its sub-agents' and workflow agents' with them,
             # and each scan reads only what the transcripts gained (plan P8, decision 41)
             "session_models",
@@ -1190,6 +1197,18 @@ SWITCH_RUNTIMES = runtimes_with("switch")   # the runtimes an owner can switch b
 # rule is gone. Their names have a "_", which no agent's name has: never the unit of an agent's helper,
 # fleet-<agent>.service (an agent can be named "browser").
 BROWSER_UNITS = ("fleet_browser.service", "fleet_vnc.service")
+BROWSER_PLACE = "1G"        # one browser place of D6: 1 GiB of Chrome, its tool server beside it
+# A colleague's browser step on a Linux server (B5 piece 4, R7b) runs in a Chrome of its own, under the five conditions
+# of the area "Door and security" (28 November 2026). A step is one attempt of one task, and its key says which
+# (T-12-3). Its folder is <the agent's runtime folder>/STEP_FOLDER/<key>. Its filter (fleet.py step-browser, with the
+# step's proxy), its tool server and that Chrome run in one transient scope of the agent's own systemd (STEP_SCOPE). A
+# key has an upper-case T, which no agent's name has, so no name here is ever the unit of an agent's helper.
+STEP_FOLDER = "fleet-step"
+STEP_KEY = re.compile(r"(T-[0-9]{1,12})-([1-9][0-9]{0,5})")
+STEP_SCOPE = "fleet-step-{key}.scope"
+STEP_UNIT = re.compile(r"fleet-step-(T-[0-9]{1,12}-[1-9][0-9]{0,5})\.scope")
+SYSTEMD_RUN = "/usr/bin/systemd-run"
+ENV_PROGRAM = "/usr/bin/env"
 # The one runtime the fleet drives over its own app-server protocol: a screen task runs on it (screen_runner.py),
 # and so does a worker or a lead whose start policy is exactly APP_SERVER. None when no entry carries the fact.
 APP_SERVER_RUNTIME = (runtimes_with("app_server") or (None,))[0]
@@ -1777,7 +1796,7 @@ def tool_catalog(team, refused=None, session=False):
     return catalog
 
 
-def mcp_start(keep, path, folder, program, environ=None, execve=os.execve):
+def mcp_start(keep, path, folder, program, environ=None, execve=os.execve, step=None):
     """`python3 -E -s lifecycle.py mcp-start`: the start of every program server of the owner (owner feature
     mcp_packages). The program gets a new environment with only these variables: its own settings and keys (keep:
     "NAME" passes the variable NAME on, "NAME=SOURCE" gives the program NAME with the value of SOURCE, the session
@@ -1786,6 +1805,7 @@ def mcp_start(keep, path, folder, program, environ=None, execve=os.execve):
     its own under folder (named by its process, whose number stays when the program replaces this one), because some
     programs read a .env file of their working folder (mcp-server-odoo does), and a shared folder can hold one that
     another program wrote; the folders of starts whose program ended go at the next start. Python runs it with -E -s, so no PYTHONPATH of the session changes this file.
+    step: the folder of a browser step (B5 piece 4), whose program runs in the step's scope (step_scope_program).
     ValueError for a name that no program server may have."""
     environ = os.environ if environ is None else environ
     if not program or not os.path.isabs(program[0]) or len(keep) > MCP_START_MOST:
@@ -1801,6 +1821,8 @@ def mcp_start(keep, path, folder, program, environ=None, execve=os.execve):
         if source in environ:
             env[own] = environ[source]
     env["PATH"] = path
+    if step is not None:
+        program = step_scope_program(step, program, env, environ)
     os.makedirs(folder, mode=0o700, exist_ok=True)
     for left in os.listdir(folder):     # the folders of starts whose program ended
         pid = left.split("-", 1)[0]
@@ -1808,6 +1830,31 @@ def mcp_start(keep, path, folder, program, environ=None, execve=os.execve):
             shutil.rmtree(os.path.join(folder, left), ignore_errors=True)
     os.chdir(tempfile.mkdtemp(prefix=f"{os.getpid()}-", dir=folder))       # mode 700, this start's alone
     execve(program[0], list(program), env)
+
+
+def step_scope_program(step, program, env, environ):
+    """The program of a browser step's tool server (B5 piece 4), as it runs in the step's own transient scope of the
+    agent's systemd (STEP_SCOPE): the step's filter, the server and the Chrome that it starts get the memory of one
+    browser place and no swap, and a stop of the scope ends them whole (Door's condition 4). The kernel's end of one of
+    them at that cap ends all of them at once: with OOMPolicy=kill, systemd sets memory.oom.group=1 on the scope's
+    cgroup. systemd takes OOMPolicy= for a scope since its version 253 (Ubuntu 24.04 has 255); an older one refuses the
+    property, systemd-run fails, and the start's check refuses the step. systemd-run starts the scope and then becomes
+    the program, so the runtime's pipe stays the program's own. The program and its Chrome get the step's own folders as
+    HOME and TMPDIR (no file of the agent's home: its NSS keys, its downloads folder, its caches) and no session bus:
+    through it Chrome moves itself into a scope of its own, where the cap does not hold it. systemd-run itself reaches
+    the user's systemd through its runtime folder. Its description names no command, so that the agent's journal gets
+    none of the filter's arguments at its start and its stop. Sets env in place; ValueError for a folder that is not a
+    step's own."""
+    key = os.path.basename(step)
+    if not os.path.isabs(step) or not STEP_KEY.fullmatch(key) or not os.path.isdir(os.path.join(step, "home")) or \
+            not os.path.isdir(os.path.join(step, "tmp")):
+        raise ValueError("mcp-start runs a browser step only in the step's own folder")
+    env["HOME"], env["TMPDIR"] = os.path.join(step, "home"), os.path.join(step, "tmp")
+    env["XDG_RUNTIME_DIR"] = environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    return [SYSTEMD_RUN, "--user", "--scope", "--quiet", "--collect", "--unit=" + STEP_SCOPE.format(key=key),
+            "--description=Founderizer browser step",
+            f"--property=MemoryMax={BROWSER_PLACE}", "--property=MemorySwapMax=0", "--property=OOMPolicy=kill",
+            "--property=TimeoutStopSec=10", "--", ENV_PROGRAM, "DBUS_SESSION_BUS_ADDRESS=disabled:"] + list(program)
 
 
 def process_alive(pid):
@@ -4966,6 +5013,7 @@ BROWSER_LOCK = "fleet-browser/port.lock"     # in an agent's runtime folder: its
 BROWSER_AGENT = re.compile(r"fleet-[a-z][a-z0-9-]{1,25}")
 BROWSER_BROKER = "fleet-vault"               # the vault's broker, which may reach each DevTools port
 BROWSER_PORT = re.compile(r"[1-9][0-9]{3}")
+STEP_PORT = re.compile(r"95[0-9]{2}")         # an agent's step port (B5 piece 4), 9500 to 9599: `<user> step <port>`
 
 
 def room_reading(platform_name=sys.platform, root=""):
@@ -5024,17 +5072,90 @@ def browser_port_rows(rows):
 
 def browser_ports(text):
     """The rows of `/etc/fleet-browser/ports` (browser_port_rows), or None for a file that is not of the contract: one
-    line `<user> <DevTools port> <screen-sharing port>` for each agent, each ending with a new line, and nothing else."""
+    line `<user> <DevTools port> <screen-sharing port>` for each agent, at most one line `<user> step <port>` for each
+    agent (browser_step_ports, which reads those, B5 piece 4), each ending with a new line, and nothing else. A step
+    line (a line whose second word is `step`) is no row: one with a fault is voided alone (browser_step_ports), and
+    never the rows."""
     if not isinstance(text, str) or (text and not text.endswith("\n")):
         return None
     rows = []
     for line in text[:-1].split("\n") if text else []:
         parts = line.split(" ")
+        if len(parts) >= 2 and parts[1] == "step":
+            continue
         if len(parts) != 3 or not all(BROWSER_PORT.fullmatch(p) for p in parts[1:]):
             return None
         rows.append({"user": parts[0], "devtools": int(parts[1]), "screen": int(parts[2])})
     return browser_port_rows(rows)
 
+
+
+def browser_step_ports(text, kept=()):
+    """{agent user: step port} of the step lines of the ports file (`<user> step <port>`, B5 piece 4): the port on which
+    that agent's browser step listens for its Chrome (fleet.StepProxy), which the outgoing gate passes direct and the
+    port rule keeps for that agent. Each fault of a step line voids that line alone, by the rule of the area "Door and
+    security": the rows and each other step line stay. A fault: a line of more or fewer than three words, a port outside
+    9500 to 9599 (STEP_PORT), the broker, a name that is not of an agent user's form (the outgoing gate checks the
+    user's uid against the agents), a port of a row (its DevTools or screen port), a port that this machine keeps for
+    another program (`kept`, kept_ports: the hub's own, its git service's, the connect gate's), and, in the file's
+    order, a line of a user or of a port that an earlier kept line has: that earlier line stays, and a line that is
+    voided claims nothing, so it voids no later line. The outgoing gate reads the same rule, so that the port that it
+    passes direct is the one where the proxy listens. A file that is not of the contract (browser_ports gives None)
+    gives none."""
+    rows = browser_ports(text)
+    if rows is None:
+        return {}
+    taken = set(kept) | {row[key] for row in rows for key in ("devtools", "screen")}
+    out, users, numbers = {}, set(), set()
+    for parts in (line.split(" ") for line in (text[:-1].split("\n") if text else [])):
+        if len(parts) < 2 or parts[1] != "step":
+            continue
+        if len(parts) != 3 or not BROWSER_AGENT.fullmatch(parts[0]) or parts[0] == BROWSER_BROKER or \
+                not STEP_PORT.fullmatch(parts[2]) or int(parts[2]) in taken:
+            continue
+        user, port = parts[0], int(parts[2])
+        if user not in users and port not in numbers:
+            out[user] = port
+            users.add(user)
+            numbers.add(port)
+    return out
+
+
+def browser_step_rows(value):
+    """The step ports of a server's reading (browser_reading's `step_ports`, {agent user: port}) as browser_step_ports
+    gives them, or None for a value of another shape: each user a name of an agent user's form (never the broker's),
+    each port of 9500 to 9599 and given once, 99 at most. The one check of the helper's reading and of the hub's."""
+    if not isinstance(value, dict) or len(value) > 99:
+        return None
+    if not all(isinstance(u, str) and BROWSER_AGENT.fullmatch(u) and u != BROWSER_BROKER and type(p) is int and
+               9500 <= p <= 9599 for u, p in value.items()) or len(set(value.values())) != len(value):
+        return None
+    return dict(value)
+
+
+def kept_ports(conf=None, root=""):
+    """The ports that ports.py keeps on this machine for the hub's own programs (ports.ports_of: the hub's port, its
+    git service's and the connect gate's), by root's own configuration of ports.py where this machine has one (the
+    hub's server; its hub_port is team.json's hub.port), else ports.py's own defaults. No step port is one of them.
+    root: the folder that stands for /, as browser_reading's (a test's own)."""
+    import ports        # root's program of the hub's ports, beside this file: its own list, never a copy
+    if conf is None:
+        try:
+            conf = ports.config(root + ports.CONF if root else None)
+        except ports.Refused:
+            conf = {}
+    return set(ports.ports_of(conf))
+
+
+def browser_step_port(user=None, ports=BROWSER_PARTS["ports"], kept=None):
+    """This OS user's step port by the root-owned ports file (browser_step_ports), or None."""
+    try:
+        user = user or pwd.getpwuid(os.getuid()).pw_name
+        with open(ports, encoding="ascii") as f:
+            text = f.read(1 << 20)
+    except (OSError, KeyError, UnicodeDecodeError):
+        return None
+    return browser_step_ports(text, kept_ports() if kept is None else kept).get(user)
 
 
 BROWSER_PROOF_AGE = 900         # seconds: a live proof older than this proves nothing (two readings, and a late one)
@@ -5135,7 +5256,8 @@ def browser_reading(platform_name=sys.platform, root="", run=None, machine=lambd
     part is not in place or the table's unit is not active, else `ready` (the service's live proof can make that
     `table_missing`: server.Service.browser_proof). Then Chrome's version, the packages that are not installed, the
     SHA-256 of each file of the parts (None where it is not there, and for the drop-in also where systemd does not run
-    its lines), the word of the table's unit, the agents' ports,
+    its lines), the word of the table's unit, the agents' ports (the rows), their step ports beside them
+    (`step_ports`, browser_step_ports: {user: port}, never in the rows, so that a reader of the rows sees the same),
     whether the Mac's step keeps a record of what it added, and the uid of the vault's broker. None on a Mac."""
     if platform_name == "darwin":
         return None
@@ -5183,11 +5305,12 @@ def browser_reading(platform_name=sys.platform, root="", run=None, machine=lambd
             files["dropin"] = None
     code, out, _ = run(["systemctl", "is-active", BROWSER_PORTS_UNIT])
     unit = out.strip() if re.fullmatch(r"[a-z-]{1,20}", out.strip()) else None
-    ports = []
+    ports, steps = [], {}
     if files["ports"]:
         try:
             with open(root + BROWSER_PARTS["ports"], encoding="ascii") as f:
-                ports = browser_ports(f.read(1 << 20))
+                text = f.read(1 << 20)
+            ports, steps = browser_ports(text), browser_step_ports(text, kept_ports(root=root))
         except (OSError, UnicodeDecodeError):
             ports = None
     try:
@@ -5197,7 +5320,7 @@ def browser_reading(platform_name=sys.platform, root="", run=None, machine=lambd
     missing = [p for p in BROWSER_PACKAGES if p not in installed]
     state = "missing" if missing or None in files.values() or unit != "active" or ports is None else "ready"
     return {"state": state, "chrome": installed.get("google-chrome-stable"), "missing": missing, "files": files,
-            "unit": unit, "ports": ports or [], "added": os.path.isfile(root + BROWSER_RECORD),
+            "unit": unit, "ports": ports or [], "step_ports": steps, "added": os.path.isfile(root + BROWSER_RECORD),
             "broker": broker_uid}
 
 
@@ -6655,8 +6778,8 @@ def main(argv=None):
     runs, then answers with its exit status: 0 when KIT may move onto TARGET, else 1 and the one reason on standard
     error. The caller makes the move itself, with `git merge --ff-only TARGET`.
 
-    `python3 -E -s lifecycle.py mcp-start --keep NAME[=SOURCE] ... --path PATH --folder FOLDER -- PROGRAM ARGS`: the
-    start of one program server (mcp_start).
+    `python3 -E -s lifecycle.py mcp-start --keep NAME[=SOURCE] ... --path PATH --folder FOLDER [--step STEP] -- PROGRAM
+    ARGS`: the start of one program server (mcp_start).
 
     `python3 -B lifecycle.py start-check ROLE`, in a copy of a release's tree: does this release start on this
     machine as that program (start_check_here)? One line, and 0 or 1."""
@@ -6677,9 +6800,10 @@ def main(argv=None):
         start.add_argument("--keep", action="append", default=[], help="NAME or NAME=SOURCE, once for each")
         start.add_argument("--path", required=True, help="the PATH of the program")
         start.add_argument("--folder", required=True, help="the empty folder where it starts")
+        start.add_argument("--step", help="the folder of a browser step, whose scope the program runs in")
         given = start.parse_args(argv[1:rest])
         try:
-            mcp_start(given.keep, given.path, given.folder, argv[rest + 1:])
+            mcp_start(given.keep, given.path, given.folder, argv[rest + 1:], step=given.step)
         except (ValueError, OSError) as e:
             print(f"lifecycle.py mcp-start: {e}", file=sys.stderr)
             return 2
