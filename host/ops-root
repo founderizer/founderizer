@@ -156,6 +156,15 @@ PROTECTED = ("/usr/local/sbin/ops-root", LIB + "/", ETC + "/", STATE + "/", "/va
              "/etc/systemd/system/" + SSHD_UNIT, "/etc/systemd/system/" + SSHD_UNIT + ".d/", SSHD_FOLDER_KEEP,
              "/etc/systemd/system/" + BOOT_UNIT, "/etc/systemd/system/" + BOOT_UNIT + ".d/",
              "/etc/fleet-door/", "/var/lib/fleet-door/", "/opt/fleet-door/", CI_STATE + "/")
+# Each agent runtime's system folder, whose settings would undo every lock of its sessions on this host (managed
+# settings, a system configuration, its MCP servers), and which nothing turns off: Claude Code's managed settings,
+# Codex's config.toml and requirements.toml (Setup's probe of 0.171.0), Gemini CLI's system settings, Grok Build's
+# requirements.toml and managed_config.toml (its program at 1.0.77 and 1.0.46), and OpenCode's (Setup's probe). exec
+# and script make each one that is absent as root's own folder before their box and their timer (hold_runtime_folders),
+# so that the box's read-only line holds: systemd skips a ReadOnlyPaths line whose folder is not there, and a box could
+# then make it.
+RUNTIME_ETC = ("/etc/claude-code/", "/etc/codex/", "/etc/gemini-cli/", "/etc/grok/", "/etc/opencode/")
+PROTECTED += RUNTIME_ETC
 # The app trees and secret paths of every host, beside the host's own list (HIDDEN_FILE). The door's keys and state
 # are in it (its code is under /opt), and the keys and the store of the central vault on a hub's server.
 HIDDEN = ("/var/www", "/srv", "/opt", "/home", "/root", "/etc/letsencrypt", "/etc/ssl/private", "/etc/credstore",
@@ -426,7 +435,8 @@ def check_file(args):
 
 
 def protected(path):
-    """True when the path, or where it really leads, is one that no install and no exec command writes."""
+    """True when the path, or where it really leads, is one that no install and no exec command writes; also a path
+    under where a protected folder really leads (a protected folder that a link made point elsewhere)."""
     names = {os.path.normpath(path)}
     with contextlib.suppress(OSError):
         names.add(os.path.realpath(P(path))[len(ROOT):] if ROOT else os.path.realpath(path))
@@ -437,7 +447,48 @@ def protected(path):
         for p in PROTECTED:
             if name == p.rstrip("/") or (p.endswith("/") and name.startswith(p)):
                 return True
+            if p.endswith("/"):
+                led = real(p.rstrip("/"))
+                if led != p.rstrip("/") and (name == led or name.startswith(led.rstrip("/") + "/")):
+                    return True
     return False
+
+
+def hold_runtime_folders():
+    """Before each box, and before any timer: each agent runtime's system folder (RUNTIME_ETC) that is absent is made
+    as this program's own folder (root's on a host), 0755, so that the box's read-only line for it holds. One that is a
+    link, no folder, another account's, or writable by group or others is refused: the box does not run (an owner's
+    run changes it). The folder is checked through its own descriptor, opened with no link followed."""
+    way_out = ("an agent runtime's system folder is root's own 0755 folder, so the box does not run; the run form, "
+               "with the owner's yes, can make it so")
+    for folder in RUNTIME_ETC:
+        name, path = folder.rstrip("/"), P(folder.rstrip("/"))
+        if not os.path.lexists(path):
+            old = os.umask(0o022)       # a hardened sudo's umask (027, 077) would make a folder that runtimes can't read
+            try:
+                os.mkdir(path, 0o755)
+            except FileExistsError:
+                raise Refused(f"{name} appeared while this host made it: {way_out}") from None
+            except OSError as error:
+                raise Refused(f"{name} could not be made ({error.strerror}): {way_out}") from None
+            finally:
+                os.umask(old)
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError:
+            if os.path.islink(path):
+                with contextlib.suppress(OSError):
+                    raise Refused(f"{name} is a link to {os.readlink(path)!r}: {way_out}")
+            raise Refused(f"{name} is a link or no folder on this host: {way_out}") from None
+        try:
+            st = os.fstat(fd)
+        finally:
+            os.close(fd)
+        if st.st_uid != os.geteuid():
+            raise Refused(f"{name} belongs to uid {st.st_uid}, not root: {way_out}")
+        if st.st_mode & 0o022:
+            raise Refused(f"{name} has mode {stat.S_IMODE(st.st_mode):04o}, which its group or others can write: "
+                          f"{way_out}")
 
 
 def pristine_path(path):
@@ -1266,7 +1317,8 @@ def box(unit):
     """systemd-run's argv for one transient service in the box of exec and script: the host's app trees and secret
     paths hidden, the protected paths read-only, and the kernel rights dropped that would open them again (DevOps
     plan, "The host login"). The agent's own copies go to BACKUPS, which the box writes and only root reads: systemd
-    makes it for the service, as its state folder, and names it in $STATE_DIRECTORY."""
+    makes it for the service, as its state folder, and names it in $STATE_DIRECTORY. Its callers hold each agent
+    runtime's system folder first (hold_runtime_folders), before any timer: this builds the argv only."""
     props = ["PrivateDevices=yes", "NoNewPrivileges=yes", "ProtectKernelModules=yes", "ProtectKernelTunables=yes",
              "ProtectControlGroups=yes", "RestrictSUIDSGID=yes", "LockPersonality=yes",
              "CapabilityBoundingSet=~" + " ".join(CAPS_DROPPED),
@@ -1283,6 +1335,7 @@ def box(unit):
                                                  f"trees, where copies go to {BACKUPS}")
 def do_exec(req, data):
     args = req["args"]
+    hold_runtime_folders()          # before the timer: a refusal here arms nothing that the door would not end
     said = ""
     if os.path.basename(args[0]) in TIMED_PROGRAMS:
         said = arm_timer() + "\n"
@@ -1308,6 +1361,8 @@ def run_script(name, req, data, boxed):
     and a host that does not answer gets them back. The script's file is in this file's own folder, which the box reads
     and never writes, and it goes when the script ends."""
     data = script_bytes(req, data, name)
+    if boxed:
+        hold_runtime_folders()      # before the timer: a refusal here arms nothing that the door would not end
     said = arm_timer() + "\n"
     path, unit = f"{STATE}/{name}-{os.getpid()}.sh", f"ops-root-{name}-{os.getpid()}"
     os.makedirs(os.path.dirname(P(path)), mode=0o700, exist_ok=True)

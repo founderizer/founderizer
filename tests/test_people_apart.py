@@ -34,8 +34,8 @@ def setUpModule():
 def load_tests(loader, _tests, _pattern):
     """Only the tests of this file: the fixture that it borrows from test_ui_api.py carries its own."""
     suite = unittest.TestSuite()
-    for cls in (SessionPerson, BirthLabel, Feedback, P22, R3, R6, P10, P13, P14, P21, ApartDirectory, P23, P9,
-                HistoryApart, Switch):
+    for cls in (SessionPerson, BirthLabel, Feedback, P22, R3, R6, P10, P13, P14, P21, ApartDirectory, P23,
+                P9, HistoryApart, CancelNews, Switch):
         suite.addTests(cls(name) for name in cls.__dict__ if name.startswith("test_"))
     return suite
 
@@ -490,7 +490,6 @@ class P22(Base):
         self.apart(True)
         self.assertEqual((hub.contact_session("leo", self.context(follow_up)), "request_secret" in names()),
                          (True, False))
-
 
 
 class Apart(test_contacts_v2.Base):
@@ -2256,6 +2255,64 @@ class HistoryApart(Base):
                 text, refused = self.call(self.session[self.ana], name, **args)
                 self.assertFalse(refused, text)
         self.assertEqual(set(walks), {(self.session[self.ana], False)})
+
+
+class CancelNews(HistoryApart):
+    """R3 for the news of a cancel: the manager cancels a task that Ana's session gave, and the requester's line,
+    which nova reads in the task that gave it (filed_under), is Ana's session (Hub core's reader, probe R3, 27 November
+    2026). The rows keep the reason, and each person's read leaves it out (apart_what, HistoryApart)."""
+
+    WHY = "Luis already paid for both, drop it"
+
+    def given(self, peer, parent=None, follows=None):
+        """A task that Ana's session (or the session `parent`) gives leo, at work."""
+        with hub.LOCK, hub.transaction():
+            tid = hub.admit_task("nova", {"owner": "leo", "title": "A part", "details": "Ask for the blue one",
+                                          "done_when": "done", "needs": "none", "goal": None, "goal_id": None,
+                                          "parent": parent or self.session[self.ana], "follows": follows,
+                                          "case_id": None, "peer": peer})
+        hub.q("UPDATE tasks SET state='working' WHERE id=?", (tid,))
+        return tid
+
+    def line(self, tid):
+        """The requester's line about task `tid`, and the task that it is filed under."""
+        r = hub.q1("SELECT text, task FROM events WHERE agent='nova' AND kind='say' AND about=?", (tid,))
+        return r["text"], r["task"]
+
+    def test_the_requesters_line_holds_no_reason_in_a_persons_session(self):
+        """The manager cancels a peer task that Ana's session gave leo (it is above both), and a task of hers in
+        nova's place (acts_for: nova leads no team). While people.apart is on, nova's line about each, which Ana's
+        session reads, says only that it was canceled; with the switch off, each line names the reason, as before.
+        The bug: the requester's line keeps the manager's words, and Ana reads what the manager knows of Luis."""
+        for on in (True, False):
+            self.apart(on)
+            peer, plain = self.given(True), self.given(False)
+            text, refused = hub.call_tool("manager", "cancel_task", {"task_id": hub.tref(peer), "reason": self.WHY})
+            self.assertFalse(refused, text)
+            text, refused = hub.call_tool("manager", "cancel_task", {"task_id": hub.tref(plain), "reason": self.WHY})
+            self.assertFalse(refused, text)
+            for tid, words in ((peer, "which you gave your peer leo"), (plain, "can no longer act on")):
+                text, filed = self.line(tid)
+                self.assertEqual(filed, self.session[self.ana], text)
+                self.assertIn(words, text)
+                self.assertEqual("already paid" in text, not on, (on, text))
+
+    def test_the_line_takes_the_rule_of_the_session_that_reads_it(self):
+        """The manager's look at Ana's result (a follow-up: its session is Ana's, P22) gave leo a peer task that
+        follows the owner's task, before the switch went on; the manager cancels it after. The line goes to the look,
+        and it holds no reason, though the task's own label reads as the owner's. The bug: the line takes the rule of
+        the task that it is about, and Ana reads the manager's words."""
+        self.apart(False)
+        peer = self.given(True, parent=self.follow, follows=self.owners)
+        self.apart(True)
+        self.assertIsNone(hub.apart_task_person(peer))         # the task's own rule would give the reason
+        text, refused = hub.call_tool("manager", "cancel_task", {"task_id": hub.tref(peer), "reason": self.WHY})
+        self.assertFalse(refused, text)
+        text, filed = self.line(peer)
+        self.assertEqual(filed, self.follow, text)
+        self.assertIn("which you gave your peer leo.", text)
+        leo = hub.q1("SELECT text FROM events WHERE agent='leo' AND kind='say' AND task=?", (peer,))["text"]
+        self.assertIn("already paid", leo)                      # leo's own line, which no person's session reads
 
 
 class Switch(Apart):

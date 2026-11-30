@@ -18523,14 +18523,22 @@ def t_cancel_task(agent, a):
     end_waits(tid)
     by = (f"{agent}, which you and {t['requester']} report to" if reports_to(t["owner"]) == agent else agent) \
         if boss else f"{agent}, in place of your requester {t['requester']}" if acting else "your requester"
-    said = f": {full_stop(reason)}" if apart_task_person(tid) is None else "."     # b5-privacy.md, R3 (apart_what)
+    # b5-privacy.md, R3 (apart_what): a line about the cancel holds no reason of the session that canceled it when a
+    # person's words drive the session that reads it. The owner reads its line in the task itself. The requester reads
+    # its line in the task that gave it (filed_under, read through filed_about as emit reads it: test_contacts_v2
+    # lists each direct caller of filed_under), when an agent above both peers cancels a peer task or the
+    # manager cancels a task in place of a requester that cannot act on it: that session's label can differ from the
+    # task's, as task_person reads a task's follows before its parent's.
+    said = f": {full_stop(reason)}" if apart_task_person(tid) is None else "."
     emit(t["owner"], "say", f"[hub] {tref(tid)} was canceled by {by}{said} Stop working on it now.", task=tid)
+    up = "." if (boss or acting) and apart_task_person(filed_about(t["requester"], "say", tid)[0]) is not None else \
+        f": {full_stop(reason)}"
     if boss:
-        emit(t["requester"], "say", f"[hub] {agent} canceled {tref(tid)}, which you gave your peer {t['owner']}: "
-                                    f"{full_stop(reason)}", task=tid)
+        emit(t["requester"], "say", f"[hub] {agent} canceled {tref(tid)}, which you gave your peer {t['owner']}{up}",
+             task=tid)
     elif acting:            # a lead that can no longer act on it still reads its news, with its next read
         emit(t["requester"], "say", f"[hub] {agent} canceled {tref(tid)}, which you requested and can no longer act "
-                                    f"on: {full_stop(reason)}", task=tid, extra=QUIET_SAY)
+                                    f"on{up}", task=tid, extra=QUIET_SAY)
     cancel_subtasks(tid, reason)
     left = case_left_open(case_id=t["duty_case"]) if t["duty_case"] else None
     return f"{tref(tid)} is canceled." + (" " + case_left_open_text(left) if left else "")
@@ -25420,7 +25428,7 @@ def told_held(held, t0):
     return None, (r["ended"] if r and r["ended"] else t0), held
 
 
-def told_acted(names, since, cards=True, tasks=False, owner=False, sign_in=None, kind=None):
+def told_acted(names, since, cards=True, tasks=False, owner=False, sign_in=None, kind=None, fold=(), not_owners=()):
     """What the manager did of a line said again, by the kinds that the sweep's own line asks for, read only at a
     crossing of its count (told_again): {"held": act} for an open act; else {"at": time, "from": act} for the act that
     ended last after `since`, strictly, so that the act that set `since` never starts the count again; else None.
@@ -25428,6 +25436,9 @@ def told_acted(names, since, cards=True, tasks=False, owner=False, sign_in=None,
     address, and not "mini" in "mini-2". A machine's name is matched on the text as written: machine names are lower
     case, so "your Mac" never matches a Mac named mac. "The Mac mini" matches a Mac named mini: such a false match
     holds the line only while its card is open, and the count starts again at its close.
+    fold: names matched in any case, each with one space between its words and with a typographic apostrophe (U+2019)
+    read as ', on both sides: an agent's title (team.json "title"), which a sentence may write in lower case, and which
+    team.json may hold with more space than one. A card with two spaces between the words of a title does not match.
     cards: a card of the manager's that names the subject in its title, why, what_to_do or details, and never one of
     the hub's own kinds (TOLD_HUB_KINDS). An open one holds whenever it was raised, also before the tell.
     sign_in: (server, runtime): the hub's own sign-in card of that runtime with that server holds too.
@@ -25435,13 +25446,19 @@ def told_acted(names, since, cards=True, tasks=False, owner=False, sign_in=None,
     in any case (a GitHub login is one in any case), holds too, as a sign-in card does: github_app_asks names
     ("github_app", account), and door_modes_untaken ("door_host", server).
     tasks: a task that the manager gave whose title or details name the subject, or a case whose title does, created
-    since `since`: an old, long task that names a server must not hold the line of that server.
+    since `since`: an old, long task that names a server must not hold the line of that server. Never a task of one
+    of `not_owners`: a held agent's own task waits with it, so it would hold the line of that hold for as long as it
+    lasts.
     owner: a message of the manager's to the owner (message_owner: owner_reports with no in_reply_to) that names the
     subject, a closed act. Only for words whose card the hub refuses: rules/manager.md says "Never send the owner a
     decision as a message in place of a card". read_rows only."""
     if kind and kind[0] not in TOLD_HUB_KINDS:
         raise ValueError(f"told_acted kind names a column of the hub's own kinds of card, not {kind[0]}")
     mgr, held, ended = manager_name(), None, []
+    low = [" ".join(str(n).lower().replace("\u2019", "'").split()) for n in fold if str(n or "").strip()]
+
+    def named(text):
+        return card_names(text, names) or bool(low) and card_names(text.lower().replace("\u2019", "'"), low)
     if cards or sign_in or kind:
         for r in read_rows(f"SELECT id, title, why, todo, details, sign_in_server, sign_in_runtime, "
                            f"{', '.join(TOLD_HUB_KINDS)} FROM needs WHERE by=? AND conversation IS NULL AND "
@@ -25449,7 +25466,7 @@ def told_acted(names, since, cards=True, tasks=False, owner=False, sign_in=None,
             if not (sign_in and (r["sign_in_server"], r["sign_in_runtime"]) == tuple(sign_in) or
                     kind and r[kind[0]] is not None and str(r[kind[0]]).casefold() == str(kind[1]).casefold() or
                     cards and not any(r[c] for c in TOLD_HUB_KINDS) and
-                    any(card_names(r[c] or "", names) for c in ("title", "why", "todo", "details"))):
+                    any(named(r[c] or "") for c in ("title", "why", "todo", "details"))):
                 continue
             now_held, end, act = told_held(["need", r["id"]], since)
             if now_held:
@@ -25457,12 +25474,12 @@ def told_acted(names, since, cards=True, tasks=False, owner=False, sign_in=None,
             elif end > since:
                 ended.append((end, act))
     if tasks:
-        for what, rows in (("task", read_rows("SELECT id, title, details AS more, state, delivered AS ended FROM tasks "
-                                              "WHERE requester=? AND created>=? ORDER BY id", (mgr, since))),
-                           ("case", read_rows("SELECT id, title, '' AS more, state, closed AS ended FROM duty_cases "
-                                              "WHERE opened>=? ORDER BY id", (since,)))):
+        for what, rows in (("task", read_rows("SELECT id, owner, title, details AS more, state, delivered AS ended "
+                                              "FROM tasks WHERE requester=? AND created>=? ORDER BY id", (mgr, since))),
+                           ("case", read_rows("SELECT id, NULL AS owner, title, '' AS more, state, closed AS ended "
+                                              "FROM duty_cases WHERE opened>=? ORDER BY id", (since,)))):
             for r in rows:
-                if not any(card_names(r[c] or "", names) for c in ("title", "more")):
+                if r["owner"] in not_owners or not any(named(r[c] or "") for c in ("title", "more")):
                     continue
                 if (r["state"] not in TERMINAL) if what == "task" else (r["state"] == "open"):
                     held = held or [what, r["id"]]
@@ -25471,7 +25488,7 @@ def told_acted(names, since, cards=True, tasks=False, owner=False, sign_in=None,
     if owner:
         for m in read_rows("SELECT id, text, created FROM owner_reports WHERE agent=? AND in_reply_to IS NULL AND "
                            "created>? ORDER BY created DESC", (mgr, since)):
-            if card_names(m["text"] or "", names):
+            if named(m["text"] or ""):
                 ended.append((m["created"], ["owner", m["id"]]))
                 break
     if held:
@@ -79116,6 +79133,16 @@ OS_USER_HELD_EVENTS = ("task", "say", "chat", "conversation", "request", "deposi
 OS_USERS = {"at": 0.0, "groups": None}      # the newest os_user_faults: at the start, at each apply_team, each minute
 OS_USER_EVERY = 60                  # seconds between two passes of os_user_sweep
 OS_USER_TOLD = "os_user_told"       # kv: since when the manager knows of each held agent, and of hub_user
+# The lines of os_user_sweep said again while the fault lasts and the manager has not acted on it (told_again; the
+# design of 28 November 2026, section 3, rows 2 and 7): the count of a fault group's line, by its agents in name order,
+# and of the manager's line of the hub's own user. The sweep's reading is its pass, once a minute: a kept fault lasts
+# while the hub runs, also while its server sends no reading. So the first line again comes after an hour of passes,
+# and its gap stops growing at about 7 days of them, as a Mac's 12 and 2,016 readings (TOLD_START, TOLD_MOST).
+OS_USER_AGAIN = "os_user_again:"
+OS_USER_HUB_AGAIN = "os_user_again_hub"
+OS_USER_AGAIN_START = 3600 // OS_USER_EVERY
+OS_USER_AGAIN_MOST = 7 * 86400 // OS_USER_EVERY
+OS_USER_HUB_WORDS = "the hub's own user account"    # what a card of the manager's own move names, in any case
 KEYS_ROOTS_TOLD = "keys_roots_told"     # kv: what keys_and_roots_told told the manager of, {"keyless", "fix"}
 HELD_CUT = "held_cut:"              # kv: <task> -> the attempt whose session the hold ended beside the manager
 INSTALL_TOLD = "install_told:"      # kv: the end of a moved agent's install job, told to the manager once
@@ -79422,6 +79449,38 @@ def os_user_targets(group):
     return words
 
 
+def os_user_group_ask(group, mgr):
+    """The manager's whole line of a fault group (os_user_group_line), with where its agents can go (os_user_targets)
+    and what to ask the owner: its first tell, and the line said again (told_line), from the readings of now."""
+    held = [n for n in group["agents"] if n != mgr]
+    return (os_user_group_line(group, mgr) + f" {os_user_targets(group)} Ask the owner in a Needs-you item which "
+            f"server takes {'them' if len(held) > 1 else 'it'}, with an option for each server by its exact name, then "
+            f"move {'each one' if len(held) > 1 else 'it'} with move_agent(agent, server, need), one at a time: the "
+            f"same item serves each move, each install ends with the owner's sign-in there, and the hub tells you when "
+            f"it ended.")
+
+
+def os_user_hub_line(mgr):
+    """The manager's line when it runs as the hub's own user (manager_hub_user): its first tell, and the line said
+    again."""
+    return ("[hub] You run as the hub's own user account on its server, which can read every login of the hub's vault. "
+            "Ask the owner in a Needs-you item which server takes you, with an option for each server where no agent "
+            "runs, by its exact name, then move yourself with move_agent(agent=\"" + mgr + "\", server, need). Your "
+            "session here ends with the move, and the owner signs you in there.")
+
+
+def os_user_acted(held):
+    """What acts on the line of a fault group whose agents `held` the hub holds, for told_again: a card of the
+    manager's that names one of them, by its name, by the name that the owner's apps show (shown_role), or by its role
+    (team.json "title") in any case; or a task that the manager gave that names one of them, but never a task of a
+    held agent's own, which waits with the hold (told_acted not_owners). Its names are read at a crossing only."""
+    def acted(since):
+        names = sorted({x for n in held for x in (n, shown_role(n))})
+        titles = sorted({str((agents().get(n) or {}).get("title") or "") for n in held} - {""})
+        return told_acted(names, since, tasks=True, fold=titles, not_owners=held)
+    return acted
+
+
 def keys_and_roots_told(team, mgr):
     """Inside os_user_sweep: tell the manager once of each agent that cannot run and of each root beside agents (owner
     API 1.336), so that it asks the owner in a Needs-you item. An agent alone on its address with no key, on a server
@@ -79488,7 +79547,13 @@ def os_user_sweep(t0):
     facts of the Linux servers, make the hold's faults again (os_user_refresh), and tell the manager once when the hold
     of an agent starts and once when it ends, when the manager itself runs as the hub's own user (manager_hub_user),
     and when the install job of a moved agent ends in any state (whoever wrote it), which is its signal for the next
-    move: it does not poll."""
+    move: it does not poll.
+
+    While a hold or the hub's user lasts and the manager has not acted on it, its line comes again (told_again), quiet,
+    in one message for each pass: an open card of the manager's that names one of the held agents, or a task that it
+    gave for them, holds a group's line (os_user_acted), and a card that names the hub's own user account holds the
+    manager's own. Why (the design of 28 November 2026, rows 2 and 7): a line that the manager dropped left the held
+    agents' work held with no end, and no stuck check sees a held task, on purpose."""
     if t0 - OS_USERS["at"] < OS_USER_EVERY:
         return
     OS_USERS["at"] = t0
@@ -79520,20 +79585,38 @@ def os_user_sweep(t0):
     since = told.get("agents") if isinstance(told.get("agents"), dict) else {}
     held_now = [n for g in groups for n in g["agents"] if n != mgr and n in agents()]
     multi = {n for g in groups if len(g["agents"]) > 1 for n in g["agents"]}
+    # what the manager has heard, as each first tell of this pass commits it with its record and its line: a stop of
+    # the pass after a tell then tells nobody again (os_user_told is written whole at the pass's end)
+    writes, again, counted, known = {}, [], set(), dict(since)
     for g in groups:
-        if not any(n in held_now and n not in since for n in g["agents"]):
-            continue                # its agents are held already: the manager knows of them
+        if not any(n in held_now for n in g["agents"]):
+            continue                # it holds nobody: no line names it
         if len(g["agents"]) == 1 and g["agents"][0] in multi:
             continue                # the bigger group's line names it
-        held = [n for n in g["agents"] if n != mgr]
-        line = os_user_group_line(g, mgr)
-        emit(mgr, "say", line + f" {os_user_targets(g)} Ask the owner in a Needs-you item which server takes "
-                                f"{'them' if len(held) > 1 else 'it'}, with an option for each server by its exact "
-                                f"name, then move {'each one' if len(held) > 1 else 'it'} with move_agent(agent, "
-                                f"server, need), one at a time: the same item serves each move, each install ends with "
-                                f"the owner's sign-in there, and the hub tells you when it ended.")
-        log("hub", f"the manager heard that {', '.join(g['agents'])} run as one OS user on {g.get('machine')} "
-                   f"({g['why']})")
+        key, held = OS_USER_AGAIN + ",".join(sorted(g["agents"])), [n for n in g["agents"] if n != mgr]
+        counted.add(key)
+        if any(n in held_now and n not in since for n in g["agents"]):
+            # the record, what the manager heard, then its line, in one commit: a stop between them cannot leave a
+            # record with no line, nor a line that the next pass says again
+            known.update({n: t0 for n in g["agents"] if n in held_now and n not in since})
+            line = os_user_group_ask(g, mgr)    # its reads commit (q1), so they come before the transaction
+            with transaction():
+                told_mark(key, g["why"], t0, t0, OS_USER_AGAIN_START)
+                kv_set_rows(OS_USER_TOLD, json.dumps({"agents": known, "hub_user": told.get("hub_user")}))
+                event_rows([(mgr, "say", None, line, None)], t0)
+            log("hub", f"the manager heard that {', '.join(g['agents'])} run as one OS user on {g.get('machine')} "
+                       f"({g['why']})")
+            continue
+        # Its agents are held already, so the manager knows of them. While nothing acts on it, the line comes again
+        # (told_again). A group told before the lines said again, or whose agents the manager heard of in another
+        # group (one of that group moved), has no record yet: its count starts now, from their first tell.
+        if told_record(key, g["why"]) is None:
+            first = [since[n] for n in g["agents"] if isinstance(since.get(n), (int, float))]
+            with area("quiet"), transaction():
+                told_mark(key, g["why"], t0, min(first) if first else t0, OS_USER_AGAIN_START)
+        due = told_again(key, g["why"], t0, os_user_acted(held), t0, writes, OS_USER_AGAIN_START, OS_USER_AGAIN_MOST)
+        if due:
+            again.append(told_line(due, roles_phrase(held), os_user_group_ask(g, mgr), t0, task=True))
     free = [n for n in since if n not in held_now and n in agents()]
     if free:
         # A move ends this hold at its commit, and the install that it starts holds the work again until its last step,
@@ -79547,11 +79630,29 @@ def os_user_sweep(t0):
     keys_and_roots_told(team, mgr)          # owner API 1.336: an agent that cannot run, or root beside agents
     hub_user = manager_hub_user(team)
     if hub_user and told.get("hub_user") is None:
-        emit(mgr, "say", "[hub] You run as the hub's own user account on its server, which can read every login of "
-                         "the hub's vault. Ask the owner in a Needs-you item which server takes you, with an option "
-                         "for each server where no agent runs, by its exact name, then move yourself with "
-                         "move_agent(agent=\"" + mgr + "\", server, need). Your session here ends with the move, and "
-                         "the owner signs you in there.")
+        with transaction():
+            told_mark(OS_USER_HUB_AGAIN, "hub_user", t0, t0, OS_USER_AGAIN_START)
+            kv_set_rows(OS_USER_TOLD, json.dumps({"agents": known, "hub_user": t0}))
+            event_rows([(mgr, "say", None, os_user_hub_line(mgr), None)], t0)
+    elif hub_user:
+        # The manager can act on it only with a card: its subject is a fixed phrase, which the line said again asks
+        # the manager to name in that card. Told before the lines said again: the count starts now, from that tell.
+        if told_record(OS_USER_HUB_AGAIN, "hub_user") is None:
+            first = told["hub_user"] if isinstance(told["hub_user"], (int, float)) else t0
+            with area("quiet"), transaction():
+                told_mark(OS_USER_HUB_AGAIN, "hub_user", t0, first, OS_USER_AGAIN_START)
+        due = told_again(OS_USER_HUB_AGAIN, "hub_user", t0, lambda at: told_acted([], at, fold=[OS_USER_HUB_WORDS]), t0,
+                         writes, OS_USER_AGAIN_START, OS_USER_AGAIN_MOST)
+        if due:
+            again.append(told_line(due, OS_USER_HUB_WORDS, os_user_hub_line(mgr), t0))
+    # the fault's end ends its count: a group that holds nobody now, and the hub's user that the manager left
+    gone = [r["k"] for r in read_rows("SELECT k FROM kv WHERE k >= ? AND k < ?", kv_range(OS_USER_AGAIN))
+            if r["k"] not in counted] + ([OS_USER_HUB_AGAIN] if not hub_user and kv_read(OS_USER_HUB_AGAIN) else [])
+    if gone:
+        with area("quiet"), transaction():
+            for k in gone:
+                kv_set_rows(k, None)
+    told_say(writes, again, t0)
     kv_set(OS_USER_TOLD, json.dumps({"agents": {n: since.get(n) or t0 for n in sorted(set(held_now))},
                                      "hub_user": (told.get("hub_user") or t0) if hub_user else None}))
     floor = kv_get(INSTALL_TOLD_FROM)

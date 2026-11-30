@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shlex
+import stat
 import shutil
 import socket
 import subprocess
@@ -681,6 +682,22 @@ class ScriptForms(HostCase):
                     self.call(op, "x", data=b"echo\n", sha256=hashlib.sha256(b"echo\n").hexdigest())
         self.assertEqual((self.armed, self.ran), ([], []))
 
+    def test_a_runtime_folder_that_is_a_link_stops_the_box_before_any_timer(self):
+        """The hold of the runtime folders comes before the rollback timer: a refusal there (exit 3) is one that the
+        door reads as "refused before a script armed the timer", so it must arm none, or the countdown would run with
+        nothing to end it. A run (no box) is not held."""
+        os.makedirs(self.tmp + "/tmp/x", exist_ok=True)
+        os.symlink(self.tmp + "/tmp/x", self.tmp + "/etc/codex")
+        for op, args in (("script", ()), ("exec", ("ls", "/etc/nginx")), ("exec", ("ufw", "status"))):
+            with self.subTest(op=op, args=args):
+                with self.assertRaisesRegex(ROOT.Refused, "is a link"):
+                    if op == "script":
+                        self.send(op, self.SCRIPT)
+                    else:
+                        self.call(op, *args)
+        self.assertEqual((self.armed, self.ran), ([], []))
+        self.assertEqual(self.send("run", self.SCRIPT), "armed\n3\n")
+
     def test_a_script_that_fails_gives_what_it_printed(self):
         self.status, self.out = 1, "flock: failed to get lock\n"
         with self.assertRaises(ROOT.Failed) as failed:
@@ -870,6 +887,66 @@ class SshdFolder(HostCase):
         self.assertIn(ROOT.SSHD_FOLDER_KEEP, ROOT.PROTECTED)
         self.assertTrue(ROOT.protected(ROOT.SSHD_FOLDER_KEEP))
         self.assertFalse(ROOT.protected("/etc/systemd/system/ssh.service.d/other.conf"))
+
+    def test_no_file_install_writes_an_agent_runtime_s_system_settings(self):
+        """An agent runtime's system folder undoes every lock of its sessions on the host (Claude Code's managed
+        settings, Codex's, Gemini CLI's, Grok Build's and OpenCode's system configuration): a file install refuses
+        each path in it, and the folder itself."""
+        for path in ("/etc/claude-code/managed-settings.json", "/etc/claude-code/managed-mcp.json",
+                     "/etc/codex/managed_config.toml", "/etc/gemini-cli/settings.json", "/etc/opencode/opencode.json",
+                     "/etc/opencode/opencode.jsonc", "/etc/opencode", "/etc/grok/managed_config.toml",
+                     "/etc/grok/requirements.toml"):
+            with self.subTest(path=path):
+                self.assertTrue(ROOT.protected(path))
+        for path in ("/etc/opencode-notes", "/etc/codexes/a", "/etc/claude-codex/a", "/etc/grokked/a"):
+            with self.subTest(path=path):
+                self.assertFalse(ROOT.protected(path))
+
+    def test_a_box_makes_each_absent_runtime_folder_so_that_its_read_only_line_holds(self):
+        """systemd skips a ReadOnlyPaths line whose folder is not there, so a box could make /etc/codex and write its
+        settings. Each box first makes every absent runtime folder as root's own; a folder that is a link stops the
+        box; and a file install under where a linked folder leads is refused too."""
+        os.makedirs(self.tmp + "/etc", exist_ok=True)
+        for folder in ROOT.RUNTIME_ETC:
+            self.assertFalse(os.path.exists(self.tmp + folder.rstrip("/")))
+        ROOT.hold_runtime_folders()
+        argv = ROOT.box("ops-root-exec-1")
+        for folder in ROOT.RUNTIME_ETC:
+            with self.subTest(folder=folder):
+                self.assertTrue(os.path.isdir(self.tmp + folder.rstrip("/")))
+                self.assertFalse(os.path.islink(self.tmp + folder.rstrip("/")))
+                self.assertIn("ReadOnlyPaths=-" + folder.rstrip("/"), argv)
+        os.rmdir(self.tmp + "/etc/codex")
+        os.makedirs(self.tmp + "/tmp/x", exist_ok=True)
+        os.symlink(self.tmp + "/tmp/x", self.tmp + "/etc/codex")
+        self.assertTrue(ROOT.protected("/tmp/x/managed_config.toml"))
+        with self.assertRaisesRegex(ROOT.Refused, "is a link"):
+            ROOT.hold_runtime_folders()
+        os.remove(self.tmp + "/etc/codex")
+        os.mkdir(self.tmp + "/etc/codex")
+        for mode in (0o775, 0o757):         # group write alone, and others' write alone
+            with self.subTest(mode=oct(mode)):
+                os.chmod(self.tmp + "/etc/codex", mode)
+                with self.assertRaisesRegex(ROOT.Refused, f"has mode {mode:04o}.*the run form"):
+                    ROOT.hold_runtime_folders()
+        os.chmod(self.tmp + "/etc/codex", 0o755)
+        ROOT.hold_runtime_folders()
+        with patch.object(ROOT.os, "geteuid", lambda: os.getuid() + 1):     # another account's folder
+            with self.assertRaisesRegex(ROOT.Refused, "belongs to uid .*the run form"):
+                ROOT.hold_runtime_folders()
+
+    def test_a_hardened_umask_still_makes_the_runtime_folders_0755(self):
+        """A hardened sudo's umask (027 or 077) would make folders that a runtime running as a normal user cannot read:
+        the hold makes each one 0755 whatever the caller's umask is."""
+        os.makedirs(self.tmp + "/etc", exist_ok=True)
+        old = os.umask(0o077)
+        try:
+            ROOT.hold_runtime_folders()
+        finally:
+            os.umask(old)
+        for folder in ROOT.RUNTIME_ETC:
+            with self.subTest(folder=folder):
+                self.assertEqual(stat.S_IMODE(os.stat(self.tmp + folder.rstrip("/")).st_mode), 0o755)
 
 
 class SshdCalls(SshdFolder):

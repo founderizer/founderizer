@@ -2149,13 +2149,16 @@ class Refusals(DoorCase):
                      ".agents/skills/deploy/SKILL.md", "GEMINI.md", "a/gemini.md", ".gemini/settings.json",
                      ".cursorrules", ".cursor/rules/style.mdc", ".windsurfrules", ".windsurf/rules/a.md", ".clinerules",
                      ".clinerules/a.md", ".roo/rules/a.md", ".roorules", ".continue/config.json", ".aider.conf.yml",
-                     ".opencode/agent/review.md", "opencode.json", ".kiro/steering/a.md", ".junie/guidelines.md",
-                     ".github/copilot-instructions.md"):
+                     ".opencode/agent/review.md", "opencode.json", "opencode.jsonc", "sub/OpenCode.JSONC",
+                     ".kiro/steering/a.md", ".junie/guidelines.md", ".github/copilot-instructions.md",
+                     ".grok/settings.json", "apps/x/.grok/rules.md", "AGENT.md", "sub/agent.md",
+                     ".grok-plugin/plugin.json"):
             for target in ("commit:one-org/ops", "gitops:one-org/cluster"):
                 with self.subTest(path=path, target=target):
                     d = self.decide(target, "push", content=self.commit((path, "x")))
                     self.assertEqual((d.kind, "under the commit rules" in d.why), ("refused", True), d)
-        for path in ("docs/cursor/notes.md", "docs/agents.override.md.txt", "docs/gemini.md.bak", "opencode.json.md"):
+        for path in ("docs/cursor/notes.md", "docs/agents.override.md.txt", "docs/gemini.md.bak", "opencode.json.md",
+                     "docs/grok/notes.md", "AGENT.md.txt", "opencode.jsonc.bak"):
             with self.subTest(path=path):
                 d = self.decide("commit:one-org/ops", "push", content=self.commit((path, "x")))
                 self.assertEqual(d.kind, "rule", d)
@@ -2189,7 +2192,11 @@ class Refusals(DoorCase):
 
     def test_a_hidden_app_tree_stays_hidden_in_the_transient_service(self):
         ran = []
-        with patch.object(door_targets.OPS_ROOT, "run", lambda argv, **kw: (ran.append(argv), (0, "ok"))[1]):
+        host = os.path.realpath(tempfile.mkdtemp(prefix="ops-host-"))      # do_exec makes the runtime folders: never
+        self.addCleanup(shutil.rmtree, host, True)                          # in this machine's own /etc
+        os.makedirs(host + "/etc")
+        with patch.object(door_targets.OPS_ROOT, "run", lambda argv, **kw: (ran.append(argv), (0, "ok"))[1]), \
+                patch.object(door_targets.OPS_ROOT, "ROOT", host):
             door_targets.OPS_ROOT.do_exec({"args": ["ls", "/etc/nginx"]}, None)
         argv = ran[0]
         self.assertEqual(argv[:5], ["systemd-run", "--pipe", "--wait", "--collect", "--quiet"])

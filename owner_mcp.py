@@ -5562,13 +5562,15 @@ def tools():
                              "A duty is the same: say the standing work and the manager writes it. A lasting rule "
                              "about how an agent works is the same too: say it in the owner's own words to that "
                              "agent, and it keeps it and keeps it in order. Not for a task that runs: steer_task. "
+                             "An agent reads no file of this Mac: attach each file that the text names (attach_file). "
                              "attachments: the ids that attach_file gave. Read the reply on the page owner_chat of "
                              "the agent that got it.",
              {"text": S["text"], "recipient": S["text"], "attachments": {"type": "array", "items": {"type": "integer"}},
               **rid}, ("text",), write_message),
         tool("Work",
              "steer_task", "Send a steering message into one open task's own session, with a copy to its requester. "
-                           "Not for new work: use send_message. attachments: the ids that attach_file gave. The "
+                           "Not for new work: use send_message. An agent reads no file of this Mac: attach each file "
+                           "that the text names (attach_file). attachments: the ids that attach_file gave. The "
                            "files open in that task's session; when a person's conversation opened the task, that "
                            "person's messages drive it, so they can get what a file says.",
              {"task": S["int"], "text": S["text"], "attachments": {"type": "array", "items": {"type": "integer"}},
@@ -5615,12 +5617,13 @@ def tools():
                                  "that ask something back are an answer too: the item closes, "
                                  "and the manager replies with a new item. A yes of a team card (the manager's plan) "
                                  "changes the team: it adds or removes an agent, or changes a profile, the reporting "
-                                 "lines or an owner file. attachments: at most four ids from attach_file. They go "
-                                 "with an answer in words, or alone, as in the Founderizer app. A choice or choices "
-                                 "carries no file. An item whose answer goes into a conversation takes none. Read "
-                                 "the reply on the page owner_chat of the agent that asked; a question back comes as "
-                                 "a new Needs-you item. The reply to an item of a conversation goes to the person, "
-                                 "on the page conversation.",
+                                 "lines or an owner file. An agent reads no file of this Mac: attach each file that "
+                                 "the text names (attach_file). attachments: at most four ids from attach_file. They "
+                                 "go with an answer in words, or alone, as in the Founderizer app. A choice or choices "
+                                 "carries no file. An item whose answer goes into a conversation takes none. Read the "
+                                 "reply on the page owner_chat of the agent that asked; a question back comes as a new "
+                                 "Needs-you item. The reply to an item of a conversation goes to the person, on the "
+                                 "page conversation.",
              {"need": S["int"], "answer": S["text"], "choice": S["int"],
               "choices": {"type": "array", "items": {"type": "integer"}},
               "steps": {"type": "array", "items": {"type": "integer"}},

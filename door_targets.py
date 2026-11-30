@@ -87,8 +87,11 @@ NEVER_PATHS = (".claude/**", ".codex/**", ".mcp.json", "AGENTS.md", "CLAUDE.md",
                # Codex's local ones, and those of the other runtimes that a person of the repository may run in it
                "CLAUDE.local.md", "AGENTS.override.md", ".agents/**", "GEMINI.md", ".gemini/**", ".cursorrules",
                ".cursor/**", ".windsurfrules", ".windsurf/**", ".clinerules", ".clinerules/**", ".roo/**",
-               ".roorules", ".continue/**", ".aider.conf.yml", ".opencode/**", "opencode.json", ".kiro/**",
-               ".junie/**")
+               ".roorules", ".continue/**", ".aider.conf.yml", ".opencode/**", "opencode.json", "opencode.jsonc",
+               ".kiro/**", ".junie/**",
+               # Grok Build's, by its program's strings at 1.0.77, and opencode.jsonc, which OpenCode's probe read (the
+               # owner's rule of 30 November 2026: every runtime that the product offers, each with the same walls)
+               ".grok/**", "AGENT.md", ".grok-plugin/**")
 # Manifest forms that code refuses in rendered output: a new one of these is never committed. Each pattern reads one
 # line of block style: a key at any depth, after the dashes of a list too, its value quoted or not and in any case,
 # with a comment after it. Block style is all that the door reads by lines: a file that it reads as it is (unread),

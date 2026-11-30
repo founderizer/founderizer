@@ -69,6 +69,22 @@ def refused(test, team_json, words, **kw):
     test.assertIn(words, str(caught.exception))
 
 
+def manager_heard():
+    """The hub's lines to the manager, oldest first: os_user_sweep writes a first tell in the transaction of its record
+    (event_rows) and its other lines with emit, so a patch of emit sees only some of them."""
+    return [r["text"] for r in hub.q("SELECT text FROM events WHERE agent=? AND kind='say' ORDER BY id",
+                                     (hub.manager_name(),))]
+
+
+def passes_card(test, line):
+    """The hub's own checks of a card (raise_needs_you) pass the words of a line that asks for one: no fleet work for
+    the owner (card_route), no sign-in to a website (card_sign_in) and no agent's sign-in to its runtime, which is the
+    hub's own card (card_runtime_sign_in)."""
+    test.assertFalse(hub.card_route("", line, "", "", []), line)
+    test.assertFalse(hub.card_sign_in([line]), line)
+    test.assertFalse(hub.card_runtime_sign_in([line]), line)
+
+
 class Rule(unittest.TestCase):
     """The rule alone, with no running hub (hub.TEAM empty) and with one."""
 
@@ -508,6 +524,54 @@ class Held(Servers):
             hub.OS_USERS["at"] = 0
             hub.os_user_sweep(hub.now())
 
+    def passes(self, count):
+        """`count` passes of the sweep: each is a reading of its own (os_user_sweep counts its passes)."""
+        for _ in range(count):
+            self.sweep()
+
+    def again(self):
+        """The lines said again to the manager, each (text, extra), oldest first."""
+        return [(r["text"], json.loads(r["extra"] or "{}")) for r in hub.q(
+            "SELECT text, extra FROM events WHERE agent=? AND kind='say' AND text LIKE '[hub] Again, as first told%' "
+            "ORDER BY id", (hub.manager_name(),))]
+
+    def count(self, key):
+        return json.loads(hub.kv_get(key))
+
+    def near(self, key):
+        """The count of the record `key` one pass before its next line."""
+        record = self.count(key)
+        hub.kv_set(key, json.dumps(dict(record, seen=record["next"] - 1), sort_keys=True))
+
+    def stopped(self):
+        """A pass that stops after its first tells: at told_say, before its last write of os_user_told."""
+        with patch.object(hub, "told_say", side_effect=RuntimeError("the pass stops here")), \
+                self.assertRaises(RuntimeError):
+            self.sweep()
+
+    def card(self, title, why="The hub's line said it."):
+        """An open card of the manager's."""
+        return hub.ins("INSERT INTO needs(title, why, todo, raised, by) VALUES(?, ?, 'Do it.', ?, ?)",
+                       (title, why, hub.now(), hub.manager_name()))
+
+    def holds(self, key, kind, rid):
+        """At the next crossing, the open act (kind, rid) holds the count of `key`: no line, and no count while it is
+        open. Then it ends, and the first pass after its end starts the count again from that end."""
+        lines = len(self.again())
+        self.near(key)
+        self.sweep()
+        record = self.count(key)
+        self.assertEqual(record["held"], [kind, rid])
+        self.passes(3)
+        self.assertEqual((self.count(key)["seen"], len(self.again())), (record["seen"], lines))
+        if kind == "need":
+            hub.q("UPDATE needs SET answer='Not now.', answered=?, answered_by='manager' WHERE id=?", (hub.now(), rid))
+        else:
+            hub.q("UPDATE tasks SET state='completed', delivered=? WHERE id=?", (hub.now(), rid))
+        self.sweep()
+        record = self.count(key)
+        self.assertEqual((record["held"], record["seen"], record["from"]), (None, 0, [kind, rid]))
+
     def as_agent(self, agent, path, body=None, extra=None):
         headers = dict({"Content-Type": "application/json", "X-Fleet-Client": "test",
                         "Authorization": "Bearer " + agent},
@@ -592,22 +656,64 @@ class Held(Servers):
         self.assertNotEqual(t["stalled_reason"], hub.os_user_held_words("coder"))
         self.assertIsNone(hub.kv_get(hub.HELD_CUT + str(cut)))
 
-    def test_the_manager_hears_once_when_it_starts_and_once_when_it_ends(self):
-        said = []
-        with patch.object(hub, "emit", lambda agent, kind, text, *a, **k: said.append((agent, text)) or 1):
-            with hub.LOCK:
-                hub.OS_USERS["at"] = 0
-                hub.os_user_sweep(hub.now())
-                hub.OS_USERS["at"] = 0
-                hub.os_user_sweep(hub.now())
-            self.assertEqual(len([t for a, t in said if "run as one user account on mini" in t]), 1)
-            del hub.TEAM["agents"]["coder"]
-            hub.os_user_refresh()
-            with hub.LOCK:
-                hub.OS_USERS["at"] = 0
-                hub.os_user_sweep(hub.now())
-        self.assertTrue(any("held no more" in t for a, t in said))
+    def test_the_manager_hears_of_a_hold_again_while_nobody_acts_on_it_and_once_when_it_ends(self):
+        """The hold of agents that share one OS user is told to the manager when it starts. A line that the manager
+        dropped left their work held with no end: no stuck check sees a held task, on purpose (the design of 28
+        November 2026, row 2). The believable bugs: the line is said once; it comes again before an hour of passes, or
+        the gap does not grow; it is loud, or its card is refused; a card that names another agent holds it; an open
+        card that names one of the held agents by its name, by the name that the owner's apps show, or by its role in
+        lower case with one space (team.json may hold more) does not hold it; the end of such a card does not start the
+        count again; a task that the manager gave for them does not hold it, or a held agent's own task does, for as
+        long as the hold; the end of the hold leaves the count, or a line said again; a pass that stops after the
+        first tell leaves the record without what the manager heard, so the next pass tells it again."""
+        hub.TEAM["agents"]["desk"]["title"] = "Customer  Support"       # as the owner typed it
+        key = hub.OS_USER_AGAIN + "coder,desk"
+        self.stopped()
+        self.assertEqual(hub.os_user_since("desk"), self.count(key)["first"])     # they commit together
+        self.sweep()
+        told = [t for t in manager_heard() if "run as one user account on mini" in t]
+        self.assertEqual(len(told), 1, told)
+        extra = hub.q1("SELECT extra FROM events WHERE agent='manager' AND text=?", (told[0],))["extra"]
+        self.assertEqual(json.loads(extra), {})                         # the first tell wakes the manager
+        passes_card(self, told[0])
+        self.passes(hub.OS_USER_AGAIN_START - 2)
+        self.assertEqual(self.again(), [])
+        self.sweep()                                    # an hour of passes after the tell
+        (line, extra), = self.again()
+        self.assertEqual(extra, hub.LATER_SAY)          # quiet: it comes with the manager's next read
+        self.assertTrue(line.startswith("[hub] Again, as first told less than an hour ago, on "), line)
+        self.assertIn(", and still so now: Desk and Coder run as one user account on mini, so each could read", line)
+        self.assertTrue(line.endswith("and the hub tells you when it ended. If an open card or task of yours asks for "
+                                      "this in other words, raise no second card or task; when you raise that card "
+                                      "again with replaces, name Desk and Coder in it. If the owner's own words keep "
+                                      "it as it is, raise nothing."), line)
+        passes_card(self, line)
+        self.passes(2 * hub.OS_USER_AGAIN_START - 1)
+        self.assertEqual(len(self.again()), 1)
+        self.sweep()                                    # the gap grows
+        self.assertEqual(len(self.again()), 2)
+        self.card("Move Studio to a server of its own")     # another agent: it holds nothing
+        self.near(key)
+        self.sweep()
+        self.assertEqual(len(self.again()), 3)
+        for title, why in (("Which server takes desk?", "w"), ("Where does Coder go?", "w"),
+                           ("A server of its own", "customer support shares one user account with another agent.")):
+            self.holds(key, "need", self.card(title, why))
+        tid = hub.ins("INSERT INTO tasks(owner, requester, title, state, created, attempt) VALUES('studio', 'manager', "
+                      "'Find a server for Desk', 'working', ?, 1)", (hub.now(),))
+        self.holds(key, "task", tid)
+        hub.ins("INSERT INTO tasks(owner, requester, title, state, created, attempt) VALUES('desk', 'manager', "
+                "'Desk: read the logs', 'queued', ?, 1)", (hub.now(),))
+        self.near(key)
+        self.sweep()                                    # the held agent's own task waits with it: it holds nothing
+        self.assertEqual(len(self.again()), 4)
+        self.near(key)
+        del hub.TEAM["agents"]["coder"]
+        hub.os_user_refresh()
+        self.sweep()
+        self.assertTrue(any("held no more" in t for t in manager_heard()))
         self.assertFalse(hub.os_user_held("desk"))
+        self.assertEqual((len(self.again()), hub.kv_get(key)), (4, None))      # the end of the hold ends its count
 
     def test_the_manager_tool_moves_only_a_held_agent_to_the_server_he_picked(self):
         self.joined("box", "linux", source=OTHER, user="fleet")
@@ -685,16 +791,13 @@ class Held(Servers):
     def test_one_needs_you_item_serves_each_move_of_a_group(self):
         """The agents move one at a time after one answer (the owner, 10 November 2026). Each agent's hold has its own
         start, which stays while it stays held, so the item that the manager raised after it serves each move; the
-        manager hears of each agent's end once, and never of one that is still held."""
+        manager hears of each agent's end once, and never of one that is still held. The group of the agents that stay
+        is one that the manager heard of: its line is said again from their first tell, not from never (a bug: it had
+        no count, so nothing said it again)."""
         self.joined("box", "linux", source=OTHER, user="fleet")
         hub.TEAM["agents"]["web"] = dict(hub.TEAM["agents"]["desk"])        # a third on the Mac, from before the rule
         hub.os_user_refresh()
-        said = []
-
-        def sweep():
-            with patch.object(hub, "emit", lambda agent, kind, text, *a, **k: said.append(text) or 1):
-                self.sweep()
-        sweep()
+        self.sweep()
         nid = hub.ins("INSERT INTO needs(title,why,todo,raised,by,options,answer,answered,chosen) "
                       "VALUES('Where?','w','t',?,'manager',?,'Move them to box',?,0)",
                       (hub.now(), json.dumps(["Move them to box"]), hub.now()))
@@ -709,9 +812,12 @@ class Held(Servers):
                                                 "need": f"N-{nid}"})
         with patch.object(hub, "move_agent", moved):
             self.assertIn("moves to box", call("web"))
-            sweep()
+            self.sweep()
+            self.assertEqual(hub.told_record(hub.OS_USER_AGAIN + "coder,desk", "team")["first"],
+                             hub.os_user_since("desk"))
             self.assertIn("moves to box", call("coder"))           # the same item, after its group changed
-            sweep()
+            self.sweep()
+            self.assertIsNone(hub.kv_get(hub.OS_USER_AGAIN + "coder,desk"))
             hub.kv_set(hub.MOVED + "web", "mini")
             job = hub.ins("INSERT INTO server_jobs(server,kind,agent,runtime,state,created,updated) VALUES('box',"
                           "'install','web','claude','queued',?,?)", (hub.now(), hub.now()))
@@ -721,6 +827,7 @@ class Held(Servers):
             hub.q("UPDATE server_jobs SET state='done' WHERE id=?", (job,))
             with self.assertRaisesRegex(hub.ToolError, "has a user account of its own"):
                 call("web")                                 # long after its move: nothing to do
+        said = manager_heard()
         ends = [t.lower() for t in said if "held no more" in t]
         self.assertEqual(len(ends), 2, said)
         self.assertIn("web", ends[0])
@@ -779,13 +886,12 @@ class Held(Servers):
     def test_a_renamed_agent_stays_held_and_the_manager_hears_nothing_new(self):
         job = hub.q1("SELECT id FROM server_jobs WHERE server='mini' ORDER BY id DESC LIMIT 1")["id"]
         self.assertEqual(self.service(f"/server/mini/jobs/{job}", {"state": "done", "step": "sign_in"})[0], 200)
-        said = []
-        with patch.object(hub, "emit", lambda agent, kind, text, *a, **k: said.append(text) or 1):
-            self.sweep()
-            status, receipt = self.owner("/ui/team/agents/coder/rename", base_sha256=self.team_sha(), name="nova")
-            self.assertEqual(status, 200, receipt)
-            self.assertTrue(hub.os_user_held("nova"))
-            self.sweep()
+        self.sweep()
+        status, receipt = self.owner("/ui/team/agents/coder/rename", base_sha256=self.team_sha(), name="nova")
+        self.assertEqual(status, 200, receipt)
+        self.assertTrue(hub.os_user_held("nova"))
+        self.sweep()
+        said = manager_heard()
         self.assertEqual(len([t for t in said if "run as one user account" in t]), 1, said)
         self.assertFalse([t for t in said if "held no more" in t], said)
         self.assertIsNotNone(hub.os_user_since("nova"))
@@ -849,17 +955,70 @@ class Held(Servers):
         self.assertIn("A Mac runs one agent", stopped[0])
         self.assertNotIn("web", hub.agents())
 
-    def test_a_manager_of_the_hubs_own_user_is_warned_and_told_once(self):
+    def test_a_manager_of_the_hubs_own_user_is_warned_and_told_again_while_nobody_acts_on_it(self):
+        """A manager that runs as the hub's own user can read every login of the hub's vault, and it was told so once:
+        a dropped line left that exposure for good (the design of 28 November 2026, row 7). The believable bugs: the
+        line is said once, or again before an hour of passes; its card is refused; a card that names an agent holds
+        it; a card that names the hub's own user account, as the line asks, does not hold it, also with a capital or
+        with a typographic apostrophe; the end of the exposure leaves its count; a manager told before this release is
+        never told again, its line says that the first tell was now, or a card that ended since that tell does not start
+        the count again; a pass that stops after the first tell tells it again at the next pass."""
+        del hub.TEAM["agents"]["coder"]         # no hold of agents: this line alone
+        hub.os_user_refresh()
         hub.q("INSERT OR REPLACE INTO machine_status(agent,data,reported) VALUES('manager',?,?)",
               (json.dumps({"access": {"user": "hubuser", "uid": os.getuid()}}), hub.now()))
         self.assertTrue(hub.manager_hub_user())
         self.assertIn("manager_hub_user", [w["kind"] for w in hub.health_view()["warnings"]])
-        said = []
-        with patch.object(hub, "emit", lambda agent, kind, text, *a, **k: said.append(text) or 1):
-            self.sweep()
-            self.sweep()
-        self.assertEqual(len([t for t in said if "You run as the hub's own user account" in t]), 1, said)
+        self.stopped()
+        self.assertEqual(hub.os_user_since("manager"), self.count(hub.OS_USER_HUB_AGAIN)["first"])
+        self.sweep()
+        told = [t for t in manager_heard() if t.startswith("[hub] You run as the hub's own user account")]
+        self.assertEqual(len(told), 1, told)
+        passes_card(self, told[0])
         self.assertIsNotNone(hub.os_user_since("manager"))
+        key = hub.OS_USER_HUB_AGAIN
+        self.passes(hub.OS_USER_AGAIN_START - 2)
+        self.assertEqual(self.again(), [])
+        self.sweep()
+        (line, extra), = self.again()
+        self.assertEqual(extra, hub.LATER_SAY)
+        self.assertIn(", and still so now: You run as the hub's own user account on its server, which can read every "
+                      "login of the hub's vault.", line)
+        self.assertTrue(line.endswith("move_agent(agent=\"manager\", server, need). Your session here ends with the "
+                                      "move, and the owner signs you in there. If an open card of yours asks for this "
+                                      "in other words, raise no second card; when you raise that card again with "
+                                      "replaces, name the hub's own user account in it. If the owner's own words keep "
+                                      "it as it is, raise nothing."), line)
+        passes_card(self, line)
+        self.card("Where does Desk go?")
+        self.near(key)
+        self.sweep()
+        self.assertEqual(len(self.again()), 2)
+        self.holds(key, "need", self.card("Which server takes me?", "The hub" + chr(0x2019) + "s own user account "
+                                                                    "reads every login."))
+        last = self.card("Which server takes me?", "The hub's own user account reads every login.")
+        self.holds(key, "need", last)
+        self.near(key)
+        hub.q("DELETE FROM machine_status WHERE agent='manager'")          # it moved
+        self.sweep()
+        self.assertEqual((len(self.again()), hub.kv_get(key), hub.os_user_since("manager")), (2, None, None))
+        # A hub of before the lines said again kept the time of its one tell, and no count. The two cards above ended
+        # after that tell: at the crossing, the count starts again from the end of the last one, and the first tell
+        # stays the one that the line names.
+        old = hub.now() - 2 * 86400
+        hub.q("INSERT OR REPLACE INTO machine_status(agent,data,reported) VALUES('manager',?,?)",
+              (json.dumps({"access": {"user": "hubuser", "uid": os.getuid()}}), hub.now()))
+        hub.kv_set(hub.OS_USER_TOLD, json.dumps({"agents": {}, "hub_user": old}))
+        self.sweep()
+        self.assertEqual(len([t for t in manager_heard() if t.startswith("[hub] You run as the hub's own")]), 1)
+        self.assertEqual((self.count(key)["first"], self.count(key)["seen"]), (old, 0))
+        self.passes(hub.OS_USER_AGAIN_START)
+        record = self.count(key)
+        self.assertEqual((len(self.again()), record["first"], record["seen"], record["from"]),
+                         (2, old, 0, ["need", last]))
+        self.passes(hub.OS_USER_AGAIN_START)
+        self.assertTrue(self.again()[-1][0].startswith("[hub] Again, as first told 2 days ago, on "), self.again())
+        self.assertEqual(len(self.again()), 3)
 
     def test_the_manager_hears_when_the_install_of_a_moved_agent_ends(self):
         said = []
@@ -1019,12 +1178,10 @@ class Readings(Servers):
                                                               "os": {"name": "macOS 15.6"},
                                                               "access": {"user": "fleet", "uid": 1000}}, source=OTHER)
         self.assertEqual(status, 200, answer)
-        said = []
-        with patch.object(hub, "emit", lambda agent, kind, text, *a, **k: said.append(text) or 1):
-            self.sweep()
+        self.sweep()
         self.assertTrue(hub.os_user_held("scout") and hub.os_user_held("writer"))
         self.assertIn("another system", hub.os_user_hold_reason("scout"))
-        line = next(text for text in said if "joined as one kind of machine" in text)
+        line = next(text for text in manager_heard() if "joined as one kind of machine" in text)
         self.assertNotIn("join line", line)
         self.assertIn("move_agent(agent, server, need)", line)
 
