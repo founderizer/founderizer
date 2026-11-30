@@ -44,7 +44,7 @@ def show(*memory_ids, task, when):
 
 def load_tests(loader, _tests, _pattern):
     suite = unittest.TestSuite()
-    for cls in (Duties, Cases, Records, Notes, Memory, Loop, Limits, Sweep, Reviews, Edits, CaseLists):
+    for cls in (Duties, Cases, Records, Notes, Memory, Loop, Limits, Sweep, Reviews, Edits, CaseLists, OwnWork):
         suite.addTests(cls(name) for name in cls.__dict__ if name.startswith("test_"))
     return suite
 
@@ -141,6 +141,16 @@ class Base(OwnerAPI):
         return hub.q1("SELECT * FROM duty_cases WHERE id=?", (case_id,)) if case_id else \
             hub.q1("SELECT * FROM duty_cases ORDER BY id DESC LIMIT 1")
 
+    def own_rule(self, agent="vps", title="Look at the support mailbox"):
+        """One wake-up rule that the agent made for itself, as save_trigger writes it after its plan."""
+        with hub.LOCK:
+            return hub.trigger_create({"agent": agent, "check": None, "late_minutes": 60, "max_tasks_per_day": 24,
+                                       "request_id": str(uuid.uuid4()),
+                                       "schedule": {"kind": "every", "minutes": 10},
+                                       "task": {"title": title, "details": "My own mechanism.", "needs": "none",
+                                                "goal_id": None, "done_when": "Every new thread has a case."}},
+                                      agent, self.clock, created_by=agent)
+
     def first_case_task(self):
         return hub.q1("SELECT * FROM tasks WHERE duty_case IS NOT NULL ORDER BY id DESC LIMIT 1")
 
@@ -206,7 +216,7 @@ class Duties(Base):
         self.assertEqual(set(r), {"id", "agent", "title", "text", "state", "revision", "created", "updated",
                                   "created_by", "request_id", "watch", "open_cases", "cases_30d", "repeats_30d",
                                   "cases_prev_30d", "repeats_prev_30d", "last_case", "cases", "joined", "marker",
-                                  "recent"})
+                                  "recent"})            # W1 2.1: person and what only on a duty with a person
         self.assertEqual((r["agent"], r["state"], r["revision"], r["created_by"]), ("vps", "active", 1, "manager"))
         self.assertEqual((r["open_cases"], r["cases_30d"], r["repeats_30d"], r["last_case"], r["marker"]),
                          (0, 0, 0, None, None))
@@ -730,16 +740,6 @@ class Cases(Base):
               (json.dumps(dict(json.loads(kept["task"]), title="R-4 other old words")), kept["id"]))
         self.sweep(self.clock + 180)
         self.assertEqual(self.reviews(), reviews + 2)
-
-    def own_rule(self, agent="vps", title="Look at the support mailbox"):
-        """One wake-up rule that the agent made for itself, as save_trigger writes it after its plan."""
-        with hub.LOCK:
-            return hub.trigger_create({"agent": agent, "check": None, "late_minutes": 60, "max_tasks_per_day": 24,
-                                       "request_id": str(uuid.uuid4()),
-                                       "schedule": {"kind": "every", "minutes": 10},
-                                       "task": {"title": title, "details": "My own mechanism.", "needs": "none",
-                                                "goal_id": None, "done_when": "Every new thread has a case."}},
-                                      agent, self.clock, created_by=agent)
 
     def test_an_agent_attaches_its_own_mechanism_to_its_duty(self):
         """The owner's direction: the hub holds the duty, the case and the scheduler; the agent builds the detection
@@ -2774,6 +2774,417 @@ class CaseLists(Base):
                       (cid, step, self.RECORD, None, "vps", self.clock))
         self.assertLess(len(self.read()), 9000)
         self.assertLess(len(self.read(responsibility="R-1")), 30000)
+
+
+ANA_WORK = "Answer new client emails in soporte@costa.example"
+WEEKDAYS = {"time": "08:00", "days": ["mon", "tue", "wed", "thu", "fri"]}
+
+
+class OwnWork(Base):
+    """W1 piece 1, the record (~/dev/founderizer-plans/smb-x100-audit-2026-11-25/designs/w1-own-work.md, sections 2.1
+    to 2.3): a duty with a person, which only the hub writes, from that person's press in the app. The press is piece
+    2, so these tests write its rows as it will: hub.w1_duty_target before its block, hub.w1_duty_rows in the block."""
+
+    def setUp(self):
+        super().setUp()
+        self.ana = self.person("Ana López")
+
+    def person(self, name):
+        return hub.ins("INSERT INTO people(name,role,added) VALUES(?,?,?)", (name, "peer", self.clock))
+
+    def work(self, person=None, agent="studio"):
+        """The writes of one Start press: the checks before the block, then the rows in it."""
+        with hub.LOCK:
+            body, want = hub.w1_duty_target(agent, person or self.ana, ANA_WORK, WEEKDAYS, self.clock)
+            with hub.transaction():
+                return hub.w1_duty_rows(body, want, self.clock)
+
+    def session(self, who, conversation=None):
+        """A task session of `who`; with a conversation, one that its person drives (a task that open_work made)."""
+        f = hub.check_task("manager", {"owner": who, "title": "Work the advisories", "done_when": "In order."})
+        with hub.LOCK, hub.transaction():
+            tid = hub.admit_task("manager", f)
+        if conversation is not None:
+            hub.q("UPDATE tasks SET source_conversation=? WHERE id=?", (conversation, tid))
+        return hub.tref(tid)
+
+    def ok(self, who, name, **args):
+        text, error = self.tool(who, name, **args)
+        self.assertFalse(error, text)
+        return text
+
+    def refused_call(self, who, name, words, **args):
+        text, error = self.tool(who, name, request_id=str(uuid.uuid4()), **args)
+        self.assertTrue(error, text)
+        self.assertIn(words, text)
+
+    def act(self, trigger_id, action):
+        """The owner's trigger_state on a rule (POST /ui/triggers/<id>/state), on the revision that it has now."""
+        return self.request(f"/ui/triggers/{trigger_id}/state",
+                            {"request_id": str(uuid.uuid4()), "db": "test-generation", "action": action,
+                             "base_revision": hub.trigger_row(trigger_id)["revision"]})
+
+    def test_the_hub_writes_the_record_and_only_the_owner_reads_her_name_and_words(self):
+        """W1 2.1: the row keeps the person and her words in their own columns, its text is the hub's sentence, its
+        one watch is the holder's own daily rule, and the owner's reads give her name and words. The bugs: her words
+        land in `text`, which every list and start text reads, or the watch is the manager's rule, which
+        still_valid and the counters read as the manager's; or the owner's row cannot say whose work it is."""
+        r = self.work()
+        self.assertEqual((r["agent"], r["person"], r["what"], r["text"], r["created_by"], r["outside_reads"]),
+                         ("studio", self.ana, ANA_WORK, hub.W1_TEXT, f"P-{self.ana}", 1))
+        w = self.watches(r["id"])[0]
+        self.assertEqual((w["agent"], w["created_by"], w["watch"], w["check_spec"], json.loads(w["task"])["title"]),
+                         ("studio", "studio", "clock", None, hub.W1_TITLE))
+        self.assertEqual(json.loads(w["schedule"]), dict(WEEKDAYS, kind="daily", timezone="Europe/Madrid"))
+        code, data = self.detail(r["id"])
+        self.assertEqual((code, data["responsibility"]["person"], data["responsibility"]["what"]),
+                         (200, "Ana López", ANA_WORK), data)
+        other = self.duty()
+        self.assertFalse({"person", "what"} & set(self.detail(other["id"])[1]["responsibility"]))
+        code, data = self.request("/ui/triggers?db=test-generation")
+        self.assertEqual(code, 200, data)
+        rules = {t["id"]: t for t in data["triggers"]}
+        self.assertEqual((rules[w["id"]]["person"], rules[w["id"]]["what"]), ("Ana López", ANA_WORK))
+        self.assertFalse({"person", "what"} & set(rules[self.watches(other["id"])[0]["id"]]))   # only such a watch
+        # the manager's notice is the typed line, which it reads when it reads; its holder gets none
+        notice = [t for t in self.manager_said() if t.startswith(f"[duty R-{r['id']}]")]
+        self.assertEqual(len(notice), 1)
+        self.assertIn(f"R-{r['id']} [active], Studio's work for one person, started by their press", notice[0])
+        for word in ("Ana López", "soporte", f"P-{self.ana}"):
+            self.assertNotIn(word, notice[0])
+        self.assertIsNone(hub.q1("SELECT 1 FROM events WHERE agent='studio' AND kind='say'"))
+
+    def test_no_start_text_and_no_agent_read_holds_a_word_of_her_duty(self):
+        """W1 2.3, and the seam to B5's label: Luis's session (a task that his conversation opened) reads nothing of
+        Ana's duty, in its start text or in see_responsibilities, see_triggers and search_history, and every other
+        session reads the hub's one line, which names neither her nor her words. The bugs: a start text or a list
+        shows `what`, the team directory lists the duty among studio's, or one person's session reads another's."""
+        # ids that no example of a start text has: R-731 and P-612
+        hub.q("INSERT INTO responsibilities(id,agent,text,state,revision,created,updated,created_by,request_id) "
+              "VALUES(730,'vps','Old work.','retired',1,?,?,'manager','')", (self.clock, self.clock))
+        hub.q("UPDATE people SET id=612 WHERE id=?", (self.ana,))
+        self.ana = 612
+        r = self.work()
+        self.assertEqual(r["id"], 731)
+        luis = self.person("Luis Ortega")
+        conv = hub.ins("INSERT INTO conversations(person,agent,account,chat,state,created,last) VALUES(?,?,?,?,?,?,?)",
+                       (luis, "studio", "whatsapp-studio", "34600111222@s.whatsapp.net", "open", self.clock,
+                        self.clock))
+        his = self.session("studio", conversation=conv)
+        self.assertTrue(hub.contact_session("studio", ("test-generation", his, "1")))
+        hers = ("Ana López", "López", "soporte", "client emails", "P-612")
+        reads = [hub.start_text("studio", hub.parse_task(his)), self.ok("studio", "see_triggers", task_id=his),
+                 self.ok("studio", "see_responsibilities", task_id=his),
+                 self.ok("studio", "search_history", query="person", task_id=his)]
+        for text in reads:
+            for word in hers + ("R-731", hub.duty_name(hub.W1_TEXT), hub.W1_TITLE):
+                self.assertNotIn(word, text)
+        self.assertIn("R-731 is not in your history", self.ok("studio", "read_history", ref="R-731", task_id=his))
+        w = self.watches(731)[0]
+        for name, args in (("change_duty", {"responsibility": "R-731", "action": "pause"}),
+                           ("set_duty", {"responsibility": "R-731", "text": "Answer every email."}),
+                           ("open_case", {"responsibility": "R-731", "key": "ticket/7", "title": "A late invoice"}),
+                           ("attach_watch", {"responsibility": "R-731", "trigger": w["id"], "detach": True})):
+            with self.subTest(name=name):       # a tool that would write is told that there is no such duty
+                self.refused_call("studio", name, "There is no responsibility R-731.", task_id=his, **args)
+        self.refused_call("studio", "change_trigger", f"There is no trigger {w['id']} that you may see.",
+                          trigger_id=w["id"], base_revision=w["revision"], action="pause", task_id=his)
+        text, error = self.tool("studio", "see_responsibilities", responsibility="R-731", task_id=his)
+        self.assertTrue(error, text)
+        self.assertIn("There is no responsibility R-731.", text)       # the one duty, read: as the list
+        # every other session reads the one line and the hub's own words, and nothing of hers
+        mine = self.session("studio")
+        line = "R-731 [active], Studio's work for one person, started by their press"
+        reads = [self.ok("manager", "see_responsibilities"), self.ok("studio", "see_responsibilities", task_id=mine),
+                 self.ok("manager", "see_responsibilities", responsibility="R-731"),
+                 self.ok("manager", "see_triggers"), self.ok("studio", "see_triggers", task_id=mine)]
+        for text in reads:
+            self.assertIn(line, text)
+        self.assertIn("R-731", self.ok("studio", "search_history", query="person", task_id=mine))
+        self.assertIn(hub.duty_name(hub.W1_TEXT), self.ok("studio", "read_history", ref="R-731", task_id=mine))
+        reads += [self.ok("studio", "search_history", query="person", task_id=mine),
+                  self.ok("manager", "see_capacity")] + [hub.team_start_text(who) for who in ("manager", "vps")]
+        for text in reads:
+            for word in hers:
+                self.assertNotIn(word, text)
+        for text in reads[-3:]:
+            self.assertNotIn(hub.duty_name(hub.W1_TEXT), text)      # no list of what studio looks after names it
+
+    def test_save_trigger_with_a_read_on_the_watch_is_refused_before_the_read(self):
+        """W1 2.3 (R1b M2): a check comes before the read of save_trigger's read branch, which runs outside LOCK and
+        makes the read before it writes: the one at the top of save_trigger, and read_save's own under LOCK. The
+        holder's own rank lets the edit through wakeups.plan_save. The bug that this catches: neither check before the
+        read, so the holder's session reads the mailbox and gives the person's daily work a read that wakes it at
+        each new mail. Each check alone passes it."""
+        r = self.work()
+        w = self.watches(r["id"])[0]
+        hub.TEAM["settings"] = {"checks.reads": True}
+        made = []
+        with patch.object(hub, "read_once", lambda *args, **kwargs: made.append(args) or ([], {})):
+            self.refused_call("studio", "save_trigger", f"Rule {w['id']} is the watch of R-{r['id']}",
+                              trigger_id=w["id"], base_revision=w["revision"],
+                              schedule={"kind": "every", "minutes": 10},
+                              check={"read": "gmail_label", "args": {"labels": ["INBOX"], "hours": 24}},
+                              task_id=self.session("studio"))
+        self.assertEqual(made, [])
+        self.assertEqual(dict(hub.trigger_row(w["id"])), dict(w))
+
+    def test_save_trigger_writes_nothing_on_the_watch_in_any_of_its_forms(self):
+        """W1 2.3: no form of save_trigger writes the watch, for its holder or the manager: a schedule of more than
+        once a day, a new task, another agent, a ready text that sends. The bug: a branch without the check, so a
+        session that a stranger's mail steered makes her daily work hourly, gives it to another agent, or makes it
+        a rule that sends with the agent's own account."""
+        r = self.work()
+        w = self.watches(r["id"])[0]
+        refused = f"Rule {w['id']} is the watch of R-{r['id']}"
+        task = dict(json.loads(w["task"]), details="Every hour, all of the mail.")
+        for who, session in (("studio", {"task_id": self.session("studio")}), ("manager", {})):
+            for fields in ({"schedule": {"kind": "every", "minutes": 60}}, {"task": task}, {"agent": "vps"},
+                           {"send": {"to": "owner", "text": "Good morning."}}):
+                with self.subTest(who=who, fields=sorted(fields)):
+                    self.refused_call(who, "save_trigger", refused, trigger_id=w["id"], base_revision=w["revision"],
+                                      **fields, **session)
+        self.assertEqual(dict(hub.trigger_row(w["id"])), dict(w))
+
+    def test_change_trigger_neither_pauses_nor_deletes_the_watch(self):
+        """W1 2.3: its duty changes only by change_duty, so the duty and its watch never disagree. The bug:
+        change_trigger without the check, which wakeups.may_control lets through for the holder (its own rule) and
+        the manager, so a delete leaves the person's work active with no watch, and nobody tells her."""
+        r = self.work()
+        w = self.watches(r["id"])[0]
+        for who, session in (("studio", {"task_id": self.session("studio")}), ("manager", {})):
+            for action in ("pause", "delete"):
+                with self.subTest(who=who, action=action):
+                    self.refused_call(who, "change_trigger", f"Rule {w['id']} is the watch of R-{r['id']}",
+                                      trigger_id=w["id"], base_revision=w["revision"], action=action, **session)
+        self.assertEqual(dict(hub.trigger_row(w["id"])), dict(w))
+
+    def test_attach_watch_adds_no_rule_to_the_duty_and_takes_none_from_it(self):
+        """W1 2.3: the holder's own rule attached to a duty with a person would start the duty's case runs with the
+        agent's whole access, and its watch attached to another duty would wake that one. The bug: attach_watch
+        without the check, which lets the first through, because the duty is the holder's and the rule its own."""
+        r = self.work()
+        w = self.watches(r["id"])[0]
+        own, mine = self.own_rule(agent="studio"), self.session("studio")
+        self.refused_call("studio", "attach_watch", "no tool attaches or detaches a rule of it",
+                          responsibility=f"R-{r['id']}", trigger=own["id"], task_id=mine)
+        self.refused_call("studio", "attach_watch", "no tool attaches or detaches a rule of it",
+                          responsibility=f"R-{r['id']}", trigger=w["id"], detach=True, task_id=mine)
+        other = self.duty(agent="studio")
+        self.refused_call("studio", "attach_watch", f"Rule {w['id']} is the watch of R-{r['id']}",
+                          responsibility=f"R-{other['id']}", trigger=w["id"], task_id=mine)
+        self.assertEqual((hub.trigger_row(own["id"])["responsibility"], hub.trigger_row(w["id"])["responsibility"]),
+                         (None, r["id"]))
+
+    def test_set_duty_neither_changes_nor_moves_a_duty_with_a_person(self):
+        """W1 2.3: the manager writes every other duty, and a holder its own, but nobody writes this one: what runs is
+        what she pressed. The bug: set_duty without the check, so the manager gives her work to another agent, or a
+        session rewrites its words, and the card that she read no longer says what runs."""
+        r = self.work()
+        for who, session, fields in (("manager", {}, {"agent": "vps"}),
+                                     ("manager", {}, {"text": "Answer every email of the company."}),
+                                     ("studio", {"task_id": self.session("studio")}, {"text": "Answer every email."})):
+            with self.subTest(who=who, fields=sorted(fields)):
+                self.refused_call(who, "set_duty", "no tool changes it or moves it", responsibility=f"R-{r['id']}",
+                                  **fields, **session)
+        self.assertIn("nobody changes it", self.refused(r["id"], text="Other words."))     # duty_save's own check
+        self.assertEqual(dict(hub.duty_row(r["id"])), dict(r))
+
+    def test_change_duty_on_a_duty_with_a_person_follows_its_own_rules(self):
+        """W1 2.3: its holder's sessions do nothing to it, the manager pauses and retires it and resumes only its own
+        pause, and nobody reopens it, the owner neither. The bugs: the holder pauses her work from a session that a
+        stranger's mail steered, the manager undoes the owner's pause, or a reopen runs again what she stopped."""
+        r = self.work()
+        duty = f"R-{r['id']}"
+        self.refused_call("studio", "change_duty", "your sessions do not change it", responsibility=duty,
+                          action="pause", task_id=self.session("studio"))
+        code, data = self.state(r["id"], r["revision"], "pause")
+        self.assertEqual(code, 200, data)
+        self.refused_call("manager", "change_duty", "The owner paused it, so only the owner resumes it",
+                          responsibility=duty, action="resume")
+        self.assertEqual(self.state(r["id"], hub.duty_row(r["id"])["revision"], "resume")[0], 200)
+        for action in ("pause", "resume", "retire"):            # the manager's own pause it resumes
+            self.ok("manager", "change_duty", request_id=str(uuid.uuid4()), responsibility=duty, action=action)
+        self.refused_call("manager", "change_duty", "nobody reopens it", responsibility=duty, action="reopen")
+        code, data = self.state(r["id"], hub.duty_row(r["id"])["revision"], "reopen")
+        self.assertEqual(code, 409, data)
+        self.assertIn("nobody reopens it", json.dumps(data))
+        self.assertEqual((hub.duty_row(r["id"])["state"], self.watches(r["id"])[0]["state"]), ("retired", "deleted"))
+        self.assertEqual([(h["kind"], h["by"]) for h in hub.q("SELECT kind, by FROM duty_history WHERE "
+                                                              "responsibility=? ORDER BY id", (r["id"],))],
+                         [("created", "hub"), ("pause", "owner"), ("resume", "owner"), ("pause", "manager"),
+                          ("resume", "manager"), ("retire", "manager")])
+
+    def test_the_owners_trigger_state_on_the_watch_is_the_dutys_own(self):
+        """W1 2.3 (R1b S10): his Pause, Resume and Delete on the row "On a schedule" pause, resume and retire the
+        duty, and Check now has no check to run; Delete leaves no row, and where the hub paused the rule alone his
+        Resume resumes it. The bugs: the rule's own pause or delete, which leaves the duty active with a watch that
+        never runs, so the person thinks that her work goes on; or a 409 for his press on a rule whose state is
+        not its duty's, so a paused row stays on his list for ever (the readers' S1)."""
+        r = self.work()
+        w = self.watches(r["id"])[0]
+        code, data = self.act(w["id"], "pause")
+        self.assertEqual((code, hub.duty_row(r["id"])["state"], data["trigger"]["state"]), (200, "paused", "paused"),
+                         data)
+        self.assertEqual((data["trigger"]["person"], data["trigger"]["what"]), ("Ana López", ANA_WORK))
+        self.assertEqual(self.act(w["id"], "resume")[0], 200)
+        self.assertEqual(hub.duty_row(r["id"])["state"], "active")
+        self.assertEqual(self.act(w["id"], "check_now")[0], 409)
+        with hub.LOCK, hub.transaction():       # the hub pauses the rule alone, and the duty stays active
+            hub.pause_trigger(w["id"], "hub", "A hold of the hub's.", self.clock)
+        code, data = self.act(w["id"], "resume")
+        self.assertEqual((code, hub.duty_row(r["id"])["state"], data["trigger"]["state"]), (200, "active", "active"),
+                         data)
+        self.assertEqual(self.act(w["id"], "delete")[0], 200)
+        self.assertEqual((hub.duty_row(r["id"])["state"], hub.trigger_row(w["id"])["state"]), ("retired", "deleted"))
+        code, data = self.request("/ui/triggers?db=test-generation")
+        self.assertEqual((code, [t["id"] for t in data["triggers"]]), (200, []), data)     # no row stays
+        self.assertEqual([h["kind"] for h in hub.q("SELECT kind FROM duty_history WHERE responsibility=? ORDER BY id",
+                                                   (r["id"],))], ["created", "pause", "resume", "retire"])
+
+    def test_the_managers_hand_reads_neither_her_name_nor_her_words_and_does_what_change_duty_does(self):
+        """W1 2.1, 2.3 and UI-API 1.417: the fleet manager's `admin` runs the owner's routes and builds the owner's
+        pages with its hand (MANAGER_HAND), which is an agent's: the watch and the duty give neither `person` nor
+        `what`, Run now stays the owner's, and its resume of the owner's pause is refused. The bugs: the hand check
+        of w1_owner_fields goes, so the manager reads her name and her words, or the manager undoes his pause."""
+        r = self.work()
+        w = self.watches(r["id"])[0]
+        with hub.acting(hub.MANAGER_HAND):      # the pages responsibilities, responsibility, triggers and trigger
+            for view in (hub.owner_trigger_view(hub.trigger_row(w["id"]), self.clock),
+                         hub.duty_view(hub.duty_row(r["id"]))):
+                self.assertFalse({"person", "what"} & set(view))
+        self.assertEqual(hub.owner_trigger_view(hub.trigger_row(w["id"]), self.clock)["person"], "Ana López")
+
+        def manager(action):
+            t = hub.trigger_row(w["id"])
+            body = {"trigger": w["id"], "base_revision": t["revision"], "action": action}
+            return hub.command_run(f"triggers/{w['id']}/state", str(uuid.uuid4()), "fleet-manager-admin/1",
+                                   "test-generation", body, lambda b: hub.trigger_state_act(w["id"], b),
+                                   hand=hub.MANAGER_HAND)
+        self.assertEqual(manager("run_now")[0], 403)
+        self.assertEqual(self.act(w["id"], "pause")[0], 200)              # the owner's pause
+        code, answer = manager("resume")
+        self.assertEqual((code, hub.duty_row(r["id"])["state"]), (403, "paused"), answer)
+        self.assertIn("The owner paused it, so only the owner resumes it", json.dumps(answer))
+        self.assertEqual(self.act(w["id"], "resume")[0], 200)
+        code, answer = manager("pause")
+        self.assertEqual((code, hub.duty_row(r["id"])["state"]), (200, "paused"), answer)
+        self.assertFalse({"person", "what"} & set(answer["trigger"]))
+        self.assertEqual(manager("resume")[0], 200)                       # a pause of its own it resumes
+        self.assertEqual(hub.duty_row(r["id"])["state"], "active")
+
+    def test_until_its_run_has_a_branch_of_its_own_the_watch_runs_no_duty_path(self):
+        """W1 4 (the readers' S4): before piece 3 gives such a run its own branch, neither its time nor the owner's
+        Run now takes the plain duty path, which opens a case and a task with the holder's whole access and the
+        words of its mechanism. The bug: a watch whose duty piece 2 wrote runs at 08:00 as any duty's does. Each
+        such run is one that did not start, with its reason on his row, and the rule stays active (a hold). And his
+        Run now of a stray watch runs nothing, as the tick does: the bug is run_trigger, which sends a rule's text
+        before any other check, so a watch that got a text would send it to people."""
+        r = self.work()
+        w = self.watches(r["id"])[0]
+        run = self.fire(w["id"])
+        self.assertEqual((run["state"], run["reason"], run["task"]), ("not_started", hub.W1_NOT_YET, None))
+        code, data = self.act(w["id"], "run_now")
+        self.assertEqual((code, data["run"]["state"], data["run"]["reason"]), (200, "not_started", hub.W1_NOT_YET),
+                         data)
+        self.assertEqual([hub.q1(f"SELECT COUNT(*) n FROM {table}")["n"] for table in ("tasks", "duty_cases")], [0, 0])
+        t = hub.trigger_row(w["id"])
+        self.assertEqual(t["state"], "active")
+        self.assertGreater(t["next_due"], run["due"])
+        runs = hub.q1("SELECT COUNT(*) n FROM trigger_runs")["n"]
+        sends = dict(json.loads(t["task"]), send={"to": "owner", "text": "Good morning."})
+        for column, stray, back in (("task", json.dumps(sends), t["task"]), ("check_spec", json.dumps(CHECK), None)):
+            with self.subTest(column=column):
+                hub.q(f"UPDATE triggers SET {column}=? WHERE id=?", (stray, w["id"]))
+                code, data = self.act(w["id"], "run_now")
+                self.assertEqual(code, 409, data)
+                self.assertIn(hub.W1_STRAY, json.dumps(data))
+                hub.q(f"UPDATE triggers SET {column}=? WHERE id=?", (back, w["id"]))
+        self.assertEqual(hub.q1("SELECT COUNT(*) n FROM trigger_runs")["n"], runs)
+
+    def test_open_case_opens_no_case_of_such_a_duty(self):
+        """W1 0.3 and 2.3 (the readers' S3): such a duty has no case. The bug: open_case takes it, so the holder's
+        session, which a stranger's mail can steer, or the manager opens a case of her work or joins another duty's
+        case to it, and create_task case_id then gives that case work with the holder's whole access."""
+        r = self.work()
+        other, mine = self.duty(agent="studio"), self.session("studio")
+        self.ok("studio", "open_case", request_id=str(uuid.uuid4()), responsibility=f"R-{other['id']}",
+                key="ticket/7", title="A client asks for an invoice", task_id=mine)
+        for who, session in (("studio", {"task_id": mine}), ("manager", {})):
+            with self.subTest(who=who):
+                self.refused_call(who, "open_case", f"R-{r['id']} has no case", responsibility=f"R-{r['id']}",
+                                  key="ticket/7", title="A client asks for an invoice", **session)
+        self.assertEqual([hub.q1(f"SELECT COUNT(*) n FROM {table} WHERE responsibility=?", (r["id"],))["n"]
+                          for table in ("duty_cases", "duty_joins")], [0, 0])
+
+    def test_a_watch_of_a_duty_with_a_person_that_has_a_check_starts_nothing(self):
+        """W1 2.3, the defence in depth (R1c S5): only the hub's W1 write makes such a watch, daily and with no check,
+        and a row that has a check anyway, or another schedule, runs nothing at the tick: no check goes to a helper,
+        and no task and no case start; its time moves on. The bug: the tick sends the check, whose lines then wake
+        the holder for the duty with its whole access, or the rule runs every ten minutes."""
+        r = self.work()
+        w = self.watches(r["id"])[0]
+        hub.q("UPDATE triggers SET check_spec=? WHERE id=?", (json.dumps(CHECK), w["id"]))
+        woken = self.woken()
+        for schedule, check in ((None, json.dumps(CHECK)), ({"kind": "every", "minutes": 10}, None)):
+            if schedule:
+                hub.q("UPDATE triggers SET schedule=?, check_spec=?, next_due=? WHERE id=?",
+                      (json.dumps(schedule), check, self.clock + 60, w["id"]))
+            self.clock = hub.trigger_row(w["id"])["next_due"] + 1
+            with hub.LOCK:
+                hub.trigger_sweep(self.clock)
+            self.assertEqual([hub.q1(f"SELECT COUNT(*) n FROM {table}")["n"]
+                              for table in ("trigger_runs", "tasks", "duty_cases")], [0, 0, 0])
+            self.assertEqual(self.woken(), woken)
+            self.assertGreater(hub.trigger_row(w["id"])["next_due"], self.clock)
+        said = hub.q1("SELECT COUNT(*) n FROM log WHERE what=?", (f"trigger {w['id']}: {hub.W1_STRAY}",))["n"]
+        self.assertEqual(said, 2)           # the log says it at each time
+        # and a run of such a check that was already out wakes nobody
+        self.assertEqual(hub.lines_wake(hub.trigger_row(w["id"]), {"check_now": 0}, ["ticket/7 new"], self.clock),
+                         ("not_started", hub.W1_STRAY, None, None))
+
+    def test_25_duties_with_a_person_leave_the_holders_20_rules_and_12_duties_free(self):
+        """W1 2.1 (R1b S7): their watches count in none of the three rule counters, and the duties not in DUTY_MAX.
+        Each watch is the holder's own rule (created_by), so a counter that forgets them refuses the holder's first
+        rule of its own, or its first rule that sends, and a DUTY_MAX that counts them refuses the manager's next
+        duty for it: the bugs."""
+        people = [self.person(f"Person {n}") for n in range(9)]
+        for n in range(25):
+            self.work(person=people[n // 3])
+        self.assertEqual(len(hub.w1_watch_ids()), 25)
+        task = {"title": "Look at the shop", "details": "Look.", "needs": "none", "goal_id": None,
+                "done_when": "It is looked at."}
+        mine, every = self.session("studio"), {"kind": "every", "minutes": 10}
+        self.ok("studio", "save_trigger", request_id=str(uuid.uuid4()), schedule=every, task=task, task_id=mine)
+        self.assertEqual(hub.own_rules("studio"), 1)        # the count of t_save_send_rule: its own rule alone
+        for n in range(19):
+            self.own_rule(agent="studio", title=f"Look at shop {n}")
+        self.refused_call("studio", "save_trigger", f"the limit is {hub.wakeups.RULES_MAX}", schedule=every,
+                          task=task, task_id=mine)          # its own 20 are full, and only its own fill them
+        self.assertEqual(self.duty(agent="studio")["agent"], "studio")
+
+    def test_the_fourth_for_one_person_is_refused_also_with_two_presses_at_once(self):
+        """W1 2.1, 2.2: at most 3 for one person with one agent, counted again inside the press's block, so a press
+        that came between another one's checks and its block finds the new count. The bug: the count only in the
+        checks before the block, so two presses at once both write, and she has four."""
+        for _ in range(2):
+            self.work()
+        with hub.LOCK:          # the first press's checks pass at two...
+            body, want = hub.w1_duty_target("studio", self.ana, ANA_WORK, WEEKDAYS, self.clock)
+        self.work()             # ...then a second press writes the third, before the first one's block
+        with self.assertRaises(hub.Refusal) as caught:
+            with hub.LOCK, hub.transaction():
+                hub.w1_duty_rows(body, want, self.clock)
+        self.assertIn("Studio already has 3 duties for this person", str(caught.exception))
+        with self.assertRaises(hub.Refusal):
+            self.work()
+        count = "SELECT COUNT(*) n FROM responsibilities WHERE person=? AND state!='retired'"
+        self.assertEqual(hub.q1(count, (self.ana,))["n"], 3)
+        self.work(person=self.person("Luis Ortega"))        # another person with the same agent
+        self.work(agent="vps")                              # and she with another agent
+        with patch.object(hub, "W1_AGENT_MAX", 4), self.assertRaises(hub.Refusal) as caught:
+            self.work(person=self.person("Bea Ruiz"))       # and the agent's own limit
+        self.assertIn("Studio already has 4 duties for people", str(caught.exception))
 
 
 if __name__ == "__main__":

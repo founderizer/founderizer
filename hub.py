@@ -10779,7 +10779,10 @@ def migrate():
         # support plan F1: the optional tools of the sessions of a duty's cases, for a Shell-off holder (JSON list);
         # F4: the owner's file of the lists of its typed values, and the duties that its sessions report to (JSON)
         "responsibilities": {"tools": "TEXT", "servers": "TEXT", "lists": "TEXT", "report_to": "TEXT",
-                             "outside_reads": "INTEGER"},       # F15: duty_save, which says what it counts
+                             "outside_reads": "INTEGER",        # F15: duty_save, which says what it counts
+                             # W1 (designs/w1-own-work.md 2.1): the person of a duty that only the hub writes, from
+                             # that person's press, and the work in their words; NULL for every other duty (w1_duty)
+                             "person": "INTEGER", "what": "TEXT"},
         # the owner's message at which an order of rule A changed a profile (profile_order_words)
         "profile_orders": {"message": "TEXT"},
         # the hand of the owner command that made a hold, only for the fleet manager's own `admin` (MANAGER_HAND):
@@ -11985,8 +11988,9 @@ def team_start_text(agent, task_id=None):
         return ""
     owner = owner_start_text()
     rev, duties, apart = kit_revision(), {}, apart_task_person(task_id) is not None
-    for r in read_rows("SELECT agent, text FROM responsibilities WHERE state!='retired' ORDER BY id") \
-            if not apart else ():
+    # W1 2.3: a duty with a person is in no start text
+    for r in read_rows("SELECT agent, text FROM responsibilities WHERE state!='retired' AND person IS NULL "
+                       "ORDER BY id") if not apart else ():
         duties.setdefault(r["agent"], []).append(duty_name(r["text"]))
     requester, mine = task_giver(agent), \
         [n for n in agents() if task_giver(n) == agent] if role_of(agent) in ("lead", "manager") else []
@@ -12542,8 +12546,9 @@ def rules_parts(agent):
               "conversations": role == "manager" or people,
               "logins": bool(granted_logins(agent) or a.get("vault_create") is True or a.get("vault") == "broker"),
               "github": bool(a.get("repos")), "servers": bool(a.get("servers")),
+              # W1 2.3: a duty with a person is none that the agent's sessions work
               "duty": role == "manager" or bool(read_row("SELECT 1 FROM responsibilities WHERE agent=? AND "
-                                                         "state!='retired' LIMIT 1", (agent,))),
+                                                         "state!='retired' AND person IS NULL LIMIT 1", (agent,))),
               "shell-off": shell_off(agent), "wishes": people or gives}
     return [part for part in RULES_PARTS if wanted[part]]
 
@@ -17551,8 +17556,8 @@ def lead_overview(agent, parent):
         # whether that is in order. A lead writes the duties of its own team (owner, 20 October 2026), so these are
         # not read-only to it any more -- see_responsibilities gives one in full and set_duty writes it. The manager
         # stays the authority over every duty of the fleet, this team's included.
-        duties = q("SELECT id, text, marker_kind FROM responsibilities WHERE agent=? AND state='active' ORDER BY id",
-                   (name,))
+        duties = q("SELECT id, text, marker_kind FROM responsibilities WHERE agent=? AND state='active' AND "
+                   "person IS NULL ORDER BY id", (name,))      # W1 2.3: a duty with a person is no line of it
         out.append(f"  {name}: {a.get('role')}" + (f" ({a['title']})" if a.get("title") else "") +
                    f", can: {', '.join(a.get('can', [])) or '-'}" +
                    (f"; expertise: {', '.join(a['expertise'])}" if a.get("expertise") else "") +
@@ -18123,10 +18128,11 @@ def rule_title_news():
     (a person's reminder too) starts no task, and a rule of an agent in setup changes for nobody yet
     (wakeups.plan_save): it is news once its agent is active."""
     out, org = {}, None
+    hubs = w1_watch_ids()       # W1 2.3: the hub keeps the title of the watch of a duty with a person
     for t in q("SELECT * FROM triggers WHERE state IN ('active','paused') ORDER BY id"):
         owner = t["agent"].split(":", 1)[0]
         if (t["created_by"] or "owner") == "owner" or not t["task"] or send_rule(t) is not None or \
-                owner not in agents() or not agent_active(owner):
+                owner not in agents() or not agent_active(owner) or t["id"] in hubs:
             continue
         task = json.loads(t["task"])
         title = task.get("title") or ""
@@ -19444,8 +19450,8 @@ def looks_after(agent, rev, duties=None):
     already forces to be written are the sentence, and a duty given today is in it today. It ends without a stop, so
     a caller sets it in its own line the way that line reads."""
     if duties is None:
-        duties = [duty_name(r["text"]) for r in q("SELECT text FROM responsibilities WHERE agent=? AND "
-                                                  "state!='retired' ORDER BY id", (agent,))]
+        duties = [duty_name(r["text"]) for r in q("SELECT text FROM responsibilities WHERE agent=? AND "      # W1 2.3
+                                                  "state!='retired' AND person IS NULL ORDER BY id", (agent,))]
     return looks_after_text(agent, rev, duties)
 
 
@@ -19565,7 +19571,7 @@ def capacity_view(names=None, expertise=None, needs=None, login=None):
                     "duties": [{"id": d["id"], "title": duty_name(d["text"]), "state": d["state"],
                                 "marker": d["marker_kind"]}
                                for d in q("SELECT id, text, state, marker_kind FROM responsibilities WHERE agent=? "
-                                          "AND state!='retired' ORDER BY id", (name,))],
+                                          "AND state!='retired' AND person IS NULL ORDER BY id", (name,))],
                     "google": dict({s: (a.get("google") or {}).get(s, {}).get("level")
                                     for s in ("gmail", "drive") if (a.get("google") or {}).get(s)},
                                    **({"drive": " ".join(filter(None, [(a.get("google") or {}).get("drive", {})
@@ -19851,6 +19857,11 @@ def t_see_triggers(agent, a):
             rule = dict(rule, last_run=None, paused_reason=None)
         if reminder_rule(t) and contact_session(agent):     # WAKEUPS-INTERFACE.md 8: another person's words
             raise ToolError(f"There is no trigger {a['trigger_id']} that you may see.")
+        duty = w1_watch_duty(t)
+        if duty is not None:        # W1 2.3: the one line of its duty, and none in a session that a person drives
+            if w1_hidden(agent):
+                raise ToolError(f"There is no trigger {a['trigger_id']} that you may see.")
+            return w1_rule_line(t, duty)
         runs = [run_view(r, lines=True) for r in q("SELECT * FROM trigger_runs WHERE trigger_id=? ORDER BY id DESC "
                                                    "LIMIT 10", (t["id"],))] if label is None else []
         history = [dict(h, detail=json.loads(h["detail"])) for h in
@@ -19869,7 +19880,14 @@ def t_see_triggers(agent, a):
     if label is not None:       # b5-privacy.md, R3: their own rules, with no run and no pause reason
         rules = [(t, dict(rule, last_run=None, paused_reason=None)) for t, rule in rules
                  if rule_saved_label(t["id"]) == label]
-    shown = [wakeups.describe(rule, wake_when(t)) + (f"\n{SWITCH_RESUME}" if switch_paused_rule(t, label) else "")
+    # W1 2.3: the watch of a duty with a person is the one line of its duty, and a session that a person drives reads
+    # none of them
+    watches = w1_watch_ids()
+    w1 = {t["id"]: w1_watch_duty(t) for t, _ in rules if t["id"] in watches}
+    if w1 and w1_hidden(agent):
+        rules = [(t, rule) for t, rule in rules if t["id"] not in w1]
+    shown = [(w1_rule_line(t, w1[t["id"]]) if t["id"] in w1 else wakeups.describe(rule, wake_when(t)))
+             + (f"\n{SWITCH_RESUME}" if switch_paused_rule(t, label) else "")
              for t, rule in rules if wakeups.may_read(org, agent, rule)]
     return "\n\n".join(shown) or "No wake-up rules that you may see. Create one with save_trigger."
 
@@ -19890,6 +19908,12 @@ VALUE_OFF = ("Checks print lines in this fleet: leave out condition, and have th
 
 @wake_refused
 def t_save_trigger(agent, a):
+    # W1 2.3: before every branch, the read's and the send's too, so that no form of the call gives such a watch a
+    # check, a task, a schedule or another agent (read_save and t_save_send_rule check it again for their callers)
+    refused = w1_rule_refusal(wakeups.trigger_ref(a["trigger_id"]), agent) if a.get("trigger_id") is not None \
+        else None
+    if refused:
+        raise ToolError(refused)
     if isinstance(a.get("check"), dict) and "read" in a["check"]:
         return read_save(agent, a)      # outside LOCK (call_tool): the save makes the read before it writes
     command, replay = stored_command(agent, "save_trigger", a)
@@ -19901,8 +19925,9 @@ def t_save_trigger(agent, a):
     t = trigger_row(wakeups.trigger_ref(a["trigger_id"])) if a.get("trigger_id") is not None else None
     rule = trigger_view(t, t0) if t and t["state"] != "deleted" else None
     rules = [dict(r) for r in q("SELECT id, agent, created_by, state FROM triggers WHERE state<>'deleted'")]
-    reminders = reminder_ids()          # WAKEUPS-INTERFACE.md 8: a person's reminders count apart
-    rules = [r for r in rules if r["id"] not in reminders]
+    # WAKEUPS-INTERFACE.md 8: a person's reminders count apart, and W1 2.1: so do the watches of duties with a person
+    apart = reminder_ids() | w1_watch_ids()
+    rules = [r for r in rules if r["id"] not in apart]
     plan = wakeups.plan_save(org, agent, a, rule, rules)
     if "check" not in a and read_spec(t) and "schedule" in plan["fields"]:      # a new schedule of a read rule
         read_schedule(trigger_schedule(plan["fields"]["schedule"]), read_spec(t))
@@ -19959,6 +19984,9 @@ def save_provenance(agent):
 
 @wake_refused
 def t_change_trigger(agent, a):
+    refused = w1_rule_refusal(wakeups.trigger_ref(a.get("trigger_id")), agent)      # W1 2.3: change_duty, its duty
+    if refused:
+        raise ToolError(refused)
     command, replay = stored_command(agent, "change_trigger", a)
     if replay:
         return replay
@@ -40866,9 +40894,11 @@ def send_schedule(value, reminder=False):
 
 
 def own_rules(agent):
-    """The active and paused rules that this agent saved itself, but its people's reminders: plan C12's limit."""
-    return sum(1 for r in q("SELECT created_by, state, task FROM triggers WHERE state IN ('active','paused') AND "
-                            "created_by=?", (agent,)) if not reminder_rule(r))
+    """The active and paused rules that this agent saved itself, but its people's reminders and the watches of its
+    duties with a person (W1 2.1): plan C12's limit."""
+    apart = w1_watch_ids()
+    return sum(1 for r in q("SELECT id, created_by, state, task FROM triggers WHERE state IN ('active','paused') AND "
+                            "created_by=?", (agent,)) if not reminder_rule(r) and r["id"] not in apart)
 
 
 def sends_already(a):
@@ -40885,6 +40915,10 @@ def t_save_send_rule(agent, a, command):
     """save_trigger with send (WAKEUPS-INTERFACE.md 8): a rule of the agent's own whose times send a ready text with
     its own bot or account, so only the agent itself sets it. A new one, or a change of one that sends (trigger_id,
     base_revision, and the fields that change: send, schedule, or both). It has no task and no check."""
+    refused = w1_rule_refusal(wakeups.trigger_ref(a["trigger_id"]), agent) if a.get("trigger_id") is not None \
+        else None
+    if refused:         # W1 2.3: the watch of a duty with a person never becomes a rule that sends
+        raise ToolError(refused)
     if conversation_session(agent, a):
         # As post_to_chat (CONVERSATION_NOT_WORK): a person's words choose no group and no text for the owner, and a
         # rule outlives the conversation. Work for a group goes to open_work, whose task has both.
@@ -49099,6 +49133,18 @@ DUTY_LOOK_BACK = 10             # duties or cases named when an agent looks back
 DUTY_OPEN_SHOWN = 5             # open cases of a duty that the list of duties names, one line each, newest first
 DUTY_HISTORY_SHOWN = 30         # history rows of one duty: how it was managed, newest kept, oldest of those first
 DUTY_NAME_MAX = 80              # how much of the duty's own words stands for it where a short name is needed
+# W1 (~/dev/founderizer-plans/smb-x100-audit-2026-11-25/designs/w1-own-work.md): work that an agent does by itself for
+# one person. It is a duty with a person (its columns person and what), which no tool writes: only the hub writes one,
+# from that person's press in the app (w1_duty_target, then w1_duty_rows in the press's block). It has one clock watch,
+# daily, with no check, which is the holder's own rule. Its limits are its own: it counts neither in DUTY_MAX nor in
+# any agent's wakeups.RULES_MAX (w1_watch_ids).
+W1_TEXT = "Work that this agent does by itself for one person."     # its `text`: no name and no word of the person
+W1_TITLE = "Work for one person"        # the title of its watch's task
+W1_PERSON_MAX = 3                       # not retired, for one person with one agent
+W1_AGENT_MAX = 50                       # not retired, for one agent
+W1_WHAT = (3, 120)                      # the characters of `what`, one line
+W1_STRAY = "This rule had a check, a time, a text or an agent that the hub never gives it, so it ran nothing."
+W1_NOT_YET = "This release does not run work for one person yet."     # a run's reason until piece 3 (run_wake)
 
 
 NOTES_MAX = 2000                # how much an agent may write about how it works
@@ -49426,6 +49472,80 @@ def duty_ref(value):
     return r
 
 
+def w1_duty(r):
+    """True for a duty with a person (W1): r is a row with every column of responsibilities, or None."""
+    return bool(r) and r["person"] is not None
+
+
+def w1_watch_duty(t):
+    """The duty of rule t when t is the watch of a duty with a person, else None. t is a row of triggers, or None. A
+    read that commits nothing, so it is safe inside a transaction and outside LOCK."""
+    if not t or not t["responsibility"]:
+        return None
+    r = read_row("SELECT * FROM responsibilities WHERE id=?", (t["responsibility"],))
+    return r if w1_duty(r) else None
+
+
+def w1_watch_ids():
+    """The ids of the watches of every duty with a person. No rule counter counts them (W1 2.1): not an agent's own 20
+    (t_save_trigger, read_save) and not its rules that send (own_rules), as reminder_ids takes out a person's
+    reminders. A read that commits nothing."""
+    return {r["id"] for r in read_rows("SELECT t.id FROM triggers t JOIN responsibilities r ON r.id=t.responsibility "
+                                       "WHERE r.person IS NOT NULL")}
+
+
+def w1_line(r):
+    """The one line that an agent reads of a duty with a person, wherever another duty shows its words, its watches or
+    its history (W1 2.3), for example "R-31 [active], Iris's work for one person, started by their press: mon, tue at
+    08:00 Europe/Madrid." It holds the hub's own words only: no name, no id and no word of the person, and not `what`.
+
+    The seam to B5's label (W1 2.3; the choice of the area "Needs-you and the manager", 28 November 2026): `what` and
+    the person's name reach only the person's own sessions and runs, the person's app and the owner. Until the hub can
+    tell which person a session belongs to, no agent session and no agent read gives either, and a session that a
+    person drives reads no duty with a person at all (w1_hidden). When B5's label lands, this is the one place that
+    opens them: a later step gives it the session's person, and it adds the name and `what` for that person's own.
+    The holder's other sessions read this line too: 2.3 gives them the typed line, and section 5's "Nothing" is read as
+    nothing more than it (the builder's choice, which the area session keeps)."""
+    w = read_row("SELECT schedule FROM triggers WHERE responsibility=? ORDER BY id LIMIT 1", (r["id"],))
+    when = wakeups.schedule_text(json.loads(w["schedule"])) if w else "no time"
+    return (f"{rref(r['id'])} [{r['state']}], {agent_name(r['agent'])}'s work for one person, started by their "
+            f"press: {when}. The hub runs it, and no session opens a case of it.")
+
+
+def w1_rule_line(t, r):
+    """The watch t of duty r, a duty with a person, as an agent reads it (see_triggers): its duty's line (w1_line)."""
+    return (f"Trigger {t['id']} (revision {t['revision']}) [{t['state']}] is the watch of {w1_line(r)} No tool "
+            f"changes this rule.")
+
+
+def w1_rule_refusal(trigger_id, agent):
+    """Why no tool of `agent` writes rule `trigger_id`, when it is the watch of a duty with a person (W1 2.3), or None:
+    the rule's schedule, task, check, agent and state are the hub's, and its duty changes only by change_duty. A
+    session that a person drives is told that there is no such rule (w1_hidden). A read that commits nothing, so it
+    may run outside LOCK: save_trigger with a read runs there (call_tool)."""
+    r = w1_watch_duty(read_row("SELECT * FROM triggers WHERE id=?", (trigger_id,)))
+    if r is None:
+        return None
+    if w1_hidden(agent):
+        return f"There is no trigger {trigger_id} that you may see."
+    name = agent_name(r["agent"])
+    return (f"Rule {trigger_id} is the watch of {rref(r['id'])}, work that {name} does by itself for one person, "
+            f"from their press. No tool changes the rule: the manager and a lead above {name} pause or retire "
+            f"{rref(r['id'])} with change_duty, and the person stops it in their app.")
+
+
+def w1_hidden(agent):
+    """True for a session that reads no duty with a person at all: one that a person drives (contact_session). W1 2.3
+    lets such a session read only its own person's, and until B5's label no session says whose it is (w1_line)."""
+    return contact_session(agent)
+
+
+def w1_unseen(agent, r):
+    """The refusal of a tool on duty r, a duty with a person, in a session that a person drives: there is no such duty,
+    as see_responsibilities reads it there (W1 2.3). None in every other session, whose refusal names it."""
+    return f"There is no responsibility {rref(r['id'])}." if w1_hidden(agent) else None
+
+
 def case_ref(value):
     m = CASE_REF.match(str(value or ""))
     if not m:
@@ -49642,8 +49762,10 @@ def duty_target(body, old=None):
     route, why = wakeups.wake_route(wake_org(), agent)
     if not route:
         raise Refusal(400, f"a case of this duty could not be started on {agent}: {why}")
-    if old is None and q1("SELECT COUNT(*) n FROM responsibilities WHERE agent=? AND state!='retired'",
-                          (agent,))["n"] >= DUTY_MAX:
+    # W1 2.1: a duty with a person counts apart (w1_limits), and does not count here
+    if old is None and body.get("person") is None and q1(
+            "SELECT COUNT(*) n FROM responsibilities WHERE agent=? AND state!='retired' AND person IS NULL",
+            (agent,))["n"] >= DUTY_MAX:
         raise Refusal(409, f"{agent} already has {DUTY_MAX} duties; retire one first")
 
 
@@ -49717,7 +49839,9 @@ def duty_watch_rows(r, want, by, t0):
                 trigger_edit_rows(row["id"], row["revision"], fields, by, t0, created_by=row["created_by"])
             kept.append(row["id"])
             continue
-        made = trigger_create_rows(payload, by, t0, created_by=manager_name())
+        # W1 2.1: the watch of a duty with a person is its holder's own rule, so still_valid passes by the holder's
+        # own rank, and no rule of the manager's counts it (w1_watch_ids)
+        made = trigger_create_rows(payload, by, t0, created_by=r["agent"] if w1_duty(r) else manager_name())
         DB.execute("UPDATE triggers SET responsibility=?, watch=? WHERE id=?", (r["id"], w["kind"], made))
         kept.append(made)
     for row in duty_watches_read(r["id"], managed=True):  # an attached rule of the agent is not in this list
@@ -49755,6 +49879,8 @@ def duty_save(body, by, t0, duty_id=None, command=None):
             raise Refusal(404, "no such responsibility")
         if old["state"] == "retired":
             raise Refusal(409, f"{rref(duty_id)} is retired; reopen it first")
+        if w1_duty(old):            # W1 2.3: nobody changes or moves a duty with a person (t_set_duty says so first)
+            raise Refusal(409, f"{rref(duty_id)} is work for one person, from their press: nobody changes it")
         body = dict(duty_stored(old), **body)
     want = body.pop("watch", None)
     duty_target(body, old)
@@ -49768,83 +49894,161 @@ def duty_save(body, by, t0, duty_id=None, command=None):
     written_in, reads = save_provenance(by)
     reads = written_in and reads or 0
     with transaction():
-        if old is None:
-            new_id = DB.execute(
-                "INSERT INTO responsibilities(agent,text,"
-                "state,revision,created,updated,created_by,request_id,tools,servers,lists,report_to,outside_reads) "
-                "VALUES(?,?,'active',1,?,?,?,?,?,?,?,?,?)",
-                (body["agent"], body["text"], t0, t0, by,
-                 body.get("request_id") or "",
-                 None if body.get("tools") is None else json.dumps(body["tools"]),
-                 None if body.get("servers") is None else json.dumps(body["servers"]), body.get("lists"),
-                 None if body.get("report_to") is None else json.dumps(body["report_to"]), reads)).lastrowid
-            DB.execute("INSERT INTO duty_history(responsibility,ts,by,kind,detail) VALUES(?,?,?,'created',?)",
-                       (new_id, t0, by, duty_name(body["text"])))
-        else:
-            new_id, before = old["id"], duty_stored(old)
-            changed = [k for k in ("agent", "text", "tools", "servers", "lists", "report_to")
-                       if body.get(k) != before[k]]
-            # the count follows the words: a save of the watches alone vouches for no words (a NULL stays NULL)
-            DB.execute("UPDATE responsibilities SET agent=?, text=?, tools=?, servers=?, lists=?, report_to=?, "
-                       "revision=revision+1, updated=?, outside_reads=CASE WHEN ? THEN "
-                       "MAX(COALESCE(outside_reads,0),?) ELSE outside_reads END WHERE id=?",
-                       (body["agent"], body["text"], None if body.get("tools") is None else json.dumps(body["tools"]),
-                        None if body.get("servers") is None else json.dumps(body["servers"]), body.get("lists"),
-                        None if body.get("report_to") is None else json.dumps(body["report_to"]), t0,
-                        int("text" in changed), reads, new_id))
-            DB.execute("INSERT INTO duty_history(responsibility,ts,by,kind,detail) VALUES(?,?,?,'edited',?)",
-                       (new_id, t0, by, ", ".join(changed) or "no field"))
-        keep_command(command, {"responsibility": new_id, "revision": (old["revision"] + 1) if old else 1,
-                               "text": f"{rref(new_id)} saved."}, t0)
-        r = read_row("SELECT * FROM responsibilities WHERE id=?", (new_id,))
-        duty_watch_rows(r, want, by, t0)
-        # The message names the watches this transaction has just written. A new duty and a moved one tell their
-        # holder, which reads it in its next task session (waiting_say_rows): a move used to tell nobody, so the
-        # agent that now answers for the duty learned of it from its first case. The manager is told of each new
-        # duty, and of each change that it did not make itself -- a lead's (RESPONSIBILITIES.md, item 8).
-        moved = old is not None and old["agent"] != r["agent"]
-        # A duty that its holder wrote for itself is the manager's to read, not to act on at once (plan C17).
-        told = [(manager_name(), "say", None, new_duty_text(r, by, old), QUIET_SAY if by == r["agent"] else None)] \
-            if old is None or by != manager_name() else []
-        if old is None or moved:
-            # One notice of a duty waits at a time, filed under a task or not: an older one that nobody read says
-            # what is no longer so -- also when the manager is the new holder, which gets none of its own.
-            DB.execute("UPDATE events SET read_at=? WHERE kind='say' AND read_at IS NULL AND "
-                       "json_extract(extra, '$.duty')=?", (t0, r["id"]))
-        else:
-            # New words for the same holder: the notice that still waits for its read says them.
-            for e in read_rows("SELECT id, extra FROM events WHERE kind='say' AND read_at IS NULL AND "
-                               "json_extract(extra, '$.duty')=?", (r["id"],)):
-                x = json.loads(e["extra"])
-                DB.execute("UPDATE events SET text=? WHERE id=?",
-                           (new_duty_text(r, x.get("by") or manager_name(),
-                                          {"agent": x["from"]} if x.get("from") else None) + DUTY_NOTICE_HOLDER,
-                            e["id"]))
-        if (old is None or moved) and r["agent"] not in (manager_name(), by):      # it wrote it: it knows
-            told.append((r["agent"], "say", None, new_duty_text(r, by, old) + DUTY_NOTICE_HOLDER,
-                         {"duty": r["id"], "by": by, "from": old["agent"] if moved else None}))
-        event_rows(told, t0)
-        if moved:
-            # A rule that the agent it left attached watched with that agent's own tools, and it woke that agent for
-            # a duty that is no longer its own: every case it opened was refused. It stops being a watch of the
-            # duty and stops, with the reason on it; the new holder builds its own.
-            for w in read_rows("SELECT id, state FROM triggers WHERE responsibility=? AND watch=? AND agent=?",
-                               (r["id"], DUTY_OWN, old["agent"])):
-                if w["state"] == "active":
-                    pause_trigger(w["id"], by, f"{rref(r['id'])} moved to {r['agent']}; this rule of "
-                                               f"{old['agent']} watched it.", t0)
-                DB.execute("UPDATE triggers SET responsibility=NULL, watch=NULL WHERE id=?", (w["id"],))
-            # Its open tasks of the duty go on, and what they were told to do for it -- open a case for each event
-            # -- no longer holds: open_case refuses an agent that does not hold the duty. So each is told, in its own
-            # session, what still is its to do and where an event of the duty goes now.
-            event_rows([(old["agent"], "say", x["id"],
-                         f"[hub] {rref(r['id'])} moved to {r['agent']}: it is no longer yours. Finish what this task "
-                         f"already does for it (a case of it that this task works you may still record and close), "
-                         f"and open no new case of it: an event of it that you find goes up with report_up, kind "
-                         f"someone_elses_duty.", None)
-                        for x in read_rows(f"SELECT id FROM tasks WHERE owner=? AND responsibility=? AND {OPEN_TASK}",
-                                           (old["agent"], r["id"]))], t0)
+        new_id = duty_save_rows(body, want, by, t0, old, reads, command)
     return duty_row(new_id)
+
+
+def duty_save_rows(body, want, by, t0, old=None, reads=0, command=None):
+    """Inside the caller's transaction: duty_save's rows, after its checks (duty_target, duty_watch_target and the
+    rest, whose reads commit). Returns the duty's id.
+
+    W1 (2.1, 2.2): a new duty whose body has `person` is a duty with a person, which only w1_duty_rows gives here.
+    Its row keeps person and what, its created_by is the person's ref "P-<id>" (`by` is the hub, which wrote it), its
+    watch is the holder's own rule (duty_watch_rows), the manager's notice is its typed line, which it reads when it
+    reads (new_duty_text), and its holder gets no notice: no session of the holder works it as a duty."""
+    in_transaction("duty_save_rows")
+    person = body.get("person") if old is None else None
+    if old is None:
+        new_id = DB.execute(
+            "INSERT INTO responsibilities(agent,text,"
+            "state,revision,created,updated,created_by,request_id,tools,servers,lists,report_to,outside_reads,"
+            "person,what) VALUES(?,?,'active',1,?,?,?,?,?,?,?,?,?,?,?)",
+            (body["agent"], body["text"], t0, t0, by if person is None else f"P-{person}",
+             body.get("request_id") or "",
+             None if body.get("tools") is None else json.dumps(body["tools"]),
+             None if body.get("servers") is None else json.dumps(body["servers"]), body.get("lists"),
+             None if body.get("report_to") is None else json.dumps(body["report_to"]), reads, person,
+             body.get("what") if person is not None else None)).lastrowid
+        DB.execute("INSERT INTO duty_history(responsibility,ts,by,kind,detail) VALUES(?,?,?,'created',?)",
+                   (new_id, t0, by, duty_name(body["text"])))
+    else:
+        new_id, before = old["id"], duty_stored(old)
+        changed = [k for k in ("agent", "text", "tools", "servers", "lists", "report_to")
+                   if body.get(k) != before[k]]
+        # the count follows the words: a save of the watches alone vouches for no words (a NULL stays NULL)
+        DB.execute("UPDATE responsibilities SET agent=?, text=?, tools=?, servers=?, lists=?, report_to=?, "
+                   "revision=revision+1, updated=?, outside_reads=CASE WHEN ? THEN "
+                   "MAX(COALESCE(outside_reads,0),?) ELSE outside_reads END WHERE id=?",
+                   (body["agent"], body["text"], None if body.get("tools") is None else json.dumps(body["tools"]),
+                    None if body.get("servers") is None else json.dumps(body["servers"]), body.get("lists"),
+                    None if body.get("report_to") is None else json.dumps(body["report_to"]), t0,
+                    int("text" in changed), reads, new_id))
+        DB.execute("INSERT INTO duty_history(responsibility,ts,by,kind,detail) VALUES(?,?,?,'edited',?)",
+                   (new_id, t0, by, ", ".join(changed) or "no field"))
+    keep_command(command, {"responsibility": new_id, "revision": (old["revision"] + 1) if old else 1,
+                           "text": f"{rref(new_id)} saved."}, t0)
+    r = read_row("SELECT * FROM responsibilities WHERE id=?", (new_id,))
+    duty_watch_rows(r, want, by, t0)
+    # The message names the watches this transaction has just written. A new duty and a moved one tell their
+    # holder, which reads it in its next task session (waiting_say_rows): a move used to tell nobody, so the
+    # agent that now answers for the duty learned of it from its first case. The manager is told of each new
+    # duty, and of each change that it did not make itself -- a lead's (RESPONSIBILITIES.md, item 8).
+    moved = old is not None and old["agent"] != r["agent"]
+    # A duty that its holder wrote for itself is the manager's to read, not to act on at once (plan C17).
+    told = [(manager_name(), "say", None, new_duty_text(r, by, old),
+             QUIET_SAY if by == r["agent"] or person is not None else None)] \
+        if old is None or by != manager_name() else []
+    if old is None or moved:
+        # One notice of a duty waits at a time, filed under a task or not: an older one that nobody read says
+        # what is no longer so -- also when the manager is the new holder, which gets none of its own.
+        DB.execute("UPDATE events SET read_at=? WHERE kind='say' AND read_at IS NULL AND "
+                   "json_extract(extra, '$.duty')=?", (t0, r["id"]))
+    else:
+        # New words for the same holder: the notice that still waits for its read says them.
+        for e in read_rows("SELECT id, extra FROM events WHERE kind='say' AND read_at IS NULL AND "
+                           "json_extract(extra, '$.duty')=?", (r["id"],)):
+            x = json.loads(e["extra"])
+            DB.execute("UPDATE events SET text=? WHERE id=?",
+                       (new_duty_text(r, x.get("by") or manager_name(),
+                                      {"agent": x["from"]} if x.get("from") else None) + DUTY_NOTICE_HOLDER,
+                        e["id"]))
+    if (old is None or moved) and r["agent"] not in (manager_name(), by) and person is None:   # it wrote it
+        told.append((r["agent"], "say", None, new_duty_text(r, by, old) + DUTY_NOTICE_HOLDER,
+                     {"duty": r["id"], "by": by, "from": old["agent"] if moved else None}))
+    event_rows(told, t0)
+    if moved:
+        # A rule that the agent it left attached watched with that agent's own tools, and it woke that agent for
+        # a duty that is no longer its own: every case it opened was refused. It stops being a watch of the
+        # duty and stops, with the reason on it; the new holder builds its own.
+        for w in read_rows("SELECT id, state FROM triggers WHERE responsibility=? AND watch=? AND agent=?",
+                           (r["id"], DUTY_OWN, old["agent"])):
+            if w["state"] == "active":
+                pause_trigger(w["id"], by, f"{rref(r['id'])} moved to {r['agent']}; this rule of "
+                                           f"{old['agent']} watched it.", t0)
+            DB.execute("UPDATE triggers SET responsibility=NULL, watch=NULL WHERE id=?", (w["id"],))
+        # Its open tasks of the duty go on, and what they were told to do for it -- open a case for each event
+        # -- no longer holds: open_case refuses an agent that does not hold the duty. So each is told, in its own
+        # session, what still is its to do and where an event of the duty goes now.
+        event_rows([(old["agent"], "say", x["id"],
+                     f"[hub] {rref(r['id'])} moved to {r['agent']}: it is no longer yours. Finish what this task "
+                     f"already does for it (a case of it that this task works you may still record and close), "
+                     f"and open no new case of it: an event of it that you find goes up with report_up, kind "
+                     f"someone_elses_duty.", None)
+                    for x in read_rows(f"SELECT id FROM tasks WHERE owner=? AND responsibility=? AND {OPEN_TASK}",
+                                       (old["agent"], r["id"]))], t0)
+    return new_id
+
+
+W1_DONE_WHEN = "The result says what was done for the person this time."
+
+
+def w1_when(when):
+    """The schedule of a duty with a person from its act's `when` (W1 2.1): {"time": "HH:MM", "days": a list of mon to
+    sun, or null}, daily only, in the fleet's time zone (goal_settings), as a person's reminder takes it. ValueError."""
+    if not isinstance(when, dict) or set(when) - {"time", "days"} or "time" not in when:
+        raise ValueError('when must be {"time": "HH:MM", "days": a list of mon to sun, or null}')
+    return trigger_schedule({"kind": "daily", "time": when["time"], "days": when.get("days"),
+                             "timezone": goal_settings()[2].key})
+
+
+def w1_limits(agent, person, read):
+    """Refusal when one more duty with a person of `agent` for `person` would pass a limit of W1 2.1: W1_PERSON_MAX for
+    the person with this agent, W1_AGENT_MAX for the agent, each of the duties that are not retired. read: q1 before a
+    block, read_row inside one."""
+    mine = read("SELECT COUNT(*) n FROM responsibilities WHERE agent=? AND person=? AND state!='retired'",
+                (agent, person))["n"]
+    if mine >= W1_PERSON_MAX:
+        raise Refusal(409, f"{agent_name(agent)} already has {mine} duties for this person, the most for one person: "
+                           f"stop one first")
+    every = read("SELECT COUNT(*) n FROM responsibilities WHERE agent=? AND person IS NOT NULL AND "
+                 "state!='retired'", (agent,))["n"]
+    if every >= W1_AGENT_MAX:
+        raise Refusal(409, f"{agent_name(agent)} already has {every} duties for people, the most for one agent: stop "
+                           f"one first")
+
+
+def w1_duty_target(agent, person, what, when, t0):
+    """(body, want) of a new duty with a person (W1 2.1): each check that can refuse it, before the block, because their
+    reads commit. Refusal, or ValueError for a field. The press (piece 2) calls it after its own gates, and then
+    w1_duty_rows in its one block. `what` came from the act, which checked its words (guard, hidden_gone,
+    mask_secrets) at the offer; here it is one line of W1_WHAT characters."""
+    what = goal_text(what, "what", W1_WHAT[1], True)
+    if len(what) < W1_WHAT[0]:
+        raise ValueError(f"what must be one line of {W1_WHAT[0]} to {W1_WHAT[1]} characters")
+    schedule = w1_when(when)
+    if not q1("SELECT 1 FROM people WHERE id=?", (person,)):
+        raise Refusal(404, f"there is no person P-{person}")
+    if agent not in agents() or role_of(agent) not in ("worker", "lead"):
+        raise Refusal(400, f"{agent_name(agent)} is no worker or lead of this team, so it does no work by itself "
+                           f"for a person")
+    body = {"agent": agent, "text": W1_TEXT, "person": person, "what": what}
+    duty_target(body)           # active, and a run of it can start (wake_route); DUTY_MAX does not count it
+    w1_limits(agent, person, q1)
+    want = [{"kind": "clock", "needs": "none", "trigger": None, "check": None, "schedule": schedule,
+             "title": W1_TITLE, "done_when": W1_DONE_WHEN}]
+    duty_watch_target(body, want, t0)
+    return body, want
+
+
+def w1_duty_rows(body, want, t0):
+    """Inside the press's one block (W1 2.2; piece 2 holds LOCK from its first gate): the duty with a person that
+    w1_duty_target made ready, its watch, its history and the manager's notice (duty_save_rows), all written by the
+    hub. The limits are counted again here with read_row, so two presses at once never pass them. `outside_reads` is
+    1, so the duty is never a place of an order (profile_order_duty). Returns the duty's row."""
+    in_transaction("w1_duty_rows")
+    w1_limits(body["agent"], body["person"], read_row)
+    new_id = duty_save_rows(dict(body), want, "hub", t0, reads=1)
+    return read_row("SELECT * FROM responsibilities WHERE id=?", (new_id,))
 
 
 # What a review says about the lessons it lists (AUTONOMY.md P7, lane L6): the agent removes or rewrites them, and the
@@ -50128,7 +50332,8 @@ def duty_news(agent, since, seen):
     loses nothing."""
     out = []
     for h in q("SELECT h.responsibility, h.kind, h.detail, h.by, r.text FROM duty_history h JOIN responsibilities r "
-               "ON r.id=h.responsibility WHERE r.agent=? AND r.state='active' AND h.ts>? AND h.by<>? AND "
+               "ON r.id=h.responsibility WHERE r.agent=? AND r.state='active' AND r.person IS NULL AND h.ts>? AND "
+               "h.by<>? AND "
                "(h.kind='created' OR (h.kind='edited' AND h.detail<>'no field')) ORDER BY h.id", (agent, since, agent)):
         what = (f"new, from {h['by']}" if h["kind"] == "created" else
                 f"moved to you by {h['by']}" if "agent" in h["detail"] else f"new words from {h['by']}")
@@ -50148,7 +50353,9 @@ def duty_reviews(t0):
     are they once its own work wrote new lessons or needed doing again MEMORY_REVIEW_AFTER times since its last review
     started, a count of events; every review carries the hub's records since the last one that ended well. An agent
     with news and no review open gets one review, on the wake-up route: a task, or a message for the manager."""
-    holders = {r["agent"] for r in q("SELECT DISTINCT agent FROM responsibilities WHERE state='active'")}
+    # W1 2.3: a duty with a person starts no review of its holder: its holder's sessions change nothing of it
+    holders = {r["agent"] for r in q("SELECT DISTINCT agent FROM responsibilities WHERE state='active' AND "
+                                     "person IS NULL")}
     # The count reads an agent's task history, so each agent is counted at most every MEMORY_COUNT_EVERY seconds and
     # not on every tick. The manager is never counted: its review is a message that ends when it is read, so what it
     # writes in answer would count towards the next one.
@@ -50250,7 +50457,12 @@ DUTY_NOTICE_HOLDER = ("\nYou read this in the session of a task: do the task of 
 
 def new_duty_text(r, by, old=None):
     """The message that says a duty exists: a new one, or, with `old` (its row before the change), one that moved to
-    another holder or whose words changed."""
+    another holder or whose words changed. A duty with a person: its typed line and what the reader may do (W1 2.3,
+    10.1 point 3)."""
+    if w1_duty(r):
+        return (f"[duty {rref(r['id'])}] New: {w1_line(r)} Only the hub writes such a duty, from the person's press, "
+                f"and nobody changes, moves or reopens it. You and a lead above {agent_name(r['agent'])} may pause or "
+                f"retire it with change_duty, and each of you resumes only a pause of your own.")
     rules = ", ".join(f"{t['watch'] or 'clock'} rule {t['id']}" for t in duty_watches_read(r["id"])) or "none yet"
     head = (f"{by} wrote {rref(r['id'])} for itself" if old is None and by == r["agent"] else
             f"New duty for {r['agent']}, from {by}" if old is None else
@@ -50277,23 +50489,36 @@ def duty_state_change(r, action, by, note="", command=None, receipt=None):
     if r["state"] not in DUTY_ACTIONS[action]:
         raise Refusal(409, f"{rref(r['id'])} is {r['state']}; {action} does not apply")
     with transaction():
-        open_cases = duty_state_rows(r, action, by, note, t0)
-        cases = ", ".join(f"C-{c}" for c in open_cases) or "none"
-        say = {"pause": f"paused. Its watches are paused. Its open cases stay: {cases}.",
-               "resume": "active again. Its watches run again.",
-               "retire": f"retired. Its watches are paused, and its cases stay as history. Still open: {cases}.",
-               "reopen": "active again after its retirement. Its watches run again."}[action]
-        event_rows([(manager_name(), "say", None, f"[duty {rref(r['id'])}] {by} set {rref(r['id'])} "
-                     f"({duty_name(r['text'])}, {r['agent']}) to {say}" + (f" Note: {note}" if note else ""),
-                     None)], t0)
-        keep_command(command, receipt, t0)
+        return duty_state_change_rows(r, action, by, t0, note, command, receipt)
+
+
+def duty_state_change_rows(r, action, by, t0, note="", command=None, receipt=None):
+    """Inside the caller's transaction: duty_state_change's rows, for a caller whose block writes more (W1 2.2 and 5:
+    the person's Stop press and each end of a duty with a person, whose open runs end after the commit, because a
+    task's end commits). Each refusal comes before the first write. r: the duty's row as the block reads it."""
+    in_transaction("duty_state_change_rows")
+    if action not in DUTY_ACTIONS:
+        raise Refusal(400, "action must be pause, resume, retire or reopen")
+    if r["state"] not in DUTY_ACTIONS[action]:
+        raise Refusal(409, f"{rref(r['id'])} is {r['state']}; {action} does not apply")
+    open_cases = duty_state_rows(r, action, by, note, t0)
+    cases = ", ".join(f"C-{c}" for c in open_cases) or "none"
+    say = {"pause": f"paused. Its watches are paused. Its open cases stay: {cases}.",
+           "resume": "active again. Its watches run again.",
+           "retire": ("retired. Its watch is deleted (nobody reopens such a duty)." if w1_duty(r) else
+                      f"retired. Its watches are paused, and its cases stay as history. Still open: {cases}."),
+           "reopen": "active again after its retirement. Its watches run again."}[action]
+    event_rows([(manager_name(), "say", None, f"[duty {rref(r['id'])}] {by} set {rref(r['id'])} "
+                 f"({duty_name(r['text'])}, {r['agent']}) to {say}" + (f" Note: {note}" if note else ""),
+                 None)], t0)
+    keep_command(command, receipt, t0)
     return {"open_cases": open_cases}
 
 
 def duty_state_rows(r, action, by, note, t0, why=None):
     """Inside the caller's transaction: the rows of one state action on duty row `r`, which duty_state_change checked
     (DUTY_ACTIONS): its state, its history line and its watches. A pause and a retire pause its watches, with `why` as
-    their reason (triggers.paused_reason, None: none), a resume starts them again. It tells nobody: duty_state_change
+    their reason (triggers.paused_reason, None: none), a resume starts them again. It tells nobody: duty_state_change_rows
     writes the manager's line and the receipt, and the switch of people.apart (apart_switch_rows) its own one message.
     Returns the ids of its open cases."""
     in_transaction("duty_state_rows")
@@ -50307,7 +50532,11 @@ def duty_state_rows(r, action, by, note, t0, why=None):
     duty_history_row(r["id"], by, action, note, t0)
     for row in duty_watches_read(r["id"]):
         try:
-            if action in ("pause", "retire") and row["state"] == "active" and why is not None:
+            if action == "retire" and w1_duty(r):
+                # W1 2.3: nobody reopens such a duty, so its watch goes and no paused row stays "On a schedule"; the
+                # row keeps its id, which its runs' tasks name (tasks.trigger_id)
+                trigger_state_rows(row["id"], row["revision"], "delete", by, t0)
+            elif action in ("pause", "retire") and row["state"] == "active" and why is not None:
                 pause_trigger(row["id"], by, why, t0)       # trigger_state_rows's pause of an active rule, with why
             elif action in ("pause", "retire") and row["state"] == "active":
                 trigger_state_rows(row["id"], row["revision"], "pause", by, t0)
@@ -50316,6 +50545,31 @@ def duty_state_rows(r, action, by, note, t0, why=None):
         except Refusal:
             continue            # a rule whose time has passed stays paused, and the sweep marks the duty
     return open_cases
+
+
+def w1_state_refusal(r, action, by):
+    """Why `by` may not apply `action` to duty r when r is a duty with a person (W1 2.3), or None. The owner pauses,
+    resumes and retires it. The manager and a lead above its holder pause and retire it, and resume only a pause of
+    their own. Its holder's own sessions do nothing to it, and nobody reopens it: the person starts a new one. The
+    callers checked first that `by` writes duties of the holder (duty_write_allowed), or are the owner's routes."""
+    if not w1_duty(r):
+        return None
+    head = f"{rref(r['id'])} is work that {agent_name(r['agent'])} does by itself for one person, from their press"
+    if action == "reopen":
+        return f"{head}, and nobody reopens it: the person starts a new one in their app."
+    if by == r["agent"]:
+        return (f"{rref(r['id'])} is work that you do by yourself for one person, from their press, and your sessions "
+                f"do not change it: the manager and a lead above you pause or retire it, and the person stops it in "
+                f"their app.")
+    if action == "resume" and by != "owner":
+        last = read_row("SELECT by FROM duty_history WHERE responsibility=? AND kind='pause' ORDER BY id DESC LIMIT 1",
+                        (r["id"],))
+        if last and last["by"] == "owner":
+            return f"{head}. The owner paused it, so only the owner resumes it."
+        if last and last["by"] != by:
+            who = agent_name(last["by"])
+            return f"{head}. {who} paused it, so only {who} or the owner resumes it."
+    return None
 
 
 def duty_read_allowed(actor, r):
@@ -50582,7 +50836,8 @@ def duty_view(r, t0=None, reads=None):
             "cases": [duty_case_view(c, parts) for c in live],
             "joined": [duty_case_view(c, parts) for c in joined],
             "marker": {"kind": r["marker_kind"], "since": r["marker_since"], "detail": r["marker_detail"]}
-            if r["marker_kind"] else None}
+            if r["marker_kind"] else None,
+            **w1_owner_fields(r)}       # W1 2.1: the person and the work of a duty with a person only, for the owner
     # UI-API.md, newest finished work: the cases that closed in the last three days, the newest first, each typed value
     # in words.
     closed = sorted((c for c in (cases if reads is None else reads.recent.get(r["id"], []))
@@ -50755,8 +51010,8 @@ def duty_name_news(agent):
     renames = agent_old_names()
     return [(f"{r['id']}:{old}", f"{rref(r['id'])} {duty_name(r['text'])}: its words name {old}, which is {new} now. "
                                  f"Write them again with set_duty, with the names the agents have now.")
-            for r in (q("SELECT id, text FROM responsibilities WHERE agent=? AND state='active' ORDER BY id", (agent,))
-                      if renames else ())
+            for r in (q("SELECT id, text FROM responsibilities WHERE agent=? AND state='active' AND person IS NULL "
+                        "ORDER BY id", (agent,)) if renames else ())
             for old, new in duty_old_names(r["text"], renames)]
 
 
@@ -50796,7 +51051,8 @@ def duty_sweep(t0):
     """Fixed checks on every duty that is not retired, from the hub tick. No AI turn: the manager gets one message
     when a duty is newly not in order, and it waits for the manager's next read, an hour at most (LATER_SAY). A holder
     whose duties have news gets its review at once (duty_reviews)."""
-    for row in q("SELECT * FROM responsibilities WHERE state IN ('active','paused') ORDER BY id"):
+    # W1 2.3: a duty with a person gets no marker, and the sweep's message names none (its watch is the hub's)
+    for row in q("SELECT * FROM responsibilities WHERE state IN ('active','paused') AND person IS NULL ORDER BY id"):
         r = duty_row(row["id"])
         kind, detail = duty_marker(r, t0)
         if kind != r["marker_kind"]:
@@ -50812,7 +51068,8 @@ def duty_sweep(t0):
         return
     kv_set("duty_sweep_at", t0)
     lines, sig = [], []
-    for r in q("SELECT * FROM responsibilities WHERE state='active' AND marker_kind IS NOT NULL ORDER BY id"):
+    for r in q("SELECT * FROM responsibilities WHERE state='active' AND marker_kind IS NOT NULL AND person IS NULL "
+               "ORDER BY id"):
         lines.append(f"{rref(r['id'])} {duty_name(r['text'])} ({r['agent']}): "
                      f"{r['marker_kind'].replace('_', ' ')}. "
                      f"{r['marker_detail']}")
@@ -50902,7 +51159,10 @@ def duty_schedule_words(s):
 
 def duty_text(r, t0, every_case=False):
     """One duty for an agent's eyes: its heading, its watches, its counters, its marker, its cases and its words.
-    The list gives the open cases only; one duty on its own gives the closed ones too, newest first."""
+    The list gives the open cases only; one duty on its own gives the closed ones too, newest first. A duty with a
+    person is its one line (w1_line): it has no case, and its watch is the hub's."""
+    if w1_duty(r):
+        return [w1_line(r)]
     v = duty_view(r, t0)
     out = [f"{rref(r['id'])} [{r['state']}] {duty_name(r['text'])} — {r['agent']}"]
     for w in v["watch"]:
@@ -50978,6 +51238,8 @@ def duty_managed_text(duty_id):
 
 def duty_short_text(r):
     """One line for a duty in a list that looks back: enough to recognise it and to ask for it by id."""
+    if w1_duty(r):
+        return "  " + w1_line(r)
     return (f"  {rref(r['id'])} [{r['state']}] {duty_name(r['text'])} — {r['agent']}, "
             f"last changed {goal_time(r['updated'])}")
 
@@ -51012,8 +51274,9 @@ def t_see_responsibilities(agent, a):
     if who and who not in agents():
         raise ToolError(f"There is no agent {who} in the team.")
     t0 = now()
+    hidden = w1_hidden(agent)       # W1 2.3: a session that a person drives reads no duty with a person
     mine = [r for r in q("SELECT * FROM responsibilities ORDER BY id")
-            if duty_read_allowed(agent, r) and (not who or r["agent"] == who)]
+            if duty_read_allowed(agent, r) and (not who or r["agent"] == who) and not (hidden and w1_duty(r))]
     tail = ("Act inside your duty without asking. record_step keeps one line for each real step of a case, "
             "close_case ends it, and open_case opens one that you found yourself. Ask your requester only when "
             "the duty does not cover a step, the step needs a decision that is not yours, or you are blocked.")
@@ -51031,8 +51294,12 @@ def t_see_responsibilities(agent, a):
     # One duty in full, whatever its state: its cases, and how it was managed.
     if a.get("responsibility") not in (None, ""):
         r = duty_ref(a["responsibility"])
+        if hidden and w1_duty(r):
+            raise ToolError(w1_unseen(agent, r))
         if not duty_read_allowed(agent, r):
             raise ToolError(f"{rref(r['id'])} is not your duty.")
+        if w1_duty(r):          # W1 2.3: its one line, and nothing more: its history is the owner's to read
+            return w1_line(r)
         duty_seen_set(seen_task(agent, a)[0], {r["id"]: duty_read_mark(r)})    # the base of a change (duty_moved)
         return "\n".join(duty_text(r, t0, every_case=True) + duty_managed_text(r["id"]) + [tail])
 
@@ -51050,7 +51317,7 @@ def t_see_responsibilities(agent, a):
         out.append("see_responsibilities with responsibility=\"R-<id>\" gives one of them in full.")
         return "\n".join(out)
     if a.get("retired"):
-        gone = [r for r in mine if r["state"] == "retired"][::-1]
+        gone = [r for r in mine if r["state"] == "retired" and not w1_duty(r)][::-1]      # W1: no reopen
         if not gone:
             return "No duty that you may see has been retired."
         out = [f"Retired duties ({len(gone)}), newest first:"]
@@ -51062,7 +51329,7 @@ def t_see_responsibilities(agent, a):
 
     # The duties that run now, which is what a session needs in front of it.
     rows = [r for r in mine if r["state"] != "retired"]
-    gone = [r for r in mine if r["state"] == "retired"]
+    gone = [r for r in mine if r["state"] == "retired" and not w1_duty(r)]     # W1: nobody reopens such a duty
     cases, more = session_cases(agent, a)
     own = [line for c in cases for line in
            [f"{rref(c['responsibility'])}, the case of this session's task, whole:"] + duty_case_text(c)] + \
@@ -51240,6 +51507,9 @@ def t_open_case(agent, a):
     r = duty_ref(a.get("responsibility"))
     if not duty_read_allowed(agent, r):
         raise ToolError(f"{rref(r['id'])} is not your duty.")
+    if w1_duty(r):          # W1 0.3, 2.3: no case, so no session gives it work with the holder's whole access
+        raise ToolError(w1_unseen(agent, r) or f"{rref(r['id'])} has no case: it is work for one person, and the hub "
+                                               f"runs it at its times.")
     if r["state"] != "active":
         raise ToolError(f"{rref(r['id'])} is {r['state']}. It opens no case now.")
     key = duty_one_line(a.get("key"), "key")
@@ -52907,6 +53177,14 @@ def t_attach_watch(agent, a):
         rule_id = whole(a.get("trigger"), 1, 10 ** 9, "trigger")
     except ValueError as e:
         raise ToolError(f"{e}. Use the number of one of your wake-up rules (see_triggers).") from None
+    # W1 2.3: a duty with a person has the hub's one watch, and its watch is no rule to attach or detach
+    if w1_duty(r):
+        raise ToolError(w1_unseen(agent, r) or
+                        f"{rref(r['id'])} is work that {agent_name(r['agent'])} does by itself for one person, from "
+                        f"their press: it has the hub's one watch, and no tool attaches or detaches a rule of it.")
+    refused = w1_rule_refusal(rule_id, agent)
+    if refused:
+        raise ToolError(refused)
     detach = bool(a.get("detach"))
     fields = {"responsibility": r["id"], "trigger": rule_id, "detach": detach}
     command, stored = agent_write(agent, "attach_watch", a, fields)
@@ -53055,9 +53333,10 @@ DUTY_WORDS_MAX, DUTY_WORDS_NEAR = 8000, 6000
 
 def t_set_duty(agent, a):
     """A new duty, or a change of one that exists: the manager for any agent, a lead for its own team."""
-    duty_id = None
+    duty_id = w1 = None
     if a.get("responsibility") not in (None, ""):
-        duty_id = duty_ref(a["responsibility"])["id"]
+        r = duty_ref(a["responsibility"])
+        duty_id, w1 = r["id"], (r if w1_duty(r) else None)
     data = {k: a[k] for k in DUTY_FIELDS if k in a and a[k] is not None}
     held = duty_row(duty_id)["agent"] if duty_id else ""
     target = data.get("agent") or held
@@ -53067,6 +53346,11 @@ def t_set_duty(agent, a):
         allowed, reason = duty_write_allowed(agent, name)
         if not allowed:
             raise ToolError(reason)
+    if w1 is not None:          # W1 2.3: no change and no move; the person stops it and starts a new one
+        raise ToolError(w1_unseen(agent, w1) or
+                        f"{rref(w1['id'])} is work that {agent_name(w1['agent'])} does by itself for one person, from "
+                        f"their press: no tool changes it or moves it. change_duty pauses or retires it, and the "
+                        f"person starts a new one in their app.")
     try:
         body = duty_fields(data, duty_id is None)
     except ValueError as e:
@@ -53114,6 +53398,11 @@ def t_change_duty(agent, a):
     action = str(a.get("action") or "").strip().lower()
     if action not in DUTY_ACTIONS:
         raise ToolError(f"action must be one of {', '.join(sorted(DUTY_ACTIONS))}.")
+    if w1_duty(r) and w1_hidden(agent):     # W1 2.3: a session that a person drives reads no such duty
+        raise ToolError(w1_unseen(agent, r))
+    refused = w1_state_refusal(r, action, agent)        # W1 2.3: who may pause, resume and retire it
+    if refused:
+        raise ToolError(refused)
     note = duty_one_line(a.get("note"), "note", 500) if a.get("note") not in (None, "") else ""
     guard(agent, note)
     fields = {"responsibility": r["id"], "action": action, "note": note}
@@ -56009,11 +56298,23 @@ def history_found(agent, a, owner_chats, limit, scope=OWNER_VIEW, apart=None):
     return rows[:limit], phrases, said, len(rows) > limit
 
 
+def w1_history_out(rows):
+    """These history rows without the rows of a duty with a person (W1 2.3: a session that a person drives reads none;
+    its rows hold the hub's words only, so every other session reads them as they are)."""
+    ids = {r["id"] for r in read_rows("SELECT id FROM responsibilities WHERE person IS NOT NULL")}
+    if not ids:
+        return rows
+    mark = re.compile(r"R-(\d+)(?:/|\Z)")
+    return [h for h in rows if not ((m := mark.match(str(h["ref"] or ""))) and int(m.group(1)) in ids)]
+
+
 def t_search_history(agent, a):
     """search_history: the agent's own history, best first."""
     behind = not history_catch_up(HISTORY_SEARCH_STEP)
     contact, apart = contact_session(agent), history_reader(agent)
     rows, phrases, said, more = history_found(agent, a, not contact, HISTORY_SHOWN, session_scope(agent), apart)
+    if contact:
+        rows = w1_history_out(rows)     # W1 2.3: a session that a person drives reads no duty with a person
     history_outside_read(a, [h["kind"] for h in rows])
     zone = goal_settings()[2].key
     asked = (f'"{str(a.get("query")).strip()}"' if phrases else "your filters") + \
@@ -56077,11 +56378,13 @@ def history_records(agent, ref, owner_chats=True, scope=OWNER_VIEW, apart=None, 
 def history_session_records(agent, ref, limit=HISTORY_READ):
     """history_records of one ref with the calling session's own limits: no owner chat for a session that a contact
     drives (contact_session; HISTORY_NO_OWNER_CHAT), only what a narrowed person's list lets through (session_scope),
-    and only what a person's reader may read while people.apart is on (history_reader, B5). read_history reads a ref
+    only what a person's reader may read while people.apart is on (history_reader, B5), and, for a session that a
+    person drives, no record of a duty with a person (W1 2.3, w1_history_out). read_history reads a ref
     with it, and read_output asks it whether a session that a person drives may read a task's files: the one rule of
     both."""
-    return history_records(agent, ref, not contact_session(agent), session_scope(agent), history_reader(agent),
+    recs = history_records(agent, ref, not contact_session(agent), session_scope(agent), history_reader(agent),
                            limit=limit)
+    return w1_history_out(recs) if w1_hidden(agent) else recs     # W1 2.3: no duty with a person, as search_history
 
 
 def history_not_yours(ref, behind):
@@ -70476,6 +70779,12 @@ def run_wake(t, due, manual, t0):
     if t["agent"] not in agents():
         state, reason, admission = "not_started", f"{t['agent']} is no longer in the team, so the hub paused this trigger.", None
         pause = f"{t['agent']} is no longer in the team."
+    elif w1_watch_duty(t) is not None:
+        # W1 4: the watch of a duty with a person never runs the plain duty path, a case with the holder's whole
+        # access and its mechanism's words. Piece 3 gives its run a branch of its own here; until then each time and
+        # each Run now is a run that did not start, with its reason on the owner's row, and the rule is not paused
+        # (a hold, not a pause).
+        state, reason, admission, pause = "not_started", W1_NOT_YET, None, None
     else:
         state, reason, admission, pause = wake_decision(t, manual, t0, due)
     later = [] if manual else trigger_slots(json.loads(t["schedule"]), t["anchor"], max(due, t0), 1)
@@ -71589,6 +71898,9 @@ def lines_wake(t, r, new, t0):
     """(state, reason, admission, wake) of one run of a line check with these new lines, read before the run's
     transaction (wakeups.lines_decision): one new wake on the rule's route, the check's open wake to join, or the one
     reason that holds the lines (lines_held). still_valid has passed."""
+    if w1_watch_duty(t) is not None:    # W1 2.3: a check that the hub never gave such a watch wakes nobody
+        log("hub", f"trigger {t['id']}: {W1_STRAY}")
+        return "not_started", W1_STRAY, None, None
     route, why = wakeups.wake_route(wake_org(), t["agent"])
     if route is None:
         return ("quiet", None, None, None) if not new else ("not_started", why, None, None)
@@ -71630,7 +71942,8 @@ def case_line_watch(t, spec):
     itself keeps one wake for all of its lines (lines_wake), and so does a duty that the fleet manager holds, which
     a message wakes."""
     return bool(t["responsibility"] and t["watch"] == "check" and wakeups.is_lines(spec) and spec.get("path")
-                and not wakeups.is_read(spec) and t["agent"] != manager_name())
+                and not wakeups.is_read(spec) and t["agent"] != manager_name()
+                and w1_watch_duty(t) is None)   # W1 2.3: such a watch opens no case; lines_wake wakes nobody
 
 
 def case_lines(t, r, new, t0):
@@ -71879,6 +72192,29 @@ def lost_checks(runner, running, t0):
         log("hub", f"check run {r['id']} of trigger {t['id']} was lost on {runner}")
 
 
+def w1_stray_rule(t, r):
+    """True when rule t, the watch of duty r (a duty with a person), has a check, a schedule that is not daily, a text
+    that sends or another agent than the duty's holder: what the hub's W1 write never gives it (w1_stray). Reads
+    nothing."""
+    return bool(t["check_spec"]) or json.loads(t["schedule"]).get("kind") != "daily" or send_rule(t) is not None \
+        or t["agent"] != r["agent"]
+
+
+def w1_stray(t, t0):
+    """True when due rule t is the watch of a duty with a person and has a check, a schedule that is not daily, a text
+    that sends or another agent than the duty's holder (W1 2.3, the defence in depth): only the hub's W1 write makes
+    such a watch, with none of those, so no route gave it one. It then runs nothing, not its check and not a task, its
+    next time moves on, and the log says so. A watch with none of those goes to run_wake, which starts nothing of it
+    until piece 3. The tick's database work (q), under its lock."""
+    r = w1_watch_duty(t)
+    if r is None or not w1_stray_rule(t, r):
+        return False
+    later = trigger_slots(json.loads(t["schedule"]), t["anchor"], t0, 1)
+    q("UPDATE triggers SET next_due=? WHERE id=?", (later[0] if later else None, t["id"]))
+    log("hub", f"trigger {t['id']}: {W1_STRAY}")
+    return True
+
+
 def trigger_sweep(t0):
     """Due triggers, in the hub tick: one run for the latest due time, then the next due time in the future. Missed
     times make no backlog, and the run says how late it is. Check runs go to their helper, or wait for the one thing
@@ -71891,6 +72227,8 @@ def trigger_sweep(t0):
                 print_fault()           # one broken trigger must not stop the others
 
     def due(t):
+        if t["responsibility"] and w1_stray(t, t0):
+            return      # W1 2.3: the watch of a duty with a person, with a check or a schedule that is not daily
         if os_user_held(t["agent"]):
             return      # one OS user for each agent: no check and no task of it; once due, it runs when the hold ends
         at = latest_due(json.loads(t["schedule"]), t["anchor"], t["next_due"], t0)
@@ -73978,7 +74316,7 @@ def read_start():
             q("DELETE FROM kv WHERE (k LIKE ? OR k LIKE ?) AND CAST(substr(k, instr(k, ':') + 1) AS INTEGER) NOT IN "
               "(SELECT id FROM triggers WHERE state<>'deleted')", (READ_BASE + "%", READ_GAP + "%"))
         for t in q("SELECT * FROM triggers WHERE state='active' AND check_spec IS NOT NULL ORDER BY id"):
-            if read_spec(t):
+            if read_spec(t) and w1_watch_duty(t) is None:     # W1 2.3: such a watch reads no mail (w1_stray)
                 read_mark(t["id"])
                 for r in q("SELECT id FROM trigger_runs WHERE trigger_id=? AND state='waiting' AND lines IS NULL",
                            (t["id"],)):
@@ -74024,6 +74362,12 @@ def read_save(agent, a):
     becomes the base and wakes nobody. A larger window adds the mails of the added time to the base."""
     tid = parse_task(a["task_id"]) if a.get("task_id") else None
     with LOCK:
+        # W1 2.3: no read for the watch of a duty with a person, before the read is made (t_save_trigger checked it
+        # too, outside LOCK)
+        refused = w1_rule_refusal(wakeups.trigger_ref(a["trigger_id"]), agent) if a.get("trigger_id") is not None \
+            else None
+        if refused:
+            raise ToolError(refused)
         command, replay = stored_command(agent, "save_trigger", a)
         if replay:
             return replay
@@ -74037,8 +74381,8 @@ def read_save(agent, a):
         t = trigger_row(wakeups.trigger_ref(a["trigger_id"])) if a.get("trigger_id") is not None else None
         rule = trigger_view(t, t0) if t and t["state"] != "deleted" else None
         rules = [dict(r) for r in q("SELECT id, agent, created_by, state FROM triggers WHERE state<>'deleted'")]
-        reminders = reminder_ids()          # WAKEUPS-INTERFACE.md 8: a person's reminders count apart, as in
-        rules = [r for r in rules if r["id"] not in reminders]      # t_save_trigger
+        apart = reminder_ids() | w1_watch_ids()     # a person's reminders and W1's watches count apart, as in
+        rules = [r for r in rules if r["id"] not in apart]      # t_save_trigger
         plan = wakeups.plan_save(org, agent, a, rule, rules)
         check = trigger_check_spec(plan["check"], saved=True)
         if plan["op"] == "create":
@@ -84539,7 +84883,7 @@ def first_after_line():
         need, grant = int(after["need"]), int(after["grant"])
     except (TypeError, ValueError, KeyError):
         return ""                       # no mark of the result's moment: nothing to measure from
-    if read_row("SELECT 1 FROM responsibilities WHERE agent=? AND state!='retired' LIMIT 1", (n,)) \
+    if read_row("SELECT 1 FROM responsibilities WHERE agent=? AND state!='retired' AND person IS NULL LIMIT 1", (n,)) \
             or read_row("SELECT 1 FROM needs WHERE id>? AND by=? LIMIT 1", (need, manager_name())) \
             or read_row("SELECT 1 FROM resource_grants WHERE id>? AND agent=? AND level IS NOT NULL LIMIT 1",
                         (grant, n)):
@@ -96567,6 +96911,10 @@ def manager_resumes_only_its_own(h):
 # - Before admin serves an alone page, piece M1 checks its filter for a narrowed pair, as the design (section 10) asks:
 #   responsibility (the words of a case's steps), standing (a person's kept wish, and the ended ones) and trigger (a
 #   run's own output, such as a read of new mail) hold text that no person of the fleet wrote for the manager.
+# - The pages responsibilities, responsibility, triggers and trigger give the owner `person` and `what` of a duty with
+#   a person and its watch (W1, UI-API.md 1.417): a person's name and words, which no agent reads. admin builds those
+#   pages in acting(MANAGER_HAND), where w1_owner_fields gives neither key, as the owner's trigger route already does
+#   for that hand (test_responsibilities.OwnWork).
 # - The owner's knowledge files are a rule in words, not a limit of access: the manager reads each of them through its
 #   own read_knowledge, and each machine's checkout of the configuration ref holds knowledge/owner/.
 # - /ui/servers/<name>/prepare installs a pinned runtime; on a server that is not signed in, its job ends with a
@@ -96742,6 +97090,9 @@ def trigger_state_act(trigger_id, body):
     names (WAKEUPS-INTERFACE.md 8), which only the owner starts outside its times (claim 10)."""
     t0 = now()
     t = trigger_row(trigger_id)
+    duty = w1_watch_duty(t)
+    if duty is not None:
+        return w1_trigger_state(t, duty, body, t0)
     if t and CALL.hand == MANAGER_HAND:
         try:
             wakeups.may_control(wake_org(), manager_name(), trigger_view(t, t0), body["action"])
@@ -96751,7 +97102,65 @@ def trigger_state_act(trigger_id, body):
             raise Refusal(403, f"Trigger {trigger_id} sends a message to people: a run now outside its times stays "
                                f"the owner's.")
     t, run = trigger_action(trigger_id, body["base_revision"], body["action"], command_actor(), t0)
-    return {"trigger": trigger_view(t, t0), "run": run_view(run) if run else None}
+    return {"trigger": owner_trigger_view(t, t0), "run": run_view(run) if run else None}
+
+
+W1_TRIGGER_DUTY = {"pause": "pause", "resume": "resume", "delete": "retire"}     # the act on the watch: its duty's
+
+
+W1_TRIGGER_STATE = {"pause": "paused", "resume": "active", "delete": "retired"}      # the duty's state after the act
+
+
+def w1_trigger_state(t, r, body, t0):
+    """POST /ui/triggers/<id>/state on the watch of a duty with a person (W1 2.3): his pause, resume and delete are the
+    duty's pause, resume and retire, with the duty's own rules (w1_state_refusal), so the duty and its rule keep one
+    state. Where the duty has that state already and the rule has not (the hub paused the rule, or a retire of an
+    earlier release left it), the press acts on the rule itself, so it always does what he pressed. Run now is a run
+    of the rule (run_wake: until piece 3, one that does not start). The rule has no check, so Check now does not
+    apply. For the manager's hand it is what the manager's own change_duty may do, and never a Run now."""
+    action, by = body["action"], command_actor()
+    if body["base_revision"] != t["revision"]:
+        raise Conflict("the trigger changed meanwhile; reload it", revision=t["revision"])
+    if action == "check_now":
+        raise Refusal(409, f"trigger {t['id']} has no check")
+    if action == "run_now":
+        if CALL.hand == MANAGER_HAND:
+            raise Refusal(403, f"Trigger {t['id']} is the watch of work for one person: a run now outside its times "
+                               f"stays the owner's.")
+        if t["state"] not in TRIGGER_ACTIONS["run_now"]:
+            raise Refusal(409, f"trigger {t['id']} is {t['state']}; run_now does not apply")
+        if w1_stray_rule(t, r):     # run_trigger would send its text, or run its check: the tick runs neither
+            raise Refusal(409, W1_STRAY)
+        run = run_trigger(t, t0, True, t0)      # run_wake, which starts nothing of it until piece 3
+        return {"trigger": owner_trigger_view(trigger_row(t["id"]), t0), "run": run_view(run)}
+    if r["state"] == W1_TRIGGER_STATE[action]:
+        if CALL.hand == MANAGER_HAND:
+            try:
+                wakeups.may_control(wake_org(), manager_name(), trigger_view(t, t0), action)
+            except wakeups.Refused as e:
+                raise Refusal(403, str(e)) from None
+        t, _ = trigger_action(t["id"], body["base_revision"], action, by, t0)
+        return {"trigger": owner_trigger_view(t, t0), "run": None}
+    refused = w1_state_refusal(r, W1_TRIGGER_DUTY[action], by)
+    if refused:
+        raise Refusal(403, refused)
+    duty_state_change(r, W1_TRIGGER_DUTY[action], by)
+    return {"trigger": owner_trigger_view(trigger_row(t["id"]), t0), "run": None}
+
+
+def owner_trigger_view(t, t0):
+    """trigger_view for the owner's routes, with the two fields of a watch of a duty with a person (W1 2.1)."""
+    return dict(trigger_view(t, t0), **w1_owner_fields(w1_watch_duty(t)))
+
+
+def w1_owner_fields(r):
+    """{"person": the person's name, "what": the work in their words} of duty r when it is a duty with a person, else
+    {}: only such a duty and its watch have the two keys (W1 2.1), and only the owner's routes give them. No agent
+    read does, and the manager's hand is an agent's (w1_line has the seam)."""
+    if not w1_duty(r) or getattr(CALL, "hand", None) == MANAGER_HAND:
+        return {}
+    p = read_row("SELECT name FROM people WHERE id=?", (r["person"],))
+    return {"person": p["name"] if p else None, "what": r["what"]}
 
 
 def task_steer_read(task_id, data):
@@ -100819,7 +101228,7 @@ class Handler(BaseHTTPRequestHandler):
             t0 = now()
             rows = q("SELECT * FROM triggers WHERE state<>'deleted' ORDER BY id")
             result = {"db": generation,
-                      "triggers": [trigger_view(t, t0) for t in rows]}
+                      "triggers": [owner_trigger_view(t, t0) for t in rows]}
         return self.json(200, scrub(result), {"Cache-Control": "no-store"})
 
     def ui_trigger(self, trigger_id, query):
@@ -100844,7 +101253,7 @@ class Handler(BaseHTTPRequestHandler):
             spec = json.loads(t["check_spec"]) if t["check_spec"] else {}
             code = q1("SELECT source FROM trigger_code WHERE sha256=?", (spec.get("sha256"),)) \
                 if spec.get("code") == "saved" else None
-            result = {"db": generation, "trigger": trigger_view(t, now()), "upcoming": trigger_upcoming(t),
+            result = {"db": generation, "trigger": owner_trigger_view(t, now()), "upcoming": trigger_upcoming(t),
                       "runs": [run_view(r) for r in rows[:limit]],
                       "next": rows[limit - 1]["id"] if len(rows) > limit else None,
                       "history": [dict(h, detail=json.loads(h["detail"])) for h in q(
@@ -103126,6 +103535,9 @@ class Handler(BaseHTTPRequestHandler):
                 raise Refusal(404, "no such responsibility")
             if body["base_revision"] != r["revision"]:
                 raise Conflict("the responsibility changed meanwhile; reload it", revision=r["revision"])
+            refused = w1_state_refusal(r, body["action"], "owner")      # W1 2.3: a duty with a person: no reopen
+            if refused:
+                raise Refusal(409, refused)
             extra = duty_state_change(r, body["action"], "owner", body["note"])
             return dict(extra, responsibility=duty_view(duty_row(duty_id)))
         return self.ui_command(f"responsibilities/{duty_id}/state", read, act)
