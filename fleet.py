@@ -14070,7 +14070,7 @@ PROVIDER_REFUSAL = ("Fleet signs in to no model provider: " + ", ".join(PROVIDER
 # The owner starts it in the app; the provider's own flow runs here, on the machine the credential belongs to, and
 # the provider's client writes the credential here. The hub only passes the link along and hands back the code that
 # the provider gave the owner. Nothing of that is written down, printed or logged by Fleet, and Grok is refused
-# because xAI's terms do not let a third party run it this way.
+# because it needs no sign-in: it runs on the owner's xAI key.
 LOGIN_SESSION = "fleet-login-%s"            # a tmux session of its own: the agent's own session keeps its windows
 LOGIN_URL_WAIT = 90                         # seconds for the provider's link to appear on the screen
 LOGIN_CODE_WAIT = 840                       # seconds for the owner's code to come back through the hub
@@ -14201,8 +14201,8 @@ def ready_codex_trust(runtime, codex_home=None, kit=None):
 
 def runtime_login_command(runtime, exe):
     """The provider's own sign-in, as one window command, from that runtime's own entry (lifecycle.RUNTIMES
-    "sign_in"). A runtime whose entry carries none is refused here, and says why itself: Grok's terms do not let a
-    third party run it this way, as conversation_command refuses Codex."""
+    "sign_in"). A runtime whose entry carries none is refused here, and says why itself: Grok needs no sign-in, as
+    it runs on the owner's xAI key, as conversation_command refuses Codex."""
     why = no_sign_in(runtime)
     if why:
         raise Refused(why)

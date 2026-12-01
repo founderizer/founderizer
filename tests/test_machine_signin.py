@@ -9,7 +9,7 @@ feature is that sentence turned into code, so the tests that matter here are the
   - the link, the code the provider shows and the code the owner pastes reach no row, no event and no log line,
   - the code reaches the machine once and is then gone,
   - a machine cannot send the owner to an address that is not the provider's own,
-  - Grok has no sign-in path at all, because xAI's terms do not allow one.
+  - Grok has no sign-in path at all: it needs none, because it runs on the owner's xAI key.
 
 In-process hub, no machine, no tmux, no provider and no AI call. The helper side is checked against its own stand-ins:
 the exact `claude` invocation and what it prints cannot be checked here, because checking them means signing in with a
@@ -152,7 +152,7 @@ class Signin(Machines):
     def test_grok_has_no_sign_in_path(self):
         code, answer = self.start(runtime="grok")
         self.assertEqual(code, 409, answer)
-        self.assertIn("xAI's terms", answer["error"])
+        self.assertIn("It runs on your xAI key", answer["error"])
         self.assertEqual(self.count("signin_jobs"), 0)
 
     def test_only_claude_and_codex(self):
@@ -975,7 +975,7 @@ class HelperSide(unittest.TestCase):
     def test_grok_is_refused_on_the_machine_too(self):
         with self.assertRaises(fleet.Refused) as refused:
             fleet.runtime_login_command("grok", "/usr/bin/grok")
-        self.assertIn("xAI's terms", str(refused.exception))
+        self.assertIn("It runs on your xAI key", str(refused.exception))
 
     def test_the_commands_are_the_providers_own_flows(self):
         self.assertEqual(fleet.runtime_login_command("claude", "/home/fleet/.local/bin/claude"),
@@ -1877,11 +1877,11 @@ class NoTokenPath(unittest.TestCase):
 
     def test_grok_is_refused_from_its_own_entry_of_the_runtime_table(self):
         """Neither program names Grok any more: its entry carries the fact (no sign_in) and the reason the owner
-        reads, and both the hub and the machine refuse by reading that one entry. So a fourth provider whose terms
-        forbid this is an entry too, and not a fifteenth place to name a runtime."""
+        reads, and both the hub and the machine refuse by reading that one entry. So a fourth provider that needs no
+        sign-in is an entry too, and not a fifteenth place to name a runtime."""
         entry = lifecycle.RUNTIMES["grok"]
         self.assertIsNone(entry["sign_in"])
-        self.assertIn("xAI's terms", entry["no_sign_in"])
+        self.assertIn("It runs on your xAI key", entry["no_sign_in"])
         self.assertIn('"grok"', self.TEXT["lifecycle.py"])
         for name in ("hub.py", "fleet.py"):     # no second home for the fact, in either half
             self.assertNotIn('"grok"', self.TEXT[name])

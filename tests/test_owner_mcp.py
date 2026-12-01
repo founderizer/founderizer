@@ -948,7 +948,7 @@ class Refusals(WithServer):
                 ("add_machine", {"kind": "pi"}, "kind must be linux or mac"),
                 ("grant_access", {"resource": "repo:acme/web", "agent": "nobody", "level": "read"},
                  "no such agent"),
-                ("sign_in_machine", {"agent": "vps", "runtime": "grok"}, "no Grok sign-in"),
+                ("sign_in_machine", {"agent": "vps", "runtime": "grok"}, "Grok needs no sign-in"),
                 ("control_task", {"task": 999, "action": "pause"}, "no such task"),
                 ("answer_needs_you", {"need": 999, "answer": "x"}, "does not exist"),
                 ("clarify_needs_you", {"need": 999, "text": "x"}, "does not exist"),

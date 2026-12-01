@@ -388,9 +388,11 @@ def install_runtime(runtime):
     installs the program and nothing else: no sign-in, no key, no token. The owner signs in to their own account
     afterwards, from the app (UI-API.md, "Sign a machine in"), and only they can.
 
-    Grok is refused: xAI's terms do not let a third party run it this way."""
+    Grok is refused here: the fleet downloads Grok Build at its pin on the agent's own server, and it runs on the
+    owner's xAI key, with no sign-in."""
     if runtime == "grok":
-        raise Stop("Founderizer installs no Grok: xAI's terms do not let a third party run it this way.")
+        raise Stop("This installer installs no Grok: the fleet downloads Grok on the agent's server, and it runs on "
+                   "your xAI key.")
     if runtime not in STARTS:
         raise Stop(f"the manager runs claude or codex, not {runtime!r}.")
     here = lifecycle.exe(runtime)

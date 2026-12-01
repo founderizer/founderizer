@@ -828,8 +828,9 @@ RUNTIMES = {
         "local_model": None,
         "sign_in": None,
         "sign_out": None,
-        "no_sign_in": ("Fleet drives no Grok sign-in: xAI's terms do not let a third party run it this way. "
-                       "Sign in to Grok yourself on {where} machine."),
+        # The supervisor's decision of 30 November 2026, in the form of the owner's approved OpenCode line: these words
+        # never reach his screen (the app asks for no Grok sign-in, and sign_in_machine takes Claude and Codex only)
+        "no_sign_in": "Grok needs no sign-in on {where} machine. It runs on your xAI key.",
         "sandbox": None,
         "screen_counter": False,
         "browser_tabs": False,

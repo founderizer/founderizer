@@ -89,8 +89,7 @@ BEFORE = {
         "local_model": None,
         "model_flags": None,
         "sign_in_url": None, "shows_code": None, "wants_code": None,
-        "no_sign_in": ("Fleet drives no Grok sign-in: xAI's terms do not let a third party run it this way. "
-                       "Sign in to Grok yourself on {where} machine."),
+        "no_sign_in": "Grok needs no sign-in on {where} machine. It runs on your xAI key.",
     },
     # The same build's second program. It was never a constant: this is its entry, written out a second time.
     "opencode": {
@@ -439,8 +438,7 @@ class TheFacts(unittest.TestCase):
 
     def test_the_words_the_owner_reads_come_from_the_entry(self):
         self.assertEqual(lifecycle.no_sign_in("grok", "this"),
-                         "Fleet drives no Grok sign-in: xAI's terms do not let a third party run it this way. "
-                         "Sign in to Grok yourself on this machine.")
+                         "Grok needs no sign-in on this machine. It runs on your xAI key.")
         self.assertEqual(lifecycle.no_sign_in("grok", "that").count("that machine"), 1)
         self.assertEqual(hub.runtime_label("claude"), "Claude Code")
 

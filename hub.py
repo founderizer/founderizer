@@ -95966,8 +95966,8 @@ def health_view(kinds_seen=None):
 #   - the browser step happens on the owner's own machine, never on the server and never here,
 #   - the link, the code the provider shows and the code the owner pastes are kept in memory only, for one reader,
 #     and are forgotten when used (LIVE_LOGINS). Nothing of them reaches the records, an event or the log.
-#   - a runtime whose entry carries no `sign_in` has no sign-in path here: Grok's terms do not let a third party
-#     run it this way, and the entry says so in the words the owner reads (lifecycle.no_sign_in).
+#   - a runtime whose entry carries no `sign_in` has no sign-in path here: Grok needs none, as it runs on the
+#     owner's xAI key, and the entry says so in its own words (lifecycle.no_sign_in).
 LOGIN_RUNTIMES = tuple(sorted(runtimes_with("sign_in")))        # the runtimes a sign-in can be driven for
 # A sign-in that is still going on. `signing_out` is its first half and only for a replace: the owner wants a
 # DIFFERENT account of this provider, and no provider starts a second sign-in while one is live.

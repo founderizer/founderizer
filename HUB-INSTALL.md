@@ -517,9 +517,8 @@ refreshes it.
 
 Codex works the same way, with its own device sign-in: the app shows you a link and a
 code, you open the link and type that code into OpenAI's page, and nothing comes back
-through the app. **Grok has no sign-in path at all**, in the app or anywhere else in
-Founderizer: xAI's terms do not let a third party run it this way, and Founderizer refuses it in
-code rather than leaving it to a rule nobody reads.
+through the app. **Grok needs no sign-in**: it runs on your xAI key, which you give
+Founderizer once, as the key of its account.
 
 Then add your agents in the app: the + at the top of the sidebar, Add agent. Each one is
 signed in the same way, on the server it runs on.
