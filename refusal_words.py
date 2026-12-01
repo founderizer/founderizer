@@ -258,6 +258,9 @@ WORDS = {
     # and a fleet whose automatic updates are off takes it at his next press (the first validator, 22 November 2026)
     "update_waits_for_copy": "A copy of this fleet is on its way ({copy}), and an update waits until it ends. When "
                              "it is done, press Update again.",
+    # a request that finds each place of its kind taken (hub.BUSY_SAID, api/changes/http_connection_bounds.md): the
+    # connections of a full hub, its long waits, or the bodies of files that still come. A 503 with Retry-After: 2
+    "hub_busy": "the hub is busy; ask again shortly",
 }
 
 

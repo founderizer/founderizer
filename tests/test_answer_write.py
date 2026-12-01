@@ -4,7 +4,8 @@
 small packet, and the kernel held the last packet of the body that was not full until the client had acknowledged that
 small packet (Nagle's rule with Minshall's change). So each answer on a kept connection took one round trip more. From
 the owner's Mac, at a round trip of 56 ms, the body of a 409 of 50 bytes came 0.056 s after its head. Now
-`Handler.head_and_body_out` gives the kernel the head and the body in one sendmsg.
+`Handler.head_and_body_out` gives the kernel the head and the body in one sendmsg. Since 1 December 2026 the socket has
+a time (Handler.timeout), so an answer larger than the socket's room goes in several, and its head in the first.
 
 The measure of "the same bytes" is `old_send` below: Handler.send as it was, word for word. The hub runs in this process
 on 127.0.0.1 and a port of its own, with a clock that stands still (test_gzip_answers.Answers) and one Date for every
@@ -106,15 +107,22 @@ class Writes(Answers):
         status = self.read(*request, **options)[0]
         return status, self.writes()
 
-    def same(self, *request, **options):
-        """The writes of one request with the old send and with this one: the same bytes, and now one write."""
+    def same(self, *request, large=False, **options):
+        """The writes of one request with the old send and with this one: the same bytes, and now one write. A
+        `large` answer can take several, because each write takes what the socket has room for then (its time,
+        Handler.timeout, since item R11 of 1 December 2026), but its head still leaves with the body's first bytes."""
         before, old = self.written(*request, old=True, **options)
         after, new = self.written(*request, **options)
         self.assertEqual(before, after, request)
         self.assertEqual([call for call, _ in old], ["sendall"] * len(old), request)
-        self.assertEqual(len(new), 1, request)
-        self.assertEqual(new[0][1], b"".join(data for _, data in old), request)
-        return before, old, new[0][1]
+        self.assertEqual([call for call, _ in new], ["sendmsg"] * len(new), request)
+        if large:
+            self.assertGreater(len(new[0][1]), len(old[0][1]), request)    # more than old_send's head alone
+        else:
+            self.assertEqual(len(new), 1, request)
+        data = b"".join(data for _, data in new)
+        self.assertEqual(data, b"".join(data for _, data in old), request)
+        return before, old, data
 
 
 class OneWrite(Writes):
@@ -135,14 +143,14 @@ class OneWrite(Writes):
         self.assertEqual((status, len(old)), (204, 1))
         self.assertTrue(data.endswith(b"Content-Length: 0\r\n\r\n"))
 
-    def test_a_large_answer_is_one_write_and_the_same_bytes(self):
+    def test_a_large_answer_is_the_same_bytes_and_its_head_never_leaves_alone(self):
         self.fill()
         status, old, data = self.same("/ui/state")
         self.assertEqual((status, len(old)), (200, 2))
         self.assertGreater(len(data), hub.GZIP_MIN)
         said = {"rows": ["the same few words"] * 100000}          # 2 MB, more than a socket's buffer takes at once
         with patch.object(hub.Handler, "ui_state", lambda handler: handler.json(200, said)):
-            status, old, data = self.same("/ui/state")
+            status, old, data = self.same("/ui/state", large=True)
         self.assertEqual((status, len(old)), (200, 2))
         self.assertEqual(json.loads(data.split(b"\r\n\r\n", 1)[1]), said)
         self.assertGreater(len(data), 2000000)
@@ -234,10 +242,18 @@ class Bare(unittest.TestCase):
 
     class Part:
         """A socket whose kernel takes at most `most` bytes of each call (all of it when most is None). It refuses
-        more bytes than the answer has, so a loop that sends a part again fails and does not run on."""
+        more bytes than the answer has, so a loop that sends a part again fails and does not run on. Its time is the
+        handler's, as socketserver's setup sets it."""
 
         def __init__(self, most=None, size=None):
             self.most, self.size, self.calls, self.data = most, size, [], b""
+            self.timeout = hub.Handler.timeout
+
+        def settimeout(self, timeout):
+            self.timeout = timeout
+
+        def gettimeout(self):
+            return self.timeout
 
         def sendmsg(self, buffers):
             self.calls.append([b.obj for b in buffers])
@@ -289,6 +305,58 @@ class Bare(unittest.TestCase):
             old, new, calls = self.answers(200, body, most=most)
             self.assertEqual(new, old, most)
             self.assertEqual(len(calls), -(-len(whole) // most), most)
+
+    def test_a_client_that_takes_its_answer_too_slowly_ends_it_at_its_time_and_a_slow_one_does_not(self):
+        """A client that took a few bytes of an answer now and then held its thread for as long as it liked: now the
+        whole answer has Handler.timeout and one second for each SEND_RATE bytes, and then TimeoutError ends the
+        connection (item R11 of the architecture plan, 1 December 2026). A client a little faster than SEND_RATE gets
+        all of it. Each write waits only for what is left of that time, so a last write that the client takes slowly
+        ends at that time too, and does not end well after it; and a last write whose thread goes on after that time,
+        once the kernel took its bytes, does not read as an answer sent in time. Each call of the kernel here takes
+        `most` bytes in `takes` seconds of a clock of the test's own, or, when its socket's time is shorter, raises at
+        that time, as a socket does."""
+        body, clock = b"x" * (hub.SEND_RATE * 30), [0.0]
+
+        class Slow(self.Part):
+            def __init__(self, most, takes=1):
+                super().__init__(most)
+                self.takes = takes
+
+            def sendmsg(self, buffers):
+                if self.takes > self.timeout:
+                    clock[0] += self.timeout
+                    raise TimeoutError("timed out")
+                clock[0] += self.takes
+                return super().sendmsg(buffers)
+
+        with patch.object(hub.time, "monotonic", lambda: clock[0]):
+            handler, clock[0] = self.handler(), 0.0
+            handler.connection = Slow(hub.SEND_RATE + 100)
+            handler.send(200, body)
+            whole = handler.connection.data
+            self.assertTrue(whole.endswith(b"\r\n\r\n" + body))
+            self.assertEqual(handler.connection.timeout, hub.Handler.timeout)       # the socket's time as before
+            ends = hub.Handler.timeout + len(whole) / hub.SEND_RATE
+            for most, takes in ((1000, 1), (-(-len(whole) // 3), hub.Handler.timeout - 1)):
+                handler, clock[0] = self.handler(), 0.0
+                handler.connection = Slow(most, takes)
+                with self.assertRaises(TimeoutError):
+                    handler.send(200, body)
+                self.assertAlmostEqual(clock[0], ends, msg=(most, takes))
+                self.assertLess(len(handler.connection.data), len(whole))
+                self.assertEqual(handler.connection.timeout, hub.Handler.timeout)
+
+            class Late(self.Part):
+                def sendmsg(self, buffers):
+                    clock[0] = ends + 1         # it took every byte, and its thread went on a second after the end
+                    return super().sendmsg(buffers)
+
+            handler, clock[0] = self.handler(), 0.0
+            handler.connection = Late()
+            with self.assertRaises(TimeoutError):
+                handler.send(200, body)
+            self.assertTrue(handler.connection.data.endswith(b"\r\n\r\n" + body))
+            self.assertEqual(handler.connection.timeout, hub.Handler.timeout)
 
     def test_the_body_goes_to_the_kernel_with_no_copy(self):
         body = b"x" * 3000000

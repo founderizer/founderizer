@@ -204,6 +204,8 @@ OLD = {
     # the Update press while a copy is on its way (F14, the first validator's ask of 22 November 2026)
     "update_waits_for_copy": "A copy of this fleet is on its way ({copy}), and an update waits until it ends. When "
                              "it is done, press Update again.",
+    # a request that finds each place of its kind taken (R11, 1 December 2026)
+    "hub_busy": "the hub is busy; ask again shortly",
 }
 
 # The places of hub.py that were converted to a code, by the function that holds each: the scan of 16 November 2026
@@ -212,6 +214,7 @@ OLD = {
 SITES = {
     'add_server_agent': {'profile_unread': 1, 'team_changed': 1},
     'add_server_refusal': {'no_such_server': 1, 'server_no_service': 1, 'server_silent': 1},
+    'BUSY_SAID': {'hub_busy': 1},     # the body of each 503 of a busy hub, a constant of hub.py's top level (R11)
     'answer_secret': {'command_reused_message': 1, 'request_answered': 1, 'request_unknown_ended': 1,
                       'secret_value_asked': 1},
     'attachment_check': {'login_as_file': 1},
@@ -415,6 +418,16 @@ class Calls(ast.NodeVisitor):
 
     visit_AsyncFunctionDef = visit_FunctionDef
 
+    def visit_Assign(self, node):
+        """A constant of hub.py's top level whose value names a code (BUSY_SAID): the name that it binds holds the
+        place, as a function's name holds the places inside it."""
+        top = not self.functions and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
+        if top:
+            self.functions.append(node.targets[0].id)
+        self.generic_visit(node)
+        if top:
+            self.functions.pop()
+
     def visit_Call(self, node):
         function, keywords = node.func, {k.arg: k.value for k in node.keywords}
         holder = self.functions[0] if self.functions else None
@@ -609,7 +622,7 @@ class Places(unittest.TestCase):
                 for function, codes in sorted(SITES.items()) for code, count in sorted(codes.items())
                 if found.get(function, {}).get(code, 0) < count]
         self.assertEqual(lost, [])
-        self.assertEqual(sum(sum(codes.values()) for codes in SITES.values()), 245)
+        self.assertEqual(sum(sum(codes.values()) for codes in SITES.values()), 246)
 
     def test_the_english_of_a_sentence_of_the_table_is_written_nowhere_else_in_hub_py(self):
         """One code for each sentence: a place that writes the sentence by hand again has no code. A new place of one

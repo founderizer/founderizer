@@ -617,11 +617,40 @@ class Serving(OwnerAPI):
             self.assertTrue(hub.calls_drained(5))
         self.assertEqual(ran, [])                           # its request never ran
 
+    def test_a_head_that_still_comes_when_the_drain_ends_runs_no_request(self):
+        """The drain of a stop can end (CLOSING) while the heads of requests still come, after DRAIN_MOST or between a
+        kept connection's line and its count. No route of theirs runs then, to write an answer that the exec or the
+        exit cuts: one whose head comes whole after the drain's end ends with no answer (the step to `busy` reads
+        CLOSING), and the stop's last pass ends each one whose head still comes, as the silent ones. Before, that pass
+        left the heads, and a head that came whole after it ran its request."""
+        port = int(self.serve().rsplit(":", 1)[1])
+        ran, heads = [], []
+        with patch.object(hub.Handler, "ui_health", lambda handler, query: ran.append(1)):
+            for _ in range(2):
+                head = socket.create_connection(("127.0.0.1", port), timeout=5)
+                self.addCleanup(head.close)
+                head.sendall(f"GET /ui/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n".encode())    # no end yet
+                heads.append(head)
+            ports, deadline = {head.getsockname()[1] for head in heads}, time.monotonic() + 5
+            while time.monotonic() < deadline:
+                with hub.CALLS:
+                    if sum(h.client_address[1] in ports and h.conn_state == "head" for h in hub.CONNECTIONS) == 2:
+                        break
+                time.sleep(0.01)
+            with hub.CALLS:
+                hub.CLOSING.set()                           # the drain ended (after_serving)
+            heads[0].sendall(b"\r\n")                      # its head came whole after that, before the last pass
+            self.assertEqual(heads[0].recv(1), b"")         # the hub ended it, with no answer
+            hub.quiet_connections_end(fresh=True)           # the stop's last pass
+            self.assertEqual(heads[1].recv(1), b"")         # it ended this one, whose head still came
+            self.assertTrue(hub.calls_drained(5))
+        self.assertEqual(ran, [])
+
     def test_a_connection_that_the_stop_ended_begins_no_request_also_with_bytes_that_wait(self):
         """Linux gives the bytes that came before a shutdown to the next read (macOS drops them), so the handler of
         a connection that the stop ended refuses the request itself, before it counts or runs it."""
         handler = hub.Handler.__new__(hub.Handler)
-        handler.late, handler.in_call, handler.conn_fresh, handler.close_connection = True, False, False, False
+        handler.late, handler.in_call, handler.close_connection = True, False, False
         before = hub.CALLS_OPEN[0]
         self.assertFalse(handler.parse_request())
         self.assertEqual((handler.close_connection, handler.in_call, hub.CALLS_OPEN[0]), (True, False, before))
@@ -646,7 +675,7 @@ class Serving(OwnerAPI):
         self.assertTrue(hub.calls_drained(5))
 
     def test_a_connection_whose_handling_fails_ends_its_counts(self):
-        before = (hub.CALLS_OPEN[0], hub.CALLS_FRESH[0], len(hub.CONNECTIONS))
+        before = (hub.CALLS_OPEN[0], len(hub.CALLS_FRESH), len(hub.CONNECTIONS))
         port = int(self.serve().rsplit(":", 1)[1])
         with patch.object(hub.Handler, "handle_one_request", side_effect=ValueError("the hub's own")), \
                 contextlib.redirect_stderr(io.StringIO()):
@@ -656,11 +685,11 @@ class Serving(OwnerAPI):
                 self.assertEqual(s.recv(1), b"")
             s.close()
             deadline = time.monotonic() + 5
-            while (hub.CALLS_OPEN[0], hub.CALLS_FRESH[0], len(hub.CONNECTIONS)) != before and \
+            while (hub.CALLS_OPEN[0], len(hub.CALLS_FRESH), len(hub.CONNECTIONS)) != before and \
                     time.monotonic() < deadline:
                 time.sleep(0.05)
             time.sleep(0.3)             # the server prints the error after the count ended, still into this capture
-        self.assertEqual((hub.CALLS_OPEN[0], hub.CALLS_FRESH[0], len(hub.CONNECTIONS)), before)
+        self.assertEqual((hub.CALLS_OPEN[0], len(hub.CALLS_FRESH), len(hub.CONNECTIONS)), before)
 
     def test_a_setup_that_does_not_call_the_hubs_own_still_ends_its_counts(self):
         """A test's stand-in setup that calls only the base one (test_answer_write): the request is answered, and the
@@ -668,13 +697,13 @@ class Serving(OwnerAPI):
         base = socketserver.StreamRequestHandler.setup
         for url in (self.serve(), f"http://127.0.0.1:{self.server.server_port}"):
             with self.subTest(url=url), patch.object(hub.Handler, "setup", lambda handler: base(handler)):
-                before = (hub.CALLS_OPEN[0], hub.CALLS_FRESH[0])
+                before = (hub.CALLS_OPEN[0], len(hub.CALLS_FRESH))
                 with urllib.request.urlopen(url + "/health", timeout=10) as answer:
                     self.assertEqual(answer.status, 200)
                 deadline = time.monotonic() + 5
-                while (hub.CALLS_OPEN[0], hub.CALLS_FRESH[0]) != before and time.monotonic() < deadline:
+                while (hub.CALLS_OPEN[0], len(hub.CALLS_FRESH)) != before and time.monotonic() < deadline:
                     time.sleep(0.05)
-                self.assertEqual((hub.CALLS_OPEN[0], hub.CALLS_FRESH[0]), before)
+                self.assertEqual((hub.CALLS_OPEN[0], len(hub.CALLS_FRESH)), before)
 
 
 if __name__ == "__main__":

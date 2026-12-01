@@ -3029,6 +3029,107 @@ class GoogleHub(OwnerAPI):
         self.assertEqual(self.link("x" * 43)[0], 404)
         self.assertEqual(self.fake.names().count("drive_download"), 1)
 
+    def test_a_download_that_breaks_reads_as_cut_and_never_as_whole(self):
+        """A Drive file has no length that the hub can give, and the end of the connection ended it: so a download that
+        broke (Google's read, Google's answer that ended before its Content-Length, which http.client reads as an end
+        with no error, or a client that read too slowly for Handler.timeout) read as a whole file, and its one-time
+        link was used. Its parts now go in chunks, and a break sends no last one. A client of HTTP/1.0, which takes no
+        chunks, gets Google's length when Google gave one; with none, each end of its connection but the whole file's
+        is a reset: a break in the handler, and also the close of the socket by an exec or the end of the hub's
+        process, which a planned restart brings when its drain ends while a file goes, and no step of the handler
+        sees. A whole file still ends with the end of the connection."""
+        self.ready(drive="read")
+        pdf, release = b"%PDF-1.7 " + b"x" * 65527, threading.Event()
+        self.addCleanup(release.set)
+
+        class Breaks:
+            def __init__(self, end=None):
+                self.parts, self.end = [pdf], end
+
+            def read(self, n):
+                if self.parts:
+                    return self.parts.pop()
+                if self.end is not None:
+                    return self.end()
+                raise OSError("Google's read broke")
+
+            def close(self):
+                pass
+
+        def sized(length):  # Google's answer with this Content-Length, whose connection ends after the 65536 bytes
+            class Wire:
+                @staticmethod
+                def makefile(mode):
+                    return io.BytesIO(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s" % (length, pdf))
+            answer = http.client.HTTPResponse(Wire())
+            answer.begin()
+            return answer
+
+        def stalls():       # the end of the process comes while Google's next read waits
+            release.wait(10)
+            raise OSError("Google's read broke")
+
+        for upstream in (Breaks, lambda: sized(131072)):
+            self.fake.drive_download = lambda access, file, made=upstream: (made(), "application/pdf", file["name"])
+            token = self.token(self.ok("drive_read", {"file_id": "pdf1"}))
+            conn = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=10)
+            self.addCleanup(conn.close)
+            conn.request("GET", f"/google/file/{token}")
+            answer = conn.getresponse()
+            self.assertEqual((answer.status, answer.getheader("Transfer-Encoding")), (200, "chunked"))
+            with self.assertRaises(http.client.IncompleteRead, msg=upstream) as cut:
+                answer.read()
+            self.assertEqual(len(cut.exception.partial), 65536)
+
+        def ten(upstream, ends=None):
+            """GET with HTTP/1.0 of a new link, whose file comes from `upstream`: its head, its body and whether a reset
+            ended it. ends: what ends the hub's side once the first part came."""
+            self.fake.drive_download = lambda access, file: (upstream(), "application/pdf", file["name"])
+            token = self.token(self.ok("drive_read", {"file_id": "pdf1"}))
+            data, reset = b"", False
+            with socket.create_connection(("127.0.0.1", self.server.server_port), timeout=10) as raw:
+                raw.sendall(f"GET /google/file/{token} HTTP/1.0\r\nHost: 127.0.0.1:{self.server.server_port}\r\n\r\n"
+                            .encode())
+                try:
+                    while part := raw.recv(65536):
+                        data += part
+                        if ends and len(data.partition(b"\r\n\r\n")[2]) == len(pdf):
+                            with hub.CALLS:
+                                ends(next(h for h in hub.CONNECTIONS if h.client_address[1] == raw.getsockname()[1]))
+                            ends = None
+                except ConnectionResetError:
+                    reset = True
+            head, _, body = data.partition(b"\r\n\r\n")
+            self.assertTrue(head.startswith(b"HTTP/1.1 200 "), data[:100])
+            self.assertNotIn(b"Transfer-Encoding", head)
+            return head, body, reset
+
+        def length(head):
+            return next((line.split(b":")[1].strip() for line in head.split(b"\r\n")[1:]
+                         if line.lower().startswith(b"content-length:")), None)
+
+        head, _, reset = ten(Breaks)                            # no length: a break in the handler is a reset
+        self.assertEqual((length(head), reset), (None, True))
+        head, body, _ = ten(lambda: sized(131072))              # Google's length: a cut file reads as cut
+        self.assertEqual(length(head), b"131072")
+        self.assertLess(len(body), 131072)
+        for whole, said in ((lambda: sized(65536), b"65536"), (lambda: Breaks(end=bytes), None)):    # a whole file
+            head, body, reset = ten(whole)
+            self.assertEqual((length(head), body, reset), (said, pdf, False))
+        # the hub's process ends while the file goes: the kernel closes its socket, as an exec or the exit does
+        head, body, reset = ten(lambda: Breaks(end=stalls), ends=lambda handler: os.close(handler.connection.detach()))
+        self.assertEqual((length(head), body, reset), (None, pdf, True))
+        release.set()
+        broke = f"google download report.pdf of owner@example.com for T-{self.work} broke after 65536 bytes"
+
+        def lines():
+            return sorted(r["what"] for r in hub.q("SELECT what FROM log WHERE agent='dev' AND what LIKE "
+                                                   "'google download%'"))
+        deadline = time.monotonic() + 10
+        while len(lines()) < 7 and time.monotonic() < deadline:     # the last one, once Google's read gave up
+            time.sleep(0.05)
+        self.assertEqual(lines(), sorted([broke] * 5 + [broke.replace(" broke after", ":")] * 2))
+
     def test_an_upload_link_makes_the_write_and_its_receipt_keeps_the_result(self):
         self.ready(drive="write")
         rid = str(uuid.uuid4())

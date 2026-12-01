@@ -36,6 +36,7 @@ import hmac
 import html
 import http.client
 import inspect
+import io
 import ipaddress
 import json
 import math
@@ -51,6 +52,7 @@ import socket
 import socketserver
 import sqlite3
 import stat
+import struct
 import subprocess
 import sys
 import threading
@@ -47962,6 +47964,14 @@ def google_secret_in(data):
                               ("\\" in text and _secret_spans.__wrapped__(json_plain(text), key)))
 
 
+def google_upload_open(token):
+    """True while the one-time upload link of this token can still take a file (google_file, which also checks its
+    task): the hub reads no file's body for any other (Handler.file_sender_allowed)."""
+    with GOOGLE_LOCK:
+        link = GOOGLE["links"].get(token)
+        return bool(link) and link["kind"] == "upload" and link["ends"] >= now()
+
+
 def google_link_alive(agent, rid):
     with GOOGLE_LOCK:
         return any(v["kind"] == "upload" and v["command"][:2] == (agent, rid) and v["ends"] >= now()
@@ -95598,6 +95608,8 @@ COPY_PIECE = 1024 * 1024            # what a copy reads, packs or sums at a time
 COPY_SEND_PIECE = 16 * COPY_PIECE   # what one sendfile of a copy's answer sends at most (send_file)
 COPY_IDLE = 300                     # seconds in which the client of a copy takes nothing: then the copy's answer ends
 BODY_IDLE = 60                      # seconds of silence in a request's body before the hub ends its read (Handler.do_POST)
+BODY_MOST = 120                     # seconds in which an ordinary body, not a file's bytes, comes whole (Handler.do_POST)
+UPLOAD_RATE = 16384                 # bytes a second at least that a file's body comes at, past BODY_MOST (Handler.do_POST)
 # What a copy leaves free on the disk of the records beside its own files: room for what the hub writes in the minutes of
 # a copy (the write-ahead file is held at 64 MiB, an attachment is 25 MiB, a delivery 24 MiB). Not DISK_LOW: the copy
 # was made in memory before 22 November 2026 and needed no disk, so a reserve of 2 GiB refused the daily copy of a hub on
@@ -100061,9 +100073,12 @@ STOPPING = Stopping()                       # the hub takes no new connection: a
 SERVING = {"server": None, "exec": False, "exit": False, "execed": False}
 CALLS = threading.Condition()
 CALLS_OPEN = [0]        # the requests that a Handler reads or answers now (Handler.parse_request)
-CALLS_FRESH = [0]       # the connections that the hub's server accepted and that sent no request yet (Handler.setup)
-CONNECTIONS = set()     # the Handler of each open connection, with its state: fresh, busy or idle (under CALLS)
-CLOSING = threading.Event()     # the stop ended the silent connections: one that comes to its Handler later ends too
+# The socket of each connection that the hub's server accepted and that sent no request yet (HubServer.process_request,
+# Handler.fresh_ends), under CALLS. The socket itself and not a count: each end of it is a discard, which can come
+# twice or for a socket that was never added, so an interrupt at any step counts it neither twice nor for ever.
+CALLS_FRESH = set()
+CONNECTIONS = set()     # the Handler of each open connection, with its state: fresh, head, busy or idle (under CALLS)
+CLOSING = threading.Event()     # the stop's drain ended: no request begins from now on (Handler.parse_request)
 
 
 def code_started():
@@ -100079,15 +100094,23 @@ def code_started():
     return at
 
 
-def calls_begin(fresh=False):
+def calls_begin():
     with CALLS:
-        (CALLS_FRESH if fresh else CALLS_OPEN)[0] += 1
+        CALLS_OPEN[0] += 1
 
 
-def calls_end(fresh=False):
+def calls_end():
     with CALLS:
-        (CALLS_FRESH if fresh else CALLS_OPEN)[0] -= 1
+        CALLS_OPEN[0] -= 1
         CALLS.notify_all()
+
+
+def fresh_end(sock):
+    """The connection of this socket sent its first request, or ended: it is fresh no more (CALLS_FRESH)."""
+    with CALLS:
+        if sock in CALLS_FRESH:
+            CALLS_FRESH.discard(sock)
+            CALLS.notify_all()
 
 
 def calls_drained(most=DRAIN_MOST, fresh=FRESH_MOST):
@@ -100100,12 +100123,12 @@ def calls_drained(most=DRAIN_MOST, fresh=FRESH_MOST):
     with CALLS:
         while True:
             fresh_left = begun + fresh - time.monotonic()
-            if CALLS_OPEN[0] <= 0 and (CALLS_FRESH[0] <= 0 or fresh_left <= 0):
+            if CALLS_OPEN[0] <= 0 and (not CALLS_FRESH or fresh_left <= 0):
                 return True
             left = begun + most - time.monotonic()
             if left <= 0:
                 return False
-            CALLS.wait(min(left, fresh_left) if CALLS_FRESH[0] > 0 and fresh_left > 0 else left)
+            CALLS.wait(min(left, fresh_left) if CALLS_FRESH and fresh_left > 0 else left)
 
 
 def stop_serving():
@@ -100272,14 +100295,15 @@ def on_stop_signal(signum, frame):
 
 
 def quiet_connections_end(fresh):
-    """The kept connections that wait for their next request end now (shutdown), and with `fresh` also the accepted
-    ones that have sent nothing yet: no request can then begin on a connection of this code, also not while the
-    stop waits for LOCK, where a request that took LOCK first could write and then lose its answer at the exec. Their
-    clients see the end of the connection and send their next request on a new one, which waits in the queue. A
-    request that arrives at the same moment is cut, as at any stop. The hub's port only: the connected apps' socket
-    takes no new request after the stop's start (after_serving), and its open ones are not waited for."""
+    """The kept connections that wait for their next request end now (shutdown), and with `fresh` (the stop's last
+    pass, once its drain ended) also the accepted ones that have sent nothing yet and those whose head still comes:
+    no request can then begin on a connection of this code, also not while the stop waits for LOCK, where a request
+    that took LOCK first could write and then lose its answer at the exec. Their clients see the end of the
+    connection and send their next request on a new one, which waits in the queue. A request that arrives at the same
+    moment is cut, as at any stop. The hub's port only: the connected apps' socket takes no new request after the
+    stop's start (after_serving), and its open ones are not waited for."""
     with CALLS:
-        quiet = [h for h in CONNECTIONS if h.conn_state == "idle" or fresh and h.conn_state == "fresh"]
+        quiet = [h for h in CONNECTIONS if h.conn_state == "idle" or fresh and h.conn_state in ("fresh", "head")]
         for h in quiet:
             h.late = True       # Linux still reads what waits in the socket after a shutdown: parse_request refuses it
     for h in quiet:
@@ -100313,7 +100337,7 @@ def after_serving(server):
     if SERVING["exit"]:
         server.socket.close()           # a stop that came during the drain of a restart in place
     with CALLS:
-        CLOSING.set()                   # a connection whose thread comes to its Handler after this ends there
+        CLOSING.set()                   # a connection whose thread or head comes after this ends there (Handler)
     quiet_connections_end(fresh=True)
     if LOCK.acquire(timeout=DRAIN_MOST):
         error_reports_stopping()        # a stop that the hub planned: its next start sends no early report for it
@@ -101271,20 +101295,178 @@ def teams_code_view():
                            "waited": teams_waited()}}
 
 
+# The hub's connections (item R11 of the architecture plan of 1 December 2026). Each connection that the hub accepts
+# has a thread of its own until it ends, and before, nothing bounded them: a client that opened sockets and sent
+# nothing, or that asked and never read its answer, held a thread each, for ever. Now:
+# - CONN_MOST connections at a time. One more ends the connection that has been quiet the longest (one that waits for
+#   its first request or for its next one, or whose request still comes), and takes its place; with none quiet, it
+#   gets 503 at once. A connection that waits for a request ends before one whose client is sending one, and one whose
+#   request runs is never ended for another one (HubServer.conn_admitted).
+# - LONG_MOST requests at a time that wait for news (Handler.waits_long); one more gets 503 at once. So the long waits
+#   never hold more than half of the places.
+# - UPLOAD_MOST bodies of files at a time that still come (Handler.do_POST), each of a sender that its route takes, and
+#   within BODY_MOST seconds and one more for each UPLOAD_RATE bytes; one more gets 503 at once. Every other body comes
+#   whole within BODY_MOST seconds. So a client that sends a byte now and then holds no place for long, and the uploads
+#   never hold more than a sixteenth of the places.
+# - Handler.timeout: the seconds of silence that one read or one write of a request may take, its head's included,
+#   and that a kept connection waits for its next request. A client that keeps an idle connection longer, and sends a
+#   POST on it at the moment that the hub closes it, gets the error of a lost connection: URLSession does not send a
+#   POST again then (Chat and files, 26 November 2026).
+# - SEND_RATE: an answer that its client takes more slowly than this many bytes a second, after the time of one write,
+#   ends with its connection (Handler.head_and_body_out); a copy and a fetch of the code have times of their own.
+CONN_MOST = 512
+LONG_MOST = CONN_MOST // 2
+UPLOAD_MOST = CONN_MOST // 16
+SEND_RATE = 8192
+GIVE_WAIT = 1                   # seconds that an accept waits for the thread of the quiet connection that it ended
+BUSY_SEND = 0.5                 # seconds that an accept waits at most to give its 503 to a client
+FULL_EVERY = 60                 # seconds between two lines of the hub's output that say that its places are full
+BUSY_SAID = refusal_words.answer("hub_busy")      # the body of each 503 of a full hub, its long waits and its uploads
+# The 503 of a full hub, which goes before the hub reads the request: BUSY_SAID, the words and the code that each
+# refusal that a person can meet has (COORDINATION.md rule 8), or no body for a request that can be a HEAD, whose answer
+# has none (RFC 9112, 6.3 and 9.6), and for one whose method did not come yet (busy_bytes).
+BUSY_ANSWER = b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 2\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+BUSY_TEXT = json.dumps(BUSY_SAID).encode()
+BUSY_ANSWER_SAID = (b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nRetry-After: 2\r\n"
+                    b"Connection: close\r\nContent-Length: %d\r\n\r\n%s" % (len(BUSY_TEXT), BUSY_TEXT))
+
+
+def busy_bytes(sock):
+    """The full hub's 503 for the new connection of this non-blocking socket: BUSY_ANSWER_SAID once the first bytes of
+    its request came and they are not those of a HEAD, else BUSY_ANSWER. A peek, with no wait, which takes no byte
+    from the socket (refused_end reads them)."""
+    try:
+        first = sock.recv(5, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+    except OSError:                 # BlockingIOError: no byte came yet
+        first = b""
+    return BUSY_ANSWER if b"HEAD ".startswith(first) else BUSY_ANSWER_SAID
+
+
+def refused_end(sock):
+    """The end of a connection whose answer went and whose request the hub did not read (a 503 of a full hub, or of a
+    long wait, whose POST has a body): a socket that closes with bytes that nobody read sends a reset, not the end of
+    the connection, and a reset can take the answer from its client before the client reads it (RFC 9112, 9.6). So
+    the end of the answer goes first (SHUT_WR), and then the bytes that came are read, with no wait: 64 KiB at most."""
+    with contextlib.suppress(OSError):
+        sock.shutdown(socket.SHUT_WR)
+        sock.setblocking(False)         # BlockingIOError once nothing more waits
+        for _ in range(16):
+            if not sock.recv(4096):
+                break
+
+
 class HubServer(ThreadingHTTPServer):
     """The hub's HTTP server, with a listen backlog of 64 and not socketserver's 5. An app that opens a page reads a
     dozen routes or more at once, and a connection that finds the backlog full is refused: the app reads that as a
-    failed read and shows its reading as old ("Last reading") while the hub is well (29 October 2026)."""
+    failed read and shows its reading as old ("Last reading") while the hub is well (29 October 2026).
+
+    Its connections are bounded (CONN_MOST, LONG_MOST, UPLOAD_MOST), and each one sends with TCP_NODELAY: Nagle's rule
+    held the last small packet of a write until the client had acknowledged the one before it, one round trip more."""
     request_queue_size = 64
     counts_connections = True       # a stop waits for a connection from its accept on (Handler.setup)
+    conn_limit, long_limit, upload_limit = CONN_MOST, LONG_MOST, UPLOAD_MOST       # a test's server can take fewer
+
+    def __init__(self, *args, **kwargs):
+        # The socket of each connection that holds a place, from its accept to its close, under CALLS: "accepted"
+        # until its own thread takes it, then "taken". Its entry is its place: no count of them is kept beside it.
+        self.places = {}
+        self.long_slots = threading.BoundedSemaphore(self.long_limit)   # a request that waits for news
+        self.upload_slots = threading.BoundedSemaphore(self.upload_limit)   # a file's body that still comes
+        self.full_said = -FULL_EVERY
+        super().__init__(*args, **kwargs)
+
+    def get_request(self):
+        try:
+            return super().get_request()
+        except OSError as e:
+            if e.errno in (errno.EMFILE, errno.ENFILE):
+                time.sleep(0.05)        # out of files for a moment: never a loop that spins (as gate.py's accept)
+            raise
 
     def process_request(self, request, client_address):
-        calls_begin(fresh=True)         # in the thread that accepted it, before its own thread starts
+        """The place of a new connection, and its count among the fresh connections, which its Handler ends: its
+        socket's entry in `places`, and its socket in CALLS_FRESH. Its own thread takes the place
+        (process_request_thread), or this thread gives both back when a step here raised before that thread took it:
+        an interrupt in Thread.start's wait (SIGINT on a hub started by hand) can come before that thread began or
+        after. Each step adds or changes one entry under CALLS, and each end of one removes it, also twice, so an
+        interrupt at any step neither keeps a place or a count for ever nor gives one back twice."""
+        with contextlib.suppress(OSError):
+            request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         try:
+            if not self.conn_admitted(request):
+                self.busy_answer(request)
+                return
+            with CALLS:
+                CALLS_FRESH.add(request)        # before its own thread starts: a stop waits for it from now on
             super().process_request(request, client_address)
-        except BaseException:           # no thread started for it, so no Handler ends the count
-            calls_end(fresh=True)
+        except BaseException:
+            with CALLS:
+                if self.places.get(request) == "accepted":      # its own thread did not take it: no Handler ends it
+                    del self.places[request]
+                    CALLS_FRESH.discard(request)
+                    CALLS.notify_all()
             raise
+
+    def process_request_thread(self, request, client_address):
+        with CALLS:
+            taken = self.places.get(request) == "accepted"
+            if taken:
+                self.places[request] = "taken"
+        if not taken:           # process_request gave its place back: no Handler for it
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request_thread(request, client_address)
+        finally:                # after shutdown_request: its socket is closed too
+            with CALLS:
+                self.places.pop(request, None)
+                CALLS_FRESH.discard(request)    # also when its Handler did not begin: it never ends it twice
+                CALLS.notify_all()              # an accept that waits for a place (conn_admitted)
+
+    def conn_admitted(self, request):
+        """True when the connection of `request`, which the hub accepts now, got a place: its entry in `places`. When
+        each place is taken, a quiet connection ends: of those whose client sent no byte of a request yet (waiting for
+        their first request or their next one), the one quiet the longest (quiet_since); with none, of those whose
+        request comes (a part of its first line, or of its head), the one whose client sent its last byte the longest
+        ago, because a client that is sending loses nothing that it did not send. Its thread then ends at once and
+        gives its place. One whose request runs is never ended here: a long wait ends by its own time, and an answer
+        that its client does not read by Handler.timeout and SEND_RATE. False when no connection is quiet, or when the
+        ended one's thread did not end within GIVE_WAIT seconds."""
+        with CALLS:
+            if len(self.places) < self.conn_limit:
+                self.places[request] = "accepted"
+                return True
+            quiet = [h for h in CONNECTIONS
+                     if h.server is self and not h.late and h.conn_state in ("fresh", "idle", "head")]
+            oldest = min(quiet, key=lambda h: (h.asking or h.conn_state == "head", h.quiet_since), default=None)
+            if oldest is None:
+                return False
+            oldest.late = True          # parse_request runs nothing that it still reads (as quiet_connections_end)
+        with contextlib.suppress(OSError):
+            oldest.connection.shutdown(socket.SHUT_RDWR)
+        with CALLS:
+            if not CALLS.wait_for(lambda: len(self.places) < self.conn_limit, GIVE_WAIT):
+                return False
+            self.places[request] = "accepted"
+            return True
+
+    def busy_answer(self, request):
+        """The 503 of a full hub (busy_bytes), whole, and the end of the connection after it (refused_end): a client
+        that sent its request before the accept gets no reset."""
+        self.said_full("a new connection got 503: each place is held by a request that runs")
+        with contextlib.suppress(OSError):
+            request.setblocking(False)      # the peek waits for nothing
+            answer = busy_bytes(request)
+            request.settimeout(BUSY_SEND)   # a new socket takes these few bytes at once: never a long wait
+            request.sendall(answer)
+            refused_end(request)
+        self.shutdown_request(request)
+
+    def said_full(self, line):
+        """A line in the hub's output while its places are full, once a minute at most."""
+        if time.monotonic() >= self.full_said + FULL_EVERY:
+            self.full_said = time.monotonic()
+            print(f"The hub is full: {line}.", flush=True)
 
     def handle_error(self, request, client_address):
         """A client that ended its connection is no error of the hub's. do_GET and do_POST say so for an answer that
@@ -104313,13 +104495,47 @@ def delivery_still_due(rows):
             delivery_due(r, json.loads(r["extra"] or "{}"), match.get(r["id"]))]
 
 
+class HeardIO(io.RawIOBase):
+    """The reads of one connection's socket, under its Handler's rfile: each one that brings bytes calls `heard`, also
+    while a request line or a head comes that is not whole yet, which http.server reads in one call. So the hub knows
+    when its client last sent a byte (HubServer.conn_admitted). Its close closes the socket's own reader, which is the
+    socket's last file (google_download's reset)."""
+
+    def __init__(self, raw, heard):
+        super().__init__()
+        self.raw, self.heard = raw, heard
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        n = self.raw.readinto(buffer)
+        if n and self.heard:
+            self.heard()
+        return n
+
+    def fileno(self):
+        return self.raw.fileno()
+
+    def close(self):
+        if not self.closed:
+            self.heard = None       # no cycle through its Handler, which then goes at its last reference
+            self.raw.close()
+        super().close()
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "FleetPilotHub/0.1"
+    timeout = 20            # seconds of silence in one read or write, a head's too, and before each request
 
     # A connection's values before setup sets them, for a stand-in setup of a test that does not call this one
-    # (test_answer_write): not in CONNECTIONS, and conn_fresh None says "as the server counted it" (fresh_ends).
-    conn_fresh, in_call, conn_state, late = None, False, "idle", False
+    # (test_answer_write): not in CONNECTIONS.
+    in_call, conn_state, late = False, "idle", False
+    # Since when its client sent nothing (HubServer.conn_admitted): the connection's start, the end of its last answer,
+    # or the last byte that came (heard); whether a byte of its next request came, until that request ends (asking);
+    # and the place of a request that waits for news (waits_long), which handle_one_request gives back.
+    quiet_since, asking, long_held = 0.0, False, None
     # The owner device that ui_allowed took this request for, or None for the owner's computer: set at each call of it,
     # because one handler serves every request of a keep-alive connection, and a device until a call sets it.
     ui_device = ""
@@ -104330,13 +104546,17 @@ class Handler(BaseHTTPRequestHandler):
     def setup(self):
         """Each connection is in CONNECTIONS until it ends, with its state: `fresh` from the accept of the hub's own
         server (HubServer.process_request counts it then) until its first request begins, so that one that came just
-        before a stop is answered whether or not its thread has read its request yet; `busy` while a request is read
-        and answered; `idle` while a kept connection waits for its next request, which a stop ends
-        (quiet_connections_end). Another server counts from the first line of a request (parse_request)."""
-        self.conn_fresh = bool(getattr(self.server, "counts_connections", False))
-        self.in_call, self.conn_state, self.late = False, "fresh" if self.conn_fresh else "idle", False
+        before a stop is answered whether or not its thread has read its request yet; `head` while the head of a
+        request comes, and `busy` while it is answered; `idle` while a kept connection waits for its next request,
+        which a stop ends (quiet_connections_end). Another server counts from the first line of a request
+        (parse_request). The socket's time is Handler.timeout (socketserver's setup sets it), and its reads go through
+        HeardIO, which notes each byte that comes (heard)."""
+        self.in_call, self.late, self.asking = False, False, False
+        self.conn_state = "fresh" if getattr(self.server, "counts_connections", False) else "idle"
+        self.quiet_since = time.monotonic()
         try:
             super().setup()
+            self.rfile = io.BufferedReader(HeardIO(self.rfile.detach(), self.heard))
         except BaseException:           # socketserver calls finish() only after a setup that ended well
             self.fresh_ends()
             raise
@@ -104348,12 +104568,12 @@ class Handler(BaseHTTPRequestHandler):
                 self.connection.shutdown(socket.SHUT_RDWR)
 
     def fresh_ends(self):
-        fresh = self.conn_fresh
-        if fresh is None:               # setup did not run: HubServer.process_request counted it all the same
-            fresh = bool(getattr(getattr(self, "server", None), "counts_connections", False))
-        self.conn_fresh = False
-        if fresh:
-            calls_end(fresh=True)
+        fresh_end(getattr(self, "request", None))      # a socket that HubServer.process_request counted, or none
+
+    def heard(self):
+        """Bytes of its client came (HeardIO): it is quiet since now, and one that waited for a request has one that
+        comes, a part of its line or of its head, which ends after a silent one (HubServer.conn_admitted)."""
+        self.quiet_since, self.asking = time.monotonic(), True
 
     def finish(self):
         try:
@@ -104371,29 +104591,109 @@ class Handler(BaseHTTPRequestHandler):
         (calls_drained). The wait of a kept connection for its next request is no request. A connection that the stop
         ended (late) begins no request: Linux gives the bytes that came before its shutdown to the next read, and a
         request that ran then could write and lose its answer at the exec (the reviewer's point of 16 November 2026).
-        It gets no answer, and its client sends the request again on a new connection."""
-        if self.late:
+        It gets no answer, and its client sends the request again on a new connection. The same for a connection that
+        HubServer.conn_admitted ended while its head came: its state goes from `head` to `busy` under CALLS, so either
+        that end came first and its request does not run, or the request runs and that end never takes it. And the same
+        once the drain of a stop ended (CLOSING), which the step to `busy` reads under CALLS too: a head that still came
+        then (the stop's last pass ends it, quiet_connections_end) runs nothing that the exec or the exit would cut. A
+        request counts from its `head` on, in the same step, so a drain never reads none while a head comes."""
+        with CALLS:
+            late = self.late or CLOSING.is_set()
+            if not late:
+                self.conn_state, self.quiet_since = "head", time.monotonic()
+                if not self.in_call:
+                    calls_begin()       # before the fresh count ends, so that the two never read as none
+                    self.in_call = True
+        if late:
             self.close_connection = True
             return False
-        if not self.in_call:
-            calls_begin()               # before the fresh count ends, so that the two never read as none
-            self.in_call = True
-        self.conn_state = "busy"
         self.fresh_ends()
-        return super().parse_request()
+        if not super().parse_request():
+            return False
+        with CALLS:
+            late = self.late or CLOSING.is_set()
+            if not late:
+                self.conn_state = "busy"
+        if late:
+            self.close_connection = True
+            return False
+        return self.long_wait_admitted()
+
+    def waits_long(self):
+        """True for a request whose route waits for news before it answers: GET /ui/wait (WAIT_MAX), /events/<agent>
+        and /bridge/out (50 seconds at most) with a wait above 0, or with none named, and POST /hook/permission, which
+        holds an ask HOOK_POLL seconds, or hook_wait. None of them reads its socket while it waits, so Handler.timeout
+        never ends one."""
+        parts, query = self.route()
+        if self.command == "POST":
+            return len(parts) == 4 and parts[:2] == ["hook", "permission"]
+        if self.command not in ("GET", "HEAD") or not (
+                parts in (["ui", "wait"], ["bridge", "out"]) or len(parts) == 2 and parts[0] == "events"):
+            return False
+        try:
+            return float(query.get("wait") or 1) > 0
+        except ValueError:
+            return False                # its route refuses it at once
+
+    def long_wait_admitted(self):
+        """True when this request takes no place of a long wait, or got one (HubServer.long_slots); else False, with
+        the answer 503 (busy_refused). A helper asks such a request again after a pause (fleet.ask_permission, Helper's
+        poll)."""
+        slots = getattr(self.server, "long_slots", None)
+        if slots is None or not self.waits_long():
+            return True
+        if slots.acquire(blocking=False):
+            self.long_held = slots
+            return True
+        return self.busy_refused("a long wait got 503: as many wait as the hub lets wait")
+
+    def busy_refused(self, line):
+        """The 503 of a request that finds each place of its kind taken, sent at once, and the end of its connection,
+        because a POST's body is not read: after the answer, as a full hub's 503 ends (refused_end), so its client
+        reads it with no reset. `line` goes to the hub's output (HubServer.said_full). False."""
+        self.server.said_full(line)
+        self.close_connection = True
+        self.json(503, BUSY_SAID, {"Retry-After": "2", "Connection": "close"})
+        refused_end(self.connection)
+        return False
 
     def handle_one_request(self):
         """One request of a connection. While the hub stops (STOPPING), the connection ends after its answer, so that
-        the client's next request goes on a new connection, which the new code takes."""
+        the client's next request goes on a new connection, which the new code takes. A connection waits
+        Handler.timeout seconds for its first request and for each next one, and then ends."""
+        kept = False
         try:
             super().handle_one_request()
+            kept = not self.close_connection
         finally:
+            if self.long_held is not None:
+                self.long_held.release()
+                self.long_held = None
             if self.in_call:
                 self.in_call = False
                 calls_end()
-            self.conn_state = "idle"
+            self.conn_state, self.quiet_since = "idle", time.monotonic()
             if STOPPING.is_set():
-                self.close_connection = True
+                self.close_connection, kept = True, False
+            self.asking = kept and self.next_request_came()     # until now as the request left it: True
+
+    def next_request_came(self):
+        """True when a byte of the next request on this kept connection came already: in rfile's buffer, which can
+        read the end of a request and the start of the next one in one read of the socket (its next read of the
+        socket then comes only when that buffer has no whole line), or in the socket, which this reads with no wait
+        (and HeardIO hears it). So such a connection ends after a silent one (HubServer.conn_admitted)."""
+        peek = getattr(self.rfile, "peek", None)
+        if peek is None:
+            return False
+        kept = self.connection.gettimeout()
+        try:
+            self.connection.settimeout(0)       # a read of the socket gives None now, never a wait
+            return bool(peek(1))
+        except (OSError, ValueError):           # the client ended it, or a route closed its socket
+            return False
+        finally:
+            with contextlib.suppress(OSError):
+                self.connection.settimeout(kept)
 
     def send_response(self, code, message=None):
         """And while the hub stops, each answer says so: `Connection: close`, so that no client sends a next request
@@ -104417,32 +104717,52 @@ class Handler(BaseHTTPRequestHandler):
         """The end of the head and the body, to the socket in ONE write. Before, end_headers() wrote the head and then
         a second write sent the body. The head left alone in a small packet, and the kernel then held the last packet
         of the body that was not full until the client had acknowledged that small packet (Nagle's rule with
-        Minshall's change, tcp_nagle_check in Linux: the hub sets no TCP_NODELAY). So each answer on a kept connection
-        took one round trip more: the whole body of a small answer, and the last packet of a large one. From the
-        owner's Mac, at a round trip of 56 ms, the body of a 409 of 50 bytes came 0.056 s after its head
+        Minshall's change, tcp_nagle_check in Linux: the hub set no TCP_NODELAY then). So each answer on a kept
+        connection took one round trip more: the whole body of a small answer, and the last packet of a large one. From
+        the owner's Mac, at a round trip of 56 ms, the body of a 409 of 50 bytes came 0.056 s after its head
         (10 November 2026).
 
         The bytes are the same as before. send_response() and send_header() put the head in the buffer of http.server,
         as always, and this adds the same blank line that end_headers() adds: none for a request of HTTP/0.9, which
         gets no head. sendmsg gives the kernel the head and the body as one write, with no copy of the body. When the
-        kernel takes only a part, the next call sends the rest. TCP_NODELAY also stops the wait, but then each head
-        leaves alone in a packet of its own. A body that is a file goes after its head in pieces (send_file)."""
+        kernel takes only a part, the next call sends the rest. HubServer's TCP_NODELAY also stops the wait, and with
+        this one write a small answer still leaves in one packet, not in two. A body that is a file goes after its head
+        in pieces (send_file).
+
+        Each write waits Handler.timeout seconds at most for room in the socket, and the whole answer that time and one
+        second for each SEND_RATE bytes: a client that reads nothing, or reads a few bytes now and then, holds no
+        thread for long. So a write never waits past that end either: its socket's time is what is left until then.
+        TimeoutError then, which ends the connection (do_GET, do_POST, handle_one_request), and also when a write ended
+        after that end, the last one too: its thread can go on late, after the kernel took the bytes."""
         if self.request_version != "HTTP/0.9":
             self._headers_buffer.append(b"\r\n")
         parts = [memoryview(part) for part in (b"".join(getattr(self, "_headers_buffer", ())), body) if part]
         self._headers_buffer = []
-        while parts:
-            sent = self.connection.sendmsg(parts)
-            while parts and sent >= parts[0].nbytes:
-                sent -= parts.pop(0).nbytes
-            if parts:
-                parts[0] = parts[0][sent:]
+        deadline = time.monotonic() + (self.timeout or 0) + sum(part.nbytes for part in parts) / SEND_RATE
+        kept = self.connection.gettimeout()
+        try:
+            while parts:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError("the client took the answer too slowly")
+                self.connection.settimeout(min(self.timeout or left, left))
+                sent = self.connection.sendmsg(parts)
+                while parts and sent >= parts[0].nbytes:
+                    sent -= parts.pop(0).nbytes
+                if parts:
+                    parts[0] = parts[0][sent:]
+                if time.monotonic() > deadline:
+                    raise TimeoutError("the client took the answer too slowly")
+        finally:
+            with contextlib.suppress(OSError):
+                self.connection.settimeout(kept)
 
     def send_file(self, code, path, size, ctype, headers=None):
         """An answer whose body is the file at `path`, of `size` bytes, which the caller read: the head, then the file
         from the disk to the socket in pieces (socket.sendfile), never whole in the hub's memory (a copy of the fleet,
         ui_backup). A client that takes nothing for COPY_IDLE seconds, or that goes, ends the answer and its connection:
-        the main handler has no such time of its own, and the caller's files stay on the disk until it ends."""
+        the main handler's own time (Handler.timeout) is shorter, and the caller's files stay on the disk until it
+        ends."""
         self.answered = True
         self.send_response(code)
         self.send_header("Content-Type", ctype)
@@ -104549,7 +104869,7 @@ class Handler(BaseHTTPRequestHandler):
                 REFUSED_HOSTS.add((src, shown))
         if first:
             log("hub", f"REFUSED a request from {src} for the Host {shown!r}: 421, not a name of this hub")
-        self.send(421, b"", headers={"Connection": "close"})       # its body stays unread, so the connection ends here
+        self.send(421, b"", headers={"Connection": "close"})       # the connection ends here (a POST's body: do_POST)
         return False
 
     def foreign(self):
@@ -104563,7 +104883,7 @@ class Handler(BaseHTTPRequestHandler):
         return site is None or site.strip().lower() in SAME_SITE or self.foreign()
 
     def origin_allowed(self):
-        """Every POST and DELETE, after the body is read and before any route (devops task 1.1): an Origin is this hub's
+        """Every POST and DELETE, before the body is read and before any route (devops task 1.1): an Origin is this hub's
         own, http:// and a Host that it answers, and never null; then site_allowed. A request with neither header,
         which is every client that is not a browser, passes. ui_allowed keeps its own stricter rule: no Origin."""
         origin = self.headers.get("Origin")
@@ -106887,7 +107207,7 @@ class Handler(BaseHTTPRequestHandler):
     def body_to(self, path, n):
         """The `n` bytes of this request's body into the new file `path` (O_EXCL, O_NOFOLLOW, mode 600), read in pieces
         of COPY_PIECE, never whole in memory: their SHA-256, or None when the client went, or sent nothing for
-        COPY_IDLE seconds (the main handler has no such time of its own)."""
+        COPY_IDLE seconds (the main handler's own time, Handler.timeout, is shorter)."""
         digest, kept = hashlib.sha256(), self.connection.gettimeout()
         with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), "wb") as out:
             try:
@@ -107949,7 +108269,17 @@ class Handler(BaseHTTPRequestHandler):
         return self.google_download(link) if kind == "download" else self.google_upload(link)
 
     def google_download(self, link):
-        """The file from Google, read and sent in parts (a Drive file), or the bytes of a Gmail attachment."""
+        """The file from Google, read and sent in parts (a Drive file), or the bytes of a Gmail attachment. Drive does
+        not always give the length of a file, so its parts go in chunks (HTTP/1.1), and a read or a write that breaks
+        sends no last chunk: the client reads a cut file as cut, where before the end of the connection ended the file,
+        and a write that a slow client held past Handler.timeout gave a cut file that read as whole, for a link that
+        was used. Google's answer that ends before the length that it gave is a break too: http.client then reads no
+        more bytes and raises nothing. A client of HTTP/1.0 takes no chunks: it gets Google's length when Google gave
+        one, so a cut file reads as cut whatever ends it; with none, the end of the connection ends its file, so from
+        the head on each end of that connection is a reset (SO_LINGER 0) until the whole file went. A break in the
+        handler resets it at once, and so does the close of the socket by an exec or the end of the process, which
+        a planned restart can bring while the file goes (calls_drained ends after DRAIN_MOST), and no step of the
+        handler sees."""
         plain, size, account = "text/plain; charset=utf-8", 0, link["account"]
         try:
             if "message_id" in link:
@@ -107977,17 +108307,37 @@ class Handler(BaseHTTPRequestHandler):
             size = len(data)
         else:
             with contextlib.closing(response):
+                chunked = self.request_version not in ("HTTP/0.9", "HTTP/1.0")
+                length = getattr(response, "length", None)      # Google's Content-Length, as http.client read it
+                sized = self.request_version == "HTTP/1.0" and isinstance(length, int) and length >= 0
                 self.send_response(200)
                 for k, v in dict(headers, **{"Content-Type": ctype or "application/octet-stream",
-                                             "Connection": "close"}).items():
+                                             "Connection": "close"},
+                                 **({"Transfer-Encoding": "chunked"} if chunked else
+                                    {"Content-Length": str(length)} if sized else {})).items():
                     self.send_header(k, v)
-                self.end_headers()
-                self.close_connection = True        # the length is not known: the end of the connection ends the file
+                self.close_connection = True
+                cut_resets = not chunked and not sized      # only the end of the connection ends this file
                 try:
+                    if cut_resets:      # before the head: an end after it and before the whole file is a reset
+                        self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                    self.end_headers()
                     for part in iter(lambda: response.read(65536), b""):
-                        self.wfile.write(part)
+                        self.wfile.write(b"%x\r\n%s\r\n" % (len(part), part) if chunked else part)
                         size += len(part)
+                    left = getattr(response, "length", None)        # the bytes of its Content-Length still to come
+                    if isinstance(left, int) and left > 0:
+                        raise ConnectionError(f"Google's answer ended {left} bytes before its length")
+                    if chunked:
+                        self.wfile.write(b"0\r\n\r\n")
+                    if cut_resets:      # the whole file went: the end of the connection now ends it (FIN)
+                        self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 0, 0))
                 except Exception:
+                    if not chunked:     # a reset, at once: shutdown_request would end the connection first (FIN)
+                        with contextlib.suppress(OSError):
+                            self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                            self.connection.close()
+                            self.rfile.close()          # the socket's last file: the socket closes with it
                     log(link["agent"], f"google download {where} broke after {size} bytes")
                     return
         log(link["agent"], f"google download {where}: {size} bytes")
@@ -110625,6 +110975,82 @@ class Handler(BaseHTTPRequestHandler):
     def body(self):
         return self._raw
 
+    def body_parts(self, n, most):
+        """The parts of the `n` bytes of this request's body as they come, until its client ends it: each read waits
+        BODY_IDLE seconds at most, and all of them `most` seconds, else TimeoutError. The caller puts the socket's time
+        back."""
+        ends = time.monotonic() + most
+        while n:
+            wait = min(BODY_IDLE, ends - time.monotonic())
+            if wait <= 0:
+                raise TimeoutError("the body did not come whole in its time")
+            self.connection.settimeout(wait)
+            part = self.rfile.read1(min(n, 65536))     # what came, and never a wait for more
+            if not part:
+                return
+            n -= len(part)
+            yield part
+
+    def body_within(self, n, most):
+        """The `n` bytes of this request's body, or fewer when its client ended it (body_parts). Its parts go into one
+        buffer as they come, which becomes the body with no copy: a file's 50 MiB are never in memory twice, as a join
+        of the parts held them at its end."""
+        kept = io.BytesIO()
+        for part in self.body_parts(n, most):
+            kept.write(part)
+        return kept.getvalue()
+
+    def refused_body_drop(self, n):
+        """After an answer that refused this POST before its body (do_POST): its `n` bytes, read and dropped in an
+        ordinary body's time, so that its client reads that answer and no reset, which a close with bytes unread sends
+        (RFC 9112, 9.6), and a kept connection goes on to its next request. One whose body does not come whole in that
+        time ends."""
+        kept, got = self.connection.gettimeout(), 0
+        try:
+            for part in self.body_parts(n, BODY_MOST):
+                got += len(part)
+        except TimeoutError:
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                self.connection.settimeout(kept)
+        if got != n:
+            self.close_connection = True
+
+    def file_route(self):
+        """True for a POST whose body is a file's bytes, by the route's own parts, as post() reads them: an
+        attachment of the owner's, a file of a chat app's message, one of an agent's Google or attach_file line, and
+        the files of a task's outputs. Such a body is larger than a call's, so it comes at a rate of its own, and its
+        sender's credential is checked before it (do_POST). A frame of a task's screen (1.5 MB at most) is a call's
+        body, as a skill of 4 MiB is."""
+        parts = self.route()[0]
+        return parts in (["ui", "attachments"], ["bridge", "files"]) or \
+            len(parts) == 3 and parts[:2] in (["google", "file"], ["attachment", "file"], ["helper", "outputs"])
+
+    def file_sender_allowed(self):
+        """Before a file's bytes come (do_POST): the check of its route that its head carries, the credential or the
+        one-time line, so that a caller that the route refuses gets that refusal now, and takes no place of the
+        uploads and no time of a file's body. The route checks it again after the body, and that check decides. Else
+        False, with the route's own answer sent."""
+        parts = self.route()[0]
+        if parts == ["ui", "attachments"]:
+            return self.ui_allowed()
+        if parts == ["bridge", "files"]:
+            return self.bridge_allowed()
+        if parts[:2] == ["helper", "outputs"]:
+            if parts[2] in agents():
+                return self.allowed(parts[2])
+            self.json(404, {"error": "unknown agent"})
+        elif parts[:2] == ["google", "file"] and not google_upload_open(parts[2]):
+            self.send(404, "This link is not valid: it was used, it ended, or its task ended.\n",
+                      "text/plain; charset=utf-8")
+        elif parts[:2] == ["attachment", "file"] and not chat_upload_open(parts[2]):     # CHAT-APPS.md 20
+            self.send(404, "This upload line is not valid: it was used, or it ended. Call attach_file for a new "
+                           "one.\n", "text/plain; charset=utf-8")
+        else:
+            return True
+        return False
+
     def form(self):
         raw = self.body()
         ctype = (self.headers.get("Content-Type") or "").lower()
@@ -110732,24 +111158,44 @@ class Handler(BaseHTTPRequestHandler):
                 self.close_connection = True
                 return self.send(413, f"Not taken: a file is at most {CHAT_FILE_MAX >> 20} MB.\n",
                                  "text/plain; charset=utf-8")
-            if self.path.startswith("/attachment/file/") and self.command == "POST" and \
-                    not chat_upload_open(self.path.split("?", 1)[0][len("/attachment/file/"):]):
-                self.close_connection = True        # no line takes these bytes: they are not read into memory
-                return self.send(404, "This upload line is not valid: it was used, or it ended. Call attach_file for a "
-                                      "new one.\n", "text/plain; charset=utf-8")
-            # the body only, under a time of silence of its own: a client that stops mid-body ends its read, and with it
-            # the thread and the bytes that it held; a kept connection that waits for its next request keeps no such
-            # time, because the apps send a POST on a kept connection and URLSession does not send a POST again on one
-            # that the hub closed (Chat and files, 26 November 2026)
-            kept = self.connection.gettimeout()
+            # The checks of the head go before the body: a request that this port does not answer (Funnel, a Host of
+            # another name, a browser of another site), and a file whose route refuses its sender, take no body's
+            # time, and no place of the uploads. Its body is then read and dropped in an ordinary body's time, so
+            # that its client reads the refusal and no reset (refused_body_drop). The route never runs.
+            file = self.file_route()
             try:
-                self.connection.settimeout(BODY_IDLE)
-                self._raw = self.rfile.read(n) if n else b""
-            except TimeoutError:            # the client sent nothing for BODY_IDLE seconds
-                self._raw = None
-            finally:
-                with contextlib.suppress(OSError):
-                    self.connection.settimeout(kept)
+                if self.funnel_refused() or not self.host_allowed() or not self.origin_allowed() or \
+                        file and not self.file_sender_allowed():
+                    return self.refused_body_drop(n)
+                # A file's bytes come UPLOAD_MOST at a time (HubServer.upload_slots): one more gets 503 at once.
+                # Before, a client that sent a file's body a byte now and then held its place, busy, for as long as it
+                # went on, and no new connection ends a busy one (HubServer.conn_admitted): a few hundred such clients
+                # took each place, and each new call got 503, /ui/health and the agents' MCP calls too.
+                held = getattr(self.server, "upload_slots", None) if file and n else None
+                if held is not None and not held.acquire(blocking=False):
+                    return self.busy_refused("an upload got 503: as many files come as the hub lets come")
+                # the body only, under a time of silence of its own, longer than Handler.timeout: a client that stops
+                # mid-body ends its read, and with it the thread and the bytes that it held. A body that is no file's
+                # bytes (a JSON call of an app, a helper or an MCP client) also comes whole within BODY_MOST seconds,
+                # and a file's within that time and one second more for each UPLOAD_RATE bytes (a 25 MiB attachment:
+                # 29 minutes).
+                kept = self.connection.gettimeout()
+                try:
+                    self._raw = self.body_within(n, BODY_MOST + (n // UPLOAD_RATE if file else 0)) if n else b""
+                except TimeoutError:        # the client sent nothing for BODY_IDLE seconds, or too little in its time
+                    self._raw = None
+                finally:
+                    if held is not None:
+                        held.release()
+                    with contextlib.suppress(OSError):
+                        self.connection.settimeout(kept)
+            except BaseException:
+                # A fault before the body was read whole (a head check's write of its log, of a device's or the
+                # bridge's last contact, on a full disk or a locked database): the rest of the body is still in the
+                # socket, so the connection ends after the 500, and no byte of the body is read as a next request
+                # (the second reader's finding 2 of round 5, 1 December 2026).
+                self.close_connection = True
+                raise
             if self._raw is None or len(self._raw) != n:
                 # a body that ended before its Content-Length (a phone that lost its network, a cancel, an app put
                 # in the background): nothing of it is kept, so the client's Try again with the same request id goes
@@ -110757,9 +111203,7 @@ class Handler(BaseHTTPRequestHandler):
                 # of Chat and files' iPhone fix, 26 November 2026), as the connected apps' read already does
                 self.close_connection = True
                 return
-            # after the body, so the client reads its 421
-            if not self.funnel_refused() and self.host_allowed() and self.origin_allowed():
-                self.post()
+            self.post()
         except (BrokenPipeError, ConnectionResetError):
             pass
         except Exception as e:
@@ -110767,7 +111211,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.close_connection = True    # the client stopped reading its answer: no fault of the hub's
             elif not self.gone():
                 print_fault()
-                self.json(500, {"error": "hub error"})
+                self.json(500, {"error": "hub error"}, {"Connection": "close"} if self.close_connection else None)
         finally:
             self.serving, CALL.agent = False, None
 

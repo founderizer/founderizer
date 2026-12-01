@@ -27,7 +27,7 @@ import fleet
 import hub
 import lifecycle
 from leftovers import scratch_home
-from test_ui_api import OwnerAPI
+from test_ui_api import OwnerAPI, SourceHandler
 
 TEAM = {"hub": {"machine": "hub", "port": 8765},
         "addresses": {"owner": "127.0.0.1", "hub": "127.0.0.2", "vps": "127.0.0.3"},
@@ -435,6 +435,56 @@ class Delivery(Outputs):
         self.assertIn(f"came after its delivery. Its files are on the configuration ref as {commit[:12]}", said)
         self.assertEqual(self.request("/helper/outputs/vps", answer, source=VPS), (200, {"taken": False}))
         self.assertFalse(hub.outputs_waiting(token, "vps"))
+
+    def test_a_send_that_finds_each_upload_place_taken_stays_pending_and_lands_the_files_later(self):
+        """The first validator's finding 2 of round 5 (1 December 2026): the hub answers 503 at once to the body of a
+        file when UPLOAD_MOST of them still come, and the helper read that 503 as a refusal: it said so, acknowledged
+        the event, and no poll sent the files again, while the hub had told the delivering agent that they were on
+        their way. Now a 5xx leaves the event pending (Helper.handle raises, and its poll keeps the event), and the
+        next poll, once a place is free, sends the files: they land on the configuration ref for the delivered task."""
+        self.server.shutdown()          # the hub's own server, with its places of the uploads
+        self.server.server_close()
+        self.thread.join()
+        self.server = hub.HubServer(("127.0.0.1", 0), SourceHandler)
+        self.server.busy, self.server.idle = 0, threading.Condition()
+        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        self.thread.start()
+        self.base = "http://127.0.0.1:" + str(self.server.server_port)
+        write(self.checkout, {f"outputs/{self.ref}/report.md": "# Report\n"})
+        before = self.origin("rev-parse", hub.CONFIG_BRANCH)
+        with patch.object(hub, "OUTPUTS_WAIT", 0.5):
+            text, error = self.deliver()
+        self.assertFalse(error, text)
+        self.assertIn("Its files are on their way", text)
+        row = hub.q1("SELECT id, kind, task, extra FROM events WHERE agent='vps' AND kind='outputs'")
+        event = dict(row, extra=json.loads(row["extra"]))
+        said = []
+        helper = type("Stub", (), {"agent": "vps", "say": lambda self, line: said.append(line),
+                                   "send_outputs": fleet.Helper.send_outputs})()
+
+        def http(method, path, body=None, timeout=0):
+            return self.request(path, body, source=VPS)
+
+        def acked():
+            return hub.q1("SELECT helper_ack FROM events WHERE id=?", (event["id"],))["helper_ack"] is not None
+
+        places = self.server.upload_slots
+        for _ in range(self.server.upload_limit):
+            places.acquire()            # each place of the uploads is taken
+        with patch.object(fleet, "KIT", str(self.checkout)), patch.object(fleet, "http", http):
+            try:
+                with self.assertRaises(fleet.Refused):
+                    fleet.Helper.handle(helper, event)
+            finally:
+                for _ in range(self.server.upload_limit):
+                    places.release()
+            self.assertFalse(acked(), said)
+            self.assertEqual(self.origin("rev-parse", hub.CONFIG_BRANCH), before)
+            fleet.Helper.handle(helper, event)          # the next poll
+        self.assertTrue(acked())
+        self.assertEqual(said, [f"{self.ref}: sent 1 output file(s)"])
+        self.assertNotEqual(self.origin("rev-parse", hub.CONFIG_BRANCH), before)
+        self.assertEqual(self.origin("show", f"{hub.CONFIG_BRANCH}:outputs/{self.ref}/report.md"), "# Report")
 
     def test_a_send_while_the_first_one_is_checked_keeps_no_body_and_takes_its_answer(self):
         """A helper sends the files again after its own 120 s while the first send is still checked, and again: each

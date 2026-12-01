@@ -8212,8 +8212,9 @@ class Helper:
         """The agent delivered a task, or sends its folder before (report_progress outputs), and the hub asks for the
         files of its outputs folder, which it commits to the configuration ref (helper features task_outputs and
         outputs_early). The agent's call waits for them, so they go at once and in this loop. A hub that does not
-        answer leaves the event pending, and the next poll sends the files again while the call still waits; a
-        refusal is logged and ends it, because the same files would be refused again."""
+        answer, or answers 5xx (503: as many files come as it lets come), leaves the event pending, and the next poll
+        sends the files again, also after the call stopped waiting (the hub still takes them); a refusal is logged and
+        ends it, because the same files would be refused again."""
         ref, token = extra.get("task"), extra.get("outputs")
         if not (isinstance(ref, str) and re.fullmatch(r"T-[1-9][0-9]*", ref) and isinstance(token, str)):
             raise Refused("invalid outputs request")
@@ -8226,6 +8227,8 @@ class Helper:
                           {"outputs": token, "task": ref, "files": files, "skipped": skipped,
                            "folder": output_folder_held(KIT, ref), "left": lifecycle.left_copies(KIT, ref)},
                           timeout=120)
+        if code >= 500:         # before, a 503 acknowledged the event, and the task's files were lost
+            raise Refused(f"{ref}: the hub could not take the output files now ({code}); the next poll sends them")
         if code != 200:
             self.say(f"{ref}: the hub refused the output files ({code}): {str(data.get('error') or '')[:200]}")
         elif not data.get("taken"):

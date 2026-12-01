@@ -123,7 +123,8 @@ class HostAndOrigin(LocalHub):
         self.assertEqual(self.ask("DELETE", "/mcp", host=host)[:2], (421, ""))
 
     def test_a_post_for_a_foreign_host_is_refused_and_its_connection_ends(self):
-        """The body is read first, so that the client reads its 421 and no reset; the route never runs."""
+        """The 421 goes before the body, which the hub then reads and drops, so that the client reads its 421 and no
+        reset; the route never runs."""
         status, body, headers = self.post("/say", "text=I+am+the+owner", f"rebind-test.example:{self.port}")
         self.assertEqual((status, body, headers.get("Connection")), (421, "", "close"))
         big = self.post("/say", "text=" + "x" * 200000, f"rebind-test.example:{self.port}")
