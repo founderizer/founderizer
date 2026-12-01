@@ -116,7 +116,7 @@ class ChatApps(OwnerAPI):
             hub.CFG[key] = value
             self.addCleanup(hub.CFG.pop, key, None)
         hub.ensure_bridge_key()
-        self.key = (self.root / "home" / ".fleet" / "chat-apps" / "bridge.key").read_text()
+        self.key = hub.bridge_key_read()[0]
         self.n = 0
 
     # ---- helpers
@@ -195,7 +195,8 @@ class ChatApps(OwnerAPI):
         self.assertGreaterEqual(len(self.key), 43)
         self.assertEqual(hub.kv_get("bridge_key_sha256"), hashlib.sha256(self.key.encode()).hexdigest())
         hub.ensure_bridge_key()             # a restart keeps the key
-        self.assertEqual((folder / "bridge.key").read_text(), self.key)
+        self.assertNotIn(self.key.encode(), (folder / "bridge.key").read_bytes())
+        self.assertEqual(hub.bridge_key_read(), (self.key, None, "sealed"))
         self.assertNotIn(self.key, json.dumps([dict(r) for r in hub.q("SELECT * FROM kv")]))
 
     def test_bridge_routes_need_the_hub_machine_and_the_bridge_key(self):
@@ -1998,8 +1999,9 @@ class ChatApps(OwnerAPI):
             for headers in (TOOL, PROGRAM):
                 code, data = self.hand(headers, "/ui/chat-apps/discord-vps/token", **fields)
                 self.assertEqual((code, data.get("code")), (409, "token_from_tool"), (fields, data))
-        with open(path) as f:
-            self.assertEqual(json.load(f)["token"], first)
+        with open(path, "rb") as f:
+            self.assertNotIn(first.encode(), f.read())
+        self.assertEqual(hub.chat_token_now("discord-vps"), (True, first))
         self.assertEqual(self.post("/ui/chat-apps/discord-vps/token", token=second)[0], 200)   # Change token
         self.assertEqual(self.post("/ui/chat-apps/discord-vps/token", delete=True)[0], 200)    # and its removal
         # the file is gone and the fingerprint of the token stays: no later save of a tool is a first one

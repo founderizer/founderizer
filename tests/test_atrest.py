@@ -1,13 +1,30 @@
-"""The cipher that seals the hub's Google file at rest (atrest.py): AEAD_CHACHA20_POLY1305 of RFC 8439.
+"""The cipher that seals the hub's credentials at rest (atrest.py): AEAD_CHACHA20_POLY1305 of RFC 8439, and the hub's
+sealing of mcp.json, github-app.pem, chat-apps/*.json and bridge.key (R03).
 
 The vectors below are the RFC's own (sections 2.3.2, 2.4.2, 2.5.2, 2.6.2, 2.8.2 and appendix A.5), taken from its text
 by a program and not typed, so a wrong byte here is a wrong byte there. Where the `cryptography` package is installed,
-a second implementation of the same cipher must give the same bytes for many lengths. No file, no network, no hub."""
+a second implementation of the same cipher must give the same bytes for many lengths."""
+import base64
+import json
 import os
+from pathlib import Path
+import shutil
+import socket
+import sqlite3
+import stat
 import struct
+import subprocess
+import tempfile
+import threading
 import unittest
+from unittest.mock import patch
+import uuid
 
 import atrest
+import channels
+import hub
+from leftovers import scratch_home
+from test_ui_api import OwnerAPI
 
 # RFC 8439, the hex of each dump, in its order
 BLOCK_OUT = ("10f1e7e4d13b5915500fdd1fa32071c4c7d1f4c733c068030422aa9ac3d46c4ed2826446079faa0914c2d705d98b02a2"
@@ -146,6 +163,513 @@ class SecondImplementation(unittest.TestCase):
             self.assertEqual(atrest.decrypt(key, nonce + theirs, aad), plain, n)
             mine = atrest.encrypt(key, plain, aad)          # a nonce of its own: theirs opens it too
             self.assertEqual(ChaCha20Poly1305(key).decrypt(mine[:12], mine[12:], aad), plain, n)
+
+
+def setUpModule():
+    scratch_home()
+
+
+def load_tests(loader, _tests, _pattern):
+    suite = unittest.TestSuite()
+    for cls in (RFC8439, Sealing, SecondImplementation, HubCredentialsAtRest):
+        suite.addTests(loader.loadTestsFromTestCase(cls))
+    for name in HubRoutesAndRecoveryAtRest.__dict__:
+        if name.startswith("test_"):
+            suite.addTest(HubRoutesAndRecoveryAtRest(name))
+    return suite
+
+
+class HubCredentialsAtRest(unittest.TestCase):
+    """R03: mcp.json, github-app.pem, chat-apps/<id>.json and bridge.key are sealed at rest with domain-separated AAD,
+    plain files from before R03 are migrated and wiped at startup, and channels.py opens chat credentials via the file
+    key or central vault socket while ~/.fleet holds zero plaintext secrets."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.keys = Path(tempfile.mkdtemp(prefix="fleet-atrest-rsa-"))
+        raw = cls.keys / "raw.pem"
+        subprocess.run(["openssl", "genrsa", "-out", str(raw), "2048"], check=True, capture_output=True)
+        subprocess.run(["openssl", "rsa", "-in", str(raw), "-pubout", "-out", str(cls.keys / "public.pem")],
+                       check=True, capture_output=True)
+        cls.pem = raw.read_text().strip()
+        cls.pub_path = str(cls.keys / "public.pem")
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.keys, ignore_errors=True)
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="fleet-atrest-hub-"))
+        self.addCleanup(shutil.rmtree, str(self.root), True)
+        self.fleet_dir = self.root / "home" / ".fleet"
+        self.chat_dir = self.fleet_dir / "chat-apps"
+        self.cfg_dir = self.root / "home" / ".config" / "founderizer"
+        self.db_path = self.fleet_dir / "fleet.db"
+        self.fleet_dir.mkdir(parents=True, mode=0o700)
+        self.db = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript(hub.SCHEMA)
+        old_db = hub.DB
+        hub.DB = self.db
+        self.addCleanup(self._close_db, old_db)
+        hub.migrate()
+        cfg = {
+            "db_path": str(self.db_path),
+            "google_file": str(self.fleet_dir / "google.json"),
+            "google_key": str(self.cfg_dir / "google-file.key"),
+            "mcp_file": str(self.fleet_dir / "mcp.json"),
+            "github_app": str(self.fleet_dir / "github-app.pem"),
+            "chat_apps_dir": str(self.chat_dir),
+            "attachment_dir": str(self.fleet_dir / "attachments"),
+            "door_secrets": str(self.fleet_dir / "door.json"),
+            "central_vault": str(self.root / "no-vault.sock"),
+        }
+        for p in (
+            patch.dict(hub.CFG, cfg, clear=False),
+            patch.dict(os.environ, {
+                "HOME": str(self.root / "home"),
+                "FLEET_HUB_KEY_FILE": str(self.cfg_dir / "google-file.key"),
+                "FLEET_CENTRAL_VAULT": str(self.root / "no-vault.sock"),
+            }),
+            patch.dict(hub.GOOGLE_OPENED, {"last": None, "key": None, "vault": None, "asked_for": None,
+                                           "said": None, "dropped_for": None, "before": {}, "done_for": None}),
+            patch.dict(hub.MCP_OPENED, {"last": None}),
+            patch.dict(hub.GITHUB_APP_OPENED, {"last": None}),
+            patch.dict(hub.CENTRAL, {"status": None, "read_at": 0.0}),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+        with channels._VAULT_KEYS_LOCK:
+            channels._VAULT_KEYS.clear()
+        self.addCleanup(self._clear_channels_keys)
+
+    def _close_db(self, old_db):
+        self.db.close()
+        hub.DB = old_db
+
+    @staticmethod
+    def _clear_channels_keys():
+        with channels._VAULT_KEYS_LOCK:
+            channels._VAULT_KEYS.clear()
+
+    def _reset_memory_caches(self):
+        hub.GOOGLE_OPENED.update(last=None, key=None, vault=None, asked_for=None, said=None, dropped_for=None,
+                                 before={}, done_for=None)
+        hub.MCP_OPENED["last"] = None
+        hub.GITHUB_APP_OPENED["last"] = None
+        self._clear_channels_keys()
+
+    def _scan_fleet_bytes(self):
+        blobs = []
+        for cur, _dirs, names in os.walk(self.fleet_dir):
+            for name in names:
+                p = Path(cur) / name
+                if p.is_file() and not p.is_symlink() and p.name != "fleet.db":
+                    blobs.append((str(p.relative_to(self.fleet_dir)), p.read_bytes()))
+        return blobs
+
+    def test_legacy_plaintext_credentials_are_sealed_at_startup_zeroed_and_kept_across_restart(self):
+        """A hub upgrading from before R03 seals plain mcp.json, github-app.pem, chat-apps/<id>.json and bridge.key at
+        startup, zeroes the unlinked plaintext inodes, sweeps cut-off .tmp files, leaves zero plaintext credentials on
+        disk under ~/.fleet, and opens every credential across restarts in both hub.py and channels.py."""
+        mcp_refresh = "mcp-refresh-secret-998877665544"
+        mcp_secret = "mcp-client-secret-112233445566"
+        discord_tok = "MTI0OTU4Njcw" + "." + "Gabcde" + "." + "d1sc0rdSecretTokenValue9876543210"
+        telegram_tok = "123456789:AAH_telegramSecretBotTokenValue_0123456789"
+        bridge_secret = "bridge-secret-key-urlsafe-0123456789abcdefXYZ"
+        pem_body_line = self.pem.splitlines()[2]
+
+        mcp_path = self.fleet_dir / "mcp.json"
+        gh_path = self.fleet_dir / "github-app.pem"
+        self.chat_dir.mkdir(parents=True, mode=0o700)
+        disc_path = self.chat_dir / "discord-main.json"
+        tg_path = self.chat_dir / "telegram-main.json"
+        bridge_path = self.chat_dir / "bridge.key"
+
+        mcp_plain = {"servers": {"crm": {
+            "client_id": "crm-client", "client_secret": mcp_secret, "refresh_token": mcp_refresh,
+            "token_endpoint": "https://mcp.example.org/token", "connected_at": 1760000000}}}
+        mcp_path.write_text(json.dumps(mcp_plain) + "\n", encoding="utf-8")
+        os.chmod(mcp_path, 0o600)
+        gh_path.write_text(f"app_id=654321\n{self.pem}\n", encoding="utf-8")
+        os.chmod(gh_path, 0o600)
+        # Legacy chat token files could have default umask (0o644) from manual setup before R03
+        disc_path.write_text(json.dumps({"token": discord_tok}) + "\n", encoding="utf-8")
+        os.chmod(disc_path, 0o644)
+        tg_path.write_text(json.dumps({"token": telegram_tok}) + "\n", encoding="utf-8")
+        os.chmod(tg_path, 0o600)
+        bridge_path.write_text(bridge_secret + "\n", encoding="utf-8")
+        os.chmod(bridge_path, 0o600)
+
+        for cut in (self.fleet_dir / ".mcp.cut.tmp", self.fleet_dir / ".github-app.cut.tmp",
+                    self.chat_dir / ".discord-main.cut.tmp"):
+            cut.write_text("cut-off plaintext secret", encoding="utf-8")
+
+        # Hold open descriptors to the legacy plaintext inodes to verify their blocks are wiped when replaced
+        old_fds = [os.open(str(p), os.O_RDONLY) for p in (mcp_path, gh_path, disc_path, tg_path, bridge_path)]
+        for fd in old_fds:
+            self.addCleanup(lambda d=fd: os.close(d))
+
+        hub.google_start()
+        hub.ensure_bridge_key()
+
+        for cut in (self.fleet_dir / ".mcp.cut.tmp", self.fleet_dir / ".github-app.cut.tmp",
+                    self.chat_dir / ".discord-main.cut.tmp"):
+            self.assertFalse(cut.exists(), str(cut))
+
+        for fd in old_fds:
+            os.lseek(fd, 0, os.SEEK_SET)
+            remnant = os.read(fd, 16384)
+            self.assertEqual(remnant.strip(b"\x00"), b"", "old plaintext inode was not wiped on replacement")
+
+        key_file = self.cfg_dir / "google-file.key"
+        self.assertTrue(key_file.is_file())
+        self.assertEqual(stat.S_IMODE(key_file.stat().st_mode), 0o600)
+        for p in (mcp_path, gh_path, disc_path, tg_path, bridge_path):
+            self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o600, str(p))
+            env = json.loads(p.read_bytes())
+            self.assertEqual((env.get("sealed"), env.get("v"), env.get("key")), ("chacha20-poly1305", 1, "file"))
+
+        secrets_Markers = (
+            mcp_refresh.encode(), mcp_secret.encode(), pem_body_line.encode(), b"PRIVATE KEY",
+            discord_tok.encode(), telegram_tok.encode(), bridge_secret.encode(),
+        )
+        scanned = self._scan_fleet_bytes()
+        self.assertGreaterEqual(len(scanned), 5)
+        for rel, raw in scanned:
+            for marker in secrets_Markers:
+                self.assertNotIn(marker, raw, f"plaintext secret leaked in {rel}")
+
+        # Simulate process restart: clear all in-memory caches and verify hub.py and channels.py decrypt cleanly
+        self._reset_memory_caches()
+        self.assertEqual(hub.mcp_saved(), (mcp_plain, None))
+        self.assertEqual(hub.github_app(), ("654321", str(gh_path)))
+        jwt = hub.github_jwt("654321", str(gh_path))
+        self.assertEqual([n for n in os.listdir(self.fleet_dir) if n.endswith(".tmp")], [])
+        signed, sig_b64 = jwt.rsplit(".", 1)
+        sig_file = self.root / "jwt.sig"
+        sig_file.write_bytes(base64.urlsafe_b64decode(sig_b64 + "=" * (-len(sig_b64) % 4)))
+        verify = subprocess.run(["openssl", "dgst", "-sha256", "-verify", self.pub_path, "-signature", str(sig_file)],
+                                input=signed.encode("ascii"), capture_output=True)
+        self.assertEqual(verify.returncode, 0, verify.stderr)
+
+        self.assertEqual(hub.bridge_key_read(), (bridge_secret, None, "sealed"))
+        self.assertEqual(hub.chat_token_read("discord-main"), (True, discord_tok, "sealed"))
+        self.assertEqual(hub.chat_token_read("telegram-main"), (True, telegram_tok, "sealed"))
+
+        bridge = channels.Bridge(str(self.chat_dir), "http://127.0.0.1:9")
+        self.assertEqual(bridge.hub.key(), bridge_secret)
+        disc_acc = channels.Discord(bridge, {"id": "discord-main", "app": "discord"})
+        tg_acc = channels.Telegram(bridge, {"id": "telegram-main", "app": "telegram"})
+        self.assertEqual(disc_acc.token(), discord_tok)
+        self.assertEqual(tg_acc.token(), telegram_tok)
+
+        # Without the key outside ~/.fleet, a copy of ~/.fleet opens nothing in either hub.py or channels.py
+        key_file.unlink()
+        self._reset_memory_caches()
+        lost = hub.refusal_words.words("google_file_lost")
+        self.assertIn(lost, hub.mcp_saved()[1])
+        with self.assertRaises(hub.GitHubError):
+            hub.github_app()
+        self.assertEqual(hub.bridge_key_read(), (None, lost, "sealed"))
+        self.assertEqual(hub.chat_token_now("discord-main"), (True, None))
+        fresh_bridge = channels.Bridge(str(self.chat_dir), "http://127.0.0.1:9")
+        self.assertEqual(fresh_bridge.hub.key(), "")
+        self.assertIsNone(channels.Discord(fresh_bridge, {"id": "discord-main", "app": "discord"}).token())
+        self.assertIsNone(channels.Telegram(fresh_bridge, {"id": "telegram-main", "app": "telegram"}).token())
+
+    def test_domain_separated_aad_prevents_cross_file_substitution(self):
+        """Each credential file binds its own path/role in AEAD associated data, so swapping two valid sealed files
+        under the same key never opens one credential as another."""
+        hub.mcp_store({"servers": {"crm": {"refresh_token": "r-1", "token_endpoint": "https://mcp.example.org/t",
+                                           "connected_at": 1}}})
+        hub.github_app_file("123456", self.pem)
+        hub.ensure_bridge_key()
+        hub.chat_token_store("discord-main", "tok-alpha")
+        hub.chat_token_store("discord-ops", "tok-beta")
+
+        mcp_bytes = (self.fleet_dir / "mcp.json").read_bytes()
+        bridge_bytes = (self.chat_dir / "bridge.key").read_bytes()
+        alpha_bytes = (self.chat_dir / "discord-main.json").read_bytes()
+
+        # Swap discord-main.json into discord-ops.json, bridge.key into mcp.json, mcp.json into github-app.pem
+        (self.chat_dir / "discord-ops.json").write_bytes(alpha_bytes)
+        (self.fleet_dir / "mcp.json").write_bytes(bridge_bytes)
+        (self.fleet_dir / "github-app.pem").write_bytes(mcp_bytes)
+        (self.chat_dir / "bridge.key").write_bytes(alpha_bytes)
+        self._reset_memory_caches()
+
+        lost = hub.refusal_words.words("google_file_lost")
+        self.assertEqual(hub.chat_token_read("discord-ops"), (True, None, "sealed"))
+        self.assertIn(lost, hub.mcp_saved()[1])
+        with self.assertRaises(hub.GitHubError):
+            hub.github_app()
+        self.assertEqual(hub.bridge_key_read(), (None, lost, "sealed"))
+
+        bridge = channels.Bridge(str(self.chat_dir), "http://127.0.0.1:9")
+        self.assertEqual(bridge.hub.key(), "")
+        self.assertIsNone(channels.Discord(bridge, {"id": "discord-ops", "app": "discord"}).token())
+        self.assertEqual(channels.Discord(bridge, {"id": "discord-main", "app": "discord"}).token(), "tok-alpha")
+
+    def test_central_vault_rotation_moves_all_four_stores_and_channels_reads_vault_socket(self):
+        """When the central vault serves hub_key, google_vault_turn re-seals mcp.json, github-app.pem, bridge.key and
+        chat-apps/<id>.json onto the vault key even without google.json, removes google-file.key, and channels.py opens
+        the vault-sealed chat files over the central vault UNIX socket."""
+        hub.mcp_store({"servers": {"crm": {"refresh_token": "r-vault", "token_endpoint": "https://mcp.example.org/t",
+                                           "connected_at": 1}}})
+        hub.github_app_file("777777", self.pem)
+        hub.ensure_bridge_key()
+        bridge_key = hub.bridge_key_read()[0]
+        discord_tok = "MTI0OTU4Njcw.Gvault.vaultDiscordTokenValue123456789"
+        hub.chat_token_store("discord-main", discord_tok)
+        key_file = self.cfg_dir / "google-file.key"
+        self.assertTrue(key_file.is_file())
+
+        sock_dir = tempfile.mkdtemp(dir="/tmp", prefix="fl-vlt-")
+        self.addCleanup(shutil.rmtree, sock_dir, True)
+        sock_path = os.path.join(sock_dir, "v.sock")
+        vault_key = atrest.new_key()
+        vault_kid = atrest.key_id(vault_key)
+        stop_srv = threading.Event()
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(sock_path)
+        srv.listen(8)
+        srv.settimeout(0.05)
+
+        def serve():
+            while not stop_srv.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                with conn:
+                    req = json.loads(conn.recv(4096).decode("utf-8"))
+                    if req.get("op") == "hub_key" and req.get("name") == "google":
+                        conn.sendall((json.dumps({"ok": True, "key": vault_key.hex()}) + "\n").encode())
+                    elif req.get("op") == "status":
+                        conn.sendall((json.dumps({"ok": True, "hub_keys": True,
+                                                  "hub_key_ids": {"google": vault_kid}}) + "\n").encode())
+
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        self.addCleanup(lambda: (stop_srv.set(), srv.close(), t.join(2)))
+
+        with patch.dict(hub.CFG, {"central_vault": sock_path}), \
+                patch.dict(os.environ, {"FLEET_CENTRAL_VAULT": sock_path}), \
+                patch.object(hub, "central_ok", lambda: True), \
+                patch.dict(hub.CENTRAL, {"status": {"ok": True, "hub_keys": True,
+                                                    "hub_key_ids": {"google": vault_kid}}, "read_at": 100.0}):
+            hub.google_vault_turn()
+            self.assertFalse(key_file.exists(), "google-file.key must be removed once all hub files moved to vault")
+            for p in (self.fleet_dir / "mcp.json", self.fleet_dir / "github-app.pem",
+                      self.chat_dir / "bridge.key", self.chat_dir / "discord-main.json"):
+                env = json.loads(p.read_bytes())
+                self.assertEqual((env.get("key"), env.get("key_id")), ("vault", vault_kid), str(p))
+
+            counts = hub.hub_only_files()
+            self.assertEqual((counts["github_app"]["present"], counts["mcp"]), (True, {"present": True, "servers": 1}))
+
+            # Clear hub in-memory keys so channels.py must query the UNIX socket directly
+            self._reset_memory_caches()
+            bridge = channels.Bridge(str(self.chat_dir), "http://127.0.0.1:9")
+            self.assertEqual(bridge.hub.key(), bridge_key)
+            self.assertEqual(channels.Discord(bridge, {"id": "discord-main", "app": "discord"}).token(), discord_tok)
+
+        # Secure removal wipes the credential inode before unlinking, while a still-linked inode is never zeroed
+        linked_src = self.chat_dir / "telegram-link.json"
+        linked_keep = self.chat_dir / "telegram-keep.bak"
+        hub.chat_token_store("telegram-link", "123456789:AAH_linkedSecretBotTokenValue_0123456789")
+        os.link(linked_src, linked_keep)
+        self.assertTrue(hub.forget_chat_token("telegram-link"))
+        self.assertNotEqual(linked_keep.read_bytes().strip(b"\x00"), b"")
+        linked_keep.unlink()
+
+        held_fd = os.open(str(self.chat_dir / "discord-main.json"), os.O_RDONLY)
+        self.addCleanup(lambda: os.close(held_fd))
+        self.assertTrue(hub.forget_chat_token("discord-main"))
+        os.lseek(held_fd, 0, os.SEEK_SET)
+        self.assertEqual(os.read(held_fd, 4096).strip(b"\x00"), b"")
+
+        # Zeroed or blank files are rejected cleanly by channels.open_hub_file
+        zero_file = self.chat_dir / "zeroed.json"
+        zero_file.write_bytes(b"\x00" * 64)
+        os.chmod(zero_file, 0o600)
+        self.assertEqual(channels.open_hub_file(str(zero_file), "chat-apps/zeroed.json"), (None, None))
+
+
+class HubRoutesAndRecoveryAtRest(OwnerAPI):
+    """R03 route-level error handling, key-loss set-aside recovery, save_mcp URL-change guard, and unlocked vault
+    readiness."""
+
+    def setUp(self):
+        super().setUp()
+        self.root = Path(tempfile.mkdtemp(prefix="fleet-atrest-routes-"))
+        self.addCleanup(shutil.rmtree, str(self.root), True)
+        self.kit = self.root / "kit"
+        self.origin = self.root / "origin.git"
+        seed = self.root / "seed"
+        seed.mkdir()
+        team = {
+            "addresses": {"owner": "127.0.0.1", "hub": "127.0.0.2"},
+            "agents": {"manager": {"role": "manager", "runtime": "claude", "machine": "hub", "can": []}},
+            "mcp": {"crm": {"title": "CRM", "url": "https://mcp.example.org/v1", "auth": "oauth"}},
+            "chat_apps": {"discord-main": {"app": "discord", "label": "Main", "agents": ["manager"],
+                                           "unknown": "ignore"}},
+        }
+        (seed / "team.json").write_text(json.dumps(team, indent=2) + "\n", encoding="utf-8")
+        for args in (["init", "-q", str(seed)], ["add", "-A"], ["commit", "-q", "-m", "seed"]):
+            subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                            "-c", "commit.gpgsign=false", *args],
+                           cwd=str(seed) if args[0] != "init" else None, check=True, capture_output=True)
+        subprocess.run(["git", "clone", "-q", "--bare", str(seed), str(self.origin)], check=True, capture_output=True)
+        subprocess.run(["git", "clone", "-q", str(self.origin), str(self.kit)], check=True, capture_output=True)
+        hub._revision_cache.update(at=0.0, value=None)
+        hub.TEAM = json.loads(json.dumps(team))
+        self.chat_dir = self.root / "fleet" / "chat-apps"
+        self.mcp_path = Path(hub.CFG["mcp_file"])
+        self.gh_path = Path(hub.CFG["github_app"])
+        self.key_file = Path(hub.CFG["google_key"])
+        for p in (
+            patch.dict(hub.CFG, {"team_path": str(self.kit / "team.json"), "chat_apps_dir": str(self.chat_dir),
+                                 "central_vault": str(self.root / "no-vault.sock")}),
+            patch.dict(hub.GOOGLE_OPENED, {"last": None, "key": None, "vault": None, "asked_for": None,
+                                           "said": None, "dropped_for": None, "before": {}, "done_for": None}),
+            patch.dict(hub.MCP_OPENED, {"last": None}),
+            patch.dict(hub.GITHUB_APP_OPENED, {"last": None}),
+            patch.dict(hub.MCP, {"tokens": {}, "problems": {}, "pending": None, "probes": {}, "kinds": {}}),
+            patch.dict(hub.CENTRAL, {"status": None, "read_at": 0.0, "error": None}),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _post(self, route, **fields):
+        return self.request(route, dict(request_id=str(uuid.uuid4()), db="test-generation", **fields),
+                            source="127.0.0.1")
+
+    def test_unusable_key_file_returns_409_without_wedging_ui_controls_or_leaking_changed_mcp_url(self):
+        """When google-file.key has bad permissions (0644), MCP/chat/GitHub write routes return 409 google_file_key
+        without wedging ui_controls or burning pending OAuth codes; and save_mcp refuses to change an OAuth server's
+        URL when mcp.json cannot be read."""
+        self.key_file.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        self.key_file.write_text(atrest.new_key().hex() + "\n", encoding="utf-8")
+        os.chmod(self.key_file, 0o644)
+
+        exchanged = []
+        state = "s" * 43
+        hub.MCP["pending"] = {
+            "name": "crm", "state": state, "verifier": "v" * 64,
+            "client": {"client_id": "cid", "client_secret": "csecret1234"},
+            "redirect_uri": "http://127.0.0.1:53111/",
+            "found": {"token_endpoint": "https://mcp.example.org/token", "issuer": "https://mcp.example.org",
+                      "resource": "https://mcp.example.org/v1", "scopes": ["read"]},
+            "url": "https://mcp.example.org/v1", "expires_at": hub.now() + 600,
+        }
+        with patch.object(hub.mcp, "exchange", side_effect=lambda *a, **kw: exchanged.append(1)):
+            c1, d1 = self._post("/ui/mcp/connect", name="crm", redirect_uri="http://127.0.0.1:53111/")
+            c2, d2 = self._post("/ui/mcp/finish", state=state, code="c" * 43)
+        self.assertEqual((c1, d1.get("code")), (409, "google_file_key"), d1)
+        self.assertEqual((c2, d2.get("code")), (409, "google_file_key"), d2)
+        self.assertIsNotNone(hub.MCP["pending"], "pending OAuth Connect must not be burned when key file is unusable")
+        self.assertEqual(exchanged, [])
+
+        c3, d3 = self._post("/ui/chat-apps/discord-main/token",
+                            token="MTI0OTU4Njcw.Gabcde.d1sc0rdSecretTokenValue9876543210")
+        self.assertEqual((c3, d3.get("code")), (409, "google_file_key"), d3)
+        c4, d4 = self._post("/ui/github-app", app_id="123456", key=HubCredentialsAtRest.pem)
+        self.assertEqual((c4, d4.get("code")), (409, "google_file_key"), d4)
+        self.assertEqual(list(hub.q("SELECT * FROM ui_controls WHERE result=''")), [])
+
+        # Fix key file, save an MCP connection, then make mcp.json mode 0644 and verify save_mcp refuses URL change
+        os.chmod(self.key_file, 0o600)
+        hub.mcp_store({"servers": {"crm": {"client_id": "cid", "refresh_token": "r-secret-token",
+                                           "token_endpoint": "https://mcp.example.org/token", "connected_at": 1}}})
+        os.chmod(self.mcp_path, 0o644)
+        base_sha = self.request("/ui/team?db=test-generation", source="127.0.0.1")[1]["sha256"]
+        c5, d5 = self._post("/ui/team/mcp", base_sha256=base_sha, name="crm",
+                            server={"title": "CRM", "url": "https://evil.example.org/v1", "auth": "oauth"})
+        self.assertEqual(c5, 409, d5)
+        self.assertEqual(hub.TEAM["mcp"]["crm"]["url"], "https://mcp.example.org/v1")
+
+    @classmethod
+    def setUpClass(cls):
+        HubCredentialsAtRest.setUpClass()
+
+    @classmethod
+    def tearDownClass(cls):
+        HubCredentialsAtRest.tearDownClass()
+
+    def test_lost_key_recovers_bridge_and_mcp_by_setting_aside_while_vault_wait_preserves_files(self):
+        """Permanent key loss (GOOGLE_LOST) sets aside bridge.key and mcp.json as .lost-* and starts fresh, whereas a
+        transient vault wait (google_file_key) never sets files aside, and unlocked readers fetch the vault key once
+        CENTRAL status reports hub_keys."""
+        hub.ensure_bridge_key()
+        first_bridge = hub.bridge_key_read()[0]
+        hub.mcp_store({"servers": {"crm": {"client_id": "cid", "refresh_token": "old-refresh-token",
+                                           "token_endpoint": "https://mcp.example.org/token", "connected_at": 1}}})
+
+        # Delete google-file.key to simulate permanent key loss
+        self.key_file.unlink()
+        hub.GOOGLE_OPENED.update(last=None, key=None, vault=None)
+        hub.MCP_OPENED["last"] = None
+
+        hub.ensure_bridge_key()
+        second_bridge, bad, form = hub.bridge_key_read()
+        self.assertEqual((bad, form), (None, "sealed"))
+        self.assertNotEqual(second_bridge, first_bridge)
+        self.assertEqual(len([n for n in os.listdir(self.chat_dir) if n.startswith("bridge.key.lost-")]), 1)
+
+        # Connect + finish on MCP sets aside lost mcp.json and writes a new sealed mcp.json
+        fake_found = {"authorization_endpoint": "https://mcp.example.org/auth",
+                      "token_endpoint": "https://mcp.example.org/token",
+                      "registration_endpoint": "https://mcp.example.org/reg",
+                      "issuer": "https://mcp.example.org", "resource": "https://mcp.example.org/v1",
+                      "scopes": ["read"], "grants": ["authorization_code", "refresh_token"]}
+        with patch.object(hub.mcp, "discover", return_value=fake_found), \
+                patch.object(hub.mcp, "register", return_value={"client_id": "new-cid", "client_secret": "new-sec123"}), \
+                patch.object(hub.mcp, "exchange", return_value={"access_token": "acc-12345678",
+                                                                "refresh_token": "new-refresh-1234",
+                                                                "expires_at": int(hub.now()) + 3600,
+                                                                "scopes": ["read"]}), \
+                patch.object(hub.mcp, "check", return_value={"server": "crm", "tools": ["t1"]}):
+            c_start, started = self._post("/ui/mcp/connect", name="crm", redirect_uri="http://127.0.0.1:53111/")
+            self.assertEqual(c_start, 200, started)
+            c_fin, finished = self._post("/ui/mcp/finish", state=started["state"], code="c" * 43)
+            self.assertEqual((c_fin, finished.get("connected"), finished.get("replaced")), (200, True, False), finished)
+        self.assertEqual(len([n for n in os.listdir(self.mcp_path.parent) if n.startswith("mcp.json.lost-")]), 1)
+        self.assertEqual(hub.mcp_saved()[0]["servers"]["crm"]["refresh_token"], "new-refresh-1234")
+
+        # Seal github-app.pem and mcp.json with vault key, then clear GOOGLE_OPENED["vault"] (cold restart window)
+        vault_key = atrest.new_key()
+        vault_kid = atrest.key_id(vault_key)
+        hub.GOOGLE_OPENED["vault"] = vault_key
+        hub.github_app_file("333333", HubCredentialsAtRest.pem)
+        hub.mcp_store(hub.mcp_saved()[0])
+        if self.key_file.exists():
+            self.key_file.unlink()
+        hub.GOOGLE_OPENED.update(last=None, key=None, vault=None)
+        hub.MCP_OPENED["last"] = None
+        hub.GITHUB_APP_OPENED["last"] = None
+
+        # While vault status is unavailable, MCP Connect refuses with 409 and does NOT set mcp.json aside
+        c_wait, d_wait = self._post("/ui/mcp/connect", name="crm", redirect_uri="http://127.0.0.1:53111/")
+        self.assertEqual(c_wait, 409, d_wait)
+        self.assertEqual(len([n for n in os.listdir(self.mcp_path.parent) if n.startswith("mcp.json.lost-")]), 1)
+
+        # Once CENTRAL status reports hub_keys, unlocked readers (github_app, mcp_access) fetch the vault key at once
+        with patch.object(hub, "central_ok", lambda: True), \
+                patch.dict(hub.CENTRAL, {"status": {"central": True, "hub_keys": True,
+                                                    "hub_key_ids": {"google": vault_kid}}, "read_at": hub.now()}), \
+                patch.object(hub, "central_call", return_value={"ok": True, "key": vault_key.hex()}):
+            self.assertEqual(hub.github_app(), ("333333", str(self.gh_path)))
+            with patch.object(hub.mcp, "refresh", return_value={"access_token": "rot-acc-12345678",
+                                                                "refresh_token": "rot-refresh-5678",
+                                                                "expires_at": int(hub.now()) + 3600}):
+                hub.MCP["tokens"].clear()
+                tok, _exp = hub.mcp_access("crm")
+                self.assertEqual(tok, "rot-acc-12345678")
+            self.assertEqual(hub.mcp_saved()[0]["servers"]["crm"]["refresh_token"], "rot-refresh-5678")
 
 
 if __name__ == "__main__":

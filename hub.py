@@ -32886,13 +32886,10 @@ def forget_chat_token(aid):
     if not folder:              # a hub with no chat apps folder keeps no token
         return False
     try:
-        os.remove(os.path.join(folder, aid + ".json"))
-    except FileNotFoundError:
-        return False
+        return remove_secret_file(os.path.join(folder, aid + ".json"))
     except OSError as e:
         log("hub", f"could not remove the bot token file of the removed account {aid} ({type(e).__name__})")
         return False
-    return True
 
 
 # The Door's ruling of 28 November 2026 on a tool's first token save (UI-API.md 1.395): a bot's token that a hand
@@ -32930,21 +32927,72 @@ def chat_token_mark(aid, token):
     return hashlib.sha256(f"{CHAT_TOKEN_CONFIRMED}{aid}:{token}".encode()).hexdigest()
 
 
+def chat_file_raw(path):
+    """(raw bytes, mode_ok, there) of a regular file of the hub's user in chat-apps/, opened without following a link
+    or waiting. A sealed file requires mode 600 (mode_ok); a plain file from before R03 or a 15.9 setup command is
+    still read by its owner until startup seals it with mode 600."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return None, False, False
+    except OSError:
+        return None, False, True
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            return None, False, True
+        with os.fdopen(fd, "rb") as f:
+            fd = None
+            return f.read(), not (st.st_mode & 0o077), True
+    except OSError:
+        return None, False, True
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def chat_token_read(aid, path=None):
+    """(there, token, form) of one chat account's token file: form is "sealed", "plain" (before R03), or None."""
+    folder = CFG.get("chat_apps_dir")
+    path = path or (os.path.join(folder, aid + ".json") if folder else None)
+    if not path:
+        return False, None, None
+    raw, mode_ok, there = chat_file_raw(path)
+    if not there:
+        return False, None, None
+    if raw is None:
+        return True, None, None
+    try:
+        envelope = json.loads(raw)
+    except (ValueError, RecursionError):
+        return True, None, None
+    if not isinstance(envelope, dict):
+        return True, None, None
+    if "sealed" in envelope:
+        if not mode_ok:
+            return True, None, "sealed"
+        data, problem, _ = sealed_read(path, f"chat-apps/{aid}.json", retry_lost=True)
+        if problem or not isinstance(data, dict):
+            return True, None, "sealed"
+        token = data.get("token")
+        return True, (token if isinstance(token, str) and token else None), "sealed"
+    token = envelope.get("token")
+    return True, (token if isinstance(token, str) and token else None), "plain"
+
+
+def chat_token_store(aid, token, path=None, folder_sync=True):
+    """Write one chat account's bot token file sealed (atrest.py, AAD chat-apps/<id>.json), mode 600."""
+    path = path or os.path.join(CFG["chat_apps_dir"], aid + ".json")
+    sealed_write(path, f"chat-apps/{aid}.json", {"token": token}, folder_sync=folder_sync, part=False,
+                 prefix=f".{aid}.")
+
+
 def chat_token_now(aid):
     """(there, token) of this account's token file (ui_chat_token writes it): there is False only when the file is not
     there (or the hub has no folder for it); token is its token, or None for a file that does not read or holds none,
     which the bridge can still have read, so it counts as a token that nobody confirmed."""
-    folder = CFG.get("chat_apps_dir")
-    if not folder:
-        return False, None
-    try:
-        with open(os.path.join(folder, aid + ".json"), encoding="utf-8") as f:
-            token = json.load(f).get("token")
-    except FileNotFoundError:
-        return False, None
-    except (OSError, ValueError, AttributeError):
-        return True, None
-    return True, (token if isinstance(token, str) and token else None)
+    there, token, _form = chat_token_read(aid)
+    return there, token
 
 
 def chat_account_confirmed(aid, acc=None):
@@ -33070,24 +33118,113 @@ def save_chat_app(body):
     return dict(result, id=aid, account=account)
 
 
+def bridge_key_read(path=None):
+    """(key, problem, form) of ~/.fleet/chat-apps/bridge.key (CFG chat_apps_dir): form is "sealed", "plain" (before
+    R03), or None."""
+    folder = CFG.get("chat_apps_dir")
+    path = path or (os.path.join(folder, "bridge.key") if folder else None)
+    if not path:
+        return None, None, None
+    raw, mode_ok, there = chat_file_raw(path)
+    if not there:
+        return None, None, None
+    if raw is None:
+        return None, refusal_words.words("google_file_mode"), None
+    if raw.lstrip().startswith(b"{"):
+        if not mode_ok:
+            return None, refusal_words.words("google_file_mode"), "sealed"
+        data, problem, _ = sealed_read(path, "bridge.key", retry_lost=True)
+        if problem:
+            return None, problem, "sealed"
+        key = data.get("key") if isinstance(data, dict) else None
+        if isinstance(key, str) and key.strip():
+            return key.strip(), None, "sealed"
+        return None, refusal_words.words("google_file_unreadable"), "sealed"
+    try:
+        key = raw.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return None, refusal_words.words("google_file_unreadable"), None
+    return (key, None, "plain") if key else (None, None, "plain")
+
+
+def bridge_key_store(path, key, folder_sync=True):
+    """Write bridge.key sealed (atrest.py, AAD bridge.key), mode 600, zeroing any earlier plain inode."""
+    sealed_write(path, "bridge.key", {"key": key}, folder_sync=folder_sync, part=False, prefix=".bridge.")
+
+
+def chat_files_seal_plain(folder=None):
+    """At the hub's start (google_start): sweep cut-off .tmp files in chat-apps/, and seal any plain bridge.key or
+    <account>.json bot token files from before R03."""
+    folder = folder or CFG.get("chat_apps_dir")
+    if not folder or not os.path.isdir(folder) or os.path.islink(folder):
+        return False
+    wrote = False
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError:
+        return False
+    for name in names:
+        if name.startswith(".") and name.endswith(".tmp"):
+            with contextlib.suppress(OSError):
+                os.remove(os.path.join(folder, name))
+    bridge_path = os.path.join(folder, "bridge.key")
+    key, bad, form = bridge_key_read(bridge_path)
+    if not bad and form == "plain" and key:
+        try:
+            bridge_key_store(bridge_path, key)
+            wrote = True
+        except OSError as e:
+            log("hub", f"could not seal bridge.key: {e.strerror or e}")
+    for name in names:
+        if name.startswith(".") or not name.endswith(".json") or SET_ASIDE_NAME.search(name):
+            continue
+        aid = name[:-5]
+        if not CHAT_ACCOUNT.fullmatch(aid):
+            continue
+        path = os.path.join(folder, name)
+        _there, token, form = chat_token_read(aid, path=path)
+        if form == "plain" and token:
+            try:
+                chat_token_store(aid, token, path=path)
+                wrote = True
+            except OSError as e:
+                log("hub", f"could not seal the bot token file of {aid}: {e.strerror or e}")
+    return wrote
+
+
 def ensure_bridge_key():
-    """15.3: the bridge's key in ~/.fleet/chat-apps/bridge.key (CFG chat_apps_dir; folder mode 700, file mode 600), made
-    at hub start when it is missing. The hub keeps only its SHA-256 in kv bridge_key_sha256."""
+    """15.3: the bridge's key in ~/.fleet/chat-apps/bridge.key (CFG chat_apps_dir; folder mode 700, file mode 600),
+    sealed at rest (atrest.py), made at hub start when it is missing, migrated when plain, and set aside for a new key
+    when its sealing key was permanently lost (GOOGLE_LOST). The hub keeps only its SHA-256 in kv bridge_key_sha256."""
     folder = CFG["chat_apps_dir"]
     os.makedirs(folder, mode=0o700, exist_ok=True)
     os.chmod(folder, 0o700)
     path = os.path.join(folder, "bridge.key")
-    try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        pass
-    else:
-        with os.fdopen(fd, "w") as f:
-            f.write(secrets.token_urlsafe(32))
-    os.chmod(path, 0o600)
-    with open(path, encoding="utf-8") as f:
-        key = f.read().strip()
-    kv_set("bridge_key_sha256", hashlib.sha256(key.encode()).hexdigest() if key else None)
+    key, problem, form = bridge_key_read(path)
+    if key is None and problem is None and form is None:
+        candidate = secrets.token_urlsafe(32)
+        try:
+            bridge_key_store(path, candidate)
+            key = candidate
+        except OSError as e:
+            log("hub", f"could not seal bridge.key: {e.strerror or e}")
+    elif form == "plain" and key:
+        try:
+            bridge_key_store(path, key)
+        except OSError as e:
+            log("hub", f"could not seal bridge.key: {e.strerror or e}")
+    elif problem == GOOGLE_LOST and google_key_ready() is None:
+        candidate = secrets.token_urlsafe(32)
+        set_aside(path, "the chat bridge's key file", lambda: None, "the hub made a new one")
+        try:
+            bridge_key_store(path, candidate)
+            key, problem = candidate, None
+        except OSError as e:
+            log("hub", f"could not seal bridge.key: {e.strerror or e}")
+    if key:
+        kv_set("bridge_key_sha256", hashlib.sha256(key.encode()).hexdigest())
+    elif problem is None:
+        kv_set("bridge_key_sha256", None)
 
 
 # ---------------------------------------------------------------- chat apps round 2 (CHAT-APPS.md section 16)
@@ -45666,7 +45803,7 @@ def sealed_aad(name, holder, kid):
     return f"founderizer {name}\x001\x00{holder}\x00{kid}".encode()
 
 
-def sealed_plain(envelope, name):
+def sealed_plain(envelope, name, *, ask_vault=False):
     """(the plain bytes of a sealed file of the hub, problem): `envelope` is the file's JSON and `name` what the file is
     (sealed_aad). The file's own key opens it (google_key_of: the key of the Google file, in its key file or in the
     central vault). A file that its key does not open, also when the key is gone, is lost (google_file_lost); a key
@@ -45679,7 +45816,7 @@ def sealed_plain(envelope, name):
         sealed = base64.b64decode(blob, validate=True)
     except ValueError:
         return None, refusal_words.words("google_file_unreadable")
-    key, problem = google_key_of(holder, kid)
+    key, problem = google_key_of(holder, kid, ask_vault=ask_vault)
     if problem:
         return None, problem
     try:
@@ -45829,7 +45966,7 @@ def google_key_ready():
     return None
 
 
-def google_key_of(holder, kid):
+def google_key_of(holder, kid, *, ask_vault=False):
     """(the key with the id `kid`, problem): the key that the hub last used, else the key file's. A key file that is
     gone or holds another key leaves the file lost (google_file_lost); one that cannot be read now is
     google_file_key."""
@@ -45839,7 +45976,9 @@ def google_key_of(holder, kid):
     if holder == "vault":
         # Only the key that the central vault gave this process: the vault is never asked under a lock
         # (central_call), so a hub that has not had its answer yet (its start, a vault that is down) waits for the
-        # central vault's thread (google_vault_turn). A vault that gives another key lost the one of this file.
+        # central vault's thread (google_vault_turn), unless an unlocked R03 reader (`ask_vault=True`) can ask now.
+        if ask_vault and GOOGLE_OPENED["vault"] is None and not LOCK._is_owned():
+            google_vault_ask()
         vault, before = GOOGLE_OPENED["vault"], GOOGLE_OPENED["before"].get(kid)
         if vault is None:
             return None, refusal_words.words("google_file_key")
@@ -46070,10 +46209,11 @@ def google_store(data):
     plain = json.dumps(data).encode()
     envelope, (holder, kid, key) = sealed_envelope("google.json", plain, "the Google file")
     raw = (json.dumps(dict(envelope, accounts=None)) + "\n").encode()
-    # a Teams part's sealed file (decision D10) on another key moves to this one first, while the key that sealed it
-    # still opens it. A file that did not move stops no write of the Google file: each key of before of the vault stays
-    # in memory (GOOGLE_OPENED["before"]) and the key file stays (google_key_drop), so a later pass moves it
-    moved = sealed_parts_moved((holder, kid))
+    # a Teams part's sealed file (decision D10) and the hub's other sealed files (R03) on another key move to this one
+    # first, while the key that sealed them still opens them. A file that did not move stops no write of the Google
+    # file: each key of before of the vault stays in memory (GOOGLE_OPENED["before"]) and the key file stays
+    # (google_key_drop), so a later pass moves it
+    moved = sealed_parts_moved((holder, kid)) or sealed_hub_files_moved((holder, kid))
     if moved and GOOGLE_OPENED["said"] != moved:
         GOOGLE_OPENED["said"] = moved
         log("hub", moved)
@@ -46111,10 +46251,85 @@ def sealed_envelope(name, plain, what):
              "data": base64.b64encode(sealed).decode("ascii")}, (holder, kid, key))
 
 
+def open_plain_for_wipe(path, even_sealed=False):
+    """An O_RDWR descriptor to `path` when it is a regular file of this user that holds plain bytes (or any bytes when
+    even_sealed is True, for a delete), so its blocks are overwritten with zeros after os.replace or os.remove."""
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_size <= 0:
+            os.close(fd)
+            return None
+        if not even_sealed:
+            head = os.pread(fd, min(st.st_size, 4096), 0) if hasattr(os, "pread") else b""
+            if b'"sealed"' in head and b'"chacha20-poly1305"' in head:
+                os.close(fd)
+                return None
+        return fd
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        return None
+
+
+def wipe_fd(fd, keep_path=None):
+    """Overwrite an unlinked descriptor's bytes with zeros and sync before closing it."""
+    if fd is None:
+        return
+    try:
+        st = os.fstat(fd)
+        if st.st_nlink != 0:
+            return
+        if keep_path is not None:
+            with contextlib.suppress(OSError):
+                cur = os.lstat(keep_path)
+                if (cur.st_dev, cur.st_ino) == (st.st_dev, st.st_ino):
+                    return
+        left = st.st_size
+        if left > 0:
+            os.lseek(fd, 0, os.SEEK_SET)
+            zeros = b"\x00" * min(left, 65536)
+            while left > 0:
+                wrote = os.write(fd, zeros if left >= len(zeros) else zeros[:left])
+                if wrote <= 0:
+                    break
+                left -= wrote
+            google_sync(fd)
+            os.ftruncate(fd, 0)
+            google_sync(fd)
+    except OSError:
+        pass
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
+def remove_secret_file(path):
+    """Remove a credential file at `path` and zero its blocks before releasing its inode. True when a file went."""
+    old_fd = open_plain_for_wipe(path, even_sealed=True)
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        wipe_fd(old_fd, keep_path=path)
+        return False
+    except BaseException:
+        if old_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(old_fd)
+        raise
+    wipe_fd(old_fd)
+    return True
+
+
 def sealed_file_put(path, raw, prefix):
     """The bytes `raw` as the file `path`, whole or not at all: a temporary file (`prefix`, mode 600) beside it, synced,
-    then renamed over it."""
+    then renamed over it, and any plain inode that stood at `path` zeroed before its descriptor closes."""
     import tempfile
+    old_fd = open_plain_for_wipe(path)
+    replaced = False
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=prefix, suffix=".tmp")      # mode 600
     try:
         with os.fdopen(fd, "wb") as f:
@@ -46123,10 +46338,17 @@ def sealed_file_put(path, raw, prefix):
             google_sync(f.fileno())
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
+        replaced = True
     except BaseException:
         with contextlib.suppress(OSError):
             os.remove(tmp)
         raise
+    finally:
+        if replaced:
+            wipe_fd(old_fd, keep_path=path)
+        elif old_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(old_fd)
 
 
 # ---------------------------------------------------------------- a Teams part's sealed files (decision D10)
@@ -46142,21 +46364,16 @@ def sealed_file_put(path, raw, prefix):
 SEALED_PREFIX = ".sealed."      # the temporary files of a write of a part's sealed file (sealed_file_put)
 
 
-def sealed_read(path, name):
-    """(what a part's sealed file holds, problem, form): {} with no problem and form None when there is no file; the
-    data and "sealed"; or None and the problem: google_file_mode (not a regular file of the hub's user with mode 600),
+def sealed_read(path, name, *, plain_ok=False, retry_lost=False):
+    """(what a sealed file holds, problem, form): {} with no problem and form None when there is no file; the data and
+    "sealed"; or None and the problem: google_file_mode (not a regular file of the hub's user with mode 600),
     google_file_unreadable, google_file_key (its key cannot be read now) or google_file_lost (its key does not open it).
     google_file_unreadable comes with one of these forms: "damaged" for an open or a read that failed with an error of
     the file's own data (EIO, EUCLEAN, EBADMSG); "failed" for each other open or read that failed (a passing fault, too
     many open files); None for bytes that were read whole and do not parse, or that are no JSON object; "plain" for a
-    JSON object that is not sealed, a fault and never data: no build wrote one, so it holds what a party that writes the
-    folder and holds no key put there (the join wire, version 22); "sealed" for a sealed file whose content is no JSON
-    object. A refusal of access at the open or the read (EACCES, EPERM) is google_file_mode (sealed_read_fault). So a
-    Teams part sets aside no file for a passing fault (the join wire, build design (a), section 8, the store's rules 4
-    and 7). The name is opened with no follow of a link and no wait, and checked by its descriptor (owner_file_bytes): a
-    FIFO or a symbolic link at the name gives google_file_mode at once, and an open that fails with another error than
-    "no such file" is sorted as a read that failed. `name` is what the file is, in its associated bytes (sealed_aad). It
-    writes nothing."""
+    JSON object that is not sealed, a fault for a Teams part (plain_ok=False) and legacy data for a hub file from before
+    R03 (plain_ok=True); "sealed" for a sealed file whose content is no JSON object. `name` is what the file is, in its
+    associated bytes (sealed_aad). It writes nothing."""
     raw, fault = owner_file_bytes(path)
     if raw is None and fault is None:
         return {}, None, None
@@ -46171,8 +46388,19 @@ def sealed_read(path, name):
     if not isinstance(envelope, dict):
         return None, refusal_words.words("google_file_unreadable"), None
     if "sealed" not in envelope:
+        if plain_ok:
+            return envelope, None, "plain"
         return None, refusal_words.words("google_file_unreadable"), "plain"
-    plain, problem = sealed_plain(envelope, name)
+    ask_vault = plain_ok or retry_lost
+    plain, problem = sealed_plain(envelope, name, ask_vault=ask_vault)
+    if problem == refusal_words.words("google_file_lost") and ask_vault:
+        again, _fault = owner_file_bytes(path)
+        try:
+            newer = json.loads(again) if again is not None and again != raw else None
+        except (ValueError, RecursionError):
+            newer = None
+        if isinstance(newer, dict) and "sealed" in newer:
+            plain, problem = sealed_plain(newer, name, ask_vault=ask_vault)
     if problem:
         return None, problem, "sealed"
     try:
@@ -46201,28 +46429,27 @@ def sealed_read_fault(e):
     return None, refusal_words.words("google_file_unreadable"), "failed"
 
 
-def sealed_write(path, name, data, folder_sync=True):
-    """A part's file `path` written sealed (sealed_envelope), whole, mode 600, in its folder: the JSON object `data`
-    under the name `name`. A GoogleKeyError when no key can be used, and an OSError when the disk refuses: the file
-    stays as it was. The file is synced before its rename (sealed_file_put), and then its folder; a folder that cannot
-    be synced loses only the rename's order at a power cut, so its fault is no fault of the write. folder_sync=False:
-    the folder's sync is the caller's (google_folder_sync), one time after the last file of its op, as a Teams part's
-    store of small files writes several files in one op (the join wire, build design (a), section 8, the key file's
-    rules 4 and 6), and as sealed_parts_moved syncs each folder, strictly, before an old key may go; until that sync a
-    power cut can lose the rename. The file's folder and the folder above it (a part's folder and teams-data/) must be
-    real folders: a symbolic link or no folder there is an OSError, and nothing is written through it (teams_data_dir
-    gives the path back for such a name, and the part's own look of its files then says wait)."""
-    for folder in (os.path.dirname(path), os.path.dirname(os.path.dirname(path))):
-        if not stat.S_ISDIR(os.lstat(folder).st_mode):
-            raise OSError(f"{folder} is a link or no folder: no sealed file is written through it")
+def sealed_write(path, name, data, folder_sync=True, *, part=True, prefix=SEALED_PREFIX, extra=None):
+    """A file `path` written sealed (sealed_envelope), whole, mode 600, in its folder: the JSON object `data` under the
+    name `name`. For a Teams part (`part=True`, the default), the file's folder and the folder above it must be real
+    folders (no symbolic link). For a hub credential file (`part=False`, R03), its folder is created with mode 700."""
+    folder = os.path.dirname(path) or "."
+    if part:
+        for check in (os.path.dirname(path), os.path.dirname(os.path.dirname(path))):
+            if not stat.S_ISDIR(os.lstat(check).st_mode):
+                raise OSError(f"{check} is a link or no folder: no sealed file is written through it")
+    else:
+        os.makedirs(folder, mode=0o700, exist_ok=True)
     envelope, _held = sealed_envelope(name, json.dumps(data, sort_keys=True).encode(), name)
-    sealed_file_put(path, (json.dumps(envelope) + "\n").encode(), SEALED_PREFIX)
+    if extra:
+        envelope = dict(envelope, **extra)
+    sealed_file_put(path, (json.dumps(envelope) + "\n").encode(), prefix)
     # GOOGLE_OPENED["key"] stays as it was: only a write of the Google file itself changes it (google_store), so that a
     # move that stops in its middle leaves the key that the files not moved yet need
     if not folder_sync:
         return
     with contextlib.suppress(OSError):  # the rename is done: a folder not synced loses only its order at a power cut
-        google_folder_sync(os.path.dirname(path))
+        google_folder_sync(folder)
 
 
 def sealed_part_files(headers=True):
@@ -46364,6 +46591,146 @@ def sealed_parts_moved(target):
     return None
 
 
+def hub_owned_paths():
+    """The hub's own credential paths (MCP, GitHub App, chat-apps) for this process: never a host path in ~/.fleet
+    when an in-process test configured only another file in CFG."""
+    db_path = CFG.get("db_path")
+    isolated = bool(CFG.get("google_file") or CFG.get("google_key") or (
+        db_path and not CFG.get("central_vault") and
+        os.path.dirname(os.path.abspath(os.path.expanduser(db_path))) != os.path.dirname(os.path.abspath(MCP_FILE))))
+    mcp_path = CFG.get("mcp_file") or (None if isolated else MCP_FILE)
+    gh_path = CFG.get("github_app") or (None if isolated else GITHUB_APP)
+    return mcp_path, gh_path, CFG.get("chat_apps_dir")
+
+
+def sealed_hub_files(headers=True):
+    """([(path, name, header)], reason): the hub's own credential files beside Google (mcp.json, github-app.pem,
+    bridge.key and chat-apps/<id>.json), with their key header `(holder, key_id)` or `"plain"`."""
+    mcp_path, gh_path, chat_dir = hub_owned_paths()
+    candidates = []
+    if mcp_path:
+        candidates.append((mcp_path, "mcp.json", False))
+    if gh_path:
+        candidates.append((gh_path, "github-app.pem", False))
+    if chat_dir:
+        if os.path.lexists(chat_dir) and (os.path.islink(chat_dir) or not os.path.isdir(chat_dir)):
+            return [], "the chat-apps folder is a link or no folder"
+        candidates.append((os.path.join(chat_dir, "bridge.key"), "bridge.key", True))
+        if os.path.isdir(chat_dir):
+            try:
+                names = sorted(os.listdir(chat_dir))
+            except OSError as e:
+                return [], f"could not list the chat-apps folder: {e.strerror or e}"
+            for name in names:
+                if name.startswith(".") or not name.endswith(".json") or SET_ASIDE_NAME.search(name):
+                    continue
+                aid = name[:-5]
+                if CHAT_ACCOUNT.fullmatch(aid):
+                    candidates.append((os.path.join(chat_dir, name), f"chat-apps/{name}", True))
+    found = []
+    for path, name, is_chat in candidates:
+        if not headers:
+            if os.path.lexists(path):
+                found.append((path, name, None))
+            continue
+        if is_chat:
+            raw, mode_ok, there = chat_file_raw(path)
+            if not there:
+                continue
+            if raw is None:
+                return found, f"could not read {name}"
+        else:
+            raw, fault = owner_file_bytes(path)
+            if raw is None and fault is None:
+                continue
+            if fault is not None:
+                return found, f"could not read {name}"
+            mode_ok = True
+        if raw.lstrip().startswith(b"{"):
+            try:
+                envelope = json.loads(raw)
+            except (ValueError, RecursionError):
+                return found, f"{name} does not parse"
+            if isinstance(envelope, dict) and "sealed" in envelope:
+                if not mode_ok:
+                    return found, f"{name} does not have mode 600"
+                found.append((path, name, (envelope.get("key"), envelope.get("key_id"))))
+                continue
+        found.append((path, name, "plain"))
+    return found, None
+
+
+def sealed_hub_files_moved(target):
+    """Under LOCK, before an old key goes (google_store, google_key_drop): move mcp.json, github-app.pem, bridge.key
+    and chat-apps/<id>.json onto `target` ((holder, key id)), reading every file before writing any."""
+    found, reason = sealed_hub_files()
+    if reason:
+        return reason
+    lost_word = refusal_words.words("google_file_lost")
+    moving = []
+    for path, name, header in found:
+        if header == target:
+            continue
+        if name == "mcp.json":
+            data, bad, _form = mcp_read_at(path)
+            if bad and lost_word in bad:
+                continue
+            if bad:
+                return bad
+            moving.append((path, name, data))
+        elif name == "github-app.pem":
+            try:
+                got, _form = github_app_read(path)
+            except GitHubError as e:
+                if lost_word in str(e):
+                    continue
+                return str(e)
+            if got and got[1]:
+                moving.append((path, name, {"app_id": got[0], "key": got[1]}))
+        elif name == "bridge.key":
+            key, bad, _form = bridge_key_read(path)
+            if bad == lost_word:
+                continue
+            if bad:
+                return f"could not open bridge.key: {bad}"
+            if key:
+                moving.append((path, name, {"key": key}))
+        else:
+            aid = name[len("chat-apps/"):-5]
+            if header != "plain":
+                data, problem, _ = sealed_read(path, name)
+                if problem == lost_word:
+                    continue
+                if problem or not isinstance(data, dict) or not isinstance(data.get("token"), str):
+                    return f"could not open {name}: {problem or 'unreadable'}"
+                moving.append((path, name, {"token": data["token"]}))
+            else:
+                _there, token, _form = chat_token_read(aid, path=path)
+                if not token:
+                    return f"could not open {name}"
+                moving.append((path, name, {"token": token}))
+    folders = set()
+    for path, name, payload in moving:
+        prefix = ".mcp." if name == "mcp.json" else ".github-app." if name == "github-app.pem" else \
+            ".bridge." if name == "bridge.key" else f".{name[len('chat-apps/'):-5]}."
+        extra = {"servers": None} if name == "mcp.json" else None
+        try:
+            sealed_write(path, name, payload, folder_sync=False, part=False, prefix=prefix, extra=extra)
+        except OSError as e:
+            return f"could not seal {name} with the hub's key of now: {e.strerror or e}"
+        if name == "mcp.json":
+            MCP_OPENED["last"] = None
+        elif name == "github-app.pem":
+            GITHUB_APP_OPENED["last"] = None
+        folders.add(os.path.dirname(path) or ".")
+    for folder in sorted(folders | {os.path.dirname(p) or "." for p, _n, _h in found}):
+        try:
+            google_folder_sync(folder)
+        except OSError as e:
+            return f"could not sync {os.path.basename(folder) or folder}: {e.strerror or e}"
+    return None
+
+
 def google_vault_fetch():
     """The central vault's key of the Google file (vault.py hub_key), kept in memory, or None when no central vault
     gives one: none on this hub, one that does not answer, or one whose program is older than hub_key. A key that is
@@ -46406,7 +46773,8 @@ def google_vault_turn():
         status, read_at = CENTRAL["status"], CENTRAL["read_at"]
     there = os.path.lexists(CFG.get("google_file") or GOOGLE_FILE)
     listed, unlisted = sealed_part_files(headers=False)     # a listing at each tick, no read of a file
-    if not there and not listed and not unlisted:
+    hub_listed, hub_unlisted = sealed_hub_files(headers=False)
+    if not there and not listed and not unlisted and not hub_listed and not hub_unlisted:
         return False                # nothing to move yet: a Connect asks the vault first (google_vault_ask)
     if google_vault_due(status) and GOOGLE_OPENED["asked_for"] != read_at:
         # Once for each status that the hub read (every CENTRAL_READ_EVERY seconds), not at each tick: a vault that
@@ -46424,6 +46792,10 @@ def google_vault_turn():
         return False
     target = ("vault", atrest.key_id(vault))
     with LOCK:
+        if CFG.get("chat_apps_dir") and kv_get("bridge_key_sha256") is None and \
+                os.path.lexists(os.path.join(CFG["chat_apps_dir"], "bridge.key")):
+            with contextlib.suppress(OSError):
+                ensure_bridge_key()
         # the files' headers are read under LOCK, as each sealed write runs under it: no file is sealed with another key
         # of the vault between this check and the forget
         last = GOOGLE_OPENED["last"]
@@ -46433,12 +46805,13 @@ def google_vault_turn():
         except (ValueError, AttributeError):
             google_moved = False
         parts, reason = sealed_part_files()
-        if google_moved and not reason and all(header == target for _, _, header in parts) and \
-                not os.path.lexists(google_key_path()):
+        hub_files, hub_reason = sealed_hub_files()
+        if google_moved and not reason and not hub_reason and all(header == target for _, _, header in parts) and \
+                all(header == target for _, _, header in hub_files) and not os.path.lexists(google_key_path()):
             GOOGLE_OPENED["done_for"] = read_at
             google_before_forget(target)        # each file moved: no file names a key of before of the vault
             return False
-        if not there:               # only a Teams part's sealed file (decision D10): it moves, and the key file goes
+        if not there:               # only a Teams part's or another hub credential file: it moves, and the key file goes
             google_turn_drop(target, read_at)
             return False
         saved, bad, form = google_read()
@@ -46502,14 +46875,18 @@ def google_key_drop():
     be synced keeps the key file, and the central vault's thread tries again at its next pass (google_vault_turn)."""
     try:
         step = "sync the folder of the Google file"
-        google_folder_sync(os.path.dirname(CFG.get("google_file") or GOOGLE_FILE))
-        # a Teams part's sealed file (decision D10) on another key moves to the vault's key first: without it, the key
-        # file's going would leave that file with no key, and end each link of its part. A file that cannot be listed,
-        # read, opened or written keeps the key file
+        gfolder = os.path.dirname(CFG.get("google_file") or GOOGLE_FILE)
+        if os.path.isdir(gfolder):
+            google_folder_sync(gfolder)
+        # a Teams part's sealed file (decision D10) and the hub's other sealed files (R03) on another key move to the
+        # vault's key first: without it, the key file's going would leave those files with no key
         step = "remove its own key file of the Google file"
         vault = GOOGLE_OPENED["vault"]
-        moved = sealed_parts_moved(("vault", atrest.key_id(vault))) if vault is not None else \
-            "the hub holds no key of the central vault"
+        if vault is None:
+            moved = "the hub holds no key of the central vault"
+        else:
+            target = ("vault", atrest.key_id(vault))
+            moved = sealed_parts_moved(target) or sealed_hub_files_moved(target)
         if moved:
             raise OSError(moved)
         google_key_remove()
@@ -46530,15 +46907,37 @@ def google_key_remove():
         log("hub", "removed its own key file of the Google file: the central vault keeps the key")
 
 
+def hub_files_sweep():
+    """Remove temporary files left by a cut-off write of mcp.json or github-app.pem."""
+    mcp_path, gh_path, _chat_dir = hub_owned_paths()
+    if mcp_path:
+        google_sweep(os.path.dirname(mcp_path) or ".", ".mcp.")
+    if gh_path:
+        google_sweep(os.path.dirname(gh_path) or ".", ".github-app.")
+
+
+def hub_files_seal_plain():
+    """Seal any legacy plain mcp.json, github-app.pem, bridge.key or chat-apps/<id>.json at the hub's start."""
+    mcp_path, gh_path, chat_dir = hub_owned_paths()
+    if mcp_path and os.path.lexists(mcp_path):
+        mcp_seal_plain(mcp_path)
+    if gh_path and os.path.lexists(gh_path):
+        github_app_seal_plain(gh_path)
+    if chat_dir and os.path.lexists(chat_dir):
+        chat_files_seal_plain(chat_dir)
+
+
 def google_start():
-    """main()'s step for the Google file, before a timer or a request reads it, and with no lock held: the temporary
-    files of a write that a stop cut off go; then, when there is a Google file, the central vault's status, which takes
-    only a central vault of this fleet, and its key when it serves hub_key; then a plain file is sealed, with that key
-    when the vault gave it. What google_seal_plain answers."""
+    """main()'s step for the hub's sealed files, before a timer or a request reads them, and with no lock held: the
+    temporary files of a write that a stop cut off go; then, when there is a file to seal or open, the central vault's
+    status, which takes only a central vault of this fleet, and its key when it serves hub_key; then plain files are
+    sealed, with that key when the vault gave it. What google_seal_plain answers."""
     google_file_sweep()
     google_key_sweep()
-    # a Teams part's sealed file needs the vault's key as the Google file does (decision D10)
-    if os.path.lexists(CFG.get("google_file") or GOOGLE_FILE) or sealed_part_files()[0]:
+    hub_files_sweep()
+    # a Teams part's sealed file (decision D10) and the hub's other credentials (R03) share the vault's key
+    if os.path.lexists(CFG.get("google_file") or GOOGLE_FILE) or sealed_part_files()[0] or \
+            sealed_hub_files(headers=False)[0] or CFG.get("chat_apps_dir"):
         try:
             if central_read() is None:
                 central_due()       # a vault that starts after the hub is read again at the first tick
@@ -46548,7 +46947,9 @@ def google_start():
                 google_vault_fetch()
         except Exception:           # the hub starts all the same; the central vault's thread asks again
             print_fault()
-    return google_seal_plain()
+    done = google_seal_plain()
+    hub_files_seal_plain()
+    return done
 
 
 def google_file_sweep():
@@ -90095,42 +90496,124 @@ class GitHubError(Exception):
 GITHUB_KEY = re.compile(r"-----BEGIN RSA PRIVATE KEY-----\n(?:[A-Za-z0-9+/=]{1,76}\n)+-----END RSA PRIVATE KEY-----"
                         r"|-----BEGIN PRIVATE KEY-----\n(?:[A-Za-z0-9+/=]{1,76}\n)+-----END PRIVATE KEY-----")
 GITHUB_APP_ID = re.compile(r"[1-9][0-9]{0,11}")
+GITHUB_APP_OPENED = {"last": None}
+
+
+def openssl_sign_pem(pem, data):
+    """Sign `data` with `pem` through an anonymous pipe, so no private key byte ever touches a temporary file."""
+    key_r, key_w = os.pipe()
+    started = False
+    try:
+        def feed():
+            try:
+                view = memoryview(pem.encode("utf-8") if isinstance(pem, str) else pem)
+                while view:
+                    wrote = os.write(key_w, view)
+                    if wrote <= 0:
+                        break
+                    view = view[wrote:]
+            except OSError:
+                pass
+            finally:
+                with contextlib.suppress(OSError):
+                    os.close(key_w)
+        writer = threading.Thread(target=feed, daemon=True)
+        writer.start()
+        started = True
+        fd_path = f"/proc/self/fd/{key_r}" if os.path.isdir("/proc/self/fd") else f"/dev/fd/{key_r}"
+        try:
+            r = subprocess.run(["openssl", "dgst", "-sha256", "-sign", fd_path, "-passin", "pass:"], input=data,
+                               pass_fds=(key_r,), capture_output=True, timeout=20)
+        except (OSError, subprocess.TimeoutExpired):
+            r = None
+        with contextlib.suppress(OSError):
+            os.close(key_r)
+        key_r = None
+        writer.join(2)
+    finally:
+        if not started:
+            with contextlib.suppress(OSError):
+                os.close(key_w)
+        if key_r is not None:
+            with contextlib.suppress(OSError):
+                os.close(key_r)
+    return r
+
+
+def github_app_read(path=None):
+    """((App ID, private key PEM), form) of the hub's GitHub App file, or (None, None) before the owner put it in place.
+    Opened without following a link or waiting (owner_file_bytes): a sealed file (R03) opens with its key (sealed_read),
+    and a plain file from before is read as it is until startup or the next write seals it."""
+    path = path or CFG.get("github_app") or GITHUB_APP
+    raw, fault = owner_file_bytes(path)
+    if raw is None and fault is None:
+        return None, None
+    if fault == "mode":
+        raise GitHubError("the GitHub App file of the hub must be a regular file of the hub user with mode 600")
+    if fault is not None:
+        raise GitHubError("the GitHub App file of the hub cannot be read now")
+    last = GITHUB_APP_OPENED["last"]
+    if last is not None and last[0] == path and last[1] == raw:
+        return last[2], "sealed"
+    if raw.lstrip().startswith(b"{"):
+        data, problem, _ = sealed_read(path, "github-app.pem", retry_lost=True)
+        if problem:
+            raise GitHubError(f"the GitHub App file of the hub cannot be read: {problem}")
+        app_id = data.get("app_id") if isinstance(data, dict) else None
+        key = data.get("key") if isinstance(data, dict) else None
+        if not (isinstance(app_id, str) and GITHUB_APP_ID.fullmatch(app_id) and isinstance(key, str) and key.strip()):
+            raise GitHubError("the GitHub App file of the hub cannot be read")
+        pair = (app_id, key.strip())
+        GITHUB_APP_OPENED["last"] = (path, raw, pair)
+        return pair, "sealed"
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise GitHubError("the GitHub App file of the hub cannot be read") from None
+    first, _, rest = text.partition("\n")
+    found = re.fullmatch(r"app_id=([1-9][0-9]{0,11})", first.strip())
+    if not found:
+        raise GitHubError("the first line of the GitHub App file of the hub must be app_id=<App ID>")
+    return (found.group(1), rest.strip()), "plain"
+
+
+def github_app_seal_plain(path=None):
+    """At the hub's start (google_start): a plain GitHub App file from before R03 is written again sealed."""
+    path = path or CFG.get("github_app") or GITHUB_APP
+    try:
+        got, form = github_app_read(path)
+    except GitHubError:
+        return None
+    if not got or form != "plain" or not got[1]:
+        return None
+    try:
+        sealed_write(path, "github-app.pem", {"app_id": got[0], "key": got[1]}, part=False, prefix=".github-app.")
+        GITHUB_APP_OPENED["last"] = None
+    except OSError as e:
+        log("hub", f"could not seal the GitHub App file: {e.strerror or e}")
+        return False
+    holder = "central vault" if GOOGLE_OPENED["vault"] is not None else "hub"
+    log("hub", f"sealed the GitHub App file with the {holder}'s key")
+    return True
 
 
 def github_app_file(app_id, key):
-    """POST /ui/github-app: write the hub's GitHub App file from the App ID and the key the owner pasted into the app,
-    so that nobody opens a console for it. The file is the one `github_app` reads back: the hub user's own, mode 600,
-    in `~/.fleet`, the line app_id=<App ID> and then the key as GitHub gave it.
-
-    The key is proved before the live file moves: it is written to a temporary file of mode 600 beside it and openssl
-    must sign with it, which is exactly what `github_jwt` does afterwards. So a file that this route accepted is a
-    file that mints tokens, and a key that is not one never replaces a key that is. Nothing of the key is returned,
-    logged or kept anywhere else: the owner-command record keeps its SHA-256 only, as the sign-in code's does."""
-    import tempfile
+    """POST /ui/github-app: write the hub's GitHub App file sealed (atrest.py, AAD github-app.pem), mode 600, in
+    `~/.fleet`, after proving through an anonymous pipe that openssl signs with the key."""
     path = CFG.get("github_app") or GITHUB_APP
-    folder = os.path.dirname(path) or "."
     replaced = os.path.exists(path)
-    os.makedirs(folder, mode=0o700, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=folder, prefix=".github-app.", suffix=".tmp")        # mode 600
+    r = openssl_sign_pem(f"{key}\n", b"fleet-github-app")
+    if not r or r.returncode != 0 or not r.stdout:
+        raise Refusal(400, "openssl cannot sign with that key, so it is not the App's private key. Paste the "
+                           "whole .pem file that GitHub downloaded, from BEGIN to END.")
+    unready = google_key_ready()
+    if unready:
+        raise google_file_refusal(unready)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(f"app_id={app_id}\n{key}\n")
-            f.flush()
-            os.fsync(f.fileno())
-        os.chmod(tmp, 0o600)
-        try:
-            r = subprocess.run(["openssl", "dgst", "-sha256", "-sign", tmp], input=b"fleet-github-app",
-                               capture_output=True, timeout=20)
-        except (OSError, subprocess.TimeoutExpired):
-            r = None
-        if not r or r.returncode != 0 or not r.stdout:
-            raise Refusal(400, "openssl cannot sign with that key, so it is not the App's private key. Paste the "
-                               "whole .pem file that GitHub downloaded, from BEGIN to END.")
-        os.replace(tmp, path)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.remove(tmp)
-        raise
+        sealed_write(path, "github-app.pem", {"app_id": app_id, "key": key}, part=False, prefix=".github-app.")
+    except GoogleKeyError:
+        raise google_file_refusal(refusal_words.words("google_file_key")) from None
+    GITHUB_APP_OPENED["last"] = None
     log("owner", f"saved the GitHub App {app_id}" + (" in place of the earlier one" if replaced else ""))
     return {"app": True, "app_id": app_id, "replaced": replaced}
 
@@ -90139,9 +90622,8 @@ def github_app_remove():
     """The same route with delete: true. The hub then mints no token at all, and every agent keeps its repositories
     in team.json until the owner puts an App back."""
     path = CFG.get("github_app") or GITHUB_APP
-    gone = os.path.exists(path)
-    if gone:
-        os.remove(path)
+    gone = remove_secret_file(path)
+    GITHUB_APP_OPENED["last"] = None
     log("owner", "removed the GitHub App of the hub" if gone else "had no GitHub App to remove")
     return {"app": False, "app_id": None, "replaced": gone}
 
@@ -90149,31 +90631,21 @@ def github_app_remove():
 def github_app():
     """(App ID, key file) of the hub's GitHub App, or None before the owner put the file in place."""
     path = CFG.get("github_app") or GITHUB_APP
-    try:
-        st = os.lstat(path)
-    except FileNotFoundError:
-        return None
-    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
-        raise GitHubError("the GitHub App file of the hub must be a regular file of the hub user with mode 600")
-    with open(path, encoding="utf-8") as f:
-        found = re.fullmatch(r"app_id=([1-9][0-9]{0,11})", f.readline().strip())
-    if not found:
-        raise GitHubError("the first line of the GitHub App file of the hub must be app_id=<App ID>")
-    return found.group(1), path
+    got, _form = github_app_read(path)
+    return (got[0], path) if got else None
 
 
 def github_jwt(app_id, path):
     """The App's JSON web token for ten minutes at most (GitHub's limit), signed by openssl with the key file."""
     def part(data):
         return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+    got, _form = github_app_read(path)
+    if not got or not got[1]:
+        raise GitHubError("openssl could not sign with the GitHub App key of the hub")
     t0 = int(time.time())
     signed = part(json.dumps({"alg": "RS256", "typ": "JWT"}).encode()) + "." + \
         part(json.dumps({"iat": t0 - 60, "exp": t0 + 540, "iss": int(app_id)}).encode())
-    try:
-        r = subprocess.run(["openssl", "dgst", "-sha256", "-sign", path], input=signed.encode(), capture_output=True,
-                           timeout=20)
-    except (OSError, subprocess.TimeoutExpired):
-        r = None
+    r = openssl_sign_pem(got[1] + "\n", signed.encode())
     if not r or r.returncode != 0 or not r.stdout:
         raise GitHubError("openssl could not sign with the GitHub App key of the hub")
     return signed + "." + part(r.stdout)
@@ -90801,27 +91273,40 @@ MCP_DEFINITE_ENDS = ("invalid_grant", "invalid_client", "unauthorized_client")  
 # problem of each server whose refresh the server refused, the pending Connect, and the program checks of
 # POST /ui/mcp/check that wait for a machine's answer. A restart ends them all.
 MCP = {"tokens": {}, "problems": {}, "pending": None, "probes": {}, "kinds": {}}
+MCP_OPENED = {"last": None}
 MCP_LOCK = threading.Lock()
+
+
+def mcp_read_at(path):
+    """(the saved MCP file, problem or None, form): {} before the owner connected a server. Opened without following
+    a link or waiting (owner_file_bytes): a sealed file (R03) opens with its key (sealed_read), and a plain file from
+    before is read as it is until startup or the next write seals it."""
+    raw, fault = owner_file_bytes(path)
+    if raw is None and fault is None:
+        return {}, None, None
+    if fault == "mode":
+        return {}, "the MCP file of the hub must be a regular file of the hub user with mode 600", None
+    if fault is not None:
+        return {}, "the MCP file of the hub cannot be read now", None
+    last = MCP_OPENED["last"]
+    if last is not None and last[0] == path and last[1] == raw:
+        return json.loads(last[2]), None, "sealed"
+    data, problem, form = sealed_read(path, "mcp.json", plain_ok=True, retry_lost=True)
+    if problem == refusal_words.words("google_file_mode"):
+        return {}, "the MCP file of the hub must be a regular file of the hub user with mode 600", None
+    if problem:
+        return {}, f"the MCP file of the hub cannot be read: {problem}", form
+    if not isinstance(data, dict) or not isinstance(data.get("servers", {}), dict):
+        return {}, "the MCP file of the hub cannot be read: it is not a JSON object with servers", None
+    if form == "sealed":
+        MCP_OPENED["last"] = (path, raw, json.dumps(data).encode())
+    return data, None, form
 
 
 def mcp_saved():
     """(the saved MCP file, problem or None): {} before the owner connected a server. It must be a regular file of the
     hub user with mode 600. The hub reads it at each use, so a change needs no restart."""
-    path = CFG.get("mcp_file") or MCP_FILE
-    try:
-        st = os.lstat(path)
-    except FileNotFoundError:
-        return {}, None
-    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
-        return {}, "the MCP file of the hub must be a regular file of the hub user with mode 600"
-    try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-    except (OSError, ValueError):
-        data = None
-    if not isinstance(data, dict) or not isinstance(data.get("servers", {}), dict):
-        return {}, "the MCP file of the hub cannot be read: it is not a JSON object with servers"
-    return data, None
+    return mcp_read_at(CFG.get("mcp_file") or MCP_FILE)[:2]
 
 
 def mcp_connection(saved, name):
@@ -90833,24 +91318,42 @@ def mcp_connection(saved, name):
         entry.get("refresh_token") or entry.get("access_token")) else None
 
 
-def mcp_store(data):
-    """Write the MCP file: a temporary file and a rename in its folder (mode 700), with mode 600."""
-    import tempfile
-    path = CFG.get("mcp_file") or MCP_FILE
-    folder = os.path.dirname(path)
-    os.makedirs(folder, mode=0o700, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=folder, prefix=".mcp.", suffix=".tmp")        # mode 600
+def mcp_seal_plain(path=None):
+    """At the hub's start (google_start): a plain MCP file from before R03 is written again sealed."""
+    path = path or CFG.get("mcp_file") or MCP_FILE
+    saved, bad, form = mcp_read_at(path)
+    if bad or form != "plain":
+        return None
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(json.dumps(data) + "\n")
-            f.flush()
-            os.fsync(f.fileno())
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, path)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.remove(tmp)
-        raise
+        sealed_write(path, "mcp.json", saved, part=False, prefix=".mcp.", extra={"servers": None})
+        MCP_OPENED["last"] = None
+    except OSError as e:
+        log("hub", f"could not seal the MCP file: {e.strerror or e}")
+        return False
+    holder = "central vault" if GOOGLE_OPENED["vault"] is not None else "hub"
+    log("hub", f"sealed the MCP file with the {holder}'s key")
+    return True
+
+
+def mcp_lost(bad):
+    """True strictly when `mcp_saved` refused because the MCP file's sealing key was permanently lost (GOOGLE_LOST),
+    never for a transient vault wait (google_file_key), wrong mode or damaged JSON."""
+    return bool(bad) and bad == f"the MCP file of the hub cannot be read: {GOOGLE_LOST}"
+
+
+def mcp_set_aside():
+    """An MCP file that its key no longer opens (google_file_lost) goes aside under a name of its own beside it, so
+    that a Connect can start a new file."""
+    return set_aside(CFG.get("mcp_file") or MCP_FILE, "the MCP file", lambda: MCP_OPENED.update(last=None),
+                     "this Connect starts a new one")
+
+
+def mcp_store(data):
+    """Write the MCP file sealed (atrest.py, AAD mcp.json): a temporary file and a rename in its folder (mode 700),
+    with mode 600, and any plain inode zeroed."""
+    path = CFG.get("mcp_file") or MCP_FILE
+    sealed_write(path, "mcp.json", data, part=False, prefix=".mcp.", extra={"servers": None})
+    MCP_OPENED["last"] = None
 
 
 def mcp_fingerprints(name, token, client_secret, rotated=False):
@@ -90884,6 +91387,8 @@ def mcp_access(name):
     """A fresh access token of one connected server: (token, expires_at). The hub refreshes it when less than
     MCP_REFRESH seconds are left, keeps it in memory only, and never logs it. Refusal: a Refusal with the reason, and
     the problem shows on the owner's page until a Connect or a working refresh."""
+    if not LOCK._is_owned():
+        google_vault_ask()
     saved, bad = mcp_saved()
     if bad:
         raise Refusal(409, bad)
@@ -90921,13 +91426,21 @@ def mcp_access(name):
         log("owner", f"the MCP server {name} refused the saved access: {mcp_why(e)}")
         raise Refusal(502, f"the MCP server {name} refused the saved access: {mcp_why(e)}") from None
     if got["refresh_token"] != entry["refresh_token"]:      # a server that rotates its refresh token
-        saved, bad = mcp_saved()
-        if not bad and mcp_connection(saved, name):
-            servers = dict(saved["servers"])
-            servers[name] = dict(servers[name], refresh_token=got["refresh_token"])
-            mcp_store(dict(saved, servers=servers))
-            mcp_fingerprints(name, got["refresh_token"], "", rotated=True)
-            print_name = hashlib.sha256(got["refresh_token"].encode()).hexdigest()
+        if not LOCK._is_owned():
+            google_vault_ask()
+        with LOCK:
+            saved, bad = mcp_saved()
+            if not bad and mcp_connection(saved, name):
+                servers = dict(saved["servers"])
+                servers[name] = dict(servers[name], refresh_token=got["refresh_token"])
+                try:
+                    mcp_store(dict(saved, servers=servers))
+                except GoogleKeyError as e:
+                    log("hub", f"could not keep the rotated refresh token of {name} in the MCP file "
+                               f"({e.strerror or type(e).__name__})")
+                else:
+                    mcp_fingerprints(name, got["refresh_token"], "", rotated=True)
+                    print_name = hashlib.sha256(got["refresh_token"].encode()).hexdigest()
     with MCP_LOCK:
         MCP["tokens"][name] = {"access_token": got["access_token"], "expires_at": got["expires_at"],
                                "refresh_sha256": print_name}
@@ -91492,7 +92005,7 @@ def mcp_renew_sweep(t0):
                        (f"mcp_renew:{name}", json.dumps({"event": event, "connected_at": since}, sort_keys=True)))
 
 
-def save_mcp(body):
+def save_mcp(body, _vault=None):
     """One owner change of team.json "mcp": a new server, a changed one, or a delete, which also takes the server from
     every agent that had it. A delete, and a change of a server's url or auth, end the owner's connection of it."""
     name, entry, deleting = body["name"], body.get("server"), body.get("delete") is True
@@ -91509,6 +92022,16 @@ def save_mcp(body):
             return False
         else:
             servers[name] = entry
+        old = was[0] if isinstance(was[0], dict) else None
+        moved = not deleting and old is not None and any(old.get(k) != (entry or {}).get(k) for k in ("url", "auth"))
+        if (deleting or moved) and (old or {}).get("auth") == "oauth":
+            saved_before, bad_before = mcp_saved()
+            if bad_before:
+                raise Refusal(409, bad_before)
+            if name in (saved_before.get("servers") or {}):
+                unready = google_key_ready()
+                if unready:
+                    raise google_file_refusal(unready)
         changed = False
         for agent in team["agents"].values():           # a deleted server reaches no session any more
             tools = [x for x in agent.get("tools") or [] if x != name or not deleting]
@@ -91540,7 +92063,10 @@ def save_mcp(body):
         if deleting or moved:
             saved, bad = mcp_saved()
             if not bad and name in (saved.get("servers") or {}):
-                mcp_store(dict(saved, servers={k: v for k, v in saved["servers"].items() if k != name}))
+                try:
+                    mcp_store(dict(saved, servers={k: v for k, v in saved["servers"].items() if k != name}))
+                except GoogleKeyError:
+                    raise google_file_refusal(refusal_words.words("google_file_key")) from None
             with MCP_LOCK:
                 MCP["tokens"].pop(name, None)
                 MCP.setdefault("ended", {}).pop(name, None)       # a new Connect or no server: no end
@@ -92452,6 +92978,7 @@ def door_mint_check(body):
     pending = door_pending(body)
     if pending is None:
         return {"owners": [], "errors": ["the hub started again while it took this command: send it again"]}
+    google_vault_ask()
     door = TEAM.get("door") or {}
     conf = {"address": door.get("address"), "port": door.get("port", DOOR_PORT), "token": pending[0],
             "record": pending[1]}
@@ -105455,6 +105982,7 @@ class Handler(BaseHTTPRequestHandler):
         if not backups_enabled():
             return self.json(403, {"error": "owner backups are turned off on this hub"})
         central = central_backup()          # owner feature central_vault: its socket is never asked under LOCK
+        google_vault_ask()
         # One copy in the making and on its way out at a time: each holds its files on the hub's disk until its answer
         # ends, and LOCK keeps a second request (the app and a tool, or a retry) waiting only while the first one
         # reads. So the second waits here for the whole of the first, with LOCK free for everybody else.
@@ -106093,7 +106621,7 @@ class Handler(BaseHTTPRequestHandler):
             if refused:
                 raise refused
             return {"base_sha256": base, "name": name, "server": server}
-        return self.ui_command("team/mcp", read, save_mcp, unlocked=True)
+        return self.ui_command("team/mcp", read, save_mcp, outside=lambda _body: google_vault_ask(), unlocked=True)
 
     def mcp_name_field(self, data, team=None):
         """The name of one owner MCP server with auth oauth, as the applied team.json has it now."""
@@ -106135,7 +106663,13 @@ class Handler(BaseHTTPRequestHandler):
                     "client_sha256": client and made["client"]["client_secret"] and
                     hashlib.sha256(made["client"]["client_secret"].encode()).hexdigest()}
 
-        def act(body):
+        def act(body, _vault=None):
+            _saved, bad = mcp_saved()
+            if bad and not mcp_lost(bad):
+                raise Refusal(409, bad)
+            unready = google_key_ready()
+            if unready:
+                raise google_file_refusal(unready)
             name = body["name"]
             entry = (TEAM.get("mcp") or {})[name]
             try:
@@ -106164,7 +106698,7 @@ class Handler(BaseHTTPRequestHandler):
                     "url": mcp.consent_url(found["authorization_endpoint"], client["client_id"], body["redirect_uri"],
                                            state, challenge, scopes=found["scopes"],
                                            resource=found["resource"] or entry["url"])}
-        return self.ui_command("mcp/connect", read, act)
+        return self.ui_command("mcp/connect", read, act, outside=lambda _body: google_vault_ask())
 
     def ui_mcp_finish(self):
         """POST /ui/mcp/finish: the code of the pending Connect for the server's refresh token, which the hub keeps in
@@ -106182,10 +106716,14 @@ class Handler(BaseHTTPRequestHandler):
             return {"state_sha256": hashlib.sha256(state.encode()).hexdigest(),
                     "code_sha256": hashlib.sha256(code.encode()).hexdigest()}
 
-        def act(body):
+        def act(body, _vault=None):
             saved, bad = mcp_saved()
-            if bad:                 # a write would lose the other servers of a file that the hub cannot read
+            lost = mcp_lost(bad)
+            if bad and not lost:    # a write would lose the other servers of a file that the hub cannot read
                 raise Refusal(409, bad)
+            unready = google_key_ready()
+            if unready:
+                raise google_file_refusal(unready)
             with MCP_LOCK:
                 p = MCP["pending"]
                 if not p or p["expires_at"] < now() or not hmac.compare_digest(p["state"], made["state"]):
@@ -106215,8 +106753,8 @@ class Handler(BaseHTTPRequestHandler):
                 log("owner", f"the MCP server {name} is connected; its check failed: {mcp_why(e)}")
             if about.get("note"):
                 log("owner", f"the MCP server {name} is connected; it listed no tools: {about['note']}")
-            servers = dict(saved.get("servers") or {})
-            replaced = mcp_connection(saved, name) is not None
+            servers = {} if lost else dict(saved.get("servers") or {})
+            replaced = not lost and mcp_connection(saved, name) is not None
             servers[name] = {"client_id": client["client_id"], "client_secret": client.get("client_secret"),
                              "refresh_token": got["refresh_token"], "token_endpoint": found["token_endpoint"],
                              "issuer": found["issuer"], "resource": found["resource"] or entry["url"],
@@ -106225,7 +106763,16 @@ class Handler(BaseHTTPRequestHandler):
                              "server": about.get("server"), "tools": list(about.get("tools") or [])}
             if not got["refresh_token"]:    # this server keeps no refresh token: its access token is the connection
                 servers[name].update(access_token=got["access_token"], access_expires_at=int(got["expires_at"]))
-            mcp_store(dict(saved, servers=servers))
+            unready = google_key_ready()
+            if unready:
+                raise google_file_refusal(unready)
+            if lost:
+                mcp_set_aside()
+                saved = {}
+            try:
+                mcp_store(dict(saved, servers=servers))
+            except GoogleKeyError:
+                raise google_file_refusal(refusal_words.words("google_file_key")) from None
             mcp_fingerprints(name, got["refresh_token"] or got["access_token"], client.get("client_secret") or "")
             with MCP_LOCK:
                 if got["refresh_token"]:
@@ -106242,7 +106789,7 @@ class Handler(BaseHTTPRequestHandler):
             return {"name": name, "connected": True, "replaced": replaced, "scopes": servers[name]["scopes"],
                     "server": about.get("server"), "tools": list(about.get("tools") or []),
                     "access_ends": servers[name].get("access_expires_at")}
-        return self.ui_command("mcp/finish", read, act)
+        return self.ui_command("mcp/finish", read, act, outside=lambda _body: google_vault_ask())
 
     def ui_mcp_disconnect(self):
         """POST /ui/mcp/disconnect: remove one server's saved connection. The server itself and the grants in team.json
@@ -106254,13 +106801,16 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("name must be the name of an MCP server of team.json")
             return {"name": name}
 
-        def act(body):
+        def act(body, _vault=None):
             saved, bad = mcp_saved()
             if bad:
                 raise Refusal(409, bad)
             name = body["name"]
             if name in (saved.get("servers") or {}):
-                mcp_store(dict(saved, servers={k: v for k, v in saved["servers"].items() if k != name}))
+                try:
+                    mcp_store(dict(saved, servers={k: v for k, v in saved["servers"].items() if k != name}))
+                except GoogleKeyError:
+                    raise google_file_refusal(refusal_words.words("google_file_key")) from None
             with MCP_LOCK:
                 MCP["tokens"].pop(name, None)
                 MCP.setdefault("ended", {}).pop(name, None)       # a new Connect or no server: no end
@@ -106269,7 +106819,7 @@ class Handler(BaseHTTPRequestHandler):
                     changed()
             log("owner", f"disconnected the MCP server {name}")
             return {"name": name, "connected": False}
-        return self.ui_command("mcp/disconnect", read, act)
+        return self.ui_command("mcp/disconnect", read, act, outside=lambda _body: google_vault_ask())
 
     def ui_mcp_check(self):
         """POST /ui/mcp/check: does one MCP server answer? The owner reads the server's own answer before it saves
@@ -108450,7 +109000,7 @@ class Handler(BaseHTTPRequestHandler):
             return {"account": aid, "sha256": hashlib.sha256(json.dumps({"account": aid, "token": token},
                                                                         sort_keys=True).encode()).hexdigest()}
 
-        def act(body):
+        def act(body, _vault=None):
             acc = chat_apps().get(aid)
             if not acc:
                 raise Refusal(404, "no such chat app account")
@@ -108489,30 +109039,23 @@ class Handler(BaseHTTPRequestHandler):
                 # UI-API.md 1.395: the bridge's last report names the bot that goes, and a code's link would go to it
                 q("DELETE FROM chat_status WHERE account=?", (aid,))
                 if replaced:
-                    os.remove(path)
+                    remove_secret_file(path)
                 log("owner", f"removed the {CHAT_APP_NAMES[acc['app']]} token of {aid}" if replaced else
                     f"had no {CHAT_APP_NAMES[acc['app']]} token of {aid}")
                 return {"id": aid, "set": False, "replaced": replaced}
-            import tempfile
             token = made["token"]
+            unready = google_key_ready()
+            if unready:
+                raise google_file_refusal(unready)
             before = chat_token_now(aid)[1]
             label = fingerprint_label(f"chat-app:{aid}", "token")
             salt = fingerprint_salt(label)
             register_fingerprints(f"chat-app:{aid}", [{"kind": "token", "len": len(token),
                                                        "hash": hashlib.sha256((salt + token).encode()).hexdigest()}])
-            os.makedirs(folder, mode=0o700, exist_ok=True)
-            fd, tmp = tempfile.mkstemp(dir=folder, prefix=f".{aid}.", suffix=".tmp")     # mode 600
             try:
-                with os.fdopen(fd, "w", encoding="utf-8") as f:
-                    f.write(json.dumps({"token": token}) + "\n")
-                    f.flush()
-                    os.fsync(f.fileno())
-                os.chmod(tmp, 0o600)
-                os.replace(tmp, path)
-            except BaseException:
-                with contextlib.suppress(OSError):
-                    os.remove(tmp)
-                raise
+                chat_token_store(aid, token, path=path)
+            except GoogleKeyError:
+                raise google_file_refusal(refusal_words.words("google_file_key")) from None
             # UI-API.md 1.395: only the owner's own Save on the bot's token page confirms a token (its mark,
             # TOKEN_FROM_CARD); a save of any other hand, and one of the app's label with no mark (an app of before this
             # version, whose relay of a tool's save sends the app's label too), saves it and confirms nothing
@@ -108534,7 +109077,7 @@ class Handler(BaseHTTPRequestHandler):
                 ("" if owner else f", its first, from a hand that is not the owner's ({request_via(CALL.hand)})") +
                 ("" if confirms else ", unconfirmed"))
             return {"id": aid, "set": True, "replaced": replaced, "confirmed": chat_account_confirmed(aid, acc)}
-        return self.ui_command(f"chat-apps/{aid}/token", read, act)
+        return self.ui_command(f"chat-apps/{aid}/token", read, act, outside=lambda _body: google_vault_ask())
 
     def ui_github_app(self):
         """POST /ui/github-app (owner feature github_app): the App ID and the App's own private key from the app, or
@@ -108566,10 +109109,10 @@ class Handler(BaseHTTPRequestHandler):
             made["app_id"], made["key"] = app_id.strip(), key
             return {"app_id": made["app_id"], "key_sha256": hashlib.sha256(key.encode()).hexdigest()}
 
-        def act(body):
+        def act(body, _vault=None):
             return github_app_remove() if body.get("delete") else github_app_file(made["app_id"], made["key"])
 
-        return self.ui_command("github-app", read, act)
+        return self.ui_command("github-app", read, act, outside=lambda _body: google_vault_ask())
 
     def ui_agent_messages(self, query):
         """GET /ui/agent-messages (16.2): the messages that one agent sent or got, oldest first, at most 200: after
@@ -113625,6 +114168,7 @@ def main():
         # before the restore may act on them. The fleet id comes with the copy and is the one thing kept.
         kv_set("db_id", uuid.uuid4().hex[:12])
         kv_set("backup_served", None)
+        kv_set("bridge_key_sha256", None)
         kv_set("restored_at", now())
         capp_restored()         # the copy's tokens can be of a connection that the owner ended after the copy
     own_says = restored_own(db_path)        # after a restore: the hub's own server keeps this machine's own records
@@ -113654,6 +114198,10 @@ def main():
     # owner feature owner_key: the SHA-256 of the key of the owner's computer, beside the records too, where
     # hubsetup.py's claim writes it (owner_key_dir): a hub that holds none there keeps the address rule
     CFG["owner_key_dir"] = os.path.dirname(os.path.abspath(db_path))
+    try:
+        google_start()          # the hub's files, sealed before a timer or a request reads them (UI-API.md 1.202, R03)
+    except Exception:           # a fault of it stops no start: the file is read as it is, and sealed at a write
+        print_fault()
     ensure_bridge_key()
     chat_tokens_before_confirmed()      # UI-API.md 1.395: the tokens of before count as confirmed, once
     settle_stopped_calls(restored)
@@ -113680,10 +114228,6 @@ def main():
     settle_action_yes()         # D143: no yes of a name that this team lacks, after the team and its plan's steps
     key_swap_checked()          # and the asks for the owner's word, again after a turn of the manager that failed
     settle_avatars()            # each agent with no avatar its avatar, at first by the apps' rule (UI-API.md 1.426)
-    try:
-        google_start()          # the Google file, sealed before a timer or a request reads it (UI-API.md 1.202)
-    except Exception:           # a fault of it stops no start: the file is read as it is, and sealed at a write
-        print_fault()
     # The heartbeat starts here and not at the first complete pass (tick_heartbeat), so that a hub whose very first
     # pass raises -- a bad row is there before the timers are -- is visible on the owner's screen after TICK_WARN
     # instead of for ever reading as a hub that has not ticked yet. A process with no timers thread (every test)

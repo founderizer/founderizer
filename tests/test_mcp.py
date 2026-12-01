@@ -669,7 +669,10 @@ class HubSide(OwnerAPI):
                       "use it, and the fleet has no agent yet that can: propose an agent for its work with change_team, "
                       "with what the work needs of tool:crm in the new agent's access.", said)
         self.assertEqual(form(self.stand.find("POST", "/oauth/token")[0])["code"], CODE)
-        kept = json.loads(self.file.read_text())["servers"]["crm"]
+        raw_file = self.file.read_bytes()
+        for secret in (REFRESH, SECRET, ACCESS):
+            self.assertNotIn(secret.encode(), raw_file)
+        kept = hub.mcp_saved()[0]["servers"]["crm"]
         self.assertEqual((kept["refresh_token"], kept["client_id"], kept["client_secret"]), (REFRESH, CLIENT, SECRET))
         self.assertEqual(stat.S_IMODE(self.file.stat().st_mode), 0o600)
         tools = self.view()["tools"]["crm"]
@@ -684,7 +687,7 @@ class HubSide(OwnerAPI):
         self.assertEqual((code, hub.MCP_STALE in data["error"], data.get("code")), (409, True, "connect_stale"), data)
         code, data = self.post("/ui/mcp/disconnect", name="crm")
         self.assertEqual((code, data["connected"]), (200, False), data)
-        self.assertEqual(json.loads(self.file.read_text())["servers"], {})
+        self.assertEqual(hub.mcp_saved(), ({"servers": {}}, None))
         self.assertIs(self.view()["tools"]["crm"]["connected"], False)
 
     def test_a_connect_needs_a_server_of_team_json_with_oauth_and_a_loopback_address(self):
@@ -714,7 +717,7 @@ class HubSide(OwnerAPI):
         self.assertEqual(self.stand.find("POST", "/oauth/register"), [])    # the owner's own client, no registration
         code, done = self.post("/ui/mcp/finish", state=data["state"], code=CODE)
         self.assertEqual((code, done["connected"]), (200, True), done)
-        self.assertEqual(json.loads(self.file.read_text())["servers"]["crm"]["client_id"], "own-client")
+        self.assertEqual(hub.mcp_saved()[0]["servers"]["crm"]["client_id"], "own-client")
 
     # ---- the tokens of a task session
     def test_a_task_session_gets_one_access_token_for_each_connected_server(self):
@@ -770,7 +773,7 @@ class HubSide(OwnerAPI):
         code, given = self.request("/helper/integrations/dev", {})
         self.assertEqual((code, given["mcp"]), (200, {TOKEN: github}))
         self.connect_server()
-        self.assertEqual(json.loads(self.file.read_text())["servers"]["crm"]["token_kind"], "code")
+        self.assertEqual(hub.mcp_saved()[0]["servers"]["crm"]["token_kind"], "code")
         self.assertNotIn(github, json.dumps([dict(r) for r in hub.q("SELECT * FROM log")]))
 
     def test_a_refused_refresh_is_a_note_for_the_session_and_a_problem_for_the_owner(self):
@@ -815,7 +818,8 @@ class HubSide(OwnerAPI):
         code, done = self.connect_server()
         self.assertEqual((code, done["connected"]), (200, True), done)
         self.assertGreater(done["access_ends"] - hub.now(), 360 * 24 * 3600)
-        kept = json.loads(self.file.read_text())["servers"]["crm"]
+        self.assertNotIn(ACCESS.encode(), self.file.read_bytes())
+        kept = hub.mcp_saved()[0]["servers"]["crm"]
         self.assertEqual((kept.get("refresh_token"), kept["access_token"]), (None, ACCESS))
         self.assertEqual(body(self.stand.find("POST", "/oauth/register")[0])["grant_types"], ["authorization_code"])
         tools = self.view()["tools"]["crm"]
@@ -826,9 +830,9 @@ class HubSide(OwnerAPI):
         self.assertEqual((data["mcp"], data["mcp_problems"]), ({TOKEN: ACCESS}, []))
         self.assertEqual(len(self.stand.find("POST", "/oauth/token")), 1)       # no refresh call is possible
 
-        servers = json.loads(self.file.read_text())           # the access token of a connection that ended
+        servers = hub.mcp_saved()[0]                            # the access token of a connection that ended
         servers["servers"]["crm"]["access_expires_at"] = int(hub.now()) - 10
-        self.file.write_text(json.dumps(servers))
+        hub.mcp_store(servers)
         hub.MCP["problems"].clear()
         code, data = self.request("/helper/integrations/dev", {})
         self.assertEqual((data["mcp"], len(data["mcp_problems"])), ({}, 1))

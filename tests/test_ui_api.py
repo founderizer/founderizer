@@ -52,7 +52,8 @@ REAL_FILES = {key: os.path.realpath(getattr(hub, constant)) for key, constant in
 # and the reader of the Google file's key, which a test reads only as its own
 OWN_FILE_FIRST = {"tick": "attachment_dir", "attachment_sweep": "attachment_dir", "attachment_dir": "attachment_dir",
                   "google_store": "google_file", "github_app_file": "github_app", "github_app_remove": "github_app",
-                  "mcp_store": "mcp_file", "save_door_secrets": "door_secrets", "google_set_aside": "google_file",
+                  "github_app_seal_plain": "github_app", "mcp_store": "mcp_file", "mcp_set_aside": "mcp_file",
+                  "mcp_seal_plain": "mcp_file", "save_door_secrets": "door_secrets", "google_set_aside": "google_file",
                   "google_key_read": "google_key", "google_key_make": "google_key", "google_key_remove": "google_key",
                   "google_file_sweep": "google_file", "google_key_sweep": "google_key"}
 
@@ -1130,7 +1131,10 @@ class AttachmentFolder(unittest.TestCase):
                  "google_key_sweep": lambda: hub.google_key_sweep(),
                  "github_app_file": lambda: hub.github_app_file("1", "not a key"),
                  "github_app_remove": lambda: hub.github_app_remove(),
+                 "github_app_seal_plain": lambda: hub.github_app_seal_plain(),
                  "mcp_store": lambda: hub.mcp_store({"servers": {}}),
+                 "mcp_set_aside": lambda: hub.mcp_set_aside(),
+                 "mcp_seal_plain": lambda: hub.mcp_seal_plain(),
                  "save_door_secrets": lambda: hub.save_door_secrets({}, True)}
         self.assertEqual(set(calls) | {"tick", "attachment_sweep"}, set(OWN_FILE_FIRST))
         machine = hub_files(os.path.join(self.tmp.name, "machine"))

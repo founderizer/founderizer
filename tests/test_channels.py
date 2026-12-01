@@ -2364,6 +2364,7 @@ class RealHub(test_ui_api.OwnerAPI):
                      "screenshot.png", "/attachments/700/", "What does this error say? rh5", "/v/t62.7118-24/"):
             self.assertNotIn(text, logs)
         self.assertNotIn(read(os.path.join(self.folder, "bridge.key")).strip(), logs)
+        self.assertNotIn(self.bridge.hub.key(), logs)
 
     def owner(self, path):
         return self.request(path, source=OWNER_IP)

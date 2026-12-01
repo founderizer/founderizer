@@ -250,12 +250,14 @@ The vault protects the value of each secret. The design gives these results:
   the first made keys seals nothing, and the program from before `make` seals the item as it is, a copy in which no
   older broker and no Fleet Vault finds a key (`vault.py` `made_key`, `make`).
 - Its status names each made key, with the hash of its value now and the request that made that value (`vault.py`).
-- It keeps one key for the hub: the key that seals the hub's Google file, with each account's Google refresh token.
+- It keeps one key for the hub: the key that seals the hub's own credential files (`google.json`, `mcp.json`,
+  `github-app.pem`, `chat-apps/*.json` and `chat-apps/bridge.key`).
   It makes the key at the hub's first request, as 32 random bytes in `hub-google.key` of its state folder, mode 600,
   and never replaces it. It gives the key to the hub's OS user alone, and each request is a line of its log. The key
   is no value of the owner's, it opens nothing of the store, and no export carries it (`vault.py` `hub_key`). Its
   status names the key's id, a hash that opens nothing, so that a running hub knows when the key changed. The hub
-  keeps the key in memory, so a copy of the hub user's files does not open the Google file (`hub.py`).
+  and `channels.py` keep the key in memory, so a copy of the hub user's files does not open those files (`hub.py`,
+  `channels.py`).
 
 ### In a broker on a Linux server
 
@@ -366,7 +368,7 @@ The vault protects the value of each secret. The design gives these results:
 | Recovery code | 26 symbols of Crockford's base32 (130 random bits) | The owner's Mac, in its Data Protection Keychain once provisioned (`login.keychain-db` before provisioning, migrated one-way: see limit 13), and a phone that enrolled after the Mac had the code | The central vault seals its backup to an age key that comes from this code with HKDF-SHA-256 (`Sources/FleetCore/RecoveryCode.swift`, `Sources/Founderizer/RecoveryCopy.swift`). It opens nothing new once the vault has the list of the owner's devices (`vault.py`) |
 | Sign key, list key and save key of a device | ECDSA P-256, public halves only | `/var/lib/fleet-vault-central/clients.json`, mode 600, user `founderizer-vault`: the list of the owner's devices, when the vault has one | The central vault, to check who signs the owner's decisions and who changes the list (`vault.py`). No app makes a list key yet |
 | Fingerprint key | 32 random bytes | The hub's database | The hub, to make the salt of each fingerprint (`hub.py`) |
-| Google file key | 32 random bytes | `/var/lib/fleet-vault-central/hub-google.key`, mode 600, user `founderizer-vault`. On a hub with no central vault of this program yet, and on a Mac: `~/.config/founderizer/google-file.key` of the hub's user, outside `~/.fleet`. | The hub, to seal its Google file with ChaCha20-Poly1305 (`vault.py` `hub_key`, `hub.py`, `atrest.py`) |
+| Google file key | 32 random bytes | `/var/lib/fleet-vault-central/hub-google.key`, mode 600, user `founderizer-vault`. On a hub with no central vault of this program yet, and on a Mac: `~/.config/founderizer/google-file.key` of the hub's user, outside `~/.fleet`. | The hub and `channels.py`, to seal `google.json`, `mcp.json`, `github-app.pem`, `chat-apps/*.json` and `chat-apps/bridge.key` with ChaCha20-Poly1305 (`vault.py` `hub_key`, `hub.py`, `channels.py`, `atrest.py`) |
 
 ## The stores
 
@@ -1222,13 +1224,14 @@ host.
     unprovisioned build cannot read Data Protection Keychain items and fails closed (`-34018`, `.notNow`) rather than
     falling back to an empty `login.keychain-db` and minting second keys.
 14. **The hub's own sign-ins.** The Google refresh tokens and their client secret, the GitHub App private key, the
-    credentials of the MCP servers and the Discord and Telegram bot tokens are not in the vault. They are files of the hub's OS user
-    on the hub's server, so a person who controls that user has them (`hub.py`, `channels.py`). The Google file is
-    sealed with ChaCha20-Poly1305 under a key that the central vault keeps and gives to the hub's user, so a copy of
-    the hub user's files does not open it (`hub.py`, `atrest.py`, `vault.py` `hub_key`). Until a central vault serves
-    that key, and on a Mac, the key is in a second file of the hub's user outside the hub's data folder, so only a copy
-    of that folder alone does not open it. Neither protects the file from that user, who can ask the vault, or from a
-    copy of the whole disk.
+    credentials of the MCP servers and the Discord and Telegram bot tokens (with `bridge.key`) are not in the vault.
+    They are files of the hub's OS user on the hub's server, so a person who controls that user has them (`hub.py`,
+    `channels.py`). All of them (`google.json`, `mcp.json`, `github-app.pem`, `chat-apps/*.json` and
+    `chat-apps/bridge.key`) are sealed with ChaCha20-Poly1305 under domain-separated associated data and a key that the
+    central vault keeps and gives to the hub's user, so a copy of the hub user's files does not open them (`hub.py`,
+    `channels.py`, `atrest.py`, `vault.py` `hub_key`). Until a central vault serves that key, and on a Mac, the key is
+    in a second file of the hub's user outside the hub's data folder, so only a copy of that folder alone does not open
+    them. Neither protects the files from that user, who can ask the vault, or from a copy of the whole disk.
 15. **The door's secrets.** The door keeps each secret that it opened, and each key that it made itself, in a file of
     its own OS user, not in an age store. The hub keeps an SHA-256 of each secret that the door opened, with no salt
     (`door.py`, `hub.py`).

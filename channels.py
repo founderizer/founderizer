@@ -10,6 +10,7 @@ each WhatsApp account, and it builds wa-link from the release's own source when 
 It decides nothing: the hub keeps every rule. It never logs message text or tokens.
 """
 import argparse
+import atrest
 import base64
 import contextlib
 import hashlib
@@ -615,17 +616,187 @@ def wa_file_name(kind, mime):
     return WA_NAMES.get(kind, "file") + ext
 
 
+SEALED_CIPHER = "chacha20-poly1305"
+SEALED_HOLDERS = ("file", "vault")
+SEALED_KEY_ID = re.compile(r"[0-9a-f]{16}")
+CENTRAL_VAULT_SOCKET = "/run/fleet-vault-central/vault.sock"
+CENTRAL_VAULT_WAIT = 5
+_VAULT_KEYS_LOCK = threading.Lock()
+_VAULT_KEYS = {}        # (socket_path, key_id) -> 32-byte key
+
+
+def _hub_key_file_path():
+    override = os.environ.get("FLEET_HUB_KEY_FILE")
+    if override:
+        return override
+    hub_mod = sys.modules.get("hub")
+    cfg_key = getattr(hub_mod, "CFG", {}).get("google_key") if hub_mod is not None else None
+    return cfg_key or os.path.expanduser("~/.config/founderizer/google-file.key")
+
+
+def _central_vault_path():
+    override = os.environ.get("FLEET_CENTRAL_VAULT")
+    if override:
+        return override
+    hub_mod = sys.modules.get("hub")
+    cfg_sock = getattr(hub_mod, "CFG", {}).get("central_vault") if hub_mod is not None else None
+    return cfg_sock or CENTRAL_VAULT_SOCKET
+
+
+def channels_key_of(holder, kid):
+    """The 32-byte hub sealing key for `(holder, kid)` ("file" or "vault"), or None when unavailable or mismatched."""
+    if holder == "file":
+        path = _hub_key_file_path()
+        fd = None
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+                return None
+            with os.fdopen(fd, "rb") as f:
+                fd = None
+                text = f.read(4 * atrest.KEY_BYTES).decode("ascii").strip()
+            key = bytes.fromhex(text)
+        except (OSError, UnicodeDecodeError, ValueError):
+            return None
+        finally:
+            if fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+        return key if len(key) == atrest.KEY_BYTES and atrest.key_id(key) == kid else None
+    if holder != "vault":
+        return None
+    sock_path = _central_vault_path()
+    with _VAULT_KEYS_LOCK:
+        cached = _VAULT_KEYS.get((sock_path, kid))
+    if cached is not None:
+        return cached
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(CENTRAL_VAULT_WAIT)
+            s.connect(sock_path)
+            s.sendall((json.dumps({"v": 2, "op": "hub_key", "name": "google"}) + "\n").encode())
+            data = bytearray()
+            while not data.endswith(b"\n"):
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+                if len(data) > 65536:
+                    return None
+        answer = json.loads(bytes(data))
+        text = answer.get("key") if isinstance(answer, dict) and answer.get("ok") is True else None
+        key = bytes.fromhex(text) if isinstance(text, str) and re.fullmatch(r"[0-9a-f]{64}", text) else b""
+    except (OSError, ValueError):
+        key = b""
+    if len(key) == atrest.KEY_BYTES and atrest.key_id(key) == kid:
+        with _VAULT_KEYS_LOCK:
+            if len(_VAULT_KEYS) >= 16:
+                _VAULT_KEYS.clear()
+            _VAULT_KEYS[(sock_path, kid)] = key
+        return key
+    hub_mod = sys.modules.get("hub")
+    if hub_mod is not None:
+        opened = getattr(hub_mod, "GOOGLE_OPENED", None) or {}
+        for candidate in (opened.get("vault"), (opened.get("before") or {}).get(kid)):
+            if isinstance(candidate, (bytes, bytearray)) and len(candidate) == atrest.KEY_BYTES and \
+                    atrest.key_id(bytes(candidate)) == kid:
+                return bytes(candidate)
+    return None
+
+
+def open_hub_file(path, aad_name, cache=None, _retry=True, _prev_raw=None):
+    """(decoded content, form) of a regular file of this user in chat-apps/, opened without following links or blocking:
+    `(dict, "sealed")` for a mode-600 atrest envelope under `aad_name`, `(dict, "plain_json")` for a legacy plain JSON
+    object, `(bytes, "plain")` for legacy plain bytes (bridge.key), or `(None, None)` when missing or unreadable."""
+    fd = None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            return None, None
+        mode_ok = not (st.st_mode & 0o077)
+        with os.fdopen(fd, "rb") as f:
+            fd = None
+            raw = f.read()
+            unlinked = os.fstat(f.fileno()).st_nlink == 0
+    except OSError:
+        return None, None
+    finally:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+    if unlinked:
+        if _retry:
+            return open_hub_file(path, aad_name, cache=cache, _retry=False)
+        return None, None
+    if _prev_raw is not None and raw == _prev_raw:
+        return None, None
+    if b"\x00" in raw or not raw.strip():
+        return None, None
+    if cache is not None and mode_ok:
+        held = cache[0]
+        if held is not None and held[0] == raw:
+            return json.loads(held[1]), "sealed"
+    if not raw.lstrip().startswith(b"{"):
+        return raw, "plain"
+    try:
+        envelope = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None, None
+    if not isinstance(envelope, dict):
+        return None, None
+    if "sealed" not in envelope:
+        return envelope, "plain_json"
+    if not mode_ok:
+        return None, None
+    holder, kid, blob = envelope.get("key"), envelope.get("key_id"), envelope.get("data")
+    if envelope.get("sealed") != SEALED_CIPHER or envelope.get("v") != 1 or holder not in SEALED_HOLDERS or \
+            not (isinstance(kid, str) and SEALED_KEY_ID.fullmatch(kid)) or not isinstance(blob, str):
+        return None, None
+    try:
+        sealed = base64.b64decode(blob, validate=True)
+    except ValueError:
+        return None, None
+    key = channels_key_of(holder, kid)
+    plain = None
+    if key is not None:
+        try:
+            plain = atrest.decrypt(key, sealed, f"founderizer {aad_name}\x001\x00{holder}\x00{kid}".encode())
+        except atrest.Unopened:
+            plain = None
+    if plain is None:
+        if _retry:
+            return open_hub_file(path, aad_name, cache=cache, _retry=False, _prev_raw=raw)
+        return None, None
+    try:
+        data = json.loads(plain)
+    except (ValueError, RecursionError):
+        return None, None
+    if not isinstance(data, dict):
+        return None, None
+    if cache is not None:
+        cache[0] = (raw, json.dumps(data).encode())
+    return data, "sealed"
+
+
 class Hub:
     """The hub's /bridge/* routes, with the key from bridge.key (read for each request, so a new key counts at once)."""
     def __init__(self, url, key_path):
         self.url, self.key_path = url.rstrip("/"), key_path
+        self._opened = [None]
 
     def key(self):
-        try:
-            with open(self.key_path, encoding="utf-8") as f:
-                return f.read().strip()
-        except OSError:
-            return ""
+        got, form = open_hub_file(self.key_path, "bridge.key", cache=self._opened)
+        if form == "sealed":
+            key = got.get("key")
+            return key.strip() if isinstance(key, str) else ""
+        if form == "plain":
+            try:
+                return got.decode("utf-8").strip()
+            except UnicodeDecodeError:
+                return ""
+        return ""
 
     def call(self, method, path, data=None, timeout=30):
         key = self.key()
@@ -1166,6 +1337,7 @@ class Discord(Account):
     def __init__(self, bridge, conf):
         super().__init__(bridge, conf)
         self.token_path = os.path.join(bridge.folder, self.id + ".json")
+        self._opened = [None]
         self.rest = DiscordREST(bridge.api, self.token)
         self.session_id = self.resume_url = self.seq = None
         self.ws = None
@@ -1173,11 +1345,8 @@ class Discord(Account):
         self.dms = {}               # (token digest, user ID) -> DM channel ID; a new token can be another bot
 
     def token(self):
-        try:
-            with open(self.token_path, encoding="utf-8") as f:
-                token = json.load(f).get("token")
-        except (OSError, ValueError, AttributeError):
-            return None
+        got, form = open_hub_file(self.token_path, f"chat-apps/{self.id}.json", cache=self._opened)
+        token = got.get("token") if form in ("sealed", "plain_json") else None
         return token.strip() if isinstance(token, str) and token.strip() else None
 
     def halt(self):
@@ -2212,6 +2381,7 @@ class Telegram(Account):
     def __init__(self, bridge, conf):
         super().__init__(bridge, conf)
         self.token_path = os.path.join(bridge.folder, self.id + ".json")
+        self._opened = [None]
         self.api = bridge.telegram_api
         self.offset = None          # the next update to ask for; None: the first one that Telegram keeps
         self.bot = None             # the bot's number, from getMe: the first part of each message key
@@ -2219,11 +2389,8 @@ class Telegram(Account):
         self.poll = TelegramPoll()
 
     def token(self):
-        try:
-            with open(self.token_path, encoding="utf-8") as f:
-                token = json.load(f).get("token")
-        except (OSError, ValueError, AttributeError):
-            return None
+        got, form = open_hub_file(self.token_path, f"chat-apps/{self.id}.json", cache=self._opened)
+        token = got.get("token") if form in ("sealed", "plain_json") else None
         token = token.strip() if isinstance(token, str) else ""
         return token if TELEGRAM_TOKEN.match(token) else None
 

@@ -96,7 +96,8 @@ class AppFile(GitHubApp):
         self.assertEqual(code, 200, answer)
         self.assertEqual({k: answer[k] for k in ("app", "app_id", "replaced")},
                          {"app": True, "app_id": APP_ID, "replaced": False})
-        self.assertEqual(self.path.read_text(), f"app_id={APP_ID}\n{self.key.strip()}\n")
+        self.assertNotIn(b"PRIVATE KEY", self.path.read_bytes())
+        self.assertEqual(hub.github_app_read(str(self.path)), ((APP_ID, self.key.strip()), "sealed"))
         self.assertEqual((self.mode(self.path), self.mode(self.path.parent)), ("0o600", "0o700"))
         self.assertEqual(self.path.stat().st_uid, os.getuid())
         # the hub reads back exactly what it wrote, which is the one proof that matters
@@ -172,7 +173,8 @@ class AppFile(GitHubApp):
         the key itself only when openssl cannot sign with it."""
         code, answer = self.save(key="\n " + self.key.replace("\n", "\r\n") + "\n\n")
         self.assertEqual(code, 200, answer)
-        self.assertNotIn("\r", self.path.read_text())
+        self.assertNotIn(b"PRIVATE KEY", self.path.read_bytes())
+        self.assertNotIn("\r", hub.github_app_read(str(self.path))[0][1])
         self.assertEqual(hub.github_app(), (APP_ID, str(self.path)))
 
     def test_the_route_is_the_owners_and_the_feature_is_offered(self):
