@@ -4867,6 +4867,12 @@ class ServerMadeRoutes(Servers):
         text = text.replace("58213977", "1048576")
         self.assertEqual(self.made(text, *self.sign(text))[1]["kept"], True)
         self.assertEqual(len(self.made_read()["records"]), 3)
+        # a VPS that Add server bought at Contabo: its id is the instance's whole number (Contabo in Add server, 1
+        # December 2026)
+        text = self.vector["statement"].replace('"provider":"hetzner"', '"provider":"contabo"')
+        text = text.replace("58213977", "202435518")
+        self.assertEqual(self.made(text, *self.sign(text))[1]["kept"], True)
+        self.assertEqual(len(self.made_read()["records"]), 4)
         logged = " ".join(r["what"] for r in hub.q("SELECT what FROM log"))
         for value in ("58213977", "58213990", "worker-3", "hetzner"):
             self.assertNotIn(value, logged)

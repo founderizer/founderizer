@@ -86768,7 +86768,7 @@ def server_made_swept_rows():
 # server, provider or id of a record: the fleet manager reads that log.
 
 SERVER_MADE_FIELDS = frozenset({"v", "kind", "fleet", "at", "machine", "provider", "id", "use"})
-SERVER_MADE_PROVIDERS = ("hetzner", "digitalocean", "vultr", "akamai", "hostinger")      # FleetCore's CloudProvider
+SERVER_MADE_PROVIDERS = ("hetzner", "digitalocean", "vultr", "akamai", "contabo", "hostinger")  # FleetCore's CloudProvider
 SERVER_MADE_USES = ("hub", "agent")                                          # FleetCore's CloudServerUse
 SERVER_MADE_ID = re.compile(r"[A-Za-z0-9-]{1,64}")                           # FleetCore's CloudServers.isID
 SERVER_MADE_LONGEST = 4096                                                   # characters of one statement
