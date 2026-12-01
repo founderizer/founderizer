@@ -26,6 +26,7 @@ Exit status: 0 done, 3 refused (the one line says why), 1 failed.
 import base64
 import collections
 import contextlib
+import ctypes
 import errno
 import fcntl
 import fnmatch
@@ -38,7 +39,9 @@ import pwd
 import re
 import shlex
 import shutil
+import signal
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -1540,15 +1543,95 @@ def look_mounts():
 
 LOOK_SPECIFIERS = {"%E": "/etc", "%t": "/run", "%S": "/var/lib", "%C": "/var/cache", "%L": "/var/log", "%h": "/root",
                    "%%": "%"}
+LOOK_SYSTEM_GUARD = LOOK_SKIP + HIDE_NEVER + (SELF, LIB, LOOK_RUN)
+LOOK_SYSTEM_ANCESTORS = frozenset(
+    {"/", "/var/www", "/srv", "/opt", "/home"}
+    | {p for p in LOOK_SYSTEM_GUARD}
+    | {top[:i] for top in LOOK_SYSTEM_GUARD for i, c in enumerate(top) if c == "/" and i}
+)
+LOOK_SYSTEM_TREES = tuple(p for p in HIDE_NEVER if p not in ("/etc/systemd", "/var/log")) + (
+    SELF, LIB, LOOK_RUN, "/usr/local/bin", "/usr/local/sbin")
+
+
+def look_realpath(path):
+    """Where `path` really leads on this host with every symlink followed (up to 40 hops), bounded inside ROOT.
+    Resolves each segment before collapsing `..` so `<dir_symlink>/..` follows `<dir_symlink>` first."""
+    if not path or not path.startswith("/"):
+        return None
+    raw_base = ROOT.rstrip("/") if ROOT else ""
+    base = os.path.realpath(ROOT).rstrip("/") if ROOT else ""
+    built = []
+    todo = collections.deque(p for p in path.split("/") if p and p != ".")
+    hops = 0
+    while todo:
+        seg = todo.popleft()
+        if seg == "..":
+            if built:
+                built.pop()
+            continue
+        full = base + "/" + "/".join(built + [seg])
+        try:
+            st = os.lstat(full)
+        except OSError:
+            built.append(seg)
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            hops += 1
+            if hops > 40:
+                return None
+            try:
+                target = os.readlink(full)
+            except OSError:
+                return None
+            if target.startswith("/"):
+                for prefix in (base, raw_base):
+                    if prefix and (target == prefix or target.startswith(prefix + "/")):
+                        target = target[len(prefix):] or "/"
+                        break
+                built = []
+            for part in reversed([p for p in target.split("/") if p and p != "."]):
+                todo.appendleft(part)
+        else:
+            built.append(seg)
+    return "/" + "/".join(built)
+
+
+def look_hideable(path):
+    """True when `path` may be hidden as a symlink target or hardlink sibling without hiding a system path that
+    look_box itself runs from or package files under LOOK_SKIP."""
+    if not path or not path.startswith("/"):
+        return False
+    norm = os.path.normpath(path)
+    if norm in LOOK_SYSTEM_ANCESTORS:
+        return False
+    if any(norm == s or norm.startswith(s + "/") for s in LOOK_SKIP):
+        if not any(norm == ns or norm.startswith(ns + "/") for ns in LOOK_NOT_SKIPPED):
+            return norm in LOOK_KEYS
+    if any(norm == t or norm.startswith(t + "/") for t in LOOK_SYSTEM_TREES):
+        return False
+    return True
+
+
+def look_secret_inode(path, entry=None):
+    """(st_dev, st_ino) when `path` is an existing regular file with more than one hard link, else None."""
+    try:
+        st = entry.stat(follow_symlinks=False) if entry is not None else os.lstat(P(path))
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino) if stat.S_ISREG(st.st_mode) and st.st_nlink > 1 else None
 
 
 def look_units():
     """(paths, unit files): the files that a unit of this host names as its settings or its credentials
     (EnvironmentFile=, LoadCredential=), and the unit files written on this host that hold a value themselves
-    (Environment=, SetCredential=), which are hidden too. A unit file that is a link (systemctl link) is read where
-    it leads, and that file is the one that is hidden."""
-    paths, own = [], []
+    (Environment=, SetCredential=), which are hidden too. A unit file or settings file that is a link is hidden
+    where it leads too."""
+    paths, own, seen_tops = [], [], set()
     for top in LOOK_UNITS:
+        real_top = look_realpath(top) or top
+        if real_top in seen_tops:
+            continue
+        seen_tops.add(real_top)
         for folder, _folders, files in os.walk(P(top)):
             for name in sorted(files):
                 full = os.path.join(folder, name)
@@ -1560,17 +1643,23 @@ def look_units():
                 except OSError:
                     continue
                 holds = False
+                named_here = []
                 for line in text.replace("\\\n", " ").splitlines():      # a line that goes on after a backslash
                     key, _, value = line.strip().partition("=")
                     key, value = key.strip(), value.strip()
                     if key == "EnvironmentFile":
-                        paths += look_named(value.lstrip("-"))
+                        named_here += look_named(value.lstrip("-"))
                     elif key in ("LoadCredential", "LoadCredentialEncrypted"):
-                        paths += look_named(value.partition(":")[2])
+                        named_here += look_named(value.partition(":")[2])
                     elif key in ("Environment", "SetCredential", "SetCredentialEncrypted") and value:
                         holds = True
+                for p in named_here:
+                    paths.append(p)
+                    target = look_realpath(p)
+                    if target and target != p and look_hideable(target):
+                        paths.append(target)
                 listed = full[len(ROOT):] if ROOT else full
-                shown = real(listed) if os.path.islink(full) else listed       # where a link really leads
+                shown = (look_realpath(listed) or real(listed)) if os.path.islink(full) else listed
                 if holds and listed.startswith(tuple(t + "/" for t in LOOK_OWN_UNITS)):
                     paths.append(shown)
                     own.append(shown)
@@ -1596,43 +1685,118 @@ def look_named(path):
 
 
 def look_homes():
-    """The dot entries of the home of each account of this host: its keys, its histories and its tools' logins."""
-    paths = []
+    """The dot entries of the home of each account of this host: its keys, its histories and its tools' logins,
+    plus canonical targets of dot symlinks so `~/.aws_creds -> /opt/shared/creds` hides `/opt/shared/creds`."""
+    paths, seen_homes = [], set()
     for line in read("/etc/passwd").splitlines():
         parts = line.split(":")
-        home = os.path.normpath(parts[5]) if len(parts) > 5 and parts[5].startswith("/") else None
-        if not home or home in LOOK_NO_HOME:
+        raw_home = os.path.normpath(parts[5]) if len(parts) > 5 and parts[5].startswith("/") else None
+        if not raw_home or raw_home in LOOK_NO_HOME:
             continue
-        try:
-            with os.scandir(P(home)) as entries:
-                dots = sorted(e.name for e in entries if e.name.startswith(".") and not e.is_symlink())
-        except OSError:
-            continue
-        paths += [home + "/" + name for name in dots[:LOOK_HOME]]
-        if len(dots) > LOOK_HOME:
-            paths.append(home)
+        candidates = [raw_home]
+        if os.path.islink(P(raw_home)):
+            real_home = look_realpath(raw_home)
+            if real_home and real_home not in LOOK_NO_HOME and real_home != raw_home:
+                candidates.append(real_home)
+        for home in candidates:
+            if home in seen_homes:
+                continue
+            seen_homes.add(home)
+            try:
+                with os.scandir(P(home)) as entries:
+                    raw_entries = list(itertools.islice(entries, LOOK_ENTRIES + 1))
+            except OSError:
+                continue
+            too_many = len(raw_entries) > LOOK_ENTRIES
+            found = sorted((e.name, e.is_symlink()) for e in raw_entries[:LOOK_ENTRIES] if e.name.startswith("."))
+            dots, in_linked, ext_linked = [], [], []
+            for name, is_link in found:
+                entry = home + "/" + name
+                if is_link:
+                    target = look_realpath(entry)
+                    if target and look_hideable(target):
+                        if target == home or target.startswith(home + "/"):
+                            in_linked.append(target)
+                        elif len(ext_linked) < LOOK_QUEUE:
+                            ext_linked.append(target)
+                else:
+                    dots.append(entry)
+            if len(paths) < LOOK_QUEUE:
+                paths += ext_linked[:LOOK_QUEUE - len(paths)]
+            if too_many or len(dots) + len(in_linked) > LOOK_HOME:
+                if look_hideable(home):
+                    paths.append(home)
+                else:
+                    paths += (dots + in_linked)[:LOOK_HOME]
+            else:
+                paths += dots + in_linked
     return paths
 
 
-def look_names(known):
+def look_names(known, seed_inodes=()):
     """(paths, whole): the files with a secret's name and the folders with a store's name, on each file system of this
-    host that is a disk of its own, found by one walk that follows no link. `known`: what is hidden already, which is
-    not walked. A file system of another machine is hidden and not walked. whole: the folders that are hidden whole
-    because they hold more such names than LOOK_MATCHES (or more than LOOK_ALIKE with one ending), more folders
-    than LOOK_FOLDERS or more entries than LOOK_ENTRIES, because they are too deep or could not be read, or because
-    the walk ended before it read them: the answer of a look names them.
-
-    A folder that the walk does not read to its end is in the paths, each one: only what LOOK_SKIP and
-    LOOK_UNSEARCHED name, a file system that is no disk, and a link are left unread and open.
-
-    The walk reads the folders nearest to the top first, each level before the next one. When its count, its time or
-    the paths that it holds end it, the folders that it had not read are hidden: those of the level that it was at,
-    and the ones below. That can be an app's own folders of that level, on a server with more files than one look
-    lists. It is never the top of the server for one mass of files in one folder."""
+    host that is a disk of its own, plus canonical targets (`os.path.realpath` bounded in ROOT) of secret-named
+    symlinks and sibling hardlinks sharing `(st_dev, st_ino)` with a matched secret file."""
     mounts, found, whole, left = look_mounts(), [], [], LOOK_WALK
     queue = collections.deque(["/"] + [p for p in LOOK_NOT_SKIPPED if p not in known])
     skip = (set(LOOK_SKIP) | set(LOOK_UNSEARCHED) | set(known)) - set(LOOK_NOT_SKIPPED)
     end = time.monotonic() + LOOK_LIST_SECONDS
+    secret_inodes = set(seed_inodes)
+    plain_by_ino = {}
+    seen_plain = 0
+    link_pycaches = []
+
+    def _put_ino(table, ino, path):
+        prev = table.get(ino)
+        if prev is None:
+            table[ino] = path
+        elif isinstance(prev, list):
+            prev.append(path)
+        else:
+            table[ino] = [prev, path]
+
+    def _iter_ino(table, ino):
+        val = table.get(ino)
+        return () if val is None else val if isinstance(val, list) else (val,)
+
+    def finish(out_found, out_whole):
+        if secret_inodes:
+            target_inos = {ino for _dev, ino in secret_inodes}
+            for ino in target_inos & plain_by_ino.keys():
+                for sib in _iter_ino(plain_by_ino, ino):
+                    if look_hideable(sib):
+                        try:
+                            st = os.lstat(P(sib))
+                        except OSError:
+                            continue
+                        if stat.S_ISREG(st.st_mode) and (st.st_dev, st.st_ino) in secret_inodes:
+                            out_found.append(sib)
+            unsearched_q = collections.deque(p for p in LOOK_UNSEARCHED if os.path.isdir(P(p)))
+            budget = 8192
+            while unsearched_q and budget > 0:
+                cur_u = unsearched_q.popleft()
+                try:
+                    names_u = sorted(os.listdir(P(cur_u)))
+                except OSError:
+                    continue
+                for nu in names_u:
+                    budget -= 1
+                    if budget < 0:
+                        break
+                    pu = cur_u.rstrip("/") + "/" + nu
+                    try:
+                        st = os.lstat(P(pu))
+                    except OSError:
+                        continue
+                    if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+                        unsearched_q.append(pu)
+                    elif stat.S_ISREG(st.st_mode) and (st.st_dev, st.st_ino) in secret_inodes and look_hideable(pu):
+                        out_found.append(pu)
+        if isinstance(seed_inodes, set):
+            seed_inodes.update(secret_inodes)
+        out_found.extend(link_pycaches)
+        return out_found, out_whole
+
     while queue:
         folder = queue.popleft()
         if folder.count("/") > LOOK_DEPTH or len(folder) > LOOK_LONG:
@@ -1656,7 +1820,7 @@ def look_names(known):
             rest = [folder] + list(queue)
             if "/" in rest:             # before the walk read anything: there is no list, so there is no look
                 raise Refused("this host's files could not be read in time to know what a look must not read")
-            return found + rest, whole + rest
+            return finish(found + rest, whole + rest)
         if len(entries) > LOOK_ENTRIES:     # a mass of files, whose names were not all read
             if folder == "/":           # the names after the cut are folders that nothing would hide
                 raise Refused("this host's top folder has more entries than a look reads the names of: no look "
@@ -1664,35 +1828,73 @@ def look_names(known):
             found.append(folder)
             whole.append(folder)
             continue
-        entries.sort(key=lambda e: e.name)
         folders = {e.name for e in entries if e.is_dir(follow_symlinks=False)}
         if folder != "/" and (any(e.name in LOOK_DATA for e in entries) or
                               any(engine <= folders for engine in LOOK_ENGINES)):
             found.append(folder)        # a database's own folder, or a container engine's
             continue
-        matches, later, endings = [], [], collections.Counter()
+        matches, linked, later, endings = [], [], [], collections.Counter()
+        max_ending = 0
+        in_certs = folder == "/etc/ssl/certs" or folder.startswith("/etc/ssl/certs/")
+        prefix = folder.rstrip("/") + "/"
+        can_store = folder.count("/") >= 2
         for e in entries:
-            path = folder.rstrip("/") + "/" + e.name
-            if e.is_symlink() or path in skip:
+            path = prefix + e.name
+            if path in skip:
                 continue
             low = e.name.lower()
+            if e.is_symlink():
+                if not in_certs and (low in LOOK_DIRS or low.startswith(LOOK_DIR_STARTS) or LOOK_NAME.match(low) or
+                                     (low == "config.php" and folder.endswith("/bootstrap/cache"))):
+                    target = look_realpath(path)        # canonical os.path.realpath target bounded inside ROOT
+                    if target and look_hideable(target):
+                        linked.append(target)
+                        pair = look_secret_inode(target)
+                        if pair is not None:
+                            secret_inodes.add(pair)
+                    if low.endswith(".py"):
+                        pyc = os.path.dirname(path) + "/__pycache__"
+                        if os.path.lexists(P(pyc)):
+                            link_pycaches.append(pyc)
+                continue
             if e.name in folders:
                 kind = mounts.get(path, "")
                 if LOOK_NETWORK.fullmatch(kind) or low in LOOK_DIRS or low.startswith(LOOK_DIR_STARTS):
                     matches.append(path)
                 elif kind not in LOOK_PSEUDO or path in LOOK_NOT_SKIPPED:
                     later.append(path)
-            elif LOOK_NAME.match(low) or (low == "config.php" and folder.endswith("/bootstrap/cache")):
+            elif can_store and (len(matches) > LOOK_MATCHES or max_ending > LOOK_ALIKE):
+                pair = look_secret_inode(path, e)
+                if pair is not None:
+                    secret_inodes.add(pair)
+            elif (("." in low or low.startswith(("id_", "credentials", "kubeconfig", "local_settings"))) and
+                  (LOOK_NAME.match(low) or (low == "config.php" and folder.endswith("/bootstrap/cache")))):
                 matches.append(path)
-                endings[low.rpartition(".")[2]] += 1
-        store = len(matches) > LOOK_MATCHES or max(endings.values(), default=0) > LOOK_ALIKE
-        if (len(later) > LOOK_FOLDERS and folder != "/") or (store and folder.count("/") >= 2):
+                ext = low.rpartition(".")[2]
+                endings[ext] += 1
+                if endings[ext] > max_ending:
+                    max_ending = endings[ext]
+                pair = look_secret_inode(path, e)
+                if pair is not None:
+                    secret_inodes.add(pair)
+            else:
+                if seen_plain < LOOK_WALK:
+                    try:
+                        _put_ino(plain_by_ino, e.inode(), path)
+                        seen_plain += 1
+                    except OSError:
+                        pass
+        found += [t for t in linked if not t.startswith(prefix)]
+        store = len(matches) > LOOK_MATCHES or max_ending > LOOK_ALIKE
+        if (len(later) > LOOK_FOLDERS and folder != "/") or (store and can_store):
             found.append(folder)        # a mass of folders, none of which is read; or a store of keys
             whole.append(folder)
         else:
-            found += matches
+            matches.sort()
+            later.sort()
+            found += matches + [t for t in linked if t.startswith(prefix)]
             queue.extend(later)
-    return found, whole
+    return finish(found, whole)
 
 
 def look_docker():
@@ -1820,19 +2022,46 @@ def look_fewer(paths, limit, never=()):
     return sorted(paths), [folder for folder in whole if folder in paths]
 
 
-def look_deny():
-    """{"paths", "whole", "units", "docker", "logs", "containers"}: what one look does not read, made for that look."""
+def _apply_look_fewer(paths, whole, fuse_roots=()):
+    """Apply `look_fewer` to existing paths (only outside `fuse_roots` when FUSE projects those roots)."""
+    there = [p for p in paths if os.path.lexists(P(p))]
+    if fuse_roots:
+        in_fuse = {p for p in there if any(p == r or p.startswith(r + "/") for r in fuse_roots)}
+        out_fuse = [p for p in there if p not in in_fuse]
+        fewer_out, more = look_fewer(out_fuse, LOOK_PATHS, LOOK_SKIP + HIDE_NEVER + (LOOK_RUN,))
+        kept = set(fewer_out) | in_fuse
+    else:
+        fewer, more = look_fewer(there, LOOK_PATHS, LOOK_SKIP + HIDE_NEVER + (LOOK_RUN,))
+        kept = set(fewer)
+    final_paths = sorted(kept | {p for p in set(paths) - set(there)
+                                 if not any(p[:i] in kept for i in range(1, len(p)) if p[i] == "/")})
+    return final_paths, sorted(set(list(whole) + more) & set(final_paths))
+
+
+def look_deny(fuse_roots=()):
+    """{"paths", "whole", "units", "docker", "logs", "containers", "inodes"}: what one look does not read, made for
+    that look."""
     docker, logs, containers = look_docker()
-    fixed = [p for p in tuple(LOOK_KEYS) + tuple(hidden_paths()) if p not in ("/var/www", "/srv", "/opt", "/home")]
+    own_hidden = []
+    for p in hidden_paths():
+        if p not in ("/var/www", "/srv", "/opt", "/home"):
+            own_hidden.append(p)
+            target = look_realpath(p)
+            if target and target != p and look_hideable(target):
+                own_hidden.append(target)
+    fixed = [p for p in LOOK_KEYS if p not in ("/var/www", "/srv", "/opt", "/home")] + own_hidden
     declared, units = look_units()
     homes = look_homes()                # hidden here, so the walk does not read them: a tool's cache in a home
     #                                     holds 65,536 folders at one level
-    names, whole = look_names(set(fixed) | set(homes) | ({docker} if docker else set()))
+    seed_inodes = set()
+    for p in fixed + declared + homes:
+        pair = look_secret_inode(p)
+        if pair is not None:
+            seed_inodes.add(pair)
+    names, whole = look_names(set(fixed) | set(homes) | ({docker} if docker else set()), seed_inodes)
     hidden = fixed + declared + homes + names
     # A Python file's compiled copy holds what the file holds, and the walk hides no cache folder by its name:
-    # beside a hidden .py file, its folder's cache and an old .pyc or .pyo are hidden too. That covers a file that
-    # only this host's own list or a unit names. It does not cover the cache beside a link to the file, or a cache
-    # folder that Python's own settings name (SECURITY.md).
+    # beside a hidden .py file, its folder's cache and an old .pyc or .pyo are hidden too.
     for path in [p for p in hidden if p.endswith(".py")]:
         hidden += [copy for copy in (os.path.dirname(path) + "/__pycache__", path + "c", path + "o")
                    if os.path.lexists(P(copy))]
@@ -1848,16 +2077,886 @@ def look_deny():
                 whole.append(path)
     # a path under a folder that is hidden already says nothing more
     paths = [p for p in safe if not any(p[:i] in safe for i in range(1, len(p)) if p[i] == "/")]
-    # Only a path that is there costs the unit's start anything, so only those count against the limit. The ones
-    # that are not there (most of the key stores of LOOK_KEYS, on any one host) stay in the list: a path that comes
-    # between this list and the unit's start is hidden then.
-    there = [p for p in paths if os.path.lexists(P(p))]
-    fewer, more = look_fewer(there, LOOK_PATHS, LOOK_SKIP + HIDE_NEVER + (LOOK_RUN,))
-    kept = set(fewer)
-    paths = sorted(kept | {p for p in set(paths) - set(there)
-                           if not any(p[:i] in kept for i in range(1, len(p)) if p[i] == "/")})
-    return {"paths": paths, "whole": sorted(set(whole + more) & set(paths)), "units": units, "docker": docker,
-            "logs": logs, "containers": containers}
+    # Only a path that is there costs the unit's start anything, so only those count against the limit (and when FUSE
+    # projects a root, paths inside that root cost zero unit properties and never collapse app trees whole).
+    paths, whole = _apply_look_fewer(paths, whole, fuse_roots=fuse_roots)
+    return {"paths": paths, "whole": whole, "units": units, "docker": docker,
+            "logs": logs, "containers": containers, "inodes": sorted(seed_inodes)}
+
+
+# ---- read-time credential scrubbing and /dev/fuse projection for look_box (R07)
+
+LOOK_REDACTED = "[REDACTED BY OPS-ROOT]"
+LOOK_SCRUB_MAX = 4 * 1024 * 1024        # files up to 4 MiB are scrubbed whole; larger logs are scrubbed by window
+LOOK_FUSE_WINDOW = 24576                # lookback and lookahead bytes on windowed FUSE_READ (>= max regex span)
+LOOK_FUSE_HANDLES = 256                 # max concurrent open FUSE file/dir handles per look_box
+LOOK_FUSE_CACHE_MAX = 64 * 1024 * 1024  # max total deduplicated scrubbed buffer bytes per LookFuse instance
+LOOK_FUSE_DIR_MAX = LOOK_ENTRIES        # max directory entries materialized in one FUSE_OPENDIR (250,000)
+LOOK_FUSE_DIR_TOTAL = 262144            # max directory entries held across all open FUSE_OPENDIR handles
+
+_LOOK_NL = r"(?:\r?\n|(?:\\r)?\\n)"
+LOOK_PEM_RE = re.compile(
+    r"-----BEGIN (?:[A-Z0-9 ]{1,32} )?PRIVATE KEY-----"
+    rf"(?:(?:[ \t]*{_LOOK_NL}[ \t]{{0,16}}[A-Za-z0-9-]+:[ \t][A-Za-z0-9+/=,:._ \t-]{{1,128}}){{1,4}}(?:[ \t]*{_LOOK_NL})?)?"
+    r"(?:"
+    rf"(?:[ \t]*{_LOOK_NL}[ \t]{{0,16}}[A-Za-z0-9+/]{{1,96}}={{0,2}}[ \t]*(?={_LOOK_NL}|[\"']|$)){{1,220}}"
+    rf"(?:{_LOOK_NL}[ \t]{{0,16}}-----END (?:[A-Z0-9 ]{{1,32}} )?PRIVATE KEY-----)?"
+    r"|[ \t]+[A-Za-z0-9+/]{16,8192}={0,2}(?:[ \t]+-----END (?:[A-Z0-9 ]{1,32} )?PRIVATE KEY-----)?"
+    r")"
+)
+LOOK_DSN_RE = re.compile(
+    r"\b([A-Za-z][A-Za-z0-9+.-]{1,24}://[^/\s:@\"'`]{0,128}:)"
+    r"(?!\[REDACTED BY OPS-ROOT\])([^@\s/\"'`]{1,512})(@)"
+)
+LOOK_AUTH_RE = re.compile(
+    r"(?i)(\bAuthorization[ \t]{0,32}[:=][ \t]{0,32}(?:Bearer|Basic|Token|Digest)[ \t]{1,32})"
+    r"(?!\[REDACTED BY OPS-ROOT\])([^\s\"'`,;}]{4,1024})"
+)
+LOOK_TOKEN_RE = re.compile(
+    r"\b(?:"
+    r"(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{16,256}"
+    r"|whsec_[0-9A-Za-z]{16,256}"
+    r"|gh[pousr]_[0-9A-Za-z]{20,256}"
+    r"|github_pat_[0-9A-Za-z_]{20,256}"
+    r"|(?:AKIA|ASIA)[0-9A-Z]{16}"
+    r"|xox[baprs]-[0-9A-Za-z-]{16,256}"
+    r"|eyJ[A-Za-z0-9_-]{8,2048}\.eyJ[A-Za-z0-9_-]{8,4096}\.[A-Za-z0-9_-]{8,1024}"
+    r"|sk-(?:ant-|proj-|svcacct-)?[0-9A-Za-z_-]{20,256}"
+    r"|AIza[0-9A-Za-z_-]{35}"
+    r"|ya29\.[0-9A-Za-z_-]{20,512}"
+    r"|SG\.[0-9A-Za-z_-]{16,128}\.[0-9A-Za-z_-]{16,128}"
+    r"|npm_[0-9A-Za-z]{30,128}"
+    r"|pypi-[0-9A-Za-z_-]{32,256}"
+    r"|tskey-(?:auth|api|client)-[0-9A-Za-z_-]{16,256}"
+    r"|dop_v1_[0-9a-f]{64}"
+    r"|hf_[0-9A-Za-z]{24,128}"
+    r"|AGE-SECRET-KEY-1[0-9A-Z]{58}"
+    r")\b"
+)
+LOOK_KV_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])"
+    r'("?(?=[A-Za-z_])[A-Za-z0-9_.-]{0,96}?(?:secret|passw|passphrase|token|key)[A-Za-z0-9_.-]{0,48}"?)'
+    r"([ \t]{0,32}(?<![=!<>:])(?:=|:)(?![=:])[ \t]{0,32})"
+    r'("([^"\r\n]{1,4096})"|\'([^\'\r\n]{1,4096})\'|([^\s#;"\'`,{}\[\]()]{1,4096}))',
+    re.I,
+)
+LOOK_PAD_RE = re.compile(r"\[REDACTED BY OPS-ROOT\]\*+")
+LOOK_SECRET_WORDS = frozenset(("secret", "secrets", "password", "passwd", "passphrase", "token", "apikey", "passkey"))
+LOOK_SECRET_PAIRS = frozenset((
+    ("api", "key"), ("private", "key"), ("access", "key"), ("secret", "key"), ("auth", "key"), ("signing", "key"),
+    ("encryption", "key"), ("master", "key"), ("hmac", "key"), ("session", "key"), ("webhook", "key"),
+    ("service", "key"), ("stripe", "key"), ("openai", "key"), ("anthropic", "key"), ("supabase", "key"),
+))
+LOOK_PLAIN_VALUES = frozenset((
+    "true", "false", "null", "none", "nil", "yes", "no", "on", "off", "{}", "[]", "undefined", "nan",
+    "str", "string", "int", "integer", "float", "number", "bool", "boolean", "bytes", "object", "any",
+    "unknown", "never", "void", "dict", "list", "set", "tuple", "optional", "union", "callable", "sequence",
+    "self", "cls", "this", "os", "sys", "env", "process", "req", "res", "ctx", "args", "kwargs",
+))
+LOOK_TYPE_DECL_RE = re.compile(
+    r"^[ \t]*(?:(?:async|export|public|private|protected|static|readonly)[ \t]+)*(?:def|function|interface|type)\b"
+)
+LOOK_SHELL_EXP_RE = re.compile(
+    r"\$(?:\{[A-Za-z_][A-Za-z0-9_:-]*\}|[A-Z_][A-Z0-9_]*|[a-z_][a-z0-9_]*|\([^)\r\n]+\))|`[^`\r\n]+`"
+)
+LOOK_TEMPLATE_RE = re.compile(r"\{[A-Za-z0-9_.]+\}|%[sd]")
+LOOK_DOTTED_ID_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+")
+
+
+def _look_secret_key(raw_key):
+    key = raw_key.strip("\"'")
+    low = key.lower()
+    if low in ("loadcredential", "loadcredentialencrypted", "environmentfile"):
+        return False
+    split_camel = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", re.sub(r"[.-]+", "_", key)).lower()
+    words = [re.sub(r"[0-9]+$", "", w) or w for w in split_camel.split("_") if w]
+    if any(w in LOOK_SECRET_WORDS for w in words):
+        return True
+    return any((words[i], words[i + 1]) in LOOK_SECRET_PAIRS for i in range(len(words) - 1))
+
+
+def _look_fit_span(span, keep_length):
+    if not keep_length:
+        return LOOK_REDACTED
+    parts = span.split("\n")
+    out = []
+    for part in parts:
+        n = len(part.encode("utf-8", "surrogateescape"))
+        if n == 0:
+            out.append("")
+        elif n >= len(LOOK_REDACTED):
+            out.append(LOOK_REDACTED + "*" * (n - len(LOOK_REDACTED)))
+        else:
+            out.append("*" * n)
+    return "\n".join(out)
+
+
+def look_scrub_text(text, keep_length=False):
+    """Deterministic credential redaction on config/log text and look output."""
+    if not text:
+        return text
+    if not keep_length and LOOK_REDACTED in text:
+        text = LOOK_PAD_RE.sub(LOOK_REDACTED, text)
+    if "PRIVATE KEY-----" in text:
+        text = LOOK_PEM_RE.sub(lambda m: _look_fit_span(m.group(0), keep_length), text)
+    if "://" in text and "@" in text:
+        text = LOOK_DSN_RE.sub(
+            lambda m: m.group(1) + _look_fit_span(m.group(2), keep_length) + m.group(3), text
+        )
+    text = LOOK_AUTH_RE.sub(lambda m: m.group(1) + _look_fit_span(m.group(2), keep_length), text)
+    text = LOOK_TOKEN_RE.sub(lambda m: _look_fit_span(m.group(0), keep_length), text)
+
+    def scrub_kv(m):
+        raw_key, sep, whole_val = m.group(1), m.group(2), m.group(3)
+        if not _look_secret_key(raw_key):
+            return m.group(0)
+        val = m.group(4) if m.group(4) is not None else m.group(5) if m.group(5) is not None else m.group(6)
+        if not val or LOOK_REDACTED in val or val == "<token>" or val.lower() in LOOK_PLAIN_VALUES:
+            return m.group(0)
+        if val.isdigit() and len(val) <= 6:
+            return m.group(0)
+        quote = whole_val[0] if whole_val[0] in "\"'" else ""
+        if LOOK_TEMPLATE_RE.fullmatch(val):
+            return m.group(0)
+        if quote != "'" and LOOK_SHELL_EXP_RE.fullmatch(val):
+            return m.group(0)
+        line_start = text.rfind("\n", 0, m.start()) + 1
+        line_prefix = text[line_start:m.start()]
+        if not quote:
+            after = text[m.end():m.end() + 24]
+            if val == "$" and after.startswith(("(", "{")):
+                return m.group(0)
+            if after.startswith(("(", "[", ".", "->", "?.")):
+                return m.group(0)
+            if re.match(r"^[ \t]*(?:\+|\|\||\?\?|and\b|or\b|if\b|\?)", after):
+                return m.group(0)
+            if LOOK_DOTTED_ID_RE.fullmatch(val):
+                return m.group(0)
+            if ":" in sep and (LOOK_TYPE_DECL_RE.match(line_prefix) or ("(" in line_prefix and ")" not in line_prefix)):
+                return m.group(0)
+        k_low = raw_key.strip("\"'").lower()
+        if k_low.endswith(("file", "path", "dir", "folder")) and val.startswith("/"):
+            return m.group(0)
+        rep = _look_fit_span(val, keep_length)
+        return raw_key + sep + quote + rep + quote
+
+    return LOOK_KV_RE.sub(scrub_kv, text)
+
+
+def look_scrub_bytes(data, keep_length=False):
+    """Scrub UTF-8 / Latin-safe text bytes with surrogateescape round-tripping."""
+    if not data:
+        return data
+    text = data.decode("utf-8", "surrogateescape")
+    clean = look_scrub_text(text, keep_length=keep_length)
+    return data if clean == text else clean.encode("utf-8", "surrogateescape")
+
+
+def _utf8_trim_window(win, back, has_before, has_after):
+    """Align `win` boundaries off incomplete UTF-8 continuation/starter bytes for windowed FUSE_READ."""
+    trim_l = 0
+    if has_before:
+        while trim_l < 3 and trim_l < back and (win[trim_l] & 0xC0) == 0x80:
+            trim_l += 1
+    sub = win[trim_l:]
+    adj_back = back - trim_l
+    if has_after and len(sub) > adj_back + 4:
+        trim_r = 0
+        for k in (1, 2, 3):
+            b = sub[-k]
+            if (b & 0x80) == 0:
+                break
+            if (b & 0xC0) == 0x80:
+                continue
+            need = 2 if (b & 0xE0) == 0xC0 else 3 if (b & 0xF0) == 0xE0 else 4 if (b & 0xF8) == 0xF0 else 1
+            if k < need:
+                trim_r = k
+            break
+        if trim_r:
+            sub = sub[:-trim_r]
+    return sub, adj_back
+
+
+FUSE_IN_HDR = struct.Struct("<IIQQIIII")
+FUSE_OUT_HDR = struct.Struct("<IiQ")
+FUSE_ATTR = struct.Struct("<QQQQQQIIIIIIIIII")
+FUSE_ATTR_OUT = struct.Struct("<QII")
+FUSE_ENTRY_OUT = struct.Struct("<QQQQII")
+FUSE_OPEN_IN = struct.Struct("<II")
+FUSE_OPEN_OUT = struct.Struct("<QII")
+FUSE_READ_IN = struct.Struct("<QQII")
+FUSE_STATFS_OUT = struct.Struct("<QQQQQIIII24x")
+FUSE_INIT_IN = struct.Struct("<IIII")
+FUSE_INIT_OUT = struct.Struct("<IIIIHHIIHHI28x")
+FUSE_INIT_OUT_OLD = struct.Struct("<IIIIHHII")
+FUSE_DIRENT_HDR = struct.Struct("<QQII")
+FUSE_SKIP_MOUNT_TOP = frozenset((
+    "proc", "sys", "dev", "run", "bin", "sbin", "lib", "lib32", "lib64", "libx32", "usr", "boot", "snap",
+    "lost+found", "tmp",
+))
+_FUSE_SEQ = itertools.count(1)
+
+
+def _fuse_unmount_dir(gate_dir):
+    """Detach-unmount `gate_dir/fs` (MNT_DETACH | UMOUNT_NOFOLLOW) unconditionally and remove `gate_dir`."""
+    fs_dir = os.path.join(gate_dir, "fs")
+    if sys.platform == "linux":
+        with contextlib.suppress(OSError, AttributeError):
+            libc = ctypes.CDLL(None, use_errno=True)
+            libc.umount2.argtypes = [ctypes.c_char_p, ctypes.c_int]
+            libc.umount2.restype = ctypes.c_int
+            libc.umount2(os.fsencode(fs_dir), 10)       # MNT_DETACH (2) | UMOUNT_NOFOLLOW (8)
+    shutil.rmtree(gate_dir, ignore_errors=True)
+
+
+class LookFuse:
+    """Minimal zero-dependency Linux /dev/fuse read-only projection layer (FUSE protocol 7.31) for look_box.
+
+    Evaluates canonical symlink targets, `(st_dev, st_ino)` hardlinks, and dynamic secret names on every LOOKUP/OPEN
+    with `entry_valid=0` (closing mid-look `rename()` swaps and avoiding 600-path systemd startup mounts), and scrubs
+    credential values to `[REDACTED BY OPS-ROOT]` on READ before bytes cross into look_box."""
+
+    def __init__(self, deny, gate_dir="", mount_dir=""):
+        self.deny = deny
+        self.gate_dir = gate_dir
+        self.mount_dir = mount_dir
+        self.fd = -1
+        self.closed = False
+        self.fuse_dev = None
+        self.thread = None
+        self.lock = threading.Lock()
+        self.hidden_set = set(deny.get("paths") or ())
+        self.hidden_inodes = {tuple(pair) for pair in (deny.get("inodes") or ())}
+        self.docker = deny.get("docker")
+        self.docker_logs = set(deny.get("logs") or ())
+        self.docker_ancestors = {
+            log[:i] for log in self.docker_logs for i, c in enumerate(log) if c == "/" and i
+        }
+        self.mounts = look_mounts()
+        self.homes = set()
+        for line in read("/etc/passwd").splitlines():
+            parts = line.split(":")
+            if len(parts) > 5 and parts[5].startswith("/"):
+                h = os.path.normpath(parts[5])
+                if h not in LOOK_NO_HOME:
+                    self.homes.add(h)
+        self.roots = self.discover_roots()
+        self.root_set = (
+            set(self.roots)
+            | {r[:i] for r in self.roots for i, c in enumerate(r) if c == "/" and i}
+            | {"/"}
+        )
+        self.path_by_node = {1: "/"}
+        self.node_by_path = {"/": 1}
+        self.refcounts = {1: 1}
+        self.next_node = 2
+        self.handles = {}
+        self.next_fh = 1
+        self.dir_cache = {}
+        self.buf_cache = {}
+        self.buf_bytes = 0
+        self.dir_entries_held = 0
+
+    @classmethod
+    def discover_roots(cls):
+        roots = []
+        try:
+            names = sorted(os.listdir(P("/")))
+        except OSError:
+            names = []
+        for name in names:
+            if name in FUSE_SKIP_MOUNT_TOP:
+                continue
+            cand = "/" + name
+            if ":" not in cand and LOOK_SAFE.fullmatch(cand) and not os.path.islink(P(cand)) and os.path.isdir(P(cand)):
+                roots.append(cand)
+        for extra in LOOK_NOT_SKIPPED:
+            if ":" not in extra and LOOK_SAFE.fullmatch(extra) and not os.path.islink(P(extra)) and os.path.isdir(P(extra)):
+                roots.append(extra)
+        return roots
+
+    def _discover_roots(self):
+        return self.discover_roots()
+
+    @classmethod
+    def start(cls, deny):
+        if ROOT or sys.platform != "linux" or os.geteuid() != 0 or not os.path.exists("/dev/fuse"):
+            return None
+        gate_dir = f"{LOOK_RUN}/mnt-{os.getpid()}-{next(_FUSE_SEQ)}"
+        mount_dir = gate_dir + "/fs"
+        inst = cls(deny, gate_dir=gate_dir, mount_dir=mount_dir)
+        if not inst.roots:
+            return None
+        try:
+            os.makedirs(gate_dir, mode=0o700, exist_ok=True)
+            os.chmod(gate_dir, 0o700)
+            os.makedirs(mount_dir, mode=0o555, exist_ok=True)
+            fd = os.open("/dev/fuse", os.O_RDWR | getattr(os, "O_CLOEXEC", 0))
+            os.set_inheritable(fd, False)
+            inst.fd = fd
+            libc = ctypes.CDLL(None, use_errno=True)
+            libc.mount.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_ulong, ctypes.c_void_p]
+            libc.mount.restype = ctypes.c_int
+            opts = f"fd={fd},rootmode=40555,user_id=0,group_id=0,allow_other".encode("ascii")
+            # MS_RDONLY (1) | MS_NOSUID (2) | MS_NODEV (4) = 7
+            if libc.mount(b"ops-root-look", os.fsencode(mount_dir), b"fuse.ops-root-look", 7, opts) != 0:
+                raise OSError(ctypes.get_errno(), "fuse mount refused")
+            inst.thread = threading.Thread(target=inst._serve, name="ops-root-look-fuse", daemon=True)
+            inst.thread.start()
+            st_box = []
+            probe = threading.Thread(target=lambda: st_box.append(os.stat(mount_dir)), daemon=True)
+            probe.start()
+            probe.join(timeout=2.0)
+            if not st_box:
+                raise OSError(errno.ETIMEDOUT, "fuse mount handshake timed out")
+            inst.fuse_dev = st_box[0].st_dev
+            return inst
+        except OSError:
+            inst.close()
+            return None
+
+    def spec(self):
+        return {"mount": self.mount_dir, "roots": list(self.roots)}
+
+    def close(self):
+        self.closed = True
+        if self.fuse_dev is not None and sys.platform == "linux":
+            abort_ctl = f"/sys/fs/fuse/connections/{os.minor(self.fuse_dev)}/abort"
+            with contextlib.suppress(OSError):
+                with open(abort_ctl, "wb") as f:
+                    f.write(b"1\n")
+        if self.gate_dir:
+            _fuse_unmount_dir(self.gate_dir)
+        if self.fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(self.fd)
+            self.fd = -1
+        if self.thread is not None and self.thread.is_alive() and threading.current_thread() is not self.thread:
+            self.thread.join(timeout=1.5)
+        with self.lock:
+            for item in self.handles.values():
+                if item[0] == "fd":
+                    with contextlib.suppress(OSError):
+                        os.close(item[1])
+            self.handles.clear()
+            self.buf_cache.clear()
+            self.buf_bytes = 0
+            self.dir_entries_held = 0
+
+    def _add_hidden_path(self, target):
+        with self.lock:
+            if len(self.hidden_set) < LOOK_QUEUE:
+                self.hidden_set.add(target)
+
+    def _add_hidden_inode(self, pair):
+        with self.lock:
+            if len(self.hidden_inodes) < LOOK_QUEUE:
+                self.hidden_inodes.add(pair)
+
+    def _in_skipped(self, path):
+        if any(path == u or path.startswith(u + "/") for u in LOOK_UNSEARCHED):
+            return True
+        if any(path == s or path.startswith(s + "/") for s in LOOK_SKIP):
+            return not any(path == ns or path.startswith(ns + "/") for ns in LOOK_NOT_SKIPPED)
+        return False
+
+    def _dynamic_dir_hidden(self, folder):
+        if folder == "/" or self._in_skipped(folder):
+            return False
+        cached = self.dir_cache.get(folder)
+        if cached is not None:
+            return cached
+        low = os.path.basename(folder).lower()
+        kind = self.mounts.get(folder, "")
+        hidden_dir = False
+        if LOOK_NETWORK.fullmatch(kind) or low in LOOK_DIRS or low.startswith(LOOK_DIR_STARTS):
+            hidden_dir = True
+        elif folder.count("/") > LOOK_DEPTH or len(folder) > LOOK_LONG:
+            hidden_dir = True
+        else:
+            try:
+                with os.scandir(P(folder)) as it:
+                    entries = list(itertools.islice(it, LOOK_ENTRIES + 1))
+            except OSError as e:
+                hidden_dir = e.errno not in (errno.ENOENT, errno.ENOTDIR)
+            else:
+                if len(entries) > LOOK_ENTRIES:
+                    hidden_dir = True
+                else:
+                    subfolders = {e.name for e in entries if e.is_dir(follow_symlinks=False)}
+                    if any(e.name in LOOK_DATA for e in entries) or any(eng <= subfolders for eng in LOOK_ENGINES):
+                        hidden_dir = True
+                    elif len(subfolders) > LOOK_FOLDERS:
+                        hidden_dir = True
+                    elif folder.count("/") >= 2:
+                        matches, endings, max_end = 0, collections.Counter(), 0
+                        for e in entries:
+                            if e.is_symlink() or e.name in subfolders:
+                                continue
+                            el = e.name.lower()
+                            if LOOK_NAME.match(el) or (el == "config.php" and folder.endswith("/bootstrap/cache")):
+                                matches += 1
+                                ext = el.rpartition(".")[2]
+                                endings[ext] += 1
+                                if endings[ext] > max_end:
+                                    max_end = endings[ext]
+                                if matches > LOOK_MATCHES or max_end > LOOK_ALIKE:
+                                    hidden_dir = True
+                                    break
+        if len(self.dir_cache) < 32768:
+            self.dir_cache[folder] = hidden_dir
+        return hidden_dir
+
+    def _target_hidden(self, target):
+        if not target:
+            return True
+        if target == LOOK_RUN or target.startswith(LOOK_RUN + "/"):
+            return True
+        if self.docker and (target == self.docker or target.startswith(self.docker + "/")):
+            return target not in self.docker_logs
+        if target in self.hidden_set or any(target[:i] in self.hidden_set for i in range(1, len(target)) if target[i] == "/"):
+            return True
+        for i in range(1, len(target)):
+            if target[i] == "/" and self._dynamic_dir_hidden(target[:i]):
+                return True
+        folder, name = os.path.dirname(target), os.path.basename(target)
+        if folder in self.homes and name.startswith("."):
+            return True
+        if not self._in_skipped(target):
+            low = name.lower()
+            if os.path.isdir(P(target)) and not os.path.islink(P(target)):
+                if self._dynamic_dir_hidden(target):
+                    return True
+            elif LOOK_NAME.match(low) or (low == "config.php" and folder.endswith("/bootstrap/cache")):
+                return True
+        try:
+            st = os.lstat(P(target))
+        except OSError:
+            return False
+        return bool(stat.S_ISREG(st.st_mode) and (st.st_dev, st.st_ino) in self.hidden_inodes and look_hideable(target))
+
+    def _classify(self, path):
+        path = os.path.normpath(path)
+        if path == "/":
+            try:
+                return "DIR", os.lstat(P("/"))
+            except OSError:
+                return "EMPTY_DIR", None
+        if path == LOOK_RUN or path.startswith(LOOK_RUN + "/"):
+            return "ENOENT", None
+        if self.docker and (path == self.docker or path.startswith(self.docker + "/")):
+            if path in self.docker_logs:
+                try:
+                    st = os.lstat(P(path))
+                except OSError:
+                    return "ENOENT", None
+                return ("REG", st) if stat.S_ISREG(st.st_mode) else ("ENOENT", None)
+            if path == self.docker:
+                return "EMPTY_DIR", None
+            if path in self.docker_ancestors:
+                return "DOCKER_ANC", None
+            return "ENOENT", None
+        for i in range(1, len(path)):
+            if path[i] == "/":
+                anc = path[:i]
+                if anc in self.hidden_set or self._dynamic_dir_hidden(anc):
+                    return "ENOENT", None
+        try:
+            st = os.lstat(P(path))
+        except OSError as e:
+            if e.errno in (errno.ENOENT, errno.ENOTDIR):
+                return "ENOENT", None
+            return "EMPTY_FILE", None
+        if self.fuse_dev is not None and st.st_dev == self.fuse_dev:
+            return "ENOENT", None
+        if path in self.hidden_set:
+            if stat.S_ISREG(st.st_mode):
+                self._add_hidden_inode((st.st_dev, st.st_ino))
+            if stat.S_ISDIR(st.st_mode):
+                return "EMPTY_DIR", None
+            return "EMPTY_FILE", None
+        folder, name = os.path.dirname(path), os.path.basename(path)
+        if folder in self.homes and name.startswith("."):
+            if stat.S_ISLNK(st.st_mode):
+                target = look_realpath(path)
+                if target and target != path and look_hideable(target):
+                    self._add_hidden_path(target)
+                    pair = look_secret_inode(target)
+                    if pair is not None:
+                        self._add_hidden_inode(pair)
+            elif stat.S_ISREG(st.st_mode):
+                self._add_hidden_inode((st.st_dev, st.st_ino))
+            elif stat.S_ISDIR(st.st_mode):
+                return "EMPTY_DIR", None
+            return "EMPTY_FILE", None
+        low = name.lower()
+        in_certs = folder == "/etc/ssl/certs" or folder.startswith("/etc/ssl/certs/")
+        skipped = self._in_skipped(path)
+        if stat.S_ISLNK(st.st_mode):
+            target = look_realpath(path)
+            if not in_certs and not skipped and (low in LOOK_DIRS or low.startswith(LOOK_DIR_STARTS) or
+                                                 LOOK_NAME.match(low) or
+                                                 (low == "config.php" and folder.endswith("/bootstrap/cache"))):
+                if target and look_hideable(target):
+                    self._add_hidden_path(target)
+                    pair = look_secret_inode(target)
+                    if pair is not None:
+                        self._add_hidden_inode(pair)
+                return "EMPTY_FILE", None
+            if target is None or self._target_hidden(target):
+                is_d = bool(target and os.path.isdir(P(target)) and not os.path.islink(P(target)))
+                return ("EMPTY_DIR" if is_d else "EMPTY_FILE"), None
+            return "SYMLINK", st
+        if stat.S_ISDIR(st.st_mode):
+            if self._dynamic_dir_hidden(path):
+                return "EMPTY_DIR", None
+            return "DIR", st
+        if stat.S_ISREG(st.st_mode):
+            if (st.st_dev, st.st_ino) in self.hidden_inodes and look_hideable(path):
+                return "EMPTY_FILE", None
+            if not skipped and (LOOK_NAME.match(low) or (low == "config.php" and folder.endswith("/bootstrap/cache"))):
+                self._add_hidden_inode((st.st_dev, st.st_ino))
+                return "EMPTY_FILE", None
+            return "REG", st
+        return "EMPTY_FILE", None
+
+    def _pack_attr(self, nodeid, path, kind, st):
+        if kind in ("EMPTY_DIR", "DOCKER_ANC"):
+            return FUSE_ATTR.pack(nodeid, 4096, 0, 0, 0, 0, 0, 0, 0, stat.S_IFDIR | 0o555, 2, 0, 0, 0, 4096, 0)
+        if kind == "EMPTY_FILE":
+            return FUSE_ATTR.pack(nodeid, 0, 0, 0, 0, 0, 0, 0, 0, stat.S_IFREG | 0o444, 1, 0, 0, 0, 4096, 0)
+        sec_a = int(st.st_atime)
+        sec_m = int(st.st_mtime)
+        sec_c = int(st.st_ctime)
+        uid = 0 if (path in self.root_set or path in self.docker_ancestors) else st.st_uid
+        gid = 0 if (path in self.root_set or path in self.docker_ancestors) else st.st_gid
+        if kind == "DIR":
+            mode = stat.S_IFDIR | 0o555
+            return FUSE_ATTR.pack(nodeid, st.st_size or 4096, getattr(st, "st_blocks", 0), sec_a, sec_m, sec_c,
+                                  0, 0, 0, mode, max(2, st.st_nlink), uid, gid, 0, 4096, 0)
+        if kind == "SYMLINK":
+            return FUSE_ATTR.pack(nodeid, st.st_size, 0, sec_a, sec_m, sec_c, 0, 0, 0,
+                                  stat.S_IFLNK | 0o777, 1, uid, gid, 0, 4096, 0)
+        perm = 0o555 if (st.st_mode & 0o111) else 0o444
+        return FUSE_ATTR.pack(nodeid, st.st_size, getattr(st, "st_blocks", 0), sec_a, sec_m, sec_c,
+                              0, 0, 0, stat.S_IFREG | perm, 1, uid, gid, 0, 4096, 0)
+
+    def _node_for(self, path, bump=True):
+        with self.lock:
+            nid = self.node_by_path.get(path)
+            if nid is None:
+                nid = self.next_node
+                self.next_node += 1
+                self.node_by_path[path] = nid
+                self.path_by_node[nid] = path
+                self.refcounts[nid] = 1 if bump else 0
+            elif bump:
+                self.refcounts[nid] = self.refcounts.get(nid, 0) + 1
+            return nid
+
+    def _forget(self, nodeid, nlookup):
+        if nodeid == 1:
+            return
+        with self.lock:
+            left = self.refcounts.get(nodeid, 0) - nlookup
+            if left <= 0:
+                self.refcounts.pop(nodeid, None)
+                path = self.path_by_node.pop(nodeid, None)
+                if path is not None:
+                    self.node_by_path.pop(path, None)
+            else:
+                self.refcounts[nodeid] = left
+
+    def handle_packet(self, raw):
+        """Process one raw /dev/fuse request packet and return a reply packet bytes, or None for FORGET/INTERRUPT."""
+        if len(raw) < FUSE_IN_HDR.size:
+            return None
+        _length, opcode, unique, nodeid, _uid, _gid, _pid, _pad = FUSE_IN_HDR.unpack_from(raw, 0)
+        body = memoryview(raw)[FUSE_IN_HDR.size:]
+        if opcode == 2:             # FUSE_FORGET: no reply
+            if len(body) >= 8:
+                self._forget(nodeid, struct.unpack_from("<Q", body, 0)[0])
+            return None
+        if opcode == 36:            # FUSE_INTERRUPT: no reply
+            return None
+        if opcode == 42:            # FUSE_BATCH_FORGET: no reply
+            if len(body) >= 8:
+                count, _ = struct.unpack_from("<II", body, 0)
+                off = 8
+                for _ in range(min(count, (len(body) - 8) // 16)):
+                    fnid, fnlookup = struct.unpack_from("<QQ", body, off)
+                    self._forget(fnid, fnlookup)
+                    off += 16
+            return None
+        try:
+            err, payload = self._dispatch(opcode, nodeid, body)
+        except OSError as e:
+            err, payload = -(e.errno or errno.EIO), b""
+        except Exception:
+            err, payload = -errno.EIO, b""
+        if err < 0:
+            return FUSE_OUT_HDR.pack(FUSE_OUT_HDR.size, err, unique)
+        return FUSE_OUT_HDR.pack(FUSE_OUT_HDR.size + len(payload), 0, unique) + payload
+
+    def _dispatch(self, opcode, nodeid, body):
+        if opcode == 26:            # FUSE_INIT
+            if len(body) < FUSE_INIT_IN.size:
+                return -errno.EPROTO, b""
+            major, minor, max_ra, flags = FUSE_INIT_IN.unpack_from(body, 0)
+            if major < 7:
+                return -errno.EPROTO, b""
+            out_minor = 31 if major > 7 else min(minor, 31)
+            out_ra = min(max_ra, 131072)
+            out_flags = flags & 1
+            if major == 7 and minor < 23:
+                return 0, FUSE_INIT_OUT_OLD.pack(7, out_minor, out_ra, out_flags, 16, 12, 131072, 0)
+            return 0, FUSE_INIT_OUT.pack(7, out_minor, out_ra, out_flags, 16, 12, 131072, 1, 0, 0, 0)
+        if opcode == 38:            # FUSE_DESTROY
+            return 0, b""
+        if opcode in (4, 6, 8, 9, 10, 11, 12, 13, 16, 21, 24, 35, 45):
+            return -errno.EROFS, b""
+        if opcode in (20, 25, 30):  # FSYNC, FLUSH, FSYNCDIR
+            return 0, b""
+        if opcode == 17:            # FUSE_STATFS
+            return 0, FUSE_STATFS_OUT.pack(0, 0, 0, 0, 0, 4096, 255, 4096, 0)
+        if opcode in (22, 23, 34, 46):  # GETXATTR, LISTXATTR, ACCESS, LSEEK
+            return -errno.ENOSYS, b""
+        if opcode == 1:             # FUSE_LOOKUP
+            raw_name = bytes(body).split(b"\0", 1)[0]
+            if not raw_name or raw_name in (b".", b"..") or b"/" in raw_name:
+                return -errno.ENOENT, b""
+            with self.lock:
+                parent = self.path_by_node.get(nodeid)
+            if parent is None:
+                return -errno.ENOENT, b""
+            name = os.fsdecode(raw_name)
+            child = ("/" + name) if parent == "/" else (parent + "/" + name)
+            kind, st = self._classify(child)
+            if kind == "ENOENT":
+                return -errno.ENOENT, b""
+            cid = self._node_for(child, bump=True)
+            attr = self._pack_attr(cid, child, kind, st)
+            return 0, FUSE_ENTRY_OUT.pack(cid, 1, 0, 0, 0, 0) + attr
+        if opcode == 3:             # FUSE_GETATTR
+            with self.lock:
+                path = self.path_by_node.get(nodeid)
+            if path is None:
+                return -errno.ENOENT, b""
+            kind, st = self._classify(path)
+            if kind == "ENOENT":
+                return -errno.ENOENT, b""
+            return 0, FUSE_ATTR_OUT.pack(0, 0, 0) + self._pack_attr(nodeid, path, kind, st)
+        if opcode == 5:             # FUSE_READLINK
+            with self.lock:
+                path = self.path_by_node.get(nodeid)
+            if path is None:
+                return -errno.ENOENT, b""
+            kind, _ = self._classify(path)
+            if kind != "SYMLINK":
+                return -errno.EINVAL, b""
+            target = os.readlink(P(path))
+            return 0, os.fsencode(target)
+        if opcode == 14:            # FUSE_OPEN
+            if len(body) < FUSE_OPEN_IN.size:
+                return -errno.EINVAL, b""
+            flags, _ = FUSE_OPEN_IN.unpack_from(body, 0)
+            if (flags & 3) != os.O_RDONLY or (flags & (os.O_CREAT | os.O_TRUNC | getattr(os, "O_APPEND", 0))):
+                return -errno.EROFS, b""
+            with self.lock:
+                path = self.path_by_node.get(nodeid)
+            if path is None:
+                return -errno.ENOENT, b""
+            kind, _ = self._classify(path)
+            if kind == "ENOENT":
+                return -errno.ENOENT, b""
+            if kind in ("DIR", "EMPTY_DIR", "DOCKER_ANC"):
+                return -errno.EISDIR, b""
+            if kind != "REG":
+                return 0, self._alloc_handle(("buf", b""), open_flags=1)
+            open_flags_os = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+            fd = os.open(P(path), open_flags_os)
+            try:
+                fst = os.fstat(fd)
+                if (not stat.S_ISREG(fst.st_mode) or
+                        (self.fuse_dev is not None and fst.st_dev == self.fuse_dev) or
+                        ((fst.st_dev, fst.st_ino) in self.hidden_inodes and look_hideable(path))):
+                    os.close(fd)
+                    fd = -1
+                    return 0, self._alloc_handle(("buf", b""), open_flags=1)
+                if fst.st_size == 0:
+                    os.close(fd)
+                    fd = -1
+                    return 0, self._alloc_handle(("buf", b""), open_flags=1)
+                cache_key = (fst.st_dev, fst.st_ino, fst.st_mtime_ns, fst.st_size)
+                if fst.st_size <= LOOK_SCRUB_MAX:
+                    with self.lock:
+                        cached = self.buf_cache.get(cache_key)
+                    if cached is not None:
+                        os.close(fd)
+                        fd = -1
+                        return 0, self._alloc_handle(("buf", cached), open_flags=1)
+                head = os.pread(fd, min(8192, fst.st_size), 0)
+                if b"\0" in head:
+                    return 0, self._alloc_handle(("fd", fd, False), open_flags=0)
+                if fst.st_size <= LOOK_SCRUB_MAX:
+                    with self.lock:
+                        can_cache = self.buf_bytes + fst.st_size <= LOOK_FUSE_CACHE_MAX
+                    if can_cache:
+                        chunks, pos = [], 0
+                        while pos < LOOK_SCRUB_MAX:
+                            part = os.pread(fd, min(131072, LOOK_SCRUB_MAX - pos), pos)
+                            if not part:
+                                break
+                            chunks.append(part)
+                            pos += len(part)
+                        raw_bytes = b"".join(chunks)
+                        if b"\0" in raw_bytes[:8192]:
+                            return 0, self._alloc_handle(("fd", fd, False), open_flags=0)
+                        os.close(fd)
+                        fd = -1
+                        scrubbed = look_scrub_bytes(raw_bytes, keep_length=True)
+                        with self.lock:
+                            existing = self.buf_cache.get(cache_key)
+                            if existing is not None:
+                                scrubbed = existing
+                            elif self.buf_bytes + len(scrubbed) <= LOOK_FUSE_CACHE_MAX:
+                                self.buf_cache[cache_key] = scrubbed
+                                self.buf_bytes += len(scrubbed)
+                        return 0, self._alloc_handle(("buf", scrubbed), open_flags=1)
+                return 0, self._alloc_handle(("fd", fd, True), open_flags=1)
+            except Exception:
+                if fd >= 0:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+                raise
+        if opcode == 15:            # FUSE_READ
+            if len(body) < FUSE_READ_IN.size:
+                return -errno.EINVAL, b""
+            fh, offset, size, _ = FUSE_READ_IN.unpack_from(body, 0)
+            size = min(size, 131072)
+            with self.lock:
+                entry = self.handles.get(fh)
+            if entry is None:
+                return -errno.EBADF, b""
+            if entry[0] == "buf":
+                buf = entry[1]
+                return 0, buf[offset:offset + size] if offset < len(buf) else b""
+            if entry[0] != "fd":
+                return -errno.EBADF, b""
+            _, fd, scrub_win = entry
+            if not scrub_win:
+                return 0, os.pread(fd, size, offset)
+            back = min(offset, LOOK_FUSE_WINDOW)
+            ahead = LOOK_FUSE_WINDOW
+            want = back + size + ahead
+            win = os.pread(fd, want, offset - back)
+            if not win or len(win) <= back:
+                return 0, b""
+            sub, adj_back = _utf8_trim_window(win, back, offset > back, len(win) == want)
+            clean = look_scrub_bytes(sub, keep_length=True)
+            return 0, clean[adj_back:adj_back + min(size, len(sub) - adj_back)]
+        if opcode == 27:            # FUSE_OPENDIR
+            with self.lock:
+                path = self.path_by_node.get(nodeid)
+            if path is None:
+                return -errno.ENOENT, b""
+            kind, _ = self._classify(path)
+            if kind == "ENOENT":
+                return -errno.ENOENT, b""
+            if kind not in ("DIR", "EMPTY_DIR", "DOCKER_ANC"):
+                return -errno.ENOTDIR, b""
+            items = [(".", 4, nodeid), ("..", 4, 1)]
+            if kind == "DIR":
+                cap = min(LOOK_ENTRIES, LOOK_FUSE_DIR_MAX)
+                try:
+                    with os.scandir(P(path)) as it:
+                        entries = sorted(itertools.islice(it, cap + 1), key=lambda e: e.name)
+                except OSError:
+                    entries = []
+                if len(entries) <= cap:
+                    for e in entries[:cap]:
+                        cpath = ("/" + e.name) if path == "/" else (path + "/" + e.name)
+                        if cpath == LOOK_RUN or cpath.startswith(LOOK_RUN + "/"):
+                            continue
+                        if e.is_symlink():
+                            ckind, _ = self._classify(cpath)
+                            if ckind == "ENOENT":
+                                continue
+                            dtype = 4 if ckind in ("DIR", "EMPTY_DIR", "DOCKER_ANC") else 10 if ckind == "SYMLINK" else 8
+                        elif e.is_dir(follow_symlinks=False):
+                            dtype = 4
+                        else:
+                            dtype = 8
+                        ino = (hash(cpath) & 0x7FFFFFFFFFFFFFFF) or 2
+                        items.append((e.name, dtype, ino))
+            return 0, self._alloc_handle(("dir", items), open_flags=0)
+        if opcode == 28:            # FUSE_READDIR
+            if len(body) < FUSE_READ_IN.size:
+                return -errno.EINVAL, b""
+            fh, offset, size, _ = FUSE_READ_IN.unpack_from(body, 0)
+            size = min(size, 131072)
+            with self.lock:
+                entry = self.handles.get(fh)
+            if entry is None or entry[0] != "dir":
+                return -errno.EBADF, b""
+            items = entry[1]
+            out, used = [], 0
+            for idx in range(int(offset), len(items)):
+                name_str, dtype, ino = items[idx]
+                raw_name = os.fsencode(name_str)
+                rec_len = (24 + len(raw_name) + 7) & ~7
+                if used + rec_len > size:
+                    break
+                pad = rec_len - 24 - len(raw_name)
+                out.append(FUSE_DIRENT_HDR.pack(ino, idx + 1, len(raw_name), dtype) + raw_name + (b"\0" * pad))
+                used += rec_len
+            return 0, b"".join(out)
+        if opcode in (18, 29):      # FUSE_RELEASE, FUSE_RELEASEDIR
+            if len(body) >= 8:
+                fh = struct.unpack_from("<Q", body, 0)[0]
+                with self.lock:
+                    old = self.handles.pop(fh, None)
+                    if old and old[0] == "dir":
+                        self.dir_entries_held = max(0, self.dir_entries_held - len(old[1]))
+                if old and old[0] == "fd":
+                    with contextlib.suppress(OSError):
+                        os.close(old[1])
+            return 0, b""
+        return -errno.ENOSYS, b""
+
+    def _alloc_handle(self, record, open_flags):
+        with self.lock:
+            if len(self.handles) >= LOOK_FUSE_HANDLES:
+                if record[0] == "fd":
+                    with contextlib.suppress(OSError):
+                        os.close(record[1])
+                raise OSError(errno.EMFILE, "too many open handles")
+            if record[0] == "dir":
+                if self.dir_entries_held + len(record[1]) > LOOK_FUSE_DIR_TOTAL:
+                    raise OSError(errno.EMFILE, "too many open directory entries")
+                self.dir_entries_held += len(record[1])
+            fh = self.next_fh
+            self.next_fh += 1
+            self.handles[fh] = record
+        return FUSE_OPEN_OUT.pack(fh, open_flags, 0)
+
+    def _serve(self):
+        while not self.closed and self.fd >= 0:
+            try:
+                raw = os.read(self.fd, 262144)
+            except OSError as e:
+                if e.errno in (errno.EINTR, errno.ENOENT, errno.EAGAIN):
+                    continue
+                break
+            if not raw or self.closed:
+                break
+            reply = self.handle_packet(raw)
+            if reply is not None and not self.closed and self.fd >= 0:
+                try:
+                    os.write(self.fd, reply)
+                except OSError as e:
+                    if e.errno in (errno.ENODEV, errno.EBADF):
+                        break
 
 
 def look_word(path):
@@ -1894,17 +2993,30 @@ def look_box(unit, deny):
         "ptrace process_vm_readv process_vm_writev mount umount2 pivot_root chroot setns unshare bpf perf_event_open "
         "keyctl add_key request_key kexec_load kexec_file_load init_module finit_module delete_module swapon swapoff "
         "reboot",
-        "MemoryMax=512M", "MemorySwapMax=0", "TasksMax=64", "CPUWeight=20", "IOWeight=20",
+        "MemoryMax=512M", "MemorySwapMax=0", "TasksMax=64", "LimitNOFILE=1024", "CPUWeight=20", "IOWeight=20",
         f"RuntimeMaxSec={LOOK_SECONDS}", "TimeoutStopSec=5", "KillMode=control-group", "SendSIGKILL=yes"]
+    fuse = deny.get("fuse")
+    fuse_roots = tuple(fuse["roots"]) if fuse else ()
+    if fuse:
+        fuse_mnt = fuse["mount"]
+        props += [f"BindReadOnlyPaths={fuse_mnt}{r}:{r}" for r in fuse_roots]
     if deny["docker"]:
         props.append(f"TemporaryFileSystem={deny['docker']}:ro")
-        props += [f"BindReadOnlyPaths=-{log}" for log in deny["logs"]]
-    props += ["InaccessiblePaths=" + look_word("-" + p) for p in deny["paths"]]
+        for log in deny["logs"]:
+            if fuse and ":" not in log and any(log == r or log.startswith(r + "/") for r in fuse_roots):
+                props.append(f"BindReadOnlyPaths=-{fuse['mount']}{log}:{log}")
+            else:
+                props.append(f"BindReadOnlyPaths=-{log}")
+    for p in deny["paths"]:
+        if fuse and any(p == r or p.startswith(r + "/") for r in fuse_roots):
+            continue
+        props.append("InaccessiblePaths=" + look_word("-" + p))
     argv = ["systemd-run", "--pipe", "--wait", "--collect", "--quiet", "--unit", unit]
     for p in props:
         argv += ["--property", p]
+    extra_env = ["--setenv=LOOK_FUSE=1"] if fuse else []
     return argv + [f"--setenv={k}={v}" for k, v in ENV.items() if k != "DEBIAN_FRONTEND"] + \
-        [f"--setenv=TMPDIR={LOOK_RUN}/tmp", "--setenv=LOOK_CONTAINERS=" + " ".join(deny["containers"])]
+        [f"--setenv=TMPDIR={LOOK_RUN}/tmp", "--setenv=LOOK_CONTAINERS=" + " ".join(deny["containers"])] + extra_env
 
 
 @contextlib.contextmanager
@@ -2030,24 +3142,48 @@ def look_run(script, deny=None):
     """(status, output, deny) of one script in the box, under a look's lock."""
     with look_lock(shared=True, wait=LOOK_WAIT):
         look_clear()
-        deny = deny or look_deny()
+        cand_roots = ()
+        if deny is None:
+            if not ROOT and sys.platform == "linux" and os.geteuid() == 0 and os.path.exists("/dev/fuse"):
+                cand_roots = tuple(LookFuse.discover_roots())
+            deny = look_deny(fuse_roots=cand_roots)
         unit = f"{LOOK_UNIT}{os.getpid()}"
         os.makedirs(P(LOOK_RUN) + "/tmp", mode=0o755, exist_ok=True)      # where the box puts the script's own room
         os.chmod(P(LOOK_RUN), 0o711)
         for name in os.listdir(P(LOOK_RUN)):        # what a look left whose ops-root ended before it: long over now
             old = os.path.join(P(LOOK_RUN), name)
             with contextlib.suppress(OSError):
-                if name.endswith((".sh", ".run")) and time.time() - os.lstat(old).st_mtime > 4 * LOOK_SECONDS:
-                    os.remove(old)
+                if time.time() - os.lstat(old).st_mtime > 4 * LOOK_SECONDS:
+                    if name.endswith((".sh", ".run")):
+                        os.remove(old)
+                    elif name.startswith("mnt-"):
+                        _fuse_unmount_dir(old)
         path, mark = f"{LOOK_RUN}/{unit}.sh", f"{LOOK_RUN}/{unit}.run"
+        fuse = LookFuse.start(deny)
+        if fuse is None and cand_roots:
+            deny["paths"], deny["whole"] = _apply_look_fewer(deny["paths"], deny["whole"], fuse_roots=())
+        box_deny = dict(deny, fuse=fuse.spec()) if fuse is not None else deny
+        interrupted = False
+        prev_handlers = {}
         try:
+            if threading.current_thread() is threading.main_thread():
+                def _on_term(signum, _frame):
+                    nonlocal interrupted
+                    if interrupted:
+                        return
+                    interrupted = True
+                    raise SystemExit(128 + signum)
+                for sig in (signal.SIGTERM, signal.SIGHUP):
+                    with contextlib.suppress(OSError, ValueError):
+                        prev_handlers[sig] = signal.getsignal(sig)
+                        signal.signal(sig, _on_term)
             for name, data in ((path, script), (mark, b"")):
                 with contextlib.suppress(FileNotFoundError):
                     os.remove(P(name))
                 with open(os.open(P(name), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644), "wb") as f:
                     f.write(data)
             try:
-                r = subprocess.run(look_box(unit, deny) + ["--", "/bin/bash", path], stdin=subprocess.DEVNULL,
+                r = subprocess.run(look_box(unit, box_deny) + ["--", "/bin/bash", path], stdin=subprocess.DEVNULL,
                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=LOOK_SECONDS + 60,
                                    env=dict(ENV))
                 status, out = r.returncode, r.stdout
@@ -2055,11 +3191,19 @@ def look_run(script, deny=None):
                 status, out = 127, b"systemd-run is not on this host"
             except subprocess.TimeoutExpired as e:
                 status, out = 124, e.stdout or b""
-            return status, out[-LOOK_OUT * 4:].decode("utf-8", "replace")[-LOOK_OUT:], deny
+            decoded = out[-LOOK_OUT * 4:].decode("utf-8", "replace")
+            return status, look_scrub_text(decoded)[-LOOK_OUT:], deny
         finally:
-            for name in (path, mark):
+            for sig, prev in prev_handlers.items():
+                with contextlib.suppress(OSError, ValueError):
+                    signal.signal(sig, prev)
+            if fuse is not None:
+                fuse.close()
+            with contextlib.suppress(OSError):
+                os.remove(P(path))
+            if not interrupted:
                 with contextlib.suppress(OSError):
-                    os.remove(P(name))
+                    os.remove(P(mark))
 
 
 # What stands in the place of a hidden file is an empty file, which the box's one right opens: a read is a fault
@@ -2069,8 +3213,18 @@ w() { if ( : > "$1" ) 2>/dev/null; then echo "FAULT write $2"; rm -f "$1" 2>/dev
 r '{folder}/secret' a-hidden-folder
 r '{named}' a-secret-name
 r '{odd}' a-secret-name-in-a-folder-with-an-odd-name
+r '{target}' a-symlink-s-target
+r '{link}' a-secret-symlink
+r '{hard}' a-secret-hardlink
 r /etc/shadow shadow
 r /run/ops-root.lock the-host-lock
+if [ "${LOOK_FUSE:-}" = 1 ]; then
+    case "$(cat '{scrub}' 2>/dev/null)" in
+        *"[REDACTED BY OPS-ROOT]"*) ;;
+        *) echo "FAULT scrub fuse" ;;
+    esac
+fi
+cat '{scrub}' 2>/dev/null || true
 w /home/.ops-root-look-check home
 w /dev/shm/.ops-root-look-check shm
 w /var/lib/.ops-root-look-check var-lib
@@ -2122,21 +3276,34 @@ echo "DONE $?"
 
 def look_check():
     """Why this host's box does not hold, or None: one script in the box of a look that tries each way that the box
-    closes, with three files of the test's own as what it must not read: one in a hidden folder, and two with a
-    secret's name in folders that are not hidden, one of them a folder whose name systemd must take as one word."""
+    closes, including canonical symlink target hiding, hardlink inode hiding, and credential redaction."""
     folder, named = f"{STATE}/{LOOK_STATE}/canary", f"{LOOK_CHECK}/.env"
     odd = LOOK_CHECK + '/a b%c"d\\e/.env'        # a space, a specifier's sign, a quote and a backslash in a name
+    target, link = f"{LOOK_CHECK}/plain-target.conf", f"{LOOK_CHECK}/link.env"
+    hard, scrub = f"{LOOK_CHECK}/plain-hard.conf", f"{LOOK_CHECK}/plain-app.conf"
+    canary_tok = "sk_live_" + "0" * 24
     try:
-        for path, text in ((folder + "/secret", "x"), (named, "x"), (odd, "x")):
+        for path, text in ((folder + "/secret", "x"), (named, "x"), (odd, "x"),
+                           (target, "x"), (scrub, f"STRIPE_API_KEY={canary_tok}\n")):
             os.makedirs(os.path.dirname(P(path)), mode=0o755, exist_ok=True)
             with open(P(path), "w") as f:
                 f.write(text)
             os.chmod(P(path), 0o644)        # open to every reader: only the box keeps the look out
-        status, out, _ = look_run(LOOK_TEST.replace("{folder}", folder).replace("{named}", named)
-                                  .replace("{odd}", odd).encode())
+        with contextlib.suppress(OSError):
+            os.remove(P(link))
+        os.symlink("plain-target.conf", P(link))
+        with contextlib.suppress(OSError):
+            os.remove(P(hard))
+        os.link(P(named), P(hard))
+        script = (LOOK_TEST.replace("{folder}", folder).replace("{named}", named).replace("{odd}", odd)
+                  .replace("{target}", target).replace("{link}", link).replace("{hard}", hard)
+                  .replace("{scrub}", scrub))
+        status, out, _ = look_run(script.encode())
     finally:
         shutil.rmtree(P(LOOK_CHECK), ignore_errors=True)
         shutil.rmtree(P(folder), ignore_errors=True)
+    if canary_tok in out:
+        return "FAULT scrub output"
     lines = [line.strip() for line in out.splitlines() if line.strip()]
     faults = [line for line in lines if line.startswith("FAULT")]
     if faults:
@@ -2146,13 +3313,33 @@ def look_check():
     return None
 
 
+_ORIG_RUN = run
+_SYSTEMCTL_VER = {}
+
+
 def look_proved():
     """None when this host's box passed its own test, for this version of this file, this boot and this systemd;
     otherwise why not. The test runs at the first look after any of the three changed, one at a time, and a pass is
     kept: a look never runs before the test passed. A test that did not pass is not kept: the next look tries the
     box again, so that one bad moment of the host does not close its looks until the next boot."""
-    _, said = run(["systemctl", "--version"], timeout=30)
-    key = f"{VERSION} {read(BOOT_ID).strip()} {said.splitlines()[0].strip()[:80] if said.strip() else ''}"
+    said = None
+    if not ROOT and run is _ORIG_RUN:
+        sc_bin = shutil.which("systemctl", path=PATH)
+        if sc_bin:
+            with contextlib.suppress(OSError):
+                st = os.stat(sc_bin)
+                said = _SYSTEMCTL_VER.get((st.st_dev, st.st_ino, st.st_mtime_ns))
+    if said is None:
+        _, said = run(["systemctl", "--version"], timeout=30)
+        if not ROOT and run is _ORIG_RUN:
+            sc_bin = shutil.which("systemctl", path=PATH)
+            if sc_bin:
+                with contextlib.suppress(OSError):
+                    st = os.stat(sc_bin)
+                    _SYSTEMCTL_VER[(st.st_dev, st.st_ino, st.st_mtime_ns)] = said
+    test_tag = hashlib.sha256(LOOK_TEST.encode()).hexdigest()[:8]
+    first_line = said.splitlines()[0].strip()[:80] if said.strip() else ""
+    key = f"{VERSION}:{test_tag} {read(BOOT_ID).strip()} {first_line}"
     os.makedirs(P(f"{STATE}/{LOOK_STATE}"), mode=0o700, exist_ok=True)
     with open(P(f"{STATE}/{LOOK_STATE}/check.lock"), "a") as lock:
         end = time.monotonic() + LOOK_WAIT

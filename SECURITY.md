@@ -274,8 +274,9 @@ messages with `read_messages`.
 ## What an agent's read of a server shows, and what it does not
 
 The agent that holds a server at Fix through the door can read that server's files with `ops <server> look`: a bash
-script that the server runs in a box (`host/ops-root`, `look_box`). No person approves a look. The box is the
-boundary, so this section says what it stops and what it does not.
+script that the server runs in a box (`host/ops-root`, `look_box`), over a read-only `/dev/fuse` projection (`LookFuse`,
+falling back to unit `InaccessiblePaths` only where `/dev/fuse` is not available) and output scrubber. No person
+approves a look. The box is the boundary, so this section says what it stops and what it does not.
 
 **What the box stops, for a script of any content.**
 
@@ -296,48 +297,56 @@ boundary, so this section says what it stops and what it does not.
   folders or 250,000 entries right in it, a folder more than 48 levels down or with a path of more than 1,024
   characters, and a folder that the server could not read. A folder at least two levels down with more than 50
   names of secrets or of stores right in it is hidden whole too, and one with more than 12 such files of one
-  ending (a folder of migrations or of certificates). On a server with more than 600 paths to hide that are
-  there, the folders that hold the most of them are hidden whole, because a box starts more slowly with each
-  path; no folder that the box itself runs from is one of them. And the list ends at 1,000,000 entries read, at about
+  ending (a folder of migrations or of certificates). When `/dev/fuse` projects the server's trees, individual
+  hidden files inside those trees cost the unit no mount properties and do not collapse app trees at 600 paths; for
+  paths outside `/dev/fuse` (or without `/dev/fuse`) with more than 600 paths that are there, the folders that hold
+  the most of them are hidden whole, with no folder that the box itself runs from among them. And the list ends at
+  1,000,000 entries read, at about
   100,000 paths held or after 20 seconds: then each folder that it did not reach is hidden whole, which is the
   level of the server's folders that the list was at and all below it, and that can be an app's own folders. The
   look's answer names the first ten of the folders that it hid whole, and says how many more there are. No look
-  runs on a server whose top folder cannot be read or holds more than 250,000 entries, or whose paths to hide
-  that are there are more than 600 with no folders of its apps that can be hidden whole in their place.
-- **A hidden file,** while no program puts a new file in its place: a file that a systemd unit names as its
+  runs on a server whose top folder cannot be read or holds more than 250,000 entries, or whose non-projected paths
+  to hide that are there are more than 600 with no folders of its apps that can be hidden whole in their place.
+- **A hidden file, its canonical symlink target and its hard links:** a file that a systemd unit names as its
   settings or its credentials, a unit file written on the server that holds a value itself, a file with one of the
   usual names of a file with secrets (`.env`, a private key, a database's settings file of a common framework),
-  and the dot entries of each account's home. A hidden file is an empty file for the script. A form of the door
+  the dot entries of each account's home, the canonical target (`look_realpath`) of any symlink with such a secret
+  name, unit reference or home dot-entry, and any sibling hard link sharing `(st_dev, st_ino)` with a hidden secret
+  file or fixed key file (`/etc/shadow`, `/etc/mysql/debian.cnf`). A hidden file is an empty file for the script.
+  With `/dev/fuse` active, lookup and open check names, canonical targets and inodes on each call (`entry_valid=0`),
+  so an atomic rename during a look keeps the new file hidden too. A form of the door
   that puts a file in its place waits until no look runs. So does a form that runs the agent's own command or
   script, an account's tool or a package's tool, and no look starts while one of those runs, or while a program
   that one of them started still runs. The door's other forms run fixed commands of the system (a restart, a
   certificate's renewal, a log's rotation), which replace no file that a look hides by itself.
-- **Time, memory and processes** have limits: 120 seconds, 512 MiB, 64 processes.
+- **Credentials in readable settings and log files.** Read-time scrubbing in `LookFuse` and output scrubbing in
+  `look_run` redact PEM private key blocks, connection-string passwords, bearer headers, common API and session
+  tokens, and secret key-value assignments to `[REDACTED BY OPS-ROOT]`, while leaving shell, Python and JavaScript
+  code expressions untouched.
+- **Time, memory, processes and open files** have limits: 120 seconds, 512 MiB, 64 processes, 1,024 file descriptors.
 
 Each server proves its box itself before the first look, and again after a new version of the host program, a
-restart or a new systemd. One script in the box tries the main ways: a read of a file in a hidden folder and of two
-hidden files, a write in seven places and in four other forms, a socket of five kinds, four of the system calls
+restart or a new systemd. One script in the box tries the main ways: a read of a file in a hidden folder, of hidden
+files, of a secret symlink's plain-named target and of a secret file's plain-named hard link, read-time and output
+`[REDACTED BY OPS-ROOT]` scrubbing, a write in seven places and in four other forms, a socket of five kinds, four of
+the system calls
 that the box refuses, the kernel's debug folder, and another process. A server whose box fails the test runs no look. The script
 does not try each line above: `test_host_parts.LookBoxLive` tries the others (a unit's settings file, a home's dot
 entries, Docker's folder, other processes' environments, the limits) on a real Ubuntu 24.04 and 26.04.
 
 **What the box does not stop.**
 
-- **A secret in a file whose name is in no rule:** source code, a settings file with another name, a value in a
-  Compose file or a crontab, a log line, a copy in a backup or an archive, a hard link under another name. A link
-  is never searched by its own name: a link named `.env` to a file with another name leaves that file readable, and
-  so does a dot entry of a home that is a link. What the system's packages installed (`/usr` except `/usr/local`,
-  `/usr/src` and `/usr/share/nginx`; `/boot`; `/snap`), and `/lost+found`, are not searched for names. The names are a list, and a list
-  can miss a file. The agent that holds the server adds a path to the server's own list with
-  `ops <server> hide <path>`.
-- **A compiled copy of a hidden Python file in another place.** Beside a hidden `.py` file, a look hides its
-  folder's cache (`__pycache__`) and an old `.pyc` or `.pyo`. It does not find the cache beside a link to that
-  file, a cache folder that Python's own settings name (`PYTHONPYCACHEPREFIX`), or a copy that Python writes
-  during the look.
-- **A hidden file that another program writes during a look:** an app's own deploy, a package's own timer, a
-  command of a person on the server, and the door's rollback timer when a look still runs after the timer's wait
-  of about two minutes. A rename puts a new file in the place of the hidden one, and the look that runs can read
-  the new file until it ends.
+- **A secret whose file name and value shape match no rule:** a custom secret with no known token prefix or secret
+  assignment key in a file whose name is in no rule, or inside a binary archive. What the system's packages installed
+  (`/usr` except `/usr/local`, `/usr/src` and `/usr/share/nginx`; `/boot`; `/snap`), and `/lost+found`, are not
+  searched for names (though hard links to known secret inodes stay hidden). The agent that holds the server adds a
+  path to the server's own list with `ops <server> hide <path>`.
+- **A compiled copy of a hidden Python file in another place.** Beside a hidden `.py` file (or a hidden `.py`
+  symlink), a look hides its folder's cache (`__pycache__`) and an old `.pyc` or `.pyo`. It does not find a cache
+  folder that Python's own settings move elsewhere (`PYTHONPYCACHEPREFIX`), or a copy written there during the look.
+- **A hidden file that another program renames during a look without `/dev/fuse`:** where `/dev/fuse` is active,
+  `entry_valid=0` re-evaluates the new inode and keeps it hidden; only in an unprivileged container where `/dev/fuse`
+  cannot mount can an unlocked mid-look `rename` replace an `InaccessiblePaths` bind mount until that look ends.
 - **Data that is no key:** logs with customers' data, uploaded files, a mail queue.
 - **What a key is worth.** The agent's session has the network. A key that a look does read can be used from there:
   where an app's key is in a file that no rule hides, a look is worth that app's own rights.

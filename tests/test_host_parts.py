@@ -5,6 +5,7 @@ What needs a real Ubuntu host (the transient service, the second sshd, an upgrad
 runs on a temporary server of each distribution release: test 5, through host/check.sh."""
 import base64
 import contextlib
+import errno
 import fcntl
 import hashlib
 import http.server
@@ -16,6 +17,7 @@ import shlex
 import stat
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tarfile
@@ -2121,6 +2123,10 @@ class Look(HostCase):
             self.assertIn(f"{ROOT.STATE}/look/canary/secret", ran[0])
             self.assertIn(f"{ROOT.LOOK_CHECK}/.env", ran[0])
             self.assertIn(ROOT.LOOK_CHECK + '/a b%c"d\\e/.env', ran[0])
+            self.assertIn(f"{ROOT.LOOK_CHECK}/plain-target.conf", ran[0])
+            self.assertIn(f"{ROOT.LOOK_CHECK}/link.env", ran[0])
+            self.assertIn(f"{ROOT.LOOK_CHECK}/plain-hard.conf", ran[0])
+            self.assertIn(f"{ROOT.LOOK_CHECK}/plain-app.conf", ran[0])
             self.assertFalse(os.path.exists(self.tmp + ROOT.LOOK_CHECK))          # the test's own files are gone
             self.assertFalse(os.path.exists(self.tmp + ROOT.STATE + "/look/canary"))
             self.put("/etc/boot_id", "boot-2\n")              # a new boot: the box is tried again
@@ -2128,10 +2134,13 @@ class Look(HostCase):
             self.assertEqual(ROOT.look_proved(), "FAULT read a-secret-name; FAULT socket unix")
             self.assertEqual(ROOT.look_proved(), "FAULT read a-secret-name; FAULT socket unix")
             self.assertEqual(len(ran), 3)                       # a fault is not kept: each look tries the box again
+            said[0] = "STRIPE_API_KEY=sk_live_" + "0" * 24 + "\nDONE 0\n"
+            self.assertEqual(ROOT.look_proved(), "FAULT scrub output")
+            self.assertEqual(len(ran), 4)
             said[0] = "DONE 0\n"                                # and a box that holds now is a pass from then on
             self.assertIsNone(ROOT.look_proved())
             self.assertIsNone(ROOT.look_proved())
-            self.assertEqual(len(ran), 4)
+            self.assertEqual(len(ran), 5)
             for bad in ("", "FINE\n", "DONE 127\n"):          # a test that did not run to its end is no pass
                 self.put("/etc/boot_id", f"boot-{bad!r}\n")
                 said[0] = bad
@@ -2139,6 +2148,10 @@ class Look(HostCase):
             with patch.object(ROOT, "VERSION", ROOT.VERSION + 1):      # a new version of this file: tried again
                 said[0] = "DONE 0\n"
                 self.assertIsNone(ROOT.look_proved())
+            with patch.object(ROOT, "LOOK_TEST", ROOT.LOOK_TEST + "# changed\n"):
+                before_runs = len(ran)
+                self.assertIsNone(ROOT.look_proved())
+                self.assertEqual(len(ran), before_runs + 1)
 
     def test_the_box_of_a_look_names_each_way_that_it_closes(self):
         deny = {"paths": ["/etc/ssh", "/srv/app/.env"], "whole": [], "units": [], "docker": "/var/lib/docker",
@@ -2152,7 +2165,7 @@ class Look(HostCase):
                        "RestrictAddressFamilies=~AF_UNIX AF_INET AF_INET6 AF_NETLINK AF_PACKET", "PrivateIPC=yes",
                        "PrivateDevices=yes", "ProtectProc=invisible", "RestrictNamespaces=yes",
                        "SystemCallArchitectures=native", "SystemCallErrorNumber=EPERM", "MemoryMax=512M",
-                       "TasksMax=64", "RuntimeMaxSec=120", "TimeoutStopSec=5",
+                       "TasksMax=64", "LimitNOFILE=1024", "RuntimeMaxSec=120", "TimeoutStopSec=5",
                        "ReadOnlyPaths=/ /tmp /var/tmp", "TemporaryFileSystem=/run/ops-root-look/tmp:size=64M,mode=1777",
                        "TemporaryFileSystem=/var/lib/docker:ro",
                        "BindReadOnlyPaths=-/var/lib/docker/containers/a/a-json.log",
@@ -2500,6 +2513,394 @@ class Look(HostCase):
         with self.assertRaisesRegex(ROOT.Refused, "rule-only"):
             self.call("hide", "/srv/app/other")
 
+    def test_a_secret_symlink_or_dot_symlink_or_hardlink_hides_its_canonical_target_and_never_a_system_path(self):
+        """R07a: a secret-named symlink (`.env -> /srv/app/benign_name.conf`, including `cfg_hop/../dotdot_secret.txt`
+        where `cfg_hop` is a directory symlink), a home dot-symlink (`~/.aws_creds -> /opt/shared/creds`, even when
+        `len(dots) > LOOK_HOME`), a unit settings symlink, or a hardlink sharing `(st_dev, st_ino)` with `.env` or
+        `LOOK_KEYS` (`/etc/mysql/debian.cnf`) hides the canonical target, while symlinks to `/etc/passwd` never do."""
+        self.tree({
+            "/proc/self/mounts": "/dev/sda1 / ext4 rw 0 0\n",
+            "/etc/passwd": "deploy:x:1001:1001::/home/deploy:/bin/bash\n",
+            "/etc/mysql/debian.cnf": "MYSQL-DEBIAN-CNF-SECRET",
+            "/srv/app/benign_name.conf": "PLAIN-ENV-TARGET",
+            "/srv/real_cfg/chained.txt": "CHAINED-ENV-TARGET",
+            "/srv/real_cfg/sub/leaf.txt": "LEAF",
+            "/srv/real_cfg/dotdot_secret.txt": "DOTDOT-AFTER-DIR-SYMLINK-SECRET",
+            "/srv/shared_store/item.txt": "DIR-LINK-TARGET",
+            "/srv/outside/from_whole.txt": "EXTERNAL-FROM-WHOLE",
+            "/opt/shared/creds": "HOME-DOT-LINK-TARGET",
+            "/opt/shared/late_creds": "HOME-OVER-LIMIT-EXT-TARGET",
+            "/opt/shared/ssh_dir/id_custom": "HOME-DOT-DIR-TARGET",
+            "/srv/unit_cfg/plain_unit.conf": "UNIT-LINK-TARGET",
+            "/etc/systemd/system/linked-env.service": "[Service]\nEnvironmentFile=/etc/shop/env_link\nExecStart=/bin/true\n",
+            "/srv/hard/.env": "HARDLINK-SECRET",
+            "/srv/only_unsearched/.env": "UNSEARCHED-HARDLINK-SECRET",
+            "/var/cache/man/index.db": "MAN-INDEX",
+            "/srv/app/local_link_py_target.py": "PY-SECRET",
+            "/srv/app/__pycache__/local_settings.cpython-312.pyc": "PYC-BESIDE-LINK",
+            "/srv/app/readme.md": "VISIBLE-README",
+            "/usr/share/doc/x/example.pem": "PACKAGE-DOC",
+        }, links=(
+            ("/srv/app/.env", "/srv/app/benign_name.conf"),
+            ("/srv/app/cfg_hop", "/srv/real_cfg/sub"),
+            ("/srv/app/.env.staging", "cfg_hop/../chained.txt"),
+            ("/srv/app/.env.dotdot", "cfg_hop/../dotdot_secret.txt"),
+            ("/srv/app/secrets", "/srv/shared_store"),
+            ("/srv/certs/.env", "/srv/outside/from_whole.txt"),
+            ("/srv/app/local_settings.py", "/srv/app/local_link_py_target.py"),
+            ("/srv/app/.env.loop", "/srv/app/.env.loop"),
+            ("/home/deploy/.aws_creds", "/opt/shared/creds"),
+            ("/home/deploy/.zz_late_creds", "/opt/shared/late_creds"),
+            ("/home/deploy/.ssh", "/opt/shared/ssh_dir"),
+            ("/home/deploy/.evil_passwd", "/etc/passwd"),
+            ("/srv/app/.evil_etc", "/etc"),
+            ("/etc/shop/env_link", "/srv/unit_cfg/plain_unit.conf"),
+            ("/etc/ssl/certs/ca.pem", "/usr/share/doc/x/example.pem"),
+        ))
+        self.tree({f"/srv/certs/c{i}.pem": "k" for i in range(ROOT.LOOK_ALIKE + 2)})
+        # Hardlinks before/after `.env`, in another folder, to LOOK_KEYS (`/etc/mysql/debian.cnf`), and in LOOK_UNSEARCHED
+        os.link(self.tmp + "/srv/hard/.env", self.tmp + "/srv/hard/!before_benign.conf")
+        os.link(self.tmp + "/srv/hard/.env", self.tmp + "/srv/hard/z_after_benign.conf")
+        os.makedirs(self.tmp + "/srv/elsewhere", exist_ok=True)
+        os.link(self.tmp + "/srv/hard/.env", self.tmp + "/srv/elsewhere/plain_copy.txt")
+        os.link(self.tmp + "/etc/mysql/debian.cnf", self.tmp + "/srv/elsewhere/debian_copy.txt")
+        os.link(self.tmp + "/srv/only_unsearched/.env", self.tmp + "/var/cache/man/sneaky_copy.txt")
+
+        deny = ROOT.look_deny()
+        paths = set(deny["paths"])
+
+        def is_hidden(path):
+            return any(path == p or path.startswith(p + "/") for p in paths)
+
+        for target in ("/srv/app/benign_name.conf", "/srv/real_cfg/chained.txt", "/srv/real_cfg/dotdot_secret.txt",
+                       "/srv/shared_store", "/srv/outside/from_whole.txt", "/opt/shared/creds",
+                       "/opt/shared/late_creds", "/opt/shared/ssh_dir", "/srv/unit_cfg/plain_unit.conf",
+                       "/srv/hard/.env", "/srv/hard/!before_benign.conf", "/srv/hard/z_after_benign.conf",
+                       "/srv/elsewhere/plain_copy.txt", "/srv/elsewhere/debian_copy.txt",
+                       "/var/cache/man/sneaky_copy.txt", "/srv/app/local_link_py_target.py", "/srv/app/__pycache__"):
+            self.assertTrue(is_hidden(target), (target, sorted(paths)))
+        inodes = {tuple(x) for x in deny["inodes"]}
+        for sec_file in ("/srv/hard/.env", "/etc/mysql/debian.cnf", "/srv/only_unsearched/.env"):
+            st_sec = os.lstat(self.tmp + sec_file)
+            self.assertIn((st_sec.st_dev, st_sec.st_ino), inodes)
+        for kept_open in ("/etc/passwd", "/etc", "/srv/app/readme.md", "/usr/share/doc/x/example.pem",
+                          "/var/cache/man/index.db"):
+            self.assertFalse(is_hidden(kept_open), kept_open)
+
+        # Even when len(dots) > LOOK_HOME collapses `/home/deploy`, external dot-symlink targets stay hidden
+        self.tree({f"/home/deploy/.dot_{i:03d}": "d" for i in range(12)})
+        with patch.object(ROOT, "LOOK_HOME", 5):
+            over_home = set(ROOT.look_deny()["paths"])
+        self.assertIn("/home/deploy", over_home)
+        self.assertIn("/opt/shared/creds", over_home)
+        self.assertIn("/opt/shared/late_creds", over_home)
+
+    def test_read_time_projection_and_output_scrubber_redact_credentials_and_close_mid_look_renames(self):
+        """R07b: LookFuse (/dev/fuse protocol 7.31) and look_scrub_text redact credentials with [REDACTED BY OPS-ROOT],
+        preserve .sh/.py/.js code expressions, keep exact UTF-8 byte lengths across chunked FUSE_READs, scrub live
+        log appends, enforce canonical symlink/hardlink hiding on LOOKUP/OPEN, and block mid-look atomic renames."""
+        pem = (
+            "-----BEGIN " + "RSA PRIVATE KEY-----\n"
+            + ("MIIE" + "B" * 60 + "\n") * 3
+            + "Cg==\n"
+            + "-----END " + "RSA PRIVATE KEY-----"
+        )
+        pem_rfc1421 = (
+            "-----BEGIN " + "RSA PRIVATE KEY-----\n"
+            "Proc-Type: 4,ENCRYPTED\n"
+            "DEK-Info: AES-128-CBC,0123456789ABCDEF0123456789ABCDEF\n\n"
+            + ("MIIE" + "G" * 60 + "\n") * 2
+            + "Cg==\n"
+            + "-----END " + "RSA PRIVATE KEY-----"
+        )
+        docker_json_pem = (
+            '{"log":"-----BEGIN ' + "RSA PRIVATE KEY-----\\n"
+            + ("MIIE" + "F" * 60 + "\\n") * 2
+            + "Cg==\\n-----END " + 'RSA PRIVATE KEY-----\\n","stream":"stderr"}'
+        )
+        jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI0MiIsInJvbGUiOiJhZG1pbiJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+        stripe_sk = "sk_live_" + "a1B2c3D4e5F6g7H8i9J0k1L2"
+        stripe_rk = "rk_live_" + "z9Y8x7W6v5U4t3S2r1Q0p9O8"
+        gh_tok = "ghp_" + "M1n2O3p4Q5r6S7t8U9v0W1x2Y3z4A5b6"
+        gh_pat = "github_pat_" + "11ABCDEF0_0123456789abcdefghijklmnop"
+        aws_ak = "AKIA" + "IOSFODNN7EXAMPLE"
+        slack_tok = "xoxb-" + "111122223333-444455556666-abcdef0123456789abcdef"
+        utf8_pw = "p\u00e4ssw\u00f6rd_\u20ac_secret_value_99"
+        bcrypt_dbl = "$2b$12$KIX9aBcDeFgHiJkLmNoPqRsTuVwXyZ012345"
+        bcrypt_sgl = "$2b$12$SingleQuotedBcryptHashValue990123"
+        dollar_pw = "$uperSecret1_value_999999"
+        code_lines = (
+            "token=$(cat /run/tok)\n"
+            'token="$(cat /run/tok)"\n'
+            "token=${SECRET_TOKEN}\n"
+            'secret = os.environ["K"]\n'
+            'secret = os.environ.get("K")\n'
+            "const apiKey = process.env.API_KEY;\n"
+            "token = client.get_token(user)\n"
+            "def verify(token: CustomTok, secret: Optional[str] = None):\n"
+            '    if token == "expected":\n'
+        )
+        raw_conf = (
+            "PORT=8080\n"
+            "max_tokens: 4096\n"
+            "EnvironmentFile=/etc/iil/settings\n"
+            "LoadCredential=cron:/etc/cron.key2\n"
+            "DATABASE_URL=postgres://shopuser:s3cr3tp4ss@db.internal:5432/shop\n"
+            f"STRIPE_KEY={stripe_sk}\n"
+            f"RESTRICTED={stripe_rk}\n"
+            f"GH={gh_tok}\n"
+            f"GHPAT={gh_pat}\n"
+            f"AWS_ID={aws_ak}\n"
+            f"SLACK={slack_tok}\n"
+            f"AUTH_JWT={jwt}\n"
+            f"UTF8_PASSWORD={utf8_pw}\n"
+            f'PASSWORD_HASH="{bcrypt_dbl}"\n'
+            f"PASSWORD_HASH_SINGLE='{bcrypt_sgl}'\n"
+            f"SUPER_PASSWORD={dollar_pw}\n"
+            "Authorization: Bearer super_secret_bearer_99\n"
+            'APP_SECRET="my_inline_secret_value"\n'
+            '{"clientSecret": "json_secret_9876", "primary_key": "id"}\n'
+            '{"type": "service_account", "client_secret": "gcp_sa_secret_val_999999"}\n'
+            "2026-12-01 INFO login from 10.0.0.5 for admin password=log_admin_secret_pw_9999\n"
+            '    return Client(api_key="hardcoded_client_secret_99")\n'
+            f"{code_lines}"
+            f"{pem}\n"
+            f"{pem_rfc1421}\n"
+            f"{docker_json_pem}\n"
+            "AFTER_PEM=ok\n"
+        )
+        scrubbed = ROOT.look_scrub_text(raw_conf)
+        self.assertEqual(ROOT.look_scrub_text(scrubbed), scrubbed)
+        self.assertEqual(ROOT.LOOK_FUSE_DIR_MAX, ROOT.LOOK_ENTRIES)
+        self.assertIn("[REDACTED BY OPS-ROOT]", scrubbed)
+        for secret in ("s3cr3tp4ss", stripe_sk, stripe_rk, gh_tok, gh_pat, aws_ak, slack_tok, jwt[:24], utf8_pw,
+                       "p\u00e4ssw\u00f6rd", bcrypt_dbl, bcrypt_sgl, dollar_pw, "super_secret_bearer_99",
+                       "my_inline_secret_value", "json_secret_9876", "gcp_sa_secret_val_999999",
+                       "log_admin_secret_pw_9999", "hardcoded_client_secret_99",
+                       "MIIEBBBB", "MIIEGGGG", "MIIEFFFF", "Cg=="):
+            self.assertNotIn(secret, scrubbed)
+        for benign in ("PORT=8080", "max_tokens: 4096", "EnvironmentFile=/etc/iil/settings",
+                       "LoadCredential=cron:/etc/cron.key2",
+                       "DATABASE_URL=postgres://shopuser:[REDACTED BY OPS-ROOT]@db.internal:5432/shop",
+                       '"primary_key": "id"', '"type": "service_account"',
+                       "2026-12-01 INFO login from 10.0.0.5 for admin password=[REDACTED BY OPS-ROOT]",
+                       'return Client(api_key="[REDACTED BY OPS-ROOT]")',
+                       '"stream":"stderr"', "AFTER_PEM=ok", *code_lines.splitlines()):
+            self.assertIn(benign, scrubbed)
+
+        # Unclosed PEM blocks run in linear O(N) time with zero quadratic backtracking
+        unclosed_pem = ("-----BEGIN " + "PRIVATE KEY-----\n" + ("MIIE" + "D" * 60 + "\n") * 4 + "NEXT=1\n") * 250
+        t_pem = time.monotonic()
+        scrubbed_unclosed = ROOT.look_scrub_text(unclosed_pem)
+        self.assertLess(time.monotonic() - t_pem, 0.5)
+        self.assertNotIn("MIIEDDDD", scrubbed_unclosed)
+        self.assertIn("NEXT=1", scrubbed_unclosed)
+
+        # Output fallback scrubber in look_run when systemd-run prints custom config secrets
+        with patch.object(ROOT.subprocess, "run",
+                          lambda argv, **kw: subprocess.CompletedProcess(argv, 0, raw_conf.encode() if argv[0] == "systemd-run" else b"", b"")):
+            status, out, _ = ROOT.look_run(b"cat /srv/app/custom.conf\n",
+                                           deny={"paths": [], "whole": [], "units": [], "docker": None,
+                                                 "logs": [], "containers": []})
+        self.assertEqual(status, 0)
+        self.assertIn("[REDACTED BY OPS-ROOT]", out)
+        self.assertNotIn("s3cr3tp4ss", out)
+        self.assertNotIn(stripe_sk, out)
+
+        # LookFuse kernel wire protocol (7.31): LOOKUP, GETATTR, OPEN, READ, OPENDIR, READDIR, INTERRUPT & renames
+        self.tree({
+            "/proc/self/mounts": "/dev/sda1 / ext4 rw 0 0\n",
+            "/etc/passwd": "deploy:x:1001:1001::/home/deploy:/bin/bash\n",
+            "/srv/app/benign_name.conf": "SYMLINK-TARGET-SECRET",
+            "/srv/app/.env": "DIRECT-ENV-SECRET",
+            "/srv/app/custom_app.conf": raw_conf,
+            "/srv/app/plain.log": "PLAIN-LOG-OK\n",
+            "/srv/app/live.log": "INFO boot ok\n",
+            "/etc/iil/settings": "INITIAL-UNIT-SECRET",
+            "/etc/systemd/system/iil.service": "[Service]\nEnvironmentFile=/etc/iil/settings\nExecStart=/bin/true\n",
+            "/opt/shared/creds": "HOME-CREDS-SECRET",
+        }, links=(
+            ("/srv/app/.env.prod", "/srv/app/benign_name.conf"),
+            ("/home/deploy/.aws_creds", "/opt/shared/creds"),
+        ))
+        os.link(self.tmp + "/srv/app/.env", self.tmp + "/srv/app/hardlinked_cfg.txt")
+        deny = ROOT.look_deny()
+        fuse = ROOT.LookFuse(deny)
+        self.addCleanup(fuse.close)
+
+        def pkt(op, unique, nodeid, body=b""):
+            return ROOT.FUSE_IN_HDR.pack(ROOT.FUSE_IN_HDR.size + len(body), op, unique, nodeid, 65534, 65534, 77, 0) + body
+
+        rep_init = fuse.handle_packet(pkt(26, 1, 0, ROOT.FUSE_INIT_IN.pack(7, 38, 131072, 1)))
+        self.assertEqual(ROOT.FUSE_OUT_HDR.unpack_from(rep_init, 0)[1], 0)
+        # FUSE_INTERRUPT (opcode 36) returns None (no reply packet)
+        self.assertIsNone(fuse.handle_packet(pkt(36, 99, 1, struct.pack("<Q", 42))))
+
+        def walk_fuse(vpath):
+            nid = 1
+            size = 0
+            for part in [p for p in vpath.split("/") if p]:
+                rep = fuse.handle_packet(pkt(1, 2, nid, part.encode() + b"\0"))
+                _, err, _ = ROOT.FUSE_OUT_HDR.unpack_from(rep, 0)
+                if err < 0:
+                    return err, None
+                nid, _gen, entry_valid, attr_valid, _, _ = ROOT.FUSE_ENTRY_OUT.unpack_from(rep, 16)
+                self.assertEqual((entry_valid, attr_valid), (0, 0))
+                size = struct.unpack_from("<Q", rep, 16 + 40 + 8)[0]
+            return nid, size
+
+        def read_fuse_bytes(vpath, chunk_size=65536):
+            nid, attr_sz = walk_fuse(vpath)
+            self.assertGreater(nid, 0, vpath)
+            ro = fuse.handle_packet(pkt(14, 3, nid, ROOT.FUSE_OPEN_IN.pack(os.O_RDONLY, 0)))
+            self.assertEqual(ROOT.FUSE_OUT_HDR.unpack_from(ro, 0)[1], 0)
+            fh, open_flags, _ = ROOT.FUSE_OPEN_OUT.unpack_from(ro, 16)
+            self.assertEqual(open_flags, 1)         # FOPEN_DIRECT_IO on all non-binary handles
+            parts, off = [], 0
+            while True:
+                rr = fuse.handle_packet(pkt(15, 4, nid, ROOT.FUSE_READ_IN.pack(fh, off, chunk_size, 0)))
+                self.assertEqual(ROOT.FUSE_OUT_HDR.unpack_from(rr, 0)[1], 0)
+                piece = rr[16:]
+                if not piece:
+                    break
+                parts.append(piece)
+                off += len(piece)
+            fuse.handle_packet(pkt(18, 5, nid, struct.pack("<QQI", fh, 0, 0)))
+            return b"".join(parts), attr_sz
+
+        def read_fuse(vpath, chunk_size=65536):
+            raw_b, _ = read_fuse_bytes(vpath, chunk_size=chunk_size)
+            return raw_b.decode("utf-8", "replace")
+
+        # Nonexistent home dot-path and nonexistent LOOK_KEYS path return -ENOENT without growing hidden_set
+        before_hidden_len = len(fuse.hidden_set)
+        self.assertEqual(walk_fuse("/home/deploy/.nonexistent_probe")[0], -errno.ENOENT)
+        self.assertEqual(walk_fuse("/etc/kubernetes")[0], -errno.ENOENT)
+        self.assertEqual(len(fuse.hidden_set), before_hidden_len)
+
+        for hidden_p in ("/srv/app/.env", "/srv/app/.env.prod", "/srv/app/benign_name.conf",
+                         "/srv/app/hardlinked_cfg.txt", "/home/deploy/.aws_creds", "/opt/shared/creds",
+                         "/etc/iil/settings"):
+            self.assertEqual(read_fuse(hidden_p), "", hidden_p)
+
+        # Mid-look atomic os.replace swaps on both .env and unit EnvironmentFile stay hidden (entry_valid=0)
+        self.put("/srv/app/.env.new", "MID-LOOK-ENV-NEW")
+        self.assertEqual(read_fuse("/srv/app/.env.new"), "")
+        os.replace(self.tmp + "/srv/app/.env.new", self.tmp + "/srv/app/.env")
+        self.assertEqual(read_fuse("/srv/app/.env"), "")
+        self.put("/etc/iil/settings.new", "MID-LOOK-SETTINGS-NEW")
+        os.replace(self.tmp + "/etc/iil/settings.new", self.tmp + "/etc/iil/settings")
+        self.assertEqual(read_fuse("/etc/iil/settings"), "")
+
+        # Chunked FUSE_READ (size=24 across offset>0 boundaries) with multi-byte UTF-8 secrets, PEM & Stripe keys:
+        # exact UTF-8 byte length preserved AND [REDACTED BY OPS-ROOT] directly in raw FUSE output (no look_scrub_text)
+        expected_len = len(raw_conf.encode("utf-8"))
+        chunked_buf, attr_sz = read_fuse_bytes("/srv/app/custom_app.conf", chunk_size=24)
+        self.assertEqual(attr_sz, expected_len)
+        self.assertEqual(len(chunked_buf), expected_len)
+        self.assertIn(b"[REDACTED BY OPS-ROOT]", chunked_buf)
+        for sec_b in (stripe_sk.encode(), gh_tok.encode(), utf8_pw.encode("utf-8"), "p\u00e4ssw\u00f6rd".encode("utf-8"),
+                      b"MIIEBBBB", b"s3cr3tp4ss"):
+            self.assertNotIn(sec_b, chunked_buf)
+        for keep_b in (b"PORT=8080\n", b"AFTER_PEM=ok\n", b'secret = os.environ["K"]\n', b"token=$(cat /run/tok)\n"):
+            self.assertIn(keep_b, chunked_buf)
+        self.assertEqual(read_fuse("/srv/app/plain.log"), "PLAIN-LOG-OK\n")
+
+        # Windowed FUSE_READ (LOOK_SCRUB_MAX=64, size=24 across UTF-8/PEM/Stripe boundaries): exact byte length & direct marker
+        utf8_log = (
+            "h\u00e9llo_\u20ac_hdr=" + ("x" * 70) + "\n"
+            f"UTF8_SECRET={utf8_pw}\n"
+            f"STRIPE={stripe_sk}\n"
+            f"{pem}\n"
+            "tail_\u20ac=done\n"
+        )
+        self.put("/srv/app/huge.log", utf8_log)
+        utf8_log_len = len(utf8_log.encode("utf-8"))
+        with patch.object(ROOT, "LOOK_SCRUB_MAX", 64):
+            chunked_win, win_sz = read_fuse_bytes("/srv/app/huge.log", chunk_size=24)
+        self.assertEqual(win_sz, utf8_log_len)
+        self.assertEqual(len(chunked_win), utf8_log_len)
+        self.assertIn(b"[REDACTED BY OPS-ROOT]", chunked_win)
+        for sec_b in (stripe_sk.encode(), utf8_pw.encode("utf-8"), "p\u00e4ssw\u00f6rd".encode("utf-8"), b"MIIEBBBB"):
+            self.assertNotIn(sec_b, chunked_win)
+        self.assertIn("h\u00e9llo_\u20ac_hdr=".encode("utf-8"), chunked_win)
+        self.assertIn("tail_\u20ac=done\n".encode("utf-8"), chunked_win)
+
+        # Live log appends after clean FUSE_OPEN: neither cached snapshot nor live windowed fd ever leaks appended secrets
+        nid_live, init_sz = walk_fuse("/srv/app/live.log")
+        ro_live = fuse.handle_packet(pkt(14, 30, nid_live, ROOT.FUSE_OPEN_IN.pack(os.O_RDONLY, 0)))
+        fh_live = ROOT.FUSE_OPEN_OUT.unpack_from(ro_live, 16)[0]
+        with open(self.tmp + "/srv/app/live.log", "a") as f:
+            f.write(f"APPENDED_KEY={stripe_sk}\n")
+        tail_snap = fuse.handle_packet(pkt(15, 31, nid_live, ROOT.FUSE_READ_IN.pack(fh_live, init_sz, 4096, 0)))[16:]
+        self.assertNotIn(stripe_sk.encode(), tail_snap)
+        fuse.handle_packet(pkt(18, 32, nid_live, struct.pack("<QQI", fh_live, 0, 0)))
+        reopened_live, _ = read_fuse_bytes("/srv/app/live.log", chunk_size=24)
+        self.assertIn(b"[REDACTED BY OPS-ROOT]", reopened_live)
+        self.assertNotIn(stripe_sk.encode(), reopened_live)
+
+        # When buffer cache cap is full (LOOK_FUSE_CACHE_MAX=0), FUSE_OPEN falls back to ("fd", fd, True) and scrubs live appends
+        self.put("/srv/app/live_uncached.log", "INFO clean start\n")
+        with patch.object(ROOT, "LOOK_FUSE_CACHE_MAX", 0):
+            nid_lu, lu_sz = walk_fuse("/srv/app/live_uncached.log")
+            ro_lu = fuse.handle_packet(pkt(14, 33, nid_lu, ROOT.FUSE_OPEN_IN.pack(os.O_RDONLY, 0)))
+            fh_lu, lu_flags, _ = ROOT.FUSE_OPEN_OUT.unpack_from(ro_lu, 16)
+            self.assertEqual(lu_flags, 1)
+            with open(self.tmp + "/srv/app/live_uncached.log", "a") as f:
+                f.write(f"LIVE_STRIPE={stripe_sk}\n")
+            rr_lu = fuse.handle_packet(pkt(15, 34, nid_lu, ROOT.FUSE_READ_IN.pack(fh_lu, lu_sz, 4096, 0)))[16:]
+            self.assertIn(b"[REDACTED BY OPS-ROOT]", rr_lu)
+            self.assertNotIn(stripe_sk.encode(), rr_lu)
+            fuse.handle_packet(pkt(18, 35, nid_lu, struct.pack("<QQI", fh_lu, 0, 0)))
+
+        # Write / mutation opcodes fail closed with -EROFS, FORGET cleans node table, and handle cap returns -EMFILE
+        nid_log, _ = walk_fuse("/srv/app/plain.log")
+        rep_wr = fuse.handle_packet(pkt(14, 9, nid_log, ROOT.FUSE_OPEN_IN.pack(os.O_WRONLY, 0)))
+        self.assertEqual(ROOT.FUSE_OUT_HDR.unpack_from(rep_wr, 0)[1], -errno.EROFS)
+        with patch.object(ROOT, "LOOK_FUSE_HANDLES", 1):
+            ro_1 = fuse.handle_packet(pkt(14, 40, nid_log, ROOT.FUSE_OPEN_IN.pack(os.O_RDONLY, 0)))
+            fh_1 = ROOT.FUSE_OPEN_OUT.unpack_from(ro_1, 16)[0]
+            ro_2 = fuse.handle_packet(pkt(14, 41, nid_log, ROOT.FUSE_OPEN_IN.pack(os.O_RDONLY, 0)))
+            self.assertEqual(ROOT.FUSE_OUT_HDR.unpack_from(ro_2, 0)[1], -errno.EMFILE)
+            fuse.handle_packet(pkt(18, 42, nid_log, struct.pack("<QQI", fh_1, 0, 0)))
+        self.assertIsNone(fuse.handle_packet(pkt(2, 10, nid_log, struct.pack("<Q", 1))))
+
+        # Secret symlinks refuse READLINK (-EINVAL), benign symlinks return target, hidden dirs list only . and ..
+        os.symlink("plain.log", self.tmp + "/srv/app/benign_link")
+        nid_env_lnk, _ = walk_fuse("/srv/app/.env.prod")
+        self.assertEqual(ROOT.FUSE_OUT_HDR.unpack_from(fuse.handle_packet(pkt(5, 11, nid_env_lnk)), 0)[1], -errno.EINVAL)
+        nid_ok_lnk, _ = walk_fuse("/srv/app/benign_link")
+        self.assertEqual(fuse.handle_packet(pkt(5, 12, nid_ok_lnk))[16:], b"plain.log")
+        nid_creds_dir, _ = walk_fuse("/opt/shared")
+        os.makedirs(self.tmp + "/srv/app/secrets/sub", exist_ok=True)
+        self.put("/srv/app/secrets/sub/k", "SEC")
+        nid_sec_dir, _ = walk_fuse("/srv/app/secrets")
+        ro_dir = fuse.handle_packet(pkt(27, 13, nid_sec_dir, ROOT.FUSE_OPEN_IN.pack(os.O_RDONLY, 0)))
+        dir_fh = ROOT.FUSE_OPEN_OUT.unpack_from(ro_dir, 16)[0]
+        rd_dir = fuse.handle_packet(pkt(28, 14, nid_sec_dir, ROOT.FUSE_READ_IN.pack(dir_fh, 0, 4096, 0)))[16:]
+        self.assertEqual(len(rd_dir), 64)       # only "." (32B) and ".." (32B)
+        fuse.handle_packet(pkt(29, 15, nid_sec_dir, struct.pack("<QQI", dir_fh, 0, 0)))
+        self.assertGreater(nid_creds_dir, 0)
+
+        # With fuse_roots active, >LOOK_PATHS .env files inside /srv do not collapse /srv whole via look_fewer
+        self.tree({f"/srv/many_sites/s{i}/.env": "A" for i in range(40)})
+        with patch.object(ROOT, "LOOK_PATHS", 25):
+            collapsed_no_fuse = ROOT.look_deny()
+            kept_with_fuse = ROOT.look_deny(fuse_roots=("/srv", "/etc", "/home", "/opt", "/var"))
+        self.assertIn("/srv/many_sites", collapsed_no_fuse["whole"])
+        self.assertEqual(kept_with_fuse["whole"], [])
+        self.assertIn("/srv/many_sites/s39/.env", kept_with_fuse["paths"])
+
+        # look_box with active FUSE projection binds projected roots and skips redundant per-file InaccessiblePaths
+        fbox = ROOT.look_box("ops-root-look-9", dict(deny, fuse={"mount": "/run/ops-root-look/mnt-1/fs",
+                                                                 "roots": ["/srv", "/etc", "/home", "/opt"]}))
+        fprops = [fbox[i + 1] for i, w in enumerate(fbox) if w == "--property"]
+        self.assertIn("BindReadOnlyPaths=/run/ops-root-look/mnt-1/fs/srv:/srv", fprops)
+        self.assertIn("LimitNOFILE=1024", fprops)
+        self.assertNotIn("InaccessiblePaths=-/srv/app/.env", fprops)
+        self.assertIn("InaccessiblePaths=-/dev/shm", fprops)
+        self.assertIn("--setenv=LOOK_FUSE=1", fbox)
+
 
 @unittest.skipUnless(sys.platform == "linux" and os.geteuid() == 0 and shutil.which("systemd-run") and
                      os.environ.get("FLEET_LOOK_BOX_TEST") == "1",
@@ -2674,16 +3075,28 @@ echo end
         self.assertIn("end", outs[0])
         with open("/etc/iil/settings") as f:
             self.assertEqual(f.read(), "NEW-UNIT-FILE-SECRET")
-        # what SECURITY.md says is not stopped: another program, which takes no lock, puts a new file in the place of
-        # one that is hidden by itself, and the look that runs reads the new file
-        reader, outs = self.look_beside(loop)
+        # R07b: with LookFuse (/dev/fuse) active, an unlocked mid-look atomic os.replace no longer exposes the new
+        # secret inode; only where /dev/fuse is unavailable in an unprivileged container does InaccessiblePaths apply.
+        fuse_probe = ROOT.LookFuse.start(ROOT.look_deny())
+        has_fuse = fuse_probe is not None
+        if fuse_probe is not None:
+            fuse_probe.close()
+        reader, outs = self.look_beside(
+            "for i in $(seq 1 40); do cat /etc/iil/settings /srv/iil/app/.env.new /srv/iil/app/.env 2>/dev/null; "
+            "sleep 0.1; done; echo end\n")
         with open("/etc/iil/settings.new", "w") as f:
             f.write("RENAMED-SECRET")
         os.replace("/etc/iil/settings.new", "/etc/iil/settings")
+        with open("/srv/iil/app/.env.new", "w") as f:
+            f.write("RENAMED-ENV-SECRET")
+        os.replace("/srv/iil/app/.env.new", "/srv/iil/app/.env")
         reader.join(60)
+        with open("/srv/iil/app/.env", "w") as f:
+            f.write("ENV-SECRET")
         type(self).rename_opens = "RENAMED-SECRET" in outs[0]
-        self.assertTrue(self.rename_opens, "SECURITY.md says that a rename by another program opens a file that is "
-                                           "hidden by itself: on this system it did not, so its words are too wide")
+        if has_fuse:
+            self.assertNotIn("RENAMED-SECRET", outs[0])
+            self.assertNotIn("RENAMED-ENV-SECRET", outs[0])
 
     def test_8_a_container_that_starts_during_a_look_shows_nothing_of_its_settings(self):
         new = "/var/lib/docker/containers/" + "ef" * 32
@@ -2760,11 +3173,18 @@ echo end
         deny = ROOT.look_deny()
         self.assertLessEqual(there(deny), ROOT.LOOK_PATHS)
         self.assertIn("/srv/iil/many", deny["whole"])
+        fuse_probe = ROOT.LookFuse.start(ROOT.look_deny(fuse_roots=("/srv",)))
+        has_fuse = fuse_probe is not None
+        if fuse_probe is not None:
+            fuse_probe.close()
         started = time.monotonic()
         out = self.look(script + f"cat /srv/iil/many/d{ROOT.LOOK_PATHS + 399}/.env 2>&1\n")
         self.assertNotIn("MANY-SECRET", out)
         self.assertIn("bytes of all of them: 0\n", out)
-        self.assertNotIn("MANY-PAGE", out)
+        if has_fuse:
+            self.assertIn(f"MANY-PAGE-{last}", out)
+        else:
+            self.assertNotIn("MANY-PAGE", out)
         self.assertIn("APP-LOG-LINE", out)
         self.assertLess(time.monotonic() - started, 40)
 
@@ -2790,6 +3210,125 @@ echo end
         self.assertIn("APP-LOG-LINE", out)
         self.assertRegex(out, r"\(hidden whole, with all that is in them: too many files, folders or secret names.*"
                               r"/srv/iil/jobs/scratch")
+
+    def test_9c_symlinks_hardlinks_read_scrubbing_and_50k_cold_start_hold_in_the_real_box(self):
+        """R07 live acceptance checks: symlink targets (including `<dir_symlink>/..`), home dot-symlinks, hardlink
+        siblings (`.env` and `/etc/mysql/debian.cnf`), VFS read-time credential redaction (`base64 -w0` inside the box)
+        preserving `.sh`/`.py` code expressions, independent `/dev/fuse` kernel verification, and <250 ms 50k start."""
+        shutil.rmtree("/srv/iil/big", ignore_errors=True)
+        shutil.rmtree("/srv/iil/jobs", ignore_errors=True)
+        pem = "-----BEGIN " + "PRIVATE KEY-----\n" + ("MIIE" + "C" * 60 + "\n") * 3 + "-----END " + "PRIVATE KEY-----"
+        stripe_tok = "sk_live_" + "9876543210fedcba98765432"
+        gh_tok = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6"
+        os.makedirs("/opt/iil_shared/real/sub", exist_ok=True)
+        os.makedirs("/etc/mysql", exist_ok=True)
+        had_debian_cnf = os.path.exists("/etc/mysql/debian.cnf")
+        try:
+            if not had_debian_cnf:
+                with open("/etc/mysql/debian.cnf", "w") as f:
+                    f.write("DEBIAN-MYSQL-SECRET\n")
+                os.chmod("/etc/mysql/debian.cnf", 0o600)
+            with open("/srv/iil/app/plain_settings.txt", "w") as f:
+                f.write("SYMLINK-PLAIN-SECRET\n")
+            os.symlink("/srv/iil/app/plain_settings.txt", "/srv/iil/app/.env.linked")
+            with open("/opt/iil_shared/real/dotdot_target.txt", "w") as f:
+                f.write("SYMLINK-DOTDOT-SECRET\n")
+            os.symlink("/opt/iil_shared/real/sub", "/srv/iil/app/cfg_hop")
+            os.symlink("cfg_hop/../dotdot_target.txt", "/srv/iil/app/.env.dotdot")
+            with open("/opt/iil_shared/creds", "w") as f:
+                f.write("AWS-HOME-LINK-SECRET\n")
+            os.symlink("/opt/iil_shared/creds", "/home/iiluser/.aws_creds")
+            os.link("/srv/iil/app/.env", "/srv/iil/app/plain_hardlink.txt")
+            os.link("/etc/mysql/debian.cnf", "/srv/iil/app/debian_hardlink.txt")
+            with open("/srv/iil/app/custom_app.conf", "w") as f:
+                f.write(
+                    f"PORT=8080\n"
+                    f"token=$(cat /run/tok)\n"
+                    f'secret = os.environ["K"]\n'
+                    f"DATABASE_URL=postgres://user:s3cr3tp4ss@db.internal:5432/shop\n"
+                    f"STRIPE={stripe_tok}\nGITHUB_TOKEN={gh_tok}\n{pem}\n"
+                )
+            fuse_probe = ROOT.LookFuse.start(ROOT.look_deny(fuse_roots=("/srv", "/etc", "/home", "/opt", "/var")))
+            has_fuse = fuse_probe is not None
+            if fuse_probe is not None:
+                fuse_probe.close()
+            can_kernel_fuse = False
+            if os.path.exists("/dev/fuse"):
+                probe_dir = tempfile.mkdtemp(prefix="iil-fuse-probe-")
+                probe_fd = -1
+                try:
+                    probe_fd = os.open("/dev/fuse", os.O_RDWR)
+                    libc = ROOT.ctypes.CDLL(None, use_errno=True)
+                    libc.mount.argtypes = [ROOT.ctypes.c_char_p, ROOT.ctypes.c_char_p, ROOT.ctypes.c_char_p,
+                                           ROOT.ctypes.c_ulong, ROOT.ctypes.c_void_p]
+                    libc.mount.restype = ROOT.ctypes.c_int
+                    opts = f"fd={probe_fd},rootmode=40555,user_id=0,group_id=0".encode("ascii")
+                    if libc.mount(b"probe", os.fsencode(probe_dir), b"fuse.probe", 7, opts) == 0:
+                        can_kernel_fuse = True
+                        libc.umount2.argtypes = [ROOT.ctypes.c_char_p, ROOT.ctypes.c_int]
+                        libc.umount2.restype = ROOT.ctypes.c_int
+                        libc.umount2(os.fsencode(probe_dir), 10)
+                except OSError:
+                    pass
+                finally:
+                    if probe_fd >= 0:
+                        with contextlib.suppress(OSError):
+                            os.close(probe_fd)
+                    shutil.rmtree(probe_dir, ignore_errors=True)
+            if can_kernel_fuse:
+                self.assertTrue(has_fuse, "kernel /dev/fuse mount succeeded, so LookFuse must not fall back")
+
+            out = self.look(
+                "cat /srv/iil/app/plain_settings.txt /srv/iil/app/.env.linked "
+                "/opt/iil_shared/real/dotdot_target.txt /srv/iil/app/.env.dotdot "
+                "/opt/iil_shared/creds /home/iiluser/.aws_creds "
+                "/srv/iil/app/plain_hardlink.txt /srv/iil/app/debian_hardlink.txt 2>/dev/null\n"
+                "echo \"B64:$(base64 -w0 /srv/iil/app/custom_app.conf)\"\n"
+                "cat /srv/iil/app/custom_app.conf\n"
+            )
+            for secret in ("SYMLINK-PLAIN-SECRET", "SYMLINK-DOTDOT-SECRET", "AWS-HOME-LINK-SECRET", "ENV-SECRET",
+                           "DEBIAN-MYSQL-SECRET", "s3cr3tp4ss", stripe_tok, gh_tok, "MIIECCCC"):
+                self.assertNotIn(secret, out)
+            self.assertIn("[REDACTED BY OPS-ROOT]", out)
+            self.assertIn("PORT=8080", out)
+            self.assertIn("token=$(cat /run/tok)", out)
+            self.assertIn('secret = os.environ["K"]', out)
+            b64_lines = [ln[4:] for ln in out.splitlines() if ln.startswith("B64:")]
+            self.assertEqual(len(b64_lines), 1)
+            inside_text = base64.b64decode(b64_lines[0]).decode("utf-8", "replace")
+            if has_fuse:
+                self.assertIn("[REDACTED BY OPS-ROOT]", inside_text)
+                for secret in ("s3cr3tp4ss", stripe_tok, gh_tok, "MIIECCCC"):
+                    self.assertNotIn(secret, inside_text)
+                self.assertIn("PORT=8080", inside_text)
+                self.assertIn("token=$(cat /run/tok)", inside_text)
+                self.assertIn('secret = os.environ["K"]', inside_text)
+
+            for d in range(50):
+                dp = f"/srv/iil/certs50k/d{d}"
+                os.makedirs(dp, exist_ok=True)
+                for n in range(1000):
+                    os.close(os.open(f"{dp}/c{n}.pem", os.O_CREAT | os.O_WRONLY, 0o644))
+            times = []
+            for _ in range(2):
+                t0 = time.monotonic()
+                ans = self.look("echo READY-50K\n")
+                times.append(time.monotonic() - t0)
+                self.assertIn("READY-50K", ans)
+            best = min(times)
+            self.assertLess(best, 0.25 if has_fuse else 5.0, f"50k cert cold-start took {best * 1000:.1f} ms")
+        finally:
+            for p in ("/srv/iil/app/.env.linked", "/srv/iil/app/plain_settings.txt",
+                      "/srv/iil/app/cfg_hop", "/srv/iil/app/.env.dotdot",
+                      "/srv/iil/app/plain_hardlink.txt", "/srv/iil/app/debian_hardlink.txt",
+                      "/srv/iil/app/custom_app.conf", "/home/iiluser/.aws_creds"):
+                with contextlib.suppress(OSError):
+                    os.remove(p)
+            if not had_debian_cnf:
+                with contextlib.suppress(OSError):
+                    os.remove("/etc/mysql/debian.cnf")
+            shutil.rmtree("/opt/iil_shared", ignore_errors=True)
+            shutil.rmtree("/srv/iil/certs50k", ignore_errors=True)
 
 
 class Runners(HostCase):
