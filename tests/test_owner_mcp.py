@@ -655,12 +655,30 @@ class FromNothing(WithServer):
             self.assertEqual(owner_mcp.session_label(), f"codex/{thread}")
             os.environ["CLAUDE_CODE_SESSION_ID"] = "0d8aa41c-95ba"      # Claude Code's own variable comes first
             self.assertEqual(owner_mcp.session_label(), "claude-code/0d8aa41c-95ba")
+        # Grok Build and OpenCode at their pins, proven on 30 November 2026: Grok gives its session's id to a shell
+        # command and an MCP server alike, OpenCode to a shell command only. Each label names a runtime that the hub
+        # keeps (MESSAGE_RUNTIMES): a name that is not one of them reaches the apps as no AI at all.
         with patch.dict(os.environ), patch.dict(owner_mcp.CLIENT_SESSION, clear=True):
-            for name in ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"):
+            for name, _ in owner_mcp.SESSION_VARIABLES:
                 os.environ.pop(name, None)
+            os.environ["GROK_SESSION_ID"] = "01a22ce7-9cd0-7ab0-a640-6ce677b0cc5c"
+            self.assertEqual(owner_mcp.session_label(), "grok/01a22ce7-9cd0-7ab0-a640-6ce677b0cc5c")
+            os.environ.pop("GROK_SESSION_ID")
+            os.environ["OPENCODE_SESSION_ID"] = "ses_dd318986effe2FqqSJusaPtxQ2"
+            self.assertEqual(owner_mcp.session_label(), "opencode/ses_dd318986effe2FqqSJusaPtxQ2")
+        self.assertLessEqual({runtime for _, runtime in owner_mcp.SESSION_VARIABLES}
+                             | set(owner_mcp.SESSION_CLIENTS.values()), set(hub.MESSAGE_RUNTIMES))
+        with patch.dict(os.environ), patch.dict(owner_mcp.CLIENT_SESSION, clear=True):
+            for name, _ in owner_mcp.SESSION_VARIABLES:
+                os.environ.pop(name, None)
+            # Grok's MCP client is named for the server ("grok-shell-<name>"): no fixed name, and its variable names it
             owner_mcp.rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize",
-                           "params": {"clientInfo": {"name": "grok-cli", "version": "1.0.46"}}})
+                           "params": {"clientInfo": {"name": "grok-shell-founderizer", "version": "1.0.77"}}})
             self.assertIsNone(owner_mcp.session_label())
+            owner_mcp.rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                           "params": {"clientInfo": {"name": "opencode", "version": "2.2.5"}}})
+            self.assertRegex(owner_mcp.session_label() or "", r"^opencode/mcp-[0-9a-f]{32}$")
+            owner_mcp.CLIENT_SESSION.clear()
             owner_mcp.rpc({"jsonrpc": "2.0", "id": 2, "method": "initialize",
                            "params": {"clientInfo": {"name": "codex-mcp-client", "title": "Codex", "version": "0.171.0"}}})
             first = owner_mcp.session_label()
@@ -675,14 +693,16 @@ class FromNothing(WithServer):
                                         "params": {"clientInfo": {"name": name}}})
                 self.assertIn("result", answer)
             self.assertIsNone(owner_mcp.session_label())
-        # The program inside the app holds the same two lists (SessionLabel)
+        # The program inside the app holds the same two lists (SessionLabel), the variables in the same order
         swift = HERE / "app/Sources/FleetOwnerAPI/OwnerHub.swift"
         if swift.exists():
             text = swift.read_text()
-            self.assertIn("static let variables = [" + ", ".join(f'("{v}", "{r}")' for v, r in owner_mcp.SESSION_VARIABLES)
-                          + "]", text)
-            self.assertIn("static let clients = [" + ", ".join(f'"{c}": "{r}"' for c, r in owner_mcp.SESSION_CLIENTS.items())
-                          + "]", text)
+            variables = re.search(r"static let variables = \[(.*?)\]", text, re.S)
+            self.assertEqual(re.findall(r'\("(\w+)", "([\w-]+)"\)', variables.group(1) if variables else ""),
+                             list(owner_mcp.SESSION_VARIABLES))
+            clients = re.search(r"static let clients = \[(.*?)\]", text, re.S)
+            self.assertEqual(dict(re.findall(r'"([\w.-]+)": "([\w-]+)"', clients.group(1) if clients else "")),
+                             owner_mcp.SESSION_CLIENTS)
 
         # The answer carries a file, as a file that the owner drops on the item in the app does.
         source = pathlib.Path(tempfile.mkdtemp(prefix="fleet-answer-")) / "card.txt"
