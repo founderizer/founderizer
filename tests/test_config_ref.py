@@ -7,8 +7,10 @@ moved. `test_the_one_branch_shape_refused_the_write` keeps that behaviour under 
 side by side.
 """
 import ast
+import contextlib
 import http.server
 import inspect
+import io
 import json
 import os
 from pathlib import Path
@@ -247,15 +249,24 @@ class ConfigRef(OwnerAPI):
                 return 128, "", "fatal: the remote end hung up unexpectedly"
             return real_git(*args, **kwargs)
 
+        real_push = hub.kit_push
+
         def run(argv, *args, **kwargs):
             done = real_run(argv, *args, **kwargs)
             if how == "answer" and not cut and "push" in argv:
                 cut.append(argv)
                 return subprocess.CompletedProcess(argv, 128, "", "fatal: the remote end hung up unexpectedly")
             return done
+
+        def kit_push(argv):             # the push of commit_kit_file (in a process group of its own)
+            done = real_push(argv)
+            if how == "answer" and not cut:
+                cut.append(argv)
+                return 128, "", "fatal: the remote end hung up unexpectedly"
+            return done
         write = write or (lambda: self.settings(**change))
         with mock.patch.object(hub, "move_kit", move_kit), mock.patch.object(hub, "git_kit", git_kit), \
-                mock.patch.object(subprocess, "run", run):
+                mock.patch.object(subprocess, "run", run), mock.patch.object(hub, "kit_push", kit_push):
             if how == "stop":
                 with self.assertRaises(Stopped):
                     write()
@@ -346,7 +357,11 @@ class ConfigRef(OwnerAPI):
         self.settings(can=["shell", "web"])                         # sent again: a plain write
         self.assertEqual(git("rev-parse", "HEAD~1", cwd=self.kit), undo)
         self.assertEqual(hub.agents()["vps"]["can"], ["shell", "web"])
-        start = inspect.getsource(hub.main)         # the hub's start runs it, before the release asks every machine
+        start = inspect.getsource(hub.main)         # the hub's start runs it, before the release asks every machine,
+        self.assertLess(start.index("kit_leftovers_ended("), start.index("settle_kit_push()"))    # after a stop's push,
+        self.assertLess(start.index("kit_push_row_of(db_path)"), start.index("take_restore(db_path)"))  # also of
+        self.assertIn("kit_leftovers_ended(replaced_push if restored else None, bool(restored))", start)    # the
+        #                                                               records replaced, and the copy's own row
         self.assertLess(start.index("settle_kit_push()"), start.index("settle_releases(ask=not restored)"))
 
     def test_the_hub_start_raises_nothing_and_leaves_what_it_cannot_do_to_the_next_write(self):
@@ -380,6 +395,222 @@ class ConfigRef(OwnerAPI):
         self.assertEqual(hub.agents()["vps"]["can"], ["shell", "web"])
         answer = self.settings(title="Checks")                     # the next write is a plain one
         self.assertEqual(git("rev-parse", answer["revision"] + "~1", cwd=self.kit), pushed)
+
+    def test_the_hub_start_ends_a_push_that_a_stop_left_alive_before_it_reads_the_ref(self):
+        """The reader's SHOULD of config-ref round 13, with Door's rule, and the readers' points of round 14: the hub's
+        unit has KillMode=process, so a stop ends the hub's process alone, and a push of commit_kit_file (its git push,
+        receive-pack, a hook) could land after the next start read the ref. The push runs in a process group of its
+        own, whose leader's pid, start and the system's boot the hub keeps while it runs; the next start
+        (kit_leftovers_ended) ends that group (SIGTERM, then SIGKILL) before it reads the ref, only while that pid runs
+        with the same start and its command is git (from /proc, or from ps where no /proc is), and ends a group whose
+        leader ended while its members run. A pid of another program, another start, no way to read them, or a row of
+        another boot kills nothing, with one line in the log for a doubt. The bugs: a push that lands after the start
+        read the ref, a kill of another program's group, and a receive-pack that outlives its leader."""
+        origin = self.root / "origin.git"
+        work = self.root / "late-writer"
+        git("clone", "-q", "-b", hub.CONFIG_BRANCH, str(origin), str(work))
+        (work / "late.md").write_text("a push of the hub's own that a stop cut off\n")
+        git("add", "late.md", cwd=work)
+        git("commit", "-q", "-m", "late", cwd=work)
+        tip, hook = self.ref(hub.CONFIG_BRANCH), origin / "hooks" / "pre-receive"
+        gate, started = self.root / "gate", self.root / "hook-started"
+        os.mkfifo(gate)
+        hook.write_text(f"#!/bin/sh\ntouch {started}\nread line < {gate}\nexit 0\n")   # receive-pack waits
+        hook.chmod(0o755)
+        late = subprocess.Popen(["git", "push", "-q", str(origin), f"HEAD:{hub.CONFIG_BRANCH}"], cwd=work,
+                                start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: late.poll() is None and os.killpg(late.pid, signal.SIGKILL))
+        other = subprocess.Popen(["sleep", "30"], start_new_session=True)     # another program's group
+        self.addCleanup(other.kill)
+        waiting = subprocess.Popen(["git", "hash-object", "--stdin"], stdin=subprocess.PIPE,
+                                   start_new_session=True, stdout=subprocess.DEVNULL)     # a git of another start
+        self.addCleanup(waiting.kill)
+        deadline = time.monotonic() + 30
+        while not started.exists() and time.monotonic() < deadline:     # the push is in its hook
+            time.sleep(0.05)
+        self.assertTrue(started.exists())
+        nowhere = str(self.root / "nowhere")
+        mine = {"pgid": late.pid, "start": hub.kit_proc_start(late.pid), "boot": hub.kit_boot_id()}
+        cases = [({"pgid": other.pid, "start": hub.kit_proc_start(other.pid)}, other, None, True),
+                 ({"pgid": waiting.pid, "start": "1"}, waiting, None, True),
+                 (mine, late, nowhere, True)]                   # no /proc and no ps: no start, no command
+        if mine["boot"]:                                        # a system that says its boot (Linux)
+            cases.append((dict(mine, boot="another-boot"), late, None, False))
+        for row, proc, unread, doubt in cases:
+            with self.subTest(row=row, unread=unread):
+                hub.kv_set(hub.KIT_PUSH_GROUP, json.dumps(row))
+                with mock.patch.object(hub, "KIT_PROC", unread or hub.KIT_PROC), \
+                        mock.patch.object(hub, "KIT_PS", unread or hub.KIT_PS), \
+                        contextlib.redirect_stdout(io.StringIO()) as said:
+                    hub.kit_leftovers_ended()
+                self.assertIsNone(proc.poll())                      # left alone
+                self.assertEqual("leaves the push group" in said.getvalue(), doubt)
+                self.assertIsNone(hub.kv_get(hub.KIT_PUSH_GROUP))
+        sysctl = self.root / "sysctl"
+        sysctl.write_text("#!/bin/sh\n[ \"$2\" = kern.bootsessionuuid ] && echo 9F0C2E4A-1B3D-4E5F-8A7B-6C5D4E3F2A1B "
+                          "|| echo '{ sec = 1795900000, usec = 1 } Sun Nov 29 00:00:00 2026'\n")
+        sysctl.chmod(0o755)
+        with mock.patch.object(hub, "KIT_PROC", nowhere), mock.patch.object(hub, "KIT_SYSCTL", str(sysctl)):
+            self.assertEqual(hub.kit_boot_id(), "9F0C2E4A-1B3D-4E5F-8A7B-6C5D4E3F2A1B")     # a Mac's boot's own id
+            self.assertEqual(hub.kit_proc_command(waiting.pid), "git")    # where no /proc is (macOS): ps says them
+            hub.kv_set(hub.KIT_PUSH_GROUP, json.dumps({"pgid": waiting.pid, "start": hub.kit_proc_start(waiting.pid),
+                                                       "boot": hub.kit_boot_id()}))
+            hub.kit_leftovers_ended()
+        self.assertIsNotNone(waiting.wait(timeout=15))
+        stray = subprocess.Popen(["git", "hash-object", "--stdin"], stdin=subprocess.PIPE, start_new_session=True,
+                                 stdout=subprocess.DEVNULL)    # a push of records that this start's restore replaced
+        self.addCleanup(stray.kill)
+        replaced = self.root / "replaced.db"
+        with contextlib.closing(sqlite3.connect(str(replaced))) as db, db:
+            db.execute("CREATE TABLE kv(k TEXT PRIMARY KEY, v TEXT)")
+            db.execute("INSERT INTO kv VALUES(?,?)", (hub.KIT_PUSH_GROUP, json.dumps(
+                {"pgid": stray.pid, "start": hub.kit_proc_start(stray.pid), "boot": hub.kit_boot_id()})))
+        hub.kit_leftovers_ended(hub.kit_push_row_of(str(replaced)))
+        self.assertIsNotNone(stray.wait(timeout=15))
+        self.assertIsNone(hub.kit_push_row_of(str(self.root / "no-such.db")))
+        copied = subprocess.Popen(["git", "hash-object", "--stdin"], stdin=subprocess.PIPE, start_new_session=True,
+                                  stdout=subprocess.DEVNULL)     # the row that a copy brought: its source's push
+        self.addCleanup(copied.kill)
+        hub.kv_set(hub.KIT_PUSH_GROUP, json.dumps({"pgid": copied.pid, "start": hub.kit_proc_start(copied.pid),
+                                                   "boot": hub.kit_boot_id()}))
+        hub.kit_leftovers_ended(None, restored=True)            # a start that restored: the copy's row goes, no kill
+        self.assertIsNone(copied.poll())
+        self.assertIsNone(hub.kv_get(hub.KIT_PUSH_GROUP))
+        self.assertEqual(hub.kit_proc_command(late.pid), "git")
+        hub.kv_set(hub.KIT_PUSH_GROUP, json.dumps(mine))
+        hub.kit_leftovers_ended()                               # /proc where it is
+        self.assertIsNotNone(late.wait(timeout=15))
+        self.assertIsNone(hub.kv_get(hub.KIT_PUSH_GROUP))
+        with self.assertRaises(OSError):                        # no reader of the gate: its hook ended with it
+            os.close(os.open(gate, os.O_WRONLY | os.O_NONBLOCK))
+        self.assertEqual(self.ref(hub.CONFIG_BRANCH), tip)          # its group ended before it landed
+        hook.unlink()
+        left = subprocess.Popen(["sh", "-c", "sleep 60 & echo $!"], start_new_session=True, stdout=subprocess.PIPE,
+                                text=True)                      # a leader that ended, and a member that runs
+        member = int(left.stdout.readline())
+        left.wait(10)
+        self.addCleanup(lambda: hub.kit_pid_alive(member) and os.kill(member, signal.SIGKILL))
+        hub.kv_set(hub.KIT_PUSH_GROUP, json.dumps({"pgid": left.pid, "start": "1"}))       # no boot known: the
+        hub.kit_leftovers_ended()                                       # group may be another's after a boot
+        self.assertTrue(hub.kit_pid_alive(member))
+        hub.kv_set(hub.KIT_PUSH_GROUP, json.dumps({"pgid": left.pid, "start": "1", "boot": hub.kit_boot_id()}))
+        hub.kit_leftovers_ended()
+        deadline = time.monotonic() + 15
+        while hub.kit_pid_alive(member) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(hub.kit_pid_alive(member))
+        answer = self.settings(can=["shell", "web"])                # the next write lands, in a group of its own
+        self.assertEqual(self.ref(hub.CONFIG_BRANCH), answer["revision"])
+        self.assertIsNone(hub.kv_get(hub.KIT_PUSH_GROUP))
+
+    def test_a_push_group_gets_sigterm_first_and_sigkill_after(self):
+        """Door's rule for a push group's end (kit_group_end, at a fault and at the start alike): SIGTERM first, which
+        lets git leave its ref transaction and remove its lock file, then SIGKILL for a member that still runs after
+        KIT_TERM_GRACE seconds. The bugs: a SIGKILL alone, which leaves refs/heads/config.lock behind, and a SIGTERM
+        alone, which a member that ignores it outlives."""
+        said = self.root / "term"
+        for script, words in ((f"trap 'echo term > {said}; exit 0' TERM; echo up; while :; do sleep 0.1; done",
+                               "term"),
+                              ("trap '' TERM; echo up; while :; do sleep 0.1; done", None)):
+            with self.subTest(words=words):
+                group = subprocess.Popen(["sh", "-c", script], start_new_session=True, stdout=subprocess.PIPE,
+                                         text=True)
+                self.addCleanup(lambda g=group: hub.kit_group_alive(g.pid) and os.killpg(g.pid, signal.SIGKILL))
+                self.assertEqual(group.stdout.readline().strip(), "up")
+                with mock.patch.object(hub, "KIT_TERM_GRACE", 1):
+                    self.assertTrue(hub.kit_group_end(group.pid, leader=group))
+                self.assertFalse(hub.kit_group_alive(group.pid))
+                if words:
+                    self.assertEqual(said.read_text().strip(), words)
+
+    def test_a_push_whose_row_cannot_be_written_ends_with_its_group(self):
+        """The reader's SHOULD (a) of round 14: kit_push starts the push and writes its row inside one guard, so a
+        fault of the row's write (a full disk) ends the push's group before the fault goes on, and no push runs that
+        the next start cannot find; a group whose end kit_group_end could not confirm keeps its row (Door's NIT of
+        round 15) in a list beside the rows of the pushes after it, and each start ends them, so that no write waits
+        for one or is refused (the reader's SHOULD of round 18); a push of this process that runs now is never ended as
+        one of before (Door's NIT of round 17). The bugs: a push that runs on with no row while the clone it pushes
+        from goes, a row that a new push writes over, and writes that one group of before blocks."""
+        real, seen = hub.kv_set, []
+
+        def no_row(key, value):
+            if key == hub.KIT_PUSH_GROUP and value is not None:
+                raise sqlite3.OperationalError("database or disk is full")
+            return real(key, value)
+        with mock.patch.object(hub, "kv_set", no_row), \
+                mock.patch.object(hub, "kit_group_end", lambda pgid, leader=None: seen.append(pgid) or
+                                  os.killpg(pgid, signal.SIGKILL)), self.assertRaises(sqlite3.OperationalError):
+            hub.kit_push(["sleep", "30"])
+        self.assertEqual(len(seen), 1)
+        deadline = time.monotonic() + 10
+        while hub.kit_group_alive(seen[0]) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(hub.kit_group_alive(seen[0]))
+        self.assertIsNone(hub.kv_get(hub.KIT_PUSH_GROUP))
+        with mock.patch.object(hub, "CODE_PUSH_LIMIT", 0.5), \
+                mock.patch.object(hub, "kit_group_end", lambda pgid, leader=None: False), \
+                self.assertRaises(subprocess.TimeoutExpired):       # a group whose member still runs (Door's NIT)
+            hub.kit_push(["sleep", "30"])
+        kept = json.loads(hub.kv_get(hub.KIT_PUSH_GROUP))           # its row stays for the next start
+        self.assertEqual(len(kept), 1)
+        os.killpg(kept[0]["pgid"], signal.SIGKILL)
+        hub.kv_set(hub.KIT_PUSH_GROUP, None)
+        stuck = subprocess.Popen(["git", "hash-object", "--stdin"], stdin=subprocess.PIPE, start_new_session=True,
+                                 stdout=subprocess.DEVNULL)        # a push of before whose end is not confirmed
+        self.addCleanup(stuck.kill)
+        row = {"pgid": stuck.pid, "start": hub.kit_proc_start(stuck.pid), "boot": hub.kit_boot_id()}
+        hub.kv_set(hub.KIT_PUSH_GROUP, json.dumps(row))         # the one row of a hub of before round 19 too
+        self.assertEqual(hub.kit_push(["git", "--version"])[0], 0)     # no write waits for it, nor is refused
+        self.assertIsNone(stuck.poll())
+        self.assertEqual(json.loads(hub.kv_get(hub.KIT_PUSH_GROUP)), [row])    # its row beside, until the start
+        hub.KIT_PUSHES.add(stuck.pid)                                # a push of this process that runs now
+        try:
+            hub.kit_leftovers_ended()
+        finally:
+            hub.KIT_PUSHES.discard(stuck.pid)
+        self.assertIsNone(stuck.poll())                              # is never ended as one of before
+        self.assertEqual(json.loads(hub.kv_get(hub.KIT_PUSH_GROUP)), [row])
+        with mock.patch.object(hub, "kit_group_end", lambda pgid, leader=None: False):
+            hub.kit_leftovers_ended()                                # an end that is not confirmed: the row stays
+        self.assertEqual(json.loads(hub.kv_get(hub.KIT_PUSH_GROUP)), [row])
+        hub.kit_leftovers_ended()                                    # the next start ends it
+        self.assertIsNotNone(stuck.wait(timeout=15))
+        self.assertIsNone(hub.kv_get(hub.KIT_PUSH_GROUP))
+
+    def test_the_start_alone_removes_this_checkouts_old_clones(self):
+        """The reader's SHOULD (c) of round 14: the temporary clones of commit_kit_file go only at the hub's start
+        (kit_leftovers_ended), and only those of this checkout (kit_clone_prefix): a release run, which holds KIT
+        alone, runs beside a write under LOCK alone, and a test hub of the same user runs beside a live hub. The bugs:
+        a clone of a write that runs, removed under it."""
+        import tempfile as temp
+        mine, theirs = (Path(temp.mkdtemp(prefix=prefix)) for prefix in (hub.kit_clone_prefix(),
+                                                                          "fleet-profile-0123456789ab-"))
+        self.addCleanup(shutil.rmtree, str(theirs), True)
+        for folder in (mine, theirs):
+            os.utime(folder, (time.time() - 3600,) * 2)
+        hub.settle_kit_push()                       # a release run's settle: no clone goes
+        self.assertTrue(mine.exists() and theirs.exists())
+        hub.kit_leftovers_ended()
+        self.assertEqual((mine.exists(), theirs.exists()), (False, True))
+
+    def test_a_write_of_the_hub_takes_no_git_setting_of_its_user(self):
+        """Release's NIT of round 14: the temporary clone, its commit and its push run with code_git's environment (no
+        configuration of the machine or of its user, no variable of the hub's), and the commit pins its author and its
+        committer: git takes author.* over user.*. The bugs: a user's author.name on the fleet's commits, and a user's
+        hooksPath or push setting that fails or changes the hub's write."""
+        home, hooks = self.root / "home", self.root / "home" / "hooks"
+        hooks.mkdir(parents=True)
+        for name in ("pre-commit", "pre-push"):
+            (hooks / name).write_text("#!/bin/sh\nexit 1\n")
+            (hooks / name).chmod(0o755)
+        (home / ".gitconfig").write_text(f"[author]\n\tname = Not the hub\n[core]\n\thooksPath = {hooks}\n"
+                                         f"[push]\n\tfollowTags = true\n")
+        with mock.patch.dict(os.environ, {"HOME": str(home), "GIT_AUTHOR_NAME": "Not the hub either",
+                                          "GIT_COMMITTER_EMAIL": "someone@example.invalid"}):
+            commit = self.write_team(can=["shell", "web"])
+        self.assertEqual(self.ref(hub.CONFIG_BRANCH), commit)
+        said = git("log", "-1", "--format=%an <%ae> %cn <%ce>", commit, cwd=self.root / "origin.git")
+        self.assertEqual(said, "Fleet owner <owner@fleet.invalid> Fleet owner <owner@fleet.invalid>")
 
     def test_the_hub_start_forgets_a_push_that_never_landed_or_that_it_holds(self):
         commit = self.write_team(can=["shell", "web"])
@@ -454,11 +685,19 @@ class ConfigRef(OwnerAPI):
         holding, go = threading.Event(), threading.Event()
         real_run, real_git = subprocess.run, hub.git_kit
 
+        real_push = hub.kit_push
+
         def run(argv, *args, **kwargs):
             if step == "push" and "push" in argv and not holding.is_set():
                 holding.set()
                 go.wait(30)
             return real_run(argv, *args, **kwargs)
+
+        def kit_push(argv):             # the push of commit_kit_file (in a process group of its own)
+            if step == "push" and not holding.is_set():
+                holding.set()
+                go.wait(30)
+            return real_push(argv)
 
         def git_kit(*args, **kwargs):
             if step == "fetch" and args[:1] == ("fetch",) and not holding.is_set() and \
@@ -466,7 +705,8 @@ class ConfigRef(OwnerAPI):
                 holding.set()
                 go.wait(30)
             return real_git(*args, **kwargs)
-        for patch in (mock.patch.object(subprocess, "run", run), mock.patch.object(hub, "git_kit", git_kit)):
+        for patch in (mock.patch.object(subprocess, "run", run), mock.patch.object(hub, "git_kit", git_kit),
+                      mock.patch.object(hub, "kit_push", kit_push)):
             patch.start()
             self.addCleanup(patch.stop)
         self.addCleanup(go.set)

@@ -1723,6 +1723,11 @@ class RollbackReads(HubFixture):
 
 # server.py's own report (server_status), not a helper's
 SERVER_FEATURES = {"job_heartbeat", "server_names", "rename_key"}
+# The features that the hub reads ahead of the release whose helpers and server services report them, each kept safe
+# by a wait until then: step (c) of who reads the configuration ref (UI-API.md 1.401) waits for each live machine to
+# name config_keyed (hub.CODE_FEATURE), which a helper and a server service report only once every fetch path of theirs
+# carries a key (the branch config-head, lifecycle.config_keyed); while none reports it, step (c) does not begin.
+AHEAD_FEATURES = {"config_keyed"}
 
 
 def helper_reports(agent, *features, **data):
@@ -1739,14 +1744,15 @@ def helper_reports(agent, *features, **data):
 
 class FeatureFlags(unittest.TestCase):
     def test_every_helper_feature_the_hub_asks_for_is_one_a_helper_reports(self):
-        """A flag that the hub reads and lifecycle.FEATURES does not list is a behaviour that never runs."""
+        """A flag that the hub reads and lifecycle.FEATURES does not list is a behaviour that never runs, but for a
+        feature that the hub reads ahead of its reporters behind a wait (AHEAD_FEATURES)."""
         with open(os.path.join(KIT, "hub.py"), encoding="utf-8") as f:
             source = f.read()
         found = re.findall(r'(?:"([a-z_]+)"|\b([A-Z][A-Z_]+)) (?:not )?in (?:(?! in |\band\b|\bor\b)[^\n])*?'
                            r'(?:helper_features\(|\bfeatures\b)', source)
         names = {name for name, _ in found if name} | {getattr(hub, const) for _, const in found if const}
         self.assertGreater(len(names), 10, "the scan found too few: its pattern no longer matches the hub")
-        self.assertEqual(sorted(names - set(lifecycle.FEATURES) - SERVER_FEATURES), [])
+        self.assertEqual(sorted(names - set(lifecycle.FEATURES) - SERVER_FEATURES - AHEAD_FEATURES), [])
 
     def test_the_test_helper_refuses_a_flag_that_no_helper_reports(self):
         with self.assertRaises(AssertionError):

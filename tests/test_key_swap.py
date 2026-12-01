@@ -2849,14 +2849,14 @@ class Wish(Fact):
         said, error = self.raise_item()
         self.assertTrue(error)
         self.assertIn("is open already", said)
-        real_run, failed = subprocess.run, []
+        real_push, failed = hub.kit_push, []
 
-        def run(argv, *args, **kwargs):                                     # the first push fails: a short fault
-            if "push" in argv and not failed:
+        def push(argv):                 # the first push fails: a short fault (kit_push, commit_kit_file's push)
+            if not failed:
                 failed.append(argv)
-                return subprocess.CompletedProcess(argv, 128, "", "fatal: unable to access the repository")
-            return real_run(argv, *args, **kwargs)
-        with patch.object(subprocess, "run", run):
+                return 128, "", "fatal: unable to access the repository"
+            return real_push(argv)
+        with patch.object(hub, "kit_push", push):
             code, receipt = self.press(need["id"], choice=0)               # the owner presses Switch it on
             self.assertEqual(code, 200, receipt)
             self.assertEqual((len(failed), self.committed()["servers"]["box"].get("key_swap_wish")), (1, None))
@@ -2880,7 +2880,7 @@ class Wish(Fact):
                 self.assertEqual(self.committed()["servers"]["box"].get("key_swap_wish"), wish)   # words set none
         hub.kv_set(hub.KEY_SWAP_ANSWERED + "box", json.dumps({"wish": "on", "need": nid, "at": 1}))   # a kept press
         failed.clear()
-        with patch.object(subprocess, "run", run):                         # his newer word, another way, fails too
+        with patch.object(hub, "kit_push", push):                          # his newer word, another way, fails too
             self.assertEqual(self.wish("box", "rule")[0], 502)
         hub.key_swap_answered()
         self.assertEqual(self.committed()["servers"]["box"].get("key_swap_wish"), "off")   # the older press stays out

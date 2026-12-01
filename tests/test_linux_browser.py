@@ -5,11 +5,13 @@ holds them. The live checks of 17 November 2026 on a throwaway x86 Ubuntu 24.04 
 2.1.311 and Codex 0.169.0 through all of it; these tests keep what those checks found."""
 import ast
 import contextlib
+import fcntl
 import inspect
 import io
 import ipaddress
 import json
 import os
+import pwd
 import re
 import select
 import shlex
@@ -1460,6 +1462,25 @@ class ProofGate(unittest.TestCase):
         os.remove(proof)
         self.assertFalse(fleet.browser_proof_holds("fleet-ivy", ports=ports, proof=proof))
 
+    def test_a_step_starts_only_on_a_verdict_of_its_own_port(self):
+        """B5 piece 4: a step needs the line `<user> step holds <port>` of the proof as it is now, for its own port; the
+        verdict of the agent's DevTools port, a verdict of another port (the helper and the service read different
+        step lines), and a proof of a service from before step ports (no step line) start no step, and a step port
+        that does not hold keeps the agent's own browser from nothing."""
+        folder = tempfile.mkdtemp(prefix="fleet-proof-")
+        self.addCleanup(lambda: __import__("shutil").rmtree(folder, True))
+        ports, proof = os.path.join(folder, "ports"), os.path.join(folder, "state")
+        Path(ports).write_text("fleet-ivy 9300 5910\nfleet-ivy step 9512\n")
+        version = __import__("hashlib").sha256(Path(ports).read_bytes()).hexdigest()
+        for text, port, step, own in ((f"{version}\nfleet-ivy holds\nfleet-ivy step holds 9512\n", 9512, True, True),
+                                      (f"{version}\nfleet-ivy holds\nfleet-ivy step holds 9512\n", 9513, False, True),
+                                      (f"{version}\nfleet-ivy holds\n", 9512, False, True),
+                                      (f"{version}\nfleet-ivy holds\nfleet-ivy step unread 9512\n", 9512, False, True),
+                                      (f"{version}\nfleet-ivy open\nfleet-ivy step holds 9512\n", 9512, True, False)):
+            Path(proof).write_text(text)
+            self.assertIs(fleet.browser_step_proof_holds("fleet-ivy", port, ports=ports, proof=proof), step, text)
+            self.assertIs(fleet.browser_proof_holds("fleet-ivy", ports=ports, proof=proof), own, text)
+
 
 class TakeOver(unittest.TestCase):
     """Build plan 04, S6 (D7): the sharing of the agent's screen for the owner's take-over. One viewer on loopback with no
@@ -1833,7 +1854,7 @@ class BrowserStep(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
-    def start(self, h=None, reading="ready", fault=None, platform="linux", port=9512):
+    def start(self, h=None, reading="ready", fault=None, platform="linux", port=9512, proof=True):
         """One step_browser_start of T-1's attempt 2: (systemd's calls, what the tool check ran, each path that the
         start wrote, the result or the refusal)."""
         calls, call = step_systemd()
@@ -1868,6 +1889,8 @@ class BrowserStep(unittest.TestCase):
                 patch.object(fleet, "mcp_tool_list", tool_list), \
                 patch.object(fleet, "step_tools_fault", tools_fault), patch.object(fleet, "systemctl_user", call), \
                 patch.object(fleet, "step_port", lambda: port), \
+                patch.object(fleet, "browser_step_proof_holds",
+                             lambda user, at: proof and user == pwd.getpwuid(os.getuid()).pw_name and at == port), \
                 patch.object(fleet.sys, "platform", platform), \
                 patch.object(os, "mkdir", mark(os.mkdir)), patch.object(os, "open", mark(os.open, writing)), \
                 patch.object(os, "chmod", mark(os.chmod)), patch.object(os, "replace", mark(os.replace)), \
@@ -1930,7 +1953,7 @@ class BrowserStep(unittest.TestCase):
                     "--fileNavigations=false", "--categoryPerformance=false", "--allowedUrlPattern=http://*:*/*",
                     "--allowedUrlPattern=https://*:*/*", "--allowedUrlPattern=ws://*:*/*",
                     "--allowedUrlPattern=wss://*:*/*", "--no-source-maps", "--chromeArg=--disable-component-update",
-                    "--chromeArg=--disable-features=WebRtcHideLocalIpsWithMdns,PersistentHistograms",
+                    "--chromeArg=--disable-features=WebRtcHideLocalIpsWithMdns,PersistentHistograms,MediaRouter",
                     "--chromeArg=--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
                     f"--chromeArg=--disk-cache-size={fleet.STEP_CACHE}", *fleet.BROWSER_MCP_ARGS):
             self.assertIn(arg, args)
@@ -1952,15 +1975,18 @@ class BrowserStep(unittest.TestCase):
 
     def test_no_step_on_a_mac_without_its_own_user_its_parts_or_the_pinned_tools_and_a_failed_start_ends_whole(self):
         """Interface item 1 and Door's condition 5: a Mac, an agent with no OS user of its own, a server whose
-        browser parts are not ready, and an agent with no step port in root's ports file (the gate would send its
-        Chrome's requests to its own handler, whom the proxy refuses) make nothing; nothing falls back to the agent's
-        own Chrome. A server that gives another tool leaves no folder, no scope and no proxy."""
+        browser parts are not ready, an agent with no step port in root's ports file (the gate would send its
+        Chrome's requests to its own handler, whom the proxy refuses), and an agent whose verdict in the server
+        service's live proof is not `holds` (a table that is not loaded keeps neither its DevTools port nor its step
+        port for it: Door's MUST 2 on the step port's part 3) make nothing; nothing falls back to the agent's own
+        Chrome. A server that gives another tool leaves no folder, no scope and no proxy."""
         for kwargs, h in ((dict(platform="darwin"), None), ({}, helper(CLOSED, own_user=lambda: False)),
-                          (dict(reading="missing"), None), (dict(port=None), None)):
+                          (dict(reading="missing"), None), (dict(port=None), None), (dict(proof=False), None)):
             calls, _, _, result = self.start(h=h, **kwargs)
             self.assertIsInstance(result, fleet.Refused, kwargs)
             self.assertFalse(self.root.exists(), kwargs)
-        self.assertEqual(str(result), fleet.STEP_NO_PORT)
+            if kwargs in (dict(port=None), dict(proof=False)):
+                self.assertEqual(str(result), fleet.STEP_NO_PORT if "port" in kwargs else fleet.STEP_NO_PROOF)
         calls, _, _, result = self.start(fault="its tools are not the pinned ones: more ['evaluate_script']")
         self.assertIsInstance(result, fleet.Refused)
         self.assertIn("evaluate_script", str(result))
@@ -1982,6 +2008,37 @@ class BrowserStep(unittest.TestCase):
         self.assertIsInstance(tool, dict)
         self.assertEqual(sorted(os.listdir(self.root)), ["T-1-2"])
         self.assertIn(("stop", "fleet-step-T-1-1.scope"), calls)
+
+    def test_two_starts_at_once_never_both_find_no_other_step(self):
+        """A nit of Door's read: the look for another task's step and the new folder run under one lock of the
+        steps' folder, so two starts at once never both find no other step; a lock that another process of the agent
+        keeps refuses the start after STEP_LOCK_WAIT seconds, and the start makes nothing."""
+        locked = []
+
+        def held():                     # True where the steps' folder is locked now, by another descriptor
+            probe = os.open(self.root, os.O_RDONLY)
+            try:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return False
+            except OSError:
+                return True
+            finally:
+                os.close(probe)
+        real_look, real_make = fleet.step_folders, fleet.step_make
+        with patch.object(fleet, "step_folders", lambda: locked.append(("look", held())) or real_look()), \
+                patch.object(fleet, "step_make", lambda folder: locked.append(("make", held())) or real_make(folder)):
+            calls, _, _, tool = self.start()
+        self.assertIsInstance(tool, dict)
+        self.assertEqual(({what for what, _ in locked}, [held for _, held in locked if not held]), ({"look", "make"}, []))
+        keeper = os.open(self.root, os.O_RDONLY)
+        self.addCleanup(os.close, keeper)
+        fcntl.flock(keeper, fcntl.LOCK_EX)
+        __import__("shutil").rmtree(self.root / "T-1-2")
+        with patch.object(fleet, "STEP_LOCK_WAIT", 0.3):
+            calls, _, _, result = self.start()
+        self.assertEqual(str(result), "another start of a browser step of this agent has not ended yet, so this one "
+                                      "waits")
+        self.assertEqual(os.listdir(self.root), [])
 
     def test_a_step_ends_whole_once_and_again_with_nothing_left(self):
         """Interface item 3: the end stops the scope (the filter with its proxy, the server and its Chrome), and its
@@ -2348,6 +2405,36 @@ class StepProxyWall(unittest.TestCase):
             self.assertEqual(proxy.reach("new.example.test", 443), (None, "its address is this server's"))
             self.assertEqual(proxy.reach("old.example.test", 443), (None, "its address is this server's"))
 
+    def test_a_prefix_that_a_local_route_gives_this_server_whole_is_this_server_s(self):
+        """A nit of Door's read: a local route of a whole prefix (`ip route add local 1.2.3.0/24 dev lo`, IPv4 and
+        IPv6, and an IPv6 /128 of an address on no interface) makes the kernel answer every address of it itself, so
+        each one is this server's, as each address of its interfaces is; a route that only leads to a network (link,
+        gateway) makes none of its addresses this server's, and neither does a local route of the whole space of a
+        table that only a rule selects (TPROXY's `local 0.0.0.0/0 dev lo table 100`, and IPv6's ::/0, whose table
+        ipv6_route does not say), which would make every address this server's; a smaller prefix of such a table
+        counts."""
+        folder = Path(tempfile.mkdtemp(prefix="fleet-own-"))
+        self.addCleanup(lambda: __import__("shutil").rmtree(folder, True))
+        (folder / "if_inet6").write_text("2a0100000000000000000000000000aa 02 40 00 80     eth0\n")
+        (folder / "fib_trie").write_text(
+            "Main:\n  +-- 0.0.0.0/0 3 0 5\n     |-- 9.9.9.0\n        /24 link UNICAST\n"
+            "Local:\n  +-- 0.0.0.0/0 3 0 5\n     |-- 9.9.9.5\n        /32 host LOCAL\n"
+            "     |-- 1.2.3.0\n        /24 host LOCAL\n     |-- 127.0.0.0\n        /8 host LOCAL\n"
+            "Id 100:\n  +-- 0.0.0.0/0 2 0 2\n     |-- 0.0.0.0\n        /0 host LOCAL\n"
+            "     |-- 5.6.7.0\n        /24 host LOCAL\n")
+        zero, ends = "0" * 32, "00000000 00000001 00000000"
+        (folder / "ipv6_route").write_text(
+            f"26064700000000000000000000000000 40 {zero} 00 {zero} {ends} 80000001       lo\n"
+            f"2a010000000000000000000000000000 20 {zero} 00 {zero} {ends} 00000001     eth0\n"
+            f"2a0100000000000000000000000000aa 80 {zero} 00 {zero} {ends} 80200001       lo\n"
+            f"2a0100000000000000000000000000cc 80 {zero} 00 {zero} {ends} 80000001       lo\n"
+            f"{zero} 00 {zero} 00 {zero} {ends} 80000001       lo\n")
+        own = fleet.own_addresses(str(folder / "if_inet6"), str(folder / "fib_trie"), str(folder / "ipv6_route"))
+        for text in ("9.9.9.5", "1.2.3.77", "::ffff:1.2.3.77", "2606:4700::99", "2a01::aa", "2a01::cc", "5.6.7.8"):
+            self.assertEqual(fleet.step_address_refusal(text, own=own), "its address is this server's", text)
+        for text in ("9.9.9.77", "2a01::bb", "8.8.8.8"):
+            self.assertIsNone(fleet.step_address_refusal(text, own=own), text)
+
     def test_two_lookups_of_the_hub_at_one_time_lose_no_address(self):
         """Nit N1: one lookup of the hub's name at a time, so that two requests whose lookups give different answers
         keep both. The first lookup here waits up to half a second for the second one to start, which only a lock
@@ -2576,6 +2663,21 @@ for line in sys.stdin:
         with open(sys.argv[1] + ".answers", "a") as f:
             f.write(line)
 """
+# `fleet.py step-browser` as its helper runs it, with a ports file of the test's own in place of root's: its step line
+# is the file's one line `step`, and the port is the test's (StepLine reads it again at each change of the file); the
+# live proof holds for that port, and the lock of its step port is in the test's folder
+STEP_FILTER = r"""
+import sys
+sys.path.insert(0, sys.argv[1])
+import fleet
+ports, port = sys.argv[2], int(sys.argv[3])
+fleet.lifecycle.BROWSER_PARTS["ports"] = ports
+fleet.step_port = lambda path=None: port if open(path or ports).read() == "step\n" else None
+fleet.browser_step_proof_holds = lambda user, at: at == port
+fleet.STEP_RUN = ports.rsplit("/", 1)[0]
+sys.argv = ["fleet.py"] + sys.argv[4:]
+fleet.main()
+"""
 
 
 class StepFilterWall(unittest.TestCase):
@@ -2762,7 +2864,9 @@ class StepFilterWall(unittest.TestCase):
 
     def test_an_end_whose_streams_a_signal_left_locked_still_ends_the_scope(self):
         """A signal in the middle of a write leaves its stream locked: its close and its flush raise RuntimeError. The
-        end goes on: the scope's processes end, and so does the process."""
+        end goes on: the scope's processes end, and so does the process. So it does where a write of another thread
+        holds the session's lock and waits for ever (a full pipe): the end leaves the flush out, which would wait for
+        that lock."""
         class Locked:
             def write(self, data):
                 return len(data)
@@ -2777,6 +2881,77 @@ class StepFilterWall(unittest.TestCase):
         with patch.object(fleet, "step_scope_kill", killed.append):
             step.end(0)
         self.assertEqual((killed, exits), (["T-1-2"], [0]))
+
+        class Waits:
+            def flush(self):
+                with step.session_lock:     # as a write of the session's stream would
+                    pass
+        killed.clear()
+        exits.clear()
+        step = fleet.StepFilter("/run/user/4100/fleet-step/T-1-2", server, io.BytesIO(), Waits(), exit=exits.append)
+        step.session_lock.acquire()         # another thread's write, which waits for ever
+        ending = threading.Thread(target=step.end, args=(0,), daemon=True)
+        with patch.object(fleet, "step_scope_kill", killed.append):
+            ending.start()
+            ending.join(10)
+        self.assertFalse(ending.is_alive())
+        self.assertEqual((killed, exits), (["T-1-2"], [0]))
+
+    def test_a_step_line_that_leaves_root_s_ports_file_ends_the_step_and_its_proxy_takes_no_connection(self):
+        """Door's MUSTs 3 and 4 on the step port's part 3: an older writer's rewrite of root's ports file takes the
+        step lines away with the table rules that keep a step port for its agent, and so does a Mac that stops writing
+        them; from then on only the step's own check fences the port. StepLine holds while root's file gives the agent
+        this port, and a row of the agent's own (the proof tries and stops the steps of the rows' agents only), reads
+        the file again at each change of it, and once it does not hold, it never holds again; the proxy then takes no
+        connection, and the filter's watch ends the step, also where its own look fails."""
+        folder = Path(tempfile.mkdtemp(prefix="fleet-line-"))
+        self.addCleanup(lambda: __import__("shutil").rmtree(folder, True))
+        ports = folder / "ports"
+
+        def write(text):
+            (folder / "ports.new").write_text(text)
+            os.replace(folder / "ports.new", ports)
+        write("fleet-ivy 9300 5910\nfleet-ivy step 9512\n")
+        with patch.object(fleet.lifecycle.pwd, "getpwuid", lambda uid: types.SimpleNamespace(pw_name="fleet-ivy")), \
+                patch.object(fleet.lifecycle, "kept_ports", lambda conf=None, root="": set()):
+            line = fleet.StepLine(9512, str(ports))
+            self.assertTrue(line.still())
+            self.assertFalse(fleet.StepLine(9513, str(ports)).still())
+            write("fleet-ivy 9300 5910\n")                 # an older writer's rewrite: no step line
+            self.assertFalse(line.still())
+            write("fleet-ivy 9300 5910\nfleet-ivy step 9512\n")
+            self.assertFalse(line.still())                  # gone once is gone
+            write("fleet-kai 9301 5911\nfleet-ivy step 9512\n")
+            self.assertFalse(fleet.StepLine(9512, str(ports)).still())     # a step line with no row of the agent's
+        ended, looks = [], iter([True, True, False])
+        with contextlib.redirect_stderr(io.StringIO()) as log:
+            fleet.step_line_watch(types.SimpleNamespace(still=lambda: next(looks)),
+                                  types.SimpleNamespace(end=ended.append), every=0)
+        self.assertEqual(ended, [0])
+        self.assertIn("left root's ports file", log.getvalue())
+
+        def fails():
+            raise OSError("a look that fails")
+        with self.assertRaises(OSError), contextlib.redirect_stderr(io.StringIO()) as log:
+            fleet.step_line_watch(types.SimpleNamespace(still=fails), types.SimpleNamespace(end=ended.append), every=0)
+        self.assertEqual(ended, [0, 0])
+        self.assertIn("the watch of this step's line failed (OSError)", log.getvalue())
+        holds = [True]
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(8)
+        self.addCleanup(listener.close)
+        proxy = fleet.StepProxy("", uid=4100, resolve=lookup({"www.example.test": ["10.0.0.7"]}),
+                                connect=lambda f, a: None, peer=lambda conn: 4100, own=(), line=lambda: holds[0])
+        threading.Thread(target=proxy.serve, args=(listener,), daemon=True).start()
+        for holding, starts in ((True, b"HTTP/1.1 403 "), (False, b"")):
+            holds[0] = holding
+            with socket.create_connection(listener.getsockname(), timeout=10) as client:
+                answer = b""
+                with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                    client.sendall(b"CONNECT www.example.test:443 HTTP/1.1\r\n\r\n")
+                    answer = client.recv(64)
+            self.assertTrue(answer.startswith(starts) if starts else answer == b"", (holding, answer))
 
     def test_no_filter_starts_where_the_hub_s_name_has_no_address(self):
         """Interface item 5: with no address of the hub's name at the filter's start, the hub's number would pass the
@@ -2798,19 +2973,60 @@ class StepFilterWall(unittest.TestCase):
     def test_a_step_port_that_another_program_holds_gives_no_browser(self):
         """The part "the step port": the proxy listens only on the agent's own step port, never on another; where
         another program holds that port, the filter does not start, and neither do its server and its Chrome, which
-        would send the step's requests to that program (fail closed)."""
+        would send the step's requests to that program (fail closed); nor where root's ports file does not give the
+        agent that port (Door's MUST 3 on the step port's part 3: no step line, no proxy), nor where the live proof
+        has no verdict `holds` for that port now (MUST 2: the session starts its filter after the helper's check, and
+        again later), read while it holds the lock of its step port, which the proof's listener holds while it holds
+        that port for its try. That lock is the step's own, by the agent's uid: one that stays taken starts nothing and
+        binds nothing, and the lock that the agent's own browser start holds for long keeps no step waiting."""
         folder = Path(tempfile.mkdtemp(prefix="fleet-filter-"), "T-1-2")
         folder.mkdir()
         self.addCleanup(lambda: __import__("shutil").rmtree(folder.parent, True))
-        port, started = free_step_port(), []
+        port, started, proof, read = free_step_port(), [], [True], []
+        locks = folder.parent / str(os.getuid()) / "fleet-browser"
+        locks.mkdir(parents=True)
         squatter = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.addCleanup(squatter.close)
         squatter.bind(("127.0.0.1", port))
         squatter.listen(1)
-        with patch.object(fleet.subprocess, "Popen", lambda *a, **k: started.append(a)):
-            with self.assertRaises(SystemExit) as said:                     # a whole and right list of words
+
+        def held(name):                 # True where that lock is taken now, by another descriptor
+            with open(locks / name, "a") as probe:
+                try:
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return False
+                except OSError:
+                    return True
+
+        def holds(user, at):
+            read.append(held("step.lock"))
+            return proof[0] and user == pwd.getpwuid(os.getuid()).pw_name and at == port
+
+        def refused(words):
+            with self.assertRaises(SystemExit) as said:
                 fleet.cmd_step_browser([str(folder), "127.0.0.1", str(port), sys.executable])
-            self.assertIn(f"the step port {port} is taken", str(said.exception.code))
+            self.assertIn(words, str(said.exception.code))
+        with patch.object(fleet.subprocess, "Popen", lambda *a, **k: started.append(a)), \
+                patch.object(fleet, "STEP_RUN", str(folder.parent)), patch.object(fleet, "STEP_BIND_WAIT", 0.3), \
+                patch.object(fleet, "step_port", lambda path=None, port=port: port), \
+                patch.object(fleet, "browser_step_proof_holds", holds):
+            with open(locks / "port.lock", "a") as browser:
+                fcntl.flock(browser, fcntl.LOCK_EX)             # the agent's own browser starts meanwhile
+                refused(f"the step port {port} is taken")       # a whole and right list of words
+            self.assertEqual(read, [True])                      # the proof, read under the step's own lock
+            squatter.close()
+            with patch.object(fleet, "step_port", lambda path=None: None):
+                refused(f"does not give this agent the step port {port}")
+            proof[0] = False
+            refused(fleet.STEP_NO_PROOF)
+            proof[0] = True
+            with open(locks / "step.lock", "a") as keeper:
+                fcntl.flock(keeper, fcntl.LOCK_EX)              # the proof's listener holds the step port
+                refused("the lock of its step port stayed taken for 0.3 s")
+            free = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.addCleanup(free.close)
+            free.bind(("127.0.0.1", port))                      # nothing of the filter's holds the port
+            free.close()
             for port in ("9600", "0"):                                       # no step port, the kernel's choice
                 with self.assertRaises(SystemExit, msg=port) as said:
                     fleet.cmd_step_browser([str(folder), "127.0.0.1", port, sys.executable])
@@ -2822,15 +3038,17 @@ class StepFilterWall(unittest.TestCase):
         own proxy on the agent's step port that it was given, which refuses loopback (where the kernel's table of
         sockets is there to say who asks: on a Mac the proxy answers nobody), and with that proxy for its own requests;
         the filter answers the server's roots and sampling itself and passes the session's requests. It ends with its
-        server when the session's input ends, and when a signal comes."""
-        for ending in ("input", "signal"):
+        server when the session's input ends, when a signal comes, and when its step line leaves root's ports file
+        (Door's MUST 3 on the step port's part 3), and then nothing listens on the step port."""
+        for ending in ("input", "signal", "line"):
             folder = Path(tempfile.mkdtemp(prefix="fleet-filter-"), "T-1-2")
             (folder / "tmp").mkdir(parents=True)
             self.addCleanup(lambda folder=folder: __import__("shutil").rmtree(folder.parent, True))
-            said, fixed = folder / "server-args", free_step_port()
-            step = subprocess.Popen([sys.executable, "-E", "-s", os.path.join(fleet.KIT, "fleet.py"), "step-browser",
-                                     str(folder), "127.0.0.1", str(fixed), sys.executable, "-c", STEP_SERVER,
-                                     str(said)],
+            said, fixed, ports = folder / "server-args", free_step_port(), folder.parent / "ports"
+            ports.write_text("step\n")
+            step = subprocess.Popen([sys.executable, "-E", "-s", "-c", STEP_FILTER, fleet.KIT, str(ports), str(fixed),
+                                     "step-browser", str(folder), "127.0.0.1", str(fixed), sys.executable, "-c",
+                                     STEP_SERVER, str(said)],
                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE)
             self.addCleanup(lambda step=step: (step.kill(), step.wait()))
             for _ in range(400):
@@ -2863,9 +3081,14 @@ class StepFilterWall(unittest.TestCase):
             self.assertEqual(answers[0]["result"]["roots"][0]["uri"], (folder / "tmp").as_uri())
             if ending == "input":
                 step.stdin.close()
-            else:
+            elif ending == "signal":
                 step.send_signal(signal.SIGTERM)
+            else:                               # an older writer's rewrite of the file, with no step line
+                (folder.parent / "ports.new").write_text("fleet-ivy 9300 5910\n")
+                os.replace(folder.parent / "ports.new", ports)
             self.assertEqual(step.wait(20), 0, ending)
+            with self.assertRaises(ConnectionRefusedError, msg=ending):
+                socket.create_connection(("127.0.0.1", port), timeout=10).close()
             for _ in range(100):
                 with contextlib.suppress(ProcessLookupError):
                     os.kill(server["pid"], 0)

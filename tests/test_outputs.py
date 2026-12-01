@@ -495,14 +495,16 @@ class Delivery(Outputs):
         write(self.checkout, {f"outputs/{self.ref}/report.md": "# Report\n"})
         before, real, failed = self.origin("rev-parse", hub.CONFIG_BRANCH), subprocess.run, []
 
-        def run(argv, *args, **kwargs):
-            done = real(argv, *args, **kwargs)
-            if "push" in argv and not failed:
+        real_push = hub.kit_push
+
+        def kit_push(argv):             # the push of commit_kit_file (in a process group of its own)
+            done = real_push(argv)
+            if not failed:
                 failed.append(argv)
-                return subprocess.CompletedProcess(argv, 128, "", "fatal: the remote end hung up unexpectedly")
+                return 128, "", "fatal: the remote end hung up unexpectedly"
             return done
         self.helper()
-        with patch.object(subprocess, "run", run):
+        with patch.object(hub, "kit_push", kit_push):
             text, error = self.deliver()
         self.assertTrue(error, text)
         self.assertIn(f"{self.ref} is not delivered yet", text)
@@ -519,10 +521,8 @@ class Delivery(Outputs):
     def test_a_fault_of_git_that_lasts_refuses_a_delivery_once_in_its_attempt(self):
         """Refused at every call, a git that stays broken would hold the task open for ever."""
         write(self.checkout, {f"outputs/{self.ref}/report.md": "# Report\n"})
-        real = subprocess.run
-        broken = lambda argv, *a, **k: subprocess.CompletedProcess(argv, 128, "", "fatal: no space left on device") \
-            if "push" in argv else real(argv, *a, **k)
-        with patch.object(subprocess, "run", broken):
+        broken = lambda argv: (128, "", "fatal: no space left on device")      # the push of commit_kit_file
+        with patch.object(hub, "kit_push", broken):
             self.helper()
             self.assertTrue(self.deliver()[1])
             hub.q("DELETE FROM events WHERE kind='outputs'")

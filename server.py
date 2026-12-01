@@ -93,7 +93,8 @@ USER_NAME = re.compile(r"fleet-[a-z][a-z0-9-]{1,25}")       # a user a job names
 AGENT_HELPER = "/usr/local/sbin/fleet-agent-user"
 AGENT_PATH = os.pathsep.join(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"])
 # The live proof's listener (Service.prove_port), as an agent and by the system's own Python, never one of the agent's
-# PATH: it takes the agent's lock (lifecycle.BROWSER_LOCK, which the start of its browser takes too) for five seconds
+# PATH: it takes the agent's lock of the port that it tries (lifecycle.BROWSER_LOCK for the DevTools port, which the
+# start of its browser takes too; lifecycle.STEP_LOCK for the step port, which the step's bind takes) for five seconds
 # at most, then 127.0.0.1:<port> (SO_REUSEADDR: a connection that ended a moment ago holds no port), says `ready`
 # (`taken` where something holds the port, `locked` where the lock stays taken), takes each connection, and ends when
 # its standard input closes, or after 15 seconds.
@@ -645,7 +646,53 @@ class Service:
         return out.strip() if code == 0 and re.fullmatch(r"[0-9a-f]{40}", out.strip()) else None
 
     # ---- the reading
+    # The words of the outgoing gate's root file that this service passes on to the hub in its features: the gate's
+    # rules step writes them from the table text that the kernel has (vault.EGRESS_FEATURES, egress_features)
+    GATE_FEATURES = "/run/founderizer-egress-features"
+    GATE_WORDS = ("step_guard",)    # the loaded table drops another user's packet from a step port: a writer of step
+                                    # lines writes one only then
+
+    def with_gate(self, features):
+        """The features of the service's reading, with the outgoing gate's words (gate_features) after them."""
+        return list(features) + self.gate_features()
+
+    def gate_features(self, path=None, owner=0, rules=None):
+        """The words of GATE_WORDS that root's file of the gate's loaded table names, in GATE_WORDS' order: only from a
+        regular file of root's that no other user can change, opened with no link followed and no wait, and read up to 4
+        KiB. The gate's rules step writes that file at each load of its table, an empty one for a table with no guard (a
+        no), and removes it with the table and before a load whose words differ from the file's (or whose file it cannot
+        read), so a load or a write that failed leaves no file. A file that is there and is not such a file, or cannot
+        be read, gives none: a no. A file that is not there gives one word of this code's own, never one read from a
+        file: `gate_unsure` while root's rules file is there (any entry at its path: the gate is on, and its table not
+        loaded yet, as after a boot before the rules step's first load), and `gate_off` when it is not there either
+        (`--egress off` removes it: no gate, so no direct pass to guard). Never an error. owner, rules: a test's own
+        user and rules file."""
+        import stat
+        try:
+            fd = os.open(path or self.GATE_FEATURES, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        except FileNotFoundError:
+            try:
+                os.lstat(rules or self.egress_rules)
+            except FileNotFoundError:
+                return ["gate_off"]
+            except OSError:
+                pass
+            return ["gate_unsure"]
+        except OSError:
+            return []
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != owner or info.st_mode & 0o022:
+                return []
+            words = os.read(fd, 4096).decode("ascii", "replace").split()
+        except OSError:
+            return []
+        finally:
+            os.close(fd)
+        return [word for word in self.GATE_WORDS if word in words]
+
     def reading(self):
+        """The service's reading; its features carry the outgoing gate's words (with_gate)."""
         life = self.life
         try:
             browser = self.browser_now()
@@ -668,7 +715,8 @@ class Service:
                 "runtimes": self.runtimes(), "load": lifecycle.machine_load(self.platform),
                 "access": dict(life.access(), user=pwd.getpwuid(os.getuid()).pw_name, uid=os.getuid()),
                 "agents": self.agent_users(), "browser": browser, "room": lifecycle.room_reading(self.platform),
-                "features": [JOB_HEARTBEAT, NAMES_FEATURE, KEY_FEATURE, INSTALL_KEY, MODEL_ACCOUNTS, STEP_PORT_LINES]}
+                "features": self.with_gate([JOB_HEARTBEAT, NAMES_FEATURE, KEY_FEATURE, INSTALL_KEY, MODEL_ACCOUNTS,
+                                            STEP_PORT_LINES])}
 
     # ---- the live proof of the agents' browser ports (build plan 04, D11)
 
@@ -715,34 +763,69 @@ class Service:
         can write, from which an agent's helper starts its browser only with a verdict `holds` of its own for the
         current version. The reading says how many agents got each verdict, and `proof_kept` whether that file holds
         them. One proof at a time: the heartbeat of a job and the report after it can read at once. `prove` false:
-        every verdict is `unread` (browser_now)."""
+        every verdict is `unread` (browser_now).
+
+        An agent with a step port (`step_ports`, the step lines of the ports file, B5 piece 4) gets it proved too, by
+        the same try (the MUST 1 of the area "Door and security" on the step port's part 3): the table's step rule
+        resets each user but root and the agent, as its DevTools rule does. Its verdict is a line of its own,
+        `<user> step <verdict> <port>`, from which the helper starts a step only with `holds` for its own port
+        (lifecycle.browser_step_proof_holds), so that a squat on the step port keeps no agent's own browser from its
+        start. A port that connects, either one, is a missing table: the verdicts go into `keep` first (where they
+        cannot be written, the file of before goes), so that no helper starts a step or a browser on the verdicts of
+        before while the stops run, and then each agent's browser
+        steps stop too (lifecycle.STEP_SCOPES: each filter, its proxy, its server and its Chrome; MUST 2). The counts
+        take an agent with a step port as `holds` only where both hold, and as `open` where either connects."""
         rows = browser.get("ports") or []
         if not rows:
             return browser
+        steps = lifecycle.browser_step_rows(browser.get("step_ports")) or {}
         with self.proof_lock:
-            proof = {row["user"]: self.prove_port(row["user"], row["devtools"]) if prove else "unread" for row in rows}
-            if "open" in proof.values():
+            proof = {row["user"]: self.prove_port(row["user"], row["devtools"], lock=lifecycle.BROWSER_LOCK)
+                     if prove else "unread" for row in rows}
+            stepped = {row["user"]: (steps[row["user"]], self.prove_port(row["user"], steps[row["user"]],
+                                                                         lock=lifecycle.STEP_LOCK)
+                                     if prove else "unread") for row in rows if row["user"] in steps}
+            kept = self.keep_proof(browser["files"]["ports"], proof, keep, stepped)
+            both = {user: self.both(word, stepped[user][1] if user in stepped else None)
+                    for user, word in proof.items()}
+            if not kept and "open" in both.values():
+                # verdicts that could not be written (a full disk) leave no `holds` of before in force: no file is no
+                # verdict for any helper
+                with contextlib.suppress(OSError):
+                    os.unlink(keep)
+            if "open" in both.values():
                 for row in rows:
                     if self.users(row["user"]):
                         self.run(self.as_agent(row["user"], ["systemctl", "--user", "stop",
                                                              *lifecycle.BROWSER_UNITS]), timeout=30)
-            kept = self.keep_proof(browser["files"]["ports"], proof, keep)
-        state = "table_missing" if "open" in proof.values() and browser["state"] == "ready" else browser["state"]
+                        # a command of its own: a unit of the line above that is not loaded fails that command alone
+                        self.run(self.as_agent(row["user"], ["systemctl", "--user", "stop", lifecycle.STEP_SCOPES]),
+                                 timeout=30)
+        state = "table_missing" if "open" in both.values() and browser["state"] == "ready" else browser["state"]
         # the reading has how many agents got each verdict, so that it keeps its size with many agents; each agent's
         # own verdict is in the file, for its helper
-        counts = {word: list(proof.values()).count(word) for word in ("holds", "open", "unread")}
+        counts = {word: list(both.values()).count(word) for word in ("holds", "open", "unread")}
         return dict(browser, proof=counts, proof_kept=kept, state=state)
 
-    def prove_port(self, user, port):
-        """One agent's DevTools port, tried as this service's user (lifecycle.browser_connect, browser_verdict). A
-        reset says nothing where nobody listens there, because the kernel resets that too: so a listener of the
-        agent's own takes the port first (PROOF_LISTENER), or its browser holds it already, and a reset counts only
-        while the kernel lists a socket of the agent's own that listens there. `unread` where the agent has no user
-        here, or its listener could not take its lock or did not start."""
+    @staticmethod
+    def both(devtools, step=None):
+        """One agent's verdict for the stops and the counts: `open` where either of its ports connects, `holds` where
+        each holds, else `unread`."""
+        said = [devtools] + ([step] if step else [])
+        return "open" if "open" in said else "holds" if set(said) == {"holds"} else "unread"
+
+    def prove_port(self, user, port, lock=lifecycle.BROWSER_LOCK):
+        """One agent's DevTools port or step port, tried as this service's user (lifecycle.browser_connect,
+        browser_verdict). A reset says nothing where nobody listens there, because the kernel resets that too: so a
+        listener of the agent's own takes the port first (PROOF_LISTENER), or its browser or its step holds it already,
+        and a reset counts only while the kernel lists a socket of the agent's own that listens there. `unread` where
+        the agent has no user here, or its listener could not take its lock or did not start. `lock`: the lock of
+        that port in the agent's runtime folder, which its own start takes too (lifecycle.BROWSER_LOCK for the
+        DevTools port, lifecycle.STEP_LOCK for the step port)."""
         found = self.users(user)
         if not found:
             return "unread"
-        lock = os.path.join(self.run_folder, str(found[0]), lifecycle.BROWSER_LOCK)
+        lock = os.path.join(self.run_folder, str(found[0]), lock)
         try:
             listener = self.popen(self.as_agent(user, [PROOF_PYTHON, "-I", "-c", PROOF_LISTENER, lock, str(port)]),
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
@@ -763,8 +846,10 @@ class Service:
                 listener.stdout.close()
 
     @staticmethod
-    def keep_proof(version, proof, path):
-        """`<version>` and a line `<user> <verdict>` for each agent in `path`, written whole beside itself. False where
+    def keep_proof(version, proof, path, steps=None):
+        """`<version>`, a line `<user> <verdict>` for each agent, and a line `<user> step <verdict> <port>` for each
+        agent with a step port (`steps`: {user: (port, verdict)}) in `path`, written whole beside itself. A helper of
+        before reads its own whole line `<user> holds` only, so the step lines change nothing for it. False where
         that could not be done: no folder (the owner's Mac makes it with the parts), or a folder of another mode."""
         folder = os.path.dirname(path)
         if not version or not os.path.isdir(folder):
@@ -774,7 +859,8 @@ class Service:
             fd, part = tempfile.mkstemp(dir=folder, prefix=".state-")
             with os.fdopen(fd, "w", encoding="ascii") as f:
                 fd = None
-                f.write(version + "\n" + "".join(f"{user} {word}\n" for user, word in proof.items()))
+                f.write(version + "\n" + "".join(f"{user} {word}\n" for user, word in proof.items()) +
+                        "".join(f"{user} step {word} {port}\n" for user, (port, word) in (steps or {}).items()))
             os.chmod(part, 0o644)
             os.replace(part, path)
             part = None

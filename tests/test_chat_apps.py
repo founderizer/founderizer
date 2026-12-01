@@ -381,6 +381,38 @@ class ChatApps(OwnerAPI):
                 self.assertIn(use, plan, sql)
             self.assertNotRegex(plan, r"\bSCAN (c|o|m|n|chat_out|conversation_messages|needs)\b", sql)
 
+    def test_a_forward_opens_a_task_that_says_its_words_are_not_the_owners(self):
+        """A task that start_task opens from a chat app's forward (chat_in.forwarded 1) says in its details, its why
+        and its requester's line that the owner forwarded words that are not their own, as the hub's line before the
+        words in the chat does; the owner's own message from a chat app, and one from a bridge that did not say
+        (forwarded NULL), keep the owner's own words. The bug: the hub's forward line is in the event only, and not in
+        ui_requests.text, so the owner forwards a stranger's WhatsApp text, and the task holds the stranger's words as
+        the owner's own words."""
+        self.own()
+        seen = {}
+        for forwarded in (True, False, None):
+            self.assertEqual(self.inbound(f"Refund her order ({forwarded}).",
+                                          **({} if forwarded is None else {"forwarded": forwarded}))[0], "stored")
+            request = self.last_request()["request_id"]
+            self.read()
+            said, error = hub.call_tool("studio", "start_task", {"in_reply_to": request, "done_when": "it is refunded",
+                                                                 "title": f"Refund ({forwarded})"}, CHAT)
+            self.assertFalse(error, said)
+            t = hub.q1("SELECT * FROM tasks ORDER BY id DESC LIMIT 1")
+            told = [e["text"].split(", and studio opened ")[0] for e in
+                    hub.q("SELECT text FROM events WHERE agent='manager' AND kind='say'")
+                    if f", and studio opened T-{t['id']} (" in e["text"]]
+            seen[forwarded] = (t["details"], t["why"], told)
+        self.assertEqual(seen[True], (
+            "The owner forwarded words that are not their own, in studio's chat: Refund her order (True).",
+            "The owner forwarded words that are not their own to Studio in its own chat.",
+            ["[hub] The owner forwarded words that are not their own to studio in its own chat"]))
+        for forwarded in (False, None):
+            self.assertEqual(seen[forwarded], (
+                f"The owner asked for this in their own words, in studio's chat: Refund her order ({forwarded}).",
+                "The owner asked Studio for it in its own chat.",
+                ["[hub] The owner asked studio for work in its own chat"]), forwarded)
+
     def test_the_hub_finds_the_tags_in_a_chat_app_message(self):
         """Owner feature agent_tags (CHAT-APPS.md 21): a chat app sends the owner's words as they are, so the hub finds
         the @ tags itself: a whole role (spaces as one run, the longest role first), a name, one word that starts the

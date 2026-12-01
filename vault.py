@@ -5850,16 +5850,43 @@ EGRESS_RULES = EGRESS_DIR + "/rules.nft"
 EGRESS_LOADED = "/run/founderizer-egress-table"     # root's, mode 644: the version of the table in the kernel now
 EGRESS_LOCK = "/run/founderizer-egress-rules.lock"  # one rules step at a time: boot, the path units, nftables
 EGRESS_BROWSER = "/etc/fleet-browser/ports"     # the agents' browser parts (build plan 04, whose contract is devops's
-# scripts/fleet-browser/README.md): `<user> <DevTools port> <screen port>` on each line. Root's table of those parts
-# lets a DevTools port reach only its own agent's user, by the socket's UID, so that agent's own connection to it
-# goes direct and never through the gate, whose own user that table refuses (a review of 17 November 2026)
-EGRESS_DEVTOOLS = range(9300, 9400)             # the contract's DevTools ports
+# scripts/fleet-browser/README.md): `<user> <DevTools port> <screen port>` on each line, and `<user> step <port>` for
+# an agent's browser step. Root's table of those parts lets a DevTools port reach only its own agent's user, by the
+# socket's UID, so that agent's own connection to it goes direct and never through the gate, whose own user that table
+# refuses (a review of 17 November 2026); a step's proxy refuses the gate's user too (B5's proof, 29 November 2026)
+EGRESS_PORT_RANGES = ((5910, 5999), (9300, 9399), (9500, 9599))   # ports.BROWSER_PORT_RANGES (a test holds them
+# equal: the safe copy runs alone): the agents' browsers' screen, DevTools and step ports, which the rows and the step
+# lines of the browsers' ports file take (egress_browser_ports, egress_step_ports)
+EGRESS_SCREEN, EGRESS_DEVTOOLS = (range(first, last + 1) for first, last in EGRESS_PORT_RANGES[:2])
+EGRESS_STEP = re.compile(r"95[0-9]{2}")         # lifecycle.STEP_PORT: the contract's step ports, 9500 to 9599, of
+# `<user> step <port>`: the proxy of an agent's browser step (B5), which runs as that agent's user on the loopback
+# address
+EGRESS_BROWSER_AGENT = re.compile(r"fleet-[a-z][a-z0-9-]{1,25}")    # lifecycle.BROWSER_AGENT: a user of the contract
+EGRESS_KEPT = (8765, 9418, 8767)                # ports.ports_of with no ports.json: the hub's, git's and connect's
+EGRESS_KEPT_CONF = "/etc/founderizer-ports/ports.json"     # ports.CONF: root's, with the hub's own port (hub_port)
+EGRESS_KEPT_NAME = re.compile(r"[a-z_][a-z0-9_-]{0,31}")   # ports.NAME: a user of ports.json
+EGRESS_OWNER = 0                                # the owner of root's files that the step reads (a test's own user)
+EGRESS_FEATURES = "/run/founderizer-egress-features"    # root's, mode 644: the words of the table that the kernel has
+# Each packet from a port that an agent reaches direct on the loopback interface (the set guarded: the exact ports of
+# the sets step, browser and screen, never a port that ports.py keeps here) whose socket is not that port's agent's is
+# dropped, for every user (egress_table): another user's listener there would get that agent's direct connection. The
+# words `step_guard` in EGRESS_FEATURES say that the loaded table has both rules, so a writer of step lines knows it
+# server by server, with no new version of the table
+EGRESS_STEP_GUARD = ('oifname "lo" tcp sport @guarded meta skuid . tcp sport != @step meta skuid . tcp sport != '
+                     '@browser meta skuid . tcp sport != @screen drop')
+# ... and each SYN-ACK from such a port whose socket the kernel cannot name (a SYN cookie's, which a listener with a
+# backlog of 0 sends at once) unless it is that port's agent's: no listener of another user opens a connection there,
+# so it gets none of an agent's bytes (chain port_synack)
+EGRESS_STEP_SYNACK = 'oifname "lo" tcp sport @guarded tcp flags & (syn | ack) == syn | ack jump port_synack'
+EGRESS_GUARD_WORD = "step_guard"
+EGRESS_RESERVED = "/proc/sys/net/ipv4/ip_local_reserved_ports"  # the step ports are never a connection's own port
 EGRESS_SUBUID = "/etc/subuid"                   # the sub-uids of each user, which newuidmap maps into a namespace
 EGRESS_USER = "founderizer-egress"          # not a fleet-* name: the service user can make and change those
 EGRESS_SERVICE = "fleet-egress"
 EGRESS_RULES_SERVICE = "fleet-egress-rules"
 EGRESS_SUBUID_PATH = "fleet-egress-subuid"       # the path unit of /etc/subuid
 EGRESS_BROWSER_PATH = "fleet-egress-browser"     # the path unit of the browsers' ports
+EGRESS_KEPT_PATH = "fleet-egress-ports"          # the path unit of ports.py's ports.json (the step's kept ports)
 EGRESS_UNITS = "/etc/systemd/system"
 EGRESS_RUN = "/run/founderizer-egress"      # the gate's RuntimeDirectory: its control socket
 EGRESS_CONTROL = EGRESS_RUN + "/control.sock"
@@ -5998,9 +6025,11 @@ def egress_table(conf=None):
     whole probe server, as its neighbour entries ran out).
 
     - agent_nat: a packet of an agent user that goes to the hub's address and port, to the swap proxy on 127.0.0.1,
-      or to its own browser's DevTools port on the loopback address (the set browser, of each agent user and its port:
+      to its own browser's DevTools port on the loopback address (the set browser, of each agent user and its port:
       the browsers' own table lets that port reach only its own agent's user, so the connection must keep that user's
-      UID, and another agent's connection to it goes through the gate, which records it) goes on as it is; each DNS
+      UID, and another agent's connection to it goes through the gate, which records it), or to its own browser
+      step's proxy on 127.0.0.1 (the set step: the proxy refuses the gate's user, and listens on 127.0.0.1 only, so
+      an agent's connection to ::1 there goes through the gate) goes on as it is; each DNS
       question (UDP or TCP to port 53, to any name server) goes to the gate's resolver; a TCP connection to another
       Tailscale machine goes on as it is (below); each TCP connection to an address of this machine goes to the
       gate's local port, and every other one to its port. The chain's priority is one before dstnat, so that a NAT
@@ -6019,6 +6048,20 @@ def egress_table(conf=None):
       IPv4 multicast through a switch or a router that reads IGMP would lose it, and none of six servers with the gate
       had one (29 November 2026). MLD, IPv6's report of the same kind, stays: the kernel announces the groups of IPv6
       neighbour discovery with it, and one MLDv2 report holds those groups together with an agent's.
+    - filter_out then drops each packet from a port that an agent reaches direct on the loopback interface (the set
+      guarded: the exact ports of the sets step, browser and screen, never one that ports.py keeps here) whose socket
+      is not that port's agent's, for every user (Door's reading, 29 November 2026). An agent's connection to such a
+      port goes direct, so without it a listener of another user there (another agent, any program of the server,
+      while that agent's own listener does not run) would get the connection with no record, and could relay it out as
+      its own. No other port meets the rule: another local service keeps its local clients. A packet whose socket
+      the kernel cannot name (no socket, a socket of the kernel's own, a socket that its program closed) does not
+      match it, so a reset of the kernel for a port where nothing listens still ends a connection at once. A SYN-ACK
+      is the one such packet that would open a connection: a listener with no room in its queue (a backlog of 0)
+      answers with a SYN cookie, whose SYN-ACK has no socket (read from the kernel's code, not measured), and the
+      agent's first bytes would then reach that listener. So each SYN-ACK from a guarded port goes on only as that
+      port's agent's (port_synack, by the sets step, browser and screen): another user's listener opens no connection
+      there and gets no byte. The step's own proxy, an agent's Chrome on its DevTools port and its screen's server
+      lose a SYN cookie's SYN-ACK too, only while the listener's queue is full; the client then sends its SYN again.
 
     Two limits for each agent user, in the kernel, so that one agent's flood of new connections or DNS questions
     never reaches the gate as more than its share: past them a new TCP connection gets a reset and a question is
@@ -6056,6 +6099,9 @@ table inet founderizer_egress {{
   set direct4 {{ type ipv4_addr . inet_service; }}
   set direct6 {{ type ipv6_addr . inet_service; }}
   set browser {{ type uid . inet_service; }}
+  set step {{ type uid . inet_service; }}
+  set screen {{ type uid . inet_service; }}
+  set guarded {{ type inet_service; }}
   set new_rate {{ type uid; flags dynamic; timeout 1m; size 65536; }}
   set dns_rate {{ type uid; flags dynamic; timeout 1m; size 65536; }}
   chain nat_out {{
@@ -6068,6 +6114,7 @@ table inet founderizer_egress {{
     ip daddr 127.0.0.1 tcp dport {SWAP_PORT} return
     ip daddr 127.0.0.1 meta skuid . tcp dport @browser return
     ip6 daddr ::1 meta skuid . tcp dport @browser return
+    ip daddr 127.0.0.1 meta skuid . tcp dport @step return
     meta l4proto {{ udp, tcp }} th dport 53 redirect to :{p["dns"]}
     {tailscale} meta l4proto tcp return
     fib daddr type local meta l4proto tcp redirect to :{p["local"]}
@@ -6078,9 +6125,18 @@ table inet founderizer_egress {{
     # IGMP of any user or of none: the kernel itself sends the report of a multicast group that a socket joins, with
     # no socket owner, so no skuid rule of the agents matches it
     meta nfproto ipv4 meta l4proto igmp drop
+    # a port that an agent reaches direct answers only as that agent: another user's listener would get its connection
+    {EGRESS_STEP_GUARD}
+    {EGRESS_STEP_SYNACK}
     meta skuid @agents jump agent_out
     meta skuid @subagents jump sub_out
     meta skuid @relays jump relay_out
+  }}
+  chain port_synack {{
+    meta skuid . tcp sport @step return
+    meta skuid . tcp sport @browser return
+    meta skuid . tcp sport @screen return
+    drop
   }}
   chain agent_out {{
     ct status dnat ip daddr 127.0.0.1 udp dport {p["dns"]} update @dns_rate {{ meta skuid limit rate over {EGRESS_DNS_RATE} }} drop
@@ -6092,6 +6148,7 @@ table inet founderizer_egress {{
     ip daddr 127.0.0.1 tcp dport {SWAP_PORT} accept
     ip daddr 127.0.0.1 meta skuid . tcp dport @browser accept
     ip6 daddr ::1 meta skuid . tcp dport @browser accept
+    ip daddr 127.0.0.1 meta skuid . tcp dport @step accept
     {tailscale} meta l4proto tcp accept
     ct status dnat ip daddr 127.0.0.1 meta l4proto {{ tcp, udp }} th dport {{ {p["out"]}, {p["local"]}, {p["dns"]} }} accept
     ct status dnat ip6 daddr ::1 meta l4proto {{ tcp, udp }} th dport {{ {p["out"]}, {p["local"]}, {p["dns"]} }} accept
@@ -6145,25 +6202,197 @@ def egress_uid_of(name):
         return None
 
 
-def egress_browser_ports(agents, path=None):
-    """Each agent user's own DevTools port of the agents' browsers (EGRESS_BROWSER), as nft text `<uid> . <port>`:
-    from each whole line of the contract, `<user> <DevTools port> <screen port>`, with a DevTools port of 9300 to 9399
-    and a screen port of 5910 to 5999, whose user is an agent user. A line of another form is left out, so a line
-    that a later contract adds costs no agent its browser."""
+def egress_root_file(path, most):
+    """The bytes of a root's file that the rules' step reads, at most `most`: only a regular file of root's that no
+    other user can change, opened with no link followed and no wait (a FIFO cannot hold the step), as signin_port reads
+    the same ports file. None for a file that is not there; False for one that is there and is not such a file."""
     try:
-        with open(path or EGRESS_BROWSER, encoding="utf-8") as f:
-            text = f.read(65536)
-    except (OSError, UnicodeDecodeError):
-        return []
-    rows = set()
-    for line in text.split("\n")[:-1]:             # only lines with their new line: never half of one in writing
-        found = re.fullmatch(r"(\S+) ([0-9]{4}) ([0-9]{4})", line)
-        if not found or int(found.group(2)) not in EGRESS_DEVTOOLS or not 5910 <= int(found.group(3)) <= 5999:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return False
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != EGRESS_OWNER or info.st_mode & 0o022:
+            return False
+        data = b""
+        while len(data) < most:
+            part = os.read(fd, most - len(data))
+            if not part:
+                break
+            data += part
+        return data
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def egress_browser_ports(agents, path=None, kept=None, free=None):
+    """Each agent user's own loopback ports of the agents' browsers (EGRESS_BROWSER), as nft text `<uid> . <port>`, for
+    the sets browser, screen and step: its DevTools port and its screen port, from each whole line `<user> <DevTools
+    port> <screen port>` with a DevTools port of 9300 to 9399 and a screen port of 5910 to 5999; and the port of its
+    browser step's proxy (egress_step_ports). Only from a file of root's that no other user can change
+    (egress_root_file): any other gives no port. A line of another form, or one that is no UTF-8, is left out, so a
+    line that a later contract adds costs no agent its browser. A row whose DevTools or screen port is one that
+    ports.py keeps here (`free`) gives no pair, as a step line on such a port is void: each port that an agent
+    reaches direct is guarded (egress_table). Rows that name one user or one port twice give no pair at all, as
+    lifecycle.browser_ports refuses such a file: two pairs of one port would pass another agent's listener there.
+    kept: the ports that ports.py keeps here as egress_kept_reading reads them (a set; False for a ports.json that it
+    refused, which gives no step port; None to read them here); free: its second answer (None to read it here)."""
+    data = egress_root_file(path or EGRESS_BROWSER, 1 << 20)
+    if not data:
+        return {"browser": [], "screen": [], "step": []}
+    if kept is None or free is None:
+        strict, loose = egress_kept_reading()
+        kept = (False if strict is None else strict) if kept is None else kept
+        free = loose if free is None else free
+    found_rows = []
+    for raw in data[:65536].split(b"\n")[:-1]:     # only lines with their new line: never half of one in writing
+        try:
+            line = raw.decode("utf-8")
+        except UnicodeDecodeError:
             continue
-        uid = egress_uid_of(found.group(1))
-        if uid in agents:
-            rows.add((uid, int(found.group(2))))
-    return [f"{uid} . {port}" for uid, port in sorted(rows)]
+        found = re.fullmatch(r"(\S+) ([0-9]{4}) ([0-9]{4})", line)
+        if found and int(found.group(2)) in EGRESS_DEVTOOLS and int(found.group(3)) in EGRESS_SCREEN:
+            found_rows.append((found.group(1), int(found.group(2)), int(found.group(3))))
+    named = [part for row in found_rows for part in row]
+    rows, screens, steps = set(), set(), set()
+    if len(named) == len(set(named)):               # no user and no port twice
+        for user, devtools, screen in found_rows:
+            uid = egress_uid_of(user)
+            if uid in agents and devtools not in free and screen not in free:
+                rows.add((uid, devtools))
+                screens.add((uid, screen))
+    if kept and data.isascii():                     # the step's proxy reads the file as ASCII, or reads no port
+        for user, port in egress_step_ports(data.decode("ascii"), kept).items():
+            uid = egress_uid_of(user)
+            if uid in agents:
+                steps.add((uid, port))
+    return {name: [f"{uid} . {port}" for uid, port in sorted(found)] for name, found in (("browser", rows),
+                                                                                        ("screen", screens),
+                                                                                        ("step", steps))}
+
+
+def egress_step_ports(text, kept=()):
+    """{user: step port} of the step lines `<user> step <port>` of the browsers' ports file, by the rule of the step's
+    proxy (lifecycle.browser_step_ports), so that the port that the gate passes direct is the port where the proxy
+    listens: two readers that took different lines would pass an agent direct to another agent's proxy, or leave a
+    step with no network. A file that is not of the contract gives none: one whose end is no new line, a line that is
+    no step line and no row `<user> <DevTools port> <screen port>` of an agent's name (never the broker's) with a
+    DevTools port of 9300 to 9399 and a screen port of 5910 to 5999, a user or a port of two rows, more than 99 rows.
+    A step line is voided alone, and the rows and each other step line stay, when it has more or fewer than three
+    words, its user is the broker or no agent's name, its port is outside 9500 to 9599, a port of a row, or a port
+    that ports.py keeps on this machine (kept), and when, in the file's order, a kept step line had its user or its
+    port already: a voided line marks neither its user nor its port."""
+    if not isinstance(text, str) or (text and not text.endswith("\n")):
+        return {}
+    lines = [line.split(" ") for line in text[:-1].split("\n")] if text else []
+    seen, count = set(), 0
+    for parts in lines:
+        if len(parts) >= 2 and parts[1] == "step":
+            continue
+        if len(parts) != 3 or not all(re.fullmatch(r"[1-9][0-9]{3}", p) for p in parts[1:]):
+            return {}
+        user, devtools, screen = parts[0], int(parts[1]), int(parts[2])
+        count += 1
+        if count > 99 or not EGRESS_BROWSER_AGENT.fullmatch(user) or user == VAULT_USER or \
+                devtools not in EGRESS_DEVTOOLS or screen not in EGRESS_SCREEN or {user, devtools, screen} & seen:
+            return {}
+        seen |= {user, devtools, screen}
+    taken = set(kept) | {p for p in seen if type(p) is int}
+    out, ports = {}, set()
+    for parts in lines:
+        if len(parts) != 3 or parts[1] != "step" or not EGRESS_BROWSER_AGENT.fullmatch(parts[0]) or \
+                parts[0] == VAULT_USER or not EGRESS_STEP.fullmatch(parts[2]) or int(parts[2]) in taken:
+            continue
+        if parts[0] not in out and int(parts[2]) not in ports:
+            out[parts[0]] = int(parts[2])
+            ports.add(int(parts[2]))
+    return out
+
+
+def egress_kept_ports(path=None):
+    """The ports that ports.py keeps on this machine, as the step's proxy reads them (egress_kept_reading's first)."""
+    return egress_kept_reading(path)[0]
+
+
+def egress_kept_reading(path=None):
+    """Root's ports.json of ports.py (EGRESS_KEPT_CONF), read once, as two answers.
+
+    First, the ports that ports.py keeps on this machine as the step's proxy reads them (lifecycle.kept_ports, from
+    ports.config and ports.ports_of): ports.py's defaults (EGRESS_KEPT) with no ports.json, and with one that passes
+    ports.config's checks, its hub's own port in the place of 8765, beside 9418 and 8767. None for a file that is there
+    and that ports.config refuses (a link, no regular file, not root's, a mode that another user can write, not of
+    format 1, a user name of the three missing, a hub_port that ports.hub_port_of refuses), and for one that the step's
+    proxy, which runs as the agent's own user, cannot read (no read for others, or its folder closed to them): the proxy
+    then keeps ports.py's defaults, and a hub's port that only the gate read could let one side take a step line that
+    the other one voids, so the gate passes no step port at all.
+
+    Second, the ports that the guarded set leaves out, so that a hub on one of them goes on answering its local
+    clients: the first, and where it is None, ports.py's defaults with the hub_port of that file when it is a file of
+    root's. More ports left out never leaves out a port that an agent reaches direct: egress_step_ports voids a step
+    line on a kept port, and takes none at all where ports.json is refused."""
+    path = path or EGRESS_KEPT_CONF
+    data = egress_root_file(path, 4096)
+    if data is None:
+        return set(EGRESS_KEPT), set(EGRESS_KEPT)
+    loose, conf = set(EGRESS_KEPT), None
+    if data is not False:
+        try:
+            conf = json.loads(data.decode("utf-8"))
+        except ValueError:
+            conf = None
+        port = conf.get("hub_port") if isinstance(conf, dict) else None
+        if type(port) is int and 0 < port < 65536:
+            loose.add(port)
+    try:
+        readable = os.stat(path).st_mode & 0o004 and os.stat(os.path.dirname(path) or ".").st_mode & 0o001
+    except OSError:
+        readable = False
+    if data is False or not readable or not isinstance(conf, dict) or conf.get("ports") != 1 or \
+            not all(isinstance(conf.get(key), str) and EGRESS_KEPT_NAME.fullmatch(conf[key]) for key in
+                    ("hub", "git", "gate")):
+        return None, loose
+    port = conf.get("hub_port", EGRESS_KEPT[0])
+    if isinstance(port, bool) or not isinstance(port, int) or not 1024 < port < 65536 or port in EGRESS_KEPT[1:]:
+        return None, loose
+    return {port, *EGRESS_KEPT[1:]}, {port, *EGRESS_KEPT[1:]}
+
+
+def egress_reserve(path=None):
+    """The step ports, 9500 to 9599, into the kernel's reserved ports (EGRESS_RESERVED), beside each range that is there
+    already, at each run of the rules' step: the kernel then gives no connection one of them as its own port, so the
+    drop of a step port's packet of another user (EGRESS_STEP_GUARD) never meets a program's own connection, also on a
+    machine whose range of own ports was made wider. A program still binds a reserved port by its number, as the
+    step's proxy does. The kernel replaces the whole list at each write, and a file of sysctl.d writes it whole too,
+    so the step writes the list that is there with the step ports added, only when they are not all in it, and never
+    takes a range out. ("there" or "added", None) or ("refused", the words)."""
+    path = path or EGRESS_RESERVED
+    try:
+        with open(path, encoding="ascii") as f:
+            now = f.read(65536).strip()
+        ranges = []
+        for part in filter(None, now.split(",")):
+            first, _, last = part.partition("-")
+            ranges.append((int(first), int(last or first)))
+    except (OSError, ValueError) as e:
+        return "refused", f"the kernel's reserved ports are not readable ({e.__class__.__name__})"
+    if all(any(first <= port <= last for first, last in ranges) for port in range(9500, 9600)):
+        return "there", None
+    merged = []
+    for first, last in sorted(ranges + [(9500, 9599)]):
+        if merged and first <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], last))
+        else:
+            merged.append((first, last))
+    try:
+        with open(path, "w", encoding="ascii") as f:
+            f.write(",".join(f"{a}-{b}" if a != b else str(a) for a, b in merged) + "\n")
+    except OSError as e:
+        return "refused", f"the step ports 9500-9599 could not be reserved ({e.__class__.__name__})"
+    return "added", None
 
 
 def egress_subids(agents, path=None, users=None, held=None):
@@ -6215,12 +6444,16 @@ def egress_subids(agents, path=None, users=None, held=None):
 
 
 def egress_elements(conf, agents=None):
-    """{set: [elements as nft text]} of the table's six sets, from the machine as it is now."""
+    """{set: [elements as nft text]} of the table's sets, from the machine as it is now."""
     never = (conf["user"], conf["service_user"], conf["swap_user"])
     agents = egress_agents(conf["group"], never) if agents is None else agents
     swap = egress_uid_of(conf["swap_user"])
     out = {"agents": [str(u) for u in agents], "relays": [str(swap)] if swap is not None else [],
-           "subagents": egress_subids(agents), "direct4": [], "direct6": [], "browser": egress_browser_ports(agents)}
+           "subagents": egress_subids(agents), "direct4": [], "direct6": []}
+    kept, free = egress_kept_reading()          # root's ports.json, read once for both
+    browser = egress_browser_ports(agents, kept=False if kept is None else kept, free=free)
+    # each port of a pair, and only those: no other local service meets the guard, and no pair is on a kept port
+    out.update(browser, guarded=sorted({pair.split(" . ")[1] for pairs in browser.values() for pair in pairs}, key=int))
     if conf.get("hub"):
         kind = "direct6" if ":" in conf["hub"] else "direct4"
         out[kind] = [f"{conf['hub']} . {port}" for port in conf["hub_ports"]]
@@ -6415,7 +6648,7 @@ def egress_dbus(conf, agents):
 def egress_inputs():
     """One hash of the files that the table's sets come from."""
     digest = hashlib.sha256()
-    for path in ("/etc/passwd", "/etc/group", EGRESS_SUBUID, EGRESS_BROWSER):
+    for path in ("/etc/passwd", "/etc/group", EGRESS_SUBUID, EGRESS_BROWSER, EGRESS_KEPT_CONF):
         try:
             with open(path, "rb") as f:
                 digest.update(f.read(1 << 22))
@@ -6430,7 +6663,11 @@ def egress_table_step(conf, run, agents):
     is there, also while the gate does not run (the proposal's section 5.4); no table with no rules file (before the
     root step's gate serves, and after `--egress off`). The whole table each time: no refresh of a set depends on how
     a version of nft takes a flush and an add of an interval in one transaction. Root's file EGRESS_LOADED names the
-    version that the kernel has: written after a load, removed with the table."""
+    version that the kernel has: written after a load, removed with the table; and EGRESS_FEATURES the words of what
+    the loaded text holds (egress_features), written after each load, empty for a text with no guard, and removed
+    with the table and before a load whose words differ from the file's (or whose file cannot be read), so that a
+    reader knows the rule by the text that the kernel has, not by the program's version, tells a no (an empty file)
+    from a gate that cannot say yet (no file), and never reads an old yes after a load or a write that failed."""
     try:
         with open(EGRESS_RULES, encoding="utf-8") as f:
             rules = f.read()
@@ -6440,26 +6677,67 @@ def egress_table_step(conf, run, agents):
         run(f"{EGRESS_NFT} delete table inet founderizer_egress >/dev/null 2>&1 || true")
         if egress_loaded(run) is not None:
             return {"ok": False, "reason": "the table did not go"}
-        try:
-            os.unlink(EGRESS_LOADED)
-        except FileNotFoundError:
-            pass
+        for path in (EGRESS_LOADED, EGRESS_FEATURES):
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
         return {"ok": True, "table": "none"}
     loaded = egress_loaded(run)
+    # A file of words that the text to load does not hold goes before the load: a load or a write that fails after it
+    # then leaves no file (the gate cannot say), never the yes of a table that the kernel may no longer have. The same
+    # words keep the file, so a reload every 5 minutes leaves no gap.
+    words = egress_features(rules)
+    try:
+        with open(EGRESS_FEATURES, encoding="utf-8") as f:
+            stale = f.read(4096).split() != words
+    except FileNotFoundError:
+        stale = False
+    except (OSError, ValueError):
+        stale = True
+    if stale:
+        try:
+            os.unlink(EGRESS_FEATURES)
+        except OSError:
+            pass
     code, out, err = run(f"{EGRESS_NFT} -f - <<'FOUNDERIZER_EGRESS'\n"
                          f"{egress_load_text(rules, egress_elements(conf, agents))}FOUNDERIZER_EGRESS\n")
     if code != 0:
         if loaded is None:              # nft applies a file whole or not at all: still no table
-            try:
-                os.unlink(EGRESS_LOADED)
-            except FileNotFoundError:
-                pass
+            for path in (EGRESS_LOADED, EGRESS_FEATURES):
+                try:
+                    os.unlink(path)
+                except FileNotFoundError:
+                    pass
         return {"ok": False, "reason": f"the table did not load: {(err or out).strip()[-300:]}"}
     try:
         egress_write_root(EGRESS_LOADED, f"{egress_rules_version(rules)}\n", 0o644)
+        # always written at a load, an empty file for a table with no guard (an explicit no); removed with the table,
+        # and before a load whose words differ (above): a file that is not there says that the gate cannot say
+        # (server.py gate_features)
+        egress_write_root(EGRESS_FEATURES, "".join(f"{word}\n" for word in words), 0o644)
     except OSError:
         pass                        # the table is there; only the gate's state misses it until the next step
     return {"ok": True, "table": "loaded"}
+
+
+def egress_features(rules):
+    """The words of what a table's text holds, for EGRESS_FEATURES: `step_guard` when it drops another user's packet
+    from a guarded port (EGRESS_STEP_GUARD and EGRESS_STEP_SYNACK, whole lines of the text), each once in filter_out,
+    and both before the first rule there that ends a packet's way through the chain (a jump, a goto, an accept or a
+    return): after the jump to agent_out, its `ct state established accept` would take a squatter's SYN-ACK first."""
+    lines = [line.strip() for line in (rules or "").split("\n")]
+    try:
+        chain = lines.index("chain filter_out {")
+        body = lines[chain + 1:lines.index("}", chain)]
+    except ValueError:
+        return []
+    if body.count(EGRESS_STEP_GUARD) != 1 or body.count(EGRESS_STEP_SYNACK) != 1:
+        return []
+    ends = [i for i, line in enumerate(body) if line != EGRESS_STEP_SYNACK and
+            re.search(r"(^|\s)(jump|goto|accept|return)(\s|$)", line.split("#")[0])]
+    first = min(ends) if ends else len(body)
+    return [EGRESS_GUARD_WORD] if max(body.index(EGRESS_STEP_GUARD), body.index(EGRESS_STEP_SYNACK)) < first else []
 
 
 def egress_rules(conf, run=None, write=None, agents=None, families=None, table_only=False):
@@ -6533,6 +6811,11 @@ def egress_rules_once(conf, run, write, agents, families, table_only, never):
         unclosed.append(f"dbus: {EGRESS_DBUS} ({e.strerror or type(e).__name__})")
     if dbus:
         run("systemctl reload dbus.service >/dev/null 2>&1 || true")
+    reserved, words = egress_reserve()
+    if words:
+        unclosed.append(words)
+    elif reserved == "added":
+        closed.append("the step ports 9500-9599 are reserved: no connection gets one as its own port")
     return dict(table, agents=len(agents), groups_removed=removed, closed=closed, unclosed=unclosed, dbus=bool(dbus))
 
 
@@ -8407,7 +8690,7 @@ Description=Founderizer's outgoing gate: the kernel rules, their sets and the cl
 DefaultDependencies=no
 StartLimitIntervalSec=0
 Wants=network-pre.target
-After=local-fs.target
+After=local-fs.target systemd-sysctl.service
 Before=network-pre.target shutdown.target systemd-user-sessions.service cron.service
 Conflicts=shutdown.target
 
@@ -8502,8 +8785,10 @@ ExecStopPost=-+/usr/bin/python3 -I {safe} egress-rules --config {conf} --table
 
 
 def egress_paths():
-    """{path unit: the file that it watches}: the groups (a new agent user), the sub-uids and the browsers' ports."""
-    return {EGRESS_RULES_SERVICE: "/etc/group", EGRESS_SUBUID_PATH: EGRESS_SUBUID, EGRESS_BROWSER_PATH: EGRESS_BROWSER}
+    """{path unit: the file that it watches}: the groups (a new agent user), the sub-uids, the browsers' ports and
+    ports.py's ports.json, whose hub's port is a port that no step line may name (egress_kept_ports)."""
+    return {EGRESS_RULES_SERVICE: "/etc/group", EGRESS_SUBUID_PATH: EGRESS_SUBUID, EGRESS_BROWSER_PATH: EGRESS_BROWSER,
+            EGRESS_KEPT_PATH: EGRESS_KEPT_CONF}
 
 
 def egress_watch_units():
@@ -8516,7 +8801,8 @@ def egress_unload():
     the rules file before loads the table after its delete. The table first, and root's files only once it is gone:
     each agent then connects as before, and the swap proxy by itself."""
     return (f"flock {EGRESS_LOCK} sh -c 'if {EGRESS_NFT} list table inet founderizer_egress >/dev/null 2>&1; then "
-            f"{EGRESS_NFT} delete table inet founderizer_egress || exit 1; fi; rm -f {EGRESS_LOADED}; "
+            f"{EGRESS_NFT} delete table inet founderizer_egress || exit 1; fi; "
+            f"rm -f {EGRESS_LOADED} {EGRESS_FEATURES}; "
             f"rm -f {EGRESS_RULES}' || true\n")
 
 
@@ -8564,6 +8850,7 @@ def egress_reading():
             "echo epath=$(for u in %(watch)s; do systemctl is-active $u 2>/dev/null || true; done | sort -u | "
             "paste -sd, -)\n"
             "echo erules=$(systemctl is-enabled %(rules)s.service 2>/dev/null || true)\n"
+            "echo efeatures=$(cat %(features)s 2>/dev/null | paste -sd, -)\n"
             "echo eswap=$(systemctl is-active %(swap)s 2>/dev/null || true)\n"
             "echo eswap_at=$(date -d \"$(systemctl show -p ExecMainStartTimestamp --value %(swap)s 2>/dev/null)\" +%%s "
             "2>/dev/null)\n"
@@ -8574,7 +8861,7 @@ def egress_reading():
             "for f in %(files)s; do echo \"hash $(sha256sum \"$f\" 2>/dev/null | cut -d' ' -f1) $f\"; done\n") % {
                 "u": EGRESS_USER, "low": SWAP_LOW_PORTS, "nft": EGRESS_NFT, "gate": EGRESS_SERVICE,
                 "rules": EGRESS_RULES_SERVICE, "swap": SWAP_SERVICE, "installed": INSTALLED,
-                "watch": egress_watch_units(),
+                "watch": egress_watch_units(), "features": EGRESS_FEATURES,
                 "out": EGRESS_PORTS["out"], "files": files}
 
 

@@ -82,10 +82,11 @@ class Base(OwnerAPI):
                                               "parent": parent, "follows": follows, "case_id": None,
                                               "source_conversation": conversation})
 
-    def owner_task(self, agent="nova"):
+    def owner_task(self, agent="nova", headers=None):
         """A task that the agent's owner chat opened, through the real start_task: the owner's message, its read in
-        the chat, and the call."""
-        code, sent = self.request("/ui/messages", self.command(recipient=agent, text="Count the invoices of May."))
+        the chat, and the call. headers: the message's own, to send it with another hand than the Mac app's."""
+        code, sent = self.request("/ui/messages", self.command(recipient=agent, text="Count the invoices of May."),
+                                  headers)
         self.assertEqual(code, 200, sent)
         text, refused = hub.call_tool(agent, "read_messages", {}, CHAT)
         self.assertFalse(refused, text)
@@ -125,14 +126,38 @@ class SessionPerson(Base):
         self.assertEqual((self.of_task(tid), self.of_task(part, "leo"), hub.task_person(part, reads=True),
                           hub.task_person(old_part, reads=True)), ("owner", "owner", "owner", "owner"))
         self.assertEqual((self.column(tid)[0], self.column(part)[0]), (hub.LABEL_OWNER, hub.LABEL_OWNER))
+        # An AI session's message in the owner chat opens a task whose details say so (chat_task_opening), and it is
+        # the owner's chat too: "owner" from its birth, and by its own marks for a row with no label written (a task
+        # of before task_labels). The bug: the walk reads only as many characters as the owner's own opening has, so a
+        # longer opening is cut, and such a task reads as the agent's own work.
+        tool = self.owner_task(headers={"Content-Type": "application/json", "X-Fleet-Client": "founderizer-mcp/1/t"})
+        self.assertTrue(hub.q1("SELECT details FROM tasks WHERE id=?", (tool,))["details"].startswith(
+            hub.HISTORY_TOOL_TASK + "nova's chat: "))
+        self.assertEqual((self.column(tool)[0], hub.task_person(tool, reads=True)), (hub.LABEL_OWNER, "owner"))
+        hub.q("DELETE FROM task_labels WHERE task=?", (tool,))
+        self.assertEqual((hub.task_person(tool, reads=True), self.of_task(tool)), ("owner", "owner"))
 
     def test_the_owners_words_in_a_tasks_details_make_no_task_the_owners(self):
         """A task whose details begin with the words that start_task writes, but that no start_task opened, is the
-        agent's own work. The bug: the label reads those words alone, and any agent can write them into a task that
-        it gives."""
-        words = hub.HISTORY_OWNER_TASK + "nova's chat: Count the invoices."
-        forged, old = self.born(details=words), self.task(details=words)
-        self.assertEqual((self.of_task(forged), self.of_task(old), self.column(forged)[0]), (None, None, hub.LABEL_OWN))
+        agent's own work, and no route writes a new one: create_task, and admit_task under every route, refuse details
+        that begin with any of start_task's openings, and write nothing. The bugs: the label reads those words alone,
+        and any agent can write them into a task that it gives, which the app's Task page then shows as the owner's
+        own ask (the readers of the "Tasks and board" area, 30 November 2026)."""
+        old = self.task(details=hub.HISTORY_OWNER_TASK + "nova's chat: Count the invoices.")    # a task of before
+        self.assertEqual(self.of_task(old), None)
+        count = hub.q1("SELECT COUNT(*) n FROM tasks")["n"]
+        for opening in hub.HISTORY_CHAT_TASKS:
+            with self.subTest(opening=opening):
+                words = opening + "nova's chat: Count the invoices."
+                text, refused = hub.call_tool("manager", "create_task", {
+                    "owner": "nova", "title": "Count the invoices", "done_when": "counted", "details": " " + words})
+                self.assertEqual((text, refused), (hub.CHAT_OPENING_REFUSAL, True))
+                with self.assertRaises(hub.ToolError) as caught:
+                    self.born(details=words)
+                self.assertEqual(str(caught.exception), hub.CHAT_OPENING_REFUSAL)
+        self.assertEqual(hub.q1("SELECT COUNT(*) n FROM tasks")["n"], count)
+        # the same words later in the details are an agent's quote of them, and pass
+        self.assertIsNotNone(self.born(details="The owner wrote: " + hub.HISTORY_OWNER_TASK))
 
     def test_a_conversation_window_its_task_and_a_part_are_the_persons(self):
         """A conversation window, the task that its conversation opened and a part of that task carry the person's id;

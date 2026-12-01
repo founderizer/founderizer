@@ -388,6 +388,13 @@ class Conversations(Base):
         cid = self.says(PAT, "Please rebuild the export for all of October.")["conversation"]
         hub.conversation_start("studio", cid)
         self.ok("read_messages", self.context(cid))
+        # details that begin with an opening of a task of the owner chat (start_task), which the app shows as the
+        # owner's own ask, are refused, and nothing opens (the readers of the "Tasks and board" area, 30 November 2026)
+        for opening in hub.HISTORY_CHAT_TASKS:
+            text, error = self.tool("open_work", self.context(cid), title="Rebuild the October export",
+                                    details=opening + "studio's chat: rebuild all of October.")
+            self.assertEqual((text, error), (hub.CHAT_OPENING_REFUSAL, True), opening)
+        self.assertIsNone(hub.q1("SELECT id FROM tasks WHERE title='Rebuild the October export'"))
         answer = self.ok("open_work", self.context(cid), title="Rebuild the October export",
                          details="All of October, in the shop's format.")
         work = hub.q1("SELECT * FROM tasks WHERE title='Rebuild the October export'")

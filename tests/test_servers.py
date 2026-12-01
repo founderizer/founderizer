@@ -2,21 +2,25 @@
 removal of a server. A local hub with a temporary Fleet repository and a test source address for each machine. Also
 the hub's own startup on a team.json that does not validate (PRODUCT.md 4.8), in a real hub process."""
 import contextlib
+import errno
 import functools
 import gzip
 import hashlib
 import http.client
+import inspect
 import io
 import json
 import os
 import pwd
 import re
 import shutil
+import shlex
 import signal
 import socket
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import time
 import sys
 import tracemalloc
@@ -79,6 +83,29 @@ def tailnet_status(names, self_ip=HUB, tags=None, tagged=None):
                                  **({"Tags": tagged[ip]} if ip in (tagged or {}) else {}))
     me = dict(node(self_ip, names.get(self_ip, "hub")), **({"Tags": tags} if tags else {}))
     return {"Self": me, "Peer": {f"nodekey:{ip}": node(ip, name) for ip, name in names.items() if ip != self_ip}}
+
+
+def git_v2_session(repo):
+    """An idle git:// session of protocol v2 as git daemon's child holds one: `git upload-pack` of `repo`, which has
+    sent its capabilities and waits for its next command, and reads the refs at each command (git daemon's setting
+    daemon.uploadpack reaches new connections only). (the Popen, ls_refs): ls_refs sends one ls-refs command and gives
+    the names of the refs that it lists."""
+    session = subprocess.Popen(["git", "upload-pack", str(repo)], env=dict(os.environ, GIT_PROTOCOL="version=2"),
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+    def packets():
+        while True:
+            size = session.stdout.read(4)
+            if len(size) < 4 or size in (b"0000", b"0001", b"0002"):
+                return
+            yield session.stdout.read(int(size, 16) - 4)
+    list(packets())                     # its capabilities, up to the flush
+
+    def ls_refs():
+        session.stdin.write(b"0014command=ls-refs\n0001" + b"0000")
+        session.stdin.flush()
+        return [line.decode().strip().split(" ", 1)[1] for line in packets()]
+    return session, ls_refs
 
 
 def free_port():
@@ -2788,7 +2815,8 @@ class CodeOverHubPort(OwnerAPI):
         self.root = Path(tempfile.mkdtemp(prefix="fleet-code-"))
         self.addCleanup(shutil.rmtree, str(self.root), True)
         for patcher in (patch.dict(os.environ, {"HOME": str(self.root)}),       # the git service's base path
-                        patch.object(hub, "served_repository", lambda: "fleet-pilot.git")):
+                        patch.object(hub, "served_repository", lambda: "fleet-pilot.git"),
+                        patch.dict(hub.CODE_KEYED, {"unsure": False})):     # a hub whose start got git's answer
             patcher.start()
             self.addCleanup(patcher.stop)
         self.kit = self.root / "seed"
@@ -2805,9 +2833,9 @@ class CodeOverHubPort(OwnerAPI):
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     # ---- helpers
-    def git_client(self, *args, cwd=None):
+    def git_client(self, *args, cwd=None, env=None):
         return subprocess.run(["git", "-c", "protocol.version=2", "-c", "user.name=t", "-c", "user.email=t@t", *args],
-                              cwd=cwd, env=self.client, capture_output=True, text=True, timeout=60)
+                              cwd=cwd, env=env or self.client, capture_output=True, text=True, timeout=60)
 
     def status(self, path, method="GET", body=None, headers=None):
         request = urllib.request.Request(self.base + path, data=body, method=method, headers=headers or {})
@@ -3060,6 +3088,1354 @@ class CodeOverHubPort(OwnerAPI):
             self.assertEqual(bool(hub.CODE_PROTOCOL.fullmatch(protocol)), kept, protocol)
         self.assertIn("code_over_hub_port", hub.ui_features())
 
+    # ---- who reads the configuration ref (~/dev/founderizer-plans/config-ref-access-2026-11-28/design.md)
+    ALL = {"HEAD", "refs/heads/main", "refs/heads/config"}
+
+    def readers(self):
+        """The served repository with a configuration ref of a commit of its own, and a reader of each kind with its
+        key: the agents nova and lea on worker-1, kai there with no server of its own yet ("placed": false), the Linux
+        server worker-5 and the Mac worker-6, noa on worker-7 with no key, ivo on worker-8 that has no address, the
+        hub's own machine with no vault program, the owner's computer whose app fetches with the agent's key, and a
+        join code that waits for its join (as a new app makes it, with no name). The keys by reader."""
+        work = self.root / "config-work"
+        git("clone", "-q", str(self.served), str(work))
+        git("checkout", "-q", "-b", "config", cwd=work)
+        (work / "profiles.md").write_text("the fleet's own configuration\n")
+        git("add", "-A", cwd=work)
+        git("commit", "-q", "-m", "config", cwd=work)
+        git("push", "-q", "origin", "config", cwd=work)
+        self.config = git("rev-parse", "refs/heads/config", cwd=self.served)
+        worker = {"role": "worker", "runtime": "claude", "machine": "worker-1", "can": []}
+        hub.TEAM = {"hub": {"machine": "hub", "port": 8765},
+                    "addresses": {"owner": "127.0.0.1", "hub": "127.0.0.2", "worker-1": "127.0.0.5",
+                                  "worker-5": "127.0.0.7", "worker-6": "127.0.0.8", "worker-7": "127.0.0.11"},
+                    "servers": {"worker-5": {"kind": "linux", "user": "fleet"}, "worker-6": {"kind": "mac",
+                                                                                            "user": "dana"}},
+                    "agents": {"manager": {"role": "manager", "runtime": "claude", "machine": "hub", "can": []},
+                               "nova": dict(worker), "lea": dict(worker), "kai": dict(worker, placed=False),
+                               "noa": dict(worker, machine="worker-7"),        # an agent with no key
+                               "ivo": dict(worker, machine="worker-8")}}       # a machine with no address
+        keys = {name: f"key-of-{name}-" + name[0] * 30 for name in ("nova", "lea", "kai", "ivo", "worker-5",
+                                                                     "worker-6", "owner")}
+        keys.update(join="ABCDEFGHJKLM")
+        for agent in ("nova", "lea", "kai", "ivo"):
+            hub.q("INSERT INTO agent_keys(agent,sha256,created,source) VALUES(?,?,?,?)",
+                  (agent, sha(keys[agent]), hub.now(), "127.0.0.5"))
+        for server in ("worker-5", "worker-6"):
+            hub.q("INSERT INTO server_keys(server,sha256,created) VALUES(?,?,?)", (server, sha(keys[server]), hub.now()))
+        folder = self.root / "owner-key"
+        folder.mkdir()
+        hub.CFG["owner_key_dir"] = str(folder)
+        self.addCleanup(lambda: (hub.CFG.pop("owner_key_dir", None), hub.OWNER_KEY.update(stamp=None, value=None)))
+        hub.keep_owner_key(sha(keys["owner"]))
+        hub.q("INSERT INTO join_codes(sha256,name,kind,created,expires) VALUES(?,?,?,?,?)",
+              (sha("ABCDEFGHJKLM"), "", "linux", hub.now(), hub.now() + 1800))
+        self.app_says(hub.CODE_APP_FEATURE)
+        self.vault_program, self.vault_conf = hub.CODE_VAULT_PROGRAM, hub.CODE_VAULT_CONF     # root's own, kept
+        for patcher in (patch.object(hub, "CODE_VAULT_PROGRAM", str(self.root / "fleet-vault-program")),  # none yet
+                        patch.object(hub, "CODE_VAULT_CONF", str(self.root / "vault.json")),     # and no broker
+                        patch.object(hub, "CODE_VAULT_OWNER", os.getuid())):     # root's, as this test's own files
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return keys
+
+    def program(self, text, mode=0o755):
+        """The vault program of the hub's machine, as the installers put it: this text (or bytes), mode 755; and the
+        vault broker's own file, so that the machine has a broker."""
+        Path(hub.CODE_VAULT_CONF).write_text("{}\n")
+        path = Path(hub.CODE_VAULT_PROGRAM)
+        path.write_bytes(text) if isinstance(text, bytes) else path.write_text(text, newline="")
+        os.chmod(path, mode)
+
+    def local_template(self, release=None, user=None):
+        """Setup's local form of the vault program, as the root step `vault.py configure --source local` writes it:
+        vault.program_text(vault.local_source(<the repository that the hub serves>, <user>)) with its own places
+        (default user: the hub's). `release`: program_text's places of another release of vault.py, such as the lock
+        file of the root step's round 3 (/run/fleet-vault-program.lock), whose text is not this release's."""
+        source = hubsetup.vault.local_source(self.served, user or pwd.getpwuid(os.getuid()).pw_name)
+        return hubsetup.vault.program_text(source, **(release or {}))
+
+    def app_says(self, *names, key=None, db="test-generation"):
+        """The newest word of the app of the owner's computer (X-Fleet-Draws), as draws_heard keeps it: these names,
+        with the owner's key of now (or `key`), in this generation (or `db`)."""
+        hub.q("INSERT OR REPLACE INTO app_draws(app,key,db,names,said) VALUES(?,?,?,?,?)",
+              (hub.DRAWS_COMPUTER, key or hub.owner_key()["sha256"], db, json.dumps(list(names)), hub.now()))
+        hub.DRAWN.update(db=None, apps={})
+
+    def keyed(self, key=None, caller=None, source="127.0.0.9", reader=None):
+        """The environment of a git process that sends these headers (None: not sent), as Release's helper gives
+        them (design R2): GIT_CONFIG_* entries of http.extraHeader for that one process, never `-c` on its argv."""
+        heads = ([f"Authorization: Bearer {key}"] if key is not None else []) + \
+            ([f"X-Fleet-Caller: {caller}"] if caller is not None else []) + \
+            ([f"X-Fleet-Reader: {reader}"] if reader is not None else []) + [f"X-Test-Source: {source}"]
+        env = dict(self.client, GIT_CONFIG_COUNT=str(len(heads)))
+        for n, head in enumerate(heads):
+            env[f"GIT_CONFIG_KEY_{n}"], env[f"GIT_CONFIG_VALUE_{n}"] = "http.extraHeader", head
+        return env
+
+    def refs(self, key=None, caller=None, source="127.0.0.9", reader=None):
+        """git ls-remote of the served repository by this reader: (its exit code, the refs that it lists, its
+        stderr)."""
+        done = self.git_client("ls-remote", self.url, env=self.keyed(key, caller, source, reader))
+        return done.returncode, {line.split("\t")[1] for line in done.stdout.splitlines() if "\t" in line}, done.stderr
+
+    def refused(self, words, *reader):
+        """This reader's fetch fails with these words, which git prints, and lists no ref."""
+        code, refs, said = self.refs(*reader)
+        self.assertEqual((code, refs), (128, set()), said)
+        self.assertIn(f"remote: {words}\n", said)
+        self.assertIn("returned error: 403", said)
+
+    def asked(self, headers):
+        """The status and the words of a GET info/refs with these headers."""
+        request = urllib.request.Request(self.url + "/info/refs?service=git-upload-pack", headers=headers)
+        try:
+            with self.opener.open(request, timeout=30) as answer:
+                return answer.status, answer.read()
+        except urllib.error.HTTPError as answer:
+            with answer:
+                return answer.code, answer.read()
+
+    def test_a_key_of_the_fleet_reads_both_refs_and_one_that_does_not_match_is_refused_in_words(self):
+        """The design's point 1 and R3: an agent's key with its name, from its own machine, reads `config`. A key or a
+        header that does not match is refused with words that git prints, never answered with what a fetch with no key
+        gets (both refs, in step (a)): a helper whose key broke then fails its fetch and says so. The key is checked
+        against the name that it gives, not against every key of the address; an agent with no server of its own yet
+        reads nothing with its key; and a wrong machine key is not counted with the wrong join codes of POST /join."""
+        keys, words = self.readers(), hub.CODE_WORDS
+        code, refs, said = self.refs(keys["nova"], "agent nova", "127.0.0.5")
+        self.assertEqual((code, refs), (0, self.ALL), said)
+        clone = self.root / "keyed"
+        done = self.git_client("clone", "-q", "-b", "config", self.url, str(clone),
+                               env=self.keyed(keys["nova"], "agent nova", "127.0.0.5"))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(git("rev-parse", "HEAD", cwd=clone), self.config)
+        self.assertEqual(self.refs()[:2], (0, self.ALL))           # no key, in step (a): both refs, as before
+        self.assertEqual(hub.join_answer("worker-9")["repo"], "git://127.0.0.2/fleet-pilot.git")
+        for said, reader in (
+                (words["agent"].format(name="nova"), ("not-the-key", "agent nova", "127.0.0.5")),
+                (words["agent"].format(name="lea"), (keys["nova"], "agent lea", "127.0.0.5")),
+                (words["agent"].format(name="nova"), (keys["nova"], "agent nova", "127.0.0.7")),
+                (words["agent"].format(name="nova"), (keys["worker-5"], "agent nova", "127.0.0.5")),
+                (words["agent"].format(name="kai"), (keys["kai"], "agent kai", "127.0.0.5")),      # no server yet
+                (words["agent"].format(name="ivo"), (keys["ivo"], "agent ivo", "127.0.0.12")),     # no address
+                (words["server"], (keys["nova"], "server", "127.0.0.5")),
+                (words["caller_missing"], (keys["nova"], None, "127.0.0.5")),
+                (words["key_missing"], (None, "agent nova", "127.0.0.5")),
+                (words["caller_unknown"], (keys["nova"], "agent", "127.0.0.5")),
+                (words["caller_unknown"], (keys["nova"], "nova", "127.0.0.5")),
+                (words["caller_unknown"], (keys["nova"], "session", "127.0.0.5")),     # a session fetches nothing
+                (words["reader_unknown"], (keys["nova"], "agent nova", "127.0.0.5", "vault")),
+                (words["reader_unknown"], (keys["worker-5"], "server", "127.0.0.7", "backup")),
+                (words["caller_missing"], (None, None, "127.0.0.5", "vault"))):
+            with self.subTest(reader=reader[1:]):
+                self.refused(said, *reader)
+        self.assertEqual(hub.q1("SELECT COUNT(*) n FROM join_failures")["n"], 0)
+        self.assertTrue(self.runs_free())
+
+    def test_a_server_its_vault_program_and_the_owners_computer_each_read_with_their_own_key(self):
+        """Setup's form and R6: a server key from its server's address reads as that server, and with X-Fleet-Reader:
+        vault as its vault program, a reader of its own; the owner's key reads from the owner's address. The words of a
+        wrong owner key are those of a computer that registered no key, so a stranger does not learn which it is."""
+        keys, words = self.readers(), hub.CODE_WORDS
+        for reader in ((keys["worker-5"], "server", "127.0.0.7"), (keys["worker-5"], "server", "127.0.0.7", "vault"),
+                       (keys["owner"], "owner", "127.0.0.1")):
+            with self.subTest(reader=reader[1:]):
+                code, refs, said = self.refs(*reader)
+                self.assertEqual((code, refs), (0, self.ALL), said)
+        self.assertEqual({(r["kind"], r["name"]) for r in hub.q("SELECT kind, name FROM config_reads")},
+                         {("server", "worker-5"), ("vault", "worker-5"), ("owner", "owner")})
+        self.refused(words["server"], keys["worker-5"], "server", "127.0.0.8")
+        self.refused(words["server"], keys["worker-5"], "server", "127.0.0.8", "vault")
+        self.refused(words["owner"], keys["owner"], "owner", "127.0.0.9")
+        self.refused(words["owner"], "not-the-key", "owner", "127.0.0.1")
+        hub.CFG.pop("owner_key_dir")
+        hub.OWNER_KEY.update(stamp=None, value=None)
+        self.refused(words["owner"], keys["owner"], "owner", "127.0.0.1")
+
+    def test_a_join_code_reads_from_the_first_address_that_reads_with_it_and_a_spent_or_old_one_does_not(self):
+        """R4: a join code that waits for its join reads both refs, in each form that POST /join takes (join.sh sends
+        its twelve capitals), and the read does not use it. Its first read binds it to that address, with one line in
+        the log that names the address and not the code: another address then reads nothing with it, and its POST
+        /join is refused too, and neither counts as a wrong code: only a value that is no code does, as in POST /join.
+        Once used, the code still reads from its address until it expires, as often as its join line runs again there.
+        The owner's and the hub's own address read nothing with a code; a replaced and an expired code are refused. A
+        join code's read is no reader's keyed read: the joining machine is not a reader of step (c) yet."""
+        keys, words = self.readers(), hub.CODE_WORDS
+        for code in ("ABCDEFGHJKLM", "ABCD-EFGH-JKLM", "abcd efgh jklm"):
+            with self.subTest(code=code):
+                done, refs, said = self.refs(code, "join", "127.0.0.9")
+                self.assertEqual((done, refs), (0, self.ALL), said)
+        self.assertEqual(tuple(hub.q1("SELECT used, canceled, address FROM join_codes")), (None, None, "127.0.0.9"))
+        lines = [r["what"] for r in hub.q("SELECT what FROM log WHERE what LIKE 'a join code was read%'")]
+        self.assertEqual(lines, ["a join code was read for the first time, from 127.0.0.9: only that address reads "
+                                 "and joins with it"])
+        self.assertFalse(hub.q("SELECT 1 FROM log WHERE what LIKE '%ABCDEFGHJKLM%' OR what LIKE '%EFGH-JKLM%'"))
+        self.refused(words["join"], keys["join"], "join", "127.0.0.10")
+        with self.assertRaises(hub.Refusal) as refused:
+            hub.join_server("127.0.0.10", {"code": keys["join"], "key_sha256": "0" * 64, "kind": "linux",
+                                           "user": "fleet", "ssh_port": None})
+        self.assertEqual(refused.exception.status, 403)
+        self.refused(words["join_here"], keys["join"], "join", "127.0.0.1")
+        self.refused(words["join_here"], keys["join"], "join", "127.0.0.2")
+        hub.q("UPDATE join_codes SET used=?", (hub.now(),))
+        for _ in range(hub.JOIN_TRIES + 1):         # the join line, run again on the same machine
+            self.assertEqual(self.refs(keys["join"], "join", "127.0.0.9")[:2], (0, self.ALL))
+        self.refused(words["join"], keys["join"], "join", "127.0.0.10")
+        self.assertEqual(hub.q1("SELECT COUNT(*) n FROM join_failures")["n"], 0)
+        for change in ("canceled=1", "expires=1"):
+            hub.q("UPDATE join_codes SET used=NULL, canceled=NULL, expires=?", (hub.now() + 1800,))
+            hub.q(f"UPDATE join_codes SET {change}")
+            with self.subTest(change=change):
+                self.refused(words["join"], keys["join"], "join", "127.0.0.9")
+        hub.q("UPDATE join_codes SET used=1, canceled=NULL")         # used, and expired since
+        self.refused(words["join"], keys["join"], "join", "127.0.0.9")
+        self.assertEqual(hub.q("SELECT * FROM config_reads"), [])
+
+    def test_a_keyed_read_is_kept_by_its_reader_and_its_key_and_never_by_its_key(self):
+        """R5: step (c) waits for each reader's keyed read, so the hub keeps one row for each reader, with the time
+        that its key was registered and the count of its fetches with that key (one GET info/refs each: a clone's POSTs
+        are the same fetch). A new key starts the count again. The row holds no key and no key's hash: the records go
+        into each copy of the fleet. A refused fetch and a fetch with no key are no keyed read."""
+        keys = self.readers()
+        t0 = hub.now()
+        self.refs(keys["nova"], "agent nova", "127.0.0.5")
+        self.refs(keys["nova"], "agent nova", "127.0.0.5")
+        done = self.git_client("clone", "-q", "-b", "config", self.url, str(self.root / "server-clone"),
+                               env=self.keyed(keys["worker-5"], "server", "127.0.0.7"))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.refs(keys["owner"], "owner", "127.0.0.1")
+        self.refs("not-the-key", "agent lea", "127.0.0.5")
+        self.refs()
+        rows = [dict(r) for r in hub.q("SELECT * FROM config_reads ORDER BY kind, name")]
+        made = {r["agent"]: r["created"] for r in hub.q("SELECT agent, created FROM agent_keys")}
+        self.assertEqual([(r["kind"], r["name"], r["reads"], r["key_made"]) for r in rows],
+                         [("agent", "nova", 2, made["nova"]), ("owner", "owner", 1, hub.owner_key()["since"]),
+                          ("server", "worker-5", 1, hub.q1("SELECT created FROM server_keys WHERE server='worker-5'")[0])])
+        for row in rows:
+            self.assertLessEqual(t0, row["first"])
+            self.assertLessEqual(row["first"], row["last"])
+        kept = json.dumps(rows)
+        for key in keys.values():
+            self.assertNotIn(key, kept)
+            self.assertNotIn(sha(key), kept)
+        hub.q("UPDATE agent_keys SET sha256=?, created=? WHERE agent='nova'", (sha("a-new-key-of-nova"), t0 + 5))
+        self.refs("a-new-key-of-nova", "agent nova", "127.0.0.5")
+        self.assertEqual(tuple(hub.q1("SELECT reads, key_made FROM config_reads WHERE name='nova'")), (1, t0 + 5))
+
+    def test_wrong_join_codes_past_the_limit_are_refused_quietly_and_a_machine_key_is_never_counted(self):
+        """POST /join's rule, JOIN_TRIES wrong codes of one address in JOIN_WINDOW: past it a join code is refused
+        before it is read, a right one too, so 60 bits are not guessed over /code/, and the count is POST /join's own,
+        so neither route gives more tries. The count stops at its limit, and its writes wake no app. A machine key is
+        not counted: 256 bits are not guessed, and a machine whose key broke keeps the join that repairs it."""
+        keys, words = self.readers(), hub.CODE_WORDS
+        wrong = {"Authorization": "Bearer ZZZZZZZZZZZZ", "X-Fleet-Caller": "join", "X-Test-Source": "127.0.0.5"}
+        state = hub.CHANGE["state"]
+        for n in range(hub.JOIN_TRIES):
+            self.assertEqual(self.asked(wrong), (403, (words["join"] + "\n").encode()), n)
+        for _ in range(3):
+            self.assertEqual(self.asked(wrong), (429, (words["tries"] + "\n").encode()))
+        self.assertEqual(self.asked(dict(wrong, Authorization=f"Bearer {keys['join']}"))[0], 429)
+        self.assertEqual(hub.q1("SELECT COUNT(*) n FROM join_failures WHERE address='127.0.0.5'")["n"], hub.JOIN_TRIES)
+        self.assertEqual(hub.CHANGE["state"], state)
+        with self.assertRaises(hub.Refusal) as refused:
+            hub.join_server("127.0.0.5", {"code": keys["join"], "key_sha256": "0" * 64, "kind": "linux",
+                                          "user": "fleet", "ssh_port": None})
+        self.assertEqual(refused.exception.status, 429)
+        code, refs, said = self.refs(keys["lea"], "agent lea", "127.0.0.5")
+        self.assertEqual((code, refs), (0, self.ALL), said)
+        for _ in range(hub.JOIN_TRIES + 1):
+            self.assertEqual(self.asked({"Authorization": "Bearer not-the-key", "X-Fleet-Caller": "server",
+                                         "X-Test-Source": "127.0.0.6"})[0], 403)
+        self.assertEqual(hub.q1("SELECT COUNT(*) n FROM join_failures WHERE address='127.0.0.6'")["n"], 0)
+        hub.q("UPDATE join_failures SET ts=ts-601")
+        self.assertEqual(self.refs(keys["join"], "join", "127.0.0.5")[:2], (0, self.ALL))
+
+    def test_after_step_c_a_fetch_with_no_key_is_refused_but_a_machine_that_slept_through_the_release_reads(self):
+        """Step (c): a fetch with no key is refused with words (on a hub from before the split, main's own history
+        holds old configuration). A machine of team.json still reads both refs with no key from its own address while
+        it reads its status to the hub with its own key now (its server service's, or the helper's of an agent with a
+        key) and no such reading names the feature of keyed fetches: its helper slept through the release that keys its
+        fetches, and its next release comes only through `config`. The log counts such reads. A machine that left
+        Tailscale or whose key broke sends no such reading, so the next node at its address reads nothing; the hub's
+        own address and the owner's read nothing with no key. A fetch with a key reads both refs."""
+        keys, words = self.readers(), hub.CODE_WORDS
+        hub.kv_set(hub.CODE_KEYED_ONLY, hub.now())
+        t0 = hub.now()
+        patcher = patch.dict(hub.CODE_STRANDED, clear=True)      # the log's count starts with this test
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+        def reading(table, who, at, features=()):
+            column = "server" if table == "server_status" else "agent"
+            hub.q(f"INSERT OR REPLACE INTO {table}({column},data,reported) VALUES(?,?,?)",
+                  (who, json.dumps({"features": list(features)}), at))
+        self.refused(words["key_required"])
+        self.refused(words["key_required"], None, None, "127.0.0.7")         # worker-5 reads no status
+        reading("server_status", "worker-5", t0 - hub.MACHINE_STALE - 60)
+        self.refused(words["key_required"], None, None, "127.0.0.7")         # and none now
+        reading("server_status", "worker-5", t0)
+        for _ in range(3):
+            code, refs, said = self.refs(source="127.0.0.7")
+            self.assertEqual((code, refs), (0, self.ALL), said)
+        self.assertEqual([r["what"] for r in hub.q("SELECT what FROM log WHERE what LIKE 'worker-5 fetched%'")],
+                         ["worker-5 fetched the configuration with no key from its own address 1 time since this hub "
+                          "started: its helper is older than the release that keys its fetches. Its next release comes "
+                          "from here; if it fetches over git:// only, run its join line again, or repair it from the "
+                          "app"])
+        self.assertEqual(self.refs(keys["worker-5"], "server", "127.0.0.7", "vault")[0], 0)
+        self.assertEqual(self.refs(source="127.0.0.7")[:2], (0, self.ALL))   # its vault program is no word of it
+        reading("server_status", "worker-5", t0, [hub.CODE_FEATURE])
+        self.refused(words["key_required"], None, None, "127.0.0.7")         # its fetches are keyed
+        reading("machine_status", "lea", t0)                                  # worker-1: an agent with a key
+        self.assertEqual(self.refs(source="127.0.0.5")[:2], (0, self.ALL))
+        reading("machine_status", "nova", t0 + 3600, [hub.CODE_FEATURE])     # after now, and it names it: it closes
+        self.refused(words["key_required"], None, None, "127.0.0.5")
+        reading("machine_status", "nova", t0 - 30, [hub.CODE_FEATURE])      # older than lea's, and it names it
+        self.refused(words["key_required"], None, None, "127.0.0.5")
+        reading("machine_status", "noa", t0)                                  # worker-7: an agent with no key
+        self.refused(words["key_required"], None, None, "127.0.0.11")
+        reading("server_status", "worker-6", t0 + 3600)                     # after now: the clock went back
+        self.refused(words["key_required"], None, None, "127.0.0.8")
+        reading("server_status", "hub", t0)
+        self.refused(words["key_required"], None, None, "127.0.0.2")         # the hub's own address
+        self.refused(words["key_required"], None, None, "127.0.0.1")         # the owner's computer
+        self.assertEqual(hub.join_answer("worker-9")["repo"], "http://127.0.0.2:8765/code/fleet-pilot.git")
+        with self.opener.open(self.base + "/join", timeout=30) as answer:
+            self.assertIn('REPO="http://127.0.0.2:8765/code/fleet-pilot.git"', answer.read().decode())
+        code, refs, said = self.refs(keys["nova"], "agent nova", "127.0.0.5")
+        self.assertEqual((code, refs), (0, self.ALL), said)
+        want = self.root / "want-keyed"
+        git("init", "-q", str(want))
+        done = self.git_client("fetch", "-q", self.url, self.config, cwd=want,
+                               env=self.keyed(keys["nova"], "agent nova", "127.0.0.5"))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue(self.runs_free())
+
+    def with_read_output(self):
+        """This hub as one that has the fleet tool read_output (CODE_TOOL), which main has since d2632cc5b."""
+        if not any(tool[1] == hub.CODE_TOOL for tool in hub.TOOLS):
+            patcher = patch.object(hub, "TOOLS", hub.TOOLS + [("all", hub.CODE_TOOL, None, "")])
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def without_read_output(self):
+        """This hub as one of before the fleet tool read_output (CODE_TOOL), for the wait that step (c) has then."""
+        patcher = patch.object(hub, "TOOLS", [tool for tool in hub.TOOLS if tool[1] != hub.CODE_TOOL])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_after_step_c_a_post_with_no_get_first_is_refused_too(self):
+        """The validator's H1: git's protocol version 2 is stateless, so a fetch can send its POSTs (command=ls-refs,
+        command=fetch) with no GET of info/refs first. After step (c), such a POST with no key, or with a wrong key, is
+        refused with words, as a GET is, and git runs for neither; with a key it reads `config`."""
+        keys, words = self.readers(), hub.CODE_WORDS
+        hub.kv_set(hub.CODE_KEYED_ONLY, hub.now())
+
+        def packet(text):
+            return b"%04x" % (len(text) + 4) + text.encode()
+        ls_refs = packet("command=ls-refs\n") + packet("object-format=sha1\n") + b"0001" + packet("symrefs\n") + b"0000"
+        fetch = (packet("command=fetch\n") + packet("object-format=sha1\n") + b"0001" +
+                 packet(f"want {self.config}\n") + packet("done\n") + b"0000")
+
+        def post(body, **heads):
+            request = urllib.request.Request(self.url + "/git-upload-pack", data=body, headers=dict({
+                "Content-Type": "application/x-git-upload-pack-request", "Git-Protocol": "version=2",
+                "X-Test-Source": "127.0.0.9"}, **heads))
+            try:
+                with self.opener.open(request, timeout=30) as answer:
+                    return answer.status, answer.read()
+            except urllib.error.HTTPError as answer:
+                with answer:
+                    return answer.code, answer.read()
+        wrong = {"Authorization": "Bearer not-the-key", "X-Fleet-Caller": "agent nova", "X-Test-Source": "127.0.0.5"}
+        nova = dict(wrong, Authorization=f"Bearer {keys['nova']}")
+        ran = self.root / "git-ran"
+        with patch.object(hub, "CODE_BACKEND", ["sh", "-c", f"touch {ran}; exit 1"]):     # it marks each start
+            for name, body in (("ls-refs", ls_refs), ("fetch", fetch)):
+                with self.subTest(command=name):
+                    self.assertEqual(post(body), (403, (words["key_required"] + "\n").encode()))
+                    self.assertEqual(post(body, **wrong), (403, (words["agent"].format(name="nova") + "\n").encode()))
+        self.assertFalse(ran.exists())          # git started for none of them
+        status, said = post(ls_refs, **nova)
+        self.assertEqual(status, 200)
+        self.assertIn(f"{self.config} refs/heads/config".encode(), said)
+        status, said = post(fetch, **nova)
+        self.assertEqual(status, 200)
+        self.assertIn(b"packfile\n", said)
+        self.assertTrue(self.runs_free())
+
+    def readings(self, t0, **features):
+        """The status readings of the fleet of readers(): nova's helper and the services of worker-5, worker-6 and the
+        hub's own machine read now; lea's reading is older than CODE_KEYED_SEEN; kai has no server of its own and
+        ghost is in no team.json, though both read now. `features`: the names that each reading gives."""
+        for agent, at in (("nova", t0), ("lea", t0 - hub.CODE_KEYED_SEEN - 60), ("kai", t0), ("ghost", t0)):
+            hub.q("INSERT OR REPLACE INTO machine_status(agent,data,reported) VALUES(?,?,?)",
+                  (agent, json.dumps({"features": features.get(agent, [hub.CODE_FEATURE])}), at))
+        for server in ("worker-5", "worker-6", "hub"):
+            hub.q("INSERT OR REPLACE INTO server_status(server,data,reported) VALUES(?,?,?)",
+                  (server, json.dumps({"features": features.get(server.replace("-", "_"), [hub.CODE_FEATURE])}), t0))
+
+    def test_step_c_waits_for_each_live_machine_its_feature_and_each_reader_with_its_key_of_now(self):
+        """R5 and the reads of 28 November 2026: step (c) waits for each agent with a server of its own and each server
+        that read their machine in CODE_KEYED_SEEN; for each, its helper's word that every path of the machine is keyed
+        (CODE_FEATURE), since the helper's fetch is one reader of many that share its key; a keyed read of each, also of
+        a Linux server's vault program, younger than CODE_KEYED_SEEN, since this change's first look, with its key of
+        now, but of the hub's own machine its word alone (its service may read by its path, and hub.sh's clone of it
+        fetches over git:// until a release moves it); and the owner's computer only on a fleet that takes releases
+        early, the only one whose owner's Mac reads the configuration."""
+        keys = self.readers()
+        self.with_read_output()
+        t0 = hub.now()
+        hub.kv_set(hub.CODE_KEYED_SINCE, t0 - 10)
+        self.readings(t0, worker_6=[])
+        self.assertEqual(hub.config_keyed_waits(hub.now()),
+                         [("agent", "nova", "read"), ("server", "worker-5", "read"), ("vault", "worker-5", "read"),
+                          ("server", "worker-6", "feature"), ("server", "worker-6", "read")])
+        hub.TEAM["settings"] = {"releases.early": True}
+        self.assertEqual(hub.config_keyed_waits(hub.now())[-1], ("owner", "owner", "read"))
+        for reader in ((keys["nova"], "agent nova", "127.0.0.5"), (keys["worker-5"], "server", "127.0.0.7"),
+                       (keys["worker-5"], "server", "127.0.0.7", "vault"), (keys["worker-6"], "server", "127.0.0.8")):
+            self.assertEqual(self.refs(*reader)[0], 0, reader)
+        self.readings(t0)
+        self.assertEqual(hub.config_keyed_waits(hub.now()), [("owner", "owner", "read")])
+        del hub.TEAM["settings"]
+        self.assertEqual(hub.config_keyed_waits(hub.now()), [])
+        self.readings(t0, nova=[])
+        self.assertEqual(hub.config_keyed_waits(hub.now()), [("agent", "nova", "feature")])
+        self.readings(t0)
+        made = hub.agent_key("nova")["created"]
+        hub.q("UPDATE agent_keys SET created=? WHERE agent='nova'", (made + 1,))     # a new key since its read
+        self.assertEqual(hub.config_keyed_waits(hub.now()), [("agent", "nova", "read")])
+        hub.q("UPDATE agent_keys SET created=? WHERE agent='nova'", (made,))
+        hub.q("UPDATE config_reads SET last=? WHERE name='worker-6'", (t0 - hub.CODE_KEYED_SEEN - 60,))
+        hub.q("UPDATE config_reads SET last=? WHERE kind='vault'", (t0 - 20,))      # before this change's first look
+        self.assertEqual(hub.config_keyed_waits(hub.now()),
+                         [("vault", "worker-5", "read"), ("server", "worker-6", "read")])
+        self.readings(t0, hub=[])
+        self.assertEqual(hub.config_keyed_waits(hub.now()),
+                         [("server", "hub", "feature"), ("vault", "worker-5", "read"), ("server", "worker-6", "read")])
+
+    def test_fleet_gits_processes_end_while_systemd_still_has_its_unit_loaded(self):
+        """Door's NIT of round 15: a fleet-git whose unit file went while systemd still has it loaded (no daemon-reload
+        since) still runs its daemon and its sessions, so the hub asks systemd (LoadState) and ends them; "not-found",
+        or a home with no folder of units, has none. The bug: a session of before that outlives step (c) because the
+        file is gone."""
+        folder = Path(self.root, ".config", "systemd", "user")
+        state, kill, killed = Path(self.root, "state.sh"), Path(self.root, "kill.sh"), Path(self.root, "killed")
+        kill.write_text(f"#!/bin/sh\necho killed >> {killed}\n")
+        kill.chmod(0o755)
+        for answer, there, ends in (("loaded", True, True), ("not-found", True, False), ("loaded", False, False)):
+            with self.subTest(answer=answer, folder=there):
+                if there:
+                    folder.mkdir(parents=True, exist_ok=True)
+                elif folder.exists():
+                    shutil.rmtree(Path(self.root, ".config"))
+                state.write_text(f"#!/bin/sh\necho {answer}\n")
+                state.chmod(0o755)
+                with contextlib.suppress(FileNotFoundError):
+                    killed.unlink()
+                with patch.object(hub, "CODE_GIT_STATE", [str(state)]), \
+                        patch.object(hub, "CODE_GIT_KILL", [str(kill)]), patch.object(hub, "CODE_GIT_SYSTEMD", True):
+                    self.assertTrue(hub.config_git_sessions_ended())
+                self.assertEqual(killed.exists(), ends)
+
+    def test_fleet_gits_processes_end_by_their_cgroup_when_systemctl_cannot(self):
+        """Door's SHOULD (c) of round 16 and MUSTs of rounds 17 and 18: when systemctl cannot end fleet-git's processes
+        (no user bus, a hub started by hand), the hub sends SIGTERM to each process of its user whose cgroup names
+        fleet-git.service, and counts it as done only when each of them ended within 5 seconds, by its pidfd where the
+        system has them, else by the state in /proc; never by ps, whose exit 1 also says its own fault. With no /proc,
+        or when a read fails for another cause than a process that ended (EMFILE), it is not done. The bugs: a session
+        of before that outlives step (c) because systemctl had no bus, or because a read or a ps failed under fd
+        pressure and read as "it ended"."""
+        unit = Path(self.root, ".config", "systemd", "user", "fleet-git.service")
+        unit.parent.mkdir(parents=True, exist_ok=True)
+        unit.write_text("[Service]\n")
+        kill = Path(self.root, "kill.sh")
+        kill.write_text("#!/bin/sh\necho 'Failed to connect to bus: No medium found' >&2\nexit 1\n")
+        kill.chmod(0o755)
+        broken_ps = Path(self.root, "ps")
+        broken_ps.write_text("#!/bin/sh\nexit 1\n")         # procps's exit 1 of a fault of its own
+        broken_ps.chmod(0o755)
+        proc, real_open = Path(self.root, "proc"), open
+
+        def member(script):
+            one = subprocess.Popen(["sh", "-c", script], start_new_session=True)
+            self.addCleanup(lambda: one.poll() is None and os.killpg(one.pid, signal.SIGKILL))
+            time.sleep(0.2)
+            Path(proc, str(one.pid)).mkdir(parents=True)
+            Path(proc, str(one.pid), "cgroup").write_text(
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/fleet-git.service\n")
+            Path(proc, str(one.pid), "stat").symlink_to(f"/proc/{one.pid}/stat")    # its live state
+            return one
+
+        def ended(pidfds=True, pressed=None):
+            def reads(path, *args, **kw):
+                if pressed and str(path).endswith(pressed):
+                    raise OSError(errno.EMFILE, "Too many open files")
+                return real_open(path, *args, **kw)
+            with patch.object(hub, "CODE_GIT_KILL", [str(kill)]), patch.object(hub, "CODE_GIT_SYSTEMD", True), \
+                    patch.object(hub, "KIT_PROC", str(proc)), patch.object(hub, "KIT_PS", str(broken_ps)), \
+                    patch.object(hub, "CODE_PIDFD", pidfds and hub.CODE_PIDFD), \
+                    patch.object(hub, "open", reads, create=True):
+                return hub.config_git_sessions_ended()
+        for pidfds in (True, False):
+            for script, ends in (("sleep 60", True), ("trap '' TERM; sleep 60", False)):
+                with self.subTest(pidfds=pidfds, script=script):
+                    one = member(script)
+                    self.assertEqual(ended(pidfds), ends)       # a ps that fails changes nothing of it
+                    self.assertEqual(one.poll() is not None or not hub.kit_pid_alive(one.pid), ends)
+                    shutil.rmtree(proc)
+            for pressed in ("/cgroup", "/stat"):
+                with self.subTest(pidfds=pidfds, pressed=pressed):
+                    one = member("trap '' TERM; sleep 60")
+                    self.assertFalse(ended(pidfds, pressed))    # EMFILE: not done
+                    shutil.rmtree(proc)
+        with patch.object(hub, "CODE_GIT_KILL", [str(kill)]), patch.object(hub, "CODE_GIT_SYSTEMD", True), \
+                patch.object(hub, "KIT_PROC", str(Path(self.root, "no-proc"))):
+            self.assertFalse(hub.config_git_sessions_ended())
+        alive = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(alive.kill)
+        with patch.object(hub, "KIT_PROC", str(Path(self.root, "no-proc"))), \
+                patch.object(hub, "KIT_PS", str(broken_ps)):
+            self.assertTrue(hub.kit_pid_alive(alive.pid))           # a ps that fails: it runs, for every caller
+
+    def test_a_start_after_step_c_tries_again_an_end_of_fleet_gits_sessions_that_failed(self):
+        """Door's NIT of round 16: a start of the hub after step (c), whose git daemon's setting is off, tries again an
+        end of fleet-git's processes that systemd did not confirm before (CODE_SESSIONS_DUE), with the user's own bus
+        (XDG_RUNTIME_DIR, Door's SHOULD (b) of round 16). The bugs: a session of before that only a look would end,
+        and a hub started by hand whose systemctl reaches no systemd."""
+        unit = Path(self.root, ".config", "systemd", "user", "fleet-git.service")
+        unit.parent.mkdir(parents=True, exist_ok=True)
+        unit.write_text("[Service]\n")
+        said = Path(self.root, "kill.env")
+        kill = Path(self.root, "kill.sh")
+        kill.write_text(f"#!/bin/sh\necho \"$XDG_RUNTIME_DIR\" >> {said}\n")
+        kill.chmod(0o755)
+        hub.kv_set(hub.CODE_KEYED_ONLY, hub.now() - 60)
+        subprocess.run(["git", "--git-dir", str(self.served), "config", "daemon.uploadpack", "false"], check=True)
+        hub.kv_set(hub.CODE_SESSIONS_DUE, hub.now() - 30)
+        environment = dict(os.environ, XDG_RUNTIME_DIR="/run/user/0")    # another user's folder (Door's NIT)
+        with patch.object(hub, "CODE_GIT_KILL", [str(kill)]), patch.object(hub, "CODE_GIT_SYSTEMD", True), \
+                patch.dict(os.environ, environment, clear=True):
+            hub.config_keyed_start(hub.now())
+        self.assertEqual(said.read_text(), f"/run/user/{os.getuid()}\n")
+        self.assertIsNone(hub.kv_get(hub.CODE_SESSIONS_DUE))
+
+    def test_step_c_begins_after_git_daemon_is_off_with_one_line_and_each_look_keeps_it_off(self):
+        """While step (c) waits, the log names what it waits for, once a day. Once nothing waits, git daemon is told
+        to serve the repository no more first, then every process of fleet-git ends (an upload-pack of a connection of
+        before reads the refs at each command of protocol v2, Door's MUST 1 of route 2 round 4), and only when systemd
+        says that it did, the mark's fleet key and the hub's time follow, with one line. Each later look
+        sets git daemon off again, so a copy of the repository that comes back while the hub runs cannot serve `config`
+        over git://: the looks run on a thread of their own, which a tick() that fails or hangs cannot hold."""
+        keys = self.readers()
+        self.with_read_output()
+        t0 = hub.now()
+        hub.kv_set(hub.CODE_KEYED_SINCE, t0 - 10)
+        self.readings(t0)
+        for reader in ((keys["worker-5"], "server", "127.0.0.7"), (keys["worker-5"], "server", "127.0.0.7", "vault"),
+                       (keys["worker-6"], "server", "127.0.0.8")):
+            self.assertEqual(self.refs(*reader)[0], 0, reader)
+        daemon = ["git", "--git-dir", str(self.served), "config", "--get", "daemon.uploadpack"]
+
+        def look():
+            hub.CODE_KEYED["at"] = None
+            hub.config_keyed_check(hub.now())
+
+        def said(words):
+            return [r["what"] for r in hub.q("SELECT what FROM log") if words in r["what"]]
+        ran_long = time.monotonic() - hub.MACHINE_STALE - 1         # the hub's process ran past its first minutes
+        with patch.dict(hub.CODE_KEYED, {"at": None, "told": set(), "started": ran_long, "clock": None}):
+            look()
+            look()
+            self.assertEqual(said("once each of these does so"),
+                             ["Only the fleet's own machines will read its configuration once each of these does so "
+                              "with its key: agent nova has not read it with its key"])
+            hub.kv_set(hub.CODE_KEYED_TOLD, t0 - hub.CODE_KEYED_TELL - 1)
+            look()
+            self.assertEqual(len(said("once each of these does so")), 2)
+            self.assertFalse(hub.config_keyed_only())
+            self.assertNotEqual(subprocess.run(daemon, capture_output=True).returncode, 0)
+            self.assertEqual(self.refs(keys["nova"], "agent nova", "127.0.0.5")[0], 0)
+            unit = Path(self.root, ".config", "systemd", "user", "fleet-git.service")      # a Linux hub's fleet-git
+            unit.parent.mkdir(parents=True, exist_ok=True)
+            unit.write_text("[Service]\n")
+            session = subprocess.Popen(["sleep", "60"])     # an upload-pack of a git:// connection of before
+            self.addCleanup(session.kill)
+            kill, broken = Path(self.root, "kill.sh"), Path(self.root, "broken")
+            kill.write_text(f"#!/bin/sh\n[ -e {broken} ] && {{ echo 'Failed to kill unit' >&2; exit 1; }}\n"
+                            f"kill {session.pid}\n")
+            kill.chmod(0o755)
+            broken.touch()
+            fleet_key = ["git", "--git-dir", str(self.served), "config", "--get", hub.CODE_REPO_FLEET]
+            with patch.object(hub, "CODE_GIT_KILL", [str(kill)]), patch.object(hub, "CODE_GIT_SYSTEMD", True), \
+                    patch.object(hub, "config_git_cgroup_ended", lambda: False):     # and no fallback could
+                look()                  # systemd did not end fleet-git's processes: no step (c), no fleet key
+                self.assertFalse(hub.config_keyed_only())
+                self.assertIsNone(session.poll())
+                self.assertNotEqual(subprocess.run(fleet_key, capture_output=True).returncode, 0)
+                self.assertTrue(said("could not end the git:// connections of before step (c)"))
+                broken.unlink()
+                look()
+            self.assertIsNotNone(session.wait(10))          # the session of before ended before step (c) began
+            self.assertTrue(hub.config_keyed_only())
+            self.assertEqual(subprocess.run(daemon, capture_output=True, text=True).stdout.strip(), "false")
+            look()
+            self.assertEqual(len(said("so from now on only they read it")), 1)
+            subprocess.run(["git", "--git-dir", str(self.served), "config", "--unset", "daemon.uploadpack"],
+                           check=True)
+            passes = []
+
+            class Stop(BaseException):
+                pass
+
+            class Clock:
+                def __getattr__(self, name):
+                    return getattr(time, name)
+
+                def sleep(self, _seconds):
+                    passes.append(1)
+                    if len(passes) > 1:
+                        raise Stop          # the timers' second pass: the test has its one look
+            hub.CODE_KEYED["at"] = None
+            opened, ls_refs = git_v2_session(self.served)       # a session that opened while it was on
+            self.addCleanup(opened.kill)
+            self.assertIn(f"refs/heads/{hub.CONFIG_BRANCH}", ls_refs())
+            kill.write_text(f"#!/bin/sh\n[ -e {broken} ] && exit 1\nkill {opened.pid}\n")
+            broken.touch()
+            with patch.object(hub, "time", Clock()), patch.dict(hub.CFG, {"tick": 0}), \
+                    patch.object(hub, "tick", lambda: 1 / 0), self.assertRaises(Stop), \
+                    patch.object(hub, "CODE_GIT_KILL", [str(kill)]), patch.object(hub, "CODE_GIT_SYSTEMD", True), \
+                    patch.object(hub, "config_git_cgroup_ended", lambda: False):
+                hub.config_keyed_timer()            # its own thread: tick() is no part of it
+            self.assertIsNotNone(hub.kv_get(hub.CODE_SESSIONS_DUE))     # systemd did not do it: the next look tries
+            self.assertIn(f"refs/heads/{hub.CONFIG_BRANCH}", ls_refs())  # the hole that it closes
+            broken.unlink()
+            with patch.object(hub, "CODE_GIT_KILL", [str(kill)]), patch.object(hub, "CODE_GIT_SYSTEMD", True):
+                look()
+            self.assertIsNotNone(opened.wait(10))
+            self.assertIsNone(hub.kv_get(hub.CODE_SESSIONS_DUE))
+            self.assertIsNotNone(hub.CODE_KEYED["started"])     # the hold after a start begins with the looks
+        self.assertEqual(subprocess.run(daemon, capture_output=True, text=True).stdout.strip(), "false")
+        self.assertEqual(said("set to serve the fleet's repository again"),
+                         ["git daemon was set to serve the fleet's repository again, and the hub set it off again"])
+
+
+    def test_step_c_waits_without_the_read_output_tool_and_without_the_repository_folder(self):
+        """Door's reads of 28 November 2026: step (c) does not start while this hub has no fleet tool read_output
+        (CODE_TOOL), with which a session reads the outputs of other tasks that it read with `git fetch origin` before,
+        and it starts once the tool is there; nor while the fleet's repository is not at the folder that the hub names,
+        since the git service may then serve a folder of another name; nor while git could not write the setting that
+        stops git daemon (the validator's H2), or did not answer within CODE_GIT_LIMIT seconds: then the next look
+        tries again. The log says each, once."""
+        keys = self.readers()
+        self.without_read_output()          # a hub of before the tool
+        t0 = hub.now()
+        hub.kv_set(hub.CODE_KEYED_SINCE, t0 - 10)
+        self.readings(t0)
+        for reader in ((keys["nova"], "agent nova", "127.0.0.5"), (keys["worker-5"], "server", "127.0.0.7"),
+                       (keys["worker-5"], "server", "127.0.0.7", "vault"), (keys["worker-6"], "server", "127.0.0.8")):
+            self.assertEqual(self.refs(*reader)[0], 0, reader)
+        self.assertEqual(hub.config_keyed_waits(hub.now()), [("tool", hub.CODE_TOOL, "tool")])
+
+        def look():
+            hub.CODE_KEYED["at"] = None
+            hub.config_keyed_check(hub.now())
+        ran_long = time.monotonic() - hub.MACHINE_STALE - 1         # the hub's process ran past its first minutes
+        with patch.dict(hub.CODE_KEYED, {"at": None, "told": set(), "started": ran_long, "clock": None}):
+            look()
+            self.assertFalse(hub.config_keyed_only())
+            self.with_read_output()
+            with patch.object(hub, "served_repository", lambda: "gone.git"):
+                look()
+                look()
+                self.assertFalse(hub.config_keyed_only())
+            real = hub.code_git
+
+            def refused(*args, **kw):       # git could not write the setting: git daemon serves on
+                if args[-2:] == ("daemon.uploadpack", "false"):
+                    return 1, "", "could not lock config file"
+                return real(*args, **kw)
+            with patch.object(hub, "code_git", refused):
+                look()
+                look()
+                self.assertFalse(hub.config_keyed_only())
+            slow = self.root / "slow-bin"           # a git that does not answer: the look stops at the limit
+            slow.mkdir()
+            (slow / "git").write_text(f"#!/bin/sh\nexec {shutil.which('sleep')} 30\n")
+            os.chmod(slow / "git", 0o755)
+            began = time.monotonic()
+            with patch.object(hub, "CODE_PATH", str(slow)), patch.object(hub, "CODE_GIT_LIMIT", 1):
+                look()
+            self.assertLess(time.monotonic() - began, 10)
+            self.assertFalse(hub.config_keyed_only())
+            look()
+            self.assertTrue(hub.config_keyed_only())
+        said = [r["what"] for r in hub.q("SELECT what FROM log")]
+        self.assertEqual([w for w in said if "read_output" in w],
+                         ["Only the fleet's own machines will read its configuration once each of these does so with "
+                          "its key: tool read_output is not a tool of this hub yet"])
+        self.assertEqual(len([w for w in said if "gone.git, so the hub cannot tell git daemon" in w]), 1)
+        self.assertEqual(len([w for w in said if "could not write the mark of step (c)" in w]), 1)   # the mark first
+        self.assertEqual([w for w in said if "could not lock" in w],
+                         ["git daemon could not be told to serve the fleet's repository no more: could not lock config "
+                          "file"])
+
+    def as_its_own_origin(self):
+        """The hub's checkout as hub.sh makes it for a restore: its origin is the repository that the git service
+        serves, on the configuration ref."""
+        for patcher in (patch.object(hub, "config_kit_origin", lambda: os.path.realpath(self.served)),
+                        patch.object(hub, "config_ref", lambda: hub.CONFIG_BRANCH)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def ready(self):
+        """readers(), with everything that step (c) waits for done: this hub has read_output, each live machine names
+        CODE_FEATURE, and each reader read with its key. The keys by reader."""
+        keys = self.readers()
+        self.with_read_output()
+        t0 = hub.now()
+        hub.kv_set(hub.CODE_KEYED_SINCE, t0 - 10)
+        self.readings(t0)
+        for reader in ((keys["nova"], "agent nova", "127.0.0.5"), (keys["worker-5"], "server", "127.0.0.7"),
+                       (keys["worker-5"], "server", "127.0.0.7", "vault"), (keys["worker-6"], "server", "127.0.0.8")):
+            self.assertEqual(self.refs(*reader)[0], 0, reader)
+        self.assertEqual(hub.config_keyed_waits(hub.now()), [])
+        return keys
+
+    def test_step_c_waits_for_the_owners_app(self):
+        """The validator's CH-S4 and CH-S7: step (c) waits for the app of the owner's computer, the Mac app or the PC
+        app, while its newest word (X-Fleet-Draws, with the owner's key of now and in this generation) does not name
+        CODE_APP_FEATURE, since
+        its machine update runs git fetch over SSH with no key until Setup's app step; an app that no read showed in
+        CODE_KEYED_SEEN is not waited for, and a program that reads the state with no such header is no app."""
+        keys = self.readers()
+        self.with_read_output()
+        t0 = hub.now()
+        hub.kv_set(hub.CODE_KEYED_SINCE, t0 - 10)
+        self.readings(t0)
+        for reader in ((keys["nova"], "agent nova", "127.0.0.5"), (keys["worker-5"], "server", "127.0.0.7"),
+                       (keys["worker-5"], "server", "127.0.0.7", "vault"), (keys["worker-6"], "server", "127.0.0.8")):
+            self.assertEqual(self.refs(*reader)[0], 0, reader)
+        self.assertEqual(hub.config_keyed_waits(hub.now()), [])
+        app = [("app", "owner", "app")]
+        self.app_says("need_pictures")
+        self.assertEqual(hub.config_keyed_waits(hub.now()), app)
+        self.app_says(hub.CODE_APP_FEATURE, key=sha("the key that the owner's computer had before"))
+        self.assertEqual(hub.config_keyed_waits(hub.now()), app)
+        self.app_says(hub.CODE_APP_FEATURE, db="another-generation")        # records that came back from a copy
+        self.assertEqual(hub.config_keyed_waits(hub.now()), app)
+        self.assertTrue(hub.keep_owner_computer(sha(keys["owner"]), "windows", []))     # the owner's computer is a PC
+        self.assertEqual(hub.owner_computer()["kind"], "windows")
+        self.app_says("need_pictures")              # the PC app's read: its machine update fetches with no key too
+        self.assertEqual(hub.config_keyed_waits(hub.now()), app)
+        self.app_says(hub.CODE_APP_FEATURE)
+        self.assertEqual(hub.config_keyed_waits(hub.now()), [])
+        hub.q("DELETE FROM app_draws")
+        self.assertEqual(hub.config_keyed_waits(hub.now()), app)
+        with patch.dict(hub.CODE_KEYED, {"app": None}):
+            hub.draws_heard(hub.DRAWS_COMPUTER, sha(keys["owner"]), None)    # owner_mcp.py or the CLI: no app
+            self.assertIsNone(hub.kv_get(hub.CODE_APP_SEEN))
+            hub.draws_heard(hub.DRAWS_COMPUTER, sha(keys["owner"]), f"need_pictures,{hub.CODE_APP_FEATURE}")
+        self.assertGreaterEqual(float(hub.kv_get(hub.CODE_APP_SEEN)), t0)
+        self.assertEqual(hub.config_keyed_waits(hub.now()), [])
+        hub.q("DELETE FROM app_draws")
+        hub.kv_set(hub.CODE_APP_SEEN, t0 - hub.CODE_KEYED_SEEN - 60)       # no app of it read in that time
+        self.assertEqual(hub.config_keyed_waits(hub.now()), [])
+        hub.kv_set(hub.CODE_APP_SEEN, None)
+        self.assertEqual(hub.config_keyed_waits(hub.now()), app)            # none kept since this change began
+        hub.kv_set(hub.CODE_KEYED_SINCE, t0 - hub.CODE_KEYED_SEEN - 60)
+        self.assertEqual(hub.config_keyed_waits(hub.now()), [])
+
+    def test_step_c_waits_until_the_hubs_vault_program_fetches_from_the_repositorys_own_path(self):
+        """The validator's CH-S5, CH-S6, CH-M2, CH-S8 and CH-M3: step (c) waits while the vault program of the hub's
+        machine is not, byte for byte, the text of Setup's local template for the real path of the repository that the
+        hub serves (Setup's vault.program_text of vault.local_source). So no form of the shell can give $repo
+        another value: a byte changed, an appended `eval`, a `read repo`, a second assignment, a here-document, a break
+        of a line, another path, a link to that folder, /code/ or git:// each keep it waiting. While the hub's code has
+        no local template, step (c) waits too. A hub machine with no vault broker is not waited for: its program
+        fetches nothing. And the file must be one regular file that root alone can write, read as UTF-8, and a FIFO
+        there never holds the look."""
+        self.ready()
+        path, served = Path(hub.CODE_VAULT_PROGRAM), os.path.realpath(self.served)
+
+        def waits():
+            return hub.config_keyed_waits(hub.now())
+        self.program(hubsetup.vault_program_script(served))
+        self.assertEqual(waits(), [("vault", "hub", "path")])          # the git form with the path: no local form
+        good = self.local_template()
+        self.program(good)
+        with patch.object(hubsetup.vault, "program_text", None):       # a hub's code with no local template
+            self.assertEqual(waits(), [("vault", "hub", "release")])
+        self.assertEqual(waits(), [])
+        self.program(hubsetup.vault_program_script("git://127.0.0.2/fleet-pilot.git"))
+        os.remove(hub.CODE_VAULT_CONF)              # a hub whose own server takes no agents: no broker, and its
+        self.assertEqual(waits(), [])               # program stops at its first check and fetches nothing
+        Path(hub.CODE_VAULT_CONF).mkdir()           # not one regular file: it may be a broker
+        self.assertEqual(waits(), [("vault", "hub", "unread")])
+        os.rmdir(hub.CODE_VAULT_CONF)
+        (self.root / "link.git").symlink_to(self.served)
+        changed = good.replace("exit 0\n", "exit 1\n", 1)
+        for name, text, wait in (
+                ("one byte changed", changed, "release"), ("an eval after it", good + 'eval "repo=$1"\n', "release"),
+                ("a read of repo", good.replace("umask 077\n", "read repo </dev/null || :\numask 077\n"), "release"),
+                ("a line end after it", good + "\n", "release"), ("a BOM before it", "\ufeff" + good, "release"),
+                ("another user", self.local_template(user="someone-else"), "release"),
+                ("another release", self.local_template(release={"lock": "/run/fleet-vault-program.lock"}), "release"),
+                ("a second assignment", good + "repo=git://127.0.0.2/fleet-pilot.git\n", "git"),
+                ("CRLF", good.replace("\n", "\r\n"), "path"),
+                ("the git:// template", hubsetup.vault_program_script("git://127.0.0.2/fleet-pilot.git"), "git"),
+                ("the /code/ address", hubsetup.vault_program_script("http://127.0.0.2:8765/code/fleet-pilot.git"),
+                 "path"),
+                ("a link to the folder", hub.hubsetup.vault.program_text(
+                    {"kind": "local", "repo": str(self.root / "link.git"), "user": pwd.getpwuid(os.getuid()).pw_name}),
+                 "path")):
+            self.program(text)
+            with self.subTest(shape=name):
+                self.assertEqual(waits(), [("vault", "hub", wait)])
+        self.program(good.encode().replace(b"umask 077\n", b"umask 077 # \xff\n", 1))     # no UTF-8
+        self.assertEqual(waits(), [("vault", "hub", "unread")])
+        self.program(good, mode=0o775)          # its group can write it
+        self.assertEqual(waits(), [("vault", "hub", "owner")])
+        self.program(good)
+        with patch.object(hub, "CODE_VAULT_OWNER", os.getuid() + 1):      # not root's: the hub's user's, as in a test
+            self.assertEqual(waits(), [("vault", "hub", "owner")])
+        real = self.root / "the-program"
+        real.write_text(good)
+        unread = [("vault", "hub", "unread")]
+        for there in ("link", "folder", "fifo"):
+            path.unlink() if path.is_symlink() or path.is_file() or path.is_fifo() else path.rmdir()
+            {"link": lambda: path.symlink_to(real), "folder": path.mkdir, "fifo": lambda: os.mkfifo(path)}[there]()
+            said = []
+            look = threading.Thread(target=lambda: said.append(waits()), daemon=True)
+            look.start()
+            look.join(10)
+            if look.is_alive():             # it waits for a writer: one comes, so that the look ends, and the test fails
+                os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))
+                look.join(10)
+                self.fail(f"the look of step (c) waited on a {there} at the vault program's path")
+            self.assertEqual(said, [unread], there)
+        self.assertEqual((self.vault_program, self.vault_conf), (hubsetup.VAULT_UPDATE, hubsetup.VAULT_CONF))
+
+    def test_after_step_c_its_mark_comes_back_with_a_restore_and_the_log_says_when_the_vault_cannot_fetch(self):
+        """Step (c) does not end: records from before it that come back with a restore (no CODE_KEYED_ONLY) while git
+        daemon serves the repository no more, and that repository holds step (c)'s own mark with this fleet's id, get
+        its mark again at the next look, before anything else, though a reader is still waited for. And after step
+        (c), while the vault program of the hub's machine cannot fetch (a repair by hub.sh writes its git:// address
+        there again), and while git does not answer within its limit, so that git daemon may still serve, the log says
+        each once a day; step (c) stays."""
+        self.ready()
+        t0 = hub.now()
+        self.assertEqual(hub.config_daemon_off(str(self.served)), "set")
+        hub.kv_set(hub.CODE_KEYED_ONLY, t0)
+        self.program(hubsetup.vault_program_script("git://127.0.0.2/fleet-pilot.git"))
+
+        def look(at=None):
+            hub.CODE_KEYED["at"] = None
+            hub.config_keyed_check(hub.now() if at is None else at)
+
+        def said(words):
+            return [r["what"] for r in hub.q("SELECT what FROM log") if words in r["what"]]
+        with patch.dict(hub.CODE_KEYED, {"at": None, "told": set(), "started": time.monotonic()}):
+            look()
+            look()
+            self.assertEqual(said("an update of the hub's central vault cannot fetch"),
+                             [f"The vault program of the hub's machine ({hub.CODE_VAULT_PROGRAM}) still fetches "
+                              f"over git://, so an update of the hub's central vault cannot fetch its vault.py: "
+                              f"{hub.CODE_VAULT_FIX}"])
+            self.assertIn(f"the vault program of the hub's machine still fetches over git://: {hub.CODE_VAULT_FIX}",
+                          hub.config_keyed_reading(hub.now())["notes"])      # the doctor reading says it too
+            look(t0 + hub.CODE_KEYED_TELL + 1)
+            self.assertEqual(len(said("an update of the hub's central vault cannot fetch")), 2)
+            self.program(self.local_template())
+            look(t0 + 2 * hub.CODE_KEYED_TELL + 2)
+            self.assertEqual(len(said("an update of the hub's central vault cannot fetch")), 2)
+            self.assertTrue(hub.config_keyed_only())
+            slow = self.root / "slow-bin"           # a git that does not answer: git daemon may still serve
+            slow.mkdir()
+            (slow / "git").write_text(f"#!/bin/sh\nexec {shutil.which('sleep')} 30\n")
+            os.chmod(slow / "git", 0o755)
+            with patch.object(hub, "CODE_PATH", str(slow)), patch.object(hub, "CODE_GIT_LIMIT", 1):
+                look(t0 + 3 * hub.CODE_KEYED_TELL)
+                look(t0 + 3 * hub.CODE_KEYED_TELL + 60)
+            self.assertEqual(said("may still serve the fleet's repository over git://"),
+                             ["git gave no answer about the setting of git daemon (a fault of git, or none within 1 s), "
+                              "or could not write it, so git daemon may still serve the fleet's repository over git://: "
+                              "the next look tries again"])
+            self.assertEqual(hub.config_repo_mark(str(self.served)), (t0, hub.fleet_id()))
+            hub.kv_set(hub.CODE_KEYED_ONLY, None)       # the records of a copy from before step (c)
+            self.readings(t0, nova=[])                  # in which a reader is still waited for
+            look()
+            self.assertTrue(hub.config_keyed_only())
+        self.assertEqual(len(said("Step (c) holds again")), 1)
+
+    def test_the_health_reading_names_what_step_c_waits_for_and_when_it_began(self):
+        """Door's condition 3: a fleet whose step (c) still waits says why in its health reading (GET /ui/health,
+        `config_ref`, which the owner's tools read), by each reader and in plain words, so that nobody reads it as
+        done; once step (c) holds, it says since when. Of a joined server's vault program it says only whether a
+        keyed vault read came. It is no warning: no element of the owner's screen draws it, and
+        the read writes nothing."""
+        keys = self.ready()
+        self.app_says("need_pictures")
+        self.program(hubsetup.vault_program_script("git://127.0.0.2/fleet-pilot.git"))
+        since = hub.kv_get(hub.CODE_KEYED_SINCE)
+        patcher = patch.dict(hub.CODE_KEYED, {"started": time.monotonic() - hub.MACHINE_STALE - 1})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        owner = {"Authorization": f"Bearer {keys['owner']}", "X-Fleet-Client": "founderizer-swift/1/test"}
+        status, health = self.request("/ui/health?db=test-generation", headers=owner)
+        self.assertEqual(status, 200, health)
+        came = "vault worker-5: a keyed vault read came (the hub cannot tell which program of that server sent it)"
+        self.assertEqual(health["config_ref"], {"keyed_only": False, "since": None, "waits": [
+            {"reader": "app owner", "why": "does not say machine_update_keyed yet"},
+            {"reader": "vault hub", "why": "still fetches over git://"}], "notes": [came]})
+        self.assertNotIn("config_ref", {w["kind"] for w in health["warnings"]})
+        # Vault's point of round 9: of a joined server the reading says that a keyed vault read came, or did not:
+        # the server's service user holds the same key, so it never says that root's program fetches with it
+        hub.q("DELETE FROM config_reads WHERE kind='vault' AND name='worker-5'")
+        health = self.request("/ui/health?db=test-generation", headers=owner)[1]
+        self.assertIn({"reader": "vault worker-5", "why": "sent no keyed vault read yet"}, health["config_ref"]["waits"])
+        self.assertEqual(health["config_ref"]["notes"], [])
+        self.assertEqual((hub.kv_get(hub.CODE_KEYED_SINCE), hub.kv_get(hub.CODE_KEYED_LAST)), (since, None))
+        hub.kv_set(hub.CODE_KEYED_SINCE, None)          # a hub that made no look yet: the read keeps no first one
+        self.assertEqual(self.request("/ui/health?db=test-generation", headers=owner)[0], 200)
+        self.assertIsNone(hub.kv_get(hub.CODE_KEYED_SINCE))
+        os.remove(hub.CODE_VAULT_CONF)              # no vault broker on the hub's machine
+        status, health = self.request("/ui/health?db=test-generation", headers=owner)
+        self.assertEqual(health["config_ref"]["notes"], ["no vault broker on the hub's machine: nothing to wait for"])
+        self.assertNotIn({"reader": "vault hub", "why": "still fetches over git://"}, health["config_ref"]["waits"])
+        hub.kv_set(hub.CODE_KEYED_ONLY, 1234.5)
+        status, health = self.request("/ui/health?db=test-generation", headers=owner)
+        self.assertEqual(health["config_ref"], {"keyed_only": True, "since": 1234.5, "waits": [],
+                                                "notes": ["no vault broker on the hub's machine: nothing to wait for"]})
+
+    def test_step_c_counts_no_time_while_the_hub_was_off_and_decides_only_after_the_hub_ran_a_while(self):
+        """Door's MUST of round 4 and the reads of round 6: step (c)'s 7 days are of the hub's run time. A hub that was
+        off for 8 days (a closed laptop that holds a Mac hub, or a copy of 8 days ago that came back with the time of
+        its last look) makes no reader old, so step (c) still waits for each one that it waited for. Within one process
+        the wall time that ran ahead of time.monotonic is the gap, so a busy hub whose look came late adds none, and a
+        clock that steps forward by a few minutes at a time adds each step; a clock that went back cuts each gap at now,
+        so a clock that ran 30 days ahead for one look keeps no reading young for 30 days. And no look decides in the
+        first MACHINE_STALE seconds after the looks began: each machine reads its status again first. Then step (c) can
+        go."""
+        self.ready()
+        t0, day = hub.now(), 86400
+        self.readings(t0, nova=[])                  # nova's helper does not say the feature
+        hub.kv_set(hub.CODE_KEYED_LAST, t0)
+        mono = [1000.0]
+
+        class Clock:
+            def __getattr__(self, name):
+                return getattr(time, name)
+
+            def monotonic(self):
+                return mono[0]
+
+        def look(at, ran=0.0, started=None):
+            mono[0] += ran
+            hub.CODE_KEYED["at"] = None
+            hub.CODE_KEYED["started"] = mono[0] - hub.MACHINE_STALE - 1 if started is None else started
+            hub.config_keyed_check(at)
+        with patch.object(hub, "time", Clock()), \
+                patch.dict(hub.CODE_KEYED, {"at": None, "told": set(), "started": None, "clock": None}):
+            look(t0 + 8 * day, ran=5)                   # a new process, after the hub was off for 8 days
+            self.assertFalse(hub.config_keyed_only())
+            self.assertEqual(hub.config_gaps(), [[t0, t0 + 8 * day]])
+            at = t0 + 8 * day + 200
+            look(at, ran=200)                           # a look that came late, and the hub ran all that time
+            self.assertEqual(len(hub.config_gaps()), 1)
+            look(at + 600, ran=600)                     # no look for 10 minutes (a frozen process): a gap all the same
+            self.assertEqual(hub.config_gaps()[-1], [at, at + 600])
+            at += 600
+            look(at + 260, ran=60)                      # the clock stepped 200 s forward
+            self.assertEqual(hub.config_gaps()[-1], [at + 60, at + 260])
+            look(at + 30 * day, ran=60)                 # 30 days ahead for one look
+            self.assertFalse(hub.config_keyed_only())
+            look(at + 380, ran=60)                      # and back
+            self.assertLessEqual(max(b for _, b in hub.config_gaps()), at + 380)
+            self.assertLess(hub.run_age(t0 - 100, at + 380 + 3 * day, hub.config_gaps()), 4 * day)
+            self.assertGreater(hub.run_age(t0 - 100, at + 380 + 3 * day, hub.config_gaps()), 3 * day)
+            self.readings(hub.now())                    # nova says it now
+            look(hub.now(), ran=60, started=mono[0] + 60)   # the looks have just begun
+            self.assertFalse(hub.config_keyed_only())
+            look(hub.now(), ran=60)
+            self.assertTrue(hub.config_keyed_only())
+
+    def test_the_gaps_are_kept_by_run_time_and_the_oldest_become_one_span(self):
+        """The reads of round 6: a gap counts while the run time from its end to now is less than CODE_KEYED_SEEN and a
+        day, whatever their count (a laptop that sleeps often loses none of a week); one older than that changes no
+        reading's age and goes. Past CODE_KEYED_GAPS_KEPT, the two oldest become one span, which only counts more time
+        as off."""
+        t0, day = 10_000_000.0, 86400
+        gaps = [[t0 - 20 * day, t0 - 19 * day], [t0 - 7.5 * day, t0 - 7 * day], [t0 - day, t0 - day + 60]]
+        self.assertEqual(hub.config_gaps_kept(gaps, t0), gaps[1:])      # the first ended 11.5 days of run time ago
+        gaps[1] = [t0 - 9 * day, t0 - 8.5 * day]
+        self.assertEqual(hub.config_gaps_kept(gaps, t0), gaps[2:])      # 8.5 days of run time, less its 60 s
+        many = [[t0 - 1800 * n - 60, t0 - 1800 * n] for n in range(hub.CODE_KEYED_GAPS_KEPT + 5, 0, -1)]   # 4 days
+        kept = hub.config_gaps_kept(many, t0)
+        self.assertEqual(len(kept), hub.CODE_KEYED_GAPS_KEPT)
+        self.assertEqual(kept[0], [many[0][0], many[5][1]])
+        self.assertEqual(kept[1:], many[6:])
+        for at in (t0 - 3 * 3600, t0 - 101 * 3600):         # the second is inside the span
+            self.assertLessEqual(hub.run_age(at, t0, kept), hub.run_age(at, t0, many))
+
+    def test_the_health_reading_is_read_outside_the_lock_and_a_fault_in_it_fails_nothing_else(self):
+        """The reads of round 6: step (c)'s reading may read a file and run git, so GET /ui/health reads it outside the
+        hub's lock, and a fault of it is one item of its `waits`, while the rest of the health read answers. Before the
+        hold after a start ended, it says so first, as the hub has not seen the new readings yet. The error report's
+        warnings do not read it."""
+        keys = self.ready()
+        owner = {"Authorization": f"Bearer {keys['owner']}", "X-Fleet-Client": "founderizer-swift/1/test"}
+        held = []
+
+        def fails(t0, gaps=None, keep=True, came=None):
+            free = []
+
+            def probe():                    # another thread takes the lock, and gives it back itself
+                took = hub.LOCK.acquire(timeout=1)
+                if took:
+                    hub.LOCK.release()
+                free.append(took)
+            other = threading.Thread(target=probe)
+            other.start()
+            other.join()
+            held.append(not free[0])
+            raise RuntimeError("a fault of the reading")
+        with patch.object(hub, "config_keyed_waits", fails), contextlib.redirect_stderr(io.StringIO()), \
+                patch.dict(hub.CODE_KEYED, {"started": time.monotonic()}):
+            status, health = self.request("/ui/health?db=test-generation", headers=owner)
+        self.assertEqual((status, held), (200, [False]), health)
+        self.assertEqual(health["config_ref"]["waits"], [
+            {"reader": "the hub", "why": "started less than 10 minutes ago: each machine reads its status again first"},
+            {"reader": "the hub", "why": "could not read what step (c) waits for"}])
+        self.assertIn("helpers", health)
+        with hub.LOCK:
+            self.assertNotIn("config_ref", hub.health_view())
+
+    def test_at_its_start_the_hub_puts_back_the_mark_and_the_daemon_before_it_serves(self):
+        """Door's SHOULD of round 6 and the validator's CH-S9: a restore of records from before step (c) onto the same
+        machine, while git daemon serves the repository no more and the repository holds step (c)'s own mark with this
+        fleet's id, gets the mark back in the start itself, before the hub serves a request (main), not at the first
+        look after a tick. A `daemon.uploadpack false` that a person set by hand, and another fleet's mark, give none.
+        Once step (c) holds, the start sets git daemon off again. And a time of the first look from a clock that went
+        back since is now."""
+        self.ready()
+        t0, served = hub.now(), str(self.served)
+
+        def mark(fleet):
+            for key, value in ((hub.CODE_REPO_SINCE, repr(t0 - 60)), (hub.CODE_REPO_FLEET, fleet)):
+                subprocess.run(["git", "--git-dir", served, "config", key, value], check=True)
+        self.assertEqual(hub.config_daemon_off(served), "set")         # by hand, as a quick fix of a person's
+        hub.config_keyed_start(t0)
+        self.assertFalse(hub.config_keyed_only())
+        mark("0123456789abcdef")                    # another fleet's records came back onto this repository
+        hub.config_keyed_start(t0)
+        self.assertFalse(hub.config_keyed_only())
+        mark(hub.fleet_id())
+        hub.config_keyed_start(t0)
+        self.assertEqual(float(hub.kv_get(hub.CODE_KEYED_ONLY)), t0 - 60)
+        subprocess.run(["git", "--git-dir", served, "config", "--unset", "daemon.uploadpack"], check=True)
+        hub.config_keyed_start(t0)
+        self.assertEqual(hub.config_daemon_said(served), "false")
+        hub.kv_set(hub.CODE_KEYED_SINCE, t0 + 3600)
+        self.assertEqual(hub.config_keyed_since(t0), t0)
+        self.assertEqual(float(hub.kv_get(hub.CODE_KEYED_SINCE)), t0)
+
+
+    def test_a_fault_of_the_template_keeps_step_c_waiting_and_one_look_runs_at_a_time(self):
+        """The reads of round 7: the hub checks the template's own output once: a text in which the repository's line
+        is not exactly one `repo=` with the real path quoted once is no text that lets step (c) go, also when the file
+        holds just that text, so a fault of the template never passes. And one look runs at a time: a second caller
+        while one runs does nothing."""
+        self.ready()
+        good = self.local_template()
+        for bad in (good + "repo=/elsewhere\n", good.replace("repo=", "repo=x", 1),
+                    good.replace(shlex.quote(os.path.realpath(self.served)), os.path.realpath(self.served) + "\\", 1)):
+            with self.subTest(bad=bad[-40:]), patch.object(hubsetup.vault, "program_text", lambda source, **k: bad):
+                self.assertIsNone(hub.config_vault_text())
+                self.program(bad)
+                self.assertNotEqual(hub.config_keyed_waits(hub.now()), [])
+        self.program(good)
+        self.assertEqual(hub.config_keyed_waits(hub.now()), [])
+        with patch.dict(hub.CODE_KEYED, {"at": None}):
+            self.assertTrue(hub.CODE_KEYED_LOOK.acquire(blocking=False))
+            try:
+                hub.config_keyed_check(hub.now())
+                self.assertIsNone(hub.CODE_KEYED["at"])         # no look ran
+            finally:
+                hub.CODE_KEYED_LOOK.release()
+
+    def test_a_copy_from_after_step_c_closes_the_configuration_before_it_reaches_the_ref(self):
+        """Door's SHOULD of round 7: a copy whose records hold step (c)'s mark, put back also onto a new machine whose
+        repository has no mark, closes the configuration before it is committed: the repository's mark with the copy's
+        fleet id, git daemon's setting off, and the mark in the running hub's records, so neither /code/ nor git://
+        gives the restored configuration with no key until the start that takes it. A copy from before step (c)
+        changes nothing. And the start of a hub runs config_keyed_start before it serves (Door's NIT of round 7). A
+        restore through the route: test_backup_restore's Restore."""
+        self.ready()
+        t0, served = hub.now(), str(self.served)
+        copy = str(self.root / "copy.db")
+        with contextlib.closing(sqlite3.connect(copy)) as db:
+            db.execute("CREATE TABLE kv(k TEXT PRIMARY KEY, v TEXT)")
+            db.commit()
+        self.as_its_own_origin()
+        with hub.config_keyed_restoring(copy, "0123456789abcdef", t0):
+            self.assertIsNone(hub.kv_get(hub.CODE_RESTORING))         # a copy from before step (c): nothing at all
+        self.assertFalse(hub.config_keyed_only())
+        with contextlib.closing(sqlite3.connect(copy)) as db:
+            db.execute("INSERT INTO kv(k,v) VALUES(?,?)", (hub.CODE_KEYED_ONLY, str(t0 - 600)))
+            db.commit()
+        with hub.config_keyed_restoring(copy, "0123456789abcdef", t0):
+            self.assertIsNotNone(hub.kv_get(hub.CODE_RESTORING))      # in flight: a start would put it back
+        self.assertIsNone(hub.kv_get(hub.CODE_RESTORING))
+        self.assertEqual(float(hub.kv_get(hub.CODE_KEYED_ONLY)), t0 - 600)
+        self.assertEqual(hub.config_repo_mark(served), (t0 - 600, "0123456789abcdef"))
+        self.assertEqual(hub.config_daemon_said(served), "false")
+        self.refused(hub.CODE_WORDS["key_required"])
+        started = inspect.getsource(hub.main)
+        self.assertLess(started.index("config_keyed_start("), started.index("hub_server("))
+
+    def test_a_git_that_gives_no_answer_at_the_start_keeps_the_hubs_port_closed_until_it_does(self):
+        """Door's NIT of round 7: after a restore onto the same machine of a copy from before step (c), the start asks
+        git whether step (c) held; while git gives no answer, the hub's port refuses a fetch with no key, the log says
+        so once and config_ref in its notes, and the first look that gets git's answer opens it again (here, a fleet
+        before step (c)). Door's NIT of round 8: a read of the mark with no answer, under a setting that is false, is
+        no answer either, and git's "no mark" is not."""
+        self.ready()
+        slow = self.root / "slow-bin"
+        slow.mkdir()
+        (slow / "git").write_text(f"#!/bin/sh\nexec {shutil.which('sleep')} 30\n")
+        os.chmod(slow / "git", 0o755)
+        with patch.dict(hub.CODE_KEYED, {"unsure": False, "at": None, "told": set()}):
+            with patch.object(hub, "CODE_PATH", str(slow)), patch.object(hub, "CODE_GIT_LIMIT", 1):
+                hub.config_keyed_start(hub.now())
+            self.assertTrue(hub.CODE_KEYED["unsure"])
+            self.refused(hub.CODE_WORDS["key_required"])
+            self.assertIn(hub.CODE_UNSURE, hub.config_keyed_reading(hub.now())["notes"])
+            hub.config_keyed_start(hub.now())
+            self.assertFalse(hub.CODE_KEYED["unsure"])
+            self.assertEqual(self.refs()[:2], (0, self.ALL))
+            self.assertNotIn(hub.CODE_UNSURE, hub.config_keyed_reading(hub.now())["notes"])
+            # Door's NIT of round 8: under a setting that is false, a read of the mark with no answer is unsure too
+            served, real = str(self.served), hub.code_git
+            git("--git-dir", served, "config", "daemon.uploadpack", "false")
+
+            def slow_mark(*args, **kw):
+                return (hub.CODE_GIT_TIMEOUT, "", "git took longer") if "--get-regexp" in args else real(*args, **kw)
+            with patch.object(hub, "code_git", slow_mark):
+                hub.config_keyed_start(hub.now())
+            self.assertTrue(hub.CODE_KEYED["unsure"])
+            self.assertIs(hub.config_repo_mark(served), False)        # no mark, and git said so
+            self.assertFalse(hub.config_keyed_only())
+        said = [r["what"] for r in hub.q("SELECT what FROM log")]
+        self.assertEqual(len([w for w in said if w == hub.CODE_UNSURE]), 1)
+
+    def test_a_mark_with_no_setting_goes_at_the_next_start_so_a_hand_set_daemon_gives_no_step_c(self):
+        """The validator's CH-S11 of round 8 and CH-S12 of round 9: the look that would begin step (c) wrote the
+        mark's time, and git could not write git daemon's setting after it, so step (c) is not on and the mark has no
+        fleet key. A person who sets daemon.uploadpack false by hand while the hub is down gets no step (c) from it at
+        the next start; a start with no setting takes it out (one line in the log), and so does a look, a whole mark
+        and a part of one. After that a hand-set daemon.uploadpack false gives no step (c), at a start nor at the first
+        rule of a look."""
+        self.ready()
+        served, real = str(self.served), hub.code_git
+
+        def refused(*args, **kw):       # git could not write the setting after the mark
+            if args[-2:] == ("daemon.uploadpack", "false"):
+                return 1, "", "could not lock config file"
+            return real(*args, **kw)
+        started = time.monotonic() - hub.MACHINE_STALE - 1
+        with patch.dict(hub.CODE_KEYED, {"at": None, "told": set(), "started": started, "clock": None,
+                                         "unsure": False}):
+            with patch.object(hub, "code_git", refused):
+                hub.config_keyed_check(hub.now())
+            self.assertFalse(hub.config_keyed_only())
+            self.assertEqual(hub.config_repo_mark(served), hub.CODE_MARK_PART)     # CH-S12: no fleet key before it
+            git("--git-dir", served, "config", "daemon.uploadpack", "false")      # by hand, with the hub down
+            hub.config_keyed_start(hub.now())
+            self.assertFalse(hub.config_keyed_only())                           # a part: no rule reads it
+            git("--git-dir", served, "config", "--unset", "daemon.uploadpack")
+            hub.config_keyed_start(hub.now())
+            self.assertIs(hub.config_repo_mark(served), False)
+            # Door's tests of round 9: a look that meets a whole mark with no setting takes it out, and a part too
+            for keys in ((hub.CODE_REPO_SINCE, hub.CODE_REPO_FLEET), (hub.CODE_REPO_FLEET,)):
+                for key in keys:
+                    git("--git-dir", served, "config", key, "1234.5" if key == hub.CODE_REPO_SINCE else hub.fleet_id())
+                hub.CODE_KEYED["at"] = None
+                with patch.object(hub, "config_keyed_waits", lambda *a, **k: [("tool", hub.CODE_TOOL, "tool")]):
+                    hub.config_keyed_check(hub.now())
+                self.assertIs(hub.config_repo_mark(served), False, keys)
+            git("--git-dir", served, "config", "daemon.uploadpack", "false")      # by hand
+            hub.config_keyed_start(hub.now())
+            self.assertFalse(hub.config_keyed_mark(hub.now(), served))
+            self.assertFalse(hub.config_keyed_only())
+        said = [r["what"] for r in hub.q("SELECT what FROM log")]
+        self.assertEqual(len([w for w in said if "the hub took the mark out" in w]), 1)
+
+    def test_a_fault_of_git_never_reads_as_no_setting_or_no_mark(self):
+        """Door's MUST 6 of round 9: git that did not run (no git, an OSError such as EAGAIN), a signal, exit 128 or an
+        exit 1 with words on stderr is no answer, never "no setting" or "no mark": so a fault of one read never takes a
+        valid mark out, and under a setting that is false the hub's port stays closed until git answers. The setting
+        is read as a bool, as git daemon reads it."""
+        self.ready()
+        served, real = str(self.served), hub.code_git
+        hub.config_repo_mark_kept(served, 1234.5)
+        git("--git-dir", served, "config", "daemon.uploadpack", "no")
+        self.assertEqual(hub.config_daemon_said(served), "false")
+        faults = {"none": (hub.CODE_GIT_NONE, "", "Resource temporarily unavailable"), "fatal": (128, "", "fatal: x"),
+                  "said": (1, "", "error: could not read config"), "signal": (-9, "", "")}
+        for name, fault in faults.items():
+            for read in ("daemon.uploadpack", "--get-regexp"):
+                with self.subTest(fault=name, read=read):
+                    def failing(*args, **kw):
+                        return fault if read in args else real(*args, **kw)
+                    with patch.object(hub, "code_git", failing), patch.dict(hub.CODE_KEYED, {"unsure": False}):
+                        self.assertFalse(hub.config_keyed_mark(hub.now(), served))
+                        self.assertTrue(hub.CODE_KEYED["unsure"])
+                        self.assertIsNone(hub.config_daemon_said(served) if read == "daemon.uploadpack" else
+                                          hub.config_repo_mark(served))
+                    self.assertEqual(hub.config_repo_mark(served), (1234.5, hub.fleet_id()))
+        git("--git-dir", served, "config", "--unset", "daemon.uploadpack")
+        with patch.object(hub, "code_git", lambda *a, **k: faults["fatal"] if "daemon.uploadpack" in a else
+                          real(*a, **k)):
+            hub.config_keyed_start(hub.now())
+        self.assertEqual(hub.config_repo_mark(served), (1234.5, hub.fleet_id()))     # no answer: nothing taken out
+        with patch.object(hub, "CODE_PATH", str(self.root / "no-git-here")):
+            self.assertEqual(hub.code_git("--version")[0], hub.CODE_GIT_NONE)
+        git("--git-dir", served, "config", hub.CODE_REPO_SINCE, "nan")
+        self.assertEqual(hub.config_repo_mark(served), hub.CODE_MARK_PART)
+
+    def test_a_restore_that_stopped_inside_its_close_is_put_back_at_the_start(self):
+        """Door's SHOULD of round 9 and MUST 1 of round 11: a hub that stops inside a restore's close leaves the values
+        from before it in kv (CODE_RESTORING), with its commit's push as the restore noted it; its next start puts them
+        back when no push started or when the push ended with git's clean refusal, and keeps step (c) on when the push
+        started (its child may still update the ref) or the commit returned. A put-back writes a key of more than one
+        value too (--replace-all). And a hub starts with its port closed to a fetch with no key until its start got
+        git's answer."""
+        self.ready()
+        self.as_its_own_origin()
+        served, copy_fleet, since = str(self.served), "0123456789abcdef", hub.now() - 600
+        for push, landed in ((None, False), ("rejected", False), ("pushing", True), ("landed", True)):
+            with self.subTest(push=push):
+                hub.kv_set(hub.CODE_KEYED_ONLY, None)
+                subprocess.run(["git", "--git-dir", served, "config", "--unset-all", "daemon.uploadpack"],
+                               capture_output=True)
+                hub.config_repo_mark_cleared(served, told=False)
+                before = hub.config_keyed_before(served, since)
+                row = dict(before, **({"push": push, "pushed": "a" * 40} if push else {}),
+                           **({"commit": "a" * 40} if push == "landed" else {}))
+                hub.kv_set(hub.CODE_RESTORING, json.dumps(row))
+                hub.config_keyed_close(served, since, copy_fleet)
+                self.assertTrue(hub.config_keyed_only())
+                hub.config_keyed_start(hub.now())
+                self.assertIsNone(hub.kv_get(hub.CODE_RESTORING))
+                self.assertEqual(hub.config_keyed_only(), landed)
+                self.assertEqual((hub.config_daemon_said(served), hub.config_repo_mark(served)),
+                                 ("false", (since, copy_fleet)) if landed else ("", False))
+        said = [r["what"] for r in hub.q("SELECT what FROM log")]
+        self.assertEqual(len([w for w in said if "put step (c)'s state back" in w]), 2)
+        self.assertEqual(len([w for w in said if "after its push started, so step (c) stays on" in w]), 2)
+        git("--git-dir", served, "config", "--add", hub.CODE_REPO_SINCE, "1.0")
+        git("--git-dir", served, "config", "--add", hub.CODE_REPO_SINCE, "2.0")
+        self.assertEqual(hub.config_keyed_put_back({"full": served, "only": hub.kv_get(hub.CODE_KEYED_ONLY),
+                                                    "daemon": "false", "mark": ["3.5", hub.fleet_id()]}), ([], ""))
+        self.assertEqual(git("--git-dir", served, "config", "--get-all", hub.CODE_REPO_SINCE), "3.5")
+        started = subprocess.run([sys.executable, "-c", "import hub; print(hub.CODE_KEYED['unsure'])"], cwd=ROOT,
+                                 capture_output=True, text=True, timeout=120)
+        self.assertEqual(started.stdout.strip(), "True", started.stderr[-2000:])
+
+    def test_a_row_that_waits_holds_the_look_and_a_row_of_other_records_goes(self):
+        """Door's SHOULD 6 and the reader's NIT 2 of round 10, Door's SHOULD 2 of round 11: while a restore's values
+        wait to go back (here git cannot write them), a look does nothing else: no step (c), no mark, no setting, even
+        with nothing to wait for; but on a hub in step (c) it still sets git daemon off, which only closes. A row of
+        another generation of the records (a copy of them taken in the middle of a restore) goes, with a line in the
+        log, and step (c) decides by its rule again. And a restart in place never runs while a copy comes back (RESTORE_LOCK):
+        the service's restart takes its place."""
+        self.ready()
+        served = str(self.served)
+        started = time.monotonic() - hub.MACHINE_STALE - 1
+        hub.kv_set(hub.CODE_RESTORING, json.dumps({"full": str(self.root / "nowhere.git"), "since": 1.0,
+                                                   "db": hub.kv_get("db_id"), "mark": ["", ""], "daemon": "",
+                                                   "only": None}))      # git cannot put back into a folder not there
+        with patch.dict(hub.CODE_KEYED, {"at": None, "told": set(), "started": started, "clock": None}):
+            hub.config_keyed_check(hub.now())
+            self.assertFalse(hub.config_keyed_only())
+            self.assertEqual((hub.config_repo_mark(served), hub.config_daemon_said(served)), (False, ""))
+            self.assertIsNotNone(hub.kv_get(hub.CODE_RESTORING))
+            row = json.loads(hub.kv_get(hub.CODE_RESTORING))
+            hub.kv_set(hub.CODE_RESTORING, json.dumps(dict(row, only="12.5")))    # a hub in step (c) of its own
+            hub.CODE_KEYED["at"] = None
+            hub.config_keyed_check(hub.now())       # route 1's guard all the same, which only closes
+            self.assertTrue(hub.config_keyed_only())
+            self.assertEqual(hub.config_daemon_said(served), "false")
+            git("--git-dir", served, "config", "--unset", "daemon.uploadpack")
+            hub.kv_set(hub.CODE_KEYED_ONLY, None)
+            row = json.loads(hub.kv_get(hub.CODE_RESTORING))
+            hub.kv_set(hub.CODE_RESTORING, json.dumps(dict(row, db="another-generation", only=None)))
+            hub.CODE_KEYED["at"] = None
+            hub.config_keyed_check(hub.now())
+            self.assertIsNone(hub.kv_get(hub.CODE_RESTORING))
+            self.assertTrue(hub.config_keyed_only())
+        said = [r["what"] for r in hub.q("SELECT what FROM log")]
+        self.assertIn("the hub left the state from before a restore that did not finish, which is not of these "
+                      "records; step (c) decides by its rule", said)
+        with patch.dict(hub.SERVING, {"server": object()}), patch.object(hub, "code_keeps_port", lambda: True), \
+                patch.object(hub, "stop_serving", lambda: True), patch.object(hub.sys, "orig_argv", ["python3"],
+                                                                              create=True):
+            self.assertTrue(hub.restart_in_place())
+            with hub.RESTORE_LOCK:
+                self.assertFalse(hub.restart_in_place())
+        execs = []                      # and after_serving runs no exec while a copy comes back (Door's SHOULD 4)
+        with patch.dict(hub.SERVING, {"exec": True, "exit": False}), \
+                patch.object(hub, "exec_again", lambda server: execs.append(server)), \
+                patch.object(hub, "quiet_connections_end", lambda fresh: None), \
+                patch.object(hub, "calls_drained", lambda: True), \
+                patch.object(hub, "error_reports_stopping", lambda: None), \
+                patch.object(hub.signal, "signal", lambda *a: None), patch.object(hub.os, "kill", lambda *a: None), \
+                patch.object(hub.os, "_exit", lambda code: None), patch.dict(hub.CONNECT, {"server": None}):
+            for held in (True, False):
+                if held:
+                    hub.RESTORE_LOCK.acquire()
+                try:
+                    hub.after_serving(object())
+                finally:
+                    if held:
+                        hub.RESTORE_LOCK.release()
+                if hub.LOCK._is_owned():
+                    hub.LOCK.release()          # after_serving takes LOCK for the end of the process
+                hub.CLOSING.clear()             # and marks the connections closing, for this process's end
+        self.assertEqual(len(execs), 1)         # the exec ran only with no copy on its way back
+
+    def test_the_close_and_the_clear_write_the_mark_in_their_order(self):
+        """Door's tests of round 10: a restore's close writes the mark's time, then git daemon's setting, then the
+        mark's fleet key (CH-S12); the clear of a mark takes its fleet key out first, and stops there when git cannot
+        (the time that stays is a part, which no rule reads)."""
+        self.ready()
+        served, real, writes = str(self.served), hub.code_git, []
+
+        def watched(*args, **kw):
+            if "config" in args and "--get" not in args and "--get-regexp" not in args and "--bool" not in args:
+                writes.append(args[args.index("config") + 1:])
+            return real(*args, **kw)
+        with patch.object(hub, "code_git", watched):
+            hub.config_keyed_close(served, 1234.5, "0123456789abcdef")
+        self.assertEqual([w[0] for w in writes], [hub.CODE_REPO_SINCE, "daemon.uploadpack", hub.CODE_REPO_SINCE,
+                                                  hub.CODE_REPO_FLEET])
+        writes.clear()
+        with patch.object(hub, "code_git", watched):
+            self.assertTrue(hub.config_repo_mark_cleared(served, told=False))
+        self.assertEqual(writes, [("--unset-all", hub.CODE_REPO_FLEET), ("--unset-all", hub.CODE_REPO_SINCE)])
+        hub.config_repo_mark_kept(served, 1234.5)
+
+        def no_fleet(*args, **kw):
+            return (255, "", "could not lock") if args[-2:] == ("--unset-all", hub.CODE_REPO_FLEET) else \
+                watched(*args, **kw)
+        writes.clear()
+        with patch.object(hub, "code_git", no_fleet):
+            self.assertFalse(hub.config_repo_mark_cleared(served, told=False))
+        self.assertEqual(writes, [])                                # the time was not touched
+        self.assertEqual(hub.config_repo_mark(served), (1234.5, hub.fleet_id()))
 
 class HomeReading(ServerService):
     """The home reading (the session wall, version 2, slice 0): what stays in each agent's home, read as that agent's

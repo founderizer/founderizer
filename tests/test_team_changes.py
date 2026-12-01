@@ -488,8 +488,10 @@ class TeamChanges(Remove):
     @staticmethod
     def later():
         """A commit of the configuration ref at a later second than the owner's message just before it: git keeps whole
-        seconds, so a save in the same second would stand before it."""
-        return patch.dict(os.environ, {"GIT_COMMITTER_DATE": f"@{int(hub.now()) + 5} +0000"})
+        seconds, so a save in the same second would stand before it. The date goes to commit_kit_file's git through
+        hub.kit_git, whose environment is made from nothing (no variable of the hub's process reaches that git)."""
+        real, stamp = hub.kit_git, f"@{int(hub.now()) + 5} +0000"
+        return patch.object(hub, "kit_git", lambda: (real()[0], dict(real()[1], GIT_COMMITTER_DATE=stamp)))
 
     def save(self, title, lines):
         """The owner's own save of one section of vps's profile."""

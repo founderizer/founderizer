@@ -1207,6 +1207,9 @@ STEP_FOLDER = "fleet-step"
 STEP_KEY = re.compile(r"(T-[0-9]{1,12})-([1-9][0-9]{0,5})")
 STEP_SCOPE = "fleet-step-{key}.scope"
 STEP_UNIT = re.compile(r"fleet-step-(T-[0-9]{1,12}-[1-9][0-9]{0,5})\.scope")
+# Each step scope of an agent's systemd, as a pattern of systemctl's own: the server service stops them all with the
+# agent's browser units where its live proof finds the browsers' table not loaded (server.Service.browser_proof)
+STEP_SCOPES = "fleet-step-T-*.scope"
 SYSTEMD_RUN = "/usr/bin/systemd-run"
 ENV_PROGRAM = "/usr/bin/env"
 # The one runtime the fleet drives over its own app-server protocol: a screen task runs on it (screen_runner.py),
@@ -5010,6 +5013,9 @@ BROWSER_PORTS_LOCK = "/etc/fleet-browser/lock"   # root's: the Mac's step and th
 BROWSER_RECORD = "/var/lib/fleet-browser/added"         # root's: what the Mac's step added, which its removal takes away
 BROWSER_PROOF = "/var/lib/fleet-browser/proof/state"    # the server service's: the live proof, which each agent reads
 BROWSER_LOCK = "fleet-browser/port.lock"     # in an agent's runtime folder: its proof listener's and its browser's start
+# in an agent's runtime folder: the proof listener's while it holds the agent's step port, and the bind of its step's
+# proxy (B5 piece 4); a lock of its own, because the agent's own browser start holds BROWSER_LOCK for a long time
+STEP_LOCK = "fleet-browser/step.lock"
 BROWSER_AGENT = re.compile(r"fleet-[a-z][a-z0-9-]{1,25}")
 BROWSER_BROKER = "fleet-vault"               # the vault's broker, which may reach each DevTools port
 BROWSER_PORT = re.compile(r"[1-9][0-9]{3}")
@@ -5204,6 +5210,19 @@ def screen_port(user=None, ports=BROWSER_PARTS["ports"]):
 def browser_proof_holds(user, ports=BROWSER_PARTS["ports"], proof=BROWSER_PROOF, now=None):
     """True where the server service's live proof of the port rule says `holds` for this user, for the ports file as
     it is now (its SHA-256 is the table's version), from a reading of the last BROWSER_PROOF_AGE seconds (D11)."""
+    return browser_proof_says(f"{user} holds", ports, proof, now)
+
+
+def browser_step_proof_holds(user, port, ports=BROWSER_PARTS["ports"], proof=BROWSER_PROOF, now=None):
+    """True where that proof says `holds` for this user's step port, and for this port (its line
+    `<user> step holds <port>`, server.Service.browser_proof; B5 piece 4): a service from before step ports writes
+    none, so no step starts on a port that no proof tried."""
+    return browser_proof_says(f"{user} step holds {port}", ports, proof, now)
+
+
+def browser_proof_says(line, ports=BROWSER_PARTS["ports"], proof=BROWSER_PROOF, now=None):
+    """True where the live proof's file has this whole line, for the ports file as it is now, from a reading of the
+    last BROWSER_PROOF_AGE seconds."""
     try:
         with open(ports, "rb") as f:
             version = hashlib.sha256(f.read(1 << 20)).hexdigest()
@@ -5212,7 +5231,7 @@ def browser_proof_holds(user, ports=BROWSER_PARTS["ports"], proof=BROWSER_PROOF,
         age = (now or time.time()) - os.path.getmtime(proof)
     except (OSError, UnicodeDecodeError):
         return False
-    return bool(lines) and lines[0] == version and f"{user} holds" in lines[1:] and -60 <= age <= BROWSER_PROOF_AGE
+    return bool(lines) and lines[0] == version and line in lines[1:] and -60 <= age <= BROWSER_PROOF_AGE
 
 
 def browser_item(conf, user, reading, port=None, proof=None, places=None):

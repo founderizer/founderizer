@@ -6190,9 +6190,13 @@ class Helper:
         "Door and security", 28 November 2026): the tool of its session, in the shape of browser_tool, under the
         name BROWSER_SERVER. The step is one attempt of one task (step_key). It refuses (Refused, with the reason) a
         Mac, an agent with no OS user of its own, a server whose browser parts are not ready, an agent with no step
-        port in root's ports file (step_port), on which its proxy listens, and a step while one of another task of
-        the agent has its folder: one step port gives one step at a time, and the second start is a refusal, never a
-        session with no browser (a new attempt of the same task gets its own, below); the hub is to
+        port in root's ports file (step_port), on which its proxy listens, an agent whose step port has no verdict
+        `holds` in the server service's live proof now (a table that is not loaded keeps no port for it,
+        server.Service.browser_proof; its filter checks it again at its own start), and a step while one of another
+        task of the agent has its folder, which it looks for under a lock of the steps' folder until its own folder is
+        made (step_lock): one step port
+        gives one step at a time, and the second start is a refusal, never a session with no browser (a new attempt
+        of the same task gets its own, below); the hub is to
         refuse a step where no browser place of D6 is free, and nothing falls back to the agent's own Chrome. A
         start ends each earlier step of the same task first, so that a new attempt gets a fresh Chrome. Then: the
         step's folder in the agent's runtime folder (mode 700) with a fresh, empty profile (step_make), and one run of
@@ -6207,17 +6211,32 @@ class Helper:
             raise Refused("a browser step needs an OS user of this agent's own on its server, and this agent has none")
         if (lifecycle.browser_reading() or {}).get("state") != "ready":
             raise Refused("this server's browser parts are not ready, so a browser step cannot start here")
-        if not step_port():         # the port on which its proxy listens, which the gate and the port rule keep
+        port = step_port()          # the port on which its proxy listens, which the gate and the port rule keep
+        if not port:
             raise Refused(STEP_NO_PORT)
-        if any(lifecycle.STEP_KEY.fullmatch(other).group(1) != task for other in step_folders()):
-            # one step port for each agent: a second step at a time would find it taken (D9's rule for a browser)
-            raise Refused("another browser step of this agent runs; this one starts when it ends")
-        browser_package(step_browser_tool(os.path.join(step_root(), key)))
-        if not self.step_browser_end(task) or not step_end(key):    # also units of this key that lost their folder
-            raise Refused("an earlier browser step of this task has not ended yet, so this one waits for it")
+        if not browser_step_proof_holds(pwd.getpwuid(os.getuid()).pw_name, port):     # that port, as the table is now
+            raise Refused(STEP_NO_PROOF)
         folder = os.path.join(step_root(), key)
+        os.makedirs(step_root(), mode=0o700, exist_ok=True)
+        held = os.open(step_root(), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         try:
-            step_make(folder)
+            # the look for another task's step and the new folder under one lock of the steps' folder (a nit of Door's
+            # read): two starts at once never both find no other step
+            step_lock(held)
+            if any(lifecycle.STEP_KEY.fullmatch(other).group(1) != task for other in step_folders()):
+                # one step port for each agent: a second step at a time would find it taken (D9's rule for a browser)
+                raise Refused("another browser step of this agent runs; this one starts when it ends")
+            browser_package(step_browser_tool(folder))
+            if not self.step_browser_end(task) or not step_end(key):    # also units of this key that lost their folder
+                raise Refused("an earlier browser step of this task has not ended yet, so this one waits for it")
+            try:
+                step_make(folder)
+            except BaseException:
+                self.step_browser_end(task, attempt)
+                raise
+        finally:
+            os.close(held)
+        try:
             tool = step_browser_tool(folder)
             command, args = program_start(tool)
             try:
@@ -11118,6 +11137,7 @@ def linux_browser(needs):
 
 # one rule with the setup check's item of the Browser box (lifecycle.browser_item)
 browser_port, browser_proof_holds = lifecycle.browser_port, lifecycle.browser_proof_holds
+browser_step_proof_holds = lifecycle.browser_step_proof_holds
 
 
 def browser_tool(port):
@@ -11288,21 +11308,24 @@ STEP_CACHE = 32 << 20       # bytes of Chrome's disk cache in a step, in the ste
 #   agent's tmpfs, which counts against the scope's MemoryMax (component_crx_cache 46 MB, WasmTtsEngine 24 MB,
 #   CertificateRevocation 9.4 MB, OnDeviceHeadSuggestModel 7.6 MB). Puppeteer's --disable-background-networking
 #   does not stop it.
-# - --disable-features=WebRtcHideLocalIpsWithMdns,PersistentHistograms: the first is Chrome's feature that hides a
-#   host candidate behind an mDNS name, for which the network service starts an mDNS responder: it bound UDP
-#   224.0.0.251:5353, 0.0.0.0 and [::] outside the proxy and joined the group on eth0 (2 IGMP reports went out),
+# - --disable-features=WebRtcHideLocalIpsWithMdns,PersistentHistograms,MediaRouter: the first is Chrome's feature
+#   that hides a host candidate behind an mDNS name, for which the network service starts an mDNS responder: it bound
+#   UDP 224.0.0.251:5353, 0.0.0.0 and [::] outside the proxy and joined the group on eth0 (2 IGMP reports went out),
 #   while disable_non_proxied_udp gives no host candidate to hide. The second keeps the 4 MB file of the metrics'
-#   own histograms (BrowserMetrics-spare.pma) out of the folder. Puppeteer joins these to its own --disable-features
-#   into one switch. A name that Chrome does not know changes nothing, so the live re-check must confirm: with the
-#   page /webrtc, no socket of port 5353 (ss -uanp), no group in /proc/net/igmp and no IGMP report on eth0; and the
-#   step's folder no larger than its profile, its cache and the files of its pages after some minutes.
+#   own histograms (BrowserMetrics-spare.pma) out of the folder. The third is Chrome's search for screens to cast to
+#   (mDNS and SSDP over UDP, outside the proxy; a nit of Door's read). Puppeteer joins these to its own
+#   --disable-features into one switch. A name that Chrome does not know changes nothing, so the live re-check must
+#   confirm: with the page /webrtc, no socket of port 5353 or 1900 (ss -uanp), no group in /proc/net/igmp and no IGMP
+#   report on eth0; and the step's folder no larger than its profile, its cache and the files of its pages after some
+#   minutes.
 # - --host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 (Door's DNS condition): Chrome's own resolver finds no
 #   name, so every name goes to the proxy, which looks it up itself (a page's, a prefetch's, WebRTC's STUN servers',
 #   Chrome's secure DNS): Chrome makes no DNS query of its own. The proxy is 127.0.0.1, a number that the rule leaves
 #   alone (EXCLUDE): MAP * maps each host, numbers too, so without it Chrome would reach no proxy and no page. The
 #   live re-check must count no DNS query of the step's Chrome (no connect of its processes to port 53 or to
 #   127.0.0.53, by auditd) while its pages load through the proxy.
-STEP_CHROME_ARGS = ("--disable-component-update", "--disable-features=WebRtcHideLocalIpsWithMdns,PersistentHistograms",
+STEP_CHROME_ARGS = ("--disable-component-update",
+                    "--disable-features=WebRtcHideLocalIpsWithMdns,PersistentHistograms,MediaRouter",
                     "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1")
 STEP_HUB_EVERY = 30         # seconds that the step's proxy keeps its last lookup of the hub's name, and its last
                             # reading of this server's own addresses
@@ -11313,16 +11336,123 @@ STEP_REFUSED_WORDS = "this browser step reaches public addresses only"
 
 
 STEP_NO_PORT = "this agent has no step port on this server yet"
+STEP_NO_PROOF = ("this server's live proof of the browser's port rule does not hold for this agent now, so a browser "
+                 "step cannot start here")
+STEP_LINE_EVERY = 1         # seconds between two looks of a step's filter at its line in root's ports file (StepLine)
+STEP_LOCK_WAIT = 60         # seconds that a step's start waits for the lock of the steps' folder (step_lock)
+STEP_BIND_WAIT = 15         # seconds that a step's filter waits for the lock of its step port before its bind
+STEP_RUN = "/run/user"      # the agents' runtime folders, each by its uid: the step's lock, as the proof finds it
 
 
-def step_port():
-    """This agent's step port by root's ports file (lifecycle.browser_step_port), with each port that this machine
-    keeps for the hub's own programs and the hub's own port voided as a step port, or None."""
+def step_lock(held, wait=None):
+    """The lock of the steps' folder (an open descriptor of it), taken within STEP_LOCK_WAIT seconds, else Refused:
+    only the agent's own processes can hold it, and one of them that keeps it never stops a start for ever."""
+    end = time.monotonic() + (STEP_LOCK_WAIT if wait is None else wait)
+    while True:
+        try:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except OSError:
+            if time.monotonic() > end:
+                raise Refused("another start of a browser step of this agent has not ended yet, so this one waits")
+            time.sleep(0.2)
+
+
+def step_listen(port, wait=None):
+    """The step's proxy's listener on 127.0.0.1:<port>, bound under the lock of the agent's step port
+    (lifecycle.STEP_LOCK, in its runtime folder by its uid, as the proof finds it), which the live proof's listener
+    takes while it holds that port for its try (server.Service.prove_port): so the proof never takes the port from
+    under a step's start. Under that lock it reads the proof again, so that a reading that came during the wait counts
+    (lifecycle.browser_step_proof_holds). The words of why not (a str), whole: the lock stays taken for STEP_BIND_WAIT
+    seconds or cannot be opened, the proof does not hold, or another program holds the port."""
+    try:
+        folder = os.path.join(STEP_RUN, str(os.getuid()), os.path.dirname(lifecycle.STEP_LOCK))
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        lock = open(os.path.join(folder, os.path.basename(lifecycle.STEP_LOCK)), "a")
+    except OSError as e:
+        return f"the lock of its step port could not be opened ({e.strerror}), so this browser step has no browser"
+    with lock:
+        wait = STEP_BIND_WAIT if wait is None else wait
+        end = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() > end:
+                    return f"the lock of its step port stayed taken for {wait} s, so this browser step has no browser"
+                time.sleep(0.2)
+        if not browser_step_proof_holds(pwd.getpwuid(os.getuid()).pw_name, port):
+            return STEP_NO_PROOF
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)     # an earlier step's closed connections only
+        try:
+            listener.bind(("127.0.0.1", port))
+            listener.listen(128)
+        except OSError as e:
+            listener.close()
+            return f"the step port {port} is taken ({e.strerror}), so this browser step has no browser"
+        return listener
+
+
+def step_port(ports=None):
+    """This agent's step port by root's ports file (lifecycle.browser_step_port; `ports`: its path, as
+    lifecycle.BROWSER_PARTS has it now), with each port that this machine keeps for the hub's own programs and the
+    hub's own port voided as a step port, or None; None too where the file has no row of this agent's (its DevTools
+    and screen ports): the live proof tries the step ports of the rows' agents only, and stops only their steps."""
     try:
         hub = urllib.parse.urlsplit(HUB).port
     except ValueError:
         hub = None
-    return lifecycle.browser_step_port(kept=lifecycle.kept_ports() | ({hub} if hub else set()))
+    ports = ports or lifecycle.BROWSER_PARTS["ports"]
+    port = lifecycle.browser_step_port(ports=ports, kept=lifecycle.kept_ports() | ({hub} if hub else set()))
+    return port if port and lifecycle.browser_port(ports=ports) else None
+
+
+class StepLine:
+    """**A step's proxy lives only while its step line does** (B5 piece 4; the MUSTs 3 and 4 of the area "Door and
+    security" on the step port's part 3). The owner's Mac writes the step line of an agent (`<user> step <port>`) and
+    the table rules that keep that port for it together, and an older writer of the ports file writes neither: its
+    rewrite takes the step lines away with the new table, and so does a Mac that stops writing step lines on a
+    server. From then on nothing of root's keeps the port for the agent, so only this check fences that time: `still`
+    is True while root's ports file gives this agent this port (step_port). It reads the file again when its mark
+    changes (inode, times, size) and at least every STEP_HUB_EVERY seconds (a change of the ports that ports.py keeps),
+    and once False it stays False. The filter looks every STEP_LINE_EVERY seconds and ends the step, and the proxy
+    looks again before each connection that it takes (StepProxy.serve)."""
+
+    def __init__(self, port, path=None):
+        self.port, self.path = port, path or lifecycle.BROWSER_PARTS["ports"]
+        self.lock, self.mark, self.at, self.holds = threading.Lock(), (), None, True
+
+    def still(self):
+        with self.lock:
+            if not self.holds:
+                return False
+            try:
+                st = os.stat(self.path)
+                mark = (st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+            except OSError:
+                mark = None
+            if mark != self.mark or self.at is None or time.monotonic() - self.at >= STEP_HUB_EVERY:
+                self.mark, self.at = mark, time.monotonic()
+                self.holds = step_port(self.path) == self.port
+            return self.holds
+
+
+def step_line_watch(line, step, every=STEP_LINE_EVERY):
+    """The filter's watch of its step line (StepLine): the step ends whole (StepFilter.end) once the line is gone, and
+    also where the watch itself fails, so that no step runs on with no watch."""
+    try:
+        while line.still():
+            time.sleep(every)
+        print("fleet step-browser: this step's line left root's ports file, so its proxy, its server and its Chrome "
+              "end", file=sys.stderr, flush=True)
+    except Exception as e:
+        print(f"fleet step-browser: the watch of this step's line failed ({type(e).__name__}), so the step ends",
+              file=sys.stderr, flush=True)
+        raise
+    finally:
+        step.end(0)
 
 
 def step_key(task, attempt):
@@ -11470,7 +11600,7 @@ def step_address_refusal(text, hub=frozenset(), own=frozenset()):
     inner = step_inner(ip)
     if ip in hub or inner in hub:
         return "its address is the hub's"
-    if ip in own or inner in own:
+    if step_owned(ip, own) or step_owned(inner, own):
         return "its address is this server's"
     if inner.version == 4:
         public = inner.is_global and not any(inner in net for net in STEP_REFUSED_V4)
@@ -11491,11 +11621,25 @@ def step_addresses(host, resolve=socket.getaddrinfo):
     return frozenset(found)
 
 
-def own_addresses(inet6="/proc/net/if_inet6", trie="/proc/net/fib_trie"):
+def step_owned(ip, own):
+    """True where this address is one of `own` (own_addresses), or in a prefix of it."""
+    return ip in own or any(isinstance(net, (ipaddress.IPv4Network, ipaddress.IPv6Network)) and ip in net
+                            for net in own)
+
+
+def own_addresses(inet6="/proc/net/if_inet6", trie="/proc/net/fib_trie", route6="/proc/net/ipv6_route"):
     """Each address of this server's own interfaces, as the kernel lists them (each IPv6 one, and each IPv4 one that its
-    local table names a host of its own), and as step_inner reads it: a step's page reaches none of them, also where
-    the cloud's firewall would keep the world out of a service that listens there."""
-    found = set()
+    local table names a host of its own), and as step_inner reads it, and each prefix that a local route gives this
+    server whole (`ip route add local 203.0.113.0/24 dev lo`: the kernel answers every address of it itself; the
+    route of a fib_trie leaf whose line says `/<length> host LOCAL`, and each IPv6 route with the flag RTF_LOCAL in
+    ipv6_route, a /128 of an address on no interface too), as an ipaddress network (step_owned): a step's page reaches
+    none of them, also where the cloud's firewall would keep the world out of a service that listens there. A local
+    route of the whole address space is left out where it is of a table that only a rule selects (fib_trie's
+    `Id <n>:`, TPROXY's `local 0.0.0.0/0 dev lo table 100`), and always for IPv6, whose ipv6_route does not say the
+    table: it is TPROXY's alone, since no server answers each address of the internet itself, and it would make every
+    address this server's. A prefix of such a table that is not the whole space counts: a rule that selects it for
+    each packet of the address makes the kernel answer it."""
+    found, nets = set(), set()
     with contextlib.suppress(OSError, ValueError):
         with open(inet6, encoding="ascii") as f:
             for line in f:
@@ -11503,14 +11647,25 @@ def own_addresses(inet6="/proc/net/if_inet6", trie="/proc/net/fib_trie"):
                     found.add(ipaddress.IPv6Address(int(line.split()[0], 16)))
     with contextlib.suppress(OSError, ValueError):
         with open(trie, encoding="ascii") as f:
-            last = None
+            last, ruled = None, False
             for line in f:
                 named = re.search(r"\|-- ([0-9.]+)\s*$", line)
-                if named:
+                local = re.search(r"/([0-9]{1,2}) host LOCAL", line)
+                if re.match(r"\S", line):         # a table's heading: Main:, Local:, or Id <n>: of a rule's own
+                    last, ruled = None, line.startswith("Id ")
+                elif named:
                     last = named.group(1)
-                elif last and "/32 host LOCAL" in line:
+                elif last and local and local.group(1) == "32":
                     found.add(ipaddress.IPv4Address(last))
-    return frozenset(found | {step_inner(ip) for ip in found})
+                elif last and local and not (ruled and local.group(1) == "0"):
+                    nets.add(ipaddress.IPv4Network(f"{last}/{local.group(1)}", strict=False))
+    with contextlib.suppress(OSError, ValueError):
+        with open(route6, encoding="ascii") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 9 and int(parts[8], 16) & 0x80000000 and int(parts[1], 16) > 0:
+                    nets.add(ipaddress.IPv6Network((int(parts[0], 16), int(parts[1], 16)), strict=False))
+    return frozenset(found | {step_inner(ip) for ip in found} | nets)
 
 
 def tcp_peer_uid(conn, tables=(("/proc/net/tcp", False), ("/proc/net/tcp6", True))):
@@ -11565,8 +11720,9 @@ class StepProxy:
     then, the step's filter does not start, cmd_step_browser) and of each lookup since, which runs again at a check
     STEP_HUB_EVERY seconds after the last, so that a change of the hub's addresses during a long step is refused too."""
 
-    def __init__(self, hub, uid=None, resolve=None, connect=None, peer=None, own=None, read_own=None):
+    def __init__(self, hub, uid=None, resolve=None, connect=None, peer=None, own=None, read_own=None, line=None):
         self.uid = os.getuid() if uid is None else uid
+        self.line = line        # StepLine.still: no connection is taken once the step line is gone
         self.resolve = resolve or socket.getaddrinfo
         self.connect = connect or step_connect
         self.peer = peer or tcp_peer_uid
@@ -11581,7 +11737,8 @@ class StepProxy:
 
     def serve(self, listener):
         """Answers each connection in a thread of its own, at most STEP_PROXY_MOST at a time, until its listener is
-        closed. An accept that fails another way (no file left) is tried again a moment later."""
+        closed, and none once its step line is gone (`line`). An accept that fails another way (no file left) is tried
+        again a moment later."""
         while True:
             try:
                 conn, _ = listener.accept()
@@ -11590,7 +11747,7 @@ class StepProxy:
                     return
                 time.sleep(0.1)
                 continue
-            if not self.room.acquire(blocking=False):
+            if (self.line is not None and not self.line()) or not self.room.acquire(blocking=False):
                 conn.close()
                 continue
             threading.Thread(target=self.one, args=(conn,), daemon=True).start()
@@ -12045,7 +12202,8 @@ class StepFilter:
         left in the step's scope, then this process, once. A second end in another thread waits for ever: the first
         one ends the process (os._exit), so Python's own exit never cuts it short while Chrome still runs. A second
         end in the same thread (a signal during the first) returns. A signal in the middle of a write leaves its
-        stream locked (RuntimeError), and the end goes on without it."""
+        stream locked (RuntimeError), and the end goes on without it; so does a write of another thread that holds the
+        session's lock and waits (a full pipe): the end then leaves the flush out."""
         if not self.ending.acquire(blocking=False):     # another thread runs the end, which ends the process
             threading.Event().wait()
         if self.ended:          # a signal in the thread of the end, during it
@@ -12062,8 +12220,12 @@ class StepFilter:
             with contextlib.suppress(OSError):
                 self.child.kill()
         step_scope_kill(self.key)
-        with contextlib.suppress(OSError, ValueError, RuntimeError):
-            self.client_out.flush()
+        if self.session_lock.acquire(blocking=False):   # held by a write that waits for ever (a signal there): no flush
+            try:
+                with contextlib.suppress(OSError, ValueError, RuntimeError):
+                    self.client_out.flush()
+            finally:
+                self.session_lock.release()
         self.exit(code)
 
 
@@ -12076,23 +12238,28 @@ def cmd_step_browser(argv):
     Where another program holds it, the step has no browser: no server and no Chrome start. It starts the server with
     --proxyServer at that port and with that proxy for the server's own requests, and passes the lines of both ways
     (StepFilter). It does not start where the hub's name has no address: the proxy could not refuse the hub's number
-    then."""
+    then. It does not start, and it ends whole once it started, where root's ports file does not give this agent that
+    port (StepLine, step_line_watch). It does not start where the server service's live proof has no verdict `holds`
+    for that port now (lifecycle.browser_step_proof_holds): the session can start it after the helper's own check,
+    and again later, so it checks for itself; a proof that finds the table gone writes its verdicts before it stops
+    the steps, so a filter that passed this check runs in a scope that the stop then ends. It checks under the lock of
+    its step port, which the proof's listener holds while it tries that port, and binds under it (step_listen)."""
     if len(argv) < 4 or not lifecycle.STEP_KEY.fullmatch(os.path.basename(argv[0])) or \
             not os.path.isabs(argv[0]) or not os.path.isdir(argv[0]) or not lifecycle.STEP_PORT.fullmatch(argv[2]) or \
             not os.path.isabs(argv[3]):
         sys.exit("step-browser needs the folder of a browser step, the hub's host, the step port and the server's "
                  "program")
     folder, hub, port, program = argv[0], argv[1], int(argv[2]), argv[3:]
-    proxy = StepProxy(hub)
+    line = StepLine(port)
+    proxy = StepProxy(hub, line=line.still)
     if not proxy.hub:       # the hub by a name that has no address now: its number would pass the proxy
         sys.exit("step-browser: the hub's name has no address now, so this browser step has no browser")
-    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)     # an earlier step's closed connections only
-    try:
-        listener.bind(("127.0.0.1", port))
-    except OSError as e:
-        sys.exit(f"step-browser: the step port {port} is taken ({e.strerror}), so this browser step has no browser")
-    listener.listen(128)
+    if not line.still():
+        sys.exit(f"step-browser: root's ports file does not give this agent the step port {port}, so this browser "
+                 "step has no browser")
+    listener = step_listen(port)
+    if isinstance(listener, str):
+        sys.exit(f"step-browser: {listener}")
     threading.Thread(target=proxy.serve, args=(listener,), name="step-proxy", daemon=True).start()
     # the server's own requests too (Node 24.5 and later take NODE_USE_ENV_PROXY; the pin is NODE_VERSION)
     env = {k: v for k, v in os.environ.items() if k.lower() != "no_proxy"}
@@ -12103,6 +12270,7 @@ def cmd_step_browser(argv):
     step = StepFilter(folder, child, sys.stdin.buffer, sys.stdout.buffer)
     for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(number, lambda *_: step.end(0))
+    threading.Thread(target=step_line_watch, args=(line, step), name="step-line", daemon=True).start()
     step.run()
 
 

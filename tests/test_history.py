@@ -395,12 +395,20 @@ class ContactDriven(Base):
         mine, _ = hub.call_tool("studio", "search_history", {"query": "invoice"}, chat)     # another agent's chat
         self.assertEqual(self.refs(mine), [], mine)
 
-    def test_a_task_the_owner_asked_for_in_the_older_words_stays_the_owners(self):
-        """start_task's details began with other words before 3 November 2026, and those tasks are still the
-        owner's chat."""
-        old = self.task(title="Pay the hosting", details=hub.HISTORY_OWNER_TASK_BEFORE + "vps's chat: pay the hosting")
-        self.assertEqual(self.refs(self.search("vps", query="hosting")), [hub.tref(old)])
-        self.assertEqual(self.refs(self.search("vps", task=self.contact_task(), query="hosting")), [])
+    def test_a_task_of_each_opening_of_start_task_stays_the_owners_chat(self):
+        """start_task's details began with other words before 3 November 2026, and since 30 November 2026 the task of a
+        message that an AI session, a program or a connected app wrote for the owner, or that the owner forwarded from a
+        chat app, begins with words that say so (chat_task_opening): each of those tasks is still the owner's chat,
+        which a session that a contact drives never finds. The bug: the history reads the owner's own words alone, so a
+        contact's session finds the task of an AI session's message in the owner chat, with the words of that chat in
+        it."""
+        for opening, word in ((hub.HISTORY_OWNER_TASK_BEFORE, "hosting"), (hub.HISTORY_TOOL_TASK, "domain"),
+                              (hub.HISTORY_PROGRAM_TASK, "backup"), (hub.HISTORY_APP_TASK, "mailbox"),
+                              (hub.HISTORY_FORWARD_TASK, "parcel")):
+            with self.subTest(opening=opening):
+                old = self.task(title=f"Pay the {word}", details=opening + f"vps's chat: pay the {word}")
+                self.assertEqual(self.refs(self.search("vps", query=word)), [hub.tref(old)])
+                self.assertEqual(self.refs(self.search("vps", task=self.contact_task(), query=word)), [])
 
     def test_before_lane_l2_no_task_is_a_contacts(self):
         tid = self.contact_task(column=False)

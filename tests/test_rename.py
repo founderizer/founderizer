@@ -575,6 +575,9 @@ class Columns(unittest.TestCase):
                                           "restore",
         ("acts", "by"): "who answered an act: a person ('P-<id>') or the owner (P1 T1, UI-API.md 1.366)",
         ("invite_asks", "name"): "the name that a person who asks to join gives (the join wire, section 8)",
+        ("config_reads", "name"): "the reader of a keyed fetch of the configuration ref: an agent, a server, a "
+                                  "server's vault program or the owner; a row counts only with the reader's key of "
+                                  "now (key_made), so a name used again starts anew (hub.config_keyed_waits)",
     }
     WORDS = {"agent", "owner", "requester", "asker", "from_agent", "to_agent", "decided_by", "by", "sender", "recipient",
              "released_by", "paused_by", "created_by", "closed_by", "dropped_by", "name", "who", "machine", "target",

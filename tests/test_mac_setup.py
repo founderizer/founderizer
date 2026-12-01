@@ -21,16 +21,16 @@ def load_tests(loader, _tests, _pattern):
 
 @contextlib.contextmanager
 def failed_push():
-    """The next git push fails, as a push to the hub's own repository can (a short fault of git, KitFault). The list
-    holds the push that failed."""
-    real, failed = subprocess.run, []
+    """The next git push of commit_kit_file fails, as a push to the hub's own repository can (a short fault of git,
+    KitFault): it runs through hub.kit_push, in a process group of its own. The list holds the push that failed."""
+    real, failed = hub.kit_push, []
 
-    def run(argv, *args, **kwargs):
-        if "push" in argv and not failed:
+    def push(argv):
+        if not failed:
             failed.append(argv)
-            return subprocess.CompletedProcess(argv, 128, "", "fatal: unable to access the repository")
-        return real(argv, *args, **kwargs)
-    with patch.object(subprocess, "run", run):
+            return 128, "", "fatal: unable to access the repository"
+        return real(argv)
+    with patch.object(hub, "kit_push", push):
         yield failed
 
 

@@ -5,8 +5,10 @@ systemd in test_egress_systemd.py, each in a container of its own and only when 
     python3 -m unittest test_egress
 
 Every name, address and key here is made up: example names, the documentation ranges and 100.64.0.0/10."""
+import ast
 import contextlib
 import hashlib
+import inspect
 import io
 import json
 import os
@@ -15,6 +17,7 @@ import socket
 import ssl
 import struct
 import tempfile
+import textwrap
 import threading
 import time
 import types
@@ -655,8 +658,9 @@ class Texts(unittest.TestCase):
         # the browser's ports go direct before any redirect of a local connection to the gate
         self.assertLess(text.index("tcp dport @browser return"), text.index("redirect to :878"))
         # A packet that no user's socket makes (the kernel's own) meets no rule of a user: no "!=" test of a set,
-        # which would not match it and would send it on to a refusal
-        self.assertNotIn("!= @", text)
+        # which would not match it and would send it on to a refusal. The one such test is the step ports' guard,
+        # whose own verdict is the drop: a packet whose socket the kernel cannot name does not match it, and passes
+        self.assertEqual([line.strip() for line in text.split("\n") if "!= @" in line], [vault.EGRESS_STEP_GUARD])
         # A TCP connection to another Tailscale machine goes direct, because Tailscale's own rule drops each answer of
         # the gate from its IPv4 range (19 November 2026: no agent reached the door): after the redirect of DNS, so
         # that each question still reaches the gate's resolver; only by Tailscale's interface, so that this
@@ -683,10 +687,51 @@ class Texts(unittest.TestCase):
                                       "meta nfproto ipv4 meta l4proto igmp drop"])
         self.assertEqual(text.count("igmp"), 1)
         self.assertNotIn("icmpv6", text)
+        # An agent's own step port goes direct on 127.0.0.1 only, where its proxy listens (never ::1, where another
+        # user could listen beside it); and for every user, before each jump, a packet from a step port on the
+        # loopback interface whose socket is not that port's agent's is dropped (Door's reading, 29 November 2026: a
+        # listener of another user there got the agent's direct connection with no record)
+        # the exact text that the browsers' table copies: only the exact ports that an agent reaches direct (the set
+        # guarded), so no other local service and no hub's port meets it (the readers of round 3, 29 November 2026)
+        self.assertEqual(rules[3:5], ['oifname "lo" tcp sport @guarded meta skuid . tcp sport != @step meta skuid . '
+                                      'tcp sport != @browser meta skuid . tcp sport != @screen drop',
+                                      'oifname "lo" tcp sport @guarded tcp flags & (syn | ack) == syn | ack jump '
+                                      'port_synack'])
+        for line in ("set screen { type uid . inet_service; }", "set guarded { type inet_service; }"):
+            self.assertIn(line, text)
+        self.assertNotIn("9500-9599", text)
+        # ... also a SYN-ACK whose socket the kernel cannot name (a SYN cookie of a listener with a backlog of 0), of a
+        # step, DevTools or screen port: only the port's agent's goes on, so no other listener opens a connection
+        synack = text[text.index("chain port_synack"):text.index("chain agent_out")].split("\n")
+        self.assertEqual(synack[1:6], ["    meta skuid . tcp sport @step return",
+                                       "    meta skuid . tcp sport @browser return",
+                                       "    meta skuid . tcp sport @screen return", "    drop", "  }"])
+        import ports                            # the ranges that a new hub's port never takes, named once
+        self.assertEqual(vault.EGRESS_PORT_RANGES, ports.BROWSER_PORT_RANGES)
+        self.assertIn("set step { type uid . inet_service; }", text)
+        self.assertEqual([line.strip() for line in text.split("\n") if "@step" in line and "sport" not in line],
+                         ["ip daddr 127.0.0.1 meta skuid . tcp dport @step return",
+                          "ip daddr 127.0.0.1 meta skuid . tcp dport @step accept"])
+        self.assertLess(nat.index("@step return"), nat.index("redirect to :878"))
+        self.assertLess(out.index("@step accept"), out.index("meta l4proto tcp reject with tcp reset"))
+        self.assertEqual(vault.egress_features(text), ["step_guard"])
+        # after the jump to agent_out, its `ct state established accept` would take a squatter's SYN-ACK first: the
+        # word then says no guard
+        late = text.replace(f"    {vault.EGRESS_STEP_SYNACK}\n", "").replace(
+            "    meta skuid @agents jump agent_out\n",
+            f"    meta skuid @agents jump agent_out\n    {vault.EGRESS_STEP_SYNACK}\n")
+        self.assertEqual((late.count(vault.EGRESS_STEP_SYNACK), vault.egress_features(late)), (1, []))
+        # ... and so would an accept, a return or a goto before them; and two copies of one rule are no two rules
+        for before in ("ct state established accept", "tcp dport 22 return", "meta skuid 0 goto agent_out"):
+            ended = text.replace(f"    {vault.EGRESS_STEP_GUARD}\n", f"    {before}\n    {vault.EGRESS_STEP_GUARD}\n")
+            self.assertEqual(vault.egress_features(ended), [], before)
+        doubled = text.replace(f"    {vault.EGRESS_STEP_SYNACK}\n", f"    {vault.EGRESS_STEP_GUARD}\n")
+        self.assertEqual(vault.egress_features(doubled), [])
 
     def test_a_load_is_the_whole_table_with_the_elements_of_its_sets(self):
         folder = tempfile.mkdtemp(prefix="egress-elements-")
         self.addCleanup(shutil.rmtree, folder, True)
+        self.addCleanup(os.umask, os.umask(0o022))      # root's files are 644: no other user can change them
         ports, subuid = os.path.join(folder, "ports"), os.path.join(folder, "subuid")
         # the browsers' ports: each agent user's own DevTools port; a line of another form, or with no new line
         # yet, is left out, and the others stay
@@ -696,7 +741,8 @@ class Texts(unittest.TestCase):
                                 "fleet-ana:300000:10\nfleet-bo:1000:100\nfleet-ana:0:3\nfleet-bo:4294967000:9999\n")
         uids = {"fleet-ana": 2001, "fleet-bo": 2002, "fleet-vault": 999}
         with patch.object(vault, "EGRESS_BROWSER", ports), patch.object(vault, "EGRESS_SUBUID", subuid), \
-                patch.object(vault, "egress_uid_of", uids.get), \
+                patch.object(vault, "egress_uid_of", uids.get), patch.object(vault, "EGRESS_OWNER", os.getuid()), \
+                patch.object(vault, "EGRESS_KEPT_CONF", os.path.join(folder, "ports.json")), \
                 patch.object(vault.pwd, "getpwuid", lambda uid: types.SimpleNamespace(
                     pw_name={2001: "fleet-ana", 2002: "fleet-bo"}[uid])), \
                 patch.object(vault.pwd, "getpwall", lambda: [types.SimpleNamespace(pw_uid=u) for u in (0, 1050, 2001,
@@ -715,6 +761,63 @@ class Texts(unittest.TestCase):
                                     "the sub-uids 0-2 of fleet-ana hold the UID of a user of this machine (0), which a "
                                     "process of that agent can take"])
             self.assertEqual(elements["browser"], ["2001 . 9301", "2002 . 9304"])
+            # the port of an agent's browser step goes into the set step, and a user that is no agent user gets none
+            # (egress_step_ports holds the rule of the step lines); each row gives its DevTools port to the set
+            # browser and its screen port to the set screen; the guarded ports are exactly those of the three sets
+            Path(ports).write_text("fleet-ana 9301 5911\nfleet-bo 9304 5914\nfleet-ana step 9501\nfleet-cy step 9502\n")
+            both = {"browser": ["2001 . 9301", "2002 . 9304"], "screen": ["2001 . 5911", "2002 . 5914"],
+                    "step": ["2001 . 9501"]}
+            self.assertEqual(vault.egress_browser_ports([2001, 2002]), both)
+            elements = vault.egress_elements(dict(self.CONF), agents=[2001, 2002])
+            self.assertEqual((elements["step"], elements["screen"], elements["guarded"]),
+                             (["2001 . 9501"], ["2001 . 5911", "2002 . 5914"],
+                              ["5911", "5914", "9301", "9304", "9501"]))
+            # ports.py's ports.json there and refused (no user names): the step's proxy keeps ports.py's defaults, so
+            # its lines differ from the gate's by the hub's port 9550 (ana 9550 and bo 9551 for the proxy, ana 9551 for
+            # a gate that kept 9550): the gate passes no step port, and the DevTools ports stay
+            Path(folder, "ports.json").write_text('{"ports": 1, "hub_port": 9550}')
+            Path(ports).write_text("fleet-ana 9301 5911\nfleet-bo 9304 5914\nfleet-ana step 9550\nfleet-ana step 9551\n"
+                                   "fleet-bo step 9551\n")
+            self.assertEqual(vault.egress_browser_ports([2001, 2002]), dict(both, step=[]))
+            self.assertEqual(vault.egress_elements(dict(self.CONF), agents=[2001, 2002])["guarded"],
+                             ["5911", "5914", "9301", "9304"])
+            # a hub whose port is in a browsers' range goes on answering its local clients: a port that ports.py keeps
+            # is never guarded, and a row on it gives no pair, as a step line on it is void, so no port goes direct
+            # with no guard (a hub on 9350 that is down: another agent's listener there would take ana's connection)
+            Path(folder, "ports.json").write_text('{"ports": 1, "hub": "fleet", "git": "fleet", "gate": "founderizer-'
+                                                  'connect", "hub_port": 9350}')
+            os.chmod(folder, 0o755)
+            Path(ports).write_text("fleet-ana 9350 5911\nfleet-bo 9304 5914\nfleet-bo step 9551\n")
+            elements = vault.egress_elements(dict(self.CONF), agents=[2001, 2002])
+            self.assertEqual((elements["browser"], elements["screen"], elements["guarded"]),
+                             (["2002 . 9304"], ["2002 . 5914"], ["5914", "9304", "9551"]))
+            # rows that name one port or one user twice give no pair at all, as lifecycle.browser_ports refuses such a
+            # file: bo's pair of ana's DevTools port would pass bo's listener there
+            for rows in ("fleet-ana 9301 5911\nfleet-bo 9301 5912\n", "fleet-ana 9301 5911\nfleet-ana 9302 5912\n",
+                         "fleet-ana 9301 5911\nfleet-bo 9302 5911\n"):
+                Path(ports).write_text(rows + "fleet-bo step 9552\n")
+                self.assertEqual(vault.egress_browser_ports([2001, 2002]), {"browser": [], "screen": [], "step": []},
+                                 rows)
+            Path(ports).write_text("fleet-ana 9301 5911\nfleet-bo 9304 5914\nfleet-ana step 9550\nfleet-ana step 9551\n"
+                                   "fleet-bo step 9551\n")
+            os.unlink(os.path.join(folder, "ports.json"))
+            self.assertEqual(vault.egress_browser_ports([2001, 2002])["step"], ["2001 . 9550", "2002 . 9551"])
+            # a line that is no UTF-8 is left out alone; the step's proxy reads the file as ASCII, so no step port
+            Path(ports).write_bytes(b"fleet-ana 9301 5911\nfleet-\xff 9303 5913\nfleet-bo 9304 5914\n"
+                                    b"fleet-ana step 9501\n")
+            self.assertEqual(vault.egress_browser_ports([2001, 2002]), dict(both, step=[]))
+            # only a regular file of root's that no other user can change: another names no port, and a FIFO does not
+            # hold the step
+            none = {"browser": [], "screen": [], "step": []}
+            os.chmod(ports, 0o664)
+            self.assertEqual(vault.egress_browser_ports([2001, 2002]), none)
+            os.chmod(ports, 0o644)
+            with patch.object(vault, "EGRESS_OWNER", os.getuid() + 1):
+                self.assertEqual(vault.egress_browser_ports([2001, 2002]), none)
+            os.symlink(ports, ports + ".link")
+            os.mkfifo(ports + ".fifo")
+            for other in (ports + ".link", ports + ".fifo"):
+                self.assertEqual(vault.egress_browser_ports([2001, 2002], path=other), none, other)
             os.unlink(ports)
             self.assertEqual(vault.egress_elements(dict(self.CONF), agents=[2001, 2002])["browser"], [])
         self.assertEqual(elements["agents"], ["2001", "2002"])
@@ -724,6 +827,89 @@ class Texts(unittest.TestCase):
         self.assertNotIn("flush set", text)         # the whole table each time: no refresh of an interval set
         self.assertIn("add element inet founderizer_egress agents { 2001, 2002 }\n", text)
         self.assertNotIn(" relays ", text)          # a set with no element gets no line
+
+    def test_the_gate_passes_direct_the_step_ports_that_the_steps_proxy_listens_on(self):
+        """The gate's set step and the step's proxy (lifecycle.browser_step_ports) take the same step lines of
+        /etc/fleet-browser/ports: a port that only the proxy took leaves the step with no network, and one that only the
+        gate took passes an agent direct to a port where no proxy of its own listens, or to another agent's proxy
+        (Linux browser's B5, 29 November 2026). The proxy's half of each case runs only where the proxy's reader is on
+        this branch: until both changes are on main, only the gate's half runs."""
+        try:
+            import lifecycle
+            proxy = getattr(lifecycle, "browser_step_ports", None)
+        except ImportError:
+            proxy = None
+        rows = "fleet-ana 9301 5911\nfleet-bo 9304 5914\n"
+        kept = {9550, 9418, 8767}                   # a hub on port 9550 of this machine
+        # 90 rows, each screen port of 5910 to 5999 once; 100 rows need a screen port twice, so the rule of 99 rows
+        # at most never refuses a file alone
+        screens = [port for port in range(5910, 6000) if port not in (5911, 5914)]
+        many = "".join(f"fleet-a{i} {9310 + i} {screen}\n" for i, screen in enumerate(screens))
+        more = "".join(f"fleet-b{i} {port} 5910\n" for i, port in enumerate((9300, 9302, 9303, 9305, 9306, 9307, 9308,
+                                                                           9309, 9398, 9399)))
+        for steps, want in (
+                ("fleet-ana step 9501\nfleet-ana step 9502\n", {"fleet-ana": 9501}),         # a doubled user
+                ("fleet-ana step 9501\nfleet-bo step 9501\n", {"fleet-ana": 9501}),          # a doubled port
+                # a voided line marks neither its user nor its port (the security reader's example)
+                ("fleet-ana step 9500\nfleet-ana step 9501\nfleet-bo step 9501\n",
+                 {"fleet-ana": 9500, "fleet-bo": 9501}),
+                # outside 9500 to 9599
+                ("fleet-ana step 9600\nfleet-ana step 9499\nfleet-ana step 9502\n", {"fleet-ana": 9502}),
+                ("fleet-vault step 9503\nfleet-bo step 9503\n", {"fleet-bo": 9503}),         # the broker
+                ("ubuntu step 9504\nfleet-Bo step 9505\nfleet-b\u00f6 step 9505\nfleet-bo step 9504\n",
+                 {"fleet-bo": 9504}),                                                       # no agent's name
+                ("fleet-ana step 9301\nfleet-bo step 5914\n", {}),                          # a row's port
+                ("fleet-ana step 9550\nfleet-ana step 9551\n", {"fleet-ana": 9551}),         # a kept port
+                ("fleet-ana step\nfleet-ana step 9506 now\nfleet-ana step 9506\n", {"fleet-ana": 9506}),   # three words
+                (many + "fleet-ana step 9507\n", {"fleet-ana": 9507}),                       # 90 rows
+                # not of the contract: no step port (the rows stay with the gate, as before the step lines)
+                ("fleet-ana step 9501\nfleet-cy 93 5913\n", {}), ("fleet-ana step 9501", {}),
+                ("fleet-cy 9301 5913\nfleet-ana step 9501\n", {}),                          # a doubled row's port
+                ("fleet-ana 9302 5912\nfleet-ana step 9501\n", {}),                         # a doubled row's user
+                ("fleet-vault 9302 5912\nfleet-ana step 9501\n", {}),                       # a row of the broker
+                (many + more + "fleet-ana step 9507\n", {}),                                 # 100 rows
+                ("fleet-ana step 9501\n# caf\u00e9\n", {})):
+            self.assertEqual(vault.egress_step_ports(rows + steps, kept), want, steps)
+            if proxy:
+                self.assertEqual(proxy(rows + steps, kept), want, steps)
+        # The ports that ports.py keeps here, as ports.config reads them for the proxy: its defaults with no
+        # ports.json, and the hub's own port of one that ports.config takes. A ports.json that is there and that
+        # ports.config refuses, or that the proxy, as the agent's user, cannot read, gives the proxy the defaults: the
+        # gate then passes no step port (None), never one by another list than the proxy's
+        folder = tempfile.mkdtemp(prefix="egress-kept-")
+        self.addCleanup(shutil.rmtree, folder, True)
+        self.addCleanup(os.umask, os.umask(0o022))
+        os.chmod(folder, 0o755)
+        conf = os.path.join(folder, "ports.json")
+        users = '"hub": "fleet", "git": "fleet", "gate": "founderizer-connect"'
+        with patch.object(vault, "EGRESS_OWNER", os.getuid()):
+            self.assertEqual(vault.egress_kept_ports(conf), {8765, 9418, 8767})               # no ports.json
+            for text, want in (('{"ports": 1, %s, "hub_port": 9550}' % users, {9550, 9418, 8767}),
+                               ('{"ports": 1, %s}' % users, {8765, 9418, 8767}),
+                               ('{"ports": 1, "hub_port": 9550}', None), ('{"ports": 2, %s}' % users, None),
+                               ('{"ports": 1, %s, "hub_port": "9550"}' % users, None),
+                               ('{"ports": 1, %s, "hub_port": 9418}' % users, None),
+                               ('{"ports": 1, %s, "hub_port": 1024}' % users, None),
+                               ('{"ports": 1, %s, "hub_port": true}' % users, None),
+                               ('{"ports": 1, "hub": "Fleet", "git": "fleet", "gate": "x"}', None), ("{", None)):
+                Path(conf).write_text(text)
+                self.assertEqual(vault.egress_kept_ports(conf), want, text)
+            Path(conf).write_text('{"ports": 1, %s, "hub_port": 9550}' % users)
+            for mode, folder_mode in ((0o664, 0o755), (0o640, 0o755), (0o644, 0o700)):
+                os.chmod(conf, mode)
+                os.chmod(folder, folder_mode)
+                self.assertIsNone(vault.egress_kept_ports(conf), (oct(mode), oct(folder_mode)))
+            os.chmod(conf, 0o644)
+            os.chmod(folder, 0o755)
+            os.symlink(conf, conf + ".link")
+            self.assertIsNone(vault.egress_kept_ports(conf + ".link"))
+        self.assertIsNone(vault.egress_kept_ports(conf))                     # not root's
+        # the ports that the guarded set leaves out: with a refused ports.json, the defaults and its hub_port, which
+        # is taken only from a file of root's
+        self.assertEqual(vault.egress_kept_reading(conf), (None, {8765, 9418, 8767}))
+        with patch.object(vault, "EGRESS_OWNER", os.getuid()):
+            Path(conf).write_text('{"ports": 1, "hub_port": 9550}')
+            self.assertEqual(vault.egress_kept_reading(conf), (None, {8765, 9418, 8767, 9550}))
 
     def test_the_units_and_the_launcher(self):
         files = vault.egress_files('{"egress": 1}\n')
@@ -745,11 +931,16 @@ class Texts(unittest.TestCase):
             self.assertIn(line, timer)
         rules = files["/etc/systemd/system/fleet-egress-rules.service"][0]
         self.assertIn("ExecStart=/usr/bin/python3 -I /usr/local/lib/founderizer-egress/vault.py egress-rules", rules)
-        self.assertIn("\nStartLimitIntervalSec=0\n", rules)     # four units start it: no limit stops the path units
+        self.assertIn("\nStartLimitIntervalSec=0\n", rules)     # five units start it: no limit stops the path units
+        # after systemd-sysctl, so that a file of sysctl.d at boot does not take the step ports out of the reserved
+        # ports after the step put them in (egress_reserve)
+        self.assertIn("\nAfter=local-fs.target systemd-sysctl.service\n", rules)
         # one path unit for each file that the step reads: one unit's event of a file that is not there sets all of
         # its watches up again and loses their waiting events (proved under systemd 255, 17 November 2026)
+        # ports.py's ports.json too: its hub's port is a port that no step line may name (egress_kept_ports)
         for name, watched in (("fleet-egress-rules", "/etc/group"), ("fleet-egress-subuid", "/etc/subuid"),
-                              ("fleet-egress-browser", "/etc/fleet-browser/ports")):
+                              ("fleet-egress-browser", "/etc/fleet-browser/ports"),
+                              ("fleet-egress-ports", "/etc/founderizer-ports/ports.json")):
             text = files[f"/etc/systemd/system/{name}.path"][0]
             self.assertEqual([x for x in text.splitlines() if x.startswith("PathChanged=")],
                              [f"PathChanged={watched}"], name)
@@ -818,9 +1009,13 @@ class Texts(unittest.TestCase):
             return ["tipc"]
         folder = tempfile.mkdtemp(prefix="egress-rules-")
         self.addCleanup(shutil.rmtree, folder, True)
+        reserved = os.path.join(folder, "ip_local_reserved_ports")
+        Path(reserved).write_text("8000-8010\n")
         with patch.object(vault, "EGRESS_RULES", rules.name), patch.object(vault, "EGRESS_MODPROBE", modprobe.name), \
                 patch.object(vault, "EGRESS_LOCK", os.path.join(folder, "lock")), \
                 patch.object(vault, "EGRESS_LOADED", os.path.join(folder, "table")), \
+                patch.object(vault, "EGRESS_FEATURES", os.path.join(folder, "features")), \
+                patch.object(vault, "EGRESS_RESERVED", reserved), \
                 patch.object(vault, "egress_close", lambda conf: ([], [])), \
                 patch.object(vault, "egress_daemons", lambda conf, agents=None: ([], [])), \
                 patch.object(vault, "egress_open_families", lambda path="/proc/modules", tries=True:
@@ -828,6 +1023,10 @@ class Texts(unittest.TestCase):
             answer = vault.egress_rules(self.CONF, run=run, write=lambda *a: False, agents=[])
             self.assertTrue(answer["ok"])
             self.assertIn("the module rxrpc is out", answer["closed"])
+            # the step ports join the reserved ports that are there (egress_reserve)
+            self.assertIn("the step ports 9500-9599 are reserved: no connection gets one as its own port",
+                          answer["closed"])
+            self.assertEqual(Path(reserved).read_text(), "8000-8010,9500-9599\n")
             self.assertEqual(answer["unclosed"], ["the socket family tipc is open to the agents (built into this "
                                                   "kernel, or its module is in use)"])
             self.assertTrue(any(c.startswith("modprobe -r rxrpc") for c in ran))
@@ -838,14 +1037,35 @@ class Texts(unittest.TestCase):
         self.assertEqual(len(answer["unclosed"]), 1)
         self.assertIn("is missing or changed", answer["unclosed"][0])
 
+    def test_the_step_ports_join_the_reserved_ports_and_none_goes(self):
+        """The kernel gives no connection a step port as its own port, also where the range of own ports was made
+        wider, so the drop of another user's packet from a step port never meets a program's own connection (Linux
+        browser's security reader, 29 November 2026). The kernel and a file of sysctl.d replace the whole list, so the
+        step writes the list with the step ports added, and never takes out a range that is there."""
+        folder = tempfile.mkdtemp(prefix="egress-reserved-")
+        self.addCleanup(shutil.rmtree, folder, True)
+        path = os.path.join(folder, "ip_local_reserved_ports")
+        for now, want, written in (("\n", ("added", None), "9500-9599\n"),
+                                   ("8000-8010,9550\n", ("added", None), "8000-8010,9500-9599\n"),
+                                   ("9400-9499,9600\n", ("added", None), "9400-9600\n"),
+                                   ("9000-9700\n", ("there", None), "9000-9700\n"),
+                                   ("9500-9549,9550-9599\n", ("there", None), "9500-9549,9550-9599\n")):
+            Path(path).write_text(now)
+            self.assertEqual((vault.egress_reserve(path), Path(path).read_text()), (want, written), now)
+        self.assertEqual(vault.egress_reserve(os.path.join(folder, "none"))[0], "refused")
+
     def test_the_table_is_loaded_whole_whenever_root_s_rules_file_is_there(self):
         """Also while the gate does not run: the table stays, and an agent's DNS and TCP fail at once (the proposal's
         section 5.4; a review of 17 November 2026: a gap with no table lets an agent keep a tunnel open after the
         gate is back). The whole table each time; no rules file is no table. Root's file names the version that the
-        kernel has, for the gate's state. A change of what the step reads while it runs makes it run again."""
+        kernel has, for the gate's state, and root's file of features the words of the text that it has (the step
+        ports' guard: a writer of step lines writes one only where the kernel has it, and a table of version 1 with
+        the guard is told from one without it only so). A change of what the step reads while it runs makes it run
+        again."""
         folder = tempfile.mkdtemp(prefix="egress-table-")
         self.addCleanup(shutil.rmtree, folder, True)
         rules, loaded = os.path.join(folder, "rules.nft"), os.path.join(folder, "table")
+        features = os.path.join(folder, "features")
         Path(rules).write_text(vault.egress_table(None))
         kernel = {"table": None, "fail": False}
         loads = []
@@ -866,28 +1086,58 @@ class Texts(unittest.TestCase):
         def step():
             with patch.object(vault, "EGRESS_RULES", rules), patch.object(vault, "EGRESS_LOADED", loaded), \
                     patch.object(vault, "EGRESS_LOCK", os.path.join(folder, "lock")), \
+                    patch.object(vault, "EGRESS_FEATURES", features), \
                     patch.object(vault, "egress_uid_of", lambda name: None):
                 return vault.egress_rules(self.CONF, run=run, agents=[2001], table_only=True)
         self.assertEqual(step(), {"ok": True, "table": "loaded"})
         self.assertIn("table inet founderizer_egress {", loads[-1])
-        self.assertEqual(Path(loaded).read_text(), "1\n")
+        self.assertEqual((Path(loaded).read_text(), Path(features).read_text()), ("1\n", "step_guard\n"))
+        Path(rules).write_text(vault.egress_table(None).replace(vault.EGRESS_STEP_GUARD, ""))  # an older text
+        step()                              # a text with no guard: an empty file, the explicit no
+        self.assertEqual((Path(loaded).read_text(), Path(features).read_text()), ("1\n", ""))
+        Path(rules).write_text(vault.egress_table(None))
+        step()
+        self.assertEqual(Path(features).read_text(), "step_guard\n")
+        # a reload with the same words keeps the file as it is: the same inode, and never removed in between
+        inode, gone = os.stat(features).st_ino, []
+        unlink = os.unlink
+        with patch.object(vault.os, "unlink", lambda path: (gone.append(path), unlink(path))):
+            step()
+        self.assertEqual((os.stat(features).st_ino, [p for p in gone if p == features]), (inode, []))
+        # a text that lost the guard (a release that goes back): the old yes goes before the load, so a write that
+        # fails after it leaves no file (cannot say), never the yes of a table that the kernel no longer has
+        Path(rules).write_text(vault.egress_table(None).replace(vault.EGRESS_STEP_GUARD, ""))
+
+        def fails(*a):
+            raise OSError("no room")
+        with patch.object(vault, "egress_write_root", fails):
+            self.assertEqual(step(), {"ok": True, "table": "loaded"})
+        self.assertFalse(os.path.exists(features))
+        Path(rules).write_text(vault.egress_table(None))
+        step()
+        self.assertEqual(Path(features).read_text(), "step_guard\n")
         self.assertEqual(step(), {"ok": True, "table": "loaded"})      # whole again, with no flush of a set
         self.assertIn("table inet founderizer_egress {", loads[-1])
         kernel["fail"] = True               # a load that fails keeps the table that is there, and root's file
         answer = step()
         self.assertEqual((answer["ok"], kernel["table"], Path(loaded).read_text()), (False, 1, "1\n"))
         self.assertIn("Could not process rule", answer["reason"])
-        kernel["table"] = None              # with no table there, root's file goes
-        self.assertEqual((step()["ok"], os.path.exists(loaded)), (False, False))
+        kernel["table"] = None              # with no table there, root's files go
+        self.assertEqual((step()["ok"], os.path.exists(loaded), os.path.exists(features)), (False, False, False))
         kernel["fail"] = False
         changes = iter(["a", "b", "b", "b"])      # what the step reads changed while it ran: once more
         loads.clear()
         with patch.object(vault, "egress_inputs", lambda: next(changes)):
             step()
         self.assertEqual(len(loads), 2)
+        self.assertTrue(os.path.exists(features))
         os.unlink(rules)                    # before the root step's gate serves, and after "off"
         self.assertEqual(step(), {"ok": True, "table": "none"})
-        self.assertEqual((kernel["table"], os.path.exists(loaded)), (None, False))
+        self.assertEqual((kernel["table"], os.path.exists(loaded), os.path.exists(features)), (None, False, False))
+        # root's off takes the table and both files under the step's lock; the root step reads the words
+        self.assertIn(f"rm -f {vault.EGRESS_LOADED} {vault.EGRESS_FEATURES}; ", vault.egress_unload())
+        self.assertIn("echo efeatures=$(cat /run/founderizer-egress-features 2>/dev/null | paste -sd, -)\n",
+                      vault.egress_reading())
 
     def test_the_dbus_policy_names_the_group_and_each_agent_user(self):
         with patch.object(vault.pwd, "getpwuid", lambda uid: types.SimpleNamespace(pw_name=f"fleet-a{uid}")):
@@ -1457,6 +1707,54 @@ class ServiceRound(unittest.TestCase):
         server.Service.egress_round(self.svc)
         self.assertEqual([body.get("installed") for _, body in self.posts], [False, False])
         self.assertEqual(self.asked, [])
+
+
+class GateFeatures(unittest.TestCase):
+    """The server service passes the words of root's file of the gate's loaded table to the hub in its features
+    (server.py gate_features): a writer of step lines writes one only on a server whose table drops another user's
+    packet from a step port (`step_guard`). Only known words, and only from a regular file of root's that no other user
+    can change; anything else gives none, never an error."""
+
+    def test_the_service_passes_on_only_the_known_words_of_root_s_file(self):
+        folder = tempfile.mkdtemp(prefix="egress-features-")
+        self.addCleanup(shutil.rmtree, folder, True)
+        self.addCleanup(os.umask, os.umask(0o022))
+        path = os.path.join(folder, "features")
+        rules = os.path.join(folder, "rules.nft")
+        svc = types.SimpleNamespace(GATE_FEATURES=path, GATE_WORDS=server.Service.GATE_WORDS, egress_rules=rules)
+
+        def words(owner=None, at=None):
+            return server.Service.gate_features(svc, at, os.getuid() if owner is None else owner)
+        # no file and no root's rules file: the gate is off (`--egress off`), so there is no direct pass to guard
+        self.assertEqual(words(), ["gate_off"])
+        # no file with root's rules file there (any entry at its path): the gate is on and its table is not loaded
+        # yet, as after a boot, so it cannot say, and a reader does not take that for a no
+        os.symlink(os.path.join(folder, "nowhere"), rules)
+        self.assertEqual(words(), ["gate_unsure"])
+        os.unlink(rules)
+        Path(rules).write_text("# founderizer-egress table 1\n")
+        self.assertEqual(words(), ["gate_unsure"])
+        Path(path).write_text("")                                       # the gate's explicit no
+        self.assertEqual(words(), [])
+        Path(path).write_text("gate_unsure\ngate_off\n")               # words that only this code gives
+        self.assertEqual(words(), [])
+        Path(path).write_text("later_word\nstep_guard\n" + "x" * 5000)
+        self.assertEqual(words(), ["step_guard"])
+        Path(path).write_text("x" * 5000 + "\nstep_guard\n")          # past the bounded read
+        self.assertEqual(words(), [])
+        Path(path).write_text("step_guard\n")
+        self.assertEqual(words(owner=os.getuid() + 1), [])              # not root's
+        os.chmod(path, 0o664)
+        self.assertEqual(words(), [])                                   # another user can change it
+        os.chmod(path, 0o644)
+        os.symlink(path, path + ".link")
+        os.mkfifo(path + ".fifo")
+        self.assertEqual((words(at=path + ".link"), words(at=path + ".fifo")), ([], []))
+        svc.gate_features = lambda: words()
+        self.assertEqual(server.Service.with_gate(svc, ["job_heartbeat"]), ["job_heartbeat", "step_guard"])
+        called = {n.func.attr for n in ast.walk(ast.parse(textwrap.dedent(inspect.getsource(server.Service.reading))))
+                  if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)}
+        self.assertIn("with_gate", called)          # the server's reading carries the gate's words
 
 
 if __name__ == "__main__":

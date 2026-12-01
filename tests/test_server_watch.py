@@ -1037,7 +1037,7 @@ class BrowserRead(unittest.TestCase):
         """server.PROOF_LISTENER as it runs, by the system's own Python (here as this test's own user, on a machine
         with no port rule): it takes the agent's lock and then the port, the try connects to it, and it ends at once
         when the service closes its input, and not after its 15 seconds, because the service cannot kill it: it runs
-        as the agent, under root's sudo."""
+        as the agent, under root's sudo. A step port's try takes the step's own lock, which the step's bind takes."""
         svc = self.service()
         with socket.socket() as free:
             free.bind(("127.0.0.1", 0))
@@ -1046,6 +1046,8 @@ class BrowserRead(unittest.TestCase):
         self.assertEqual(svc.prove_port("fleet-alpha", port), "open")
         self.assertLess(time.monotonic() - started, 5)
         self.assertTrue((self.root / "run" / str(os.getuid()) / lifecycle.BROWSER_LOCK).is_file())
+        self.assertEqual(svc.prove_port("fleet-alpha", port, lock=lifecycle.STEP_LOCK), "open")     # a step port's
+        self.assertTrue((self.root / "run" / str(os.getuid()) / lifecycle.STEP_LOCK).is_file())
 
     def test_a_port_that_is_held_with_no_listener_proves_nothing(self):
         """The refused branch of the real proof: a port that a socket holds with no listen() (an agent can bind
@@ -1075,7 +1077,7 @@ class BrowserRead(unittest.TestCase):
         Path(svc.lock_path).write_text("")
         tried, parts = [], self.read()
         with patch.object(lifecycle, "browser_reading", lambda *a, **k: dict(parts)), \
-                patch.object(svc, "prove_port", lambda user, port: tried.append(user) or "holds"):
+                patch.object(svc, "prove_port", lambda user, port, lock: tried.append(user) or "holds"):
             with open(svc.lock_path) as step:
                 fcntl.flock(step, fcntl.LOCK_EX)
                 busy = svc.browser_now()
@@ -1088,15 +1090,26 @@ class BrowserRead(unittest.TestCase):
 
     def test_a_table_that_is_not_loaded_stops_the_agents_browsers(self):
         """The service's proof (server.Service.browser_proof), one verdict for each agent: one port that connects is a
-        missing table, which stops each agent's browser and screen units and says `table_missing`; the verdicts go
-        into the service's own file with the version of the table that they tested, and `proof_kept` says whether
-        they are there for the agents' helpers. A fault in the reading of the parts never stops the server's report."""
+        missing table, which stops each agent's browser and screen units and each of its browser steps (their scopes)
+        and says `table_missing`; the verdicts go into the service's own file with the version of the table that they
+        tested, before the stops, so that no helper starts on the verdicts of before while they run (where they
+        cannot be written, the file of before goes), and `proof_kept` says whether they are there for the agents'
+        helpers. The step port's try takes the step's own lock, never the one that the agent's browser start holds
+        for long. An agent's step port is tried too (Door's
+        MUST 1 on the step port's part 3), and its verdict is a line of its own, so that a step port that does not
+        hold keeps only the steps from their start: one that connects is a missing table as well. A step port of
+        another shape is tried for nobody. A fault in the reading of the parts never stops the server's report."""
         import server
-        ran = []
-        svc = server.Service({"name": "vps-2"}, None, kit=str(self.root / "no-kit"), home=str(self.root),
-                             run=lambda argv, **_: ran.append(argv) or (0, "", ""), platform="linux",
-                             life=FakeLife(), users=lambda user: (4000, "/home/" + user))
+        ran, seen = [], []
         keep = self.root / "proof" / "state"
+
+        def run(argv, **_):
+            ran.append(argv)
+            if "stop" in argv:          # what a helper reads while the stops run
+                seen.append(keep.read_text() if keep.exists() else None)
+            return 0, "", ""
+        svc = server.Service({"name": "vps-2"}, None, kit=str(self.root / "no-kit"), home=str(self.root),
+                             run=run, platform="linux", life=FakeLife(), users=lambda user: (4000, "/home/" + user))
         parts = {"state": "ready", "files": {"ports": "ab" * 32}, "ports": [
             {"user": "fleet-alpha", "devtools": 9300, "screen": 5910},
             {"user": "fleet-beta", "devtools": 9301, "screen": 5911}]}
@@ -1112,6 +1125,38 @@ class BrowserRead(unittest.TestCase):
             self.assertEqual(keep.read_text(), f"{'ab' * 32}\nfleet-alpha {says[0]}\nfleet-beta {says[1]}\n")
             self.assertEqual(len([a for a in ran if a[-3:] == ["stop", "fleet_browser.service", "fleet_vnc.service"]]),
                              stops)
+            self.assertEqual(len([a for a in ran if a[-2:] == ["stop", "fleet-step-T-*.scope"]]), stops)
+        stepped = dict(parts, step_ports={"fleet-beta": 9512})
+        for says, state, counts in ((["holds", "holds", "holds"], "ready", dict(holds=2, open=0, unread=0)),
+                                    (["holds", "holds", "unread"], "ready", dict(holds=1, open=0, unread=1)),
+                                    (["holds", "holds", "open"], "table_missing", dict(holds=1, open=1, unread=0))):
+            ran.clear()
+            seen.clear()
+            tried = []
+            with patch.object(svc, "prove_port", side_effect=lambda user, port, lock, said=iter(says): tried.append(
+                    (user, port, lock)) or next(said)):
+                got = svc.browser_proof(dict(stepped), keep=str(keep))
+            self.assertEqual(tried, [("fleet-alpha", 9300, "fleet-browser/port.lock"),     # the browser start's lock
+                                     ("fleet-beta", 9301, "fleet-browser/port.lock"),
+                                     ("fleet-beta", 9512, "fleet-browser/step.lock")])     # the step's own
+            self.assertEqual((got["state"], got["proof"]), (state, counts))
+            written = f"{'ab' * 32}\nfleet-alpha holds\nfleet-beta holds\nfleet-beta step {says[2]} 9512\n"
+            self.assertEqual(keep.read_text(), written)
+            self.assertEqual(len([a for a in ran if a[-2:] == ["stop", "fleet-step-T-*.scope"]]),
+                             2 if says[2] == "open" else 0)
+            self.assertEqual(set(seen), {written} if says[2] == "open" else set())
+        for shape in ({"fleet-beta": "9512"}, ["fleet-beta"], {"fleet-beta": 9600}):
+            tried = []
+            with patch.object(svc, "prove_port", side_effect=lambda user, port, lock: tried.append(port) or "holds"):
+                got = svc.browser_proof(dict(parts, step_ports=shape), keep=str(keep))
+            self.assertEqual((tried, got["state"]), ([9300, 9301], "ready"), shape)
+        keep.write_text(f"{'ab' * 32}\nfleet-alpha holds\nfleet-beta holds\nfleet-beta step holds 9512\n")
+        seen.clear()
+        with patch.object(svc, "prove_port", side_effect=["holds", "holds", "open"]), \
+                patch.object(server.tempfile, "mkstemp", side_effect=OSError(28, "No space left on device")):
+            got = svc.browser_proof(dict(stepped), keep=str(keep))      # verdicts that cannot be written
+        self.assertEqual((got["state"], got["proof_kept"], keep.exists(), set(seen)), ("table_missing", False, False,
+                                                                                          {None}))
         self.assertEqual(svc.browser_proof({"state": "missing", "files": {"ports": None}, "ports": []}, keep=str(keep)),
                          {"state": "missing", "files": {"ports": None}, "ports": []})
         with patch.object(lifecycle, "browser_reading", side_effect=RuntimeError("a part of another shape")), \

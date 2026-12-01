@@ -164,9 +164,14 @@ Known limits, each for the lane that owns its part (28 November 2026):
   drives, of a lead, can make a part that follows any task of the fleet, of any agent, open or finished, and that part
   is driven by the person too (a worker's driven session gives no peer task: peer_task_refusal).
 - Since 27 October 2026, when `t_start_task` gave each task that the owner asked for in their own chat the first words
-  of its details ("The owner asked for this in their own words, in", in an older form before 3 November 2026): a task
-  reads as the owner's own by those words, which a session that a person drives (`open_work`) and any agent
-  (`create_task`) write too.
+  of its details ("The owner asked for this in their own words, in", in an older form before 3 November 2026, and
+  since 30 November 2026 the openings of an AI session's, a program's or a connected app's message and of a chat
+  app's forward, `HISTORY_CHAT_TASKS` in hub.py): a task reads as the owner's by those words, which a session that a
+  person drives (`open_work`) and any agent (`create_task`) wrote too until 30 November 2026. Since then
+  `admit_task` refuses them for each task that `start_task` did not open (`chat_opening_refusal`, also in
+  `check_task`, `open_work`, `save_trigger` and a rule's run), but a task of before that holds them still reads so
+  in the history and in the apps' Task page; the people's labels also read `start_task`'s receipt
+  (`owner_chat_task`).
 - Since 27 October 2026, when the history tools came to a session that a person drives, and on main today:
   `read_history` and `search_history` give such a session every record of its agent's history except a narrowed
   pair's rows and the owner's chat: the agent's other conversations with their messages, other people's conversation

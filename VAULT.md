@@ -831,7 +831,35 @@ host.
   and so does the swap proxy on `127.0.0.1:876`, and an agent's connection to its own browser's DevTools port on the
   loopback address (`/etc/fleet-browser/ports`): the browsers' own table lets that port reach only its own agent's
   user, by that user's UID, which a connection through the gate would not keep; another agent's connection to it goes
-  through the gate, which records it. A TCP connection to another Tailscale machine goes direct too, and the gate
+  through the gate, which records it. The same holds, on `127.0.0.1` only, for the proxy of an agent's browser step,
+  which runs as the agent's own user, refuses the gate's, and listens on `127.0.0.1` only: its port is that file's line
+  `<user> step <port>`, which the gate reads by the proxy's own rule (`lifecycle.browser_step_ports`), so that both
+  take the same line. A step line is voided alone, and the file's other lines stay, when its port is outside 9500 to
+  9599, a port of a DevTools line or a port that `ports.py` keeps on that machine, when its user is `fleet-vault` or
+  no agent's name, and when a kept step line before it has its user or its port; a file that is not of the contract
+  gives no step port, and so does a `ports.json` of `ports.py` that is there and that `ports.config` refuses or the
+  agent's user cannot read, because the proxy then reads another list of kept ports. The gate reads that file and
+  `ports.json` only as regular files of root's that no other user can change. For every user, a packet from a port
+  that an agent reaches direct on the loopback interface (the exact step, DevTools and screen ports of the file's
+  lines for agent users; a line on a port that `ports.py` keeps on that machine gives none, and rows that name one
+  user or one port twice give none at all, as `lifecycle.browser_ports` refuses such a file) whose socket is not that
+  port's agent's is dropped, and so is each SYN-ACK from such a port that is not that port's agent's, also one with no
+  socket (a SYN cookie's), so another user's listener there opens no connection of an agent's. Every other port is
+  left as it is,
+  so another local service keeps its local clients, and a hub whose port is in one of the browsers' ranges
+  (`ports.BROWSER_PORT_RANGES`, where a new hub's port is refused when it is chosen from Setup's part 3 on) goes on
+  answering. The rules' step puts 9500 to 9599 into the kernel's reserved ports, beside
+  each range that is there and at each run, so that no connection gets a step port as its own port. Root's file
+  `/run/founderizer-egress-features` names `step_guard` while the table that the kernel has holds that drop (the service
+  passes the word to the hub in its features), so that a writer of step lines knows it server by server. The rules' step
+  writes that file at each load of the table, empty for a table with no guard, and removes it with the table, and before
+  a load whose words differ from the file's (or whose file it cannot read), so that a load or a write that fails leaves
+  no file, never an old yes. So the service's features say one of four: `step_guard` (a yes), none from an empty file or
+  from a file that fails root's checks (a no), `gate_unsure` for no file while root's rules file is there (the gate is
+  on and its table not loaded yet, as after a boot: a reader does not take that gap for a no and remove the agents' step
+  lines), and `gate_off` for neither file (`--egress off`: no gate, so no direct pass to guard, and the browsers' own
+  table decides). A
+  TCP connection to another Tailscale machine goes direct too, and the gate
   does not record it: Tailscale's own rule drops each packet from its IPv4 range that does not come in on
   `tailscale0`, which each answer of the gate to an agent did (19 November 2026: until this line, no agent reached
   the door). This machine's own Tailscale address, tailscaled's own address `100.100.100.100` and Tailscale's IPv6
@@ -848,7 +876,8 @@ host.
   in the server's network, where none of the agent's rules would match it. The UID of each user of the server is cut
   out of a range that holds it. A connection that was open before the rules loaded goes on to its end. Root's unit
   `fleet-egress-rules.service` loads the whole table with its sets at boot, before the users' services and cron, and
-  again at each change of `/etc/group`, `/etc/subuid` or `/etc/fleet-browser/ports` (a path unit for each, and once
+  again at each change of `/etc/group`, `/etc/subuid`, `/etc/fleet-browser/ports` or `ports.py`'s
+  `/etc/founderizer-ports/ports.json` (a path unit for each, and once
   more when one changed while the step ran) and every 5 minutes, with the agents of the group `fleet-agents`; it also
   takes each agent's OS user out of the groups `docker`, `lxd`, `incus` and `libvirt`, whose daemons would run a
   container for it outside the rules. A sub-uid range of an agent that holds the UID of a user of the server is named
@@ -891,6 +920,39 @@ host.
   proxy does; a program that does not start is not taken, and gets its next try later. At a cold start, the launcher
   runs the installed program when it passes its own start check, and else the safe copy, which matches the kernel
   rules, because only the step changes either.
+- **The browser step's limit, until B5's box.** In its step 1 the gate records and refuses no host, so a Chrome of an
+  agent's browser step that left its `--proxy-server` would reach each TCP target that the agent reaches: the private
+  ranges, the metadata address, the hub over `tailscale0` (which goes direct) and local ports through the gate's local
+  port too. The kernel refuses only UDP other than DNS, ICMP and the kernel's IGMP. The step's Chrome runs as the
+  agent's own UID, so a Chrome escape is code that runs as that agent, with its files and its network. Chrome's own
+  sandbox is the wall against both until B5's box puts the step's Chrome in a network namespace of its own, with the
+  step's proxy outside it.
+- **The step port's limit.** Another user can listen on an agent's step port while no step of that agent runs, or
+  after the step's proxy ended while its Chrome still runs, and on its DevTools or screen port while its Chrome or its
+  screen's server does not run. The drop of such a port's packets and SYN-ACKs that are not that agent's keeps such a
+  listener from opening any connection from the loopback interface, so it gets none of the agent's bytes, and the
+  owner's viewer opens no fake screen (read from the kernel's code, `nft_meta.c` and `tcp_output.c`, not measured):
+  the agent's client gets no connection until that agent's own listener runs again. What stays outside it:
+  - the data of a SYN by TCP Fast Open, which needs the servers' bit of `net.ipv4.tcp_fastopen` (`& 0x2`, off by
+    default) and which Chrome does not send;
+  - a SYN cookie of the step's proxy, of an agent's Chrome or of its screen's server while the listener's queue is
+    full, which is dropped too, so a connection waits for its next SYN; with `net.ipv4.tcp_syncookies=2` every SYN-ACK
+    is a cookie, and no step, no browser and no screen of an agent gets a local connection (closed, not open);
+  - `sysctl --system` (after a package install) can write the reserved ports without 9500 to 9599, and the rules'
+    step adds them again at its next run, within 5 minutes; its read and write of the list are no transaction, so
+    another writer of the list at the same moment can lose a range of its own or the step's until its next write;
+  - a row that the gate leaves out (its user is no agent user of the server, its port is one that `ports.py` keeps,
+    or two rows name its user or a port) has no guard of the gate, while the browsers' own table can still keep its
+    ports: a squatter's SYN cookie there is that table's to stop, and it drops only a packet with a socket;
+  - a `nft flush ruleset` that no unit sees leaves `step_guard` in `/run/founderizer-egress-features` with no table
+    for up to 5 minutes, and a program that goes back to a release before the word leaves the word there: both open
+    nothing, because with no table, or with an older table, no step port goes direct.
+  A rule by the receiving socket's cgroup (`socket cgroupv2`, the agent's user slice) is not used: nft finds a
+  cgroup's number when the table loads and refuses the whole load for a slice that is not there, and a slice that
+  ends and starts again gets a new number, so such a rule would cut the agent's own proxy until the next load (up to 5
+  minutes: no path unit sees a slice start) or leave the gate with no table. The step's proxy binds `127.0.0.1` and
+  listens before its program and Chrome start, a step whose bind fails does not start, and its Chrome reaches the
+  proxy only as `127.0.0.1` and resolves no name itself (Linux browser, `cmd_step_browser`).
 
 ## How the vault's code is updated
 

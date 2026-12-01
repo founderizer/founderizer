@@ -641,6 +641,13 @@ CREATE TABLE IF NOT EXISTS join_codes(id INTEGER PRIMARY KEY, sha256 TEXT NOT NU
   kind TEXT NOT NULL, created REAL NOT NULL, expires REAL NOT NULL, used REAL, canceled REAL, address TEXT,
   key_sha256 TEXT);
 CREATE TABLE IF NOT EXISTS join_failures(id INTEGER PRIMARY KEY, address TEXT NOT NULL, ts REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS join_failure_of_address ON join_failures(address);
+-- The keyed reads of the configuration ref over /code/ (config_read_kept): one row for each reader, by its kind
+-- (agent, server, vault or owner) and its name, with the time that its key was registered (key_made), the count of
+-- its fetches with that key and the times of its first and last one. Step (c) reads it (config_keyed_waits). Never a
+-- key and never a key's hash.
+CREATE TABLE IF NOT EXISTS config_reads(kind TEXT NOT NULL, name TEXT NOT NULL, key_made REAL,
+  reads INTEGER NOT NULL, first REAL NOT NULL, last REAL NOT NULL, PRIMARY KEY(kind, name));
 CREATE TABLE IF NOT EXISTS mac_setups(server TEXT PRIMARY KEY, agent TEXT NOT NULL, runtime TEXT NOT NULL,
   state TEXT NOT NULL, boot TEXT, restarts INTEGER NOT NULL DEFAULT 1, reported REAL, tries INTEGER NOT NULL DEFAULT 0,
   checks INTEGER NOT NULL DEFAULT 0, token TEXT, task INTEGER, seen REAL, created REAL NOT NULL, updated REAL NOT NULL);
@@ -3341,6 +3348,10 @@ DRAWS_HEADER = "X-Fleet-Draws"
 APP_DRAWS = {"need_pictures": "pictures as the options of a Needs-you item",     # name -> what such an app draws
              # the Mac only, and a word of readiness that opens nothing: the press still needs the signed grant itself
              "key_give": "the owner key's signature of the grant that a card's Give of a key gives",
+             # not a picture: an app of the owner's computer whose machine update (the Mac app's
+             # MachineInstall.update, the PC app's InstallPlan.Update) fetches the configuration with the agent's
+             # key, which step (c) of who reads the configuration waits for (CODE_APP_FEATURE)
+             "machine_update_keyed": "a machine update that fetches the configuration with the agent's key",
              "need_steps": "steps on a Needs-you item"}         # owner API 1.404: two or three questions, one card
 DRAWS_NAME = re.compile(r"[a-z_]{1,40}")
 DRAWS_NAMES_MOST = 16           # names in one header
@@ -3395,6 +3406,8 @@ def draws_heard(app, key, value, front=False):
     shows it, and logs each change. True when it wrote."""
     if value is None and app == DRAWS_COMPUTER and not front:
         return False
+    if app == DRAWS_COMPUTER:
+        config_app_seen(now())          # an app of the owner's computer read: step (c) waits for its word
     with LOCK:
         if DRAWN["db"] is not DB:
             DRAWN.update(db=DB, apps={})
@@ -18295,6 +18308,9 @@ def check_task(agent, a, by_goal=False):
         raise ToolError("A task needs a title and a done_when line.")
     if needs not in ("none", "browser", "screen"):
         raise ToolError("needs must be none, browser or screen.")
+    wrong = chat_opening_refusal(details)       # a rule's run gets it as its reason, and starts nothing
+    if wrong:
+        raise ToolError(wrong)
     if apart_person(agent) is not None:         # b5-privacy.md, R3: a person's words make no case work, and no
         if a.get("case_id") not in (None, ""):  # step on the agent's own browser or screen (R7b)
             raise ToolError(APART_CASE.format(tool="create_task with case_id"))
@@ -18390,8 +18406,12 @@ def split_step(agent, value, goal_id, parent):
 
 def admit_task(requester, f, trigger_id=None, trigger_run=None):
     """A new task, its first attempt and its start event, as plain statements inside the caller's transaction().
-    Returns the task ID."""
+    Returns the task ID. Details that begin with an opening of start_task's are refused (ToolError) for every task that
+    start_task did not open (chat_opening_refusal), whatever route gives them."""
     in_transaction("admit_task")
+    wrong = chat_opening_refusal(f["details"]) if f.get("label") != "owner" else None    # only start_task's own
+    if wrong:
+        raise ToolError(wrong)
     generation = DB.execute("SELECT v FROM kv WHERE k='db_id'").fetchone()
     t0 = now()
     label, closed = task_birth_label(f)         # b5-privacy.md, R1: who may read its rows, from its birth
@@ -19991,6 +20011,9 @@ def t_save_trigger(agent, a):
         body["check"] = None if plan["check"] is None else trigger_check_spec(plan["check"], saved=True)
     if "task" in body:
         guard(agent, body["task"]["title"], body["task"]["done_when"], body["task"]["details"])
+        wrong = chat_opening_refusal(body["task"]["details"])      # its runs would start no task (wake_admission)
+        if wrong:
+            raise ToolError(wrong)
         rule_title(body["task"]["title"], t)
     if plan["source"] is not None:
         guard(agent, plan["source"])
@@ -29225,6 +29248,47 @@ def owner_message(agent, reply):
     return source
 
 
+def chat_task_opening(source):
+    """The first words of the details of the task that start_task opens from the owner-chat message `source` (its
+    ui_requests row), which also say who asked in its why and in its requester's line: HISTORY_OWNER_TASK for the
+    owner's own hand (the app, an owner device, a chat app, or a row of before the hand was kept, whose message has no
+    mark either), and for words that the owner did not type the same mark as the message's own in the chat
+    (owner_message_text): HISTORY_APP_TASK for a connected app's, HISTORY_TOOL_TASK for an AI session's
+    (via=ai-session), and HISTORY_PROGRAM_TASK for each other hand that request_via marks (a program's, the release
+    job's), so that no hand that is not the owner's reads as theirs. A chat app's forward (chat_in.forwarded 1, which
+    the row's origin finds by its account and message ID) is HISTORY_FORWARD_TASK, as the hub's line before its words
+    in the chat (chat_context_line), which ui_requests.text does not hold: its words were written elsewhere. A bridge
+    that did not say (forwarded NULL) reads as before. The gap that T-4212 found: the task of an AI session's message
+    began with the owner's own words, and its requester's line said that the owner asked, so neither its session nor
+    the manager could see that a session wrote it; a forward of a stranger's words did the same."""
+    if source["connection"] is not None:        # request_via has no mark for "connected": its mark is the app's name
+        return HISTORY_APP_TASK
+    via = request_via(source["hand"])
+    if via is not None:
+        return HISTORY_TOOL_TASK if via == OWNER_TOOL_VIA else HISTORY_PROGRAM_TASK
+    origin = json.loads(source["origin"]) if source["origin"] else None
+    forwarded = isinstance(origin, dict) and read_row(
+        "SELECT 1 FROM chat_in WHERE account=? AND msg_id=? AND forwarded=1", (origin.get("account"), origin.get("id")))
+    return HISTORY_FORWARD_TASK if forwarded else HISTORY_OWNER_TASK
+
+
+# The one plain line that refuses a task's details that begin with an opening of start_task's (chat_opening_refusal)
+CHAT_OPENING_REFUSAL = ("A task's details cannot begin with the words that the hub writes for a task that the owner "
+                        "chat opened, such as \"The owner asked for this in their own words\": begin them with your "
+                        "own words.")
+
+
+def chat_opening_refusal(details):
+    """CHAT_OPENING_REFUSAL for a task's details that begin with one of start_task's openings (HISTORY_CHAT_TASKS, the
+    "his own words" form of before included), else None. The apps' Task page and the history read those first words
+    alone as a task that the owner chat opened, and the page shows the words after them as the owner's own ask (or an
+    AI session's): so no route that writes a task's details from an agent's words may begin them so (create_task and
+    the runs of the owner's rules and of check rules through check_task, open_work, save_trigger and the runs of the
+    rules that it saved before, wake_admission), and admit_task refuses them for every task that start_task did not
+    open (the readers of the "Tasks and board" area, 30 November 2026)."""
+    return CHAT_OPENING_REFUSAL if str(details or "").lstrip().startswith(HISTORY_CHAT_TASKS) else None
+
+
 def t_start_task(agent, a):
     """The owner asks a worker or a lead for work in its own chat, and it opens the task itself (plan C17; the owner,
     26 October 2026: no unnecessary gates). The task is the agent's own, with its line as its requester (the manager,
@@ -29309,9 +29373,16 @@ def t_start_task(agent, a):
     busy = desktop_refusal(agent, needs, agent, exact=True)
     if busy:
         raise ToolError(busy + " No task is open for this message: tell the owner so with tell_owner.")
-    # the owner's words with their lines: the Task page shows them in the owner's bubble (FleetTask.ownersWords)
-    details = HISTORY_OWNER_TASK + agent + "'s chat: " + clip_lines(source["text"] or "", 2000)
-    why = f"The owner asked {agent_name(agent)} for it in its own chat."
+    # the message's words with their lines: the Task page shows the owner's own in their bubble (FleetTask.ownersWords)
+    opening = chat_task_opening(source)
+    who = opening.partition(" asked ")[0]           # "The owner", "An AI session that acts for the owner", ...
+    details = opening + agent + "'s chat: " + clip_lines(source["text"] or "", 2000)
+    if opening == HISTORY_FORWARD_TASK:             # no ask of anybody's: the words of a forward
+        why, requested = (f"{HISTORY_FORWARD_WORDS} to {agent_name(agent)} in its own chat.",
+                          f"{HISTORY_FORWARD_WORDS} to {agent} in its own chat")
+    else:
+        why, requested = (f"{who} asked {agent_name(agent)} for it in its own chat.",
+                          f"{who} asked {agent} for work in its own chat")
     guard(agent, details, why)
     t0 = now()
     about = message_about_read(source["about"])     # owner feature message_about: the task that the message is about
@@ -29337,7 +29408,7 @@ def t_start_task(agent, a):
                 f"Its result comes back into this chat by itself when it ends: then tell the owner with message_owner.")
         # with the receipt: a repeat of this call answers from the receipt alone, so a notice after it could be lost
         event_rows([(requester, "say", filed_under(requester, "say", tid),
-                     f"[hub] The owner asked {agent} for work in its own chat, and {agent} opened {tref(tid)} "
+                     f"[hub] {requested}, and {agent} opened {tref(tid)} "
                      f"({title}). You are its requester: check its result when it comes. The result also goes back "
                      f"into {agent}'s chat by itself, so do not pass it on to the owner.", QUIET_SAY)], t0)
         keep_command(command, {"task": tid, "text": text}, t0)
@@ -34097,11 +34168,13 @@ def conversation_person(cid, agent=None):
 
 
 def owner_chat_task(tid, owner, details):
-    """True when task `tid` of agent `owner`, whose details begin with `details`, is one that its agent opened from the
-    owner's own message in its owner chat (start_task): its details begin with the owner's words, and start_task kept
-    its receipt with the task (START_TASK_RECEIPT). The receipt is the hub's own write, so the words that any agent
-    can give a task in its details make no task the owner's. read_row only."""
-    if not str(details or "").startswith((HISTORY_OWNER_TASK, HISTORY_OWNER_TASK_BEFORE)):
+    """True when task `tid` of agent `owner`, whose details begin with `details`, is one that its agent opened from a
+    message in its owner chat (start_task): its details begin with one of start_task's openings (HISTORY_CHAT_TASKS:
+    the owner's own words, an AI session's, a program's or a connected app's for the owner, or a forward of the owner's
+    from a chat app, which are the owner's chat too, as task_birth_label's "owner" for each task of start_task), and
+    start_task kept its receipt with the task (START_TASK_RECEIPT). The receipt is the hub's own write, so the words
+    that any agent can give a task in its details make no task the owner's. read_row only."""
+    if not str(details or "").startswith(HISTORY_CHAT_TASKS):
         return False
     return read_row(START_TASK_RECEIPT, (owner, tid)) is not None
 
@@ -34140,7 +34213,7 @@ def task_person(tid, reads=False):
                 return NO_PERSON
             seen.add(at)
             row = read_row("SELECT t.id, t.owner, t.parent, t.follows, t.scope_person, t.source_conversation, "
-                           f"l.label, substr(t.details, 1, {len(HISTORY_OWNER_TASK)}) head FROM tasks t LEFT JOIN "
+                           f"l.label, substr(t.details, 1, {HISTORY_CHAT_TASK_HEAD}) head FROM tasks t LEFT JOIN "
                            f"task_labels l ON l.task=t.id WHERE t.id=?", (at,))
             if row is None:
                 break
@@ -40256,6 +40329,9 @@ def t_open_work(agent, a):
     if not title or len(title) > 200 or not details or len(details) > CONVERSATION_ASK_MAX:
         raise ToolError(f"open_work needs a title of 1 to 200 characters and details of 1 to {CONVERSATION_ASK_MAX} "
                         f"characters.")
+    wrong = chat_opening_refusal(details)
+    if wrong:
+        raise ToolError(wrong)
     follows = parse_task(a["follows"]) if a.get("follows") not in (None, "", 0, "0") else None
     guard(agent, title, details)
     with LOCK:
@@ -43266,6 +43342,15 @@ def move_kit(target):
 # has it, or until a commit that undoes it is on the ref. Every write of those files holds LOCK or its turn (KIT), so
 # at most one is open at a time. Its writes are quiet: no screen of the owner's shows it (live_changes).
 KIT_PUSHED = "kit_pushed"
+KIT_PUSH_GROUP = "kit_push_group"   # kv: a list of {"pgid", "start", "boot"}: commit_kit_file's push while it runs,
+#                                     and each group whose end was not confirmed (kit_push_group_ended)
+KIT_PROC = "/proc"                  # where Linux tells a process's start and command (a test puts another)
+KIT_PS = "ps"                       # where no KIT_PROC is (macOS): ps tells them (a test puts another)
+KIT_SYSCTL = "sysctl"               # and sysctl tells the system's boot (a test puts another)
+KIT_PUSHES = set()                  # the leaders (pgids) of this process's pushes that run now: never ended as a
+#                                     push of before (kit_push_group_ended; the reader's NIT of round 17)
+KIT_TERM_GRACE = 2                  # seconds from a push group's SIGTERM, which lets git leave its ref transaction,
+#                                     to its SIGKILL
 
 # The turn of a write of the hub's own files (commit_kit_file). A writer takes KIT before LOCK, so two writes run one
 # after the other, as they did when LOCK held each of them for its whole git work. A thread that holds LOCK never waits
@@ -43397,15 +43482,331 @@ def undo_kit_push(remote):
 
 
 def settle_kit_push():
-    """At the hub's start, before the timers and the server, and before a release run, which merges onto the ref's
-    tip: the hub's own commit of team.json or a profile that is the tip of the configuration ref and not in the hub
-    checkout (KIT_PUSHED) is undone (undo_kit_push). A mark whose commit never reached the ref, or that the checkout
-    holds, is forgotten, and only that mark: a write's new one can come meanwhile. One that cannot be checked now
-    stays for the next write. It raises nothing, because a hub that cannot start cannot be reached. In the turn of the
-    hub's writes (KIT), so that a write whose push landed and whose fast-forward comes next is never taken back."""
+    """At the hub's start, before the timers and the server (after kit_leftovers_ended), and before a release run,
+    which merges onto the ref's tip: the hub's own commit of team.json or a profile that is the tip of the
+    configuration ref and not in the hub checkout (KIT_PUSHED) is undone (undo_kit_push). A mark whose commit never
+    reached the ref, or that the checkout holds, is forgotten, and only that mark: a write's new one can come meanwhile.
+    One that cannot be checked now stays for the next write. It raises nothing, because a hub that cannot start cannot
+    be reached. In the turn of the hub's writes (KIT), so that a write whose push landed and whose fast-forward comes
+    next is never taken back."""
     with contextlib.nullcontext() if LOCK._is_owned() else KIT:
         settle_kit_mark()
 
+
+def kit_leftovers_ended(replaced=None, restored=False):
+    """At the hub's start only (main, before settle_kit_push, the timers and the server: no write of this process runs
+    yet), what a stop of an earlier process left: its push, which could still land after this start read the ref
+    (kit_push_group_ended), first the row of the records that this start's restore replaced (`replaced`, read by
+    kit_push_row_of before take_restore), then this records' own, then its temporary clones (kit_temp_clones_gone).
+    After a restore (`restored`) this records' own row is the copy's: its pid, its start and its boot are of the
+    machine that the copy came from, maybe days ago, so it goes with no kill (the reader's NIT 2 of round 16). Never
+    from another thread: a write under LOCK alone (machine_names_sweep) can push and clone beside a release run, which
+    holds KIT only. Cleanup: a fault of it stops nothing."""
+    def copys_row_gone():
+        with area("quiet"):
+            kv_set(KIT_PUSH_GROUP, None)
+    steps = ([lambda: kit_push_group_ended(replaced)] if replaced else []) + \
+        [copys_row_gone if restored else kit_push_group_ended, kit_temp_clones_gone]
+    for step in steps:
+        try:
+            step()
+        except Exception:
+            print_fault()
+
+
+def kit_push_row_of(db_path):
+    """The push group's row (KIT_PUSH_GROUP) of the records at `db_path` as they are before take_restore can replace
+    them (main, before it takes them: the reader's NIT 3 of round 15), or None: no file, no such row, or records that
+    cannot be read."""
+    if not os.path.isfile(db_path):
+        return None
+    try:
+        with contextlib.closing(sqlite3.connect(f"file:{urllib.parse.quote(db_path)}?mode=ro", uri=True)) as db:
+            row = db.execute("SELECT v FROM kv WHERE k=?", (KIT_PUSH_GROUP,)).fetchone()
+    except sqlite3.Error:
+        return None
+    return row[0] if row and row[0] else None
+
+
+def kit_push_group_ended(given=None):
+    """A push of commit_kit_file runs in a process group of its own, whose leader's pid, start and the system's boot
+    the hub keeps while it runs (KIT_PUSH_GROUP: a list of rows, one for each push whose end is not confirmed). The
+    hub's unit has KillMode=process, so a stop ends the hub's own process alone, and such a push (its git push, its
+    receive-pack, a hook) could still land after the next start read the ref. At that start (kit_leftovers_ended),
+    before the ref is read, each row (kit_push_row_ended):
+      - a row of another boot (kit_boot_id) needs nothing: no process of before a boot runs;
+      - while the leader runs with the same start (kit_proc_start) and its command is git (kit_proc_command), its group
+        ends (kit_group_end: SIGTERM, then SIGKILL);
+      - a leader that ended while members of its group still run (a receive-pack, a hook) is a group that ends too,
+        when the row's boot and the system's are known and the same (Door's SHOULD of round 15): no new process takes
+        the group's number while a member of it runs, so that group is the push's own (the one window: the push's
+        whole group ended once, and a new leader that took its number made a group and ended in turn before this
+        start, which needs a full turn of the system's pids);
+      - a pid that the system gave since to another program (another start, another command), or a leader whose start
+        or command cannot be read (no KIT_PROC and no KIT_PS), is a doubt, and a doubt kills nothing: one line in the
+        log.
+    A push of this process that runs now (KIT_PUSHES) is never ended. This is cleanup only: the restore's "pushing"
+    note keeps step (c) on whatever the push does (config_restore_landed). A row goes once its group needs nothing
+    more; the row of a group whose end kit_group_end could not confirm stays for the next start, and no write waits
+    for it (the reader's SHOULD of round 18: receive-pack updates the ref only from the value that the push saw).
+    True when no row stays. `given`: the rows of records that a restore replaced (kit_leftovers_ended), in place of
+    this records' own, which this does not write."""
+    rows = kit_push_rows(given if given is not None else kv_get(KIT_PUSH_GROUP))
+    kept = [row for row in rows if not kit_push_row_ended(row)]
+    if given is None and kept != rows:
+        kit_push_rows_kept(kept)
+    return not kept
+
+
+def kit_push_rows(raw):
+    """The rows of KIT_PUSH_GROUP's value: a list of {"pgid", "start", "boot"}, or the one row of a hub of before round
+    19; none for no value or for one that is no JSON."""
+    try:
+        value = json.loads(raw) if raw else []
+    except ValueError:
+        return []
+    return [row for row in (value if isinstance(value, list) else [value]) if isinstance(row, dict)]
+
+
+def kit_push_rows_kept(rows):
+    """KIT_PUSH_GROUP's value: `rows`, or none for no row."""
+    with area("quiet"):
+        kv_set(KIT_PUSH_GROUP, json.dumps(rows) if rows else None)
+
+
+def kit_push_row_ended(row):
+    """One row of kit_push_group_ended: True when its group needs nothing more (it ended, a doubt, another boot, a row
+    that cannot be read), False while it may still run (its end was not confirmed, or a push of this process that runs
+    now)."""
+    try:
+        pgid, start, boot = int(row["pgid"]), row.get("start"), row.get("boot")
+    except (ValueError, TypeError, KeyError):
+        return True
+    if pgid in KIT_PUSHES:              # a push of this process that runs now: its own end takes its row out
+        return False
+    now_boot, ended = kit_boot_id(), True
+    if pgid > 1 and not (boot and now_boot and boot != now_boot):
+        if kit_pid_alive(pgid):
+            now_start = kit_proc_start(pgid)
+            if start is not None and now_start == start and kit_proc_command(pgid) == "git":
+                ended = kit_group_end(pgid)
+            else:
+                print(f"the hub leaves the push group {pgid} of an earlier process alone: it cannot tell that it is "
+                      f"that git (no {KIT_PROC} and no {KIT_PS}, a start or a command of another program)", flush=True)
+        elif boot and now_boot and kit_group_alive(pgid):  # its leader ended, members run, and the boot is the
+            ended = kit_group_end(pgid)                     # same: a group of another boot is not it (Door's SHOULD)
+    return ended
+
+
+def kit_boot_id():
+    """The system's boot: KIT_PROC/sys/kernel/random/boot_id on Linux, and where no KIT_PROC is (macOS) the boot's own
+    id that `sysctl -n kern.bootsessionuuid` gives (KIT_SYSCTL; kern.boottime moves when the clock is stepped, Door's
+    SHOULD (e) of round 16); or None where the system does not say it."""
+    try:
+        with open(os.path.join(KIT_PROC, "sys", "kernel", "random", "boot_id"), encoding="ascii") as f:
+            return f.read().strip() or None
+    except (OSError, UnicodeDecodeError):
+        if os.path.isdir(KIT_PROC):
+            return None
+    try:
+        r = subprocess.run([KIT_SYSCTL, "-n", "kern.bootsessionuuid"], capture_output=True, text=True, timeout=10,
+                           stdin=subprocess.DEVNULL, env={"PATH": CODE_PATH + ":/usr/sbin:/sbin", "LC_ALL": "C",
+                                                         "TZ": "UTC"})
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return (r.stdout.strip() or None) if r.returncode == 0 else None
+
+
+def kit_proc_ps(pid):
+    """(the start, the command's name) of the process `pid` from ps (KIT_PS), where no KIT_PROC is (macOS): its start
+    in UTC to the second (lstart, in the C locale) and the name of its command; or None."""
+    try:
+        r = subprocess.run([KIT_PS, "-o", "lstart=,comm=", "-p", str(pid)], capture_output=True, text=True,
+                           timeout=10, stdin=subprocess.DEVNULL,
+                           env={"PATH": CODE_PATH, "LC_ALL": "C", "TZ": "UTC"})
+    except (OSError, subprocess.SubprocessError):
+        return None
+    words = r.stdout.split()
+    if r.returncode != 0 or len(words) < 6:
+        return None
+    return " ".join(words[:5]), os.path.basename(" ".join(words[5:]))
+
+
+def kit_proc_start(pid):
+    """The start of the process `pid`: field 22 of KIT_PROC/<pid>/stat (clock ticks since the system's boot) where
+    KIT_PROC is, else ps's (kit_proc_ps); or None when the system does not say it."""
+    if not os.path.isdir(KIT_PROC):
+        told = kit_proc_ps(pid)
+        return told[0] if told else None
+    try:
+        with open(os.path.join(KIT_PROC, str(pid), "stat"), encoding="ascii", errors="replace") as f:
+            fields = f.read().rsplit(")", 1)[1].split()         # after the command, which can hold spaces
+        return fields[19]                                       # fields 3 on: 22 is the 20th of them
+    except (OSError, IndexError):
+        return None
+
+
+def kit_proc_command(pid):
+    """The command of the process `pid`: KIT_PROC/<pid>/comm where KIT_PROC is, else ps's (kit_proc_ps); or None."""
+    if not os.path.isdir(KIT_PROC):
+        told = kit_proc_ps(pid)
+        return told[1] if told else None
+    try:
+        with open(os.path.join(KIT_PROC, str(pid), "comm"), encoding="utf-8", errors="replace") as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def kit_git():
+    """git and its environment for commit_kit_file's temporary clone and its push, as code_git's: made from nothing,
+    with no configuration of the machine or of its user (no push.followTags, core.hooksPath or author.name of the
+    user's own), and no variable of the hub's (GIT_AUTHOR_NAME and the like)."""
+    program = shutil.which("git", path=CODE_PATH) or "git"
+    return program, {"PATH": CODE_PATH, "HOME": os.path.expanduser("~"), "GIT_CONFIG_NOSYSTEM": "1",
+                     "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0"}
+
+
+def kit_push(argv):
+    """One push of commit_kit_file (`argv`, the whole git command), in a process group of its own, with kit_git's
+    environment: at its time limit (CODE_PUSH_LIMIT) or at any fault, a Ctrl-C too (which no longer reaches git in its
+    own session), and a fault of the row's write too, the whole group ends, receive-pack and its hooks too
+    (kit_group_end), and the fault goes on. Its leader's pid, start and the system's boot are a row of KIT_PUSH_GROUP
+    while it runs, beside the rows of groups of before whose end was not confirmed, so that the next start ends a push
+    that a stop of the hub left alive (kit_push_group_ended); its row stays after a fault whose end of the group was
+    not confirmed. It refuses no push for a row of before. (its exit code, its stdout, its stderr)."""
+    p, ended, mine = None, True, None
+    try:
+        p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                             stdin=subprocess.DEVNULL, start_new_session=True, env=kit_git()[1])
+        KIT_PUSHES.add(p.pid)
+        mine = {"pgid": p.pid, "start": kit_proc_start(p.pid), "boot": kit_boot_id()}
+        kit_push_rows_kept(kit_push_rows(kv_get(KIT_PUSH_GROUP)) + [mine])     # beside the rows of before
+        out, err = p.communicate(timeout=CODE_PUSH_LIMIT)
+    except BaseException:
+        if p is not None:
+            ended = kit_group_end(p.pid, leader=p)
+        raise
+    finally:
+        if p is not None:
+            KIT_PUSHES.discard(p.pid)
+        if mine is not None and ended:  # a member that still runs keeps its row for the next start (Door's NIT)
+            kit_push_rows_kept([row for row in kit_push_rows(kv_get(KIT_PUSH_GROUP)) if row != mine])
+    return p.returncode, out.strip(), err.strip()
+
+
+def kit_group_end(pgid, leader=None):
+    """The process group `pgid` ends whole: SIGTERM, which lets git leave its ref transaction, then SIGKILL after
+    KIT_TERM_GRACE seconds while a member still runs, and a wait of at most 10 seconds more. With `leader` (the
+    group's Popen), its output is read to the end and it is reaped. True when no member runs at the end."""
+    for sig, grace in ((signal.SIGTERM, KIT_TERM_GRACE), (signal.SIGKILL, 10)):
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(pgid, sig)
+        deadline = time.monotonic() + grace
+        if leader is not None:
+            with contextlib.suppress(subprocess.TimeoutExpired, OSError, ValueError):
+                leader.communicate(timeout=grace)
+        while kit_group_alive(pgid) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        if not kit_group_alive(pgid):
+            return True
+    return False
+
+
+def kit_group_alive(pgid):
+    """Whether a member of the process group `pgid` still runs (a zombie that waits for its parent does not)."""
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:
+        r = subprocess.run([KIT_PS, "-A", "-o", "pgid=,stat="], capture_output=True, text=True, timeout=10,
+                           stdin=subprocess.DEVNULL, env={"PATH": CODE_PATH, "LC_ALL": "C"})
+    except (OSError, subprocess.SubprocessError):
+        return True
+    if r.returncode != 0:
+        return True
+    rows = [line.split() for line in r.stdout.split("\n")]
+    return any(len(row) >= 2 and row[0] == str(pgid) and not row[1].startswith("Z") for row in rows)
+
+
+def kit_ref_lacks(url, branch, commit):
+    """Whether git says that the configuration ref `branch` of the origin `url` (a folder of this machine) does not hold
+    `commit`: the repository has no such object (cat-file -e exits 1), or the ref's history does not hold it
+    (merge-base --is-ancestor exits 1). Every other answer (no answer in time, no git, an exit 128, an origin that is
+    no folder of this machine) is no such word, so a push whose refusal line came after its commit may have landed
+    keeps its "pushing" note (Door's MUST 1 of round 14: a receive-pack that updated the ref and died before its
+    report, under a pressure that also ends git's check in time)."""
+    if not os.path.isdir(url):
+        return False
+    # A known limit (Door's NIT of round 15): cat-file -e also exits 1 when git cannot open a pack (EMFILE). It is read
+    # here only after the push itself ended with git's refusal line of this branch, so the push and this check would
+    # both have to fail in that one way for a push that landed to read as refused.
+    code = code_git("--git-dir", url, "cat-file", "-e", commit, timeout=CODE_GIT_LIMIT)[0]
+    if code != 0:
+        return code == 1
+    return code_git("--git-dir", url, "merge-base", "--is-ancestor", commit, f"refs/heads/{branch}",
+                    timeout=CODE_GIT_LIMIT)[0] == 1
+
+
+def kit_origin_path(url):
+    """The hub checkout's origin as a path of this machine when it is one, as git reads it: a file:// address as its
+    path, an absolute path as it is, and a relative one from the checkout's folder. An address with "://", or with a
+    colon before its first slash (scp's form, host:repo.git or user@host:repo.git, which git reaches over ssh), is no
+    path, and stays as it is. commit_kit_file pushes to this, and config_kit_origin reads it."""
+    if url.startswith("file://"):
+        return urllib.parse.unquote(url[len("file://"):])
+    colon, slash = url.find(":"), url.find("/")
+    if "://" in url or colon > 0 and (slash < 0 or colon < slash) or url.startswith("/"):
+        return url
+    return os.path.normpath(os.path.join(kit_dir(), url))
+
+
+def kit_clone_prefix():
+    """The name's start of commit_kit_file's temporary clones: fleet-profile- and a mark of this hub's checkout, so that
+    kit_temp_clones_gone of another hub of the same user (a test hub) never takes this one's."""
+    return "fleet-profile-" + hashlib.sha256(os.path.realpath(kit_dir()).encode()).hexdigest()[:12] + "-"
+
+
+def kit_temp_clones_gone():
+    """At the start only (kit_leftovers_ended): the temporary clones of commit_kit_file that a killed hub of this
+    checkout left (kit_clone_prefix), of this user and older than a minute: no write of this process runs yet."""
+    import tempfile
+    base, mine, t0, prefix = tempfile.gettempdir(), os.getuid(), time.time(), kit_clone_prefix()
+    try:
+        names = [n for n in os.listdir(base) if n.startswith(prefix)]
+    except OSError:
+        return
+    for name in names:
+        path = os.path.join(base, name)
+        with contextlib.suppress(OSError):
+            held = os.lstat(path)
+            if stat.S_ISDIR(held.st_mode) and held.st_uid == mine and t0 - held.st_mtime > 60:
+                shutil.rmtree(path, ignore_errors=True)
+
+
+def kit_pid_alive(pid):
+    """Whether the process `pid` still runs (a zombie that waits for its parent does not): os.kill's answer, then the
+    state of KIT_PROC/<pid>/stat where KIT_PROC is, else ps's. A read that fails for another cause than a process that
+    ended, and a ps that fails, count as "it runs": its exit 1 is both "no such process" and its own fault (Door's MUST
+    of round 18), and each caller then leaves the process alone or waits."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    if os.path.isdir(KIT_PROC):
+        ended = config_git_pid_ended(pid, None)
+        return ended is not True
+    try:
+        r = subprocess.run([KIT_PS, "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, timeout=10,
+                           stdin=subprocess.DEVNULL, env={"PATH": CODE_PATH, "LC_ALL": "C"})
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return not (r.returncode == 0 and r.stdout.strip().startswith("Z"))
 
 def kit_own(tip):
     """releases.Update's `own`: `tip` is a write of the hub's own whose steps never ran (KIT_PUSHED). Asked in the turn
@@ -43485,7 +43886,7 @@ def kit_names(tgit, written, named):
                                    f"write that name or another")
 
 
-def commit_kit_file(path, data, message, more=None, author=None, allow=None, check=None):
+def commit_kit_file(path, data, message, more=None, author=None, allow=None, check=None, pushing=None):
     """Commit one configuration file for the owner (or its removal, with data None) in a temporary clone at the hub
     revision, push it to origin's configuration ref as a fast-forward, then fast-forward the hub checkout. Returns
     the new commit. more: other files for the same commit, {path: data}.
@@ -43550,7 +43951,7 @@ def commit_kit_file(path, data, message, more=None, author=None, allow=None, che
     if not KIT._is_owned():
         if not LOCK._is_owned():
             with KIT:                   # an agent's knowledge or skill, a task's output: after a write in its turn
-                return commit_kit_file(path, data, message, more, author, allow, check)
+                return commit_kit_file(path, data, message, more, author, allow, check, pushing)
         if kit_flying():                # LOCK alone never waits for KIT: refused, before it reads or writes anything
             raise KitFault(409, KIT_BUSY_RESTORE if FLIGHT["restore"] else KIT_BUSY)
     unlocked = KIT._is_owned() and LOCK._is_owned() and getattr(KIT_TURN, "unlocked", False) and check is None \
@@ -43607,18 +44008,24 @@ def commit_kit_file(path, data, message, more=None, author=None, allow=None, che
             check(rev)
         with out:
             code, url, _ = git_kit("remote", "get-url", "origin")
-            tmp = tempfile.mkdtemp(prefix="fleet-profile-")
+            url = kit_origin_path(url) if code == 0 else url     # as config_kit_origin reads it, not from the clone
+            tmp = tempfile.mkdtemp(prefix=kit_clone_prefix())
             try:
                 name, mail = (f"Fleet agent {author}", f"{author}@fleet.invalid") if author else \
                     ("Fleet owner", "owner@fleet.invalid")
+                program, env = kit_git()    # no configuration of the user's: git takes author.* over user.*
+                who = [w for key in ("user", "author", "committer") for w in
+                       ("-c", f"{key}.name={name}", "-c", f"{key}.email={mail}")]
 
                 def tgit(*args):
-                    r = subprocess.run(["git", "-C", tmp + "/kit", "-c", "user.name=" + name, "-c",
-                                        "user.email=" + mail, *args], capture_output=True, text=True, timeout=60,
-                                       stdin=subprocess.DEVNULL)
+                    r = subprocess.run([program, "-C", tmp + "/kit", *who, *args], capture_output=True, text=True,
+                                       timeout=60, stdin=subprocess.DEVNULL, env=env)
                     return r.returncode, r.stdout.strip(), r.stderr.strip()
-                r = subprocess.run(["git", "clone", "-q", "--shared", kit_dir(), tmp + "/kit"], capture_output=True,
-                                   text=True, timeout=60, stdin=subprocess.DEVNULL)
+
+                def tpush(*args):
+                    return kit_push([program, "-C", tmp + "/kit", *args])
+                r = subprocess.run([program, "clone", "-q", "--shared", kit_dir(), tmp + "/kit"], capture_output=True,
+                                   text=True, timeout=60, stdin=subprocess.DEVNULL, env=env)
                 if r.returncode != 0 or tgit("checkout", "-q", rev)[0] != 0:
                     raise Refusal(500, "the hub could not prepare the change")
                 staged, failed = True, None
@@ -43642,16 +44049,30 @@ def commit_kit_file(path, data, message, more=None, author=None, allow=None, che
                     if not staged or tgit("commit", "-q", "-m", message)[0] != 0:
                         raise Refusal(500, f"the hub could not commit {failed or path}")
                     commit = tgit("rev-parse", "HEAD")[1]
+                    if not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", commit or ""):
+                        raise KitFault(500, "git gave no id of the new commit, so nothing was pushed")
                     if fleet:           # before the push: one that lands with no answer is the hub's own all the same
                         with area("quiet"):
                             kv_set(KIT_PUSHED, commit)
-                    code, _, err = tgit("push", "-q", url, f"HEAD:{branch}")
+                    if pushing:         # a restore keeps the commit before the push (config_keyed_restoring)
+                        pushing(commit, "pushing")
+                    code, said, err = tpush("push", "--porcelain", "-q", url, f"HEAD:{branch}")
+                    # git's status line of this branch alone (stdout): a hook's words, a path, a tag beside it are
+                    # no refusal of it
+                    status = "\n".join(line for line in said.split("\n") if line.startswith("!\t") and
+                                       line.split("\t")[1:2] == [f"HEAD:refs/heads/{branch}"])
+                    if code != 0 and pushing and status and kit_ref_lacks(url, branch, commit):
+                        pushing(commit, "rejected")     # the push ended, git refused it, and git says the ref lacks it
                     if code != 0:
-                        if "[remote rejected]" in err and "cannot lock ref" not in err:
-                            raise Refusal(409, "the push failed: " + err[-200:])    # the remote refused it: final
+                        told = (status + "\n" + err).strip()
+                        if "[remote rejected]" in status and "cannot lock ref" not in told:
+                            raise Refusal(409, "the push failed: " + told[-200:])   # the remote refused it: final
+                        if "cannot lock ref" in told:   # a git that a kill ended inside its ref transaction
+                            raise KitFault(409, f"the push failed: {told[-200:]} (if no git of the hub runs, the "
+                                                f"lock file refs/heads/{branch}.lock in {url} is left over: remove it)")
                         # another write came first (rejected), or git failed: the next try goes on top
-                        raise KitFault(409 if "rejected" in err or "non-fast-forward" in err else 502,
-                                       "the push failed: " + err[-200:])
+                        raise KitFault(409 if "rejected" in status or "non-fast-forward" in status else 502,
+                                       "the push failed: " + told[-200:])
             except subprocess.TimeoutExpired:
                 raise KitFault(502, "git did not answer in time")
             finally:
@@ -55571,6 +55992,17 @@ HISTORY_DUTY_REF = re.compile(r"(?i)^\s*R-?([1-9][0-9]{0,17})(?:\s*/\s*C-?([1-9]
 HISTORY_CASE = re.compile(r"R-\d+/C-\d+")
 HISTORY_OWNER_TASK = "The owner asked for this in their own words, in "   # how t_start_task's details begin
 HISTORY_OWNER_TASK_BEFORE = "The owner asked for this in his own words, in "    # and began before 3 November 2026
+# and how they begin for a message whose words the owner did not type, as the message's mark in the chat says
+# (chat_task_opening): no reader takes these for the owner's own words, and the history and the people's labels take
+# each of them for a task of the owner's chat (HISTORY_CHAT_TASKS), as the message itself is a record of that chat
+HISTORY_TOOL_TASK = "An AI session that acts for the owner asked for this in "     # [owner via ai-session]
+HISTORY_PROGRAM_TASK = "A program on one of the owner's devices asked for this in "  # [owner via program]
+HISTORY_APP_TASK = "An app that the owner connected asked for this in "            # [owner via app:<its name>]
+HISTORY_FORWARD_WORDS = "The owner forwarded words that are not their own"       # a chat app's forward
+HISTORY_FORWARD_TASK = HISTORY_FORWARD_WORDS + ", in "
+HISTORY_CHAT_TASKS = (HISTORY_OWNER_TASK, HISTORY_OWNER_TASK_BEFORE, HISTORY_TOOL_TASK, HISTORY_PROGRAM_TASK,
+                      HISTORY_APP_TASK, HISTORY_FORWARD_TASK)
+HISTORY_CHAT_TASK_HEAD = max(len(opening) for opening in HISTORY_CHAT_TASKS)    # the characters that hold each one
 # A fleet tool call that acted outside the hub's own rows, which no other stream has: what it was given is the record.
 HISTORY_CALLS = tuple(t for t in OUTWARD_TOOLS if t not in ("message_owner", "reply", "message_contact")) + \
     ("write_knowledge", "write_skill", "save_trigger", "change_trigger", "set_reminder")
@@ -55803,12 +56235,14 @@ def history_standing_end(r):
 
 
 def history_task(t):
-    """A task, in the history of the agent that does it and of the one that asked for it. A task the owner asked for
-    in an agent's own chat carries his words (t_start_task), so it is the owner's chat as well."""
+    """A task, in the history of the agent that does it and of the one that asked for it. A task that a message in an
+    agent's own chat opened carries that message's words (t_start_task), so it is the owner's chat as well, also when
+    an AI session, a program or a connected app wrote them for the owner, or the owner forwarded them from a chat app
+    (HISTORY_CHAT_TASKS): a session that a contact drives finds none of them (HISTORY_NO_OWNER_CHAT)."""
     text = "\n".join(x for x in (f"{tref(t['id'])} {t['title'] or ''}", t["details"] or "",
                                  f"Done when: {t['done_when']}" if t["done_when"] else "",
                                  f"Why: {t['why']}" if t["why"] else "") if x)
-    owners = str(t["details"] or "").startswith((HISTORY_OWNER_TASK, HISTORY_OWNER_TASK_BEFORE))
+    owners = str(t["details"] or "").startswith(HISTORY_CHAT_TASKS)
     return [history_rec(a, "task", tref(t["id"]), text, t["created"], person=other, task=t["id"], owner_chat=owners,
                         whose=("task", t["id"])) for a, other in history_pairs(t["owner"], t["requester"])]
 
@@ -71895,6 +72329,9 @@ def wake_admission(t, route, task):
         raise ToolError(busy)
     details = watch_details(t, task)
     guard(requester, task["title"], task["done_when"], details)
+    wrong = chat_opening_refusal(details)           # a rule saved before save_trigger refused it: this run's reason
+    if wrong:
+        raise ToolError(wrong)
     common = {"needs": task["needs"], "goal": goal, "goal_id": goal_id, "follows": None, "case_id": None}
     child = dict(common, owner=owner, title=task["title"], details=details, done_when=task["done_when"],
                  parent=None, why=f"Wake-up rule {t['id']}, set by {t['created_by']}.")
@@ -75176,6 +75613,9 @@ def read_save(agent, a):
         read_schedule(body.get("schedule") or json.loads(t["schedule"]), check)
         if "task" in body:
             guard(agent, body["task"]["title"], body["task"]["done_when"], body["task"]["details"])
+            wrong = chat_opening_refusal(body["task"]["details"])
+            if wrong:
+                raise ToolError(wrong)
             rule_title(body["task"]["title"], t)
         old, kept = (read_spec(t), read_kept(t["id"])) if t else (None, {})
         saved_in = save_provenance(agent)
@@ -83019,12 +83459,20 @@ def repo_address(ip=None):
     return f"git://{ip or hub_address()[0]}/{served_repository()}"
 
 
+def join_repo(ip, port):
+    """The address of the fleet's code that a new machine takes at its join (join.sh's REPO, and `repo` of POST
+    /join's answer, which server.py keeps): repo_address() until step (c) holds, and from then on the same repository
+    over the hub's own port, because git daemon serves it no more then (config_keyed_only). join.sh builds REPO_HTTP
+    from it and tries port 9418 only for a git:// address."""
+    return f"http://{ip}:{port}/code/{served_repository()}" if config_keyed_only() else repo_address(ip)
+
+
 def join_answer(name, row=None):
     """extension: the runtime of a Mac's sitting works in Chrome, so Chrome gets the file that offers its extension
     (server.py, join). reboot_time: the restart time that team.json keeps for this server, or None; join.sh installs
     the fleet patch policy with it."""
     ip, port = hub_address()
-    return {"server": name, "hub": f"http://{ip}:{port}", "repo": repo_address(ip),
+    return {"server": name, "hub": f"http://{ip}:{port}", "repo": join_repo(ip, port),
             "extension": row is None or "browser" in RUNTIME_CAN.get(row["runtime"], {"browser"}),
             "reboot_time": ((TEAM.get("servers") or {}).get(name) or {}).get("reboot_time")}
 
@@ -83034,8 +83482,9 @@ def join_answer(name, row=None):
 # repository that the git service serves (served_repository), at GET /code/<repo>/info/refs?service=git-upload-pack and
 # POST /code/<repo>/git-upload-pack. Every machine of a fleet took its code from that service on port 9418 alone, and a
 # Tailscale rule that opens the hub's port 8765 and not 9418 (as the owner's Mac wrote it from 4 to 14 November 2026)
-# stopped each join at its clone. This serves the same repository, both refs, with no key, as git:// does, to each
-# machine that reaches this port of the hub's private address. join.sh takes it when port 9418 does not answer.
+# stopped each join at its clone. This serves the same repository to each machine that reaches this port of the
+# hub's private address: both refs to a fetch with a key of the fleet, and to a fetch with no key until step (c) of
+# CODE_CALLER, nothing after it. join.sh takes it when port 9418 does not answer.
 CODE_SERVICE = "git-upload-pack"
 CODE_TYPE = "application/x-git-upload-pack-request"
 CODE_BODY_MAX = MIB         # git's http.postBuffer: a request within it comes with its length (remote-curl.c)
@@ -83135,6 +83584,1363 @@ def code_end(proc, ended):
             pipe.close()
 
 
+# **Only the fleet's own machines read its configuration ref** (a security fix of 28 November 2026, Hub core with
+# Release and Setup: ~/dev/founderizer-plans/config-ref-access-2026-11-28/design.md, and the two reads of its first
+# build). The ref `config` holds every profile, knowledge/owner/ and the outputs of every task, and /code/ and git://
+# gave it to each node that reached the hub's ports, also on a customer's tailnet that lets every node reach every
+# other. So a fetch over /code/ says who it is, with Authorization: Bearer <key> and X-Fleet-Caller (CODE_CALLER):
+#   agent <name>   that agent's registered key, from the address of its own machine (an agent with no key, or with no
+#                  server of its own yet, reads nothing with a key);
+#   server         the server key of the server at the request's address; with X-Fleet-Reader: vault (CODE_READER) it
+#                  is that server's vault program, a reader of its own;
+#   owner          the key of the owner's computer, from its address;
+#   join           a join code that waits for its join, has not expired and was not replaced, in any form that POST
+#                  /join takes (join.sh sends its twelve capitals). Its first read binds it to that address, which POST
+#                  /join then asks too, and the owner's and the hub's own address read nothing with one.
+# Such a fetch gets both refs, and each keyed read but a join code's is kept by its reader (config_read_kept).
+#
+# A key or a header that does not match is refused with words, never answered as a fetch with no key (design R3): a
+# helper whose key broke then fails its fetch and says so. The refusal is 403 and not 401: on a 401 git hides the
+# answer's words and asks for a user name (it stops with "could not read Username" with no terminal, and waits for one
+# in a terminal, such as a session's), and on a 403 it prints each line of the words as "remote: ..." and stops. Only
+# values that are no join code count by address, in POST /join's own count (JOIN_TRIES in JOIN_WINDOW): a code has 60
+# bits and is guessed in enough tries, a machine key has 256 and is not, and a machine whose key broke must not lock its
+# own address out of the join that repairs it (a subnet router can put a whole LAN behind one address, too).
+#
+# A fetch with neither header gets both refs, as before, until step (c) holds (config_keyed_waits). From then on the
+# hub refuses it with words: on a hub from before the split of 17 October 2026 even main's history holds old team.json,
+# profiles and outputs (config-ref.sh made `config` at main's commit), so no part of this repository is for a reader
+# with no key. One reader with no key still reads both refs then: a machine of team.json, from its own address, that
+# reads its status to the hub with its own key now and does not name CODE_FEATURE (code_stranded). Such a machine
+# slept through the release that keys its fetches; its release comes only through `config`, and without this it could
+# never take it. Its reads are in the log by count, with the machine's name. And git daemon, which cannot check a key,
+# serves the repository no more (config_daemon_off).
+CODE_CALLER = "X-Fleet-Caller"
+CODE_READER = "X-Fleet-Reader"      # `vault`: with X-Fleet-Caller: server, the server's vault program
+CODE_AGENT = re.compile(r"agent ([A-Za-z0-9][A-Za-z0-9._-]{0,63})")       # the value of an agent's fetch
+CODE_KINDS = ("server", "owner", "join")     # the other values (a session fetches nothing: it has read_output)
+CODE_FEATURE = "config_keyed"   # a helper or server service that names it fetches the configuration with a key on
+#                                 every path of its machine (Setup's piece C), and step (c) waits for it
+CODE_WORDS = {      # the words of each refusal, one line each; Setup's and Release's code and tests read them
+    "caller_missing": "This fetch sends a key and does not say whose key it is. Send X-Fleet-Caller with it: "
+                      "agent <name>, server, owner or join.",
+    "key_missing": "This fetch says who it is and sends no key. Send its key with it as Authorization: Bearer <key>.",
+    "caller_unknown": "X-Fleet-Caller is agent <name>, server, owner or join.",
+    "reader_unknown": "X-Fleet-Reader is vault, and it comes only with X-Fleet-Caller: server.",
+    "agent": "This is not the agent key of {name} from the address of its own machine, so the hub gives this fetch "
+             "no configuration.",
+    "server": "This is not the server key of the server at this address, so the hub gives this fetch no "
+              "configuration.",
+    "owner": "This is not the key of the owner's computer from its address, so the hub gives this fetch no "
+             "configuration.",
+    "join": "This join code is not valid, was used, has expired or was read from another machine, so the hub gives "
+            "this fetch no configuration. Copy the newest line from Founderizer: Settings, Servers, Add server.",
+    "join_here": "A join code reads nothing from the owner's computer or from the hub: only the machine that joins "
+                 "reads with it.",
+    "tries": "Too many wrong join codes from this address. Wait 10 minutes, then try again.",
+    "key_required": "This fetch sends no key. The hub gives the fleet's code and configuration only to a machine of "
+                    "the fleet with its key: Authorization: Bearer <key> and X-Fleet-Caller.",
+}
+CODE_REFUSALS = {}      # (refusal, address) -> the refusals of /code/ since this hub started (code_refused's log)
+CODE_STRANDED = {}      # machine -> its fetches with no key after step (c) since this hub started (code_stranded)
+CODE_TOOL = "read_output"       # the fleet tool with which a session reads another task's outputs (in place of git)
+CODE_APP_FEATURE = "machine_update_keyed"   # the name in X-Fleet-Draws of an owner's app whose machine update fetches
+#                                             with the agent's key (APP_DRAWS; Setup's app step adds it)
+CODE_APP_SEEN = "config_app_seen"   # kv: when an app of the owner's computer last read the state (config_app_seen)
+CODE_APP_EVERY = 3600               # seconds from one write of it to the next: the app reads every few seconds
+CODE_VAULT_PROGRAM = "/usr/local/sbin/fleet-vault-program"  # hubsetup.VAULT_UPDATE: the hub machine's vault program
+CODE_VAULT_OWNER = 0            # the uid that owns the hub machine's vault program, root (a test puts its own here)
+CODE_VAULT_CONF = "/etc/fleet-vault/vault.json"     # hubsetup.VAULT_CONF: the vault broker's own file on the machine
+CODE_REPO_SINCE = "founderizer.configKeyedSince"   # in the served repository's own configuration, beside git
+CODE_REPO_FLEET = "founderizer.configKeyedFleet"   # daemon's setting: when step (c) began, and for which fleet
+CODE_VAULT_TOLD = "config_vault_told"   # kv: when the log last said, after step (c), that the hub's vault program
+#                                         cannot fetch (config_keyed_check)
+CODE_GIT_LIMIT = 10             # seconds that one git command of a look of step (c) may take in the timers thread
+CODE_GIT_TIMEOUT = 124          # code_git's exit code when git took longer than its limit
+CODE_GIT_NONE = -1              # and when git did not run: no git, or an OSError (EAGAIN, EMFILE)
+CODE_MARK_PART = "part"         # config_repo_mark: a mark of step (c) that is not whole, which no rule reads
+CODE_KEYED_LAST = "config_keyed_last"   # kv: the wall time of the last look of step (c) (config_clock)
+CODE_KEYED_GAPS = "config_keyed_gaps"   # kv: [[from, to], ...], each time between two looks longer than CODE_KEYED_GAP
+#                                         (the hub was off, or its clock went forward), which step (c) does not count
+CODE_KEYED_GAP = 300            # seconds between the last look of an earlier process and the first of this one beyond
+#                                 which the time between them is no run time
+CODE_KEYED_DRIFT = 5            # seconds by which the wall clock may run ahead of or behind time.monotonic between two
+#                                 looks of one process before that difference is a gap, or a clock that went back
+CODE_KEYED_GAPS_KEPT = 200      # gaps kept at most: beyond, the two oldest become one span (which only adds off-time)
+CODE_DAEMON_TOLD = "config_daemon_told"     # kv: when the log last said, after step (c), that git did not answer
+CODE_KEYED_LOOK = threading.Lock()          # one look of step (c) at a time (config_keyed_check)
+CODE_WAIT_WORDS = {             # what each reader that step (c) waits for has not done yet, in the log's words
+    "feature": "does not say config_keyed yet", "read": "has not read it with its key",
+    "tool": "is not a tool of this hub yet", "app": "does not say machine_update_keyed yet",
+    "git": "still fetches over git://", "unread": "cannot be read by the hub",
+    "path": "does not fetch from the hub's repository by its path yet",
+    "owner": "is not a file that root alone can write",
+    "release": "is the local form of another release: the Mac's next root round writes this release's",
+    "vault_read": "sent no keyed vault read yet"}   # a joined server's: the read, not its program (config_wait_words)
+CODE_UNSURE = "git gave no answer: the hub's port refuses a fetch with no key until a look gets git's answer"
+CODE_RESTORING = "config_keyed_restoring"    # kv: step (c)'s state before a restore's close, while it is in flight
+#                                               or while a put-back of it waits (config_keyed_revert)
+CODE_RESTORE_UNREAD = ("git gave no answer about the fleet's repository, so the copy was not put back: run the restore "
+                       "again in a minute")
+CODE_RESTORE_PENDING = ("a restore that did not finish still waits for its values to go back, so this copy was not put "
+                        "back: run the restore again in a minute")
+CODE_RESTORE_CLOSE = ("git could not close the fleet's repository for the copy, so it was not put back: run the "
+                      "restore again in a minute")
+CODE_RESTORE_OTHER = ("the hub serves another repository than the one that its checkout pushes to, so a copy from "
+                      "after step (c) is not put back here")
+CODE_RESTORE_RETRY = 60         # seconds of Retry-After in the 503s of a restore that may pass by itself
+CODE_RESTORE_BUSY = "a look of step (c) still runs, so the copy was not put back: run the restore again in a minute"
+CODE_RESTORE_LOOK = 30          # seconds that a restore waits for a look of step (c), outside KIT and LOCK, well
+#                                 inside the 600 seconds that the owner's app waits for the answer. The app sends the
+#                                 copy again by itself after a 503 with Retry-After only from 6fe5dff30 (branch
+#                                 restore-retry-after) on: an app before it reads the 503 as a fault, watches the
+#                                 generation for 240 s and ends the restore as lost, so rounds 7 and later of step (c)
+#                                 ship after that commit is on main
+CODE_PUSH_LIMIT = 60            # seconds of a push of commit_kit_file, whose whole process group ends after them
+CODE_PUT_BACK_TRIES = 3         # put-backs of a restore that git refused before its refusal names git's error
+CODE_DAEMON_BAD = "bad"         # config_daemon_said: a value that is no true or false (git daemon reads it as an error)
+CODE_VAULT_FIX = ("Setup's root step (vault.py configure --source local, which the Mac runs as root) writes it again; "
+                  "never edit it by hand, since the hub takes only its exact bytes")
+CODE_LOCAL_MARK = "# Its source (vault.py configure --source local)"   # Setup's local form says so in its text
+CODE_KEYED_SINCE = "config_keyed_since"     # kv: the first time a hub with this change looked (config_keyed_since)
+CODE_KEYED_ONLY = "config_keyed_only"       # kv: when step (c) began; absent while a fetch with no key gets both refs
+CODE_KEYED_TOLD = "config_keyed_told"       # kv: when the log last named the readers that step (c) waits for
+CODE_KEYED_SEEN = 7 * 86400     # a machine whose newest reading is younger counts in step (c), and so does a keyed read
+#                                 that is younger: a machine that slept a night or a week through the release that keys
+#                                 its fetches is still waited for, and one that went back to an old helper is again
+CODE_KEYED_EVERY = 60           # seconds from one look at step (c) to the next (config_keyed_check)
+CODE_KEYED_TELL = 86400         # seconds from one line of the log about the readers that step (c) waits for to the next
+CODE_KEYED = {"at": None, "told": set(), "app": None,    # its last look, what this start told the log already, the
+             "started": None, "clock": None,            # last write of CODE_APP_SEEN, when its looks began to run
+             "unsure": True}                            # (config_keyed_timer), (wall, monotonic) of its last look, and
+#                                                         whether git's answer about the mark is missing (True until
+#                                                         the start's config_keyed_mark: closed until then)
+
+
+def counted_line(counts, key, words):
+    """One line of the log for the first event of `key` in `counts`, then for each tenth up to the hundredth, then for
+    each hundredth, with the count (as refuse_counted): never one for each event, and never a long silence."""
+    with REFUSED_LOCK:
+        count = counts[key] = counts.get(key, 0) + 1
+    if count == 1 or count % 100 == 0 or (count < 100 and count % 10 == 0):
+        log("hub", words(count))
+
+
+def code_tries(src, t0):
+    """The wrong join codes that this address sent in the last JOIN_WINDOW seconds: POST /join's own count."""
+    with area("quiet"):             # no screen shows it: a write of `state` would wake each GET /ui/wait
+        q("DELETE FROM join_failures WHERE ts<=?", (t0 - JOIN_WINDOW,))
+    return q1("SELECT COUNT(*) n FROM join_failures WHERE address=?", (src,))["n"]
+
+
+def code_agent_here(name, src):
+    """True when `name` is an agent of the team that has a server of its own, and `src` the address of its machine
+    (on a hub that tells agents apart by address, as allowed() asks)."""
+    if name not in agents() or unplaced(name):
+        return False
+    want = address_of(name)
+    return not ((want and src != want) or (not want and address_checked()))
+
+
+def code_key_caller(src, token, said, reader):
+    """(kind, name, key_made) of the reader whose key `token` is, for the X-Fleet-Caller `said` (not `join`), from the
+    address `src`, or None. key_made: the time that its key was registered (agent_keys, server_keys, the owner's key
+    file), so a read with a key that was replaced since, or of an earlier holder of a name, does not count for the key
+    of now (config_keyed_waits). Never the key, and never its hash."""
+    agent = CODE_AGENT.fullmatch(said)
+    if agent:
+        name, key = agent.group(1), agent_key(agent.group(1))
+        return ("agent", name, key["created"]) if code_agent_here(name, src) and key_matches(name, token) else None
+    if said == "server":
+        with LOCK:                      # never between a rename's records and its team.json (rename_machine)
+            server = next((m for m in server_names() if address_of_machine(m) == src and
+                           server_key_matches(m, token)), None)
+            made = q1("SELECT created FROM server_keys WHERE server=?", (server,)) if server else None
+        return ("vault" if reader == "vault" else "server", server, made["created"]) if made else None
+    if said != "owner":
+        return None
+    want, held = address_of("owner"), owner_key()
+    if want and src == want and owner_key_matches(token):
+        return ("owner", "owner", held["since"])
+    return None
+
+
+def code_join(src, token, t0):
+    """The join code `token`, as POST /join reads it, from `src`: "read" when it waits for its join, has not expired,
+    was not replaced, and was read from no other address, and also when it was used from `src` and has not expired yet
+    (a join line run again on the same machine, as join_server's replay takes it); "refused" for any other code that
+    is one; "none" for a value that is no code at all, the one that counts as a wrong code (join_server counts the
+    same). Its first read binds it to `src` (join_codes.address, which join_server asks too), with one line in the
+    log: the address, never the code."""
+    raw = re.sub(r"[\s-]", "", token).upper()
+    row = q1("SELECT id, used, canceled, expires, address FROM join_codes WHERE sha256=?",
+             (hashlib.sha256(raw.encode()).hexdigest(),)) if JOIN_CODE.fullmatch(raw) else None
+    if row is None:
+        return "none"
+    if row["canceled"] is not None or row["expires"] <= t0 or row["address"] not in (None, src):
+        return "refused"
+    if row["used"] is not None:         # used: from the address that used it alone, which join_server kept
+        return "read" if row["address"] == src else "refused"
+    if row["address"] is None:
+        with area("quiet"):
+            q("UPDATE join_codes SET address=? WHERE id=? AND address IS NULL AND used IS NULL", (src, row["id"]))
+        if q1("SELECT address FROM join_codes WHERE id=?", (row["id"],))["address"] != src:
+            return "refused"            # another address read it first, in the same moment
+        log("hub", f"a join code was read for the first time, from {src}: only that address reads and joins with it")
+    return "read"
+
+
+def code_stranded(src, t0):
+    """The machine of team.json at `src` that still reads both refs with no key after step (c), or None. Its helper or
+    server service is older than the release that keys its fetches (it slept through it), and its next release comes
+    only through `config`. All of these must hold: `src` is neither the hub's own address nor the owner's (the hub's
+    machine is in team.json, and on a hub with no agent of its own nothing else would ever close its address); that
+    machine sent a status reading in the last MACHINE_STALE seconds, and not after now (a clock that went back opens
+    nothing with it, while such a reading that names CODE_FEATURE still closes the route), that only its own key could
+    send (its server service's, whose route takes the server key alone, or
+    the helper's of an agent of it that has a registered key, which allowed() then asks for), so a machine that left
+    Tailscale, or whose key broke, opens nothing to the next node that gets its address; and none of those readings
+    names CODE_FEATURE, which a machine whose fetches are all keyed names. Something else at that address (another OS
+    user, a VM behind its NAT) reads too, as it did before step (c)."""
+    machine = machine_at(src)
+    if machine is None or src in (address_of("owner"), hub_address()[0]):
+        return None
+    seen = t0 - MACHINE_STALE
+    keyed = [a for a, conf in agents().items() if conf.get("machine") == machine and agent_key(a) is not None]
+    rows = [(r["reported"], r["data"]) for r in q("SELECT reported, data FROM server_status WHERE server=? AND "
+                                                  "reported>?", (machine, seen))]
+    rows += [(r["reported"], r["data"]) for agent in keyed
+             for r in q("SELECT reported, data FROM machine_status WHERE agent=? AND reported>?", (agent, seen))]
+    if any(CODE_FEATURE in (json.loads(data).get("features") or []) for _, data in rows):
+        return None                     # each reading closes it, also one from after now
+    return machine if any(at <= t0 for at, _ in rows) else None     # and only one up to now opens it
+
+
+def config_keyed_since(t0, keep=True):
+    """The time from which a keyed read counts in step (c): the first look of a hub that holds this change, kept (with
+    `keep`; a read of the state writes nothing, and takes t0)."""
+    since = kv_get(CODE_KEYED_SINCE)
+    if since is None or float(since) > t0:      # none yet, or one from a clock that went back since: now
+        if keep:
+            with area("quiet"):
+                kv_set(CODE_KEYED_SINCE, t0)
+        return t0
+    return float(since)
+
+
+def config_read_kept(caller, t0):
+    """One keyed fetch of the configuration (its GET info/refs: one for each fetch, whatever its protocol), kept by
+    its reader: its kind, its name, when its key was registered, the count of its reads with that key, and the times of
+    the first and the last of them. Never its key, and never the key's hash."""
+    config_keyed_since(t0)
+    kind, name, made = caller
+    with area("quiet"):             # no screen shows it
+        q("INSERT INTO config_reads(kind,name,key_made,reads,first,last) VALUES(?,?,?,1,?,?) ON CONFLICT(kind,name) "
+          "DO UPDATE SET reads=CASE WHEN key_made IS excluded.key_made THEN reads+1 ELSE 1 END, first=CASE WHEN "
+          "key_made IS excluded.key_made THEN first ELSE excluded.first END, key_made=excluded.key_made, "
+          "last=excluded.last", (kind, name, made, t0, t0))
+
+
+def config_keyed_reading(t0):
+    """Step (c) in GET /ui/health (`config_ref`), so that nobody reads a fleet that still waits as done: {"keyed_only":
+    true, "since": when it began, "waits": []} once it holds, else {"keyed_only": false, "since": null, "waits":
+    [{"reader": "<kind> <name>", "why": "<what it has not done yet>"}]}, the readers of config_keyed_waits by machine,
+    agent or tool and the plain words of CODE_WAIT_WORDS. In the hold after a start (config_keyed_held) it says that
+    first, as the hub has not seen the new readings and its own off-time yet. It writes nothing, and runs outside LOCK
+    (GET /ui/health): a fault of it is one more item of `waits`, and fails nothing else of that read. No element of the
+    owner's screen draws it: the owner's tools read it (fleet_read, page health), and so does each session that reads
+    that page."""
+    since = kv_get(CODE_KEYED_ONLY)
+    try:
+        notes = ["no vault broker on the hub's machine: nothing to wait for"] if config_hub_broker() == "none" else []
+        vault = config_hub_vault() if since is not None else None
+    except Exception:
+        notes, vault = [], None
+    if vault:                           # after step (c): what its daily line says, here too
+        notes.append(f"the vault program of the hub's machine {CODE_WAIT_WORDS[vault]}: {CODE_VAULT_FIX}")
+    if CODE_KEYED["unsure"] and since is None:
+        notes.append(CODE_UNSURE)
+    if since is not None:
+        return {"keyed_only": True, "since": float(since), "waits": [], "notes": notes}
+    waits = [{"reader": "the hub", "why": f"started less than {MACHINE_STALE // 60} minutes ago: each machine reads "
+                                          f"its status again first"}] if config_keyed_held() else []
+    try:
+        came = []
+        waits += [{"reader": f"{kind} {name}", "why": config_wait_words(kind, what)}
+                  for kind, name, what in config_keyed_waits(t0, keep=False, came=came)]
+        notes += [f"vault {name}: a keyed vault read came (the hub cannot tell which program of that server sent it)"
+                  for name in came]
+    except Exception:
+        print_fault()
+        waits.append({"reader": "the hub", "why": "could not read what step (c) waits for"})
+    return {"keyed_only": False, "since": None, "waits": waits, "notes": notes}
+
+
+def config_keyed_held():
+    """True in the first MACHINE_STALE seconds after the looks of step (c) began to run in this process
+    (config_keyed_timer), and before: no look decides then, as each machine reads its status again first."""
+    return CODE_KEYED["started"] is None or time.monotonic() - CODE_KEYED["started"] < MACHINE_STALE
+
+
+def config_keyed_only():
+    """True once step (c) holds: a fetch with no key is refused (code_stranded apart), and git daemon serves the
+    repository no more."""
+    return kv_get(CODE_KEYED_ONLY) is not None
+
+
+def config_keyed_waits(t0, gaps=None, keep=True, came=None):
+    """Step (c)'s rule: [(kind, name, what)] of each reader that it still waits for, [] when it holds. `what` is
+    "feature" for a machine whose newest reading does not name CODE_FEATURE (some path of it may still fetch with no
+    key: the helper's fetch is one reader of many that share its key and its name, such as server.py's checkout, the
+    installers' clones and the join's later fetches), or "read" for a reader with no keyed read with its key of now,
+    younger than CODE_KEYED_SEEN and since the first look of this change (config_keyed_since).
+
+    Waited for: each agent of the team that has its server of its own, whose helper read its machine in CODE_KEYED_SEEN
+    (machine_status), so an agent with no registered key keeps step (c) waiting; each server of the team that its
+    service read in that time (server_status), and for a Linux server its vault program too, which the installers put on
+    each of them (hubsetup.vault_program_script); the hub's own machine for its word alone, since its service may read
+    the repository by its path, and hub.sh's clone of it fetches over git:// until a release moves it; the owner's
+    computer only on a fleet that takes releases early (the setting releases.early): only the developers' Mac reads the
+    configuration as the owner (autopublish's approvals), and a customer's Mac never does. That wait is the wait for
+    autopublish: each of its reads of the fleet (the release.json that a fleet ran, has_taken, config:early-key.pub)
+    comes from one keyed fetch of /code/ in each approval pass, with lifecycle.keyed_git, the caller "owner" and the
+    owner's key, and no other reader reads as the owner. If one ever does, the owner's wait must count autopublish's
+    read by a name of its own (such as X-Fleet-Reader: autopublish). Then the app of the owner's
+    computer, ("app", "owner", "app"), while its machine update may fetch with no key (config_app_waits); the vault
+    program of the hub's machine, ("vault", <the hub's machine>, "git", "path", "owner" or "unread"), while it names
+    another address than the path of the repository that the hub serves (config_hub_vault); and the fleet tool
+    CODE_TOOL, ("tool", CODE_TOOL, "tool") while this hub has none: with it a session reads the outputs of other tasks
+    that it read with `git fetch origin` before. A machine that was silent for longer is not waited for: after step (c)
+    it reads by its own address while it reads its status with its key (code_stranded). `came`: a list that gets the
+    name of each joined Linux server whose keyed vault read came (config_keyed_reading's notes)."""
+    since, gaps = config_keyed_since(t0, keep), config_gaps() if gaps is None else gaps
+
+    def young(at):                      # the 7 days are of the hub's run time (run_age)
+        return run_age(at, t0, gaps) < CODE_KEYED_SEEN
+    read = {(r["kind"], r["name"]): r["key_made"]
+            for r in q("SELECT kind, name, key_made, last FROM config_reads WHERE last>=?", (since,))
+            if young(r["last"])}
+    team, servers, here = agents(), set(server_names()), (TEAM.get("hub") or {}).get("machine")
+    waits = []
+
+    def wants(kind, name, made, data):
+        if CODE_FEATURE not in (data.get("features") or []):
+            waits.append((kind, name, "feature"))
+        if read.get((kind, name), ()) != made:
+            waits.append((kind, name, "read"))
+    for r in q("SELECT agent, data, reported FROM machine_status ORDER BY agent"):
+        if young(r["reported"]) and r["agent"] in team and not unplaced(r["agent"]):
+            key = agent_key(r["agent"])
+            wants("agent", r["agent"], key["created"] if key else None, json.loads(r["data"]))
+    for r in q("SELECT server, data, reported FROM server_status ORDER BY server"):
+        if not young(r["reported"]) or r["server"] not in servers:
+            continue
+        data, key = json.loads(r["data"]), q1("SELECT created FROM server_keys WHERE server=?", (r["server"],))
+        if r["server"] == here:         # its service may read by the repository's path: its word alone, no read
+            if CODE_FEATURE not in (data.get("features") or []):
+                waits.append(("server", r["server"], "feature"))
+            continue
+        wants("server", r["server"], key["created"] if key else None, data)
+        if (((TEAM.get("servers") or {}).get(r["server"]) or {}).get("kind") or server_kind(data)) == "linux":
+            if read.get(("vault", r["server"]), ()) != (key["created"] if key else None):
+                waits.append(("vault", r["server"], "read"))
+            elif came is not None:
+                came.append(r["server"])
+    if setting("releases.early"):
+        held = owner_key()
+        if not (held and held["sha256"]) or read.get(("owner", "owner"), ()) != held["since"]:
+            waits.append(("owner", "owner", "read"))
+    if config_app_waits(t0, since, gaps):
+        waits.append(("app", "owner", "app"))
+    vault = config_hub_vault()
+    if vault:
+        waits.append(("vault", here or "hub", vault))
+    if not any(tool[1] == CODE_TOOL for tool in TOOLS):
+        waits.append(("tool", CODE_TOOL, "tool"))
+    return waits
+
+
+def config_app_seen(t0):
+    """An app of the owner's computer read the state (draws_heard): kept in kv, quietly, at most once in
+    CODE_APP_EVERY, for step (c)'s wait for its word (config_app_waits)."""
+    if CODE_KEYED["app"] is not None and 0 <= t0 - CODE_KEYED["app"] < CODE_APP_EVERY:
+        return
+    with area("quiet"):
+        kv_set(CODE_APP_SEEN, t0)
+    CODE_KEYED["app"] = t0          # after the write: a write that failed is tried again at the next read
+
+
+def config_app_waits(t0, since, gaps=()):
+    """True while step (c) waits for the app of the owner's computer: an app of it read the state in CODE_KEYED_SEEN
+    (CODE_APP_SEEN; while no such read is kept, for CODE_KEYED_SEEN after the first look of this change), and its
+    newest word (X-Fleet-Draws, app_draws, with the owner's key of now and in this generation) does not name
+    CODE_APP_FEATURE. The machine update of both apps of the owner's computer, the Mac app's (MachineInstall.update)
+    and the PC app's (Founderizer.Setup's InstallPlan.Update), runs git fetch over SSH as the agent's user, with no key
+    until Setup's app step, so after step (c) it would get 403; both apps send X-Fleet-Draws as the owner's computer,
+    so step (c) waits for the name from either. An app that was not seen in that time is not waited for: an app that
+    comes back takes its own update from the release channel, not from this hub. Any program that reads as the
+    owner's computer with the owner's key can send the name: that takes the owner's own authority, and a false word
+    makes only that app's machine update fail with 403 until Setup's app step ships, and opens no read. The 7 days are
+    of the hub's run time (run_age), so a hub that was off counts no time of it."""
+    seen = kv_get(CODE_APP_SEEN)
+    if run_age(float(seen) if seen is not None else since, t0, gaps) >= CODE_KEYED_SEEN:
+        return False
+    held = owner_key()
+    key = "" if held is None else (held["sha256"] or None)
+    row = q1("SELECT key, db, names FROM app_draws WHERE app=?", (DRAWS_COMPUTER,))
+    if row is None or key is None:
+        return True
+    said = draws_row(row)
+    return said[:2] != (key, kv_get("db_id")) or CODE_APP_FEATURE not in said[2]
+
+
+def config_hub_vault():
+    """What step (c) waits for of the vault program of the hub's own machine (CODE_VAULT_PROGRAM, mode 755, which hub.sh
+    puts on every Linux hub with the hub's git:// address), or None. The one text that lets step (c) go is the very
+    text that hubsetup's own template writes for the real path of the repository that the hub serves
+    (config_vault_text), byte for byte, in a file that root owns and that neither its group nor others can write (else
+    "owner": that file is what root runs). So no form of the shell can give `$repo` another value: no second `repo=`,
+    no here-document, no `read repo`, `for repo in`, `eval`, sourced file or `unset repo`, no break of a line, no
+    quoting and no link to that folder, since each of them makes another text. The hub reads this text alone: whether
+    root's fetch from that path works is Setup's check (piece C runs the vault program once). Each other text keeps
+    step (c) waiting: "git" where it assigns a git:// address (git daemon serves it nothing after step (c)), "release"
+    for Setup's local form of this very path from another release (its text says that it is the local form, and its
+    one repo= line is this path's: the Mac's next root round writes this release's, and a hand edit never makes the
+    bytes), "path" for any other one (another address or path, the hub's /code/, which the hub's machine cannot fetch
+    with no server key on a hub that is not shared). The hub's central vault could take no new vault.py then. "unread"
+    for what is not one regular file that the hub can open and read whole as UTF-8 (a link, a folder, a FIFO, a device,
+    a byte that is no UTF-8, more than 1 MiB, or a size that changed while the hub read it): the file is opened with
+    O_NONBLOCK, O_NOFOLLOW and O_NOCTTY and checked with fstat, so nothing at that path holds the looks. None with no such file (a Mac hub), and None on a machine with no
+    vault broker (config_hub_broker), where the program fetches nothing."""
+    broker = config_hub_broker()
+    if broker != "there":
+        return None if broker == "none" else "unread"
+    try:
+        fd = os.open(CODE_VAULT_PROGRAM, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0) |
+                     getattr(os, "O_NOCTTY", 0))
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return "unread"
+    try:
+        held = os.fstat(fd)
+        if not stat.S_ISREG(held.st_mode):
+            return "unread"
+        if held.st_uid != CODE_VAULT_OWNER or held.st_mode & 0o022:
+            return "owner"
+        if held.st_size > 1 << 20:
+            return "unread"
+        data = b""
+        while len(data) <= held.st_size:
+            more = os.read(fd, held.st_size + 1 - len(data))
+            if not more:
+                break
+            data += more
+        if len(data) != held.st_size:   # it changed while the hub read it
+            return "unread"
+        text = data.decode("utf-8")     # strict: a byte that the hub reads otherwise than the shell
+    except (OSError, UnicodeDecodeError):
+        return "unread"
+    finally:
+        os.close(fd)
+    if text == config_vault_text():
+        return None
+    lines = text.split("\n")
+    if any(line.startswith("repo=git://") for line in lines):
+        return "git"
+    here = "repo=" + shlex.quote(os.path.realpath(os.path.join(os.path.expanduser("~"), served_repository())))
+    return "release" if CODE_LOCAL_MARK in text and lines.count(here) == 1 else "path"
+
+
+def config_vault_text():
+    """The text of the hub machine's vault program that lets step (c) go, or None: Setup's one function for it,
+    vault.program_text(vault.local_source(<the repository that the hub serves>, <the hub's own user>)), which the root
+    step `vault.py configure --source local` writes with the same two calls and its own defaults (local_source takes
+    the real path itself). None while this code has no such function, and None when its output is not a text in which
+    the shell reads that one path: exactly one line that starts with `repo=`, equal to `repo=` and shlex.quote of the
+    real path, and no other `repo=` anywhere. So a fault of the template keeps step (c) waiting, and never passes."""
+    vault = getattr(hubsetup, "vault", None)
+    template, source = getattr(vault, "program_text", None), getattr(vault, "local_source", None)
+    if template is None or source is None:
+        return None
+    import pwd                          # here: the hub runs on a POSIX system, and no other part of it needs it
+    path = os.path.join(os.path.expanduser("~"), served_repository())
+    text = template(source(path, pwd.getpwuid(os.getuid()).pw_name))
+    lines = [line for line in text.split("\n") if line.startswith("repo=")]
+    if lines != ["repo=" + shlex.quote(os.path.realpath(path))] or text.count("repo=") != 1:
+        return None
+    return text
+
+
+def config_hub_broker():
+    """Whether the hub's own machine has a vault broker (CODE_VAULT_CONF, read with lstat): "none" when no file is
+    there (a hub whose own server takes no agents: hub.sh installs no broker, and the vault program stops at its first
+    check and fetches nothing, so step (c) waits for nothing of it), "there" for one regular file, and "unread" for
+    anything else (a link, a folder), which keeps step (c) waiting."""
+    try:
+        held = os.lstat(CODE_VAULT_CONF)
+    except FileNotFoundError:
+        return "none"
+    except OSError:
+        return "unread"
+    return "there" if stat.S_ISREG(held.st_mode) else "unread"
+
+
+def code_git(*args, timeout=120):
+    """One git command for git daemon's setting, with an environment made from nothing, as code_environment's: no
+    variable of the hub's, and no configuration of the machine or of its user. Its exit code, and what it wrote on
+    stdout and on stderr; CODE_GIT_TIMEOUT when it took longer than `timeout` seconds (subprocess.run ends it then),
+    and CODE_GIT_NONE when it did not run (no git, an OSError), so that no caller reads either as git's own exit 1."""
+    program = shutil.which("git", path=CODE_PATH)
+    if program is None:
+        return CODE_GIT_NONE, "", "this hub has no git"
+    env = {"PATH": CODE_PATH, "HOME": os.path.expanduser("~"), "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0"}
+    try:
+        r = subprocess.run([program, *args], env=env, capture_output=True, text=True, timeout=timeout,
+                           stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return CODE_GIT_TIMEOUT, "", f"git took longer than {timeout} seconds"
+    except OSError as e:
+        return CODE_GIT_NONE, "", str(e)
+    return r.returncode, r.stdout.strip(), r.stderr.strip()
+
+
+def config_keyed_told(words):
+    """One line of the log for each fault of step (c) in each start of the hub, not one for each look."""
+    if words not in CODE_KEYED["told"]:
+        CODE_KEYED["told"].add(words)
+        log("hub", words)
+
+
+def config_daemon_said(full):
+    """git daemon's setting of the repository `full` (daemon.uploadpack), read as git reads a bool (--bool, which git
+    2.17 knows too): "false" when git daemon serves it no more, "true" for a true value, "" when git says that the
+    repository has no such setting (exit 1 with nothing on stderr), CODE_DAEMON_BAD for a value that is no true or false
+    (which git daemon meets as an error, and which counts as no "false"), and None for every other answer: none within
+    CODE_GIT_LIMIT seconds, no git, an OSError, a signal, any other exit. So a fault of git never reads as "no
+    setting"."""
+    code, said, err = code_git("--git-dir", full, "config", "--bool", "--get", "daemon.uploadpack",
+                               timeout=CODE_GIT_LIMIT)
+    if code == 0:
+        return said
+    if code == 1 and not err:
+        return ""
+    if code == 128 and "bad boolean" in err.lower():
+        config_keyed_told("git daemon's setting daemon.uploadpack of the fleet's repository is no true or false value; "
+                          "the hub reads it as no \"false\", and step (c) writes \"false\" there")
+        return CODE_DAEMON_BAD
+    return None
+
+
+def config_git_value(full, key):
+    """The value of one key of the repository `full`'s own configuration as git keeps it (no type), for a value that a
+    restore may have to put back as it was: "" when git says there is none (exit 1 with nothing on stderr), None for
+    every other answer."""
+    code, said, err = code_git("--git-dir", full, "config", "--get", key, timeout=CODE_GIT_LIMIT)
+    if code == 0:
+        return said
+    return "" if code == 1 and not err else None
+
+
+def config_clock(t0):
+    """The hub's off-times, which step (c)'s windows do not count (run_age), kept at each look (CODE_KEYED_GAPS).
+    Between two looks of one process, the wall time that ran ahead of time.monotonic by more than CODE_KEYED_DRIFT is
+    one gap, at the end of that time: the machine slept (time.monotonic stops in a suspend, on Linux and on macOS), or
+    the clock went forward, also in small steps; a look that comes a little late adds none, and one that comes more
+    than CODE_KEYED_GAP late is a gap of that whole time (a paused machine, a frozen process). Between the last look of
+    an earlier process (CODE_KEYED_LAST) and the first of this one, a time longer than CODE_KEYED_GAP is one gap: the
+    hub was off, or a copy came back with the time of its last look. A clock that went back cuts each gap at now, so a
+    gap of a clock that ran ahead for a while keeps no reading young for longer. The gaps (config_gaps_kept)."""
+    gaps, last, mono, back, gap = config_gaps(), kv_get(CODE_KEYED_LAST), time.monotonic(), False, None
+    if CODE_KEYED["clock"] is not None:
+        wall = t0 - CODE_KEYED["clock"][0]
+        off = wall - (mono - CODE_KEYED["clock"][1])
+        gap, back = ([t0 - off, t0] if off > CODE_KEYED_DRIFT else None), off < -CODE_KEYED_DRIFT
+        if wall > CODE_KEYED_GAP:       # no look for that long: a paused machine or a frozen process, whatever ran
+            gap = [CODE_KEYED["clock"][0], t0]
+    elif last is not None:
+        wall = t0 - float(last)
+        gap, back = ([float(last), t0] if wall > CODE_KEYED_GAP else None), wall < -CODE_KEYED_DRIFT
+    kept = [[a, min(b, t0)] for a, b in gaps if a < t0] if back else list(gaps)
+    kept = config_gaps_kept(kept + ([gap] if gap else []), t0)
+    with area("quiet"):
+        if kept != gaps:
+            kv_set(CODE_KEYED_GAPS, json.dumps(kept))
+        kv_set(CODE_KEYED_LAST, t0)
+    CODE_KEYED["clock"] = (t0, mono)
+    return kept
+
+
+def config_gaps_kept(gaps, t0):
+    """The gaps that can still change the run age of a reading that step (c) counts, in their order: newest first,
+    while the run time from a gap's end to now is less than CODE_KEYED_SEEN and a day (a reading from before such a gap
+    is older than that whatever came before it). At most CODE_KEYED_GAPS_KEPT, by age and not by count alone, so a
+    laptop that sleeps often loses none of a week; beyond that, the two oldest become one span, which only counts more
+    time as off, so step (c) only waits more."""
+    kept, run, later = [], 0.0, t0
+    for a, b in sorted(gaps, reverse=True):
+        run += max(0.0, later - b)
+        if run >= CODE_KEYED_SEEN + 86400:
+            break
+        kept.append([a, b])
+        later = min(later, a)
+    kept.reverse()
+    while len(kept) > CODE_KEYED_GAPS_KEPT:
+        kept[0:2] = [[kept[0][0], max(kept[0][1], kept[1][1])]]
+    return kept
+
+
+def config_gaps():
+    """The gaps that config_clock kept: [[from, to], ...]; [] for a value that cannot be read."""
+    try:
+        gaps = json.loads(kv_get(CODE_KEYED_GAPS) or "[]")
+    except ValueError:
+        return []
+    return [g for g in gaps if isinstance(g, list) and len(g) == 2 and
+            all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in g)] if isinstance(gaps, list) else []
+
+
+def run_age(at, t0, gaps):
+    """Seconds of the hub's run time from `at` to t0: the wall time between them less each gap in it (config_clock),
+    and 0 for a time at t0 or after it (the clock went back). So a hub that was off for a week, a copy of a week ago
+    that came back with its last look, and a clock that went forward count none of that time, and step (c) still waits
+    for each reader that it waited for before."""
+    age = t0 - at
+    if age <= 0:
+        return 0.0
+    for a, b in gaps:
+        age -= max(0.0, min(b, t0) - max(a, at))
+    return max(age, 0.0)
+
+
+def config_daemon_off(full, told=True):
+    """git daemon serves the repository `full` no more: `daemon.uploadpack false` in its own configuration, which git
+    daemon reads at each connection (the git service passes no --forbid-override=upload-pack), so it answers "access
+    denied or repository not exported" with no new unit and no restart. `git http-backend` reads http.uploadpack
+    and not this, so /code/ serves on. A hub.sh that runs again marks the repository served again
+    (hubsetup.py EXPORT_OK) and changes nothing of this; a copy of the repository that comes back does, which the next
+    look puts right (config_keyed_check). A setting that this call writes reaches new connections only: an idle git://
+    session of protocol v2 that opened while it was on reads the refs at each command, so every process of fleet-git
+    ends next (config_git_sessions_ended; Door's MUST of round 15: the begin, a restore's close, a start and each look
+    after step (c) all come here). "off" when the setting was there (the begin ends the sessions itself then), "set"
+    when this call wrote it and they ended, "open" when it wrote it and systemd did not confirm their end
+    (CODE_SESSIONS_DUE: each look after step (c) tries again), "gone" with no such folder (one line in the log: step
+    (c) then waits, because the git service may serve a folder of another name), and None when git could not read or
+    write it, also when it took longer than CODE_GIT_LIMIT seconds: the state stays as it is, and the next look tries
+    again."""
+    if not config_repo_there(full):
+        return "gone"
+    said = config_daemon_said(full)
+    if said == "false":
+        return "off"
+    if said is None:
+        if told:                    # after step (c) the caller says it, once a day (config_keyed_check)
+            config_keyed_told(f"git gave no answer about the setting of git daemon (a fault of git, or none within "
+                              f"{CODE_GIT_LIMIT} s); the next look tries again")
+        return None
+    code, _, err = code_git("--git-dir", full, "config", "daemon.uploadpack", "false", timeout=CODE_GIT_LIMIT)
+    if code != 0:
+        config_keyed_told(f"git daemon could not be told to serve the fleet's repository no more: {err[:300]}")
+        return None
+    return "set" if config_git_sessions_ended() else "open"
+
+
+def config_repo_there(full):
+    """Whether the fleet's repository is at the folder `full` that the hub names; else one line in the log for each
+    start of the hub, and step (c) waits, because the git service may serve a folder of another name."""
+    if os.path.isdir(full):
+        return True
+    config_keyed_told(f"the fleet's repository is not at {full}, so the hub cannot tell git daemon to serve it no more")
+    return False
+
+
+def config_repo_mark(full):
+    """The mark that step (c) wrote into the served repository's own configuration (CODE_REPO_SINCE, CODE_REPO_FLEET):
+    (when, the fleet's id) when it is whole; False when git says that it holds none (exit 1 with nothing on stdout and
+    stderr); CODE_MARK_PART for a key of it with no other, or a time that is no finite number, which no rule reads;
+    None for every other answer of git (none within CODE_GIT_LIMIT seconds, no git, an OSError, exit 128), so a fault
+    of git never reads as "no mark"."""
+    code, said, err = code_git("--git-dir", full, "config", "--get-regexp", r"^founderizer\.configkeyed",
+                               timeout=CODE_GIT_LIMIT)
+    if code == 1 and not said and not err:
+        return False
+    if code != 0:
+        return None
+    found = dict(line.partition(" ")[::2] for line in said.split("\n") if line)
+    try:
+        since, fleet = float(found[CODE_REPO_SINCE.lower()]), found[CODE_REPO_FLEET.lower()]
+    except (KeyError, ValueError):
+        return CODE_MARK_PART
+    return (since, fleet) if math.isfinite(since) and fleet else CODE_MARK_PART
+
+
+def config_repo_mark_cleared(full, told=True):
+    """The validator's CH-S11: the mark of step (c) out of the served repository again, its fleet key first (so that
+    what is left of it is a part, which no rule reads) and its time after it, at a start or a look that finds it while
+    step (c) is not on in the records and git daemon's setting is not false: a hub that stopped inside the first look
+    of step (c), or whose write of the setting failed. A key that is not there is no fault (git's exit 5). Best effort:
+    one line in the log for each start (told), and the next look tries again; it never stops a look. True when no key
+    of the mark is left."""
+    left = []
+    for key in (CODE_REPO_FLEET, CODE_REPO_SINCE):      # the time stays while the fleet key could not go
+        if code_git("--git-dir", full, "config", "--unset-all", key, timeout=CODE_GIT_LIMIT)[0] not in (0, 5):
+            left.append(key)
+            break
+    if told:
+        config_keyed_told("git could not take the mark of step (c) out of the fleet's repository; the next look tries "
+                          "again" if left else "the fleet's repository held the mark of step (c) while step (c) is not "
+                          "on and git daemon serves it: the hub took the mark out")
+    return not left
+
+
+def config_repo_mark_begun(full, since):
+    """The first key of the mark of step (c), its time (CODE_REPO_SINCE), before git daemon's setting: the validator's
+    CH-S12. The fleet key comes only after the setting (config_repo_mark_kept), so a mark from a hub that stopped before
+    the setting is a part, which no rule reads. True when it is there."""
+    if code_git("--git-dir", full, "config", "--get", CODE_REPO_SINCE, timeout=CODE_GIT_LIMIT)[1:2] == (repr(since),):
+        return True
+    return code_git("--git-dir", full, "config", CODE_REPO_SINCE, repr(since), timeout=CODE_GIT_LIMIT)[0] == 0
+
+
+def config_repo_mark_kept(full, since, fleet=None):
+    """The whole mark of step (c) in the served repository (config_repo_mark) with this fleet's id (or `fleet`), its
+    time first and its fleet key last, written when it is not there as it is; only once git daemon's setting is false
+    (CH-S12). True when it is there."""
+    fleet = fleet or fleet_id()
+    if config_repo_mark(full) == (since, fleet):
+        return True
+    for key, value in ((CODE_REPO_SINCE, repr(since)), (CODE_REPO_FLEET, fleet)):
+        if code_git("--git-dir", full, "config", key, value, timeout=CODE_GIT_LIMIT)[0] != 0:
+            return False
+    return True
+
+
+def config_keyed_mark(t0, full):
+    """Records from before step (c) came back (a restore onto the same machine), while git daemon serves the
+    repository no more and that repository holds the mark of step (c) with this fleet's id (config_repo_mark): step
+    (c) held, and it does not end, so its mark (CODE_KEYED_ONLY) comes back at once, with its time. True when it wrote
+    it. A `daemon.uploadpack false` alone does nothing: a person may set it by hand, and then step (c) still decides by
+    its rule; so does another fleet's mark, on a repository whose records came from another fleet. A restore onto a new
+    machine, whose repository has no mark, gets no mark back either, and step (c) decides again.
+
+    The validator's CH-S11 and CH-S12: the first look of step (c) writes the mark's time, then git daemon's setting,
+    then the mark's fleet key. A hub that stopped before the setting, or whose write of it failed, leaves a part of a
+    mark, which no rule reads, and this takes any key of a mark out again while step (c) is not on in the records and
+    the setting is not false, at each start and each look (config_repo_mark_cleared). So a person who sets
+    `daemon.uploadpack false` by hand gets no step (c) from such a mark. The one window left: a hub whose write of the
+    fleet key failed after the setting, and a stop in that moment, leave a part too; a hand edit can make nothing whole.
+    A stop after the fleet key is a step (c) that held, and the rule above takes it back. While git gives no answer
+    about the setting, or about the mark under a setting that is false, nothing is decided: the hub's port refuses a
+    fetch with no key until a look gets the answer (CODE_KEYED["unsure"], which is True from the hub's start until
+    then, code_allowed). A restore that did not finish comes first (config_keyed_revert): while its put-back waits,
+    nothing is taken back."""
+    if not config_keyed_revert():
+        return False
+    if config_keyed_only():
+        config_keyed_unsure(False)
+        return False
+    said = config_daemon_said(full)
+    mark = config_repo_mark(full) if said is not None else None
+    config_keyed_unsure(said is None or said == "false" and mark is None)
+    if said is None or mark is None:
+        return False
+    if said != "false":                 # "", "true" or CODE_DAEMON_BAD
+        if mark:                        # whole or a part
+            config_repo_mark_cleared(full)
+        return False
+    if not isinstance(mark, tuple) or mark[1] != fleet_id():
+        return False
+    with area("quiet"):
+        kv_set(CODE_KEYED_ONLY, min(mark[0], t0))
+    log("hub", "Step (c) holds again: git daemon serves the fleet's repository no more, and the records came from a "
+               "time before step (c)")
+    return True
+
+
+def config_keyed_unsure(unsure):
+    """Whether git gave no answer about step (c)'s state on disk at the start or at a look (config_keyed_mark): while it
+    holds, the hub's port refuses a fetch with no key (code_allowed), the log says so once for each start, and
+    config_ref says so in its notes."""
+    CODE_KEYED["unsure"] = unsure
+    if unsure:
+        config_keyed_told(CODE_UNSURE)
+
+
+def config_wait_words(kind, what):
+    """The plain words of one reader that step (c) waits for: CODE_WAIT_WORDS, but for the vault program of a joined
+    server, of which the hub counts a read with that server's key and `X-Fleet-Reader: vault`, which its service user
+    can send too: it never says that the program fetches with the key."""
+    return CODE_WAIT_WORDS["vault_read" if (kind, what) == ("vault", "read") else what]
+
+
+@contextlib.contextmanager
+def config_keyed_looked():
+    """The look's lock (CODE_KEYED_LOOK) that the caller took, given back at the end."""
+    try:
+        yield
+    finally:
+        CODE_KEYED_LOOK.release()
+
+
+def config_restore_fault(words):
+    """A refusal of a restore that may pass by itself: 503 with these words and Retry-After (CODE_RESTORE_RETRY), which
+    tells the owner's app that nothing was written and that it may send the copy again."""
+    fault = KitFault(503, words)
+    fault.retry = CODE_RESTORE_RETRY
+    return fault
+
+
+@contextlib.contextmanager
+def config_keyed_restoring(records, fleet, t0):
+    """bundle_staged's time from the close of a copy from after step (c) to the end of its staging. The caller holds
+    CODE_KEYED_LOOK (ui_restore takes it before KIT and LOCK, waiting outside both for up to CODE_RESTORE_LOOK seconds;
+    restore_by_hand takes it too), so no look of step (c) runs in that time. For every copy, keyed or not, a restore
+    that did not finish goes first (config_keyed_revert), and while its values wait to go back this one is refused
+    (503, config_restore_pending). A copy whose records hold step (c)'s mark (config_copy_keyed) closes the
+    configuration before it is committed to the ref, also on a new machine whose repository had no mark: the
+    repository's mark (its time, git daemon's setting, its fleet key with the copy's fleet id, config_keyed_close) and
+    the running hub's CODE_KEYED_ONLY; a close that git cannot write is refused before any commit, and its values go
+    back. It reads each value that it may put back first (config_keyed_before) and refuses before any write when git
+    gave no answer. Those values go into kv (CODE_RESTORING) before the close. The function that this yields notes the
+    restore's commit there (Door's MUST 1 of round 11): "pushing" with the commit's id before its push starts,
+    "rejected" when the push ended and git refused it, "landed" when commit() returned. So a hub that stops, or a push
+    whose child outlives its time, keeps step (c) on (config_restore_landed). On an exception in that time,
+    config_keyed_revert decides at once. A staging that finished keeps step (c) on, and the start that takes the copy
+    finds it in the copy's records. All of this runs git under LOCK (ui_restore holds it): about 10 git commands of up
+    to CODE_GIT_LIMIT seconds each for the reads and the close, and 4 more for a put-back."""
+    if not config_keyed_revert():
+        raise config_restore_pending()
+    since = config_copy_keyed(records, t0)
+    if since is None:
+        yield lambda commit, state: None
+        return
+    full = os.path.join(os.path.expanduser("~"), served_repository())
+    before = config_keyed_before(full, since)       # a refusal: nothing is written yet
+    with area("quiet"):
+        kv_set(CODE_RESTORING, json.dumps(before))
+
+    def note(commit, state):            # the restore's commit and its push, before and after it
+        if not commit and state != "pushing":       # a push with no id is a push all the same (Door's MUST 2)
+            return
+        row = json.loads(kv_get(CODE_RESTORING) or "null") or dict(before)
+        row.update(push=state, pushed=commit or None)
+        if state == "landed":
+            row["commit"] = commit
+        with area("quiet"):
+            kv_set(CODE_RESTORING, json.dumps(row))
+    try:
+        config_keyed_close(full, since, fleet)
+        yield note
+    except BaseException:
+        config_keyed_revert()
+        raise
+    with area("quiet"):
+        kv_set(CODE_RESTORING, None)
+
+
+def config_restore_head():
+    """From a restore's head, before a byte of its body is kept (ui_restore): what step (c) would refuse with no body,
+    with no wait before the answer: a look of step (c) that runs now (CODE_KEYED_LOOK, taken with no wait), and the
+    values of a restore that did not finish, which still wait to go back (config_keyed_revert tries them first). The
+    owner's computer's body is still read and dropped before the answer (refused_unread), so that its upload gets the
+    answer and not a lost connection, but none goes into a file and no unpack or wait comes first. The owner's app
+    sends the copy again by itself after the 503's Retry-After only from 6fe5dff30 (branch restore-retry-after) on;
+    an app before it watches the generation for 240 seconds after the 503 and shows a lost restore (CODE_RESTORE_LOOK).
+    None, or (status, body, headers)."""
+    if not CODE_KEYED_LOOK.acquire(blocking=False):
+        return 503, {"error": CODE_RESTORE_BUSY}, {"Retry-After": str(CODE_RESTORE_RETRY)}
+    try:
+        if config_keyed_revert():
+            return None
+        fault = config_restore_pending()
+    finally:
+        CODE_KEYED_LOOK.release()
+    retry = getattr(fault, "retry", None)
+    return fault.status, refusal_body(fault), {"Retry-After": str(retry)} if retry else None
+
+
+def config_restore_pending():
+    """The refusal of a restore while the values of one that did not finish wait to go back: a 503 that may pass by
+    itself (Retry-After), and after CODE_PUT_BACK_TRIES put-backs that git refused, a 422 with git's own error and the
+    way out, with no promise of a minute (Door's SHOULD 3 of round 11): the owner's app shows a 422 at once as a
+    refusal before any write (FleetRestore's RestoreRefusal.beforeAnyWrite), and nothing was written."""
+    try:
+        row = json.loads(kv_get(CODE_RESTORING) or "{}")
+    except ValueError:
+        row = {}
+    if int(row.get("tries") or 0) < CODE_PUT_BACK_TRIES:
+        return config_restore_fault(CODE_RESTORE_PENDING)
+    return KitFault(422, f"a restore that did not finish could not put its values back into "
+                         f"{row.get('full')}'s configuration {row.get('tries')} times (git: {row.get('error')}); if "
+                         f"config.lock is in that folder and no git runs, remove it, and the next look of the hub "
+                         f"puts them back; then run the restore again")
+
+
+def config_copy_keyed(records, t0):
+    """The time of step (c) in a copy's records (CODE_KEYED_ONLY), no later than now, or None when it holds none. A
+    value that is no finite number is a mark all the same (the start that takes the copy reads any value as step (c)
+    on), with the time of now."""
+    try:
+        with contextlib.closing(sqlite3.connect(f"file:{records}?mode=ro", uri=True)) as db:
+            row = db.execute("SELECT v FROM kv WHERE k=?", (CODE_KEYED_ONLY,)).fetchone()
+    except sqlite3.Error:
+        return None
+    if row is None:
+        return None
+    try:
+        since = float(row[0])
+    except (TypeError, ValueError):
+        return t0
+    return min(since, t0) if math.isfinite(since) else t0
+
+
+def config_keyed_before(full, since):
+    """Step (c)'s values before a restore's close, for config_keyed_revert: this generation of the records (db_id), the
+    running hub's CODE_KEYED_ONLY, git daemon's setting and the mark's two keys as git keeps them (put back as they
+    were), and the copy's time. Refused: with a Refusal (409) when the repository is not at its folder, or when the
+    hub's checkout pushes to another repository than `full` (Door's SHOULD 5 of round 10); with a 503 and Retry-After
+    when git gave no answer about the checkout's origin or about one value (CODE_RESTORE_UNREAD): a value that was not
+    read is never put back."""
+    if not os.path.isdir(full):
+        raise Refusal(409, f"the fleet's repository is not at {full}, so a copy from after step (c) cannot be put back "
+                           f"here")
+    origin = config_kit_origin()
+    if origin is None:
+        raise config_restore_fault(CODE_RESTORE_UNREAD)
+    if origin != os.path.realpath(full):
+        raise Refusal(409, CODE_RESTORE_OTHER)
+    daemon, since_raw, fleet_raw = (config_git_value(full, key) for key in ("daemon.uploadpack", CODE_REPO_SINCE,
+                                                                             CODE_REPO_FLEET))
+    if None in (daemon, since_raw, fleet_raw):
+        raise config_restore_fault(CODE_RESTORE_UNREAD)
+    return {"full": full, "db": kv_get("db_id"), "only": kv_get(CODE_KEYED_ONLY), "daemon": daemon,
+            "mark": [since_raw, fleet_raw], "since": since}
+
+
+def config_kit_origin():
+    """The real path of the hub checkout's origin, where commit_kit_file pushes (kit_origin_path: a file:// address as
+    its path, a relative one read from the checkout's folder); "" when it is no folder of this machine or when the
+    checkout has no origin (git's exit 2); None when git gave no answer within CODE_GIT_LIMIT seconds."""
+    code, origin, _ = git_kit("remote", "get-url", "origin", timeout=CODE_GIT_LIMIT)
+    if code == 2:
+        return ""
+    if code != 0:
+        return None
+    origin = kit_origin_path(origin)
+    return os.path.realpath(origin) if os.path.isdir(origin) else ""
+
+
+def config_keyed_close(full, since, fleet):
+    """The close of a restore (config_keyed_restoring): the mark's time, git daemon's setting with the end of every
+    process of fleet-git when the setting was on (config_daemon_off: an idle git:// session of protocol v2 that opened
+    before would list and fetch the copy's configuration with no key at its next command; Door's MUST of round 15), the
+    mark's fleet key with the copy's fleet id (CH-S12's order), then CODE_KEYED_ONLY. A git write that fails, or an end
+    of fleet-git that systemd does not confirm ("open"), refuses the restore (503, CODE_RESTORE_CLOSE) before any
+    commit, and the values go back (Door's MUST 3 of round 10)."""
+    done = config_daemon_off(full) if config_repo_mark_begun(full, since) else None
+    if done not in ("off", "set") or done == "off" and not config_git_sessions_ended() or \
+            not config_repo_mark_kept(full, since, fleet):     # "off": a setting of before, set by hand while a
+        raise config_restore_fault(CODE_RESTORE_CLOSE)        # session stayed idle: its sessions end here too
+    with area("quiet"):
+        kv_set(CODE_KEYED_ONLY, since)
+
+
+def config_restore_landed(before):
+    """Whether a restore whose staging did not finish may have put the copy's configuration on the ref (Door's MUST 1
+    of round 11): True when its commit returned, or when its push started and did not end with git's clean refusal
+    (a push that timed out, or a hub that stopped: a child of the push can still update the ref after its parent
+    ended); False when no push started, or when the push ended and git refused it."""
+    return bool(before.get("commit")) or before.get("push") in ("pushing", "landed")
+
+
+def config_keyed_revert():
+    """A restore whose close did not end with a staging (CODE_RESTORING): one that was refused or failed, or a hub that
+    stopped inside it (at its start, config_keyed_start). A row of another generation of the records (a copy of them
+    taken in the middle of a restore) goes. While the copy's configuration did not reach the ref
+    (config_restore_landed), the values from before the close go back (config_keyed_put_back); a put-back that git
+    cannot write keeps the row, with the number of tries and git's error, and each look and each start try it again,
+    with nothing else in between. When it may have reached the ref, step (c) stays on, with the copy's time, and the
+    row goes. True when no row is left."""
+    raw = kv_get(CODE_RESTORING)
+    if raw is None:
+        return True
+    try:
+        before = json.loads(raw)
+        full, _ = before["full"], (before["only"], before["daemon"], before["since"])
+        if len(before["mark"]) != 2:
+            raise ValueError("a mark of two keys")
+    except (ValueError, TypeError, KeyError):
+        before = None
+    if before is None or before.get("db") != kv_get("db_id"):
+        with area("quiet"):
+            kv_set(CODE_RESTORING, None)
+        log("hub", "the hub left the state from before a restore that did not finish, which is not of these records; "
+                   "step (c) decides by its rule")
+        return True
+    if config_restore_landed(before):
+        with area("quiet"):
+            if kv_get(CODE_KEYED_ONLY) is None:
+                kv_set(CODE_KEYED_ONLY, before["since"])
+            kv_set(CODE_RESTORING, None)
+        log("hub", "a restore did not finish after its push started, so step (c) stays on: the copy's configuration "
+                   "may be on the configuration ref")
+        return True
+    failed, error = config_keyed_put_back(before)
+    if failed:
+        tries = int(before.get("tries") or 0) + 1
+        with area("quiet"):
+            kv_set(CODE_RESTORING, json.dumps(dict(before, tries=tries, error=error[-300:])))
+        config_keyed_told(f"a restore did not finish, and git could not put back {' and '.join(failed)} "
+                          f"({error[-300:]}); the next look tries again" + ("" if tries < CODE_PUT_BACK_TRIES else
+                                                                            f": if config.lock is in {full} and no "
+                                                                            f"git runs, remove it"))
+        return False
+    with area("quiet"):
+        kv_set(CODE_RESTORING, None)
+    log("hub", "a restore did not finish, so the hub put step (c)'s state back as it was before it")
+    return True
+
+
+def config_keyed_put_back(before):
+    """The values of step (c) from before a restore's close, all of them and as git kept them, since a close can stop
+    anywhere: the running hub's CODE_KEYED_ONLY first, then the mark's fleet key (so that what may stay is a part,
+    which no rule reads), git daemon's setting, and the mark's time. What git could not write, in words; [] when all
+    went back, and git's last error."""
+    full = before["full"]
+    with area("quiet"):
+        kv_set(CODE_KEYED_ONLY, before["only"])
+    since_raw, fleet_raw = before["mark"]
+    errors = []
+
+    def put(key, value):                # "" is no such key; --replace-all also for a key of more than one value
+        args = ("--unset-all", key) if value == "" else ("--replace-all", key, value)
+        code, _, err = code_git("--git-dir", full, "config", *args, timeout=CODE_GIT_LIMIT)
+        if code not in ((0, 5) if value == "" else (0,)):
+            errors.append(err or f"exit {code}")
+            return False
+        return True
+    failed = []
+    if not put(CODE_REPO_FLEET, fleet_raw):
+        failed.append("the repository's mark")
+    if not put("daemon.uploadpack", before["daemon"]):
+        failed.append("git daemon's setting")
+    if "the repository's mark" not in failed and not put(CODE_REPO_SINCE, since_raw):
+        failed.append("the repository's mark")
+    return failed, (errors[-1] if errors else "")
+
+
+def config_keyed_start(t0):
+    """At the hub's start, before it serves (main): the mark of step (c) back for records from before it, and git
+    daemon off again once step (c) holds, so that no request meets the records of a restore before the first look."""
+    full = os.path.join(os.path.expanduser("~"), served_repository())
+    if not config_keyed_mark(t0, full) and config_keyed_only():
+        done = config_daemon_off(full)
+        if done in ("set", "open"):
+            log("hub", "git daemon was set to serve the fleet's repository again, and the hub set it off again")
+        if done == "off":
+            config_keyed_sessions_after()
+
+
+def config_keyed_timer():
+    """The looks of step (c), each CFG["tick"] seconds on a thread of their own (main), so that a tick() that fails or
+    hangs holds none of them, unless it hangs while it holds LOCK, which stops every request and these looks too. The
+    hold after a start (config_keyed_held) begins here, when the hub serves."""
+    CODE_KEYED["started"] = time.monotonic()
+    while True:
+        time.sleep(CFG.get("tick", 5))
+        try:
+            config_keyed_check(now())
+        except Exception:
+            print_fault()
+
+
+def config_keyed_check(t0):
+    """One look of step (c), at most one at a time (CODE_KEYED_LOOK, taken with no wait: a second caller does nothing),
+    config_keyed_look."""
+    if not CODE_KEYED_LOOK.acquire(blocking=False):
+        return
+    try:
+        config_keyed_look(t0)
+    finally:
+        CODE_KEYED_LOOK.release()
+
+
+def config_keyed_look(t0):
+    """Step (c) of the design, from its own thread (config_keyed_timer) at most each CODE_KEYED_EVERY seconds, outside
+    LOCK and outside the timers' other work (a tick() that fails or hangs holds no look). While it waits, the log names
+    what it waits for once in CODE_KEYED_TELL. No look decides in the first MACHINE_STALE seconds after the looks began
+    (config_keyed_held): each machine reads its status again first. The windows are of the hub's run time (config_clock,
+    run_age). Once config_keyed_waits gives nothing, the hub writes the mark's time into the repository, then git
+    daemon stops serving it, then the mark's fleet key (CH-S12); then the hub keeps the time (CODE_KEYED_ONLY) and
+    writes it into its log, once. It stays so: each look sets git daemon off again, so a
+    copy of the repository that comes back while the hub runs cannot serve `config` over git://, records from before
+    step (c) that come back with a restore get its mark again at once, and while the hub's vault program cannot fetch,
+    the log says it once a day."""
+    if CODE_KEYED["at"] is not None and 0 <= t0 - CODE_KEYED["at"] < CODE_KEYED_EVERY:
+        return
+    CODE_KEYED["at"] = t0
+    full = os.path.join(os.path.expanduser("~"), served_repository())
+    if not config_keyed_revert():       # a restore that did not finish: nothing else until its values went back,
+        if config_keyed_only() and config_daemon_off(full, told=False) == "off":   # but route 1's guard, which only
+            config_keyed_sessions_after()                   # closes (Door's SHOULD 2 of round 11 and (a) of round 16)
+        return
+    if config_keyed_mark(t0, full):
+        return
+    if config_keyed_only():
+        done = config_daemon_off(full, told=False)
+        if done in ("set", "open"):
+            log("hub", "git daemon was set to serve the fleet's repository again, and the hub set it off again")
+        if done == "off":
+            config_keyed_sessions_after()
+        if done in ("off", "set", "open"):
+            config_repo_mark_kept(full, float(kv_get(CODE_KEYED_ONLY)))
+        told = kv_get(CODE_DAEMON_TOLD)
+        if done is None and (told is None or not 0 <= t0 - float(told) < CODE_KEYED_TELL):
+            with area("quiet"):
+                kv_set(CODE_DAEMON_TOLD, t0)
+            log("hub", f"git gave no answer about the setting of git daemon (a fault of git, or none within "
+                       f"{CODE_GIT_LIMIT} s), or could not write it, so git daemon "
+                       f"may still serve the fleet's repository over git://: the next look tries again")
+        vault = config_hub_vault()          # a repair by hub.sh writes its git:// address there again
+        told = kv_get(CODE_VAULT_TOLD)
+        if vault and (told is None or not 0 <= t0 - float(told) < CODE_KEYED_TELL):
+            with area("quiet"):
+                kv_set(CODE_VAULT_TOLD, t0)
+            log("hub", f"The vault program of the hub's machine ({CODE_VAULT_PROGRAM}) {CODE_WAIT_WORDS[vault]}, so "
+                       f"an update of the hub's central vault cannot fetch its vault.py: {CODE_VAULT_FIX}")
+        return
+    gaps = config_clock(t0)
+    if config_keyed_held():
+        return                          # each machine reads its status again after a start first
+    waits = config_keyed_waits(t0, gaps)
+    if waits:
+        told = kv_get(CODE_KEYED_TOLD)
+        if told is None or not 0 <= t0 - float(told) < CODE_KEYED_TELL:
+            with area("quiet"):
+                kv_set(CODE_KEYED_TOLD, t0)
+            log("hub", "Only the fleet's own machines will read its configuration once each of these does so with "
+                       "its key: " + "; ".join(f"{kind} {name} {config_wait_words(kind, what)}"
+                                               for kind, name, what in waits))
+        return
+    if not config_repo_there(full):             # the git service may serve a folder of another name
+        return
+    marked = "git could not write the mark of step (c) into the fleet's repository; the next look tries again"
+    if not config_repo_mark_begun(full, t0):    # the mark's time first: alone it does nothing
+        config_keyed_told(marked)
+        return
+    done = config_daemon_off(full)              # "set": it ended fleet-git's sessions of before too
+    if done not in ("off", "set"):              # git failed, systemd did not end them, or another folder
+        return
+    if done == "off" and not config_git_sessions_ended():      # a setting of before: its sessions end here
+        return
+    if not config_repo_mark_kept(full, t0):     # its fleet key last (CH-S12): a whole mark, for a restore
+        config_keyed_told(marked)
+        return
+    with area("quiet"):
+        kv_set(CODE_KEYED_ONLY, t0)
+    log("hub", "Every machine of the fleet reads the configuration with its key, so from now on only they read it: "
+               "the hub's port refuses a fetch with no key, and the git service on port 9418 serves the repository no "
+               "more.")
+
+
+CODE_SESSIONS_DUE = "config_git_sessions_due"     # kv: the time of an end of fleet-git's processes that failed
+#                                                   after step (c) (config_keyed_sessions_after), until one works
+CODE_GIT_KILL = ["systemctl", "--user", "kill", "--kill-whom=all", "--signal=SIGTERM", "fleet-git.service"]
+CODE_GIT_KILL_LIMIT = 20        # seconds of that call, and of CODE_GIT_STATE's
+CODE_GIT_STATE = ["systemctl", "--user", "show", "--property=LoadState", "--value", "fleet-git.service"]
+CODE_GIT_SYSTEMD = sys.platform.startswith("linux")     # fleet-git is a systemd user unit on a Linux hub alone
+CODE_PIDFD = hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")    # pidfds here (a test puts False)
+
+
+def config_git_unit_path():
+    """The path of fleet-git's unit, as `fleet.py service git` writes it on a Linux hub."""
+    return os.path.join(os.path.expanduser("~"), ".config", "systemd", "user", "fleet-git.service")
+
+
+def config_git_sessions_ended():
+    """At the begin of step (c), after git daemon's setting of the fleet's repository is false and before the mark's
+    fleet key (Door's MUST 1 of route 2, round 4, for both routes): every process of fleet-git ends, the git daemon that
+    listens and each upload-pack of a connection of before. git daemon's setting reaches a new connection only: with
+    KillMode=process a restart ends the daemon alone, and an upload-pack of before speaks protocol v2, which reads the
+    refs at each command, so a connection that stayed open could still list and fetch `config` after step (c).
+    `systemctl --user kill --kill-whom=all` (CODE_GIT_KILL) sends SIGTERM to the whole unit, and systemd starts its
+    daemon again by its Restart=always, which serves the fleet's repository no more. A hub with no fleet-git unit (a
+    Mac, a hub whose own server runs no git service) runs no git daemon of the fleet: nothing to end. True when nothing
+    of before runs; False, with one line of the log, when systemd did not say that it was done: step (c) waits, and the
+    next look tries again."""
+    if not CODE_GIT_SYSTEMD or not config_git_unit_loaded():
+        return True
+    try:
+        r = subprocess.run(CODE_GIT_KILL, capture_output=True, text=True, timeout=CODE_GIT_KILL_LIMIT,
+                           stdin=subprocess.DEVNULL, env=config_git_bus_env())
+    except (OSError, subprocess.SubprocessError) as e:
+        why, ended = type(e).__name__, False
+    else:
+        why, ended = (r.stderr.strip() or f"exit {r.returncode}")[-200:], r.returncode == 0
+    if ended or config_git_cgroup_ended():      # systemd's word, or none of fleet-git's processes left
+        if kv_get(CODE_SESSIONS_DUE) is not None:
+            with area("quiet"):
+                kv_set(CODE_SESSIONS_DUE, None)
+        return True
+    with area("quiet"):
+        kv_set(CODE_SESSIONS_DUE, now())
+    config_keyed_told(f"the hub could not end the git:// connections of before step (c) (systemctl: {why}), so step (c) "
+                      f"waits; the next look tries again")
+    return False
+
+
+def config_git_unit_loaded():
+    """Whether fleet-git is a unit of systemd here: its file is in the user's folder of units, or systemd still has it
+    loaded although its file went (CODE_GIT_STATE: LoadState "loaded", Door's NIT of round 15). A home with no such
+    folder has no unit of fleet-git: `fleet.py service git` writes it there alone."""
+    path = config_git_unit_path()
+    if os.path.isfile(path):
+        return True
+    if not os.path.isdir(os.path.dirname(path)):
+        return False
+    try:
+        r = subprocess.run(CODE_GIT_STATE, capture_output=True, text=True, timeout=CODE_GIT_KILL_LIMIT,
+                           stdin=subprocess.DEVNULL, env=config_git_bus_env())
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return r.returncode == 0 and r.stdout.strip() == "loaded"
+
+
+def config_git_bus_env():
+    """The environment of the hub's systemctl calls of fleet-git: the hub's own, with XDG_RUNTIME_DIR=/run/user/<uid>
+    of its own user, so that a hub that a person started by hand (`sudo -iu fleet`, `hub.py --restore`) reaches the
+    user's own systemd too, as the repair line of the hub's unit does (Door's SHOULD (b) of round 16)."""
+    env = dict(os.environ)
+    env["XDG_RUNTIME_DIR"] = f"/run/user/{os.getuid()}"   # whatever it was: another user's folder reaches no bus
+    return env                                            # of this one's (Door's NIT of round 17)
+
+
+def config_git_cgroup_pids():
+    """The processes of this user whose cgroup names fleet-git.service (KIT_PROC/<pid>/cgroup); None where the system
+    has no KIT_PROC (macOS has no fleet-git), and None too when a read fails for another cause than a process that
+    ended (ENOENT, ESRCH): under fd pressure (EMFILE, ENFILE) the reads fail while fleet-git's processes run, and a
+    list made of the reads that worked would read as "none runs" (Door's MUST of round 17)."""
+    if not os.path.isdir(KIT_PROC):
+        return None
+    found, mine = [], os.getuid()
+    try:
+        names = os.listdir(KIT_PROC)
+    except OSError:
+        return None
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            if os.stat(os.path.join(KIT_PROC, name)).st_uid == mine and config_git_in_cgroup(int(name)):
+                found.append(int(name))
+        except OSError as e:
+            if e.errno not in (errno.ENOENT, errno.ESRCH):
+                return None
+    return found
+
+
+def config_git_in_cgroup(pid):
+    """Whether the process `pid`'s cgroup (KIT_PROC/<pid>/cgroup) names fleet-git.service. It raises the OSError of a
+    read that fails."""
+    with open(os.path.join(KIT_PROC, str(pid), "cgroup"), encoding="utf-8", errors="replace") as f:
+        return any(line.rstrip("\n").endswith("/fleet-git.service") for line in f)
+
+
+def config_git_term(pid):
+    """SIGTERM to `pid` of fleet-git's cgroup. Where the system has pidfds (CODE_PIDFD: os.pidfd_open, Linux 5.3 on),
+    the safety is the order (Door's SHOULD of round 18): the hub opens a pidfd first, then reads by the pid that the
+    process is still of this user and still in fleet-git's cgroup, then signals through the pidfd. A pidfd keeps no pid
+    number from being taken again, but it names one process: if the process that the scan saw ended and its number is
+    another's now, the reads by pid are of the process that the pidfd names, so a stranger gets no signal; and the
+    process that the pidfd names gets the signal or none. The pidfd stays open for the check of the end
+    (config_git_cgroup_ended), which reads it. Gives the pidfd; "ended" when that process ended or is not fleet-git's
+    any more; None with no pidfds, after os.kill. It raises the OSError of a step that failed otherwise (EMFILE): not
+    confirmed."""
+    if not CODE_PIDFD:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.kill(pid, signal.SIGTERM)
+        return None
+    try:
+        fd = os.pidfd_open(pid)
+    except ProcessLookupError:
+        return "ended"
+    try:
+        if os.stat(os.path.join(KIT_PROC, str(pid))).st_uid != os.getuid() or not config_git_in_cgroup(pid):
+            os.close(fd)                # a hub that runs as root: another user's process took the number
+            return "ended"
+        signal.pidfd_send_signal(fd, signal.SIGTERM)
+    except ProcessLookupError:
+        pass                            # it ended between the steps: its pidfd says so
+    except OSError as e:
+        if e.errno not in (errno.ENOENT, errno.ESRCH):
+            os.close(fd)
+            raise
+    return fd
+
+
+def config_git_pid_ended(pid, held):
+    """Whether the process that the fallback signalled ended: by its pidfd (`held`), which is readable once the process
+    exited, a zombie too; with none, by the state of KIT_PROC/<pid>/stat (no such entry, a zombie or a dead one). True,
+    False, or None when the check failed (a read error other than ENOENT and ESRCH): not confirmed. Never by ps, whose
+    exit 1 is both "no such process" and its own fault (Door's MUST of round 18)."""
+    if held == "ended":
+        return True
+    if held is not None:
+        poller = select.poll()
+        poller.register(held, select.POLLIN)
+        return bool(poller.poll(0))
+    try:
+        with open(os.path.join(KIT_PROC, str(pid), "stat"), encoding="ascii", errors="replace") as f:
+            state = f.read().rsplit(")", 1)[1].split()[0]
+    except OSError as e:
+        return True if e.errno in (errno.ENOENT, errno.ESRCH) else None
+    except IndexError:
+        return None
+    return state in ("Z", "X", "x")
+
+
+def config_git_cgroup_ended():
+    """When systemctl could not end fleet-git's processes (Door's SHOULD (c) of round 16): SIGTERM to each process of
+    this user in fleet-git's cgroup (config_git_cgroup_pids, config_git_term), and a wait of at most 5 seconds. True
+    only when each of those processes ended (config_git_pid_ended: by its pidfd, kept open from the signal to the
+    end of the check, or by /proc), whatever the cgroups hold since (a daemon that systemd started again by
+    Restart=always is a new process, and no session of before); False with no /proc, when a read of the scan fails
+    (config_git_cgroup_pids), or when a check fails."""
+    held = {}
+    try:
+        pids = config_git_cgroup_pids()
+        if pids is None:
+            return False
+        for pid in pids:
+            held[pid] = config_git_term(pid)
+        deadline = time.monotonic() + 5
+        while True:
+            ended = [config_git_pid_ended(pid, held[pid]) for pid in pids]
+            if None in ended:
+                return False
+            if all(ended):
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.1)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False                    # a step that failed under the same pressure: not confirmed
+    finally:
+        for fd in held.values():
+            if isinstance(fd, int):
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+
+
+def config_keyed_sessions_after():
+    """After step (c), at a start or a look whose git daemon's setting is off: an end of fleet-git's processes that
+    systemd did not confirm (CODE_SESSIONS_DUE, kept by config_git_sessions_ended, as after a setting that was on again
+    and that config_daemon_off set off: "open") is tried again, until one works."""
+    if kv_get(CODE_SESSIONS_DUE) is not None:
+        config_git_sessions_ended()
+
+
 def free_reboot_time(team):
     """The restart time of a Linux server that joins now: the first time of the setting servers.reboot_times that no
     server of team.json has. None when the setting is empty or every time is taken: the join then takes security
@@ -83173,6 +84979,10 @@ def join_server(src, body):
         raise Refusal(410, "A newer join code replaced this code. Copy the newest line from Founderizer.")
     if row["expires"] <= t0:
         raise Refusal(410, "This join code expired. Make a new code in Founderizer: Settings, Servers, Add server.")
+    if row["address"] not in (None, src):      # its first read over /code/ bound it to that address (code_join)
+        log("hub", f"REFUSED a join from {src}: its code was read from another address")
+        raise Refusal(403, "This join code is not valid here: it was read from another machine. Make a new code in "
+                           "Founderizer: Settings, Servers, Add server.")
     name = body.get("name")
     team, _, _ = team_view(kit_revision(fresh=True))
     known = next((m for m, ip in team["addresses"].items() if ip == src), None)
@@ -91726,7 +93536,8 @@ here: the day somebody reads it is the day nothing else is left.
    this fleet's own id, so it is the same fleet as before.
 5. Each agent machine joins again as it did the first time, and each vault store is made again.
 {reconnect}
-Without the app, on the new hub machine: `python3 hub.py --restore <this file>`, then restart the hub service.
+Without the app, on the new hub machine: stop the hub service (`systemctl --user stop fleet-hub`), run
+`python3 hub.py --restore <this file>`, then start it (`systemctl --user start fleet-hub`).
 
 ## Read the open tasks before you let them run
 
@@ -92425,28 +94236,32 @@ def bundle_staged(bundle, db_path, commit, replace):
     # yesterday's copy onto the machine it was taken from, whose configuration has not moved since.
     changed = {path: body for path, body in files.items() if here.get(path) != body}
     written = sorted(changed)
-    if changed or gone:
-        first = "team.json" if "team.json" in changed else written[0]
-        commit(first, changed.pop(first), "Owner restored this fleet from a copy", dict(changed, **gone))
-    # The records were unpacked to one side (read_bundle, which syncs them to the disk) and are moved into place, so
-    # `<database>.restore` exists only when the whole copy is on the disk: the next start replaces the records with
-    # whatever is under that name, and a hub that died halfway through this write must not leave it half a database
-    # to take.
-    staged, part = db_path + RESTORE_SUFFIX, bundle["records"]
-    with open(db_path + RESTORE_SUFFIX + ".json", "w", encoding="utf-8") as f:
-        json.dump({"fleet_id": bundle["manifest"]["fleet_id"], "made_at": bundle["manifest"].get("made_at"),
-                   "keep_replaced": bool(replace), "asked_at": now()}, f)
-        f.flush()
-        os.fsync(f.fileno())
-    # This machine's own records, whole before the copy has its name, and in one step over the file of an earlier
-    # copy that still waits: the start that takes the copy reads them.
-    fd = os.open(db_path + OWN_SUFFIX + ".part", os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(own, f)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(db_path + OWN_SUFFIX + ".part", db_path + OWN_SUFFIX)
-    os.replace(part, staged)
+    # A copy from after step (c) closes the configuration before it reaches the ref, and opens it again when the
+    # staging does not finish and the copy's configuration did not reach the ref (config_keyed_restoring)
+    with config_keyed_restoring(bundle["records"], bundle["manifest"]["fleet_id"], now()) as note:
+        if changed or gone:
+            first = "team.json" if "team.json" in changed else written[0]
+            note(commit(first, changed.pop(first), "Owner restored this fleet from a copy", dict(changed, **gone),
+                        pushing=note), "landed")
+        # The records were unpacked to one side (read_bundle, which syncs them to the disk) and are moved into place, so
+        # `<database>.restore` exists only when the whole copy is on the disk: the next start replaces the records with
+        # whatever is under that name, and a hub that died halfway through this write must not leave it half a database
+        # to take.
+        staged, part = db_path + RESTORE_SUFFIX, bundle["records"]
+        with open(db_path + RESTORE_SUFFIX + ".json", "w", encoding="utf-8") as f:
+            json.dump({"fleet_id": bundle["manifest"]["fleet_id"], "made_at": bundle["manifest"].get("made_at"),
+                       "keep_replaced": bool(replace), "asked_at": now()}, f)
+            f.flush()
+            os.fsync(f.fileno())
+        # This machine's own records, whole before the copy has its name, and in one step over the file of an earlier
+        # copy that still waits: the start that takes the copy reads them.
+        fd = os.open(db_path + OWN_SUFFIX + ".part", os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(own, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(db_path + OWN_SUFFIX + ".part", db_path + OWN_SUFFIX)
+        os.replace(part, staged)
     return {"fleet_id": bundle["manifest"]["fleet_id"], "made_at": bundle["manifest"].get("made_at"),
             "records_bytes": bundle["records_bytes"], "files": sorted(files), "changed": written,
             "removed": sorted(gone), "keep_replaced": bool(replace)}
@@ -92521,8 +94336,8 @@ def take_restore(db_path):
 
 def restore_by_hand(path, db_path):
     """`python3 hub.py --restore <copy>` on the hub machine: the same staging the owner's app asks for, for a
-    person who has a shell and an app that cannot reach this hub. The hub service is not running or is restarted
-    afterwards; this process stages the copy and stops.
+    person who has a shell and an app that cannot reach this hub: stop the hub service, run this, then start it. It
+    refuses while the service holds the records (their lock file); this process stages the copy and stops.
 
     It opens the database only to read what the staging needs, and it keeps whatever is already there, because a
     person at a console is not the ordinary path and is not the place to decide that records may go."""
@@ -92534,17 +94349,28 @@ def restore_by_hand(path, db_path):
     except OSError as e:
         print(f"That copy could not be read: {e}", flush=True)
         return 1
-    DB = sqlite3.connect(db_path, check_same_thread=False)
-    DB.row_factory = sqlite3.Row
-    build_schema()
+    held = os.open(db_path + ".lock", os.O_RDWR | os.O_CREAT, 0o600)     # hub_lock's file: never beside the service
     try:
-        staged = stage_restore(path, db_path, commit_kit_file, replace=fleet_has_records())
-    except Refusal as e:
-        print(f"That copy was not put back: {e}", flush=True)
-        return 1
+        try:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(f"The hub service runs on {db_path}, so the copy was not put back: stop it first (systemctl --user "
+                  f"stop fleet-hub), then run this again.", flush=True)
+            return 1
+        DB = sqlite3.connect(db_path, check_same_thread=False)
+        DB.row_factory = sqlite3.Row
+        build_schema()
+        try:
+            with CODE_KEYED_LOOK:
+                staged = stage_restore(path, db_path, commit_kit_file, replace=fleet_has_records())
+        except Refusal as e:
+            print(f"That copy was not put back: {e}", flush=True)
+            return 1
+    finally:
+        os.close(held)
     print(f"Fleet {staged['fleet_id']} is staged: {staged['records_bytes']} bytes of records beside "
           f"{db_path}, and {len(staged['files'])} configuration file(s) on the configuration ref.")
-    print("Start the hub to take it: systemctl --user restart fleet-hub", flush=True)
+    print("Start the hub to take it: systemctl --user start fleet-hub", flush=True)
     return 0
 
 
@@ -95855,8 +97681,10 @@ def restart_in_place():
     when the server stops for it: main() then runs the new code (after_serving). False where it cannot be so, and the
     caller restarts the service as before: no server serves in this process (a test's hub, or a start that has not
     come so far), this Python does not say how it was started (sys.orig_argv, since Python 3.10), or the code on the
-    disk does not take the socket (code_keeps_port)."""
-    if SERVING["server"] is None or not getattr(sys, "orig_argv", None) or not code_keeps_port():
+    disk does not take the socket (code_keeps_port), or a copy is on its way back (RESTORE_LOCK): its push may still
+    run, so the service's restart takes its place (Door's MUST 1 of round 11)."""
+    if SERVING["server"] is None or not getattr(sys, "orig_argv", None) or not code_keeps_port() or \
+            RESTORE_LOCK.locked():      # a copy on its way back: the service's restart, never an exec beside it
         return False
     return stop_serving()
 
@@ -96030,7 +97858,7 @@ def after_serving(server):
     if SERVING["exit"]:
         server.socket.close()           # a stop that came during the wait for LOCK
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
-    if SERVING["exec"] and not SERVING["exit"]:
+    if SERVING["exec"] and not SERVING["exit"] and not RESTORE_LOCK.locked():   # never an exec beside a restore
         try:
             exec_again(server)
         except OSError as e:
@@ -101685,7 +103513,7 @@ class Handler(BaseHTTPRequestHandler):
         if data is None:
             return self.send(404, "This hub has no join script.\n", "text/plain; charset=utf-8")
         text = data.decode().replace("__FLEET_HUB__", f"http://{ip}:{port}").replace(
-            "__FLEET_REPO__", repo_address(ip)).replace(
+            "__FLEET_REPO__", join_repo(ip, port)).replace(
             "__FLEET_ID__", kv_get("fleet_id") or "").replace("__FLEET_CHANNEL__", release_channel().rstrip("/"))
         text = text.replace("__FLEET_TRACK__", "early" if setting("releases.early") else "approved")
         return self.send(200, text, "text/plain; charset=utf-8", {"Cache-Control": "no-store"})
@@ -101693,7 +103521,7 @@ class Handler(BaseHTTPRequestHandler):
     def code(self, parts, query):
         """GET /code/<repo>/info/refs?service=git-upload-pack and POST /code/<repo>/git-upload-pack (owner feature
         code_over_hub_port, CODE_SERVICE): the one repository that the git service serves, read only. A push is 403,
-        and any other repository or path 404."""
+        and any other repository or path 404. Who may read the configuration ref: code_allowed."""
         plain = "text/plain; charset=utf-8"
         # git sends neither: a page's script that a browser on a machine of the fleet runs does (a review of 16
         # November 2026), and it never could speak git://
@@ -101705,10 +103533,89 @@ class Handler(BaseHTTPRequestHandler):
         if rest == ["git-receive-pack"] or (rest == ["info", "refs"] and service == "git-receive-pack"):
             return self.send(403, "This repository is read only.\n", plain)
         if self.command == "GET" and rest == ["info", "refs"] and service == CODE_SERVICE:
-            return self.code_run(f"/{parts[1]}/info/refs", f"service={CODE_SERVICE}", None)
-        if self.command == "POST" and rest == [CODE_SERVICE]:
-            return self.code_run(f"/{parts[1]}/{CODE_SERVICE}", "", self.body())
-        return self.send(404, "This path serves git's smart protocol, to fetch, and nothing else.\n", plain)
+            run = (f"/{parts[1]}/info/refs", f"service={CODE_SERVICE}", None)
+        elif self.command == "POST" and rest == [CODE_SERVICE]:
+            run = (f"/{parts[1]}/{CODE_SERVICE}", "", self.body())
+        else:
+            return self.send(404, "This path serves git's smart protocol, to fetch, and nothing else.\n", plain)
+        return self.code_run(*run) if self.code_allowed(run[2] is None) else None
+
+    def code_allowed(self, advert):
+        """Whether this fetch reads the repository (the design of 28 November 2026; CODE_CALLER), else False after a
+        refusal. A fetch with a key that matches its X-Fleet-Caller reads both refs, and its GET info/refs (`advert`,
+        one for each fetch) is kept by its reader. A fetch with neither header reads both refs until step (c) holds;
+        then only a machine of team.json from its own address that reads its status with its own key now and whose
+        helper is older than the release that keys its fetches (code_stranded), in the log by count, and every other
+        one is refused. Anything else is refused (code_caller)."""
+        caller, t0 = self.code_caller(), now()
+        if caller is False:
+            return False
+        if caller:
+            if advert and caller[0] != "join":
+                config_read_kept(caller, t0)
+            return True
+        if not config_keyed_only() and not CODE_KEYED["unsure"]:     # no answer of git yet after a start: closed
+            return True
+        machine = code_stranded(self.client_address[0], t0)
+        if machine is None:
+            return self.code_refused("key_required")
+        if advert:
+            counted_line(CODE_STRANDED, machine, lambda count: (
+                f"{machine} fetched the configuration with no key from its own address {count} "
+                f"{'time' if count == 1 else 'times'} since this hub started: its helper is older than the release "
+                f"that keys its fetches. Its next release comes from here; if it fetches over git:// only, run its "
+                f"join line again, or repair it from the app"))
+        return True
+
+    def code_caller(self):
+        """Who this fetch says it is, with its key: None with neither Authorization nor X-Fleet-Caller (a fetch with no
+        key), (kind, name, key_made) when the key is that reader's (code_key_caller; a join code's is ("join", "",
+        None)), and False after a refusal. Only a value that is no join code counts, as POST /join counts them
+        (code_tries), and only up to its limit: past it the hub reads no code from that address, a right one neither."""
+        token, said, src, t0 = self.bearer(), self.headers.get(CODE_CALLER), self.client_address[0], now()
+        reader = self.headers.get(CODE_READER)
+        if token is None and said is None and reader is None:
+            return None
+        if said is None:
+            return self.code_refused("caller_missing")
+        said = said.strip()
+        if not token:                   # no Authorization, or one that is not a bearer token
+            return self.code_refused("key_missing")
+        agent = CODE_AGENT.fullmatch(said)
+        if not agent and said not in CODE_KINDS:
+            return self.code_refused("caller_unknown")
+        if reader is not None and (reader.strip() != "vault" or said != "server"):
+            return self.code_refused("reader_unknown")
+        if said == "join":
+            if src in (address_of("owner"), hub_address()[0]):
+                return self.code_refused("join_here")
+            if code_tries(src, t0) >= JOIN_TRIES:
+                return self.code_refused("tries")
+            read = code_join(src, token, t0)
+            if read == "read":
+                return ("join", "", None)
+            if read == "none":          # only a value that is no code counts, as in join_server
+                with area("quiet"):
+                    ins("INSERT INTO join_failures(address,ts) VALUES(?,?)", (src, t0))
+            return self.code_refused("join")
+        caller = code_key_caller(src, token, said, reader and reader.strip())
+        if caller:
+            return caller
+        return self.code_refused("agent", agent.group(1)) if agent else self.code_refused(said)
+
+    def code_refused(self, why, name=None):
+        """A fetch refused for its key or its headers, or for want of a key after step (c): 403, or 429 past the
+        count of wrong join codes, with the words of CODE_WORDS as text, which git prints as "remote: ..." lines. The
+        log gets a row for the first such refusal of an address, then for each tenth up to the hundredth, then for
+        each hundredth, with the count (as refuse_counted): never a key, and never the name that the request gave.
+        False."""
+        src = self.client_address[0]
+        counted_line(CODE_REFUSALS, (why, src), lambda count: (
+            f"REFUSED {count} {'fetch' if count == 1 else 'fetches'} of the configuration from {src} since this hub "
+            f"started: {why}"))
+        self.send(429 if why == "tries" else 403, CODE_WORDS[why].format(name=name) + "\n",
+                  "text/plain; charset=utf-8", {"Retry-After": str(JOIN_WINDOW)} if why == "tries" else None)
+        return False
 
     def code_run(self, path_info, query, body):
         """`git http-backend` for one request (CGI), and its answer streamed: git's head as this answer's status and
@@ -102214,6 +104121,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(409, refusal_words.answer("hub_changed"))
         with LOCK:
             result = dict(health_view(), db=generation, changes=change_counts())
+        result["config_ref"] = config_keyed_reading(now())      # step (c), outside LOCK: it may read a file and git
         return self.json(200, scrub(result), {"Cache-Control": "no-store"})
 
     def ui_diagnostics(self, query):
@@ -102369,6 +104277,9 @@ class Handler(BaseHTTPRequestHandler):
             restore_room(records_folder(), n)
         except Refusal as e:
             return self.refused_unread(e.status, refusal_body(e))
+        early = config_restore_head()       # what step (c) refuses needs no body: no byte of it kept, no wait
+        if early is not None:
+            return self.refused_unread(*early)
         replace = query.get("replace") == "yes"
         with RESTORE_LOCK, copy_going("a copy comes back from the owner's computer"):
             folder = copy_folder()
@@ -102397,7 +104308,14 @@ class Handler(BaseHTTPRequestHandler):
                 # nothing. No path holds LOCK and then waits for KIT, so this waits for nobody in turn.
                 part = CFG["db_path"] + RESTORE_SUFFIX + ".part"
                 try:
-                    with KIT:
+                    # The look of step (c) goes first, waited for outside KIT and LOCK (the validator's CH-S14), for up
+                    # to CODE_RESTORE_LOOK seconds: a look holds CODE_KEYED_LOOK and may wait for LOCK, and no holder of
+                    # it waits for KIT or for anything that this restore holds (route 2's builds run outside it), so no
+                    # look runs during the staging.
+                    if not CODE_KEYED_LOOK.acquire(timeout=CODE_RESTORE_LOOK):
+                        return self.json(503, {"error": CODE_RESTORE_BUSY},
+                                         {"Retry-After": str(CODE_RESTORE_RETRY)})
+                    with config_keyed_looked(), KIT:
                         with LOCK:
                             FLIGHT["thread"], FLIGHT["restore"] = threading.get_ident(), True
                         try:
@@ -102415,7 +104333,9 @@ class Handler(BaseHTTPRequestHandler):
                                 try:
                                     staged = bundle_staged(bundle, CFG["db_path"], commit_kit_file, replace)
                                 except Refusal as e:
-                                    return self.json(e.status, refusal_body(e))
+                                    retry = getattr(e, "retry", None)
+                                    return self.json(e.status, refusal_body(e),
+                                                     {"Retry-After": str(retry)} if retry else None)
                                 result = dict(staged, ok=True, restarting=bool(CFG.get("hub_restart", HUB_RESTART)))
                                 session = (self.headers.get("X-Fleet-Session") or "").strip() or None
                                 if session is not None and not OWNER_SESSION.fullmatch(session):
@@ -102463,7 +104383,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.connection.settimeout(kept)
         return digest.hexdigest()
 
-    def refused_unread(self, status, body):
+    def refused_unread(self, status, body, headers=None):
         """The answer to the owner's computer for a request whose body this hub has not read yet (ui_restore): first the
         whole stated body is read and dropped (body_dropped), then the answer goes. A server that answers and ends the
         connection while an upload still sends gives that upload a lost connection in URLSession in place of the
@@ -102475,7 +104395,7 @@ class Handler(BaseHTTPRequestHandler):
         with copy_going("a copy comes back from the owner's computer"):     # its body: a restart waits for it
             dropped = self.body_dropped(int(self.headers.get("Content-Length") or 0))
         if dropped:
-            self.json(status, body)
+            self.json(status, body, headers)
 
     def body_dropped(self, n):
         """The `n` bytes of this request's body read in pieces of COPY_PIECE and dropped: True when all came, False when
@@ -110411,6 +112331,7 @@ def main():
         print("WARNING: " + unit_says, flush=True)
     hub_lock(db_path)           # before anything that takes the records as this process's own
     copy_leftovers_gone(db_path)        # a copy's passing folder that a killed hub left: no copy stays on the host
+    replaced_push = kit_push_row_of(db_path)    # a push of the records that a restore may replace now
     restored, restore_says = take_restore(db_path)      # the one moment a hub's records can be replaced
     DB = sqlite3.connect(db_path, check_same_thread=False)
     DB.row_factory = sqlite3.Row
@@ -110464,6 +112385,8 @@ def main():
     chat_tokens_before_confirmed()      # UI-API.md 1.395: the tokens of before count as confirmed, once
     settle_stopped_calls(restored)
     settle_pings()
+    kit_leftovers_ended(replaced_push if restored else None, bool(restored))    # a stop's push and clones, before
+    #                                                                             the ref is read
     settle_kit_push()           # before the release asks the machines, so they follow the commit that undoes it
     settle_releases(ask=not restored)
     with LOCK:
@@ -110494,6 +112417,11 @@ def main():
     # writes this key nowhere and is asked nothing.
     kv_set("tick_ok", now())
     spans_kept(db_path)         # the search for logins in the state starts from what the last start searched
+    try:
+        config_keyed_start(now())   # step (c)'s mark and git daemon before the hub serves a request (a restore)
+    except Exception:
+        print_fault()
+    threading.Thread(target=config_keyed_timer, name="config-keyed", daemon=True).start()
     threading.Thread(target=timers, daemon=True).start()
     threading.Thread(target=central_timer, name="central-vault", daemon=True).start()
     threading.Thread(target=google_revoke_timer, name="google-revokes", daemon=True).start()

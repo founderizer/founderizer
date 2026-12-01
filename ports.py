@@ -72,6 +72,9 @@ import sys
 import time
 
 HUB_PORT, GIT_PORT, GATE_PORT = 8765, 9418, 8767    # HUB_PORT: the hub's port when hub.sh had no --port
+# The ports of the agents' browsers (screen, DevTools, a browser step's proxy): from Setup's part 3 on, a new hub's port
+# is refused in these where it is chosen (hub.sh's first install); hub_port_of never reads them, so a hub on one goes on
+BROWSER_PORT_RANGES = ((5910, 5999), (9300, 9399), (9500, 9599))
 SETS = {HUB_PORT: "hub", GIT_PORT: "git", GATE_PORT: "gate"}    # each port and its set of users, in this order
 GATE_USER = "founderizer-connect"       # hubsetup.CONNECT_USER: the connect gate's own user
 TABLE = 2                               # the version of the table's text, in its comment
