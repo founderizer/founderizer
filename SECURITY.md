@@ -178,6 +178,50 @@ Known limits, each for the lane that owns its part (28 November 2026):
   tasks with their results and notes, those tasks' session steps (TR records), wake-ups and cases. Only the people's
   labels apart (B5) will narrow it.
 
+## Text from external tools and web pages
+
+The helper starts the fleet's external MCP servers through `tool_proxy.py` on
+Claude Code, Codex, Grok and OpenCode. It checks JSON field names and values
+in tool results, notifications and errors. It filters stdout and stderr from
+local servers. It can drop a diagnostic if the runtime leaves stderr full.
+The MCP frame limit is 16 MiB. A large frame fails its call. The next frame
+can still pass. The hub checks its own results. On a filter fault, the hub
+withholds the text, records the fault and fails an outbound chat item.
+
+A session with a page grant uses the local `fleet_web` MCP server. This
+includes Codex app-server tasks. The reader checks the host list at each
+redirect and checks all DNS answers before it connects. It connects to a
+checked address and checks the HTTPS certificate against the requested host.
+It asks for identity encoding and refuses an encoded response. Each page has
+a 4 MiB limit and a 60-second limit for the whole read: the lookups, the
+connections, the redirects and the body. At that limit, at a cancellation or
+when the runtime closes stdin, a timer shuts down the page's socket. It converts
+HTML and XML to plain text, decodes character references and filters the
+result. Error pages use the same checks. WebFetch returns up to 40,000
+characters per call. The next offset refers to the same page text if the
+source has stayed the same. An older helper still reads pages with the
+runtime's own tool, and the hub's start text then describes that tool.
+
+The agent's host list applies to page reads. Owner-configured MCP servers
+can reach their own API hosts, local services and package registries. The
+helper passes each remote URL and bearer to its MCP bridge through
+environment variables. In a locked session, the bridge connects only to
+public addresses of the server's host. In another session, it can also reach
+the owner's internal HTTPS servers. The proxy never changes a JSON-RPC id. It
+refuses a request whose id it would have to change, and a message from a
+server with such an id matches no request. A cancelled remote call stops its
+wait at once, and its late reply does not reach the runtime. The proxy reads
+stdin on its own thread and writes stdout on another, so a slow page, a slow
+server or a full stdout pipe never delays its exit after stdin closes. When a
+local server exits first, the runtime still gets each complete frame.
+
+Claude's result hook checks its matched built-in tools. If a failed tool
+returns hidden text, the hook stops the turn. Claude can keep the original
+failure in its transcript and read it again on a later turn. Built-in shell
+and file results and native web search on Codex, Grok and OpenCode bypass
+this filter. The four-runtime checks cover the fleet's MCP servers and
+WebFetch. Visible text from those tools still comes from their sources.
+
 ## An agent's own browser on a Linux server
 
 Each agent with its Shell box and its Browser box on a Linux server has a Chrome of its own (build plan 04). The

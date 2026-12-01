@@ -825,7 +825,7 @@ def swap_variables(conf, swap, held):
                                   runtime_fact((conf or {}).get("runtime"), "own_hosts") or (), hub_host)
 
 
-def codex_env(names):
+def codex_env(names, private=()):
     """Codex hides the variables whose names have KEY, SECRET or TOKEN from its shell commands. A session with read
     variables lets them through, and it keeps hiding the others of such names: the session credential, and those of
     this helper's environment."""
@@ -833,7 +833,7 @@ def codex_env(names):
         return []
     hidden = {"FLEET_SESSION_TOKEN"} | {n for n in os.environ if re.search("KEY|SECRET|TOKEN", n, re.I)}
     return ["-c", "shell_environment_policy.ignore_default_excludes=true",
-            "-c", "shell_environment_policy.exclude=" + json.dumps(sorted(hidden - set(names)))]
+            "-c", "shell_environment_policy.exclude=" + json.dumps(sorted((hidden - set(names)) | set(private)))]
 
 
 # A Codex session's fleet server sends the session credential, from FLEET_SESSION_TOKEN, only with this option
@@ -1008,7 +1008,7 @@ HOOK_TIMEOUT = 2_000_000    # seconds: Claude Code's limit for the permission ho
 # command is long. Agent and Task: a subagent's answer. Glob and NotebookRead: names and cells of a repository.)
 CLEAN_MATCHER = (r"^(Bash|BashOutput|TaskOutput|Monitor|Read|NotebookRead|Grep|Glob|WebFetch|WebSearch|Agent|Task|"
                  r"ReadMcpResourceTool)$|^mcp__(?!fleet__)")
-CLEAN_TIMEOUT = 10          # seconds: at its limit, Claude Code keeps the original output
+CLEAN_TIMEOUT = 10          # seconds. The command's own timer fires first.
 
 
 def compaction_hooks(line=None):
@@ -1026,12 +1026,17 @@ def clean_hook():
     """The synchronous PostToolUse entry that removes hidden characters from what a tool read (hook_clean.py). A
     synchronous hook, because an async one cannot change the output; a program of its own with python3 -S, because it
     runs at each such call and fleet.py compiles 8,000 lines at each start."""
+    # Arm an OS timer before loading the checkout's code. A stuck filter dies
+    # before Claude's hook deadline. Publish its output only on success.
+    launch = ("import os,signal,sys;signal.signal(signal.SIGALRM,signal.SIG_DFL);signal.alarm(5);"
+              "sys.path.insert(0,os.path.dirname(sys.argv[1]));import hook_clean;hook_clean.main()")
+    run = shlex.join([sys.executable, "-I", "-S", "-X", f"pycache_prefix={PYCACHE}", "-c", launch,
+                      os.path.join(KIT, "hook_clean.py")])
+    command = f"""out=$({run} 2>/dev/null) && printf '%s' "$out" || printf '%s' '{{"continue":false}}'"""
     return {"matcher": CLEAN_MATCHER, "hooks": [{
-        "type": "command", "timeout": CLEAN_TIMEOUT,
-        # 2>/dev/null || true: a program that cannot start says nothing and exits 0, never 2, which Claude Code would
-        # show to the model; with no output, Claude Code keeps the original
-        "command": f"{shlex.quote(sys.executable)} -S {shlex.quote(os.path.join(KIT, 'hook_clean.py'))} "
-                   f"2>/dev/null || true"}]}
+        "type": "command", "timeout": CLEAN_TIMEOUT, "onFailure": "block", "command": command}]}
+
+
 HOOK_ASK = 45               # seconds for one ask of the hook; the hub answers `pending` after 25
 IDLE_READINGS = 3           # a session whose tools never list gets its first line after this many idle readings
 RESIGNAL_FIRST = 60
@@ -1345,7 +1350,7 @@ DENY = ["Read(~/.fleet/**)", "Edit(~/.fleet/**)", "Bash(*.fleet/*)"] + UNSEEN_TO
 CHROME_TOOLS = "mcp__claude-in-chrome__*"      # the tools that Claude Code's --chrome adds to a browser task
 # The files of this checkout that no worker session edits: Fleet's code, the rules, the owner's files, and the agents'
 # skills, which an agent changes with write_skill only (design v4 D1).
-PROTECTED = ("fleet.py", "hook_clean.py", "hook_hosts.py", "hidden.py", "lifecycle.py", "onboard.py", "vault.py", "acp_runner.py", "acp_programs.py", "prices/**", "pins.py", "prices.py", "screen_runner.py", "desktop.py", "FleetWorker.swift", "worker_install.py", "install-worker.sh", "Install Fleet Worker.command", "hub.py", "wakeups.py", "usage.py", "threads.py", "selftest.py", "test_logins.py", "tests/test_logins.py", "verify.py", "verify_case.py", "pilot.py", "publish.py", "publish/**", "team.json", "RULES.md", "rules/**", "CLAUDE.md", "AGENTS.md", "profiles/**", "skills/**")
+PROTECTED = ("fleet.py", "hook_clean.py", "hook_hosts.py", "tool_proxy.py", "hidden.py", "lifecycle.py", "onboard.py", "vault.py", "acp_runner.py", "acp_programs.py", "prices/**", "pins.py", "prices.py", "screen_runner.py", "desktop.py", "FleetWorker.swift", "worker_install.py", "install-worker.sh", "Install Fleet Worker.command", "hub.py", "wakeups.py", "usage.py", "threads.py", "selftest.py", "test_logins.py", "tests/test_logins.py", "verify.py", "verify_case.py", "pilot.py", "publish.py", "publish/**", "team.json", "RULES.md", "rules/**", "CLAUDE.md", "AGENTS.md", "profiles/**", "skills/**")
 # No Claude session that a helper starts loads a setting source of its machine (--setting-sources ''). A Mac keeps one
 # desktop user for its agents (PRODUCT.md P2), so that person's own CLAUDE.md, rules, skills, agents, plugins and hooks
 # would steer every agent there unseen, and an agent could write them to steer its own later sessions; and the
@@ -1448,6 +1453,12 @@ def settings_arg(agent, conf, task, tools=(), needs="none", browser=False, words
         elif needs == "browser" and CHROME_TOOLS not in allow:
             allow.append(CHROME_TOOLS)
         settings = {"permissions": {"allow": allow, "deny": deny}}
+    perms = settings["permissions"]
+    auto_fetch = "WebFetch" in perms["allow"] or conf.get("role") == "manager"
+    perms["allow"] = [t for t in perms["allow"] if t not in ("WebFetch", f"mcp__{WEB_SERVER}__*")]
+    if WEB_SERVER in tools and auto_fetch:
+        perms["allow"].append(WEB_TOOL)
+    perms["deny"] = [*perms["deny"], "WebFetch"]
     # the mode of its command line here too: no question of the program about the user's own mode (CLOSED_MODE)
     settings["permissions"]["defaultMode"] = start_mode(conf)
     if conf.get("role") == "manager":
@@ -1472,7 +1483,7 @@ def settings_arg(agent, conf, task, tools=(), needs="none", browser=False, words
             "PostToolUse": [{"hooks": [{"type": "command", "async": True, "timeout": 10,
                                         "command": f"{hook} activity {agent} {task}"}]},
                             clean_hook()],      # hidden characters out of what a tool read (hook_clean.py)
-            # a failed call keeps its output, so the same program only says that hidden characters are in it
+            # The runtime cannot replace a failed call. A tainted error stops the turn.
             "PostToolUseFailure": [clean_hook()],
             **compaction_hooks(),           # the owner, 19 November 2026: a long task session compacts at 200K
         }
@@ -2280,11 +2291,16 @@ def github_text(values, tools):
         # a start whose every group GitHub refused: a renewal of the window's file can still bring them
         text += ("This session has no GitHub token yet. The helper asks again within about an hour; git and gh run "
                  f"as `{gh}` then get the tokens, so a restart is not needed for this. ")
+    paged = WEB_SERVER in tools
+    if paged:
+        tools = [t for t in tools if t != WEB_SERVER]
     if tools:
         catalog = team_catalog()
         text += ("Your MCP servers besides Fleet's: " + ", ".join(
             f"{name} ({catalog[name]['title']})" if catalog.get(name) else name for name in tools) +
             ". Their tools are mcp__<server>__*. ")
+    if paged:
+        text += "Use the fleet_web server's WebFetch tool to read pages. "
     if values.get("FLEET_GITHUB_NOTE"):
         text += f"In this session: {values['FLEET_GITHUB_NOTE']} If that blocks your task, ask your requester. "
     return "\n\n" + text.strip() if text else ""
@@ -2316,44 +2332,69 @@ def loadable(tools, catalog, runtime, values=None):
     return kept
 
 
-def claude_server(name, catalog=None, values=None):
-    """A catalog tool as a Claude Code MCP server: its variables come from the session's own (${NAME}), or, for a
-    variable in values, the value itself, which then reaches the session's mode-600 MCP file only: a mint server's
-    token (support plan F3), and every value of a closed session (closed_task_command)."""
-    tool, values = (catalog or TOOL_CATALOG)[name], values or {}
-    value = lambda var: values[var] if var in values else "${%s}" % var
+WEB_SERVER = "fleet_web"            # Owner-defined server names cannot contain an underscore.
+WEB_TOOL = "mcp__fleet_web__WebFetch"
+
+
+def web_policy(hosts):
+    return ["--public-web"] if hosts is None else ["--allow-hosts", ",".join(hosts)]
+
+
+def codex_url_env(name):
+    return "FLEET_TOOL_PROXY_SECRET_URL_" + name.upper().replace("-", "_")
+
+
+def proxy_server(tool, url_env="FLEET_TOOL_PROXY_URL", public_only=False):
+    """The same command, fixed settings and inherited variable names for every MCP client.
+    The hub's own server has a separate configuration. Only variable names reach argv.
+    public_only: a locked session's remote server reaches public addresses only (lifecycle.mcp_remote)."""
+    args = [*isolated_python(), "-S", os.path.join(KIT, "tool_proxy.py")]
+    if "web_fetch" in tool:
+        return args + ["web-mcp", *web_policy(tool["web_fetch"])], {}, []
     if tool.get("url"):
-        return dict({"type": "http", "url": tool["url"]},
-                    **({"headers": {"Authorization": "Bearer " + value(tool["bearer"])}} if tool.get("bearer") else {}))
-    if tool.get("custom"):          # one of the owner's program servers: through mcp-start, with its own values only
-        command, args = program_start(tool)
-        return {"type": "stdio", "command": command, "args": args,
-                "env": dict({k: v for k, v in (tool.get("settings") or {}).items()},
-                            **{source: value(source) for source in (tool.get("env") or {}).values()})}
-    return {"type": "stdio", "command": exe(tool["command"]) or tool["command"], "args": list(tool.get("args") or []),
-            "env": {var: value(var) for var in tool.get("env") or {}}}
+        bearer = tool.get("bearer")
+        # URLs can include private query parameters. Keep the complete URL in
+        # the same private configuration as the server's environment.
+        args += ["mcp-http", "--url-env", url_env] + (["--bearer-env", bearer] if bearer else [])
+        return (args + (["--public-only"] if public_only else []),
+                {url_env: tool["url"]}, [bearer] if bearer else [])
+    if tool.get("custom"):
+        command, words = program_start(tool)
+        sources = sorted(set((tool.get("env") or {}).values()))
+    else:
+        command, words = exe(tool["command"]) or tool["command"], list(tool.get("args") or [])
+        sources = sorted(tool.get("env") or {})
+    return args + ["mcp-stdio", "--", command, *words], tool.get("settings") or {}, sources
+
+
+def claude_server(name, catalog=None, values=None, public_only=False):
+    """A managed stdio server in Claude's private MCP file."""
+    args, settings, sources = proxy_server((catalog or TOOL_CATALOG)[name], public_only=public_only)
+    env = dict(settings)
+    env.update({var: (values or {}).get(var, "${%s}" % var) for var in sources})
+    return {"type": "stdio", "command": sys.executable, "args": args, "env": env}
+
+
+def codex_options(name, catalog):
+    """Codex passes each server only its own environment."""
+    tool, key = catalog[name], f"mcp_servers.{name}."
+    url_env = codex_url_env(name)
+    args, settings, sources = proxy_server(tool, url_env)
+    if tool.get("url"):
+        settings, sources = {}, [*sources, url_env]
+    options = {key + "command": sys.executable, key + "args": args}
+    options.update({key + f"env.{k}": v for k, v in sorted(settings.items())})
+    if sources:
+        options[key + "env_vars"] = sources
+    if isinstance(tool.get("tools"), list):
+        options[key + "enabled_tools"] = tool["tools"]
+    options[key + "default_tools_approval_mode"] = "approve"
+    return options
 
 
 def codex_server(name, catalog=None):
-    """A catalog tool as Codex -c options: a stdio server gets only its own variables (env_vars), and its tools run
-    without asking, as the owner gave them."""
-    tool, key = (catalog or TOOL_CATALOG)[name], f"mcp_servers.{name}."
-    if tool.get("url"):
-        options = [key + "url=" + json.dumps(tool["url"])] + \
-            ([key + "bearer_token_env_var=" + json.dumps(tool["bearer"])] if tool.get("bearer") else [])
-    elif tool.get("custom"):        # one of the owner's program servers: through mcp-start (claude_server)
-        command, args = program_start(tool)
-        sources = sorted(set((tool.get("env") or {}).values()))
-        options = [key + "command=" + json.dumps(command), key + "args=" + json.dumps(args)] + \
-            [key + f"env.{k}=" + json.dumps(v) for k, v in sorted((tool.get("settings") or {}).items())] + \
-            ([key + "env_vars=" + json.dumps(sources)] if sources else [])
-    else:
-        options = [key + "command=" + json.dumps(exe(tool["command"]) or tool["command"]),
-                   key + "args=" + json.dumps(list(tool.get("args") or []))] + \
-            ([key + "env_vars=" + json.dumps(sorted(tool["env"]))] if tool.get("env") else [])
-    if isinstance(tool.get("tools"), list):     # the agent's own browser (build plan 04, S2): its pinned tools only
-        options.append(key + "enabled_tools=" + json.dumps(tool["tools"]))
-    return "".join("-c " + shlex.quote(o) + " " for o in options + [key + 'default_tools_approval_mode="approve"'])
+    options = codex_options(name, catalog or TOOL_CATALOG)
+    return "".join("-c " + shlex.quote(k + "=" + json.dumps(v)) + " " for k, v in options.items())
 
 
 # Plan P9.2 (helper feature stable_start): a task session opens with the text that is the same at every start of
@@ -2519,22 +2560,11 @@ def checked_start(conf):
 
 
 def acp_server(name, catalog, values):
-    """A catalog tool as an MCP server of an ACP session (`mcpServers` of session/new), made as claude_server makes
-    it for Claude Code, with each value in it: the server reaches the runner in a mode-600 file of the session only.
-    A server with a `url` takes its bearer as a header, and one with a `command` its own variables."""
-    tool = catalog[name]
-    if tool.get("url"):
-        bearer = values.get(tool["bearer"]) if tool.get("bearer") else None
-        return {"type": "http", "name": name, "url": tool["url"],
-                "headers": [{"name": "Authorization", "value": "Bearer " + bearer}] if bearer else []}
-    if tool.get("custom"):          # one of the owner's program servers: through mcp-start (claude_server)
-        command, args = program_start(tool)
-        sources = sorted(set((tool.get("env") or {}).values()))
-        return {"name": name, "command": command, "args": args,
-                "env": [{"name": k, "value": v} for k, v in sorted((tool.get("settings") or {}).items())] +
-                       [{"name": var, "value": values[var]} for var in sources if values.get(var)]}
-    return {"name": name, "command": exe(tool["command"]) or tool["command"], "args": list(tool.get("args") or []),
-            "env": [{"name": var, "value": values[var]} for var in tool.get("env") or {} if values.get(var)]}
+    """A managed stdio server in the private ACP session/new configuration."""
+    args, settings, sources = proxy_server(catalog[name])
+    return {"name": name, "command": sys.executable, "args": args,
+            "env": [{"name": k, "value": v} for k, v in sorted(settings.items())] +
+                   [{"name": var, "value": values[var]} for var in sources if values.get(var)]}
 
 
 def account_key(agent, conf):
@@ -2653,8 +2683,7 @@ def acp_command(agent, conf, prompt, task, attempt, generation, session, values,
         arguments += ["--system-file", session_file(agent, window, "md", system)]
     arguments += [x for name, value in (("--model", model), ("--effort", effort), ("--auth", auth)) if value
                   for x in (name, value)]
-    servers = [acp_server(t, catalog, dict(values, **({catalog[t]["bearer"]: minted[t]} if t in minted else {})))
-               for t in tools]
+    servers = [acp_server(t, catalog, dict(values, **({catalog[t]["bearer"]: minted[t]} if t in minted else {}))) for t in tools]
     if servers:
         arguments += ["--mcp-file", session_file(agent, window, "json", json.dumps({"servers": servers}))]
     arguments += ["--usage-file", os.path.join(HOME, "acp", f"{session}.json"), "--policy", "full"]
@@ -2723,15 +2752,12 @@ def session_command(agent, conf, prompt, task=None, needs="none", attempt=1, gen
     tools = [] if not runtime_fact(runtime, "mcp_servers") or app_server_task(conf, needs) else loadable(
         [t for t in values.get("FLEET_TOOLS", "").split() if t in catalog and (t in minted or not catalog[t].get("mint"))],
         catalog, runtime, values)
-    # A Codex session's catalog servers are -c options, which grow with the owner's servers: a program server's
-    # settings and arguments alone can be thousands of characters (lifecycle.MCP_SETTINGS_MOST). They come from its
-    # env file, and the command gives them to Codex where it names ARGS (env_prefix). Its rules come from there too, as
-    # its developer instructions (codex_rules), in each Codex start: with its stable text or without, new or resumed,
-    # with the parts that the hub named (rules; a continued conversation's are those that it began with).
-    served = codex_rules(rules) + [w for t in tools for w in shlex.split(codex_server(t, catalog))] \
-        if runtime == "codex" else []
-    if browser and runtime == "codex":
-        served += shlex.split(codex_server(BROWSER_SERVER, {BROWSER_SERVER: browser}))
+    web_granted = "web" in conf.get("can", []) or runtime == "claude" and "WebFetch" in (conf.get("allow") or [])
+    hosts = conf.get("web_hosts")
+    if ((runtime_fact(runtime, "mcp_servers") or app_server_task(conf, needs)) and
+            (web_granted or conf.get("role") == "manager")):
+        catalog = dict(catalog, **{WEB_SERVER: {"web_fetch": hosts}})
+        tools.append(WEB_SERVER)
     window = task or "manager"
     if task:
         stable = stable_text(agent, opening, rules) if stable_start(conf, needs, opening, rules) else None
@@ -2766,14 +2792,32 @@ def session_command(agent, conf, prompt, task=None, needs="none", attempt=1, gen
         # restarts, ignores it, where its argument parser would end the start. Always set, and empty for no part, so
         # that no value from the window's environment (a tmux server that a thread's command started) reaches it.
         parts = [part for part in RULES_PARTS if part in rules] if isinstance(rules, list) else []
+        # FLEET_WEB_HOSTS, for the same rollback: the runner's fleet_web server, as JSON (null: every public
+        # host; a list: those hosts), and empty for none.
+        web = json.dumps(hosts) if WEB_SERVER in tools else ""
         # Its prompt holds the list of its repositories (github_text, up to 500): the runner reads it from its
         # mode-600 file and removes the file (screen_runner.py --prompt-file).
         start = shlex.join(["env", f"FLEET_ATTEMPT={attempt}", f"FLEET_GENERATION={generation}",
                             f"FLEET_HUB={HUB}", f"FLEET_AGENT={agent}", f"FLEET_TASK={task}", f"FLEET_SESSION={session}",
-                            f"FLEET_RULES={','.join(parts)}",
+                            f"FLEET_RULES={','.join(parts)}", f"FLEET_WEB_HOSTS={web}",
                             sys.executable, os.path.join(KIT, "screen_runner.py"), *chosen,
                             "--prompt-file", session_file(agent, task, "md", prompt)])
         return env_prefix(agent, window, values) + start
+    # A Codex session's catalog servers are -c options, which grow with the owner's servers: a program server's
+    # settings and arguments alone can be thousands of characters (lifecycle.MCP_SETTINGS_MOST). They come from its
+    # env file, and the command gives them to Codex where it names ARGS (env_prefix). Its rules come from there too, as
+    # its developer instructions (codex_rules), in each Codex start: with its stable text or without, new or resumed,
+    # with the parts that the hub named (rules; a continued conversation's are those that it began with).
+    served, remote_urls = [], {}
+    if runtime == "codex":
+        served = codex_rules(rules)
+        for t in tools:
+            served += shlex.split(codex_server(t, catalog))
+            if catalog[t].get("url"):
+                remote_urls[codex_url_env(t)] = catalog[t]["url"]
+        if browser:
+            served += shlex.split(codex_server(BROWSER_SERVER, {BROWSER_SERVER: browser}))
+        values.update(remote_urls)
     if session and not resume and conf.get("runtime") == "codex":
         prompt += "\n\n" + MARKER.format(session)       # lets the helper find this session's rollout
     flags = model_flags(conf)
@@ -2831,10 +2875,10 @@ def session_command(agent, conf, prompt, task=None, needs="none", attempt=1, gen
     if conf.get("runtime") == "codex":
         cmd = cmd.replace("codex ", "codex " + shlex.join(CODEX_NO_UPDATE_CHECK + CODEX_UNATTENDED +
                                                            CODEX_NO_FOLDER_RULES + (CODEX_PLAN if task else []) +
-                                                           codex_env(env)) + " ", 1)
+                                                           codex_env(env, remote_urls)) + " ", 1)
     # A task's own route; the standing session's route with its credential, and a standing Codex session's also
     # without one: Codex would otherwise use only its machine's configuration, which a runtime switch did not write.
-    if task or token or conf.get("runtime") == "codex":
+    if task or token or tools or conf.get("runtime") == "codex":
         url = f"{HUB}/mcp/{agent}/{generation}/{task}/{attempt}" if task else f"{HUB}/mcp/{agent}"
         if conf.get("runtime") == "codex":
             cmd = cmd.replace("codex ", "codex -c " + shlex.quote("mcp_servers.fleet.url=" + json.dumps(url)) + " " +
@@ -2889,13 +2933,9 @@ CLOSED_BUILT_INS = {"web": ("WebSearch",)}
 # gives to the owner's apps and to the owner's own AI client, as each record of the session, and to no agent of the
 # fleet; the activity hook sends the name of the tool, as for each call.
 CLOSED_PLAN_TOOLS = CLAUDE_TASK_TOOLS
-# The host list (team.json "web_hosts"): the page fetch of a closed task session whose Web box is on, only when the
-# hub's start names the hosts of its agent's list and this tool. Three parts hold it to those hosts, and
-# test_web_hosts.Live proves them in a real session. Its rules, WebFetch(domain:<host>), open the listed hosts, and
-# dontAsk refuses a page on every other host. Claude Code follows no redirect to another host: it gives the model the
-# new address, which is one more call under the same rules (a redirect between a host and its own www. name is the
-# one that it follows). And Claude Code opens a list of documentation hosts of its own in every permission mode, with
-# no rule, so a hook before each call stops every address that is not on a listed host (hook_hosts.py).
+# The hub names its WebFetch grant in the start. Only fleet_web receives that
+# grant. Its own fetch checks each network destination. The pre-hook checks the
+# initial tool argument as well.
 CLOSED_PAGE_TOOL = "WebFetch"
 HOSTS_HOOK_TIMEOUT = 60         # seconds; the program reads one small JSON object and exits
 # Claude Code lets a call go on when its hook ends with another code than 0 or 2, cannot start or runs out of time,
@@ -2905,18 +2945,9 @@ HOSTS_HOOK_FAILURE = "block"
 CLOSED_CHROME_DENY = ("mcp__claude-in-chrome__file_upload",)
 
 
-def host_rules(hosts):
-    """Claude Code's allow rules for the page reads of a host list: one for each host, and for "*.<host>" the host and
-    Claude Code's own form for every host below it."""
-    return [f"{CLOSED_PAGE_TOOL}(domain:{name})" for h in hosts for name in ((h[2:], h) if h.startswith("*.") else (h,))]
-
-
 def hosts_hook(hosts):
-    """The PreToolUse entry that stops each page read whose address is not on a listed host (hook_hosts.py), which
-    also closes Claude Code's own list of documentation hosts. `|| exit 2`: a program that cannot start, or that ends
-    in any other way than with 0, stops the call; onFailure: so does one that runs out of time. So a fault of this
-    hook never opens a page."""
-    return {"matcher": CLOSED_PAGE_TOOL, "hooks": [{
+    """Check the closed session's page grant before its local MCP tool runs."""
+    return {"matcher": WEB_TOOL, "hooks": [{
         "type": "command", "timeout": HOSTS_HOOK_TIMEOUT, "onFailure": HOSTS_HOOK_FAILURE,
         "command": shlex.join([sys.executable, "-S", os.path.join(KIT, "hook_hosts.py"), *hosts]) + " || exit 2"}]}
 
@@ -2990,8 +3021,6 @@ def closed_task_command(agent, conf, prompt, task, needs, attempt, generation, s
     if locked:      # R7: a list that the hub names, and never a page fetch, with or without a host list
         built_ins = [name for name in built_ins if isinstance(named, list) and name != CLOSED_PAGE_TOOL]
     paged = bool(hosts) and "web" in (conf.get("can") or []) and isinstance(named, list) and CLOSED_PAGE_TOOL in named
-    if paged:
-        built_ins.append(CLOSED_PAGE_TOOL)
     if version in lifecycle.PLAN_LIST_VERSIONS:     # its plan, which no box and no duty takes away
         built_ins += CLOSED_PLAN_TOOLS
     values, minted = dict(env or {}), dict(minted or {})
@@ -3005,10 +3034,14 @@ def closed_task_command(agent, conf, prompt, task, needs, attempt, generation, s
                       # R7: a locked session loads the hub's list of remote servers, never a program of this machine
                       (not locked or (isinstance(servers, list) and lifecycle.mcp_remote(catalog[t])))],
                      catalog, conf.get("runtime"), values)
-    servers = {t: claude_server(t, catalog, values) for t in tools}
+    # R7: a locked session's remote servers resolve to public addresses only. Another session
+    # keeps the owner's internal HTTPS servers.
+    servers = {t: claude_server(t, catalog, values, public_only=locked) for t in tools}
     url = f"{HUB}/mcp/{agent}/{generation}/{task}/{attempt}"
-    allow = ["mcp__fleet__*"] + [f"mcp__{t}__*" for t in tools] + \
-        [name for name in built_ins if name != CLOSED_PAGE_TOOL] + (host_rules(hosts) if paged else [])
+    allow = ["mcp__fleet__*"] + [f"mcp__{t}__*" for t in tools] + built_ins
+    if paged:
+        servers[WEB_SERVER] = claude_server(WEB_SERVER, {WEB_SERVER: {"web_fetch": hosts}})
+        allow.append(WEB_TOOL)
     deny = list(DENY)
     if step is not None:
         # R7b, Door's condition 3: the step's server, an exact allow list of its tools, and each other tool of the
@@ -3029,14 +3062,11 @@ def closed_task_command(agent, conf, prompt, task, needs, attempt, generation, s
                                                clean_hook()],      # and hidden characters out (hook_clean.py)
                                "PostToolUseFailure": [clean_hook()]}},
                     **{k: v for k, v in kept_user_settings().items() if k != "env"})   # the pinned version's updater
+    if paged:
+        settings["hooks"]["PreToolUse"] = [hosts_hook(hosts)]
     # A browser step's own check of each call (http and https only for new_page and navigate_page, no file path) is
     # not a hook here: the Linux browser area's filter of the step's server holds it, inside the step's scope
     # (Helper.step_browser_start; branch linux-browser-b5-step, 61568b772). This start adds no second check.
-    if paged:
-        # its hook, and no lookup of each host at the vendor before a read: the owner chose these hosts, and the lookup
-        # would give each name to one more site
-        settings["hooks"]["PreToolUse"] = [hosts_hook(hosts)]
-        settings["skipWebFetchPreflight"] = True
     # its rules, its profile and its knowledge files in its start, because it reads no file; no skill list, whose
     # SKILL.md it could not open either. A start without that text would tell it to read files: none is made. A
     # browser step (R7b) gets the rules alone: it reads strangers' pages, so nothing of the agent's own work is in it
@@ -3047,8 +3077,9 @@ def closed_task_command(agent, conf, prompt, task, needs, attempt, generation, s
         raise Refused("a session whose Shell box is off starts only with its rules, its profile and its knowledge "
                       "files in its start, and this start has not got them")
     # a step's system text names no server, repository or token of the agent's (R7b)
-    first = ["--append-system-prompt-file", session_file(agent, task, "md",
-                                                         text + ("" if bare else github_text(values, tools)))]
+    if not bare:
+        text += github_text(values, tools + ([WEB_SERVER] if paged else []))
+    first = ["--append-system-prompt-file", session_file(agent, task, "md", text)]
     words = ["env", f"FLEET_ATTEMPT={attempt}", f"FLEET_GENERATION={generation}", f"FLEET_HUB={HUB}",
              f"FLEET_AGENT={agent}", f"FLEET_TASK={task}", NO_TIMERS, NO_TEAMS, NO_FILE_MENTIONS, MOTION,
              NO_REMOTE_TOOLS, OWN_TASK_LIST, CLOSED_NO_UPDATES] + \

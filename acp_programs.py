@@ -89,6 +89,7 @@ class Program:
                   "web": "you read the web with your program's own tools for it",
                   "fleet": "you call the fleet's tools, which this text and RULES.md name, as your program calls the "
                            "tools of an MCP server: that server's name is `fleet`"}
+    own_web_words = None            # the words for the Web box where the helper has no fleet_web, when they differ
 
     # The names of the session's MCP servers, the fleet's first: the runner sets them at its start
     # (acp_runner.Runner), and an adapter whose program names a tool by its server reads them (OpenCode.tool).
@@ -330,9 +331,11 @@ class OpenCode(Program):
     # note, section 14.2). The session's configuration turns Code Mode off (config, the coordinator's decision D32), so
     # each tool of an MCP server is a tool of its own, named `<server>_<tool>`: 1 of 1 delivered with these words.
     tool_words = {"shell": "you run commands with OpenCode's own tool `shell`",
-                  "web": "you read the web with its own tools `webfetch` and `websearch`",
+                  "web": "you read pages with `fleet_web_WebFetch` and search with `websearch`",
                   "fleet": "you call each of the fleet's tools, which this text and RULES.md name, as a tool of its "
                            "own named `fleet_<tool>`, for example `fleet_read_messages`"}
+    # A helper without the feature web_mcp starts OpenCode with its own webfetch and no fleet_web (hub.acp_tool_words)
+    own_web_words = "you read the web with its own tools `webfetch` and `websearch`"
 
     def session_env(self, session):
         # Its configuration folder is a source of its own (its AGENTS.md, its skills and its plugins load, and a plugin
@@ -380,7 +383,8 @@ class OpenCode(Program):
                                 for name in dict.fromkeys(names) if name}}
         config = {"update": "disable", "providers": {provider: entry},
                   "permissions": [{"action": "execute", "resource": "*", "effect": "deny"},
-                                  {"action": "opencode_*", "resource": "*", "effect": "deny"}],
+                                  {"action": "opencode_*", "resource": "*", "effect": "deny"},
+                                  {"action": "webfetch", "resource": "*", "effect": "deny"}],
                   "policies": [{"action": "provider.use", "resource": "*", "effect": "deny"},
                                {"action": "provider.use", "resource": provider, "effect": "allow"}]}
         return dict({"model": model}, **config) if model else config

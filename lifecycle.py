@@ -451,7 +451,10 @@ FEATURES = ["trigger_check", "agent_setup", "trigger_code", "screen_model", "age
             # b5-privacy.md, R7: a start that says "locked" runs a person's session in the locked form: a conversation
             # window of mode locked, and a task, start as a Shell-off session (fleet.closed_task_command), with the
             # agent's remote MCP servers only (mcp_remote), no page fetch, no browser and no screen
-            "locked_form"]
+            "locked_form",
+            # R19: its sessions read pages only through the fleet_web server (tool_proxy.py web-mcp), which checks
+            # the host list at each redirect; OpenCode's own webfetch is off (hub.acp_tool_words, web_hosts_text)
+            "web_mcp"]
 # ---------------------------------------------------------------- the host list
 #
 # The host list of an agent whose Shell box is off and whose Web box is on (team.json "web_hosts"): the hosts on which
@@ -1885,7 +1888,7 @@ def mcp_start(keep, path, folder, program, environ=None, execve=os.execve, step=
     mcp_packages). The program gets a new environment with only these variables: its own settings and keys (keep:
     "NAME" passes the variable NAME on, "NAME=SOURCE" gives the program NAME with the value of SOURCE, the session
     variable of a key), the few of MCP_START_KEEPS that its runtime needs, and PATH as given. So it gets no GH_TOKEN,
-    no other key of the session, no proxy and no option of its runtime. It starts in a new empty folder of
+    no other key of the session and no option of its runtime. It starts in a new empty folder of
     its own under folder (named by its process, whose number stays when the program replaces this one), because some
     programs read a .env file of their working folder (mcp-server-odoo does), and a shared folder can hold one that
     another program wrote; the folders of starts whose program ended go at the next start. Python runs it with -E -s, so no PYTHONPATH of the session changes this file.
@@ -3976,7 +3979,7 @@ START_LEFT_OUT = ("hub",)
 # service, a pinned install) and home_reading.py as each agent's user. test_signed_code reads fleet.py and server.py and
 # fails for a file that one of them starts by its path and that is in neither list.
 START_FILES = {"helper": ("acp_runner.py", "channels.py", "hook_clean.py", "hook_hosts.py", "lifecycle.py", "ops.py",
-                          "screen_runner.py"),
+                          "screen_runner.py", "tool_proxy.py"),
                "server": ("fleet.py", "home_reading.py")}
 # Each file that a program names by its path and does not start, and why, for that test.
 START_NOT_STARTED = {"vault.py": "read and hashed, never started: the vault broker runs a root-owned copy of its own, "

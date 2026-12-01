@@ -165,21 +165,24 @@ class Sizes(unittest.TestCase):
         self.assertNotIn("--append-system-prompt", words)
         self.assertEqual(words.count("--append-system-prompt-file"), 1)    # Claude Code takes one
         system = words[words.index("--append-system-prompt-file") + 1]
-        self.assertEqual(self.private(system), self.rules_and(prompt + fleet.github_text(env, list(SERVERS))))
+        servers = [*SERVERS, fleet.WEB_SERVER]
+        self.assertEqual(self.private(system), self.rules_and(prompt + fleet.github_text(env, servers)))
         config = json.loads(self.private(words[words.index("--mcp-config") + 1]))
-        self.assertEqual(sorted(config["mcpServers"]), sorted(["fleet", *SERVERS]))
+        self.assertEqual(sorted(config["mcpServers"]), sorted(["fleet", *servers]))
         settings = json.loads(words[words.index("--settings") + 1])  # bounded: one rule for each server
         self.assertEqual(settings["permissions"]["allow"][1:1 + len(SERVERS)], [f"mcp__{t}__*" for t in SERVERS])
+        self.assertIn("WebFetch", settings["permissions"]["deny"])
+        self.assertNotIn(fleet.WEB_TOOL, settings["permissions"]["allow"])
         given = self.run_window(command)
         self.assertEqual(given["argv"], words[words.index("claude") + 1:])
-        self.assertEqual(self.private(system), self.rules_and(prompt + fleet.github_text(env, list(SERVERS))))
+        self.assertEqual(self.private(system), self.rules_and(prompt + fleet.github_text(env, servers)))
         self.assertEqual(given["env"]["FLEET_TASK"], "T-7")
         # without a credential (an agent before its key) the configuration is a file too, and no credential
         words = shlex.split(fleet.session_command(AGENT, CLAUDE, prompt, task="T-7", generation="g1", session=SESSION,
                                                   env=env))
         config = json.loads(self.private(words[words.index("--mcp-config") + 1]))
         self.assertEqual((sorted(config["mcpServers"]), config["mcpServers"]["fleet"]),
-                         (sorted(["fleet", *SERVERS]), {"type": "http", "url": "http://hub.test:8765/mcp/dev-lead/g1/T-7/1"}))
+                         (sorted(["fleet", *servers]), {"type": "http", "url": "http://hub.test:8765/mcp/dev-lead/g1/T-7/1"}))
 
     def test_a_codex_task_reads_its_prompt_and_its_mcp_servers_from_files(self):
         """A Codex task's prompt is its first argument, and its rules and its catalog servers are -c options of Codex:
@@ -292,8 +295,9 @@ class Sizes(unittest.TestCase):
         # its servers, its web search, the runtime's task list at a version that has it, and the rules of its hosts
         plan = list(fleet.CLOSED_PLAN_TOOLS) if closed["version"] in lifecycle.PLAN_LIST_VERSIONS else []
         self.assertEqual(settings["permissions"]["allow"], ["mcp__fleet__*"] + [f"mcp__{t}__*" for t in SERVERS] +
-                         ["WebSearch"] + plan + fleet.host_rules(hosts))
-        self.assertEqual(settings["hooks"]["PreToolUse"], [fleet.hosts_hook(hosts)])
+                         ["WebSearch"] + plan + [fleet.WEB_TOOL])
+        servers = json.loads(self.private(words[words.index("--mcp-config") + 1]))["mcpServers"]
+        self.assertEqual(servers[fleet.WEB_SERVER]["args"][-1].split(","), hosts)
         given = self.run_window(command)
         self.assertEqual(given["argv"], words[words.index(str(self.root / "kept" / "claude-2.1.312")) + 1:])
         self.assertEqual(json.loads(self.private(given["argv"][given["argv"].index("--settings") + 1])), settings)

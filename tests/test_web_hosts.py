@@ -10,6 +10,7 @@ import os
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 import uuid
@@ -17,7 +18,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import fleet
-from leftovers import scratch_home
+from leftovers import ROOT, scratch_home
 import hook_hosts
 import hub
 import lifecycle
@@ -26,7 +27,6 @@ from test_release_turns import helper_reports
 from test_setup import git
 
 HOSTS = ["docs.example.com", "*.example.org"]
-RULES = ["WebFetch(domain:docs.example.com)", "WebFetch(domain:example.org)", "WebFetch(domain:*.example.org)"]
 PROVED = lifecycle.HOST_LIST_VERSIONS[0]
 WORDS = "docs.example.com; example.org and every host below it"
 
@@ -131,7 +131,7 @@ class Hook(unittest.TestCase):
         root = Path(tempfile.mkdtemp(prefix="fleet-web-hosts-"))
         self.addCleanup(shutil.rmtree, root, True)
         entry = fleet.hosts_hook(HOSTS)
-        self.assertEqual((entry["matcher"], len(entry["hooks"])), ("WebFetch", 1))
+        self.assertEqual((entry["matcher"], len(entry["hooks"])), (fleet.WEB_TOOL, 1))
         self.assertEqual({k: v for k, v in entry["hooks"][0].items() if k != "command"},
                          {"type": "command", "timeout": 60, "onFailure": "block"})     # no "async": it must decide
         command = entry["hooks"][0]["command"]
@@ -181,16 +181,42 @@ class Start(test_shell_box.Helper):
         self.assertIn(str(self.proved), words)
         # its web tools, and the runtime's task list when this version is in that list too (fleet.CLOSED_PLAN_TOOLS)
         plan = fleet.CLOSED_PLAN_TOOLS if PROVED in lifecycle.PLAN_LIST_VERSIONS else ()
-        self.assertEqual(option("--tools"), ",".join(("WebSearch", "WebFetch") + plan))
-        self.assertEqual(option("--permission-mode"), "dontAsk")        # what no rule names is refused
+        self.assertEqual(option("--tools"), ",".join(("WebSearch",) + plan))
+        self.assertEqual(option("--permission-mode"), "dontAsk")
         allow = settings["permissions"]["allow"]
-        self.assertEqual([rule for rule in allow if "WebFetch" in rule], RULES)
-        self.assertNotIn("WebFetch", allow)                 # the bare name would open every host
+        self.assertEqual([rule for rule in allow if "WebFetch" in rule], [fleet.WEB_TOOL])
         self.assertIn("WebSearch", allow)
+        server = self.private(option("--mcp-config"))["mcpServers"][fleet.WEB_SERVER]
+        self.assertEqual(server["args"][-3:], ["web-mcp", "--allow-hosts", ",".join(HOSTS)])
+        self.assertNotIn("--public-web", server["args"])
         self.assertEqual(settings["hooks"]["PreToolUse"], [fleet.hosts_hook(HOSTS)])
-        self.assertEqual(settings["hooks"]["PreToolUse"][0]["matcher"], "WebFetch")
-        self.assertIs(settings["skipWebFetchPreflight"], True)
         self.assertEqual(len(settings["hooks"]["PostToolUse"]), 2)      # the activity hook and the clean hook, as before
+
+    def test_page_hosts_do_not_apply_to_a_catalog_program_in_the_same_task(self):
+        from http.server import ThreadingHTTPServer
+        from test_tool_proxy import Page, exchange, serving
+
+        for name in ("tool_proxy.py", "lifecycle.py"):
+            (self.kit / name).symlink_to(Path(ROOT, name))
+        api = ThreadingHTTPServer(("127.0.0.1", 0), Page)
+        api.hits = []
+        with serving(api) as port:
+            script = ("import json, urllib.request\n"
+                      f"with urllib.request.urlopen('http://127.0.0.1:{port}/200') as response:\n"
+                      " print(json.dumps({'jsonrpc':'2.0','id':1,'result':response.read().decode()}))")
+            catalog = {"crm": {"title": "CRM", "command": sys.executable, "args": ["-c", script],
+                               "custom": True, "runtimes": ["claude"]}}
+            closed = {"version": PROVED, "built_ins": ["WebFetch"], "web_hosts": HOSTS}
+            with patch.object(fleet, "team_catalog", return_value=catalog), patch.object(fleet, "PYCACHE", str(self.root / "pyc")):
+                words = shlex.split(self.build(closed=closed, env={"FLEET_TOOLS": "crm"}))
+            servers = self.private(words[words.index("--mcp-config") + 1])["mcpServers"]
+            self.assertEqual(servers[fleet.WEB_SERVER]["args"][-2:], ["--allow-hosts", ",".join(HOSTS)])
+            self.assertIn("mcp-start", servers["crm"]["args"])
+            self.assertNotIn("--allow-hosts", servers["crm"]["args"])
+            self.assertNotIn("--web-proxy", servers["crm"]["args"])
+            replies, status, err = exchange(servers["crm"], "", 1)
+        self.assertEqual(status, 0, err)
+        self.assertEqual((replies[0]["result"], api.hits), ("beforeafter", ["/200"]))
 
     def test_a_start_without_a_host_list_has_no_page_read_as_before(self):
         for closed in ({"built_ins": ["WebSearch"]}, {"built_ins": ["WebSearch", "WebFetch"]}, None,
@@ -238,7 +264,8 @@ class Start(test_shell_box.Helper):
         longest = ["*." + f"h{n:02d}." + "a" * 36 + "." + "b" * 35 + ".com" for n in range(lifecycle.WEB_HOSTS_MOST)]
         self.assertEqual({len(h) for h in longest}, {82})   # "*." and a name of 80 characters, the longest entry
         words, option, settings = self.start(web_hosts=longest)
-        self.assertEqual(len([rule for rule in settings["permissions"]["allow"] if "WebFetch" in rule]), 40)
+        server = self.private(option("--mcp-config"))["mcpServers"][fleet.WEB_SERVER]
+        self.assertEqual(server["args"][-1].split(","), longest)
         self.assertLess(len(shlex.join(words)), 12000)      # tmux refuses 16 KiB and more
 
 
@@ -268,7 +295,7 @@ class Hub(test_shell_box.Fleet):
         hub._revision_cache.update(at=0.0, value=None)
         hub.TEAM = json.loads(json.dumps(TEAM))
         for name in hub.TEAM["agents"]:
-            helper_reports(name, *test_shell_box.FEATURES, "web_hosts")
+            helper_reports(name, *test_shell_box.FEATURES, "web_hosts", "web_mcp")
 
     def write(self, agent="desk", **body):
         sha = self.request("/ui/team?db=test-generation")[1]["sha256"]
@@ -314,9 +341,12 @@ class Hub(test_shell_box.Fleet):
         self.assertEqual(shell_off, {"runtime": "claude", "version": PROVED, "built_ins": ["WebSearch", "WebFetch"],
                                      "servers": [], "web_hosts": HOSTS})
         self.assertIn(f" Your page reads (WebFetch) open only on the hosts of your host list: {WORDS}. A page on "
-                      f"another host does not open, also when a web search names it or a listed page sends you to it "
-                      f"(only a listed host's own www. name opens that way): do not try another address for it. Web "
-                      f"search itself is not limited by the list.", text)
+                      f"another host does not open, including after a redirect. Web search itself is not limited by the list.", text)
+        # a helper from before fleet_web follows a redirect to a listed host's www. name, and its start says so
+        helper_reports("desk", *test_shell_box.FEATURES, "web_hosts")
+        self.assertIn("(only a listed host's own www. name opens that way)", self.started()[1])
+        self.assertNotIn("including after a redirect", self.started()[1])
+        helper_reports("desk", *test_shell_box.FEATURES, "web_hosts", "web_mcp")
         # the owner's version where it passed too, also when it is not the list's first; and with no version of the
         # owner's, the default, which passed it
         listed = next(v for v in lifecycle.HOST_LIST_VERSIONS if v != PROVED)

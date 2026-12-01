@@ -3,11 +3,8 @@
 
     python3 -S hook_hosts.py <host> [<host> ...]     (the hook input on stdin, as Claude Code gives it)
 
-The session's own settings open the listed hosts with Claude Code's rules, WebFetch(domain:<host>), and its
-permission mode refuses every other host. But Claude Code also opens a built-in set of documentation hosts that no
-rule names, in that mode too (97 hosts in 2.1.312, proved by test_conversation_lockdown's live run). This hook closes
-that set: exit 2 stops the call, and Claude Code gives the model the line on stderr. It opens nothing: a call that it
-lets through still needs the session's rule.
+The session permits the local fleet_web tool. This hook checks its first URL.
+The proxy checks each address again at connection time, including redirects.
 
 A listed host is a name ("docs.example.com"), or "*." and a name ("*.example.com") for that host and every host
 below it. The address must have the plain form http(s)://<host>[:<port>] and then nothing, "/", "?" or "#": Claude
@@ -38,7 +35,7 @@ def refusal(data, hosts):
     """Why this hook input is stopped, or None for a page read on a listed host and for a tool that reads no page."""
     if not isinstance(data, dict) or not isinstance(data.get("tool_name"), str):
         return "the call could not be read"
-    if data["tool_name"] != "WebFetch":
+    if data["tool_name"] not in ("WebFetch", "mcp__fleet_web__WebFetch"):
         return None
     url = (data.get("tool_input") or {}).get("url") if isinstance(data.get("tool_input"), dict) else None
     plain = PLAIN.fullmatch(url) if isinstance(url, str) else None

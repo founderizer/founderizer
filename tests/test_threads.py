@@ -134,6 +134,20 @@ APP = [
 
 
 class Translation(unittest.TestCase):
+    def test_page_reader_uses_the_native_fetch_record_in_each_thread_format(self):
+        url = "https://docs.example/page"
+        native = claude_use("c", "WebFetch", {"url": url})
+        proxied = claude_use("c", "mcp__fleet_web__WebFetch", {"url": url})
+        self.assertEqual(translate("claude", [proxied])[0], translate("claude", [native])[0])
+        item = dict(NOTE, server="fleet_web", tool="WebFetch", arguments={"url": url})
+        for runtime, row in (("codex_app", app_item("item/started", item)),
+                             ("codex", {"type": "event_msg", "payload": {"type": "item_completed",
+                                        "item": dict(item, type="McpToolCall", readOnlyHint=True)}})):
+            with self.subTest(runtime=runtime):
+                record, = [r for r in translate(runtime, [row])[0] if r["type"] == "tool_call"]
+                self.assertEqual((record["title"].split(": ")[0], record["kind"], record["server"]),
+                                 ("WebFetch", "fetch", None))
+
     def test_claude_lines_become_acp_records(self):
         out, tr = translate("claude", CLAUDE)
         self.assertEqual([r["seq"] for r in out], list(range(1, len(out) + 1)))

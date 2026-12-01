@@ -1147,7 +1147,9 @@ class ModelAccounts(OwnerAPI):
     def test_an_acp_session_is_told_what_its_boxes_give_and_how_it_calls_the_fleets_tools(self):
         hub.TEAM["agents"]["grok-1"] = {"role": "worker", "runtime": "grok", "machine": "app-6",
                                         "can": ["web", "shell"], "reports_to": "manager"}
+        from test_release_turns import helper_reports
         for name, program in (("gem-1", acp_programs.OpenCode), ("grok-1", acp_programs.Grok)):
+            helper_reports(name, "web_mcp")
             words = program.tool_words
             self.assertEqual(hub.acp_tool_words(name), words)
             boxes = words["shell"] + "; " + words["web"]
@@ -1172,6 +1174,10 @@ class ModelAccounts(OwnerAPI):
         self.assertIn("`fleet__<tool>`", acp_programs.Grok.tool_words["fleet"])
         for program in (acp_programs.Program, *acp_programs.ADAPTERS.values()):
             self.assertEqual(set(program.tool_words), {"shell", "web", "fleet"}, program)
+        # a helper from before fleet_web starts OpenCode with its own webfetch: the words name that tool
+        helper_reports("gem-1")
+        self.assertEqual(hub.acp_tool_words("gem-1")["web"], acp_programs.OpenCode.own_web_words)
+        self.assertNotIn("fleet_web", hub.holdings_start_text("gem-1"))
         # one box: its words alone
         hub.TEAM["agents"]["grok-1"]["can"] = ["shell"]
         self.assertEqual(hub.holdings_parts("grok-1")[0], acp_programs.Grok.tool_words["shell"])

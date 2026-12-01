@@ -712,8 +712,8 @@ class HelperSide(unittest.TestCase):
         self.assertIn("--strict-mcp-config", words)
         servers = json.loads(Path(words[words.index("--mcp-config") + 1]).read_text())["mcpServers"]
         self.assertEqual(servers["fleet"]["headers"], {"Authorization": "Bearer " + "s" * 43})
-        self.assertEqual(servers["github"], {"type": "stdio", "command": PROGRAM, "args": ["stdio"],
-                                             "env": {"GITHUB_PERSONAL_ACCESS_TOKEN": "${GITHUB_PERSONAL_ACCESS_TOKEN}"}})
+        self.assertEqual(servers["github"]["args"][-4:], ["mcp-stdio", "--", PROGRAM, "stdio"])
+        self.assertEqual(servers["github"]["env"], {"GITHUB_PERSONAL_ACCESS_TOKEN": "${GITHUB_PERSONAL_ACCESS_TOKEN}"})
         settings = json.loads(words[words.index("--settings") + 1])
         # and no Workflow: a task session has none (AUTONOMY.md decision 50)
         self.assertEqual(settings["permissions"]["allow"], ["mcp__fleet__*", "mcp__github__*"])
@@ -760,7 +760,9 @@ class HelperSide(unittest.TestCase):
         # its catalog servers' options come from its env file, where the command names them ("$@", fleet.env_prefix)
         self.assertEqual(words[words.index("$@") - 2:words.index("$@")], ["-c", fleet.CODEX_BEARER_OPTION])
         options = values["$@"]
-        for option in (f'mcp_servers.github.command="{PROGRAM}"', 'mcp_servers.github.args=["stdio"]',
+        args = next(json.loads(o.split("=", 1)[1]) for o in options if o.startswith("mcp_servers.github.args="))
+        self.assertEqual(args[-4:], ["mcp-stdio", "--", PROGRAM, "stdio"])
+        for option in ('mcp_servers.github.command=' + json.dumps(fleet.sys.executable),
                        'mcp_servers.github.env_vars=["GITHUB_PERSONAL_ACCESS_TOKEN"]',
                        'mcp_servers.github.default_tools_approval_mode="approve"'):
             self.assertEqual(options[options.index(option) - 1], "-c")

@@ -77,6 +77,7 @@ if _running is not None and vars(_running) is globals():
 from usage import IDENTITY_CHANGED, IDENTITY_ERRORS, READING_AHEAD, SCREEN_RUNTIME, SIGN_IN_REQUIRED, local_model, \
     validate_usage
 from lifecycle import EDITABLE_FACTS, TOKEN_KINDS, facts_now, token_price     # AUTONOMY.md P8, P10: lane L7
+from threads import page_read_record, page_tool_title
 from vault import owner_signed_twice      # owner feature door_calls: a phone's yes, as the door checks it
 from vault import canonical as vault_canonical, owner_key as vault_owner_key, owner_signed     # F17's SP1: the form of
                                           # a server-made's key and text
@@ -10531,37 +10532,45 @@ def mask_secrets(text):
 def hidden_counted(text, where):
     """(the text without its hidden characters, characters removed, tag characters among them, the failure's log line
     or ""): hidden_stripped's own step, for a caller that adds up several texts (t_read_messages). A failure of the
-    strip gives the text as it came."""
-    text = str(text or "")
+    strip withholds the text. The diagnostic recorder does not commit the caller's transaction."""
     try:
-        clean, removed, tags = hidden.strip_hidden(text)
-    except Exception as e:      # noqa: BLE001 -- any fault of the rule leaves the text as it came
-        return text, 0, 0, f"the hidden-character strip failed at {where}: {type(e).__name__}"
+        clean, removed, tags = hidden.strip_hidden(str(text or ""))
+        if not isinstance(clean, str) or type(removed) is not int or type(tags) is not int or not 0 <= tags <= removed:
+            raise ValueError("invalid hidden-character filter result")
+    except Exception as e:
+        diagnostics.record("hub")
+        return hidden.WITHHELD, 0, 0, f"the hidden-character strip failed at {where}: {type(e).__name__}"
     return clean, removed, tags, ""
 
 
-def hidden_stripped(text, where, told=True):
-    """(the text without its hidden characters, the log line or ""), for an exit of the hub: a tool's answer and a
+def hidden_checked(text, where, told=True):
+    """(clean text, log line, filter fault) for an exit of the hub: a tool's answer and a
     start text (told: one line at the end says how many were removed), and outbound text (not told). It runs BEFORE
     mask_secrets and guard: a zero-width character inside a login hides the login from them. Stored text is never
     changed: a caller cleans only what leaves. The log line keeps the count and the place, never the removed
-    characters. A failure of the strip gives the text as it came, and a log line: the rule must never stop the work it
-    helps. It writes nothing itself, so start_text can call it inside admit_task's transaction (hidden_gone logs)."""
+    characters. A failure gives a refusal and a log line. The caller can log it outside admit_task's transaction."""
     clean, removed, tags, failed = hidden_counted(text, where)
     if failed:
-        return clean, failed
+        return clean, failed, True
     if not removed:
-        return clean, ""
+        return clean, "", False
     if told:
         clean = clean.rstrip("\n") + "\n\n" + hidden.count_line(removed, tags) + ("\n" if clean.endswith("\n") else "")
-    return clean, f"{where}: removed {removed} hidden characters (tag characters: {tags})"
+    return clean, f"{where}: removed {removed} hidden characters (tag characters: {tags})", False
+
+
+def hidden_stripped(text, where, told=True):
+    clean, line, _ = hidden_checked(text, where, told)
+    return clean, line
 
 
 def hidden_gone(text, agent, where, told=True):
     """hidden_stripped, with its line in the hub's log. Outside a transaction only: log() commits."""
-    clean, said = hidden_stripped(text, where, told)
+    clean, said, fault = hidden_checked(text, where, told)
     if said:
         log(agent, said)
+    if not told and fault:
+        raise ToolError(hidden.WITHHELD)
     return clean
 
 
@@ -11876,11 +11885,16 @@ def google_clauses(agent):
 def acp_tool_words(agent):
     """The words of the adapter of the agent's ACP program for its own tools and for the fleet's
     (acp_programs.Program.tool_words), or None for an agent whose runtime has another driver, so that the start text
-    of a Claude or a Codex session stays as it was (the coordinator's decision D31, the sixth review's P3)."""
+    of a Claude or a Codex session stays as it was (the coordinator's decision D31, the sixth review's P3). A helper
+    without WEB_MCP starts the program with its own page tool, so the Web box keeps the words for that tool. read_row
+    only (start_features): start_text runs in admit_task's transaction."""
     runtime = (agents().get(agent) or {}).get("runtime")
     if runtime_fact(runtime, "driver") != "acp":
         return None
-    return acp_programs.ADAPTERS.get(runtime_fact(runtime, "acp_adapter"), acp_programs.Program).tool_words
+    program = acp_programs.ADAPTERS.get(runtime_fact(runtime, "acp_adapter"), acp_programs.Program)
+    if program.own_web_words and WEB_MCP not in start_features(agent):
+        return dict(program.tool_words, web=program.own_web_words)
+    return program.tool_words
 
 
 def can_clause(agent, can, join):
@@ -12952,9 +12966,13 @@ def named_task(agent, task_id):
     return None if t is None or narrowed_from(t, session_scope(agent), agent) else t
 
 
+def activity_tool(tool):
+    return page_tool_title(tool) or tool
+
+
 def activity(task_id, tool=None):
     # plan C9: activity is no event that clears the Stalled mark; a new turn, a message, a hold or a new attempt does
-    q("UPDATE tasks SET last_activity=?, last_tool=COALESCE(?, last_tool) WHERE id=?", (now(), tool, task_id))
+    q("UPDATE tasks SET last_activity=?, last_tool=COALESCE(?, last_tool) WHERE id=?", (now(), activity_tool(tool), task_id))
     duty_first_step(task_id, now())             # owner API 1.13: the first step of this task's case
     if tool:        # the session is moving again, so nobody needs to look at its screen any more
         q("UPDATE tasks SET waiting_on=NULL WHERE id=? AND waiting_on='its screen'", (task_id,))
@@ -13405,6 +13423,7 @@ def doing_words(call):
     the call's output is in it. `call` is a cleaned tool_call record (clean_record). R20: call_capability has the
     words of the tool that its title names (Claude Code's title names it, Codex's does not), and enable_capabilities
     is a search for tools."""
+    call = page_read_record(call)
     if call.get("says"):
         return call["says"]
     parts = (call.get("title") or "").split(": ")
@@ -13454,6 +13473,8 @@ def task_turns():
         busy = turn_busy(state)
         if busy or state.get("turns"):
             doing = state.get("doing") if state.get("running") else None
+            if doing == "Using fleet_web":
+                doing = "Reading a web page"
             out[r["task"]] = {"works": busy, "doing": doing if isinstance(doing, str) and doing.strip() else None}
     return out
 
@@ -32699,9 +32720,11 @@ def chat_item(r):
         # else's server, and a login registered after the item was queued was never masked by guard.
         # Hidden characters go before the mask, with no line about them: a person reads this (hidden_stripped). Its
         # log line goes to the hub's output: chat_give calls this inside its transaction, and log() commits.
-        text, line = hidden_stripped(r["text"], f"outbound chat item {r['id']}", told=False)
+        text, line, fault = hidden_checked(r["text"], f"outbound chat item {r['id']}", told=False)
         if line:
             print(f"hub: {line}", flush=True)
+        if fault:
+            return None
         item.update(chat=r["chat"], recipient=r["recipient"], text=mask_secrets(text),
                     reply_to=r["reply_to"],
                     prefix=None)        # 17.5: one agent for each account, so no name before the text
@@ -32773,9 +32796,14 @@ def chat_give(t0, limit=50, files=False):
                 DB.execute("UPDATE chat_out SET state='failed', error=?, updated=? WHERE id=?",
                            ("a file of this message is no longer on the hub", t0, r["id"]))
                 continue
+            item = chat_item(r)
+            if item is None:
+                DB.execute("UPDATE chat_out SET state='failed', error=?, updated=? WHERE id=?",
+                           ("the hub could not check the message text", t0, r["id"]))
+                continue
             DB.execute("UPDATE chat_out SET state=?, given=?, updated=? WHERE id=?",
                        ("sending" if r["kind"] == "message" else "done", t0, t0, r["id"]))
-            out.append(chat_item(r))
+            out.append(item)
     return out
 
 
@@ -72346,6 +72374,7 @@ def shell_off_note(owner, task_id, giver):
 # reaches every host anyway; so does one whose Browser box is on, because a browser task of it opens every host in
 # Chrome; and so does an agent on a runtime that cannot be held to a list of tools.
 WEB_SEARCH, WEB_PAGES = "WebSearch", "WebFetch"
+WEB_MCP = "web_mcp"     # the helper feature of page reads through fleet_web, which checks each redirect's host
 WEB_HOSTS = "web_hosts"         # the helper feature (lifecycle.FEATURES), the owner feature and the field
 
 
@@ -72389,10 +72418,13 @@ def web_hosts_text(agent, task_id):
     hosts = closed_extra(agent, row["responsibility"] if row else None, task=task_id)["shell_off"].get(WEB_HOSTS)
     if not hosts:
         return ""
+    if WEB_MCP not in start_features(agent):        # an older helper's page tool follows a redirect to www.<host>
+        return (f" Your page reads ({WEB_PAGES}) open only on the hosts of your host list: {web_hosts_words(hosts)}. "
+                f"A page on another host does not open, also when a web search names it or a listed page sends you to "
+                f"it (only a listed host's own www. name opens that way): do not try another address for it. Web "
+                f"search itself is not limited by the list.")
     return (f" Your page reads ({WEB_PAGES}) open only on the hosts of your host list: {web_hosts_words(hosts)}. A "
-            f"page on another host does not open, also when a web search names it or a listed page sends you to it "
-            f"(only a listed host's own www. name opens that way): do not try another address for it. Web search "
-            f"itself is not limited by the list.")
+            f"page on another host does not open, including after a redirect. Web search itself is not limited by the list.")
 
 
 def typed_list(value, what):
@@ -73370,7 +73402,7 @@ def board_html():
             if t["check_note"]:
                 result += f" ({t['check_note']})"
         follows = f" <span class='muted'>follows {tref(t['follows'])}</span>" if t["follows"] else ""
-        tool = f" <span class='muted'>({esc(t['last_tool'])})</span>" if t["last_tool"] else ""
+        tool = f" <span class='muted'>({esc(activity_tool(t['last_tool']))})</span>" if t["last_tool"] else ""
         p.append(f"<tr><td><b>{tref(t['id'])}</b> {esc(t['title'])}{follows}<br><span class='muted'>Done when: "
                  f"{esc(t['done_when'])} | needs: {esc(t['needs'])}</span></td><td>{esc(t['owner'])}</td>"
                  f"<td><span class='state s-{esc(t['state'])}'>{esc(t['state'])}</span></td>"
@@ -80374,6 +80406,7 @@ def clean_record(e):
                 return None
             d.update(title=text_field(e.get("title"), 300, False, sent_cut=True), kind=e["kind"],
                      server=text_field(e["server"], 60, False) if isinstance(e.get("server"), str) else None)
+            d = page_read_record(d)
             changes = [c for c in e.get("changes") or [] if isinstance(c, dict) and isinstance(c.get("path"), str)
                        and c["path"].strip() and c.get("action") in ("add", "modify", "delete", "move")] \
                 if isinstance(e.get("changes"), list) and e["kind"] in ("edit", "delete", "move") else []
@@ -108669,6 +108702,7 @@ class Handler(BaseHTTPRequestHandler):
         rows = q("SELECT * FROM thread_events WHERE task=? AND id>? ORDER BY id LIMIT ?", (int(task_id), after, limit + 1))
         events = [dict(json.loads(r["data"]), id=r["id"], attempt=r["attempt"], session=r["session"], seq=r["seq"],
                        ts=r["ts"], type=r["type"]) for r in rows[:limit]]
+        events = [page_read_record(event) if event["type"] == "tool_call" else event for event in events]
         answer = dict(db=generation, task=int(task_id), events=events, next=events[-1]["id"] if events else after,
                       more=len(rows) > limit)
         if raw_gone(int(task_id)):

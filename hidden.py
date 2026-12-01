@@ -46,6 +46,7 @@ call, so it must load fast.
 import re
 import unicodedata
 
+WITHHELD = "[content withheld: hidden-character filter fault]"
 TAGS = range(0xE0000, 0xE0080)
 VARIATION = frozenset([*range(0xFE00, 0xFE10), *range(0xE0100, 0xE01F0), 0x180B, 0x180C, 0x180D, 0x180F])
 JOINERS = frozenset([0x200C, 0x200D])
@@ -106,7 +107,8 @@ _CLASS = _ranges(INVISIBLE)
 _PAIR = r"\\u[dD][89abAB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}"
 _ONE = r"\\u[0-9a-fA-F]{4}"
 # The fast first test: no invisible character and no escape means nothing to do.
-FIRST = re.compile(f"[{_CLASS}]|\\\\u")
+SURROGATES = re.compile(r"[\ud800-\udfff]")
+FIRST = re.compile(f"[{_CLASS}\ud800-\udfff]|\\\\u")
 UNIT = re.compile(f"[{_CLASS}]|{_PAIR}|{_ONE}")
 RAW = re.compile(f"[{_CLASS}]")
 _RAW_TAG = re.compile("[\U000E0000-\U000E007F]")
@@ -316,14 +318,19 @@ def strip_hidden(text, escapes=True):
         return text, 0, 0
     if not FIRST.search(text):
         return text, 0, 0
-    removed = tags = 0
+    # JSON decodes valid escape pairs as one scalar. Replace each remaining
+    # surrogate before two of them can become adjacent during filtering.
+    text, removed = SURROGATES.subn("\ufffd", text)
+    tags = 0
     if len(text) > DENSE and not text.isascii():
         clean, n = RAW.subn("", text)           # rule 6: a text that is mostly hidden characters
         if n > DENSE:
             tags = len(text) - len(_RAW_TAG.sub("", text))
-            removed, text = n, clean
+            removed += n
+            text = clean
     clean, n, t = _rule(text, escapes)
-    return clean, removed + n, tags + t
+    clean, replaced = SURROGATES.subn("\ufffd", clean)
+    return clean, removed + n + replaced, tags + t
 
 
 def skeleton(text):
@@ -343,3 +350,23 @@ def count_line(removed, tags, who="The hub", what="this text"):
     """The one line that says what was removed. It never quotes the removed characters."""
     return (f"{who} removed {removed} hidden character{'' if removed == 1 else 's'} from {what} "
             f"(tag characters: {tags}).")
+
+
+def clean_value(value, count):
+    """Clean every JSON string, including member names. Reject two names that become the same."""
+    if isinstance(value, str):
+        clean, removed, tags = strip_hidden(value, escapes=False)
+        count[0] += removed
+        count[1] += tags
+        return clean
+    if isinstance(value, list):
+        return [clean_value(item, count) for item in value]
+    if isinstance(value, dict):
+        out = {}
+        for key, item in value.items():
+            name = clean_value(key, count)
+            if name in out:
+                raise ValueError("two field names have the same visible text")
+            out[name] = clean_value(item, count)
+        return out
+    return value

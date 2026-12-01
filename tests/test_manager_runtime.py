@@ -190,7 +190,9 @@ class Records(Base):
                 self.assertIn(APPROVE, words)
                 self.assertEqual('mcp_servers.fleet.bearer_token_env_var="FLEET_SESSION_TOKEN"' in words, bool(token))
         claude = fleet.launch_words(fleet.manager_start("manager", CLAUDE, "g1", None)[0])
-        self.assertNotIn("--mcp-config", claude)                        # Claude without a key: as before
+        servers = json.loads(Path(claude[claude.index("--mcp-config") + 1]).read_text())["mcpServers"]
+        self.assertEqual(servers["fleet"], {"type": "http", "url": "http://127.0.0.1:9/mcp/manager"})
+        self.assertEqual(servers[fleet.WEB_SERVER]["args"][-2:], ["web-mcp", "--public-web"])
 
     def test_a_codex_record_that_is_not_valid_or_not_found_stops_the_start_and_stays(self):
         for record, why in (({"marker": "../x", "session": None}, "is not valid"),

@@ -136,7 +136,7 @@ def primary_instruction(agent, task, needs):
 
 class Runner:
     def __init__(self, agent, task, attempt, generation, prompt, command, http=fleet.http, session="", model=None,
-                 effort=None, needs="screen", rules=None):
+                 effort=None, needs="screen", rules=None, web_server=None):
         if not agent or not generation or not task.startswith("T-") or not task[2:].isdigit() or int(attempt) < 1:
             raise ValueError("A screen runner requires an agent, task, attempt and generation")
         if needs not in ("none", "browser", "screen"):
@@ -145,6 +145,7 @@ class Runner:
         self.rules = list(rules or ())      # the parts of the rules that the hub named (FLEET_RULES): none, as before
         # A screen task: the agent's screen settings (owner API 1.11). Another task: its primary settings. None: the
         # default of that runtime's account.
+        self.web_server = web_server
         self.model, self.effort = model, effort
         self.models = []                    # without a model: the pages of model/list (default_model)
         self.off = PRIMARY_OFF.get(needs, ())      # the features that this process must give as off (features_off)
@@ -374,6 +375,8 @@ class Runner:
             config = {"mcp_servers.fleet.url":url,"mcp_servers.fleet.tool_timeout_sec":120,
                       "mcp_servers.fleet.default_tools_approval_mode":"approve","features.multi_agent":False,
                       "features.browser_use_full_cdp_access":False,"project_doc_max_bytes":0}
+            if self.web_server is not None:
+                config.update(fleet.codex_options(fleet.WEB_SERVER, {fleet.WEB_SERVER: self.web_server}))
             if os.environ.get("FLEET_SESSION_TOKEN"):     # owner API 1.12: the session credential, from the environment
                 config["mcp_servers.fleet.bearer_token_env_var"] = "FLEET_SESSION_TOKEN"
             # A primary task's thread is a saved session of the primary Codex, which the primary usage reading counts
@@ -538,7 +541,25 @@ def main():
     parser.add_argument("--model")
     parser.add_argument("--effort")
     parser.add_argument("--needs", choices=("none", "browser", "screen"), default="screen")
+    web = parser.add_mutually_exclusive_group()
+    web.add_argument("--public-web", action="store_true")
+    web.add_argument("--allow-hosts")
     args = parser.parse_args()
+    # FLEET_WEB_HOSTS (fleet.session_command): the fleet_web server's hosts as JSON, null for every public host, and
+    # empty for no server. A helper gives them as a variable, which a runner from before ignores; the options stay.
+    web_server = None
+    if args.public_web:
+        web_server = {"web_fetch": None}
+    elif args.allow_hosts is not None:
+        web_server = {"web_fetch": args.allow_hosts.split(",") if args.allow_hosts else []}
+    elif os.environ.get("FLEET_WEB_HOSTS"):
+        try:
+            hosts = json.loads(os.environ["FLEET_WEB_HOSTS"])
+        except ValueError:
+            hosts = False
+        if hosts is not None and not (isinstance(hosts, list) and all(isinstance(h, str) for h in hosts)):
+            fleet.die("FLEET_WEB_HOSTS is not null or a list of hosts")
+        web_server = {"web_fetch": hosts}
     if args.prompt is None:
         try:
             args.prompt = prompt_from(args.prompt_file)
@@ -561,8 +582,8 @@ def main():
     # FLEET_RULES: the parts of the rules that the hub named for this task, joined by commas (fleet.session_command)
     runner = Runner(agent, os.environ.get("FLEET_TASK", ""), os.environ.get("FLEET_ATTEMPT", "0"),
                     os.environ.get("FLEET_GENERATION", ""), args.prompt, command,
-                    session=os.environ.get("FLEET_SESSION", ""), model=args.model, effort=args.effort, needs=args.needs,
-                    rules=[part for part in os.environ.get("FLEET_RULES", "").split(",") if part])
+                    session=os.environ.get("FLEET_SESSION", ""), model=args.model, effort=args.effort,
+                    needs=args.needs, web_server=web_server, rules=[part for part in os.environ.get("FLEET_RULES", "").split(",") if part])
     try:
         return runner.run()
     except (OSError, ValueError, RuntimeError) as exc:

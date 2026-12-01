@@ -318,8 +318,9 @@ class Helper(unittest.TestCase):
         self.assertFalse(command.startswith(". "))          # no env file at all: no value of the session's own
         _, _, option = self.parts(command)
         config = self.private(option("--mcp-config"))
-        self.assertEqual(config["mcpServers"]["crm"], {"type": "http", "url": CRM["url"],
-                                                       "headers": {"Authorization": "Bearer tok_case_1.secret-token"}})
+        server = config["mcpServers"]["crm"]
+        self.assertEqual(server["args"][-5:], ["mcp-http", "--url-env", "FLEET_TOOL_PROXY_URL", "--bearer-env", "FLEET_MCP_CRM"])
+        self.assertEqual(server["env"], {"FLEET_TOOL_PROXY_URL": CRM["url"], "FLEET_MCP_CRM": "tok_case_1.secret-token"})
         self.assertIn("mcp__crm__*", self.private(option("--settings"))["permissions"]["allow"])
         without = self.parts(self.build(env={"FLEET_TOOLS": "crm"}, closed={"servers": ["crm"]}))[2]
         self.assertNotIn("crm", self.private(without("--mcp-config"))["mcpServers"])    # no token: no server
@@ -391,7 +392,7 @@ class Helper(unittest.TestCase):
         words = shlex.split(command)
         self.assertNotIn("tok_case_2", command)
         config = json.loads(Path(words[words.index("--mcp-config") + 1]).read_text())
-        self.assertEqual(config["mcpServers"]["crm"]["headers"], {"Authorization": "Bearer tok_case_2.secret-token"})
+        self.assertEqual(config["mcpServers"]["crm"]["env"]["FLEET_MCP_CRM"], "tok_case_2.secret-token")
         env_file = [Path(p) for p in self.sessions.iterdir() if p.suffix == ".env"]
         self.assertTrue(all("tok_case_2" not in p.read_text() for p in env_file))
 

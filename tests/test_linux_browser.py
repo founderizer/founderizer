@@ -752,7 +752,10 @@ class BrowserStart(unittest.TestCase):
                                           generation="g1", session="s1", browser=tool)
         self.assertIsNone(lifecycle.MCP_NAME.fullmatch(fleet.BROWSER_SERVER))
         server = json.loads(Path(claude[claude.index("--mcp-config") + 1]).read_text())["mcpServers"][fleet.BROWSER_SERVER]
-        self.assertEqual({k: server[k] for k in ("command", "args", "env")}, checked)
+        boundary = server["args"].index("mcp-stdio")
+        self.assertEqual(server["args"][boundary:], ["mcp-stdio", "--", checked["command"], *checked["args"]])
+        self.assertEqual(server["env"], checked["env"])
+        wrapped = {k: server[k] for k in ("command", "args", "env")}
         self.assertNotIn("--chrome", claude)
         allow = json.loads(claude[claude.index("--settings") + 1])["permissions"]["allow"]
         self.assertEqual(sorted(a for a in allow if "browser" in a or "chrome" in a),
@@ -763,7 +766,7 @@ class BrowserStart(unittest.TestCase):
         options = dict(w.split("=", 1) for w in shlex.split(said[7:]) if w.startswith(key))
         self.assertEqual({"command": json.loads(options[key + "command"]), "args": json.loads(options[key + "args"]),
                           "env": {k[len(key + "env."):]: json.loads(v) for k, v in options.items()
-                                  if k.startswith(key + "env.")}}, checked)
+                                  if k.startswith(key + "env.")}}, wrapped)
         self.assertEqual(options[key + "default_tools_approval_mode"], '"approve"')
         self.assertEqual(json.loads(options[key + "enabled_tools"]), sorted(fleet.BROWSER_MCP_TOOLS))
 

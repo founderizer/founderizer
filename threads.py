@@ -227,6 +227,24 @@ def mcp_kind(tool):
     return "read" if tool.startswith(READ_ONLY_MCP) else "other"
 
 
+def page_tool_title(title, server=None):
+    """The native title of a fleet page read, including details from an older helper."""
+    if not isinstance(title, str) or server not in (None, "fleet_web"):
+        return None
+    if title.startswith("fleet_web: "):
+        title, server = title[len("fleet_web: "):], "fleet_web"
+    name, separator, detail = title.partition(": ")
+    if (server == "fleet_web" and name == "WebFetch" or
+            name in ("mcp__fleet_web__WebFetch", "mcp__fleet_web.WebFetch", "fleet_web_WebFetch", "fleet_web.WebFetch")):
+        return "WebFetch" + separator + detail
+    return None
+
+
+def page_read_record(call):
+    title = page_tool_title(call.get("title"), call.get("server"))
+    return dict(call, title=title, kind="fetch", server=None) if title is not None else call
+
+
 def line_count(text):
     return len(str(text).splitlines()) if text else 0
 
@@ -448,6 +466,8 @@ class Translator:
     def number(self, made, ts):
         out = []
         for record in made:
+            if record["type"] == "tool_call":
+                record = page_read_record(record)
             self.seq += 1
             out.append(dict(record, seq=self.seq, ts=record.pop("ts", ts) if "ts" in record else ts))
         return out
@@ -718,6 +738,7 @@ class Translator:
 
     def claude_call(self, block):
         call, name = clip(block["id"], 100), str(block.get("name") or "tool")
+        name = page_tool_title(name) or name
         args = block.get("input") if isinstance(block.get("input"), dict) else {}
         if name == "TodoWrite" and isinstance(args.get("todos"), list):
             self.silent.add(call)

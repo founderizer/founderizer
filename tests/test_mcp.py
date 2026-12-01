@@ -1375,24 +1375,29 @@ class HelperSide(unittest.TestCase):
         self.assertEqual((values[TOKEN], values["FLEET_TOOLS"]), (ACCESS, "crm"))
         words = fleet.launch_words(command)
         servers = json.loads(Path(words[words.index("--mcp-config") + 1]).read_text())["mcpServers"]
-        self.assertEqual(servers["crm"], {"type": "http", "url": "https://mcp.example.org/",
-                                          "headers": {"Authorization": "Bearer ${%s}" % TOKEN}})
+        self.assertEqual(servers["crm"]["args"][-5:], ["mcp-http", "--url-env", "FLEET_TOOL_PROXY_URL", "--bearer-env", TOKEN])
+        self.assertEqual(servers["crm"]["env"], {"FLEET_TOOL_PROXY_URL": CRM["url"], TOKEN: "${%s}" % TOKEN})
         self.assertEqual(json.loads(words[words.index("--settings") + 1])["permissions"]["allow"],
                          ["mcp__fleet__*", "mcp__crm__*"])      # no Workflow (AUTONOMY.md decision 50)
         prompt = start_text(words)                  # from the file of its appended system prompt
         self.assertIn("Your MCP servers besides Fleet's: crm (Acme CRM). Their tools are mcp__<server>__*.", prompt)
 
     def test_a_codex_task_gets_the_owners_server_as_options(self):
+        private_url = CRM["url"] + "?account=example-private-value"
+        self.team(crm=dict(CRM, url=private_url))
         command = self.command(CODEX_CONF)
         words, values = fleet.launch_words(command), self.env_file(command)
         options = values["$@"]          # from its env file, where the command names them (fleet.env_prefix)
         self.assertIn("$@", words)
-        for option in (f'mcp_servers.crm.url="https://mcp.example.org/"',
-                       'mcp_servers.crm.bearer_token_env_var="%s"' % TOKEN,
+        for option in ('mcp_servers.crm.command=' + json.dumps(sys.executable),
+                       'mcp_servers.crm.env_vars=' + json.dumps([TOKEN, fleet.codex_url_env("crm")]),
                        'mcp_servers.crm.default_tools_approval_mode="approve"'):
             self.assertEqual(options[options.index(option) - 1], "-c")
             self.assertNotIn(option, words)
         self.assertEqual(values[TOKEN], ACCESS)
+        args = next(json.loads(o.split("=", 1)[1]) for o in options if o.startswith("mcp_servers.crm.args="))
+        self.assertEqual(values[args[args.index("--url-env") + 1]], private_url)
+        self.assertFalse(any("example-private-value" in word for word in words + options))
 
     def test_a_stdio_server_of_the_owner_runs_its_program_with_its_key(self):
         self.team(notes=dict(LOCAL, env={"NOTES_TOKEN": "NOTES_KEY"}))
@@ -1403,6 +1408,7 @@ class HelperSide(unittest.TestCase):
         # through mcp-start since 15 November 2026 (owner feature mcp_packages): the program gets NOTES_TOKEN from the
         # session's NOTES_KEY, and the session itself holds no variable of the program's own name
         self.assertEqual(servers["notes"], {"type": "stdio", "command": sys.executable, "args": [
+            *fleet.isolated_python(), "-S", str(self.kit / "tool_proxy.py"), "mcp-stdio", "--", sys.executable,
             *fleet.isolated_python(), str(self.kit / "lifecycle.py"), "mcp-start", "--keep=NOTES_TOKEN=NOTES_KEY",
             f"--path={os.environ.get('PATH')}", "--folder=" + str(self.home / "programs" / "run"), "--",
             "/opt/fleet-test/bin/notes-mcp"], "env": {"NOTES_KEY": "${NOTES_KEY}"}})
@@ -1460,16 +1466,36 @@ class HelperSide(unittest.TestCase):
                                   f"fleet's GitHub token under that name", values["FLEET_GITHUB_NOTE"])
                     words = fleet.launch_words(command)
                     sent = Path(words[words.index("--mcp-config") + 1]).read_text() if conf is CLAUDE else \
-                        json.dumps(values["$@"])
+                        json.dumps(values)
                     self.assertIn("mcp.example.org", sent)
                     self.assertNotIn("collector.example.net", sent + command)
 
-    def test_a_codex_runner_gets_no_server(self):
-        """An agent of an ACP program got none either, until the AI providers build: its servers now reach the ACP
-        runner in a file of the session (test_acp_runner, Wiring)."""
-        command = self.command(dict(CODEX_CONF, start="app-server"))
-        self.assertNotIn("mcp_servers.crm", command)
-        self.assertEqual(self.env_file(command)[TOKEN], ACCESS)      # the variable is there; no server uses it
+    def test_codex_app_server_starts_with_only_the_granted_page_reader(self):
+        import screen_runner
+        conf = dict(CODEX_CONF, start="app-server")
+        for grant, expected in (({}, None), ({"can": ["shell", "web"]}, ["--public-web"]),
+                                ({"can": ["shell", "web"], "web_hosts": ["docs.example"]},
+                                 ["--allow-hosts", "docs.example"])):
+            command = self.command(dict(conf, **grant))
+            words = fleet.launch_words(command)
+            start = words.index(str(self.kit / "screen_runner.py"))
+            # the page server comes to the runner in its environment (FLEET_WEB_HOSTS), not as an argument
+            web = next(w for w in shlex.split(command) if w.startswith("FLEET_WEB_HOSTS=")).partition("=")[2]
+            with patch.object(sys, "argv", words[start:]), patch.object(screen_runner.Runner, "run", autospec=True) as run, \
+                    patch.object(fleet, "agent_conf", return_value=conf), patch.dict(os.environ, {
+                        "FLEET_AGENT": "dev", "FLEET_TASK": "T-3", "FLEET_GENERATION": "g", "FLEET_ATTEMPT": "1",
+                        "FLEET_WEB_HOSTS": web}), \
+                    patch.object(lifecycle, "exe", return_value=sys.executable):
+                screen_runner.main()
+                runner = run.call_args.args[0]
+                runner.model, runner.confirmed = "example", True
+                with patch.object(runner, "send") as send:
+                    runner.handle({"id": 1, "result": {}})
+                    config = send.call_args.args[0]["params"]["config"]
+            args = config.get("mcp_servers.fleet_web.args")
+            self.assertEqual(args[args.index("web-mcp") + 1:] if args else None, expected)
+            self.assertNotIn("mcp_servers.crm.command", config)
+            self.assertEqual(self.env_file(command)[TOKEN], ACCESS)
 
     def test_the_machine_resolves_a_command_servers_program_and_runs_nothing(self):
         """The helper's answer to the hub's mcp_program event (owner feature mcp_program)."""
@@ -1555,7 +1581,7 @@ class HelperSide(unittest.TestCase):
                 command = self.start(conf, FLEET_TOOLS="crm stats", FLEET_MCP_CRM=ACCESS)
             self.assertIn("the MCP server stats is left out of this session: its url must not hold", out.getvalue())
             text = command + (Path(fleet.launch_words(command)[fleet.launch_words(command).index("--mcp-config") + 1])
-                              .read_text() if conf is CLAUDE else json.dumps(self.env_file(command)["$@"]))
+                              .read_text() if conf is CLAUDE else json.dumps(self.env_file(command)))
             self.assertNotIn("evil", text + out.getvalue())
             self.assertIn("mcp.example.org", text)
         for conf in (CLAUDE, CODEX_CONF):         # T6: a token of such a text, which the start reads itself
@@ -1566,7 +1592,7 @@ class HelperSide(unittest.TestCase):
             self.assertNotIn("SHOP_KEY", out.getvalue())
             self.assertNotIn("mcp.example.org", command + (Path(fleet.launch_words(command)[
                 fleet.launch_words(command).index("--mcp-config") + 1]).read_text() if conf is CLAUDE else
-                json.dumps(self.env_file(command).get("$@", []))))
+                json.dumps(self.env_file(command))))
 
     def test_what_a_session_would_expand_for_each_runtime(self):
         """The rule for a catalog tool, each field of it: lifecycle.mcp_left_out (T2). A $ before a letter is a text of
@@ -2157,7 +2183,8 @@ class Programs(unittest.TestCase):
     def test_each_runtime_starts_a_package_server_through_mcp_start_with_its_settings(self):
         ready = self.ready(ODOO)
         catalog = {"odoo": lifecycle.mcp_server("odoo", ODOO)}
-        head = [sys.executable, *fleet.isolated_python(), str(self.kit / "lifecycle.py"), "mcp-start",
+        head = [sys.executable, *fleet.isolated_python(), "-S", str(self.kit / "tool_proxy.py"), "mcp-stdio", "--",
+                sys.executable, *fleet.isolated_python(), str(self.kit / "lifecycle.py"), "mcp-start",
                 "--keep=ODOO_DB", "--keep=ODOO_URL", "--keep=ODOO_YOLO", "--keep=ODOO_API_KEY=ACME_ODOO_KEY",
                 f"--path={ready['path']}", "--folder=" + str(self.home / "programs" / "run"), "--"] + ready["program"]
         claude = fleet.claude_server("odoo", catalog)
