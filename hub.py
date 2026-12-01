@@ -867,10 +867,18 @@ UUID_TEXT = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 def q(sql, args=()):
     if SNAP.conn is not None:           # a read of the state, from its own moment of the records (state_moment)
         return SNAP.conn.execute(sql, args).fetchall()
+    return execute_committed(sql, args)
+
+
+def execute_committed(sql, args, insert=False):
+    """One statement on the hub's writer, committed: its rows, or with `insert` its lastrowid. A statement that SQLite
+    refuses raises, and what it wrote is gone with it (commit)."""
     with LOCK:
-        rows = DB.execute(sql, args).fetchall()
+        ensure_topics_wired()
+        cursor = DB.execute(sql, args)
+        result = cursor.lastrowid if insert else cursor.fetchall()
         commit()
-        return rows
+        return result
 
 
 def q1(sql, args=()):
@@ -879,10 +887,7 @@ def q1(sql, args=()):
 
 
 def ins(sql, args=()):
-    with LOCK:
-        cur = DB.execute(sql, args)
-        commit()
-        return cur.lastrowid
+    return execute_committed(sql, args, insert=True)
 
 
 def read_rows(sql, args=()):
@@ -904,6 +909,45 @@ def read_row(sql, args=()):
     return rows[0] if rows else None
 
 
+SQLITE_INTEGER = re.compile(r"([+-]?)([0-9]+)")
+SQLITE_NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")     # no two parts that
+                                                                                            # take the same digits
+SQLITE_SPACE = " \t\n\v\f\r"        # what SQLite skips around a number in text (sqlite3AtoF)
+
+
+def sqlite_id(value):
+    """The integer row id that `id=?` finds for a value of event metadata, as SQLite's integer affinity reads it: an
+    int (not a bool), a whole finite float, or text of a decimal number in ASCII with SQLite's spaces around it, such
+    as "7", " +7 ", "0007", "7.0" or "7e0". None for anything else, and for a number outside a 64-bit row id."""
+    if isinstance(value, str):
+        text = value.strip(SQLITE_SPACE)
+        integer = SQLITE_INTEGER.fullmatch(text)
+        if integer:                             # digits alone: exactly, without float's rounding
+            digits = integer.group(2).lstrip("0") or "0"
+            if len(digits) > 19:
+                return None
+            value = int(integer.group(1) + digits)
+        elif SQLITE_NUMBER.fullmatch(text):
+            value = float(text)
+        else:
+            return None
+    if isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            return None
+        value = int(value)
+    if isinstance(value, int) and not isinstance(value, bool) and -(1 << 63) <= value < (1 << 63):
+        return value
+    return None
+
+
+def rows_in(sql, ids, *args):
+    """Read all distinct row ids with one bound parameter, including batches above SQLite's variable limit."""
+    ids = sorted({n for value in ids if (n := sqlite_id(value)) is not None})
+    if not ids:
+        return []
+    return read_rows(sql.format("SELECT value FROM json_each(?)"), (*args, json.dumps(ids)))
+
+
 @contextlib.contextmanager
 def transaction():
     """Plain DB.execute statements that commit together or not at all. q, q1, ins, emit and kv_get each commit at
@@ -916,6 +960,7 @@ def transaction():
         if getattr(TX, "open", 0):
             raise RuntimeError("transaction() does not nest: an inner block's commit commits the outer block's "
                                "half-written rows. Inside one, call the *_rows form of the write, which joins it.")
+        ensure_topics_wired()
         TX.open = 1
         try:
             yield
@@ -1096,6 +1141,238 @@ def state_moment():
             reader_back(conn, turn)
 
 
+# ---------------------------------------------------------------- the long waits' wake-up (R12)
+#
+# The long waits of the helpers, the bridge, a hook and a tool call (Handler.events, Handler.bridge_out,
+# Handler.hook_permission, job_wait, deliver_outputs) read their rows again every 0.3 or 0.5 seconds, each time under
+# LOCK, whether anything had changed or not: forty such waits made about a hundred reads a second on a hub that did
+# nothing. Now a wait reads the count of its topic (TOPICS.seq) before it reads its rows, and when they hold nothing
+# for it, it waits for that count to move (TOPICS.wait): no read and no clock in between. SQLite's own triggers name
+# the topics of the rows that a transaction writes, whatever wrote them (q, ins or DB.execute), and they move at the
+# commit, once every reader sees those rows (commit); a rollback moves none. A count that moved between the read of
+# the rows and the wait ends the wait at once, so no change is lost there.
+#
+# The topics: "agent:<name>", the events of that agent and the session credentials of its sessions; EVERY_AGENT, each
+# change of the state that the apps wait for too (changed), which a helper's delivery reads beside its own events;
+# "bridge", the outbound queue of the chat apps and their Pause all; "perm:<id>", the decision of a permission prompt;
+# "job:<id>", a helper's job; "outputs:<task id>", the files of a send of a task's folder; "kit", a commit that moved
+# the configuration ref.
+
+EVERY_AGENT = "agent:*"
+DELIVERY_GATHER = 0.5           # seconds from one round of a helper's delivery to a round that a change elsewhere woke
+
+
+class WaitTopics:
+    """Counts of named topics, and waits for them to move.
+
+    Each bump takes the next number of one count for the whole hub, and its topic keeps it: a topic's count only grows,
+    and a wait on several topics needs one number, the highest of theirs (seq). A waiter puts an Event of its own under
+    each of its topics with the same hold of `lock` as its look at the counts, and a bump sets the Events of its topic's
+    waiters: a bump wakes only those threads, and none is lost between the look and the wait.
+
+    Its memory is bounded: the newest `kept` topics keep their counts, and so do the topics that a thread waits on. A
+    topic that leaves reads `floor`, the highest count that left, from then on: a waiter that read it before wakes once
+    more than it needed, never once less."""
+
+    def __init__(self, kept=4096):
+        self.lock = threading.Lock()
+        self.counts = collections.OrderedDict()     # topic: the number of its newest bump, the oldest bump first
+        self.number = 0                             # the newest number that a bump took
+        self.floor = 0                              # the count of a topic that is not in counts
+        self.waiters = {}                           # topic: the Events of the threads that wait on it now
+        self.on_stop = set()                        # wakes waits parked before shutdown, once (wake_all)
+        self.kept = kept
+        self.written_by_db = {}                     # id(connection): True once its triggers ran (pending)
+        self.written_lock = threading.Lock()
+
+    def read(self, topics):
+        return max((self.counts.get(t, self.floor) for t in topics), default=self.floor)
+
+    def seq(self, *topics):
+        """The highest count of these topics now: read it before the rows, and give it to wait."""
+        with self.lock:
+            return self.read(topics)
+
+    def bump(self, *topics):
+        """These topics moved: each thread that waits on one of them wakes."""
+        if not topics:
+            return
+        with self.lock:
+            for topic in topics:
+                self.number += 1
+                self.counts[topic] = self.number
+                self.counts.move_to_end(topic)
+                for event in self.waiters.get(topic, ()):
+                    event.set()
+            self.prune()
+
+    def bump_every(self):
+        """Every topic moved: a commit that wrote on a connection whose triggers do not name all that it wrote (commit).
+        Each count reads the new floor, so a wait wakes also when it read its count and did not park yet."""
+        with self.lock:
+            self.number += 1
+            self.floor = self.number
+            self.counts.clear()
+            for events in self.waiters.values():
+                for event in events:
+                    event.set()
+
+    def prune(self):
+        """Under lock, drop the oldest unwaited counts when the limit is exceeded."""
+        if len(self.counts) > self.kept:
+            for topic in list(self.counts):
+                if len(self.counts) <= self.kept // 2:
+                    break
+                if topic not in self.waiters:
+                    self.floor = max(self.floor, self.counts.pop(topic))
+
+    def wait(self, topics, since, timeout, stop=True):
+        """Wait until a count of `topics` is past `since` (seq), for at most `timeout` seconds, or until shutdown.
+        A caller with stop=False can wait again during shutdown for a result that is still due. Return the highest
+        count. The caller reads the rows."""
+        event = threading.Event()
+        with self.lock:
+            stopping = STOPPING.is_set()
+            if self.read(topics) > since or timeout <= 0 or stop and stopping:
+                return self.read(topics)
+            for topic in topics:
+                self.waiters.setdefault(topic, set()).add(event)
+            if not stopping:
+                self.on_stop.add(event)
+        try:
+            event.wait(timeout)
+        finally:
+            with self.lock:
+                for topic in topics:
+                    left = self.waiters.get(topic)
+                    if left is not None:
+                        left.discard(event)
+                        if not left:
+                            del self.waiters[topic]
+                self.on_stop.discard(event)
+                self.prune()
+                seen = self.read(topics)
+        return seen
+
+    def waiting(self):
+        """How many threads wait now."""
+        with self.lock:
+            return len({e for events in self.waiters.values() for e in events})
+
+    def wake_all(self):
+        """Wake all callers parked before shutdown so each can apply its own stop rule."""
+        with self.lock:
+            for event in self.on_stop:
+                event.set()
+
+    def write(self, topic, db):
+        """The function of the triggers (topics_wire): the connection's transaction may have rows in temp.hub_pending
+        now, and the topic goes back to the trigger's insert. One flag for each connection, whatever the number of its
+        topics and of its ROLLBACK TO."""
+        with self.written_lock:
+            self.written_by_db[id(db)] = True
+        return topic
+
+    def pending(self, db):
+        """The topics in temp.hub_pending, read only on a connection whose triggers ran since its last commit or
+        rollback; else None. SQLite takes the rows back with their statement, its ROLLBACK TO or its rollback, also
+        when a caller caught the error inside a transaction: an empty set is a transaction whose writes were all
+        undone."""
+        with self.written_lock:
+            if not self.written_by_db.get(id(db)):
+                return None
+        try:
+            return {r[0] for r in db.execute("SELECT topic FROM temp.hub_pending")}
+        except sqlite3.OperationalError:
+            return None         # a new connection with the id of one that closed while its flag stood: no such table
+
+    def undo(self, db):
+        with self.written_lock:
+            self.written_by_db.pop(id(db), None)
+
+
+TOPICS = WaitTopics()
+# TEMP triggers and their pending rows belong to one connection. No backup carries them.
+TOPIC_TRIGGERS = (
+    ("events", "INSERT", "NEW.agent IS NOT NULL", "'agent:' || NEW.agent"),
+    ("events", "UPDATE", "NEW.agent IS NOT NULL", "'agent:' || NEW.agent"),
+    ("session_credentials", "INSERT", "NEW.agent IS NOT NULL", "'agent:' || NEW.agent"),
+    ("session_credentials", "UPDATE", "NEW.agent IS NOT NULL", "'agent:' || NEW.agent"),
+    ("jobs", "UPDATE", "1", "'job:' || NEW.id"),
+    ("prompts", "UPDATE OF decision", "1", "'perm:' || NEW.id"),
+    ("chat_out", "INSERT", "NEW.state='queued'", "'bridge'"),
+    ("chat_out", "UPDATE OF state", "NEW.state='queued'", "'bridge'"),
+    ("kv", "INSERT", "NEW.k='chat_apps_paused'", "'bridge'"),
+    ("kv", "UPDATE", "NEW.k='chat_apps_paused'", "'bridge'"),
+    ("kv", "DELETE", "OLD.k='chat_apps_paused'", "'bridge'"),
+)
+# The row in temp.hub_pending of any row of main that a transaction changed: its commit counts a change (counted).
+# It is in the transaction too, so a transaction whose writes were all undone counts none.
+CHANGED_ROW = ""
+WIRED = {"db": None, "errors": ()}
+
+
+def sql_name(name):
+    return '"' + name.replace('"', '""') + '"'
+
+
+def topic_tables(db):
+    """The tables of main that take a trigger: not SQLite's own, and neither a virtual table nor its shadow tables,
+    which its module writes itself (a trigger on an FTS5 shadow table ended the process at the next insert, SQLite
+    3.49.1). A write to those alone counts no change: the search indexes, beside rows that do."""
+    rows = db.execute("SELECT name, sql FROM main.sqlite_master WHERE type='table'").fetchall()
+    virtual = [r[0] for r in rows if (r[1] or "").lstrip().upper().startswith("CREATE VIRTUAL")]
+    return sorted(r[0] for r in rows if not r[0].startswith("sqlite_") and r[0] not in virtual and
+                  not any(r[0].startswith(v + "_") for v in virtual))
+
+
+def topics_wire(db, again=False):
+    """Install the TEMP triggers of this connection: TOPIC_TRIGGERS, and on each table of main (topic_tables) the mark
+    of a changed row, CHANGED_ROW. The lines of the steps that SQLite refused, one for each table. With `again`
+    (migrate), the tables that came since and the steps that SQLite refused are tried again."""
+    if not isinstance(db, sqlite3.Connection):
+        return ()
+    if WIRED["db"] is db and not again:
+        return WIRED["errors"]
+    if db.in_transaction:
+        WIRED.update(db=None, errors=("topic wiring: the connection has an open transaction",))
+        return WIRED["errors"]
+    refused = {}
+    try:
+        tables = topic_tables(db)
+        db.execute("CREATE TEMP TABLE IF NOT EXISTS hub_pending(topic TEXT PRIMARY KEY) WITHOUT ROWID")
+        db.create_function("hub_topic", 1, lambda topic, _db=db: TOPICS.write(topic, _db))
+        steps = [(f"hub_wake_{i}", table, event, condition, topic)
+                 for i, (table, event, condition, topic) in enumerate(TOPIC_TRIGGERS) if table in tables]
+        # once in a transaction: the WHEN skips each later row while the mark is there
+        steps += [(f"hub_row_{table}_{event[0].lower()}", table, event,
+                   f"NOT EXISTS (SELECT 1 FROM temp.hub_pending WHERE topic='{CHANGED_ROW}')", f"'{CHANGED_ROW}'")
+                  for table in tables for event in ("INSERT", "UPDATE", "DELETE")]
+        for name, table, event, condition, topic in steps:
+            try:
+                db.execute(f"CREATE TEMP TRIGGER IF NOT EXISTS {sql_name(name)} AFTER {event} ON "
+                           f"main.{sql_name(table)} WHEN {condition} BEGIN INSERT INTO hub_pending(topic) "
+                           f"VALUES(hub_topic({topic})) ON CONFLICT(topic) DO NOTHING; END")
+            except sqlite3.Error as e:
+                refused.setdefault(table, []).append(f"{name}: {e}")
+        errors = [f"topic triggers on {table}: {'; '.join(said)}" for table, said in refused.items()]
+    except sqlite3.Error as e:
+        errors = [f"topic wiring: {e}"]
+    WIRED.update(db=db, errors=tuple(errors))
+    return WIRED["errors"]
+
+
+def ensure_topics_wired(db=None):
+    """Wire a writer before its first statement: at its open (main), and at the start of each write for one that
+    came another way, such as a test's. A step that SQLite refused goes to the output and to the hub's log."""
+    db = DB if db is None else db
+    if WIRED["db"] is not db and isinstance(db, sqlite3.Connection) and not db.in_transaction:
+        for error in topics_wire(db):
+            print("WARNING: " + error, flush=True)
+            with contextlib.suppress(sqlite3.Error):
+                log("hub", error)
+
+
 # ---------------------------------------------------------------- the apps' change signal (owner feature live_changes)
 #
 # The owner, 25 October 2026: "it needs to be immediate". The apps wait on GET /ui/wait and read the moment the hub
@@ -1104,7 +1381,7 @@ def state_moment():
 # a missed one is the delay this exists to end); `activity` for what moves all the time while agents work, which the
 # apps read on their own clock; `quiet` for what changes nothing the owner sees. Only `state` wakes a waiter.
 CHANGES = threading.Condition()
-CHANGE = {"boot": uuid.uuid4().hex[:8], "state": 0, "activity": 0, "base": None}
+CHANGE = {"boot": uuid.uuid4().hex[:8], "state": 0, "activity": 0}
 CHANGE_TIMES = collections.deque(maxlen=4096)       # (time, area) of the newest changes, for /ui/health
 CHANGE_WAITS = [0]                                   # GET /ui/wait requests that wait now
 AREA = threading.local()
@@ -1132,16 +1409,14 @@ def changed(name="state"):
             CHANGES.notify_all()
     if name == "state":
         PING_WAKE.set()         # the number on the phone's icon may have changed (badge_look)
+        TOPICS.bump(EVERY_AGENT)        # a helper's delivery reads more than its own events (Handler.events)
 
 
 def counted():
-    """After a commit, which every writer makes holding LOCK: one change in the writer's area if it changed a row."""
-    total = getattr(DB, "total_changes", None)
-    if total is None or total == CHANGE["base"]:
-        return
-    first, CHANGE["base"] = CHANGE["base"] is None, total
+    """After a commit that changed a row (commit), which every writer makes holding LOCK: one change in the writer's
+    area. The apps that wait for this area can read the committed rows."""
     name = getattr(AREA, "name", "state")
-    if not first and name != "quiet":
+    if name != "quiet":
         changed(name)
 
 
@@ -1158,37 +1433,50 @@ def no_commit_inside():
 
 def commit():
     """DB.commit(), counted: every write commits through here, transaction() or committed(). Never inside an open
-    transaction() (no_commit_inside), and only from the thread that holds LOCK (held)."""
+    transaction() (no_commit_inside), and only from the thread that holds LOCK (held).
+
+    What it changed is what this connection's triggers wrote into temp.hub_pending (topics_wire), which is part of the
+    transaction: a failed statement, a ROLLBACK TO and a rollback take those rows back with the rows that they name.
+    Their topics move once every reader sees the rows, and a changed row counts one change (counted). Each connection
+    reads only its own, so a commit of one never moves or hides what another one wrote. A connection that is not
+    wired whole (another than the one wired last, or a refused trigger) has no such word: a commit of its writes moves
+    every topic and counts one change."""
     no_commit_inside()
     held("commit()")
-    DB.commit()
-    counted()
+    exact = WIRED["db"] is DB and not WIRED["errors"]
+    wrote = getattr(DB, "in_transaction", True)
+    try:
+        moved = TOPICS.pending(DB)
+        if moved:
+            DB.execute("DELETE FROM temp.hub_pending")
+        DB.commit()
+    except sqlite3.Error:
+        rollback()
+        raise
+    TOPICS.undo(DB)
+    if moved:
+        TOPICS.bump(*(moved - {CHANGED_ROW}))
+    if not exact and wrote:
+        TOPICS.bump_every()
+        counted()
+    elif moved and CHANGED_ROW in moved:
+        counted()
+    ensure_topics_wired()
 
 
 def rollback():
-    """DB.rollback(): what it undid is no change. Only from the thread that holds LOCK (held)."""
+    """DB.rollback(): what it undid is no change, and moves no topic. Only from the thread that holds LOCK (held)."""
     held("rollback()")
     DB.rollback()
-    CHANGE["base"] = getattr(DB, "total_changes", None)
+    TOPICS.undo(DB)
 
 
 @contextlib.contextmanager
 def committed():
-    """`with DB:`, counted: one commit, or a rollback on an error. For the guards it is a transaction() too: a
-    *_rows writer may run inside it (in_transaction), and nothing inside it may commit (no_commit_inside). It holds
-    LOCK as transaction() does, so an open transaction always belongs to the thread that holds the lock."""
-    with LOCK:
-        no_commit_inside()
-        TX.open = 1
-        try:
-            with DB:
-                yield
-        except BaseException:
-            CHANGE["base"] = getattr(DB, "total_changes", None)
-            raise
-        finally:
-            TX.open = 0
-        counted()
+    """The same write boundary as transaction(), with the committing callers' guard."""
+    no_commit_inside()
+    with transaction():
+        yield
 
 
 def change_token():
@@ -10745,7 +11033,9 @@ def build_schema():
     problems = []
     for statement in sql_steps(SCHEMA):
         sql_step(statement, problems)
-    return problems + migrate() + teams_schema()
+    problems += migrate() + teams_schema()
+    # the triggers of the long waits on the tables of the Teams parts too, which came after migrate's (topics_wire)
+    return problems + [one for one in topics_wire(DB, again=True) if one not in problems]
 
 
 def check_schema(path):
@@ -11515,6 +11805,7 @@ def migrate():
         problems.append(f"the task labels: {e}")
     older_schema(problems)      # the lane "A bound for the state page": last, after every column of its six tables
     row_schema(problems)        # the lane "A bound for the rest of the state page": after every column of its tables
+    problems.extend(topics_wire(DB, again=True))
     return problems
 
 
@@ -16955,7 +17246,7 @@ OUTPUTS_OLD_HELPER = ("Not sent: your machine's helper cannot send {folder} befo
                       "release that can by itself; until then, deliver_result sends the folder.")
 OUTPUTS_WAIT = 30                       # seconds for the files to arrive. The helper polls every few seconds, and
                                         # with the commit after it a delivery stays inside the minute Codex gives a call.
-OUTPUTS_STEP = 0.25
+KIT_AGAIN = 0.5                         # seconds a send's commit waits for the write of the ref that came first
 OUTPUTS_FILES = 100                     # files of one delivery
 OUTPUTS_FILE_MAX = 8 * 1024 * 1024      # bytes of one file: the largest image the owner's app shows (task_artifacts)
 OUTPUTS_TOTAL_MAX = 24 * 1024 * 1024    # bytes of one delivery
@@ -17023,6 +17314,7 @@ def outputs_answer(agent, token, ref, files, skipped, folder=None, copies=()):
         if not o or o["agent"] != agent or tref(o["task"]) != ref or o["answer"] is not None or o["gave_up"]:
             return False
         o["answer"] = {"files": files, "skipped": skipped, "folder": folder, "copies": list(copies)}
+        TOPICS.bump(f"outputs:{o['task']}")      # its send waits for it (deliver_outputs)
         return True
 
 
@@ -17052,6 +17344,7 @@ def commit_outputs(agent, t, files, early=False, facts=None):
     writes = {**changed, **{path: None for path in left}}
     first, *rest = writes
     for attempt in range(3):
+        since = TOPICS.seq("kit")
         try:
             commit = commit_kit_file(first, writes[first], message, more={p: writes[p] for p in rest}, author=agent,
                                      allow=outputs_allow(ref))
@@ -17061,7 +17354,11 @@ def commit_outputs(agent, t, files, early=False, facts=None):
         except Refusal as e:
             if e.status != 409 or attempt == 2:
                 raise
-            time.sleep(0.5)             # another write of the configuration ref came first: this one goes on top
+            # another write of the configuration ref came first: this one goes on top, at once when that write landed
+            # while this one ran, else when it lands ("kit", WaitTopics), within KIT_AGAIN
+            deadline = time.monotonic() + KIT_AGAIN
+            while TOPICS.seq("kit") == since and time.monotonic() < deadline:
+                TOPICS.wait(("kit",), since, deadline - time.monotonic(), stop=False)
 
 
 # kv "outputs_early:<task id>": "<attempt>:<count>" of the sends of its folder before delivery (report_progress
@@ -17100,6 +17397,7 @@ def deliver_outputs(agent, t, completed=False, early=False):
         for other, o in list(OUTPUTS.items()):
             if o["task"] == t["id"] and o.get("early") and o["answer"] is None and not o["gave_up"]:
                 o["gave_up"] = True                 # this send takes its place: its helper is not asked any more
+                TOPICS.bump(f"outputs:{t['id']}")   # and its call answers now
                 if o["late"]:
                     OUTPUTS.pop(other)              # and no call waits for it
         o = OUTPUTS[token] = {"agent": agent, "task": t["id"], "attempt": t["attempt"], "answer": None,
@@ -17110,6 +17408,7 @@ def deliver_outputs(agent, t, completed=False, early=False):
             emit(agent, "outputs", f"Send the files of {folder}", extra={"outputs": token, "task": ref})
             deadline = time.monotonic() + OUTPUTS_WAIT      # not now(): a test's frozen clock would wait for ever
             while True:
+                since = TOPICS.seq(f"outputs:{t['id']}")    # its answer, or a later send, wakes it (WaitTopics)
                 with OUTPUTS_LOCK:
                     if o["answer"] is None and not o["gave_up"] and time.monotonic() >= deadline:
                         # plan C7: no clock refuses them. The send goes on, and files that come later are committed
@@ -17117,7 +17416,7 @@ def deliver_outputs(agent, t, completed=False, early=False):
                         o["late"] = True
                     if o["answer"] is not None or o["late"] or o["gave_up"]:
                         break
-                time.sleep(OUTPUTS_STEP)
+                TOPICS.wait((f"outputs:{t['id']}",), since, deadline - time.monotonic(), stop=False)
         finally:
             with OUTPUTS_LOCK:
                 if not o["late"]:
@@ -20950,6 +21249,19 @@ def t_save_key(agent, a):
     return save_job(agent, a, "capture")
 
 
+def job_wait(jid, deadline, runs):
+    """Wait until the helper's job `jid` finished or its outcome became unknown, or until `deadline` (the hub's clock);
+    for a helper whose jobs go on by themselves (runs), only until the hub stops: still_running, and the job goes on.
+    A change of the job's row wakes it ("job:<id>", WaitTopics), whatever route wrote it; no clock reads it again."""
+    topic = f"job:{jid}"
+    while now() < deadline and not (runs and STOPPING.is_set()):
+        since = TOPICS.seq(topic)
+        row = q1("SELECT finished, unknown FROM jobs WHERE id=?", (jid,))
+        if row["finished"] or row["unknown"]:
+            break
+        TOPICS.wait((topic,), since, deadline - now(), stop=runs)
+
+
 def save_job(agent, a, kind):
     """The body of create_login (kind create) and save_key (kind capture). One job for one request_id of an agent, for
     both tools: the same call again gives that job's outcome, an unknown outcome is only looked for again, and no
@@ -21010,11 +21322,7 @@ def save_job(agent, a, kind):
     emit(agent, kind, f"{'save a key' if kind == 'capture' else 'make a login'} ({label})", task=tid, extra={"job": jid})
     runs = JOB_RUNS in helper_features(agent)
     deadline = now() + (JOB_CALL_WAIT if runs else CFG["job_wait"])
-    while now() < deadline and not (runs and STOPPING.is_set()):     # a stop: still_running, the job goes on
-        row = q1("SELECT finished, unknown FROM jobs WHERE id=?", (jid,))
-        if row["finished"] or row["unknown"]:
-            break
-        time.sleep(0.3)
+    job_wait(jid, deadline, runs)
     with LOCK:
         fence(agent, tid)
         job = q1("SELECT * FROM jobs WHERE id=?", (jid,))
@@ -21363,11 +21671,7 @@ def t_call_api(agent, a):
     runs = JOB_RUNS in helper_features(agent)
     wait = JOB_CALL_WAIT if runs else CFG.get("request_wait", API_WAIT)
     deadline = now() + wait
-    while now() < deadline and not (runs and STOPPING.is_set()):     # a stop: still_running, the job goes on
-        row = q1("SELECT finished, unknown FROM jobs WHERE id=?", (jid,))
-        if row["finished"] or row["unknown"]:
-            break
-        time.sleep(0.3)
+    job_wait(jid, deadline, runs)
     with LOCK:
         fence(agent, tid)
         job = q1("SELECT * FROM jobs WHERE id=?", (jid,))
@@ -21952,11 +22256,7 @@ def helper_job(agent, tid, kind, login, target=""):
     emit(agent, kind, f"{kind} with {login}", task=tid, extra={"job": jid, "login": login, "to": target})
     runs = JOB_RUNS in helper_features(agent)
     deadline = now() + (JOB_CALL_WAIT if runs else CFG["job_wait"])
-    while now() < deadline and not (runs and STOPPING.is_set()):     # a stop: still_running, the job goes on
-        row = q1("SELECT finished, unknown FROM jobs WHERE id=?", (jid,))
-        if row["finished"] or row["unknown"]:
-            break
-        time.sleep(0.3)
+    job_wait(jid, deadline, runs)
     with LOCK:
         fence(agent, tid)
         job = q1("SELECT * FROM jobs WHERE id=?", (jid,))
@@ -27306,7 +27606,8 @@ def takeover_close_rows(agent, need_id, task, t0):
 def takeover_held(event):
     """True for the owner's answer to a take-over on a Linux server while the agent's helper has not acknowledged the
     stop of that item's screen sharing (takeover_close): the session gets the answer after that ack, so the agent never
-    goes on while the owner can still type on its screen (S6). read_row: read_messages reads it in its turn."""
+    goes on while the owner can still type on its screen (S6). read_row: read_messages reads it in its turn. A helper's
+    delivery asks the same in SQL (DELIVERY_TAKEOVER)."""
     try:
         extra = json.loads(event["extra"] or "{}")
     except (TypeError, ValueError):
@@ -28073,7 +28374,7 @@ def delivery_words(ref, holders, told=True):
 
 
 def deposit_waiting(did, agent):
-    """The delivery that this agent's helper carries, while it waits, or None."""
+    """The delivery that this agent's helper carries, while it waits, or None. DELIVERY_MATCH asks the same in SQL."""
     row = q1("SELECT * FROM deposits WHERE id=? AND agent=?", (did, agent))
     return row if row and not row["finished"] else None
 
@@ -29406,7 +29707,7 @@ def owner_pin(agent):
 
 
 def withdrawal_waiting(wid, agent):
-    """The withdrawal that this agent's helper carries, while it waits, or None."""
+    """The withdrawal that this agent's helper carries, while it waits, or None. DELIVERY_MATCH asks the same in SQL."""
     row = q1("SELECT * FROM withdrawals WHERE id=? AND agent=?", (wid, agent))
     return row if row and not row["finished"] else None
 
@@ -32773,9 +33074,15 @@ def chat_give(t0, limit=50, files=False):
     """The queued items for the bridge, oldest first; none while Pause all is on. A message item is sending from now;
     the other kinds are done when given out. A typing item older than its seconds expires instead. An item for the
     owner at a chat that is not the owner's now is not given (item_owned): a message fails, so that the app shows it
-    as not sent, with the reason, and a signal of a read expires."""
+    as not sent, with the reason, and a signal of a read expires. One batch of `limit` (chat_batch)."""
+    return chat_batch(t0, limit, files)[0]
+
+
+def chat_batch(t0, limit=50, files=False):
+    """chat_give's items of one batch, and True when the batch was full: then more can wait behind it, also when it
+    gave nothing, and its caller takes the next batch at once (Handler.bridge_out), with LOCK free in between."""
     if chat_paused():
-        return []
+        return [], False
     # CHAT-APPS.md 20: a bridge from before files would send the words of an item with files alone, so such an item
     # waits for a bridge that says files=1; the filter is in the read, so that every other item still goes to it.
     # An item of the built-in account is never the bridge's (Teams design 4, S5), and it is left out in the read
@@ -32804,7 +33111,7 @@ def chat_give(t0, limit=50, files=False):
             DB.execute("UPDATE chat_out SET state=?, given=?, updated=? WHERE id=?",
                        ("sending" if r["kind"] == "message" else "done", t0, t0, r["id"]))
             out.append(item)
-    return out
+    return out, len(rows) >= limit
 
 
 def chat_problems():
@@ -39561,15 +39868,6 @@ def conversation_modes(agent):
             for c in q("SELECT id, person FROM conversations WHERE agent=? AND state='open'", (agent,))}
 
 
-def event_window(e):
-    """{"window": "C-<id>"} for a message event filed under a conversation task, which that conversation's own
-    session reads (conversation_read); {} for every other event, whose window is its task's."""
-    if e["kind"] != "say" or not e["task"]:
-        return {}
-    t = q1("SELECT source_conversation, source_message FROM tasks WHERE id=?", (e["task"],))
-    return {"window": f"C-{t['source_conversation']}"} if is_conversation_task(t) else {}
-
-
 def conversation_hook(agent, task, attempt):
     """(task, attempt) that a hook of a session works for. The hooks of a conversation's session with the agent's
     tools name the route of its MCP address, `conversation`, and the conversation as the attempt
@@ -45319,7 +45617,8 @@ def commit_kit_file(path, data, message, more=None, author=None, allow=None, che
             if sent:
                 # The hub's process still runs the code before it: new sessions wait from here, as for a release that
                 # a look found (release_holds_starts), and the look puts it in place at the first tick that no turn runs
-                _release.update(look=True, found=_release["found"] or now())
+                _release["look"] = True
+                release_found(_release["found"] or now())
         if check:
             check(rev)
         with out:
@@ -45407,6 +45706,7 @@ def commit_kit_file(path, data, message, more=None, author=None, allow=None, che
                 q("DELETE FROM kv WHERE k=? AND v=?", (KIT_PUSHED, commit))
         kit_revision(fresh=True)
         changed()                   # a profile, a knowledge file or team.json: not in the database (live_changes)
+        TOPICS.bump("kit")          # a write that waits to go on top of this one goes now (commit_outputs)
         return commit
     finally:
         if unlocked:
@@ -81721,8 +82021,11 @@ def os_user_faults(team):
 
 def os_user_refresh():
     """The hold reads this: the faults of the running team now (os_user_faults)."""
-    OS_USERS["groups"] = os_user_faults(TEAM)
-    return OS_USERS["groups"]
+    groups = os_user_faults(TEAM)
+    if groups != OS_USERS["groups"]:
+        TOPICS.bump(EVERY_AGENT)        # the helpers' delivery holds or lets out their events now (Handler.events)
+    OS_USERS["groups"] = groups
+    return groups
 
 
 def os_user_held(agent):
@@ -98700,9 +99003,21 @@ def release_holds_starts():
     that began after now (the clock went back) holds nothing."""
     if release_applying():
         return True
-    waits = release_waiting()
-    return any(since is not None and 0 <= now() - since < RELEASE_POLL
-               for since in (waits and waits["since"], _release["found"]))
+    return release_hold_until() is not None
+
+
+def release_hold_until():
+    """When the last timed hold on new sessions will end."""
+    waits, t0 = release_waiting(), now()
+    return max((since + RELEASE_POLL for since in (waits and waits["since"], _release["found"])
+                if since is not None and 0 <= t0 - since < RELEASE_POLL), default=None)
+
+
+def release_found(since):
+    """Wake deliveries when a release starts or ends its in-memory hold."""
+    if _release["found"] != since:
+        _release["found"] = since
+        TOPICS.bump(EVERY_AGENT)
 
 
 def release_row_view(row):
@@ -98890,6 +99205,7 @@ def release_work(applying, automatic=False, fetch=None, take=False, look=False):
         if applying:
             with LOCK:
                 _release["applying"] = True
+                TOPICS.bump(EVERY_AGENT)
         answer, row = poll_release(fetch)
         if take and not applying and row is not None and row["state"] == "verified" and releases_automatic():
             with LOCK:
@@ -99015,6 +99331,11 @@ def release_work(applying, automatic=False, fetch=None, take=False, look=False):
                 release_finds()
         settle_releases("the update ended with an error in the hub; read the hub's own log",
                         ended=None if sent else run)
+    finally:
+        with LOCK:
+            if _release["thread"] is threading.current_thread() and _release["applying"]:
+                _release["applying"] = False
+                TOPICS.bump(EVERY_AGENT)
 
 
 def release_ends(rid, result, automatic, probed=False, pushed=True):
@@ -99192,9 +99513,9 @@ def release_finds():
         if said:
             break
     if said == "waits":
-        _release["found"] = since or now()
+        release_found(since or now())
     elif not _release["look"]:
-        _release["found"] = None
+        release_found(None)
     return bool(said)
 
 
@@ -99275,6 +99596,7 @@ def release_lands(row, place, start=False):
         if not problem:
             if _release["thread"] is threading.current_thread():
                 _release["applying"] = True     # the thread of a look or a run: from here it holds every start
+                TOPICS.bump(EVERY_AGENT)
             problem = None if here else move_kit(commit)
     result = {"pinned": row["pinned"], "reached": commit}
     if problem:
@@ -99311,7 +99633,8 @@ def release_look_sweep(t0):
     if release_running():
         return False
     if not release_sent():
-        _release.update(look=False, found=None)     # no push to look for: no look is due, and nothing waits
+        _release["look"] = False
+        release_found(None)
         return False
     if _release["found"] is not None:
         due = fleet_idle()[0] and not copies_going()
@@ -99476,7 +99799,7 @@ def finish_release(rid, state, step, says, automatic, result=None, cause=None, p
         release_memory_told()
     if state != releases.DONE:
         return row
-    _release["found"] = None            # a take-in's hold (commit_kit_file) ends with the release that it held for
+    release_found(None)                 # a take-in's hold (commit_kit_file) ends with the release that it held for
     if kv_get("teams_waited"):
         kv_set("teams_waited", None)    # a taken release ends the count of the runs that waited for their Teams code
     kit_revision(fresh=True)
@@ -99713,7 +100036,27 @@ KEEPS_PORT = b'LISTEN_FD = "FLEET_HUB_LISTEN_FD"'   # the line of a code that ta
 DRAIN_MOST = 5          # seconds that a stop waits for the open requests, and then for LOCK (TimeoutStopSec is 15)
 FRESH_MOST = 1          # seconds that it waits for a connection that it accepted and that has sent no request yet
 REAP_EVERY = 5          # seconds between two looks at the child processes of the code before (reap_children)
-STOPPING = threading.Event()                # the hub takes no new connection: a long wait answers now
+
+
+class Stopping(threading.Event):
+    """STOPPING: its set() wakes each long wait of TOPICS too, which reads it when it wakes. A signal handler only marks
+    it (`signalled`, on_stop_signal): a plain value, which is_set reads at once and which takes no lock, so a second
+    SIGTERM, or one that comes while the main thread is inside Event.set, waits for nothing. after_serving sets it."""
+    signalled = False
+
+    def is_set(self):
+        return self.signalled or super().is_set()
+
+    def set(self):
+        super().set()
+        TOPICS.wake_all()
+
+    def clear(self):
+        self.signalled = False
+        super().clear()
+
+
+STOPPING = Stopping()                       # the hub takes no new connection: a long wait answers now
 # main()'s server; a restart in place; a stop (SIGTERM); and whether this process's code began by exec (code_started)
 SERVING = {"server": None, "exec": False, "exit": False, "execed": False}
 CALLS = threading.Condition()
@@ -99918,12 +100261,12 @@ def exec_again(server):
 
 def on_stop_signal(signum, frame):
     """SIGTERM, systemd's stop of the service. A handler runs in the main thread between two steps of whatever that
-    thread does, which can hold a lock (Thread.start in process_request takes one), so it only sets three values and
-    takes no lock and starts no thread: STOPPING, a stop, and the flag that ends serve_forever within its half second
-    of polling, as server.shutdown() sets it without its wait. after_serving does the rest, and ends the process by
-    this signal."""
+    thread does, which can hold a lock (Thread.start in process_request takes one, and Event.set the lock of its
+    Event, also inside an earlier run of this handler), so it only sets three values and takes no lock and starts no
+    thread: STOPPING's mark, a stop, and the flag that ends serve_forever within its half second of polling, as
+    server.shutdown() sets it without its wait. after_serving does the rest, and ends the process by this signal."""
     SERVING["exit"] = True
-    STOPPING.set()          # Event.set takes only the Event's own lock, which no step of the main thread holds
+    STOPPING.signalled = True           # is_set from now on; the long waits wake in after_serving (Stopping)
     if SERVING["server"] is not None:
         SERVING["server"]._BaseServer__shutdown_request = True
 
@@ -99954,8 +100297,11 @@ def after_serving(server):
     ended it before. From the last check of a stop on, SIGTERM has its default action, so a stop at that moment ends
     the process, or the new code's start before its handler is in place. An exec that fails ends the process, and
     its service starts it again."""
+    if STOPPING.signalled:
+        STOPPING.set()                  # the Event of a SIGTERM's mark, outside the handler (on_stop_signal)
     with CHANGES:
         CHANGES.notify_all()            # GET /ui/wait reads STOPPING when it wakes
+    TOPICS.wake_all()                   # and so does every other long wait (WaitTopics), after a SIGTERM too
     capp = CONNECT["server"]            # once: another thread can set it to None (capp_close)
     if capp is not None:                # the connected apps' socket takes no new request either; its own loop ends
         capp._BaseServer__shutdown_request = True       # as shutdown() ends it, without its wait
@@ -103903,6 +104249,68 @@ CHAT_OPEN = ("(CASE WHEN read_at IS NOT NULL AND " + CHAT_REPLY + " THEN 0 "    
              " OR ".join(CHAT_TRUE.format(k) for k in CHAT_FLAGS) + ") "
              "WHEN " + " OR ".join(CHAT_SET.format(k) for k in CHAT_FLAGS) +    # unread, with a flag of the hub's own
              " THEN 1 ELSE NOT " + CHAT_REPLY + " END)")                        # unread owner's message: its reply
+
+
+# Indexed lookups for the unread events. CASE evaluates only the lookup for that kind.
+DELIVERY_ID_KEYS = {"conversation": "conversation", "control": "hold", "check": "check", "login": "login",
+                    "deposit": "deposit", "withdraw": "withdraw", **dict.fromkeys(JOB_EVENT_KINDS, "job")}
+DELIVERY_MATCH = f"""CASE
+    WHEN kind='conversation' THEN (SELECT id FROM conversations WHERE id=json_extract(NULLIF(events.extra,''),'$.conversation')
+                                   AND state='open')
+    WHEN kind='control' THEN (SELECT kind FROM holds WHERE id=json_extract(NULLIF(events.extra,''),'$.hold')
+                              AND state='requested')
+    WHEN kind='check' THEN (SELECT id FROM machine_checks WHERE id=json_extract(NULLIF(events.extra,''),'$.check')
+                            AND state='requested')
+    WHEN kind='login' THEN (SELECT id FROM signin_jobs WHERE id=json_extract(NULLIF(events.extra,''),'$.login')
+                            AND {LOGIN_OPEN})
+    WHEN kind IN {JOB_EVENT_KINDS} THEN (SELECT id FROM jobs WHERE id=json_extract(NULLIF(events.extra,''),'$.job')
+                                        AND finished IS NULL)
+    WHEN kind='deposit' THEN (SELECT id FROM deposits WHERE id=json_extract(NULLIF(events.extra,''),'$.deposit')
+                              AND agent=events.agent AND (finished IS NULL OR NOT finished))
+    WHEN kind='withdraw' THEN (SELECT id FROM withdrawals WHERE id=json_extract(NULLIF(events.extra,''),'$.withdraw')
+                               AND agent=events.agent AND (finished IS NULL OR NOT finished))
+    WHEN kind='chat' THEN {CHAT_REPLY}
+    END"""
+# takeover_held of a message: the stop of the sharing of that take-over's screen waits for its helper's ack
+DELIVERY_TAKEOVER = """CASE WHEN kind='say' AND json_type(NULLIF(events.extra,''),'$.takeover')='integer' THEN EXISTS (
+    SELECT 1 FROM events c WHERE c.agent=events.agent AND c.kind='takeover_close' AND c.helper_ack IS NULL AND
+    json_extract(c.extra,'$.need')=json_extract(events.extra,'$.takeover')) END"""
+
+
+def delivery_rows(agent, worker):
+    """The events and their distinct tasks from one WAL snapshot (under LOCK for an in-memory database)."""
+    with state_moment():
+        rows = read_rows(f"SELECT events.*, {DELIVERY_MATCH} AS delivery_match, {DELIVERY_TAKEOVER} AS "
+                         "delivery_takeover FROM events WHERE agent=? AND "
+                         "((kind IN ('task','say') AND read_at IS NULL) OR (kind='chat' AND " + CHAT_OPEN + ") OR "
+                         "(kind='conversation' AND (read_at IS NULL OR helper_ack IS NULL)) OR "
+                         "(kind NOT IN ('task','say','chat','conversation') AND helper_ack IS NULL)) ORDER BY id",
+                         (agent,))
+        held = "EXISTS (SELECT 1 FROM holds WHERE task=tasks.id AND state<>'released')" if worker else "0"
+        tasks = rows_in(f"SELECT tasks.*, {held} AS delivery_hold FROM tasks WHERE id IN ({{}})",
+                        (r["task"] for r in rows))
+    return rows, {t["id"]: t for t in tasks}
+
+
+def delivery_due(r, extra, match):
+    """An event of DELIVERY_ID_KEYS that its row lets out: an id that SQLite finds as an integer (sqlite_id), a row
+    that is still open (`match`, its DELIVERY_MATCH), and for a control event the kind of hold that it names."""
+    return sqlite_id(extra.get(DELIVERY_ID_KEYS[r["kind"]])) is not None and match is not None and \
+        (r["kind"] != "control" or match == extra.get("action"))
+
+
+def delivery_still_due(rows):
+    """Under LOCK, at the handoff of a delivery: its rows, without an event of DELIVERY_ID_KEYS whose row closed
+    since the round's snapshot (delivery_rows), such as a sign-in that expire_logins ended: a late "use another
+    account" would sign the runtime out first and learn only at its next step that the sign-in had ended. One read
+    for all of them, and none for an answer without one."""
+    ids = [r["id"] for r in rows if r["kind"] in DELIVERY_ID_KEYS]
+    if not ids:
+        return rows
+    match = {m["id"]: m["delivery_match"] for m in rows_in(
+        f"SELECT id, {DELIVERY_MATCH} AS delivery_match FROM events WHERE id IN ({{}})", ids)}
+    return [r for r in rows if r["kind"] not in DELIVERY_ID_KEYS or
+            delivery_due(r, json.loads(r["extra"] or "{}"), match.get(r["id"]))]
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -108930,11 +109338,16 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(400, {"db": kv_get("db_id"), "error": "wait must be a number of seconds"})
         deadline, files = now() + wait, query.get("files") == "1"      # files=1: this bridge sends files
         while True:
-            with LOCK:
-                items = chat_give(now(), files=files)
-            if items or now() >= deadline or STOPPING.is_set():      # a stop answers now (stop_serving)
+            since = TOPICS.seq("bridge")    # a queued item or the end of Pause all wakes it (WaitTopics)
+            with LOCK:                      # one batch is read and taken at one time (chat_batch)
+                items, full = chat_batch(now(), files=files)
+            if items or STOPPING.is_set():      # a stop answers now (stop_serving)
                 break
-            time.sleep(0.5)
+            if full:
+                continue        # a full batch that gave nothing, such as expired typing items: the next one now
+            if now() >= deadline:
+                break
+            TOPICS.wait(("bridge",), since, deadline - now())
         return self.json(200, {"db": kv_get("db_id"), "version": chat_version(), "items": items},
                          {"Cache-Control": "no-store"})
 
@@ -110734,7 +111147,7 @@ class Handler(BaseHTTPRequestHandler):
                 or of a task whose session waits for its sign-in or its fresh start after it."""
                 if r["kind"] in ("task", "say") and t is not None and is_conversation_task(t):
                     # its conversation's own session reads it (event_window), on that conversation's runtime
-                    return signed_out and conversation_runtime(agent, t["source_conversation"]) == conf.get("runtime")
+                    return signed_out and runtime_of(t["source_conversation"]) == conf.get("runtime")
                 if r["kind"] in ("task", "say") and t is not None and conf.get("role") in ("worker", "lead"):
                     if signed_out and own_runtime_task(conf, t["needs"]):
                         return True
@@ -110746,11 +111159,25 @@ class Handler(BaseHTTPRequestHandler):
                 if r["kind"] == "chat":
                     return True         # the owner chat runs the agent's own runtime (owner_chat)
                 if r["kind"] == "conversation":
-                    return conversation_runtime(agent, json.loads(r["extra"] or "{}").get("conversation")) == \
-                        conf.get("runtime")
+                    return runtime_of(json.loads(r["extra"] or "{}").get("conversation")) == conf.get("runtime")
                 return r["kind"] in ("task", "say") and (t is None or own_runtime_task(conf, t["needs"]))
 
+            runtimes = {}       # conversation id: its runtime (conversation_runtime), read once in a round
+
+            def runtime_of(cid):
+                if not isinstance(cid, (int, str)):
+                    return conversation_runtime(agent, cid)
+                if cid not in runtimes:
+                    runtimes[cid] = conversation_runtime(agent, cid)
+                return runtimes[cid]
+
+            # R12: a round runs again at once when a row of this agent's own changes (WaitTopics), and at most once each
+            # DELIVERY_GATHER when any other state of the hub's does (EVERY_AGENT, which changed() moves); by the clock
+            # alone only for what only the clock moves: a quiet message's wake_after, and a release's hold of the starts
+            own = "agent:" + agent
             while True:
+                round_at = time.monotonic()
+                mine, since = TOPICS.seq(own), TOPICS.seq(own, EVERY_AGENT)     # before the round's reads
                 # The owner can delete or rename this agent while its helper's call waits here, or waits for the lock
                 # that the change holds: its name is unknown then, as at the start of a call. It was a KeyError and a
                 # 500 with a traceback (the first fleet, 11 times in 30 days, at each agent that left). The name is
@@ -110759,17 +111186,14 @@ class Handler(BaseHTTPRequestHandler):
                 conf = agents().get(agent)
                 if conf is None:
                     return self.json(404, {"error": "unknown agent"})
-                rows = q("SELECT * FROM events WHERE agent=? AND "
-                         "((kind IN ('task','say') AND read_at IS NULL) OR (kind='chat' AND " + CHAT_OPEN + ") OR "
-                         "(kind='conversation' AND (read_at IS NULL OR helper_ack IS NULL)) OR "
-                         "(kind NOT IN ('task','say','chat','conversation') AND helper_ack IS NULL)) ORDER BY id",
-                         (agent,))
+                worker = conf.get("role") in ("worker", "lead")
+                rows, tasks_of = delivery_rows(agent, worker)
+                runtimes.clear()
                 # plan C5: a conversation's event stays until its session read the message, for a helper that
                 # waits for that read (conversation_reads); an older one takes it at its ack, as before
                 reads = "conversation_reads" in helper_features(agent)
                 keep, waiting = [], set()      # waiting: own tasks whose new attempt's start waits in the hub
                 gone = set()        # own tasks whose started window the helper's list of this poll does not have
-                worker = conf.get("role") in ("worker", "lead")       # a lead works like a worker
                 limited = active_limit(agent)          # the manager's own limit holds its signals too
                 # the hold of its screen route holds only its screen tasks' events (needs_limit)
                 screen_limited = active_limit(agent, "screen")
@@ -110782,9 +111206,12 @@ class Handler(BaseHTTPRequestHandler):
                 # owner feature runtime_switch: an open chat window runs the old runtime, so a chat waits for the new one
                 chat_open = "owner-chat" in (query.get("alive") or "").split(",") and not (pending and runtime_pending(agent))
                 untaken = {}        # task id: the time up to which its window took neither line (line_untaken)
+                due = deadline      # the first moment at which only the clock can let one of these rows out
                 for r in rows:
-                    t = q1("SELECT * FROM tasks WHERE id=?", (r["task"],)) if r["task"] else None
+                    t = tasks_of.get(r["task"]) if r["task"] else None
                     extra = json.loads(r["extra"] or "{}")
+                    if r["kind"] in DELIVERY_ID_KEYS and not delivery_due(r, extra, r["delivery_match"]):
+                        continue        # its row is over, as the snapshot reads it, and again at the handoff
                     # LIMIT_SAY passes: the hub's own word about this limit is what tells the session why it is
                     # about to go quiet, and held until the reset it arrives stale and says nothing.
                     if shared and r["kind"] in OS_USER_HELD_EVENTS:
@@ -110798,21 +111225,22 @@ class Handler(BaseHTTPRequestHandler):
                         # screen task can run another runtime (own_runtime_task), and so can a closed conversation
                         # (conversation_runtime).
                         continue
-                    if r["kind"] == "conversation" and ((limited or pending or updating) or not q1(
-                            "SELECT 1 FROM conversations WHERE id=? AND state='open'",
-                            (extra.get("conversation"),))):
+                    if r["kind"] == "conversation" and (limited or pending or updating):
                         continue        # no window now: the message waits in the hub until this agent can answer
                     if r["kind"] == "conversation" and (r["read_at"] is not None if reads else
                                                         r["helper_ack"] is not None):
                         continue
                     if held and r["kind"] == "say":
                         continue        # held until the manager's new session runs; the read receipt stays open
-                    if r["kind"] == "say" and takeover_held(r):
+                    if r["kind"] == "say" and r["delivery_takeover"]:
                         continue        # build plan 04, S6: his answer waits until the sharing of the screen stopped
+                                        # (takeover_held, in the snapshot: its stop is written with the answer)
                     if r["kind"] == "say" and quiet_waits(r["created"], extra, now()):
+                        if isinstance(extra.get("wake_after"), (int, float)):
+                            due = min(due, r["created"] + extra["wake_after"])     # it comes then, still unread
                         continue        # a quiet message comes with the agent's next read; nothing is typed for it
-                    if worker and r["kind"] in ("task", "say") and t and active_hold(t["id"]):
-                        continue        # nothing is typed into a held session
+                    if worker and r["kind"] in ("task", "say") and t and t["delivery_hold"]:
+                        continue        # nothing is typed into a held session (active_hold)
                     if worker and r["kind"] in ("task", "say") and t and t["owner"] == agent and \
                             t["state"] not in TERMINAL and not is_conversation_task(t) and \
                             (tref(t["id"]) in (query.get("alive") or "").split(",") or
@@ -110851,19 +111279,13 @@ class Handler(BaseHTTPRequestHandler):
                             waiting.add(t["id"])        # its new attempt's start waits in the hub (below)
                         elif "alive" in query and tref(t["id"]) not in query["alive"].split(","):
                             gone.add(t["id"])           # its helper's list has no window of it (below)
-                    if r["kind"] == "control":
-                        h = q1("SELECT state, kind FROM holds WHERE id=?", (extra.get("hold"),))
-                        if not h or h["state"] != "requested" or h["kind"] != extra.get("action"):
-                            continue
                     if r["kind"] == "chat_stop" and not chat_stop_due(agent, r["id"], extra, now()):
                         continue        # owner feature chat_stop: no late interrupt (chat_stop_due)
                     if r["kind"] == "chat" and any(extra.get(k) is not None for k in CHAT_STOPPED):
                         continue        # owner feature chat_stop: a stopped message, and the hub's line about it,
                                         # which the chat's next read gives (CHAT_OPEN)
                     if r["kind"] == "chat" and (r["read_at"] is not None
-                                                if any(extra.get(k) for k in CHAT_FLAGS) else q1(
-                        "SELECT r.id FROM owner_reports r JOIN ui_requests u ON r.in_reply_to=u.request_id "
-                        "WHERE u.event_id=? AND r.agent=?", (r["id"], agent))):
+                                                if any(extra.get(k) for k in CHAT_FLAGS) else r["delivery_match"]):
                         continue        # an owner chat comes until its reply; an agent's message, his answer to
                                         # a secret request of the chat (owner_message_rows), and the result of a task
                                         # that the chat opened (chat_result), until it is read
@@ -110876,24 +111298,12 @@ class Handler(BaseHTTPRequestHandler):
                         # stayed pending all the same, so the helper told the new session of it again and again, up
                         # to every 15 minutes for the life of the task, and each time a model turn read nothing.
                         continue
-                    if r["kind"] == "check" and not q1("SELECT id FROM machine_checks WHERE id=? AND state='requested'",
-                                                         (extra.get("check"),)):
-                        continue
-                    if r["kind"] == "login" and not q1(f"SELECT id FROM signin_jobs WHERE id=? AND {LOGIN_OPEN}",
-                                                         (extra.get("login"),)):
-                        # A sign-in that is over is never handed out again: a late "use another account" would sign
-                        # the runtime out first and learn only at its next step that the sign-in had ended.
-                        continue
                     if r["kind"] == "mcp_program" and not mcp_probe_waiting(extra.get("probe")):
                         continue        # owner feature mcp_program: the owner's check gave up, so this asks nobody
                     if r["kind"] == "outputs" and not outputs_waiting(extra.get("outputs"), agent):
                         continue        # helper feature task_outputs: no send waits for these files any more
-                    if r["kind"] in ("signin", "handover", "create", "capture", "request") and not q1("SELECT id FROM jobs WHERE id=? AND finished IS NULL", (extra.get("job"),)):
-                        continue
-                    if r["kind"] == "deposit" and not deposit_waiting(extra.get("deposit"), agent):
-                        continue        # owner feature central_vault: a delivery that ended carries nothing
-                    if r["kind"] == "withdraw" and not withdrawal_waiting(extra.get("withdraw"), agent):
-                        continue        # owner feature central_vault: a withdrawal that ended carries nothing
+                    # owner feature central_vault: a delivery or a withdrawal that ended carries nothing
+                    # (deposit_waiting and withdrawal_waiting, in DELIVERY_MATCH)
                     if r["kind"] == "place":
                         continue        # Targets left the hub (24 October 2026): a placement from before asks nobody
                     keep.append(r)
@@ -110922,10 +111332,15 @@ class Handler(BaseHTTPRequestHandler):
                 if rows or now() >= deadline or told not in (None, chat) or STOPPING.is_set():
                     break
                 told = chat
-                time.sleep(0.5)
+                if holding and not updating:
+                    due = min(due, release_hold_until() or now())
+                TOPICS.wait((own, EVERY_AGENT), since, due - now())
+                if TOPICS.seq(own) <= mine and now() < due:     # a change elsewhere: its burst comes in one round
+                    TOPICS.wait((own,), mine, round_at + DELIVERY_GATHER - time.monotonic())
             if agent not in agents():       # it left inside the last round: nothing is handed to a name that is gone
                 return self.json(404, {"error": "unknown agent"})
             with LOCK:
+                rows = delivery_still_due(rows)     # a row that closed after the round's snapshot (delivery_rows)
                 # plan P0: an update run that began after this round's filter read `updating` holds from here what it
                 # holds there. release_work marks the run under LOCK, after its look, before the run checks the
                 # turns, under LOCK too, so no start or line of this answer goes out that the run's check did not see.
@@ -110966,7 +111381,9 @@ class Handler(BaseHTTPRequestHandler):
                 # either, stands at its empty prompt after this answer too: its mark goes, unless an answer that the
                 # helper had not handled then set it.
                 again = [r for r in rows if r["kind"] == "task" and (r["handed"] is not None or r["helper_ack"])]
-                told = {r["task"] for r in rows if r["kind"] == "say" and worker and r["task"] and not event_window(r)}
+                windows = {tid: conversation_window(t) for tid, t in tasks_of.items() if is_conversation_task(t)}
+                told = {r["task"] for r in rows if r["kind"] == "say" and worker and r["task"]
+                        and r["task"] not in windows}
                 untyped = first - told - {r["task"] for r in again}
                 with area("quiet"):
                     if again:
@@ -111022,7 +111439,7 @@ class Handler(BaseHTTPRequestHandler):
                             # until its reply, and its helper counts only one that is not read (Helper.chat_proof)
                             **({"read": r["read_at"] is not None} if r["kind"] == "chat" else {}),
                             # AUTONOMY.md P2: a message filed under a conversation task signals that conversation
-                            **event_window(r)}
+                            **({"window": windows[r["task"]]} if r["kind"] == "say" and r["task"] in windows else {})}
                            for r in rows]})
         if query.get("fresh") == "1":
             # a helper with no memory of this hub: hand it the tasks still waiting to start, and nothing older
@@ -111031,12 +111448,13 @@ class Handler(BaseHTTPRequestHandler):
                     if r["task"] in waiting]
             last = newest
         else:
-            deadline = now() + wait
+            deadline, own = now() + wait, "agent:" + agent
             while True:
+                since = TOPICS.seq(own)     # a new event of this agent wakes it (WaitTopics)
                 rows = q("SELECT * FROM events WHERE agent=? AND id>? ORDER BY id", (agent, after))
                 if rows or now() >= deadline or STOPPING.is_set():      # a stop answers now (stop_serving)
                     break
-                time.sleep(0.5)
+                TOPICS.wait((own,), since, deadline - now())
             last = rows[-1]["id"] if rows else after
             # the tasks of these events that ended, read by their ids, and not the id of every ended task
             task_ids = sorted({r["task"] for r in rows if r["kind"] == "task" and r["task"]})
@@ -113613,11 +114031,12 @@ class Handler(BaseHTTPRequestHandler):
                      (", always=true or false)." if not (t and t["peer"]) or requester == manager_name() else
                       "): a prompt of a task that a peer was given is decided one at a time."),
                      task=tid or None)
-        deadline = now() + (HOOK_POLL if poll else CFG["hook_wait"])
+        deadline, topic = now() + (HOOK_POLL if poll else CFG["hook_wait"]), f"perm:{pid}"
         while now() < deadline:
+            since = TOPICS.seq(topic)       # a decision wakes it (WaitTopics), and no clock reads the prompt again
             if q1("SELECT decision FROM prompts WHERE id=?", (pid,))["decision"] or poll and STOPPING.is_set():
                 break
-            time.sleep(0.5)
+            TOPICS.wait((topic,), since, deadline - now(), stop=poll)
         with LOCK:      # decide and expire under one lock, so a late decision is refused, never lost
             try:
                 t = fence(agent, tid, (data.get("generation"), task, data.get("attempt")))
@@ -114502,6 +114921,7 @@ def main():
     restored, restore_says = take_restore(db_path)      # the one moment a hub's records can be replaced
     DB = sqlite3.connect(db_path, check_same_thread=False)
     DB.row_factory = sqlite3.Row
+    ensure_topics_wired()                   # before its first statement, which any route can make (topics_wire)
     schema_problems = build_schema()        # it raises nothing: a hub that cannot start cannot be reached
     walled, unwalled = wal_on()             # a read of the state reads its own moment, without LOCK (state_moment)
     if not secure_delete_on():              # cleared text is written over on the disk (person_remove)

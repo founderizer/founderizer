@@ -235,23 +235,24 @@ class Remove(Servers):
                          (404, {"error": "unknown agent"}))
 
     def test_a_delete_between_two_rounds_of_the_poll_ends_the_wait_at_once(self):
-        """The delete lands while the poll sleeps between two rounds, which is where the first fleet's helpers were:
-        the next round ends the call with 404, well before its wait is over."""
-        slept, read_after, begun = [], [], hub.time.monotonic()
+        """The delete lands while the poll waits between two rounds, which is where the first fleet's helpers were:
+        the change of the team wakes it (hub.TOPICS), and the next round ends the call with 404, well before its wait
+        is over."""
+        waited, read_after, begun = [], [], hub.time.monotonic()
 
-        def sleep(seconds, _real=hub.time.sleep):
-            if not slept:
-                slept.append(seconds)
+        def wait(topics, since, timeout, stop=True, _real=hub.TOPICS.wait):
+            if not waited:
+                waited.append(topics)
                 self.assertEqual(self.remove()[0], 200)
-            _real(min(seconds, 0.05))
+            return _real(topics, since, timeout, stop)
 
         def features(agent, _real=hub.helper_features):         # each round of the poll reads them for its agent
-            if slept and agent == "scout":
+            if waited and agent == "scout":
                 read_after.append(agent)
             return _real(agent)
-        with patch.object(hub.time, "sleep", sleep), patch.object(hub, "helper_features", features):
+        with patch.object(hub.TOPICS, "wait", wait), patch.object(hub, "helper_features", features):
             answer = self.request("/events/scout?delivery=1&after=0&wait=4", source=OTHER)
-        self.assertEqual((answer, slept), ((404, {"error": "unknown agent"}), [0.5]))
+        self.assertEqual((answer, waited), ((404, {"error": "unknown agent"}), [("agent:scout", hub.EVERY_AGENT)]))
         self.assertEqual(read_after, [])            # the next round reads nothing for a name that is gone
         self.assertLess(hub.time.monotonic() - begun, 4)
 

@@ -1586,17 +1586,19 @@ class OwnMoment(StateCase):
         selfs = [ast.unparse(n) for stmt in block.body for n in ast.walk(stmt)      # the scan cannot follow these
                  if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == "self"]
         self.assertEqual(selfs, [])
+        # q's write path is not followed: inside the moment q reads SNAP.conn and returns before it (execute_committed)
+        apart = {"q": {"execute_committed"}}
         reached, todo = set(), [n for stmt in block.body for n in names(stmt) if n in functions]
         while todo:
             name = todo.pop()
             if name not in reached:
                 reached.add(name)
-                todo.extend(n for n in names(functions[name]) if n in functions)
-        watched = {"DB", "TEAM", "LOCK", "ins", "kv_set", "log", "emit", "transaction", "committed", "log_row"}
+                todo.extend(n for n in names(functions[name]) if n in functions and n not in apart.get(name, ()))
+        watched = {"DB", "TEAM", "LOCK", "ins", "kv_set", "log", "emit", "transaction", "committed", "log_row",
+                   "commit"}
         self.assertEqual({name: names(functions[name]) & watched for name in reached
                           if names(functions[name]) & watched},
-                         {"q": {"DB", "LOCK"}, "read_rows": {"DB", "LOCK"}, "team_read": {"TEAM"},
-                          "commit": {"DB"}, "counted": {"DB"}, "held": {"LOCK"}})
+                         {"read_rows": {"DB", "LOCK"}, "team_read": {"TEAM"}, "held": {"LOCK"}})
         self.assertGreater(len(reached), 50)
         self.assertTrue({"agents", "chat_apps", "setting", "unplaced", "goal_view", "DutyReads"} <= reached)
         writes = re.compile(r"\s*(INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER)\b", re.I)     # through q: refused

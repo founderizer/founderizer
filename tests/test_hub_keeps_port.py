@@ -23,7 +23,7 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import hub
 from leftovers import ROOT, parent_pipe, scratch_home
@@ -294,13 +294,21 @@ class Pieces(unittest.TestCase):
     def test_the_stop_signal_sets_three_values_and_takes_no_lock_and_starts_no_thread(self):
         """A handler runs in the main thread between two steps of whatever it does, and Thread.start in
         process_request holds a lock that the handler would wait for, for ever (the reviewer's point of 16 November
-        2026). So the handler only sets STOPPING, the stop, and the flag that ends serve_forever."""
+        2026), and so does Event.set, also in a first SIGTERM's handler that a second one comes into (the review of R12,
+        1 December 2026). So the handler only sets STOPPING's mark, the stop, and the flag that ends serve_forever."""
         server = hub.HubServer(("127.0.0.1", 0), hub.Handler)
         self.addCleanup(server.server_close)
         hub.SERVING["server"] = server
+        held = MagicMock()
+        held.__enter__.side_effect = AssertionError("the lock of STOPPING")
         with patch.object(hub.threading.Thread, "start", side_effect=AssertionError("a thread")), \
-                patch.object(hub, "CALLS", Mock(side_effect=AssertionError("a lock"))):
+                patch.object(hub, "CALLS", Mock(side_effect=AssertionError("a lock"))), \
+                patch.object(hub.TOPICS, "wake_all", side_effect=AssertionError("the lock of the long waits")), \
+                patch.object(hub.STOPPING, "_cond", held), \
+                patch.object(type(hub.STOPPING), "set", side_effect=AssertionError("STOPPING.set")):
             hub.on_stop_signal(signal.SIGTERM, None)
+            hub.on_stop_signal(signal.SIGTERM, None)        # a second one
+            self.assertTrue(hub.STOPPING.is_set())          # what every long wait reads, at once
         self.assertTrue(hub.STOPPING.is_set())
         self.assertEqual((hub.SERVING["exec"], hub.SERVING["exit"]), (False, True))
         server.serve_forever(poll_interval=0.05)            # it ends at once, as for server.shutdown()

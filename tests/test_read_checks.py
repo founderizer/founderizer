@@ -243,12 +243,24 @@ class Reads(OwnerAPI):
         self.assertEqual(last["query"]["q"], [f"after:{int(t['next_due']) - 48 * 3600}"])
         self.assertEqual([r["path"] for r in self.g.requests if "/messages/" in r["path"]], [])
 
+    def rows_written(self):
+        """From now on, each row that a statement changes in a table of the records, counted by table: a function that
+        gives {table: rows}. Not total_changes, which also counts the rows of the hub's own TEMP table of the long
+        waits (hub.topics_wire)."""
+        with hub.LOCK:
+            hub.DB.execute("CREATE TEMP TABLE written(tbl TEXT NOT NULL)")
+            for table in hub.topic_tables(hub.DB):
+                for event in ("INSERT", "UPDATE", "DELETE"):
+                    hub.DB.execute(f'CREATE TEMP TRIGGER "written_{table}_{event}" AFTER {event} ON main."{table}" '
+                                   f"BEGIN INSERT INTO written(tbl) VALUES('{table}'); END")
+        return lambda: dict(hub.read_rows("SELECT tbl, COUNT(*) FROM temp.written GROUP BY tbl"))
+
     def test_while_no_mail_comes_nothing_is_written_but_the_next_time(self):
         self.box.add(T0 - 60)
         t = self.save()
         calls, runs, events = self.box.calls, len(self.runs(t)), self.model_events()
         state, activity, due = hub.CHANGE["state"], hub.CHANGE["activity"], []
-        rows = hub.DB.total_changes
+        rows = self.rows_written()
         for _ in range(10):
             due.append(hub.trigger_row(t["id"])["next_due"])
             self.step(due[-1])
@@ -256,7 +268,7 @@ class Reads(OwnerAPI):
         self.assertEqual(due, [t["next_due"] + 60 * i for i in range(10)])      # the tick moved the next time
         self.assertEqual((len(self.runs(t)), self.model_events(), self.new_tasks()), (runs, events, []))
         self.assertEqual((hub.CHANGE["state"], hub.CHANGE["activity"]), (state, activity))     # no app was woken
-        self.assertEqual(hub.DB.total_changes - rows, 10)               # ten rows: the ten next times, no other
+        self.assertEqual(rows(), {"triggers": 10})                      # ten rows: the ten next times, no other
         self.assertEqual(hub.q1("SELECT COUNT(*) n FROM events WHERE kind='trigger_check'")["n"], 0)    # no helper
 
     def test_the_same_mail_never_wakes_twice(self):
