@@ -3071,7 +3071,9 @@ def mint_tokens(agent, task, attempt, env, closed=None, held=None):
     task's case key, and this machine's vault sends it to the site of the server's key, with that key: the key never
     comes here. The token goes into the session's MCP file and nowhere else, and the hub gets the status of the answer
     and not its body. A task with no case gets no token, and its session starts without that server; a refused or
-    failed mint stops the start, which the helper tries again and reports (plan C6). closed: the hub's start of a
+    failed mint stops the start, which the helper tries again and reports (plan C6), except a mint of a server of the
+    fleet manager's that is not at its key's site now (lifecycle.MINT_OFF_SITE): only that server stays out, and the
+    start text says it (mint_off_site). closed: the hub's start of a
     Shell-off session ({} when only this checkout says so): it mints only for the servers that its duty names.
 
     held: the helper's reports that the hub has not taken (Helper.jobs_held). A report that three tries did not give
@@ -3084,6 +3086,9 @@ def mint_tokens(agent, task, attempt, env, closed=None, held=None):
         code, data = http("POST", f"/helper/mint/{agent}", {"task": task, "attempt": attempt, "tool": name}, timeout=30)
         if code == 200 and data.get("job") is None:
             continue                    # no case for a token: the session starts without this server
+        if code == 409 and lifecycle.MINT_OFF_SITE in str(data.get("error") or ""):
+            mint_off_site(env, name)    # a server of the fleet manager's: only it stays out
+            continue
         if code != 200 or not isinstance(data.get("job"), int):
             raise Refused(f"the hub made no token request for {name} ({code}): {str(data.get('error') or '')[:160]}")
         try:
@@ -3108,10 +3113,25 @@ def mint_tokens(agent, task, attempt, env, closed=None, held=None):
         else:
             if held is not None:
                 held[data["job"]] = kept
+        if token is None and not report.get("ok") and lifecycle.MINT_OFF_SITE in str(report.get("text") or ""):
+            mint_off_site(env, name)    # the hub's confirm or the vault refused it (vault.MINT_SITE): nothing was sent
+            continue
         if token is None:
             raise Refused(f"no token for {name}: {kept.get('text') or 'the vault did not send the request'}")
         out[name] = token
     return out
+
+
+def mint_off_site(env, name):
+    """One line of the session's start text (FLEET_GITHUB_NOTE, github_text) for a server of the fleet manager's that
+    gets no token because it, or the saved item of its key, is not at its key's site now (lifecycle.MINT_OFF_SITE):
+    the session starts without that one server, as a helper of a release before leaves out a server with a field
+    that it does not know, and the other servers and the work go on (round 3 of the piece "the Manager saves an MCP
+    server with a pool key")."""
+    if isinstance(env, dict):
+        said = (f"The tool {name} is not loaded: it, or the saved address of its key, is not at the site of its key "
+                f"now, so the vault made no token for it.")
+        env["FLEET_GITHUB_NOTE"] = " ".join(x for x in (env.get("FLEET_GITHUB_NOTE"), said) if x)
 
 
 MINTED = re.compile(r"[A-Za-z0-9._~+/=-]{8,4096}")     # a minted token: one word, as an Authorization header takes it

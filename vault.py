@@ -2504,6 +2504,8 @@ def send(conf, job):
     login = open_login(conf, confirmed["login"], call["task"], store)[0]
     if not swap_call(conf, confirmed, call, login):
         raise Refused(SWAP_CALL)
+    if not mint_fits(confirmed, login):
+        raise Refused(MINT_SITE)
     protect(conf, confirmed, login)
     body = None
     try:
@@ -4423,6 +4425,8 @@ SWAP_NO_VAULT = "The vault's proxy got no answer from this machine's vault. Noth
 SWAP_BUSY = "The vault's proxy has too many connections of this user. Close some, and try again."
 SWAP_CALL = ("On this machine the vault sends this key only to the key's own site, in the key's own form, as its proxy "
              "does. Nothing was sent.")
+MINT_SITE = ("This saved item's address is not at the site of its key, where the hub makes this token only. Nothing was "
+             "sent.")         # the helper finds lifecycle.MINT_OFF_SITE in it, and leaves only that server out
 SWAP_ROOM = 256                             # questions of the proxy that the broker answers at one time
 SWAP_KEPT = 60                              # seconds: the hub's yes to a use of a placeholder counts while the hub
                                             # does not answer, from the moment that its question left (Swaps.said)
@@ -4834,6 +4838,18 @@ def swap_value(conf, uid, host, port, name, form):
     if form == "basic-user" and ":" in value:       # a site cuts the user name at the first colon: not the whole key
         return {"ok": False, "code": "refused"}
     return {"ok": True, "value": value}
+
+
+def mint_fits(confirmed, login):
+    """May this broker send this mint? The hub names `mint_site` (https://host[:port]) for the token of an MCP server
+    that the fleet manager saved, whose url is at its key's site: the request goes only when the origin of the saved
+    item's address is that site, so the token is made at the host that it is sent to. True when the hub names none
+    (an owner's server, and a hub of a release before), as before. On every machine, also one that swaps no keys."""
+    site = confirmed.get("mint_site")
+    if site is None:
+        return True
+    where = origin(login.get("url") or "")
+    return bool(isinstance(site, str) and where and where[0] == "https" and where[2] == site)
 
 
 def swap_call(conf, confirmed, call, login):

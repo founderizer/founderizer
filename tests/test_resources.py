@@ -1614,8 +1614,12 @@ class Resources(OwnerAPI):
         for fields, words in (
                 (dict(needs_access="gmail:other@shop.test", title="Let Dev read other@shop.test"),
                  "only the owner can connect it for Gmail, with Connect account in Settings › Apps › Gmail"),
+                # its key is in the pool: grant_access gives it, and the card asks only for the server that the owner
+                # keeps (the piece "the Manager saves an MCP server with a pool key", section 1, point 3)
                 (dict(needs_access="tool:jobs", needs_level="use", title="Let Dev read Failed jobs"),
-                 "The MCP server Failed jobs needs a key, whose grant the owner's Mac signs, so Give does not give it"),
+                 f"The MCP server Failed jobs needs a key, so Give does not give it: leave needs_agent out, and give it "
+                 f"secret:{KEY} (DEPLOY_KEY) at read with grant_access, from the pool, and ask the owner with "
+                 f"raise_needs_you (needs_access tool:jobs) only for the server, which the owner keeps."),
                 (dict(needs_access="tool:crm", needs_level=None, title="Let Dev use the CRM"),
                  "The MCP server CRM is not connected, so no session gets it: the owner connects it in Founderizer"),
                 (dict(needs_agent="shopper", needs_access="drive:support@shop.test",
@@ -1632,6 +1636,11 @@ class Resources(OwnerAPI):
                 self.assertIsInstance(said, str)
                 self.assertIn(words, said)
                 self.assertNotIn("steps", said)
+        self.keep(f"secret:{KEY}")              # a key that the owner keeps too: only their Mac signs its grant
+        self.assertIn("The MCP server Failed jobs needs a key, whose grant the owner's Mac signs, so Give does not give "
+                      "it", self.give_card(**dict(mail, needs_access="tool:jobs", needs_level="use",
+                                                  title="Let Dev read Failed jobs")))
+        self.assertEqual(self.stand(f"secret:{KEY}", "default")[0], 200)
         self.assertEqual(hub.q1("SELECT COUNT(*) n FROM needs")["n"], rows)
         # a fact that the card checked changes before the press: the card closes, and nothing changes
         drive = self.give_card(**dict(mail, needs_agent="lead", needs_access="drive:support@shop.test",

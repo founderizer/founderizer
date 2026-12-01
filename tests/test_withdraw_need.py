@@ -191,7 +191,7 @@ class Withdraw(OwnerAPI):
             rules = f.read()
         # since owner API 1.316 a close that answers the owner's message under the card rings: no "no notification"
         self.assertIn("close it at once with `withdraw_need`: it leaves Needs you and keeps your reason", rules)
-        self.assertIn("The manager has twenty-six of its own", rules)    # ..., door_fleet, switch_key_site, change_team
+        self.assertIn("The manager has twenty-seven of its own", rules)  # ..., switch_key_site, add_mcp_server, change_team
 
     def test_the_answer_of_a_raise_names_it(self):
         said = hub.t_raise_needs_you("manager", {"title": "Revoke the old shared key?", "why": "The new keys work.",

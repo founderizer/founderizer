@@ -57,6 +57,11 @@ APP_TOKEN = "ghs_" + "T2bAppToken0" * 3
 ACCESS, ACCESS2, REFRESH, SECRET, CODE = "mcp-ACCESS", "mcp-ACCESS-2", "mcp-REFRESH-TOKEN", "mcp-CLIENT-SECRET", "mcp-CODE"
 CLIENT = "client-abc123"
 TOKEN = "FLEET_MCP_CRM"
+# The fleet manager's own server (add_mcp_server): a key of the pool with its site, and a mint server at that site
+CASES_REF = "bws://5a5a5a5a-0000-4000-8000-000000000001"
+CASES_LOGIN = {"title": "CASES_KEY", "kind": "api_key", "env": "CASES_KEY", "site": "https://cases.example.com"}
+MINTED = {"title": "Cases", "url": "https://cases.example.com/mcp", "key": "CASES_KEY", "mint": "/api/tokens",
+          "mint_field": "ticketId"}
 
 
 def setUpModule():
@@ -295,6 +300,313 @@ class HubSide(OwnerAPI):
             code, data = sent("/ui/mcp/finish", headers, base=False, state="s" * 24, code="c" * 24)
             self.assertEqual(code, 409, data)
             self.assertIn("Only the owner's app starts and ends an MCP server's sign-in", data["error"])
+
+    # ---- the fleet manager's own servers (add_mcp_server; the piece "the Manager saves an MCP server with a pool key")
+    def kit_team(self, team):
+        """team.json of the hub's checkout and of its origin, as one commit, and the running team."""
+        kit = self.root / "kit"
+        (kit / "team.json").write_text(json.dumps(team, indent=2) + "\n")
+        git("commit", "-q", "-am", "the test's team", cwd=kit)
+        git("push", "-q", "origin", "HEAD", cwd=kit)
+        hub._revision_cache.update(at=0.0, value=None)
+        hub.TEAM = json.loads(json.dumps(team))
+
+    def owner_tool(self, route, **fields):
+        """One write of the owner tools: the hand "tool", an AI session of the owner's."""
+        return self.request(route, dict(request_id=str(uuid.uuid4()), db="test-generation", base_sha256=self.sha(),
+                                        **fields),
+                            headers={"Content-Type": "application/json", "X-Fleet-Client": "founderizer-mcp/1/test",
+                                     "X-Fleet-Session": "claude-code/test"})
+
+    def pool_team(self, commit=True, **changes):
+        """The team with the key of the cases server in the catalog, which the default puts in the pool. commit False:
+        the running team only, for a call that its first check refuses."""
+        team = dict(json.loads(json.dumps(TEAM)), **dict({"logins": {CASES_REF: dict(CASES_LOGIN)}}, **changes))
+        if commit:
+            self.kit_team(team)
+        hub.TEAM = json.loads(json.dumps(team))
+        return team
+
+    def add(self, answer=None, **fields):
+        """One add_mcp_server call of the manager. The hub's one ask of the server gets an initialize, or the refusal
+        of the status `answer`; the addresses that it asked go to self.asked."""
+        asked = self.__dict__.setdefault("asked", [])
+
+        def check(url, access=None):
+            self.assertFalse(hub.LOCK._is_owned())      # it waits for the server: never under LOCK
+            self.assertIsNone(access)                   # and it never sends the key or a token
+            asked.append(url)
+            if answer:
+                raise mcp.McpError(f"the MCP server refused the request ({answer})", status=answer)
+            return {"server": "cases", "version": "1", "tools": [], "note": None}
+        body = dict({"request_id": str(uuid.uuid4()), "name": "cases", "why": "The case poll needs it."}, **MINTED)
+        body = {k: v for k, v in dict(body, **fields).items() if v is not None}
+        with patch.object(mcp, "check", check):
+            return hub.call_tool("manager", "add_mcp_server", body)
+
+    def test_the_manager_saves_a_mint_server_only_at_the_exact_origin_of_its_pool_keys_site(self):
+        """Door's ruling of 29 November 2026, Q1 and (a): the one exception to row A7 is a url server with auth mint
+        whose origin is exactly its key's site, https with the same host and port. Bugs: a compare by known_hosts or by
+        the host alone, so another host, a subdomain (another tenant's, as *.vercel.app is) or the key's host on
+        another port passes; the hub asks an address that it refuses, or asks with the key, or under LOCK; a
+        redirect or a 404 counts as an answer, or a 401 (a server that wants its token) does not."""
+        self.pool_team()
+        for url in ("https://other.example.com/mcp", "https://mcp.cases.example.com/mcp",
+                    "https://cases.example.com:8443/mcp", "http://cases.example.com/mcp"):
+            text, error = self.add(url=url)
+            self.assertTrue(error, text)
+        self.assertIn("is not at the site of CASES_KEY, which is https://cases.example.com", self.add(
+            url="https://cases.example.com:8443/mcp")[0])
+        self.assertEqual(self.asked, [])
+        for status in (302, 404):
+            text, error = self.add(answer=status)
+            self.assertTrue(error, text)
+            self.assertIn("gave no MCP answer", text)
+        self.assertNotIn("mcp", self.origin_team())
+        text, error = self.add(answer=401)
+        self.assertFalse(error, text)
+        self.assertIn("give it with grant_access, tool:cases at use and its key secret:" + CASES_REF, text)
+        self.assertEqual(self.origin_team()["mcp"], {"cases": dict(MINTED, auth="mint", by="manager")})
+        self.assertEqual(self.asked, [MINTED["url"]] * 3)
+        self.assertEqual(git("--git-dir", str(self.root / "origin.git"), "log", "-1", "--format=%s", "main"),
+                         "Manager added the MCP server cases at https://cases.example.com: The case poll needs it.")
+
+    def test_the_manager_saves_no_server_for_a_key_that_stays_the_owners(self):
+        """Bug: the check reads the pool's entry and not resource_kept, so a key that the fleet runs on, a model
+        account's key, a key that moves money or the owner's "Only you" mints the token of a server that the manager
+        chose."""
+        team = self.pool_team(commit=False)
+        account = {"main": {"kind": "key", "provider": "xai", "secret": CASES_REF}}
+        for key, changes in (("GH_TOKEN", {"logins": {CASES_REF: dict(CASES_LOGIN, env="GH_TOKEN")}}),
+                             ("CASES_KEY", {"accounts": account}),
+                             ("CASES_KEY", {"resources": {f"secret:{CASES_REF}": {"owner": True}}}),
+                             ("CASES_KEY", {"money": True})):
+            with self.subTest(changes=changes), patch.object(hub, "money_secrets",
+                                                             lambda: {CASES_REF} if "money" in changes else set()):
+                hub.TEAM = dict(team, **{k: v for k, v in changes.items() if k != "money"})
+                text, error = self.add(key=key)
+                self.assertTrue(error, text)
+                self.assertIn("So a server with it is the owner's to add, in the app", text)
+        self.assertEqual(self.asked, [])
+
+    def test_a_key_with_no_site_saves_no_server(self):
+        """Bug: a key's site that is None reads as a pass (login_site), so a key with no site, or a site that is no
+        DNS name, lets a server at any address mint with it."""
+        for login in ({k: v for k, v in CASES_LOGIN.items() if k != "site"},
+                      dict(CASES_LOGIN, site="https://203.0.113.7")):
+            self.pool_team(commit=False, logins={CASES_REF: login})
+            text, error = self.add()
+            self.assertTrue(error, text)
+            self.assertIn("CASES_KEY names no site", text)
+        self.assertEqual(self.asked, [])
+
+    def test_a_name_that_the_team_has_is_refused_and_the_owners_server_stays(self):
+        """Bug: the save sets servers[name], so the manager changes the owner's server under its name (its address,
+        its key, its mark), or writes its own server again."""
+        self.pool_team(mcp={"crm": CRM})
+        text, error = self.add(name="crm")
+        self.assertTrue(error, text)
+        self.assertIn("The fleet has an MCP server crm, and it is the owner's", text)
+        self.assertFalse(self.add()[1])
+        text, error = self.add(title="Cases again")
+        self.assertIn("You saved an MCP server cases already", text)
+        self.assertEqual(self.origin_team()["mcp"], {"crm": CRM, "cases": dict(MINTED, auth="mint", by="manager")})
+
+    def test_the_manager_saves_no_other_kind_of_server(self):
+        """Door's ruling, Q2 and Q8: mint only, and each token names one case. Bug: no check of the kind, so a command
+        or a package server (a program on each machine of its agents), a public server, an OAuth app, a key server
+        (whose key a session reads) or a mint with an empty body (a token that no case limits) is saved. The tool
+        takes no auth: each call with one is refused whole."""
+        self.pool_team(commit=False)
+        for fields, words in ((dict(auth="key"), "does not take auth"),
+                              (dict(command="cases-mcp"), "does not take command"),
+                              (dict(package="cases-mcp"), "does not take package"),
+                              (dict(mint_field=""), "names the task's case")):
+            with self.subTest(fields=fields):
+                text, error = self.add(**fields)
+                self.assertTrue(error, text)
+                self.assertIn(words, text)
+        self.assertEqual((self.asked, self.origin_team().get("mcp")), ([], None))
+
+    def test_a_host_that_tenants_share_by_path_is_refused(self):
+        """Door's S1 and Q10: on a host that tenants share by path, the key's site is no proof of whose server it is.
+        Bug: S1 opens again through the manager: mcp.zapier.com, gitmcp.io or a host of the gateway list (or its
+        subdomain) is saved."""
+        for site, url in (("https://mcp.zapier.com", "https://mcp.zapier.com/api/mcp/s/another/mcp"),
+                          ("https://gitmcp.io", "https://gitmcp.io/acme/web"),
+                          ("https://backend.composio.dev", "https://backend.composio.dev/v3/mcp/x")):
+            self.pool_team(commit=False, logins={CASES_REF: dict(CASES_LOGIN, site=site)})
+            text, error = self.add(url=url)
+            self.assertTrue(error, text)
+            self.assertIn("is a host that many customers share by path", text)
+        self.assertEqual(self.asked, [])
+
+    def test_a_reload_neither_adds_changes_nor_removes_the_mark_nor_copies_a_managers_server(self):
+        """Door's ruling, Q5, and its ruling of round 2: binding_program leaves the mark out, so else a pushed
+        revision relabels an owner's server as the manager's (which the manager may then remove), or takes the mark
+        off; a mark ends only by the owner's own save of that server, never by a reload, also from the owner's app.
+        And an unmarked copy of a manager's server under another name, which no start checks at its key's site and
+        the manager cannot remove, passes only from the owner's app. A reload that keeps each entry passes, and so
+        does one that removes a whole entry."""
+        mine = dict(MINTED, auth="mint", by="manager")
+        team = dict(json.loads(json.dumps(TEAM)), logins={CASES_REF: CASES_LOGIN}, mcp={"crm": CRM, "cases": mine})
+        for servers in ({"crm": dict(CRM, by="manager"), "cases": mine},
+                        {"crm": CRM, "cases": {k: v for k, v in mine.items() if k != "by"}},
+                        {"crm": CRM, "cases": mine, "cases-2": mine}):
+            for hand in ("tool", "app"):
+                refused = hub.binding_team_refusal(hand, dict(team, mcp=servers), team)
+                self.assertEqual((refused.status, "the fleet manager's mark" in str(refused)), (409, True),
+                                 (hand, servers))
+        copy = {"crm": CRM, "cases": mine, "cases-2": {k: v for k, v in mine.items() if k != "by"}}
+        self.assertIn("is new to this fleet", str(hub.binding_team_refusal("tool", dict(team, mcp=copy), team)))
+        self.assertIsNone(hub.binding_team_refusal("app", dict(team, mcp=copy), team))
+        for servers in ({"crm": CRM, "cases": mine}, {"crm": CRM}, {"cases": mine}):
+            for hand in ("tool", "app"):
+                self.assertIsNone(hub.binding_team_refusal(hand, dict(team, mcp=servers), team))
+
+    def test_no_owner_route_writes_the_mark_or_copies_a_managers_server(self):
+        """Door's ruling, Q5: only the manager's own tool writes the mark. Bugs: an owner route takes it, from the app
+        or from an AI session, and the manager may then remove an owner's server; or an AI session saves an unmarked
+        copy of a manager's server under another name, which no start checks at its key's site (Door's reader,
+        round 2)."""
+        for route, write in (("/ui/team/mcp", self.save), ("/ui/mcp/check", self.post)):
+            code, data = write(route, name="crm", server=dict(CRM, by="manager"))
+            self.assertEqual(code, 400, data)
+            self.assertIn("by is the hub's own mark", data["error"])
+        self.assertNotIn("mcp", self.origin_team())
+        self.pool_team()
+        self.assertFalse(self.add()[1])
+        code, data = self.owner_tool("/ui/team/mcp", name="cases-2", server=dict(MINTED, auth="mint"))
+        self.assertEqual(code, 409, data)
+        self.assertEqual(sorted(self.origin_team()["mcp"]), ["cases"])
+
+    def test_the_manager_removes_only_a_server_that_it_saved(self):
+        """Design rules 2.6 and 2.8, Door's Q7. Bugs: the removal ignores the mark, so the manager removes an owner's
+        server, also one that the owner tools saved again in the manager's place; or the holds of its own server
+        stay after it."""
+        self.pool_team(mcp={"crm": CRM})
+        self.assertFalse(self.add()[1])
+        self.assertFalse(self.add(name="cases-2")[1])
+        team = self.origin_team()
+        team["agents"]["dev"]["tools"] = ["cases", "crm"]
+        self.kit_team(team)
+        gone = lambda name: hub.call_tool("manager", "add_mcp_server", {"request_id": str(uuid.uuid4()), "name": name,
+                                                                         "remove": True, "why": "The poll ended."})
+        text, error = gone("crm")
+        self.assertTrue(error, text)
+        self.assertIn("The MCP server crm is the owner's", text)
+        code, data = self.owner_tool("/ui/team/mcp", name="cases-2", server=dict(MINTED, auth="mint"))
+        self.assertEqual(code, 200, data)               # the owner tools' save of that server: it is the owner's now
+        text, error = gone("cases-2")
+        self.assertTrue(error, text)
+        self.assertIn("The MCP server cases-2 is the owner's", text)
+        text, error = gone("cases")
+        self.assertFalse(error, text)
+        team = self.origin_team()
+        self.assertEqual((team["mcp"], team["agents"]["dev"]["tools"]),
+                         ({"crm": CRM, "cases-2": dict(MINTED, auth="mint")}, ["crm"]))
+
+    def test_each_session_start_leaves_out_a_manager_server_that_is_not_at_its_keys_site_now(self):
+        """Door's Q6: each start checks the site again. Bug: only the save checks it, so after the manager switches a
+        table's site off (switch_key_site), or the owner names another site for the key, each session still loads
+        the server and mints its token."""
+        login = {"title": "REPLICATE_API_TOKEN", "kind": "api_key", "env": "REPLICATE_API_TOKEN",
+                 "site": "https://api.replicate.com", "form": "bearer", "table": {"row": "replicate", "on": True}}
+        self.pool_team(logins={CASES_REF: login})
+        self.assertFalse(self.add(url="https://api.replicate.com/mcp", key="REPLICATE_API_TOKEN")[1])
+        self.assertIn("cases", lifecycle.tool_catalog(self.origin_team(), session=True))
+        text, error = hub.call_tool("manager", "switch_key_site", {"request_id": str(uuid.uuid4()), "to": "off",
+                                                                   "key": "REPLICATE_API_TOKEN", "why": "A test."})
+        self.assertFalse(error, text)
+        refused = {}
+        self.assertNotIn("cases", lifecycle.tool_catalog(self.origin_team(), refused, session=True))
+        self.assertIn("that key has no site now", refused["cases"])
+        self.assertIn("cases", lifecycle.tool_catalog(self.origin_team()))      # the hub's own catalog keeps it
+        moved = self.origin_team()          # the owner's own site for the key, at another host
+        moved["logins"][CASES_REF] = dict(CASES_LOGIN, env="REPLICATE_API_TOKEN", site="https://api2.replicate.com")
+        self.assertNotIn("cases", lifecycle.tool_catalog(moved, refused, session=True))
+        self.assertIn("which is https://api2.replicate.com now, and its address is not there", refused["cases"])
+
+    def test_the_pool_gives_a_manager_server_and_its_key_with_no_card(self):
+        """Section 3 of the design: the holder gets the server and its key from the pool with grant_access, both at
+        use, and the vault mints the token for its task's case. Bugs: a check or a word sends the manager to
+        raise_needs_you, so the server waits for an owner card; or the hub's mint still mints for a server of the
+        manager's whose key's site moved (helper_mint read the hub's whole catalog), or the vault's confirm of a job
+        made a moment before gives that job out."""
+        self.pool_team()
+        self.assertFalse(self.add()[1])
+        for resource in ("tool:cases", f"secret:{CASES_REF}"):
+            text, error = hub.call_tool("manager", "grant_access", {"request_id": str(uuid.uuid4()), "agent": "dev",
+                                                                    "resource": resource, "level": "use"})
+            self.assertFalse(error, text)
+        with hub.LOCK:
+            duty = hub.duty_save(hub.duty_fields({"agent": "dev", "text": "Answer each case of the CRM.",
+                                                  "watch": [{"kind": "clock", "schedule": {"kind": "every",
+                                                                                           "minutes": 1}}]}, True),
+                                 "manager", hub.now())
+        with hub.transaction():
+            case = hub.duty_new_case(duty, "T-81", "T-81", "test", "hub", hub.now())
+            tid = hub.admit_task(hub.reports_to("dev"), {
+                "owner": "dev", "title": "Answer T-81", "details": "", "done_when": "The test ends.", "needs": "none",
+                "goal": None, "goal_id": None, "parent": None, "follows": None, "case_id": None, "why": "The test.",
+                "responsibility": duty["id"], "duty_case": case})
+        mint = {"task": hub.tref(tid), "attempt": 1, "tool": "cases"}
+        with patch.object(hub, "create_missing", lambda *a, **k: []):
+            code, answer = self.request("/helper/mint/dev", mint)
+            self.assertEqual(code, 200, answer)
+            job = hub.q1("SELECT * FROM jobs WHERE id=?", (answer["job"],))
+            self.assertEqual((job["login"], job["path"], json.loads(job["body"])),
+                             (CASES_REF, "/api/tokens", {"ticketId": "T-81"}))
+            self.assertEqual(hub.q1("SELECT COUNT(*) n FROM needs")["n"], 0)
+            with patch.dict(hub.TEAM["agents"]["dev"], {"vault": "broker"}):      # the vault's confirm of the job
+                code, said = self.request("/helper/vault/dev", {"job": answer["job"], "kind": "request", "creation": 1})
+            self.assertEqual((code, said.get("mint_site"), "site" in said), (200, "https://cases.example.com", False),
+                             said)
+            code, before = self.request("/helper/mint/dev", mint)        # a job made before the site moves
+            self.assertEqual(code, 200, before)
+            moved = self.origin_team()
+            moved["logins"][CASES_REF]["site"] = "https://cases2.example.com"
+            self.kit_team(moved)
+            code, said = self.request("/helper/mint/dev", mint)
+            self.assertEqual((code, lifecycle.MINT_OFF_SITE in said.get("error", "")), (409, True), said)
+            with patch.dict(hub.TEAM["agents"]["dev"], {"vault": "broker"}):      # its confirm reads the site again
+                code, said = self.request("/helper/vault/dev", {"job": before["job"], "kind": "request", "creation": 1})
+            self.assertEqual((code, lifecycle.MINT_OFF_SITE in said.get("error", "")), (409, True), said)
+
+    def test_a_question_about_a_record_never_loads_a_server_of_the_managers(self):
+        """Door's ruling, Q8: a session whose Shell box is off loads a server of the manager's only where its duty
+        names it. Bug (Door's reader, round 2): a colleague's question about a record took each mint server of the
+        agent that names a case (question_servers), so the record's data went to a path that the manager chose, with
+        no duty."""
+        owned = {"title": "Owned", "url": "https://cases.example.com/owned", "auth": "mint", "key": "CASES_KEY",
+                 "mint": "/t"}
+        self.pool_team(mcp={"owned": owned})
+        self.assertFalse(self.add()[1])
+        team = self.origin_team()
+        team["agents"]["desk"] = {"role": "worker", "runtime": "claude", "machine": "w1", "can": [],
+                                  "tools": ["cases", "owned"]}
+        self.kit_team(team)
+        self.assertEqual(hub.question_servers("desk"), ["owned"])
+        self.assertEqual(hub.closed_extra("desk", record="R-1")["shell_off"]["servers"], ["owned"])
+
+    def test_the_save_asks_no_host_of_the_fleets_own_network(self):
+        """The coordinator's reader, round 2: the save's ask sends initialize, tools/list and DELETE to the url, and up
+        to 200 characters of its error come back to the manager. Bug: a key's site at a one-word name, a loopback or
+        tailnet name, the hub's own name, or an address in a form that key_site takes (0x7f.0.0.1, which url readers
+        read as 127.0.0.1), lets the manager make the hub ask a path of the fleet's own network. key_site refuses each
+        dotted IPv4 and each IPv6 already, of every range, which this test pins."""
+        for site, url in (("https://hub", None), ("https://localhost", None), ("https://api.localhost", None),
+                          ("https://box.tail1.ts.net", None), ("https://0x7f.0.0.1", None),
+                          ("https://fleet.example.com", None), (CASES_LOGIN["site"], "https://0x7f000001/mcp")):
+            with self.subTest(site=site), patch.dict(hub.TAILNET_NAMES, {"names": ("fleet.example.com",)}):
+                self.pool_team(commit=False, logins={CASES_REF: dict(CASES_LOGIN, site=site)})
+                text, error = self.add(url=url or site + "/mcp")
+                self.assertTrue(error, text)
+                self.assertIn("is a host of the fleet's own network, of this hub or of a local network", text)
+        self.assertEqual(self.asked, [])
+        for ip in ("10.0.0.1", "127.0.0.1", "169.254.1.1", "100.64.1.2", "192.168.1.1", "[::1]", "[fe80::1]",
+                   "[fd00::1]", "[::ffff:127.0.0.1]"):
+            self.assertIsNone(lifecycle.key_site(f"https://{ip}/"), ip)
 
     def test_a_server_named_opencode_is_refused_at_the_owners_write_and_read_as_before_from_team_json(self):
         """D33 (the review's H1): OpenCode names each tool of a server `<server>_<tool>`, and its sessions deny the

@@ -445,6 +445,18 @@ class Rule(unittest.TestCase):
         self.assertEqual(lifecycle.key_swap(self.team(logins__REF__form="splunk"), "dev-lead", self.REF),
                          ("https://api.example.com", "splunk"))
 
+    def test_a_mint_server_keeps_the_placeholder_of_its_key(self):
+        """Door's ruling of 29 November 2026, Q3, a must of the piece "the Manager saves an MCP server with a pool
+        key": only the vault reads a mint server's key, outside the session, for the token. Bug: the old rule, in
+        which each MCP server that names a key ends its swap, so a mint server, the owner's or the fleet manager's,
+        gives each reader of its key the value itself on a machine that swaps keys."""
+        minted = {"title": "Cases", "url": "https://api.example.com/mcp", "auth": "mint", "key": "SHOP_API_KEY",
+                  "mint": "/tokens"}
+        for server in (minted, dict(minted, by="manager")):
+            with self.subTest(server=server):
+                self.assertEqual(lifecycle.key_swap(self.team(mcp={"cases": server}), "dev-lead", self.REF),
+                                 ("https://" + HOST, "bearer"))
+
     def test_a_site_that_only_looks_like_the_providers_host_swaps(self):
         for site in ("https://api.openai.com", "https://notanthropic.com", "https://anthropic.com.example.com"):
             with self.subTest(site=site):
@@ -2218,6 +2230,17 @@ class BrokerPart(test_vault.VaultBroker):
         code, said = self.request("/helper/vault/vps", {"job": job, "kind": "request", "creation": 1},
                                   source=hub.address_of("vps"))
         self.assertEqual((code, said.get("site"), said.get("form")), (200, "https://" + HOST, "bearer"), said)
+        # A mint (helper_mint) of the same reader, whose key's form is not bearer: no site and no form, so the broker
+        # sends it as it sends a mint of a key at "use". Bug (round 2 of the piece "the Manager saves an MCP server"):
+        # a mint server ends no swap now, and its reader's mint met swap_call, so its session did not start.
+        hub.TEAM["logins"][test_vault.REF]["form"] = "token"
+        job = hub.ins("INSERT INTO jobs(agent,task,kind,login,target,created,attempt,request_id,method,path,auth,headers) "
+                      "VALUES('vps',?,'request',?,'mint:shop',?,?,?,'POST','/tokens','bearer','{}')",
+                      (self.task, test_vault.REF, hub.now(), attempt, "11111111-2222-4333-8444-55555555555a"))
+        code, said = self.request("/helper/vault/vps", {"job": job, "kind": "request", "creation": 1},
+                                  source=hub.address_of("vps"))
+        self.assertEqual((code, "site" in said, "form" in said, "mint_site" in said), (200, False, False, False), said)
+        del hub.TEAM["logins"][test_vault.REF]["form"]
         del hub.TEAM["logins"][test_vault.REF]["site"]
         job = hub.ins("INSERT INTO jobs(agent,task,kind,login,target,created,attempt,request_id,method,path,auth,headers) "
                       "VALUES('vps',?,'request',?,'',?,?,?,'GET','/v1/items','bearer','{}')",
@@ -2239,11 +2262,11 @@ class BrokerPart(test_vault.VaultBroker):
         self.conf = dict(self.conf, curl=os.path.realpath(curl))
         self.started()
 
-        def asked(auth, url):
+        def asked(auth, url, target=""):
             self.item(test_vault.SECRET_ID, {"username": "", "password": self.VALUE, "url": url}, key="SHOP_API_KEY")
             job = hub.ins("INSERT INTO jobs(agent,task,kind,login,target,created,attempt,request_id,method,path,auth,headers) "
-                          "VALUES('vps',?,'request',?,'',?,?,?,'GET','/v1/items',?,'{}')",
-                          (self.task, test_vault.REF, hub.now(), attempt, str(uuid.uuid4()), auth))
+                          "VALUES('vps',?,'request',?,?,?,?,?,'GET','/v1/items',?,'{}')",
+                          (self.task, test_vault.REF, target, hub.now(), attempt, str(uuid.uuid4()), auth))
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
                 s.settimeout(30)
                 s.connect(self.conf["socket"])
@@ -2264,6 +2287,20 @@ class BrokerPart(test_vault.VaultBroker):
                     self.assertEqual((reply["ok"], reply.get("error")), (False, vault.SWAP_CALL), reply)
             reply = asked("bearer", "https://" + HOST + "/v1")              # the key's own site and form pass this check
             self.assertIn("AssertionError", reply.get("error", ""), reply)
+            # A mint of a reader goes as a mint goes for a key at "use", also with a saved item at another address
+            # and a key whose form is not bearer (round 2 of the piece "the Manager saves an MCP server").
+            minted = {"title": "Shop", "url": "https://" + HOST + "/mcp", "auth": "mint", "key": "SHOP_API_KEY",
+                      "mint": "/tokens"}
+            hub.TEAM["logins"][test_vault.REF]["form"] = "token"
+            with patch.dict(hub.TEAM, {"mcp": {"shop": minted, "cases": dict(minted, by="manager")}}):
+                self.assertIn("AssertionError", asked("bearer", "https://" + OTHER_HOST + "/", "mint:shop")["error"])
+                # A mint of the fleet manager's server goes only from a saved item at its key's site, so its token is
+                # made at the host that it is sent to (vault.mint_fits). Bug: the hub names no mint_site, or the
+                # broker does not compare the item's address with it.
+                reply = asked("bearer", "https://" + OTHER_HOST + "/", "mint:cases")
+                self.assertEqual((reply["ok"], reply.get("error")), (False, vault.MINT_SITE), reply)
+                self.assertIn("AssertionError", asked("bearer", "https://" + HOST + "/v1", "mint:cases")["error"])
+            del hub.TEAM["logins"][test_vault.REF]["form"]
 
     def test_the_brokers_answers_for_the_proxy_go_on_when_no_thread_starts(self):
         with patch.object(vault, "SWAP_ROOM", 1):

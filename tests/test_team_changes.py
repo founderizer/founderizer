@@ -2169,6 +2169,18 @@ class TeamChanges(Remove):
         self.assertEqual(status, 200, answer)
         self.assertIn("The MCP server Shop needs a key, whose grant the owner's Mac signs",
                       refused_access([{"resource": "tool:shop", "level": "use"}]))
+        # with its key in the pool, the next step is grant_access and no card (the piece "the Manager saves an MCP
+        # server with a pool key", section 1, point 3). Bug: the words send the manager to the owner for nothing
+        shop_key = "bws://61111111-2222-4333-8444-55555555555b"
+        pooled = dict(json.loads(json.dumps(hub.TEAM)), logins={shop_key: {"title": "SHOP_KEY", "kind": "api_key",
+                                                                           "env": "SHOP_KEY"}})
+        said = hub.team_access_refusal(pooled, "tool", "shop")
+        self.assertIn(f"Once the agent is there, give it tool:shop at use and secret:{shop_key} (SHOP_KEY) at read "
+                      f"with grant_access, from the pool.", said)
+        self.assertNotIn("raise_needs_you", said)
+        pooled["resources"] = {f"secret:{shop_key}": {"owner": True}}       # their "Only you": the owner's grant
+        self.assertIn("ask the owner with raise_needs_you (needs_access tool:shop)",
+                      hub.team_access_refusal(pooled, "tool", "shop"))
         for rid in ("secret:bws://11111111-2222-4333-8444-55555555555b", "server:box"):
             self.assertIn("Give a login with grant_access once the agent is there",
                           refused_access([{"resource": rid, "level": "use"}]))

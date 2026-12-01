@@ -658,7 +658,12 @@ server that joined before, it is off until root switches it on.
   key's catalog entry has a site, an `https` address with a host name, which the owner sets with the tool
   `save_login` of the owner's MCP server (`owner_mcp.py`) or which the table of well-known services gives it (the
   next item); the agent's program is Claude Code or Codex; the key is not the key of a model account; no MCP server
-  names the key; the site is not a host of the provider of the agent's own program (`lifecycle.py`, `hub.py`). Each
+  names the key as its key (auth "key") or gives it to its program (`env`); the site is not a host of the provider of
+  the agent's own program (`lifecycle.py`, `hub.py`). A server with auth "mint" does not count, the owner's or the
+  fleet manager's: only the vault reads its key, outside the session, for the token (`hub.py` `helper_mint`, `vault.py`
+  `curl_config`). The hub's confirm of such a token request names no site and no form, so the broker sends it as it
+  sends a mint of a key at "Uses it": with the real key, no proxy and no redirect, also for an agent that reads the
+  key. Each
   part comes from `team.json`, where the owner writes it, and where the hub's step at a key's birth and the fleet
   manager's switch write only a site that the table made, and from a fixed table of each program's hosts
   (`lifecycle.py`). The site is also the address that a check of the
@@ -1012,7 +1017,8 @@ host.
    the key in the texts that it sees, but nothing else stops it (`fleet.py`,
    `Sources/Founderizer/SecretEntryView.swift`). A key does not swap on a server that did not get the root step,
    on a Mac, when its catalog entry has no site, when the agent's program is not Claude Code or Codex, when it is
-   the key of a model account, when an MCP server names it, or when its site is a host of the provider of the
+   the key of a model account, when an MCP server names it as its key or gives it to its program (a mint server does
+   not), or when its site is a host of the provider of the
    agent's own program (`lifecycle.py`, `vault.py`). A session that started before the key swapped keeps the key
    until it ends.
    **A key that swaps is not in the sessions, with these limits:**
@@ -1823,6 +1829,53 @@ host.
       port and path, its sign-in, its key and its mint; a program server's command or package, arguments, settings
       and env).
 
+    **The one exception to row A7: the fleet manager's mint server** (`hub.py` `t_add_mcp_server`, the piece "the
+    Manager saves an MCP server with a pool key" and Door's ruling of 29 November 2026). The fleet manager's tool
+    `add_mcp_server` saves a new url server with auth "mint", with no card, when all of these hold: its key is one API
+    key of the catalog, in the grantable pool and kept by no rule (`resource_kept`); the origin of its url is exactly
+    that key's site, `https` with the same host and the same port, and no subdomain (a subdomain can be another
+    tenant's); the key has a site; the host is not one of the fleet's own network, of the hub or of a local network (a
+    one-word name, a loopback or tailnet name, the hub's own names, an address or a machine of team.json, or a host
+    whose last part is a number, as `0x7f.0.0.1`; a dotted IPv4 and each IPv6 are no key's site at all); the host is
+    not a host that tenants share by path (the gateway hosts of `KEPT_APP_HOSTS`, and `mcp.zapier.com`,
+    `mcp.pipedream.net`, `server.smithery.ai` and `gitmcp.io`, each with its subdomains); and the address answers one
+    request that the hub sends without the key and with no redirect, with an MCP answer or with 401 or 403. A 401 or
+    a 403 proves only that a server answers at that host, not that it is an MCP server. The entry carries the mark
+    `"by": "manager"`, which only that tool writes: each owner route refuses it, and no whole team.json that
+    `reload_team` takes in, from any hand, the owner's app too, may add, change or take away a mark. Only the owner's
+    own save of that server (POST /ui/team/mcp, from the app or the owner tools) makes it the owner's, and the mark
+    goes. From any hand but the owner's app, a copy of a manager's server under another name is new to the fleet,
+    because it would have no mark. The manager removes only a server with its own mark. Each task session's start
+    checks the site again, and leaves the server out when its url is not at its key's site now (`lifecycle.py`
+    `mcp_manager_refusal`). The hub's confirm of each token request reads that again, and names the key's site to the
+    vault (`mint_site`), which sends the request only from a saved item whose address has that origin (`vault.py`
+    `mint_fits`): so the token is made at the host that it is sent to. The holders get it from the pool with
+    `grant_access`, the server and its key at use. What this adds, and where it stops:
+    - **The new reach.** A session of an agent whose Shell box is off loads a mint server of the manager's only where
+      its duty names it, with a token for its one case: a colleague's question about a record never loads one
+      (`question_servers`). There, that case's data goes to a path at the key's host that the manager chose, not one
+      that the owner chose. The host rule keeps it at the service whose key the owner brought in. A session with a
+      shell reaches each path of that host already, with `call_api`.
+    - **"Only you" on the key** stops each new give of it, and of a new server with it. It takes back no server that
+      the manager saved, and no grant: the owner removes such a server in the list of MCP servers in Settings › Apps,
+      as any other.
+    - **A host that tenants share by path.** On such a host, the path names the account: user content at a path,
+      such as `/s/<account>/mcp` or `/<owner>/<repo>`, so the key's host is no proof of whose server it is. A host of
+      this kind that the lists do not name is open: a reader adds it to `MCP_SHARED_HOSTS` (`hub.py`).
+    - **A redirect in a session.** The save's request follows no redirect, but the MCP client of a session may follow
+      one at the key's host, also a 307, which keeps the request's body. That is not measured.
+    - **What a moment does not see.** A token request that the vault has opened goes, and a running session keeps
+      the token that it got, also after the key's site moved or the server went. A vault of a release before reads
+      no `mint_site`, and sends the request from the saved item's address as before.
+    - **A mistake of the manager's stops no other work.** When the hub's mint, its confirm or the vault refuses a
+      token because the server or the saved item of its key is not at its key's site now, the holder's session
+      starts without that one server, and one line of its start text names it and says why (`fleet.py`
+      `mint_off_site`). A helper of a release before stops that start, as for each other refused mint.
+    - **No name is resolved.** The check of the fleet's own network reads the host's name only, and asks DNS
+      nothing. A private top-level domain (`.internal`, `.local`, `.lan`, `.home.arpa`) passes, and so does a public
+      name that resolves to a private address. Only the owner sets such a key's site, so the manager cannot choose
+      one.
+
     A new key's site for a service outside the hub's tables waits for the owner's word: the app has no field for a
     key's site yet (Door's question 1 to the owner: its card, or a field on the Secrets page).
 
@@ -1851,7 +1904,13 @@ host.
       each task and reads a model account's address and each MCP server from its own checkout (Door's read of 28
       November 2026, round 2). So a push to the configuration ref, by a shell or an agent that may write the fleet's
       repository, changes them under a name that an agent holds already. The fix is a record of the hub's own, which
-      only these checked writes fill, for the hub's start, apply_team and the helper (a later piece).
+      only these checked writes fill, for the hub's start, apply_team and the helper (a later piece). One route of the
+      hub takes in a pushed team.json by itself: `finish_machine_rename` (`hub.py`). When a rename of a server was cut
+      between its push and the move of the hub's checkout, and an outside commit sits on top of it at origin, it takes
+      origin's team.json whole, with each change beside the rename, and `apply_team` runs with no
+      `binding_team_refusal`: so the fleet manager's marks, the hosts and the servers of that commit all come in. Only
+      the hub's user or root can make such a commit, because an agent cannot push to the configuration ref (Door
+      passes the fix to the area "Hub core").
 
 ## What the owner must do
 

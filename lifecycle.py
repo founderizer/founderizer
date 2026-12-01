@@ -1299,7 +1299,18 @@ MCP_PROGRAM = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")    # a stdio server
 # its traffic goes (SETTING_REFUSED), a setting with a secret's name or a URL with a password is no plain setting
 # (secret_name, plain_value), and a program gets only its own settings and keys (mcp_start).
 MCP_FIELDS = {"title", "url", "command", "package", "args", "settings", "env", "auth", "key", "runtimes", "mint",
-              "mint_field"}
+              "mint_field", "by"}
+# The mark of a server that the fleet manager saved (hub.t_add_mcp_server, the piece "the Manager saves an MCP server
+# with a pool key" of 29 November 2026): "by": "manager" in its team.json entry. Only that tool's hub route writes it,
+# and an owner's write of a server refuses it (mcp_server's `new`). A server with the mark is a url server with auth
+# "mint" at the exact site of its key, and each session's catalog checks that again (mcp_manager_refusal). A helper
+# of a release before this one reads the mark as an unknown field and leaves that one server out of its sessions.
+MCP_MARK = "manager"
+# The words of a token that a server of the fleet manager's does not get because it, or the saved item of its key, is
+# not at its key's site now: the hub's mint and its confirm (hub.helper_mint, hub.helper_vault) and the vault's
+# refusal (vault.MINT_SITE) hold them, and the helper then leaves only that server out of its session, with one line of
+# its start text (fleet.mint_tokens): a mistake of the manager's stops no other work of the holders.
+MINT_OFF_SITE = "is not at the site of its key"
 MCP_REGISTRIES = ("npm", "pypi")
 # The programs that fetch, wrap or interpret another program: never a command server (the app holds the same list)
 MCP_RUNNERS = ("npx", "npm", "pnpm", "pnpx", "yarn", "yarnpkg", "corepack", "bun", "bunx", "deno", "node", "nodejs",
@@ -1675,7 +1686,11 @@ def mcp_server(name, entry, new=False):
     if new and name in MCP_PROGRAM_NAMES:
         raise ValueError(f"the name {name} is the program {MCP_PROGRAM_NAMES[name]}'s own: choose another one")
     if not isinstance(entry, dict) or set(entry) - MCP_FIELDS:
-        raise ValueError(f"the MCP server {name} takes only {', '.join(sorted(MCP_FIELDS))}")
+        raise ValueError(f"the MCP server {name} takes only {', '.join(sorted(MCP_FIELDS - {'by'}))}")
+    if "by" in entry and (new or entry["by"] != MCP_MARK):
+        # the mark is the hub's own: an owner's write that names it would let the manager remove an owner's server
+        raise ValueError(f"the MCP server {name}: by is the hub's own mark of a server that the fleet manager saved, "
+                         f"and a write of the owner's names none")
     title = entry.get("title")
     if not (isinstance(title, str) and 1 <= len(title.strip()) <= 60 and "\n" not in title):
         raise ValueError(f"the MCP server {name} needs a title of one line and 1 to 60 characters")
@@ -1808,13 +1823,40 @@ def mcp_fleet_key_says(key):
             f"server that name")
 
 
+def mint_key_site(team, key):
+    """The site (key_site: https, the host and a port other than 443) of the one API key of team.json "logins" whose
+    variable is `key`, or None: no such key, two keys of that name, or a key whose site is none or no DNS name."""
+    found = [e for e in ((team or {}).get("logins") or {}).values()
+             if isinstance(e, dict) and e.get("kind") == "api_key" and e.get("env") == key]
+    return key_site(found[0].get("site")) if len(found) == 1 else None
+
+
+def mcp_manager_refusal(team, made):
+    """Why a server that the fleet manager saved (MCP_MARK) reaches no session now, in plain words, or None. It is a
+    url server with auth "mint", and the origin of its url (https, the host and the port) is exactly the site of the
+    one API key that mints its token (mint_key_site): no other host, no subdomain and no other port. The manager's
+    save checks this, and each session's start checks it again (tool_catalog's session), so a site that the owner
+    changed later, or that switch_key_site switched off, takes the server out of the next session."""
+    if made.get("auth") != "mint" or not made.get("url"):
+        return "a server that the fleet manager saved is a url server with auth mint, and this one is not"
+    key = made["mint"]["key"]
+    site = mint_key_site(team, key)
+    if not site:
+        return f"the fleet manager saved it for the site of its key {key}, and that key has no site now"
+    if key_site(made["url"]) != site:
+        return (f"the fleet manager saved it for the site of its key {key}, which is {site} now, and its address is "
+                f"not there")
+    return None
+
+
 def tool_catalog(team, refused=None, session=False):
     """The catalog of this team: Fleet's own tools and the owner's MCP servers of team.json "mcp". A server that does
     not pass mcp_server is left out, so a hand-written entry can never reach a session; refused, a dict, gets the
     reason of each one, so that the start text can say it. session: the catalog of a task session's start (the
-    helper's, fleet.team_catalog), which also leaves out a server that no session loads (mcp_fleet_key): every
-    runtime's file reads this one. The hub's catalog keeps it, so that the team, the release gate and the owner's
-    views stay whole."""
+    helper's, fleet.team_catalog, and the hub's mint, helper_mint), which also leaves out a server that no session
+    loads (mcp_fleet_key), and a server of the fleet manager's whose address is not at its key's site now
+    (mcp_manager_refusal): every runtime's file reads this one. The hub's catalog keeps both, so that the team, the
+    release gate and the owner's views stay whole."""
     catalog = {name: dict(tool, custom=False, auth="none") for name, tool in TOOL_CATALOG.items()}
     for name, entry in sorted(((team or {}).get("mcp") or {}).items()):
         try:
@@ -1827,6 +1869,11 @@ def tool_catalog(team, refused=None, session=False):
         if key:
             if refused is not None:
                 refused[name] = mcp_fleet_key_says(key)
+            continue
+        why = mcp_manager_refusal(team, made) if session and entry.get("by") == MCP_MARK else None
+        if why:
+            if refused is not None:
+                refused[name] = why
             continue
         catalog[name] = made
     return catalog
@@ -4553,10 +4600,14 @@ def key_swap(team, agent, ref):
     switch_key_site, and an agent that persuades the fleet manager gets the key as a value:
     the agent reads the key (its grant is "read"); the key's catalog entry has a site (key_site); the agent's program
     has its own hosts in the table (RUNTIMES "own_hosts": it is proved with the proxy's variables); the key is not
-    the key of a model account, which the program itself sends; no MCP server names the key, whose own program
-    would need the proxy's variables; and the site is not a host of the program's own provider, which a session
-    reaches without the proxy. Whether the agent's machine swaps keys is not asked here: its vault decides
-    that by its own root-owned configuration (vault.py), and nothing that an agent's side reports."""
+    the key of a model account, which the program itself sends; no MCP server names the key as its bearer ("key") or
+    gives it to its program (env), whose own program would need the proxy's variables; and the site is not a host of
+    the program's own provider, which a session reaches without the proxy. A mint server's key does not count, the
+    owner's or the fleet manager's: only the vault reads that key, outside the session, for the token (the hub's
+    helper_mint, vault.py curl_config), so a mint server leaves the swap of its key as it is (the piece "the Manager
+    saves an MCP server with a pool key", 29 November 2026). Whether the agent's machine swaps keys is not
+    asked here: its vault decides that by its own root-owned configuration (vault.py), and nothing that an agent's
+    side reports."""
     team = team if isinstance(team, dict) else {}
     conf = (team.get("agents") or {}).get(agent) or {}
     entry = (team.get("logins") or {}).get(ref)
@@ -4573,7 +4624,8 @@ def key_swap(team, agent, ref):
         return None
     name = entry.get("env")
     for server in (team.get("mcp") or {}).values():
-        if isinstance(server, dict) and (server.get("key") == name or name in (server.get("env") or {}).values()):
+        if isinstance(server, dict) and (server.get("key") == name and server.get("auth") != "mint" or
+                                         name in (server.get("env") or {}).values()):
             return None
     return site, form
 

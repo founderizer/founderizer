@@ -26,6 +26,7 @@ from unittest.mock import patch
 import fleet
 import hub
 import lifecycle
+import vault
 import wakeups
 from test_release_turns import helper_reports
 from test_login_cuts import across, assert_no_part, register
@@ -471,6 +472,31 @@ class Helper(unittest.TestCase):
                     patch.object(fleet, "do_request", lambda agent, job, r=report: r), \
                     self.assertRaisesRegex(fleet.Refused, "no token for crm"):
                 fleet.mint_tokens("desk", "T-5", 1, {"FLEET_TOOLS": "crm"})
+
+    def test_a_manager_server_off_its_keys_site_leaves_only_itself_out(self):
+        """Round 3 of the piece "the Manager saves an MCP server with a pool key" (the coordinator's reader): a server
+        of the fleet manager's that the hub's mint or its confirm refuses, or whose key's saved item the vault refuses
+        (vault.MINT_SITE), because it is not at its key's site now, is a mistake of the manager's. Bug: like any other
+        refused mint, it stops each start of each holder. The session starts with its other servers, and its start
+        text names the one left out and why."""
+        self.assertIn(lifecycle.MINT_OFF_SITE, vault.MINT_SITE)
+        minted = {"ok": True, "status": 201, "text": "HTTP 201", "body": json.dumps({"token": "tok_case_9.s3cr3t"})}
+
+        def request(agent, job):
+            if job == 7:
+                raise fleet.Refused("the vault broker refused: " + vault.MINT_SITE)
+            return minted
+        refused = (409, {"error": f"the MCP server crm {lifecycle.MINT_OFF_SITE} now"})
+        for asked in (lambda tool: (200, {"job": 7 if tool == "crm" else 8}),
+                      lambda tool: refused if tool == "crm" else (200, {"job": 8})):
+            env = {"FLEET_TOOLS": "crm crm-review", "FLEET_GITHUB_NOTE": "Earlier words."}
+            http = lambda method, path, body=None, timeout=None, asked=asked: \
+                asked(body["tool"]) if path == "/helper/mint/desk" else (200, {"ok": True})
+            with patch.object(fleet, "http", http), patch.object(fleet, "do_request", request):
+                self.assertEqual(fleet.mint_tokens("desk", "T-5", 1, env), {"crm-review": "tok_case_9.s3cr3t"})
+            self.assertEqual(env["FLEET_GITHUB_NOTE"], "Earlier words. The tool crm is not loaded: it, or the saved "
+                                                       "address of its key, is not at the site of its key now, so the "
+                                                       "vault made no token for it.")
 
 
 class Catalog(unittest.TestCase):

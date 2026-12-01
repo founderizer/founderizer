@@ -171,11 +171,14 @@ class TeamLock:
 
 class Call(threading.local):
     """What a thread knows of the request that it serves now: the session of a tool call (context), the agent that the
-    request works for (agent, see TeamLock), and the Drive folder that a grant_access call gives, as its account read
-    it before LOCK (folder, see grant_folder_ahead). None for a thread that serves no such request."""
+    request works for (agent, see TeamLock), the Drive folder that a grant_access call gives, as its account read
+    it before LOCK (folder, see grant_folder_ahead), and the answer of the MCP server that an add_mcp_server call
+    saves, as the hub asked it before LOCK (mcp, see manager_mcp_ahead). None for a thread that serves no such
+    request."""
     context = None
     agent = None
     folder = None
+    mcp = None
     heads = ()              # the conversations whose words this tool call's answer gives (conversation_head)
     hand = None             # the hand of the owner command whose act runs now (command_run, command_actor)
     mail_kept = False       # P2 piece 2: this gmail_send is the repeat of one whose receipt is kept (mail_send_kept)
@@ -1644,9 +1647,8 @@ SECRET_NOTE_MAX = 200           # characters of a secret's note
 SECRET_NOTE_BY = ("owner", "agent")
 SECRET_NOTES_PER_TASK = 5       # note_secret calls of one task of a worker or a lead: each one is a commit of team.json
 HOLDINGS_NOTES = 12             # notes that a start gives whole, before the rest become a count
-SECRET_NOTE_FIELD = (f"Only when the secret's name does not say which account or key it is, or when to use it: one "
-                     f"line of at most {SECRET_NOTE_MAX} characters, which each agent that holds the secret reads "
-                     f"beside its name. Never a value. Else leave it out")
+SECRET_NOTE_FIELD = (f"Only when its name does not say which account or key it is, or when to use it: one line of at "
+                     f"most {SECRET_NOTE_MAX} characters, which each holder reads beside its name. Never a value")
 
 
 # Marks that read as a quotation mark and are no punctuation of the kinds Pi and Pf: the primes (NFKC makes single ones
@@ -23161,6 +23163,11 @@ def need_give_refusal(team, kind, what, agent, level):
         # a plan's own words name a plan's next step; a known MCP server is refused for a key or for no connection
         phrase = resource_phrase(kind, what, team)
         phrase = phrase[0].upper() + phrase[1:]
+        pooled = team_tool_pool_step(what, team) if team_tool_keyed(what, team) else None
+        if pooled:          # the pool gives its key: grant_access, and a card only for a server that the owner keeps
+            return (f"{phrase} needs a key, so Give does not give it: leave needs_agent out, and {pooled[0]}." if
+                    pooled[1] else f"{phrase} needs a key, so Give does not give it, and it needs no card: "
+                                   f"{pooled[0]}.")
         return (f"{phrase} needs a key, whose grant the owner's Mac signs, so Give does not give it: leave needs_agent "
                 f"out." if team_tool_keyed(what, team) else
                 f"{phrase} is not connected, so no session gets it: the owner connects it in Founderizer first, so "
@@ -25774,6 +25781,231 @@ def t_switch_key_site(agent, a):
     return text
 
 
+# ---------------------------------------------------------------- the manager saves an MCP server (add_mcp_server)
+#
+# The piece "the Manager saves an MCP server with a pool key" (~/dev/founderizer-plans/manager-mcp-save-2026-11-29/
+# design-v1.md, with the Vault lead's positions and Door's ruling of 29 November 2026): the one exception to Door's row
+# A7 (binding_mcp_refusal). The fleet manager saves a new url server with auth "mint" whose key the grantable pool
+# holds, with no card, and only at exactly that key's own site: https, the same host and the same port, no subdomain
+# (a subdomain can be another tenant's). Only the vault reads the key, outside each session, for the token of one case
+# (helper_mint, vault.py curl_config). The entry carries the mark lifecycle.MCP_MARK, which only this tool writes; each
+# session's start checks the site again (lifecycle.mcp_manager_refusal). Auth "key" is a later piece of its own, after
+# the measure of how the runtimes' MCP clients send a header through the key swap's proxy.
+
+# The hosts that tenants share by path, beside KEPT_APP_HOSTS["gateway"] (Door's S1): a server there at another path
+# is a stranger's, so the host of a key is no proof of whose server it is (VAULT.md limit 38 says what such a host
+# looks like, for the next host that a reader adds)
+MCP_SHARED_HOSTS = ("mcp.zapier.com", "mcp.pipedream.net", "server.smithery.ai", "gitmcp.io")
+MANAGER_MCP_FIELDS = ("title", "url", "key", "mint", "mint_field")
+
+
+def mcp_shared_host(url):
+    """The host of the gateway list (KEPT_APP_HOSTS) or of MCP_SHARED_HOSTS that this url is at, itself or as a
+    subdomain, or None."""
+    host = (url_host(url) or "").rstrip(".")
+    return next((h for h in KEPT_APP_HOSTS["gateway"] + MCP_SHARED_HOSTS if host == h or host.endswith("." + h)), None)
+
+
+def mcp_private_host(url, team):
+    """True for a host of a url that is no outside service's (the coordinator's reader, round 2): the request of the
+    save's check would go to the fleet's own network or to the hub itself, and its error comes back to the manager.
+    A one-word name (a machine of a local network: hub, w1, localhost), a host whose last part is a number in any form
+    that a url reader takes for an IP address (2130706433, 0x7f.0.0.1; lifecycle.key_site refuses a dotted IPv4 and
+    each IPv6 already), a loopback name (localhost, *.localhost), a tailnet name (*.ts.net), the hub's own names
+    (TAILNET_NAMES, hub.extra_hosts), and each address or machine of team.json (fleet_network_host)."""
+    host = (url_host(url) or "").rstrip(".")
+    last = host.rsplit(".", 1)[-1]
+    own = {str(n).rstrip(".").lower() for n in TAILNET_NAMES.get("names") or ()}
+    own |= {str(e).rsplit(":", 1)[0].lower() for e in ((team.get("hub") or {}).get("extra_hosts") or [])}
+    return ("." not in host or bool(re.fullmatch(r"[0-9]+|0x[0-9a-f]*", last)) or host.endswith(".localhost") or
+            host.endswith(".ts.net") or host in own or fleet_network_host(host, team))
+
+
+def manager_mcp_call(a):
+    """(name, the entry of the new server or None for a removal, why) of one add_mcp_server call, checked for its
+    shape, or ToolError with the reason. The entry has auth "mint" and no mark: the mark goes on at the commit."""
+    name, why = str(a.get("name") or "").strip(), str(a.get("why") or "").strip()
+    if not MCP_NAME.fullmatch(name):
+        raise ToolError("name is the server's name: 1 to 31 characters a-z 0-9 - that start with a letter. The names "
+                        "of its tools start with it.")
+    if not why or len(why) > GRANT_WHY_MAX or "\n" in why:
+        raise ToolError(f"why is one line of 1 to {GRANT_WHY_MAX} characters: the work that needs the server, or why "
+                        f"it goes. It goes into the record.")
+    if a.get("remove") is not None and not isinstance(a["remove"], bool):
+        raise ToolError("remove is true to remove a server that you saved, or left out.")
+    if a.get("remove"):
+        named = [f for f in MANAGER_MCP_FIELDS if a.get(f) not in (None, "")]
+        if named:
+            raise ToolError(f"A removal takes only name and why: leave out {', '.join(named)}.")
+        return name, None, why
+    entry = {"auth": "mint"}        # the one kind: the tool takes no auth, so a call with one is refused whole
+    for field in ("title", "url", "key", "mint"):
+        if not isinstance(a.get(field), str) or not a[field].strip():
+            raise ToolError(f"{field} is needed: the server's title, its https address, the variable name of its "
+                            f"key and the path at the key's site that makes a token.")
+        entry[field] = a[field].strip()
+    if a.get("mint_field") is not None:
+        if a["mint_field"] == "" or not isinstance(a["mint_field"], str):
+            # Door's ruling, Q8: a token of a manager's server names one case; "" would mint a token that no case limits
+            raise ToolError("mint_field is the field of the mint's body that names the task's case, such as ticketId, "
+                            "or left out for case. A token that names no case is the owner's to set up, in the app.")
+        entry["mint_field"] = a["mint_field"]
+    return name, entry, why
+
+
+def manager_mcp_refusal(name, entry, team):
+    """Why the fleet manager may not save this new server now, in words for the manager, or None. The name is new to
+    team.json (only the owner changes a server that it has), and the server passes the owner's own write
+    (lifecycle.mcp_server with new). Its host is not one that tenants share by path (mcp_shared_host). Its key is
+    exactly one API key of the catalog (key_named), in the grantable pool (resource_standing) and kept by no rule
+    (resource_kept: Fleet's own, an account's, the door's, a money key, "Only you"). Its url's origin is exactly that
+    key's site (lifecycle.mcp_manager_refusal). Asked before the hub asks the server, and again at the commit."""
+    servers = team.get("mcp") or {}
+    if name in servers:
+        mine = isinstance(servers[name], dict) and servers[name].get("by") == lifecycle.MCP_MARK
+        return (f"You saved an MCP server {name} already: remove it with add_mcp_server and remove true first, then "
+                f"save it again." if mine else
+                f"The fleet has an MCP server {name}, and it is the owner's: only the owner changes it, in the app. "
+                f"Choose another name for a new server.")
+    if len(servers) >= MCP_LIMIT:
+        return (f"team.json holds at most {MCP_LIMIT} MCP servers, and it holds that many: a new one waits until one "
+                f"that nobody needs is removed.")
+    try:
+        made = mcp_server(name, entry, new=True)
+    except ValueError as e:
+        return f"The hub refused the server: {e}."
+    if mcp_private_host(entry["url"], team):
+        return (f"{url_host(entry['url'])} is a host of the fleet's own network, of this hub or of a local network, "
+                f"and no outside service's: a server that you save is at the site of an outside service's key.")
+    shared = mcp_shared_host(entry["url"])
+    if shared:
+        return (f"{shared} is a host that many customers share by path, so a server there can be a stranger's, also "
+                f"under the site of the owner's key: only the owner adds one there, in the app.")
+    key = entry["key"]
+    refs = key_named(team, key)
+    if not refs:
+        return f"The list has no API key {key}: a server that you save mints its token with a key of the pool."
+    if len(refs) > 1:
+        return f"The list has {len(refs)} API keys named {key}, so nothing says which one mints the token."
+    kept = resource_kept(f"secret:{refs[0]}", team)
+    if kept or resource_standing(f"secret:{refs[0]}", team) is None:
+        return (f"You cannot give {key}: {RESOURCE_KEPT.get(kept, 'it is not in the grantable pool')}. So a server "
+                f"with it is the owner's to add, in the app: ask with raise_needs_you.")
+    site = lifecycle.mint_key_site(team, key)
+    if not site:
+        return (f"{key} names no site, so nothing says where its server may be: the owner names the key's site, or "
+                f"adds the server in the app.")
+    if lifecycle.mcp_manager_refusal(team, made):
+        return (f"The address {entry['url']} is not at the site of {key}, which is {site}. A server that you save is "
+                f"at exactly that site: https, the same host and the same port, and no subdomain. The owner adds any "
+                f"other server, in the app.")
+    return None
+
+
+def manager_mcp_ahead(a):
+    """call_tool, before the LOCK of add_mcp_server: (name, url, None when the server answered, else the words of why
+    it did not) for a call that saves a server, else None. One mcp.check of the address without the key, which waits
+    for the server, so it never runs under LOCK; t_add_mcp_server takes its answer under LOCK only for the same name
+    and address. A server answers with an initialize, or with 401 or 403, which says that it wants its token. mcp.py
+    follows no redirect: a 3xx is no answer, so no address of another origin is asked. When the call's own checks
+    refuse it now (manager_mcp_refusal), nothing is asked: the hub sends no request to an address that the manager
+    may not save."""
+    try:
+        name, entry, _ = manager_mcp_call(a)
+    except ToolError:
+        return None
+    if entry is None or manager_mcp_refusal(name, entry, TEAM):
+        return None
+    try:
+        mcp.check(entry["url"])
+    except mcp.McpError as e:
+        if e.status not in (401, 403):
+            return name, entry["url"], (f"The server at {entry['url']} gave no MCP answer ({e}), so the hub saved "
+                                        f"nothing. Check its address and its path.")
+    return name, entry["url"], None
+
+
+def t_add_mcp_server(agent, a):
+    """add_mcp_server (the manager): one new url MCP server with auth "mint" at the exact site of a key of the pool,
+    with no approval, or the removal of one that the manager saved (the mark lifecycle.MCP_MARK). One commit of
+    team.json, whose message and the hub's log line name the manager, the server and the manager's own why. Nothing
+    new reaches the owner's screen: the server is one more row of the list of MCP servers in Settings › Apps, where
+    the owner removes it as any other."""
+    name, entry, why = manager_mcp_call(a)
+    guard(agent, why, *((entry or {}).values()))
+    command, stored = agent_write(agent, "add_mcp_server", a, {"name": name, "entry": entry, "why": why})
+    if stored:
+        return stored["text"]
+    if entry is None:
+        return manager_mcp_remove(agent, name, why, command)
+    refused = manager_mcp_refusal(name, entry, TEAM)
+    if refused:
+        raise ToolError(refused)
+    ahead = CALL.mcp
+    if not ahead or ahead[:2] != (name, entry["url"]):
+        raise ToolError("The hub could not ask the server in this call. Call add_mcp_server again.")
+    if ahead[2]:
+        raise ToolError(ahead[2])
+    saved = dict(entry, by=lifecycle.MCP_MARK)
+
+    def change(team):
+        again = manager_mcp_refusal(name, entry, team)      # the revision that the commit writes onto
+        if again:
+            raise Refusal(409, again)
+        team["mcp"] = dict(sorted(dict(team.get("mcp") or {}, **{name: saved}).items()))
+        return True
+    try:
+        result = save_integration(None, change, f"Manager added the MCP server {name} at "
+                                                f"{lifecycle.key_site(entry['url'])}: {why}", by=agent)
+    except Refusal as e:
+        raise ToolError(str(e)) from None
+    ref = key_named(TEAM, entry["key"])[0]
+    text = (f"Saved the MCP server {name} ({entry['title']}) at {entry['url']}, with a token that the vault mints with "
+            f"{entry['key']} (revision {result['revision'][:12]}). No agent has it yet: give it with grant_access, "
+            f"tool:{name} at use and its key secret:{ref} at use, both from the pool; an agent whose Shell box is off "
+            f"gets its token only in a task of a duty that names {name}. Each task session's start checks again that "
+            f"its address is at the site of {entry['key']}. The owner sees it in the list of MCP servers in Settings › "
+            f"Apps and removes it there; you remove it with add_mcp_server and remove true.")
+    with transaction():
+        keep_command(command, {"text": text}, now())
+    return text
+
+
+def manager_mcp_remove(agent, name, why, command):
+    """The fleet manager's removal of one server that it saved (add_mcp_server with remove): the entry goes, and so
+    does each agent's hold of it, in one commit. A server without the manager's mark is the owner's, and it stays."""
+    def change(team):
+        servers = dict(team.get("mcp") or {})
+        entry = servers.get(name)
+        if not isinstance(entry, dict):
+            raise Refusal(404, f"The fleet has no MCP server {name}.")
+        if entry.get("by") != lifecycle.MCP_MARK:
+            raise Refusal(409, f"The MCP server {name} is the owner's: only the owner changes or removes it, in the "
+                               f"app.")
+        del servers[name]
+        for held in team["agents"].values():        # a removed server reaches no session any more
+            tools = [x for x in held.get("tools") or [] if x != name]
+            if tools != list(held.get("tools") or []):
+                if tools:
+                    held["tools"] = tools
+                else:
+                    held.pop("tools", None)
+        if servers:
+            team["mcp"] = dict(sorted(servers.items()))
+        else:
+            team.pop("mcp", None)
+        return True
+    try:
+        result = save_integration(None, change, f"Manager removed the MCP server {name}: {why}", by=agent)
+    except Refusal as e:
+        raise ToolError(str(e)) from None
+    text = (f"Removed the MCP server {name} (revision {result['revision'][:12]}). No agent gets it from its next task "
+            f"session; a running session keeps what it started with.")
+    with transaction():
+        keep_command(command, {"text": text}, now())
+    return text
+
+
 def t_note_secret(agent, a):
     """note_secret (owner feature secret_notes; the owner, 19 November 2026: "Agents can modify the NOTES of the
     secrets too"): the note of one secret, written or taken away, with no approval. A worker or a lead writes the note
@@ -26176,10 +26408,9 @@ def secret_same(spec, kind, env, site, account="", failed=""):
 # for each account); its why names it too, as before.
 SECRET_ACCOUNT_MAX = 100        # characters of an account's user name or email at its site, which why also holds
 SECRET_HUB_ONLY = ("failed",)           # the hub's own fields of a request, which need_view leaves out
-LOGIN_ACCOUNT = ("For a login: the user name or email of the account at the site, which why names too, because the "
-                 "owner reads why. A login that the fleet already holds for that account, or for any account when "
-                 "you name none, is refused while an agent can give it, with how: name the account when the work "
-                 "needs another one")
+LOGIN_ACCOUNT = ("For a login: the user name or email at the site, which why names too. One that the fleet holds "
+                 "for it (or for any account, when you name none) is refused while an agent can give it: name the "
+                 "account when the work needs another one")
 # Since owner API 1.295 failed also names an API key or a door key that the fleet holds and whose value no longer
 # works (the owner's "Yes, both" of 21 November 2026, ~/dev/founderizer-plans/key-replace-design-2026-11-21.md, piece
 # H1): the owner types the new value into the same secure form, and it goes in the place of the old one under the same
@@ -61541,6 +61772,10 @@ def team_access_refusal(team, kind, what):
     if kind == "repo":
         return team_repo_refusal(what)
     if kind == "tool" and team_tool_keyed(what, team):
+        pooled = team_tool_pool_step(what, team)
+        if pooled:          # the pool gives its key: grant_access, and no card (team_tool_pool_step)
+            return (f"{phrase[0].upper() + phrase[1:]} needs a key, which a plan's access does not give: leave it out "
+                    f"of access. Once the agent is there, {pooled[0]}.")
         return (f"{phrase[0].upper() + phrase[1:]} needs a key, whose grant the owner's Mac signs: leave it out of "
                 f"access. Once the agent is there, ask the owner with raise_needs_you (needs_access tool:{what}).")
     if kind == "tool" and ((team.get("mcp") or {}).get(what) or {}).get("auth") == "oauth" and mcp_saved()[1]:
@@ -61643,6 +61878,33 @@ def team_tool_keyed(name, team=None):
     one (team_add_access): its holder would start without the key, and the session would lack the server."""
     entry = tool_catalog(TEAM if team is None else team).get(name) or {}
     return bool(entry.get("custom") and (entry.get("auth") in ("key", "mint") or entry.get("env")))
+
+
+def team_tool_pool_step(name, team=None):
+    """(the manager's next step in words, True when the owner keeps the server itself) for one MCP server with a key
+    (team_tool_keyed) whose every key the grantable pool gives, or None: a key of it that is not one API key of the
+    catalog, or that stays the owner's (resource_standing None). A key of the pool needs no card: grant_access gives
+    it, and the owner's Mac signs only the owner's own grants (MCPKeyGrants, GrantSigning). A mint server's key goes at
+    use, because only the vault reads it; a key server's key and a program's at read. The words name each id that the
+    grants take (the piece "the Manager saves an MCP server with a pool key", section 1, point 3)."""
+    team = TEAM if team is None else team
+    entry = tool_catalog(team).get(name) or {}
+    needs = [(entry["mint"]["key"], "use")] if entry.get("mint") else \
+        [(entry["bearer"], "read")] if entry.get("auth") == "key" and entry.get("bearer") else []
+    needs += [(env, "read") for env in sorted(set((entry.get("env") or {}).values()))]
+    keys = []
+    for env, level in needs:
+        refs = key_named(team, env)
+        if len(refs) != 1 or resource_standing(f"secret:{refs[0]}", team) is None:
+            return None
+        keys.append(f"secret:{refs[0]} ({env}) at {level}")
+    if not keys:
+        return None
+    said = key_names(keys)
+    if resource_standing(f"tool:{name}", team) is not None:
+        return f"give it tool:{name} at use and {said} with grant_access, from the pool", False
+    return (f"give it {said} with grant_access, from the pool, and ask the owner with raise_needs_you (needs_access "
+            f"tool:{name}) only for the server, which the owner keeps"), True
 
 
 def team_no_holder_words(rids, team=None, later=None):
@@ -69333,28 +69595,28 @@ TOOLS = [
     ("worker", "create_login", t_create_login,
      "Have this machine's vault make and save a new login for an account that you are about to open. The vault makes "
      "the password, and you never see it. Nothing is sent to a site: afterwards open the site's form and call sign_in "
-     "with the name that this tool returns. One request_id is one login: call again with the same request_id to check "
-     "an outcome that is not known. You have this tool only when the owner allowed it.",
+     "with the name that this tool returns. One request_id is one login: call again with it to check an outcome that "
+     "is not known. You have this tool only when the owner allowed it.",
      S({"task_id": TASK_ID, "request_id": REQUEST_ID,
         "label": {"type": "string", "description": "The name of the login in the vault, 1 to 60 characters"},
         "username": {"type": "string", "description": "The user name or email of the new account"},
         "url": {"type": "string", "description": "The http or https address of the site"}},
        ["task_id", "request_id", "label", "username", "url"])),
     ("worker", "save_key", t_save_key,
-     "Have this machine's vault save a key that a service shows on a page in Chrome. Have that page open in exactly "
-     "one Chrome tab (it can be behind another tab), and give the CSS selector of the one field that holds the key. The "
-     "vault reads the field itself: never copy, type or pass the key. url is the address where the key is used; give "
-     "source_url when the page that shows the key is another address. The vault finds the tab by its full address, "
-     "with its path, query and fragment: source_url, or url without it. A key from one site for use on another is used "
-     "only with the owner's grant. One request_id is one key: call again with the same request_id to check an outcome "
-     "that is not known. You have this tool only when the owner allowed it.",
+     "Have this machine's vault save a key that a page in exactly one Chrome tab shows (also behind another tab): "
+     "selector names the key's one field. The vault reads the field itself: "
+     "never copy, type or pass the key. url is where the key is used; source_url is the page that shows it, when that "
+     "is another address. The vault finds the tab by its full address, with path, query and fragment: source_url, or "
+     "else url. A key from one site for use on another is used only with the owner's grant. One request_id is one "
+     "key: call again with it to check an outcome that is not known. You have this tool only when the owner allowed "
+     "it.",
      S({"task_id": TASK_ID, "request_id": REQUEST_ID,
         "label": {"type": "string", "description": "The name of the key in the vault, 1 to 60 characters"},
         "username": {"type": "string", "description": "The account or the name of the key at the service"},
         "url": {"type": "string", "description": "The http or https address where the key is used: the saved address"},
         "selector": {"type": "string", "description": "A CSS selector that matches exactly one element on the page"},
-        "source_url": {"type": "string", "description": "The full address of the tab that shows the key, exactly as Chrome "
-                                                         "shows it (path, query and fragment), when it is not url"}},
+        "source_url": {"type": "string", "description": "The tab's full address as Chrome shows it (path, query and "
+                                                         "fragment), when it is not url"}},
        ["task_id", "request_id", "label", "username", "url", "selector"])),
     # The door for threads (person access plan, section 3): only in a conversation whose person has a list, and only
     # for the list's repositories; the hub makes each call with a token that the session never sees.
@@ -69403,23 +69665,21 @@ TOOLS = [
      S({"task_id": TASK_ID, "repo": {"type": "string", "description": "owner/name, as the brief names it"},
         "ref": {"type": "string", "description": "A branch or a commit"}}, ["repo", "ref"])),
     ("worker", "call_api", t_call_api,
-     "Have this machine's vault send one HTTP request to the site of a saved login, with that login's key. You give "
-     "the method, the path, any headers the service asks for and, when the request has one, a body. The site comes "
-     "only from the saved login, and you never see or pass the key. One request_id is one request: it is never sent "
-     "twice. A request that is still running after a moment answers so, and its outcome comes to this task as a "
-     "message. If the outcome is not known, check the service before you send anything new, and record what you "
-     "found with resolve_outcome.",
+     "Have this machine's vault send one HTTP request, with its key, to the site of a saved login: you give the "
+     "method, path, headers and body. The site comes only from the saved "
+     "login, and you never see or pass the key. One request_id is one request, never sent twice. A request that "
+     "still runs after a moment answers so, and its outcome comes to this task as a message. If the outcome is not "
+     "known, check the service before you send anything new, and record what you found with resolve_outcome.",
      S({"task_id": TASK_ID, "request_id": REQUEST_ID,
         "login": {"type": "string", "description": "bws://<secret-id>: the saved login whose site and key are used"},
         "method": {"type": "string", "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"]},
         "path": {"type": "string", "description": "The path on that site, from the first /; a query after ? is allowed"},
-        "body": {"type": "string", "description": "The body, at most 65536 bytes; none when empty. It is sent as you "
-                                                  "wrote it: set Content-Type in headers when it is not JSON, for "
-                                                  "example application/x-www-form-urlencoded"},
+        "body": {"type": "string", "description": "At most 65536 bytes, sent as you wrote it; none when empty. Set "
+                                                  "Content-Type in headers when it is not JSON"},
         "headers": {"type": "object", "additionalProperties": {"type": "string"},
-                    "description": "Your own headers, at most 16, for example Content-Type, Idempotency-Key or an API "
-                                   "version. Host, Authorization, Content-Length, Transfer-Encoding and Connection "
-                                   "are the vault's and are refused; every other header is yours"},
+                    "description": "At most 16 of your own, such as Content-Type, Idempotency-Key or an API version. "
+                                   "Host, Authorization, Content-Length, Transfer-Encoding and Connection are the "
+                                   "vault's and refused"},
         "auth": {"type": "string", "description": "How the key is sent: bearer, basic, or header:<Name>"},
         "timeout_seconds": {"type": "number", "description": "How long the service may take to answer, in seconds; "
                                                              "60 when you name none"}},
@@ -70027,19 +70287,32 @@ TOOLS = [
         "why": {"type": "string", "description": "What made you decide, in a line: the owner's words, or the duty"}},
        ["request_id", "agent", "why"])),
     ("manager", "switch_key_site", t_switch_key_site,
-     "Switch the site that the table of well-known services gave an API key off, or on again. Off: the sessions of "
-     "the agents that read the key hold the key itself from their next start, for a program that cannot use the "
-     "placeholder (another host, another header, a key that goes into a file); from the moment of the switch a "
-     "session that runs with its placeholder gets no key, for each agent that reads it, so look first who reads it: "
-     "their work that runs needs a new session. On: on a server that swaps keys they hold a placeholder for that "
-     "site again. It takes no other site, and it refuses a key whose site is the owner's own. No approval; your why "
-     "goes into the record that the owner reads.",
+     "Switch off, or on again, a key's site from the table of well-known services. Off: from their next start, its "
+     "readers' sessions hold the key itself, for a program that cannot use the placeholder (another host or header, "
+     "a key in a file); from the switch, a running session with the placeholder gets no key, so look first who reads "
+     "it: their running work needs a new session. On: a server that swaps keys gives the placeholder again. It sets "
+     "no other site, and refuses a site of the owner's. No approval; your why goes into the record.",
      S({"request_id": REQUEST_ID,
         "key": {"type": "string", "description": "The variable name of the API key, or its bws://<uuid> reference"},
         "to": {"type": "string", "enum": ["off", "on"], "description": "off: a value in the sessions; on: the "
                "table's site again"},
         "why": {"type": "string", "description": "Why, in one line: what the program needs, or that it works again"}},
        ["request_id", "key", "to", "why"])),
+    ("manager", "add_mcp_server", t_add_mcp_server,
+     "Save a new MCP server for your agents, with no card: only a url server that mints its token at exactly the site "
+     "of a key of the pool (https, same host and port, no subdomain or shared host). Only the vault reads the key. The "
+     "hub asks the url once and saves it only if it answers. Then give it and its key with grant_access, at use. Any "
+     "other server is the owner's. remove true removes one that you saved.",
+     S({"request_id": REQUEST_ID,
+        "name": {"type": "string", "description": "1 to 31 characters a-z 0-9 -, first a letter"},
+        "title": {"type": "string", "description": "One line of 1 to 60 characters"},
+        "url": {"type": "string", "description": "At the key's site"},
+        "key": {"type": "string", "description": "The key's variable name"},
+        "mint": {"type": "string", "description": "The token's path at that site"},
+        "mint_field": {"type": "string", "description": "The body's field for the case; case if left out"},
+        "remove": {"type": "boolean"},
+        "why": {"type": "string", "description": "One line, for the owner's record"}},
+       ["request_id", "name", "why"])),
     ("manager", "door_gitops", t_door_gitops,
      "Give Operators a business's GitOps repository through the door, or end it. The door then reads it at HEAD "
      "through its filter (never a Secret, _config/ or a path of the exposure register), lists and searches the files "
@@ -70059,31 +70332,27 @@ TOOLS = [
        ["request_id", "repo", "sync", "agents", "why"])),
     ("manager", "request_secret", t_request_secret,
      "Ask the owner for an API key or a login that the fleet does not hold. They type it into a secure form in "
-     "Founderizer, straight into the vault: never ask for one in words. Their answer comes here with its name, "
-     "reference (bws://...) and holders, never the value. Propose in give_to the agents the work needs it for; the "
-     "owner chooses. A key or a login that the catalog has is refused, with how to give it. " + SECRET_RENEW,
+     "Founderizer, straight into the vault: never ask for one in words. Their answer comes here with its name, its "
+     "reference (bws://...) and holders, never the value. Propose in give_to the agents that the work needs it for; "
+     "the owner chooses. One that the catalog has is refused, with how to give it. " + SECRET_RENEW,
      S({"kind": {"type": "string", "enum": list(SECRET_KINDS),
                  "description": "api_key (the default): a key an agent reads as a variable or its vault sends with "
                                 "call_api. login: a user name and a password the vault signs in with."},
-        "env": {"type": "string", "description": "An API key's variable name, for example STRIPE_SECRET_KEY: how "
-                                                 "an agent that reads it finds it in its sessions. A door key needs "
-                                                 "none: the hub names it DOOR_<its door name>_KEY in the vault"},
+        "env": {"type": "string", "description": "An API key's variable name, such as STRIPE_SECRET_KEY. A door key "
+                                                 "needs none: the hub names it DOOR_<its door name>_KEY in the vault"},
         "site": {"type": "string", "description": "The address where it is used, with https://: a login's sign-in "
                                                   "page (required for a login), or the API an agent calls with it"},
         "account": {"type": "string", "description": LOGIN_ACCOUNT},
         "failed": {"type": "string", "description": SECRET_FAILED},
         "note": {"type": "string", "description": SECRET_NOTE_FIELD},
-        "why": {"type": "string", "description": f"What the work needs it for, in a sentence or two, at most "
-                                                 f"{ADVICE_WHY_CHARS} characters: the owner reads it before they type "
-                                                 f"the value"},
-        "details": {"type": "string", "description": f"The longer part, behind Details on the owner's card: how to "
-                    f"make the key, as numbered steps: its page as its full address with https://, what to click there "
-                    f"by the words on the buttons, its permissions and its scope; at most {NEED_DETAILS_CHARS} "
-                    f"characters, plain words"},
+        "why": {"type": "string", "description": f"What the work needs it for, at most {ADVICE_WHY_CHARS} "
+                                                 f"characters, which the owner reads before typing the value"},
+        "details": {"type": "string", "description": f"Behind Details on the owner's card: numbered steps to make "
+                    f"the key (its page's full https:// address, the buttons' words, its permissions and scope); at "
+                    f"most {NEED_DETAILS_CHARS} characters"},
         "give_to": {"type": "object", "additionalProperties": {"type": "string", "enum": ["use", "read"]},
-                    "description": "The agents you propose should get it: use (its vault uses it, and the agent "
-                                   "never sees it) or, for an API key, read (the key is in its sessions as env). "
-                                   "The owner can change this before they save."},
+                    "description": "The agents that you propose: use (its vault uses it; the agent never sees it) "
+                                   "or, for an API key, read (in its sessions as env). The owner can change it."},
         "door": {"type": "string", "description": "Only for a key that the DevOps door uses: its name in the door's "
                                                   "rules, <provider>:<account> (cloudflare, hetzner, backblaze "
                                                   "or tailscale), or "
@@ -70098,14 +70367,13 @@ TOOLS = [
     # A worker's and a lead's own entry: in its owner chat, in reply to the owner's message, and in a task session
     # that no contact drives (tools_for), where the task waits for his answer
     ("worker", "request_secret", t_request_secret,
-     "Ask the owner for a key or a login that the fleet does not hold: one that they want you to use, in your owner "
-     "chat in reply to their newest message to you, or one that your task needs, in its session. The owner types it "
-     "into a secure form, straight into the vault: never ask for one in words. Your request proposes only you as its "
-     "holder; the owner chooses. Their answer names it, its reference (bws://...) and holders, never the value. In "
-     "your chat it comes as a message that needs no reply, and you open the work that needs it with start_task only "
-     "after it. In a "
-     "task, the task waits for it: end your turn, and if the owner saves it, this session goes on once your machine's "
-     "vault has it. A task's request leaves Needs you when that task ends. " + SECRET_RENEW,
+     "Ask the owner for a key or a login that the fleet does not hold: in your owner chat (in reply to their newest "
+     "message), one that they want you to use; in a task, one that it needs. The owner types it into a secure "
+     "form, straight into the vault: never ask for one in words. You propose only yourself as its holder; the owner "
+     "chooses. Their answer names it, its reference (bws://...) and holders, never the value. In your chat it comes "
+     "as a message that needs no reply: open its work with start_task only after it. A task waits for it: end your "
+     "turn; this session goes on once your machine's vault has it. A task's request leaves "
+     "Needs you when that task ends. " + SECRET_RENEW,
      S({"kind": {"type": "string", "enum": list(SECRET_KINDS),
                  "description": "api_key (the default): a key that your vault sends with call_api. login: a user name "
                                 "and a password that your vault signs in with."},
@@ -70118,13 +70386,11 @@ TOOLS = [
         "account": {"type": "string", "description": LOGIN_ACCOUNT},
         "failed": {"type": "string", "description": SECRET_FAILED_OWN},
         "note": {"type": "string", "description": SECRET_NOTE_FIELD},
-        "why": {"type": "string", "description": f"What the work needs it for, in a sentence or two, at most "
-                                                 f"{ADVICE_WHY_CHARS} characters: the owner reads it before they type "
-                                                 f"the value"},
-        "details": {"type": "string", "description": f"The longer part, behind Details on the owner's card: how to "
-                    f"make the key, as numbered steps: its page as its full address with https://, what to click there "
-                    f"by the words on the buttons, its permissions and its scope; at most {NEED_DETAILS_CHARS} "
-                    f"characters, plain words"},
+        "why": {"type": "string", "description": f"What the work needs it for, at most {ADVICE_WHY_CHARS} "
+                                                 f"characters, which the owner reads before typing the value"},
+        "details": {"type": "string", "description": f"Behind Details on the owner's card: numbered steps to make "
+                    f"the key (its page's full https:// address, the buttons' words, its permissions and scope); at "
+                    f"most {NEED_DETAILS_CHARS} characters"},
         "in_reply_to": {"type": "string", "description": "In your owner chat: the request_id of the owner's newest "
                                                          "message to you"},
         "door": {"type": "string", "description": "Only for a key that the DevOps door uses for you: its name in "
@@ -70140,9 +70406,9 @@ TOOLS = [
        ["why"])),          # site: required in code, except for a new value of a key that the fleet holds (failed)
     # owner feature secret_notes: the note of a secret, which each agent that holds it reads beside its name
     ("all", "note_secret", t_note_secret,
-     "Write the note of a secret that you hold (the manager: of any secret), or change it: which account or key "
-     "it is and when to use it, for each agent that holds it and for the owner. Only where the secret's name "
-     "does not say it: most secrets need no note. With no approval.",
+     "Write or change the note of a secret that you hold (the manager: of any secret): which account or key it is "
+     "and when to use it, for its holders and the owner. Only where its name does not say it: most secrets need no "
+     "note. No approval.",
      S({"request_id": REQUEST_ID,
         "secret": {"type": "string", "description": "Its reference (bws://...)"},
         "note": {"type": "string", "description": f"One line of at most {SECRET_NOTE_MAX} characters, never a "
@@ -70528,14 +70794,13 @@ TOOLS = [
                              "its report, UP-<id>. Its sessions then keep that person's choices"},
         "task_id": TASK_ID}, ["request_id"])),
     ("manager", "grant_access", t_grant_access,
-     "Give one agent one thing that the owner already brought into the fleet: a repository, a secret, a Google "
-     "service or an MCP server. By default each resource that the fleet holds, a repository up to read and a Gmail "
-     "up to write; the owner's own level on its row sets another top. Never what "
-     "see_capacity lists as kept. Give the level that the work needs: a key of a sending service (SMTP, Twilio) "
-     "sends. The grant is a commit of team.json, so the owner sees it and can take it back. A credential that the "
-     "fleet does not hold is the owner's to bring: request_secret for a key or a login, else raise_needs_you. A "
-     "Drive account also gives one folder alone (folder), up to its level. The agent gets it in its next task "
-     "session. Each grant is written into the owner's chat with you, with your why, because you answer for it.",
+     "Give one agent one thing that the fleet holds: a repository, a secret, a Google service or an MCP server. The "
+     "default gives each, a repository up to read and a Gmail up to write; the owner's level on a row sets another "
+     "top. Never what see_capacity lists as kept. Give the level that the work needs: a key of a sending service "
+     "(SMTP, Twilio) sends. Each grant is a commit of team.json that the owner sees and can take back, with your why "
+     "in your chat with the owner: you answer for it. A credential that the fleet does not hold is the "
+     "owner's: request_secret for a key or a login, else raise_needs_you. A Drive account also gives one folder "
+     "(folder), up to its level. The agent gets it in its next task session.",
      S({"request_id": REQUEST_ID,
         "agent": {"type": "string", "description": "The worker or lead that gets the access"},
         "resource": {"type": "string", "description": "The resource, <kind>:<what>: repo:acme/web, "
@@ -70547,8 +70812,8 @@ TOOLS = [
         "folder": {"type": "string", "description": "Only with drive:<email>: one folder of that Drive, by its link "
                    "or ID. The agent gets it and all under it, and keeps its other Drive grants of that account. A "
                    "level that its whole Drive reaches adds nothing; a shared folder takes read or write_shared."},
-        "why": {"type": "string", "description": "The one line the owner reads about this grant: what the work needs "
-                "it for, in plain words, with no code (T-12, C-3)"},
+        "why": {"type": "string", "description": "The one line that the owner reads: what the work needs it for, in "
+                "plain words, with no code (T-12, C-3)"},
         "task_id": TASK_ID}, ["request_id", "agent", "resource", "level"])),
     ("manager", "move_agent", t_move_agent,
      "Move one agent that the hub holds because it may share its user account with another, which the hub told you "
@@ -71149,10 +71414,13 @@ def question_record(task_id):
 def question_servers(agent):
     """The agent's MCP servers that mint a token for one case (auth "mint" with a field), which a colleague's
     question about one record gets, with that record as the case. A server that mints with no case, as a review's,
-    is never one of them."""
-    catalog = tool_catalog(TEAM)
+    is never one of them, and neither is a server that the fleet manager saved (lifecycle.MCP_MARK): it reaches a
+    session whose Shell box is off only where a duty names it (Door's ruling of 29 November 2026, Q8), so a record's
+    data goes to no path that the manager chose because a colleague asked about it."""
+    catalog, servers = tool_catalog(TEAM), TEAM.get("mcp") or {}
     return [t for t in (agents().get(agent) or {}).get("tools") or []
-            if ((catalog.get(t) or {}).get("mint") or {}).get("field")]
+            if ((catalog.get(t) or {}).get("mint") or {}).get("field")
+            and (servers.get(t) or {}).get("by") != lifecycle.MCP_MARK]
 
 
 def staff_question(task_id):
@@ -71950,8 +72218,8 @@ def stale_instructions(name, extra):
 # The tools whose function commits team.json under call_tool's LOCK (save_integration, save_grant, move_agent,
 # switch_key_site). A tool left out of it is refused while an owner's write runs its git (KIT_BUSY), and writes nothing;
 # test_every_writer_that_takes_the_lock_from_outside_takes_the_turn reads TOOLS for one.
-KIT_TOOLS = ("grant_access", "move_agent", "set_agent_model", "switch_key_site", "door_rollout", "door_hold",
-             "door_gitops", "door_fleet", "request_secret", "note_secret",
+KIT_TOOLS = ("grant_access", "add_mcp_server", "move_agent", "set_agent_model", "switch_key_site", "door_rollout",
+             "door_hold", "door_gitops", "door_fleet", "request_secret", "note_secret",
              "change_team")     # F15: an order commits the profile files (profile_order_make)
 
 
@@ -72123,6 +72391,7 @@ def call_tool(agent, name, args, context=None):
                 else:
                     tool_reads_ahead(name, args)        # its git reads, before LOCK
                     CALL.folder = grant_folder_ahead(args) if name == "grant_access" else None    # Google, before LOCK
+                    CALL.mcp = manager_mcp_ahead(args) if name == "add_mcp_server" else None      # its server too
                     github_repos_ahead(call_repos(name, args))      # the App's reading, and its list where it decides
                     # A tool that commits team.json takes the turn of the hub's writes first (KIT_TOOLS), so that it
                     # waits for an owner's write that runs its git now instead of being refused (kit_flying).
@@ -72169,7 +72438,7 @@ def call_tool(agent, name, args, context=None):
                     mark)
         return said, True
     finally:
-        CALL.context = CALL.folder = None
+        CALL.context = CALL.folder = CALL.mcp = None
         CALL.heads = ()
         CALL.mail_kept = False
 
@@ -89241,24 +89510,29 @@ def binding_program(entry):
     2). A program
     server's settings and env choose where it sends its key, so they are part of what it is (Door's read, M2); a url
     server's whole address, with its port and its path, its auth, its key and its mint are where its calls and its key
-    go (Door's read, S5; its Vault reader, S1: one Zapier server's host is every Zapier server's)."""
+    go (Door's read, S5; its Vault reader, S1: one Zapier server's host is every Zapier server's). The fleet manager's
+    mark (lifecycle.MCP_MARK) is no part of it: an owner session's save of the same server passes and makes it the
+    owner's, and binding_team_refusal guards the mark itself."""
     if not isinstance(entry, dict):
         return None
     if entry.get("auth") == "mint":         # an absent mint_field is "case"; "" is an empty body, which names no case
         entry = dict({"mint_field": "case"}, **entry)
-    return json.dumps({k: v for k, v in entry.items() if k not in ("title", "runtimes") and v not in (None, [], {})
-                       and not (k == "auth" and v == "none")}, sort_keys=True)
+    return json.dumps({k: v for k, v in entry.items() if k not in ("title", "runtimes", "by")
+                       and v not in (None, [], {}) and not (k == "auth" and v == "none")}, sort_keys=True)
 
 
-def binding_mcp_refusal(hand, entry, team):
+def binding_mcp_refusal(hand, entry, team, name=None):
     """None, or the Refusal of an MCP server that is new to the fleet, from a hand that is not the owner's own app (row
     A7): a server passes only as one of team.json is now (binding_program): a url server at the same address, port and
     path, with the same auth, key and mint, and a program server with the same command or package, arguments, settings
     and env. No network passes by itself: a server of the fleet's own network gets the agents' tool calls and their key
-    as any other does."""
+    as any other does. A server that the fleet manager saved (lifecycle.MCP_MARK) is known only under its own `name`:
+    the owner tools' save of that server makes it the owner's, and no copy under another name, which would have no
+    mark, so no start's check of its key's site and no removal of the manager's (Door's reader, round 2)."""
     if hand in BINDING_OWNER_HANDS or not isinstance(entry, dict):
         return None
-    saved = [e for e in (team.get("mcp") or {}).values() if isinstance(e, dict)]
+    saved = [e for n, e in (team.get("mcp") or {}).items()
+             if isinstance(e, dict) and (e.get("by") != lifecycle.MCP_MARK or n == name)]
     if entry.get("url") is not None:
         if any(binding_program(e) == binding_program(entry) for e in saved):
             return None
@@ -89274,10 +89548,20 @@ def binding_mcp_refusal(hand, entry, team):
 
 
 def binding_team_refusal(hand, new, team):
-    """None, or the first Refusal of a whole new team.json (reload_team) from a hand that is not the owner's own app:
-    each key's site, model server's address and MCP server of `new` that `team` does not have as it is, checked as
-    its own write is (Door's read, S3: a revision pushed to the configuration ref carried any host, and a steered
-    session reloaded it)."""
+    """None, or the first Refusal of a whole new team.json (reload_team): from every hand, the owner's app too, a
+    revision that adds, changes or takes away the fleet manager's mark (lifecycle.MCP_MARK), which only the manager's
+    tool writes and only the owner's own save of that server (POST /ui/team/mcp) ends, never a pushed revision
+    (Door's ruling of 29 November 2026); and from a hand that is not the owner's own app, each key's site, model
+    server's address and MCP server of `new` that `team` does not have as it is, checked as its own write is (Door's
+    read, S3: a revision pushed to the configuration ref carried any host, and a steered session reloaded it). A
+    revision that removes a whole entry passes, as a removal of any server does."""
+    for name, entry in sorted((new.get("mcp") or {}).items()):
+        before = (team.get("mcp") or {}).get(name)
+        mark = entry.get("by") if isinstance(entry, dict) else None
+        if mark != (before.get("by") if isinstance(before, dict) else None):
+            return Refusal(409, f"The MCP server {name} would get or lose the fleet manager's mark in this revision: "
+                                f"only the fleet manager's own tool writes it, and only the owner's own save of that "
+                                f"server ends it. A server that the fleet has already passes as it is.")
     if hand in BINDING_OWNER_HANDS:
         return None
     # a new address is a new host: else it passes as the fleet's own network (Door's read, round 2), and a machine
@@ -89297,7 +89581,7 @@ def binding_team_refusal(hand, new, team):
                     return refused
     for name, entry in sorted((new.get("mcp") or {}).items()):
         if (team.get("mcp") or {}).get(name) != entry:
-            refused = binding_mcp_refusal(hand, entry, team)
+            refused = binding_mcp_refusal(hand, entry, team, name)
             if refused:
                 return refused
     return None
@@ -105805,7 +106089,7 @@ class Handler(BaseHTTPRequestHandler):
                 return {"base_sha256": base, "name": name, "delete": True}
             server = data.get("server")
             mcp_package_age(mcp_server(name, server, new=True))     # ValueError with the reason; new: the owner's write (D33)
-            refused = binding_mcp_refusal(self.owner_hand(), server, TEAM)     # Door's row A7
+            refused = binding_mcp_refusal(self.owner_hand(), server, TEAM, name)     # Door's row A7
             if refused:
                 raise refused
             return {"base_sha256": base, "name": name, "server": server}
@@ -106017,7 +106301,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise Refusal(404, f"no MCP server {name}")
             if secret_hit(json.dumps(entry)):       # before the server is asked, not after it was told
                 raise Refusal(422, code="login_as_text")
-            refused = binding_mcp_refusal(self.owner_hand(), entry, TEAM) if new else None     # row A7: no ask
+            refused = binding_mcp_refusal(self.owner_hand(), entry, TEAM, name) if new else None   # A7: no ask
             if refused:
                 raise refused
             got["result"] = check_mcp_server(name, entry, who, new)     # ValueError with the reason: its 400
@@ -110998,7 +111282,13 @@ class Handler(BaseHTTPRequestHandler):
                                                         f"account of its own")
         f, a = self.form(), agents()[agent]
         tool, attempt = f.get("tool"), f.get("attempt")
-        entry = tool_catalog(TEAM).get(tool) if isinstance(tool, str) else None
+        # a session's catalog: a server of the fleet manager's whose address is not at its key's site now gets no
+        # token, also for a helper that asks with a catalog of its own (lifecycle.mcp_manager_refusal)
+        entry = tool_catalog(TEAM, session=True).get(tool) if isinstance(tool, str) else None
+        mine = ((TEAM.get("mcp") or {}).get(tool) or {}).get("by") == lifecycle.MCP_MARK if isinstance(tool, str) \
+            else False
+        if not entry and mine and tool in (a.get("tools") or []):        # its helper leaves only it out (mint_tokens)
+            return self.json(409, {"error": f"the MCP server {tool} {lifecycle.MINT_OFF_SITE} now"})
         if not entry or not entry.get("mint") or tool not in (a.get("tools") or []):
             return self.json(409, {"error": f"{tool} is no mint server of {agent}"})
         try:
@@ -111698,9 +111988,25 @@ class Handler(BaseHTTPRequestHandler):
                               headers=json.loads(row["headers"] or "{}"),
                               **({"body": row["body"]} if row["body"] is not None else {}),
                               **({"timeout": row["timeout"]} if row["timeout"] else {}))   # plan C7
-                swap = key_swap(agent, row["login"].lower())    # the key swap: a vault that swaps keys sends this key
-                if swap:                                        # only as its proxy does (vault.swap_call)
+                minted = (row["target"] or "").startswith("mint:")
+                # The key swap: a vault that swaps keys sends this key only as its proxy does (vault.swap_call). A
+                # mint (helper_mint) is the hub's own bearer request at the saved mint path, which the broker sends with
+                # the real key, no proxy and no redirect, so it names no site and no form: else a reader's mint of a key
+                # whose form is not bearer, or whose saved address is not at its site, is refused, and its session
+                # does not start (the coordinator's reader, round 2 of the piece "the Manager saves an MCP server").
+                swap = None if minted else key_swap(agent, row["login"].lower())
+                if swap:
                     answer.update(site=swap[0], form=swap[1])
+                server = (TEAM.get("mcp") or {}).get(row["target"][5:]) if minted else None
+                if isinstance(server, dict) and server.get("by") == lifecycle.MCP_MARK:
+                    # a server of the fleet manager's: its token is made only at its key's site, which its url is at
+                    # (Door's reader, round 2), so the vault refuses a saved address at another origin (vault.mint_fits)
+                    site = lifecycle.mint_key_site(TEAM, server.get("key"))
+                    if row["target"][5:] not in tool_catalog(TEAM, session=True) or not site:
+                        log(agent, f"REFUSED request job {job}: {row['target'][5:]} is not at its key's site now")
+                        return self.json(409, {"error": f"the MCP server {row['target'][5:]} "
+                                                        f"{lifecycle.MINT_OFF_SITE} now"})
+                    answer["mint_site"] = site
             q("UPDATE jobs SET released=? WHERE id=?", (now(), job))
         log(agent, f"vault broker opened {row['login']} for {kind} job {job}" +
             (f" (made by {made['kind']} job {made['id']})" if made else ""))

@@ -248,6 +248,8 @@ MANAGER_TOOLS = EVERY_AGENT + ["create_task", "cancel_task", "restart_task", "an
                                "door_fleet",
                                # the changed key swap, Part C (the owner's C30): a table-made site off and on
                                "switch_key_site",
+                               # the piece "the Manager saves an MCP server with a pool key" (29 November 2026)
+                               "add_mcp_server",
                                "tell_owner",
                                "message_owner", "grant_access",
                                # the owner, 10 November 2026: one OS user for each agent, the way out of a shared one
