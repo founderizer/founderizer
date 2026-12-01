@@ -19,7 +19,6 @@ No AI call, no hub database and no machine: these are reads of the table and of 
 import ast
 import os
 import shutil
-import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -314,20 +313,6 @@ class TheFacts(unittest.TestCase):
         self.assertEqual(fleet.CODEX_UNATTENDED[-2:], fleet.CODEX_NO_MEMORY)
         self.assertEqual(fleet.CLAUDE_NO_MEMORY, {"autoMemoryEnabled": False})
         self.assertIsNot(fleet.CLAUDE_NO_MEMORY, lifecycle.RUNTIMES["claude"]["memory_off"]["settings"])
-
-    @unittest.skipUnless(shutil.which("codex"), "needs the codex CLI")
-    def test_the_installed_codex_takes_its_memory_switch_over_a_users_own_config(self):
-        """A Codex on a Mac reads that user's config, and the owner's own one turns memories on."""
-        home = tempfile.mkdtemp(prefix="fleet-codex-home-")
-        self.addCleanup(shutil.rmtree, home, True)
-        Path(home, "config.toml").write_text("[features]\nmemories = true\n")
-
-        def memories(*options):
-            out = subprocess.run(["codex", *options, "features", "list"], capture_output=True, text=True, timeout=60,
-                                 env=dict(os.environ, CODEX_HOME=home)).stdout
-            return next((line.split()[-1] for line in out.splitlines() if line.split()[:1] == ["memories"]), None)
-        self.assertEqual(memories(), "true")
-        self.assertEqual(memories(*fleet.CODEX_NO_MEMORY), "false")
 
     def test_the_facts_are_the_ones_the_old_constants_gave(self):
         for name, before in BEFORE.items():

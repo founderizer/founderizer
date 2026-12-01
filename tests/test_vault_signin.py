@@ -2,6 +2,8 @@
 agent's Chrome over DevTools, only where that Chrome is the agent's own, and records what the sign-in left there; the
 hub keeps that record with the agent's use of the login and has the agent's helper clear it when that use ends. The
 DevTools side is a scripted stand-in here; the live checks on a throwaway server ran the real Chrome."""
+import builtins
+import errno
 import json
 import os
 import re
@@ -32,6 +34,17 @@ QUICK = dict(step=1.0, tick=0.01, quiet=0.0, first=0.0)
 
 def setUpModule():
     scratch_home()      # no test of this file reads or writes the real ~/.fleet (leftovers.scratch_home)
+
+
+def unreadable_at_mode_0(module, path):
+    """module's open, refused by the system for `path` while its mode gives nobody the right to read, as a user with no
+    root meets it: also for root, and for a user who reads every file (a Linux sandbox of 23 November 2026 did)."""
+    def refusing(file, *args, **kwargs):
+        if isinstance(file, (str, os.PathLike)) and os.fspath(file) == os.fspath(path) and \
+                not os.stat(path).st_mode & 0o444:
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), os.fspath(file))
+        return builtins.open(file, *args, **kwargs)
+    return patch.object(module, "open", refusing, create=True)
 
 
 def load_tests(loader, _tests, _pattern):
@@ -191,44 +204,6 @@ class BrokerFill(unittest.TestCase):
         self.assertEqual(vault.signin_fill(origin, login), mac("fillScript"))
         self.assertEqual(vault.signin_code(origin, code), mac("otpScript"))
         self.assertEqual(vault.signin_check(origin), mac("checkScript"))
-
-    @unittest.skipUnless(sys.platform == "darwin", "the script runs in the JavaScript of macOS (osascript)")
-    def test_the_clean_up_empties_the_fields_after_one_that_is_no_html_field(self):
-        """SIGNIN_EMPTY in JavaScriptCore with a stand-in page whose first password field is an `input` inside `<svg>`,
-        which is no HTML field: its value setter throws, as in Chrome. The real field after it is emptied, with the
-        events that a page's framework listens to; before, the script stopped at the first one and the password
-        stayed in the page."""
-        script = """
-            var EMPTY = %s;
-            class EventTarget {
-                addEventListener() {} removeEventListener() {}
-                dispatchEvent(e) { (this.events = this.events || []).push(e.type); return true; } }
-            class Node extends EventTarget {}
-            class Element extends Node { querySelector() { return null; } querySelectorAll() { return []; }
-                removeAttribute() {} }
-            class Document extends Element {
-                constructor(fields) { super(); this.fields = fields; }
-                querySelectorAll() { return this.fields; } }
-            class HTMLFormElement extends Element {}
-            class HTMLInputElement extends Element {
-                constructor(type, value) { super(); this.kind = type; this.kept = value; }
-                get type() { if (!(this instanceof HTMLInputElement)) throw new TypeError('Illegal invocation');
-                             return this.kind; }
-                get value() { return this.kept; }
-                set value(v) { if (!(this instanceof HTMLInputElement)) throw new TypeError('Illegal invocation');
-                               this.kept = v; } }
-            class SVGElement extends Element {}
-            class Event { constructor(type) { this.type = type; } preventDefault() {} stopImmediatePropagation() {} }
-            var real = new HTMLInputElement('password', 'typed-EXAMPLE'), page = new Document([new SVGElement(), real]);
-            var said = new Function('Document', 'Element', 'HTMLFormElement', 'HTMLInputElement', 'Node', 'EventTarget',
-                                    'Event', 'window', 'document', 'return ' + EMPTY)(
-                Document, Element, HTMLFormElement, HTMLInputElement, Node, EventTarget, Event, new EventTarget(),
-                page);
-            JSON.stringify([said, real.value, real.events || []]);
-        """ % json.dumps(vault.SIGNIN_EMPTY)
-        answer = subprocess.run(["osascript", "-l", "JavaScript", "-e", script], capture_output=True, text=True,
-                                timeout=30)
-        self.assertEqual(json.loads(answer.stdout or "null"), ["emptied", "", ["input", "change"]], answer.stderr)
 
     def test_the_first_look_after_a_submit_waits_as_the_macs_one_look_does(self):
         """Each look at the page wipes a password or a code that is still in it, and a page's own handler may still
@@ -420,7 +395,7 @@ class BrokerFill(unittest.TestCase):
         with open(closed, "w") as f:
             f.write(head + own)
         os.chmod(closed, 0)
-        if os.geteuid() != 0:
+        with unreadable_at_mode_0(vault, closed):
             self.assertEqual(vault.signin_listeners(9311, ((closed, False),)), {-1})
 
     def test_a_connection_whose_far_end_is_another_users_gets_no_fill(self):

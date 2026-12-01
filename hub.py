@@ -182,6 +182,7 @@ class Call(threading.local):
     heads = ()              # the conversations whose words this tool call's answer gives (conversation_head)
     hand = None             # the hand of the owner command whose act runs now (command_run, command_actor)
     mail_kept = False       # P2 piece 2: this gmail_send is the repeat of one whose receipt is kept (mail_send_kept)
+    credential = None       # R20: the SHA-256 of the MCP session's credential, for its capability packs (session_packs)
 
 
 CALL = Call()
@@ -11775,7 +11776,7 @@ def chat_team_once(agent):
 
 START_READ = ("The start of this task attempt: the text that this session began with, so it is not repeated here. "
               "list_my_tasks gives the task again.")
-OWNER_CHAT_GUIDANCE = ("Owner-chat guidance: answer with tell_owner, short like a text to a friend (RULES.md). Do not "
+OWNER_CHAT_GUIDANCE = ("Owner-chat guidance: answer with tell_owner, short like a text to a friend, as it says. Do not "
                        "turn a greeting into tasks or list tests, task inventories or pilot history unless asked. Name a "
                        "task, a duty or a case by what it is about, never by its code (T-61, R-3). When you make "
                        "work of an owner message, give create_task ask=M-<n> of that message, and on its first task "
@@ -12567,6 +12568,9 @@ def start_text(agent, task_id, resume=False, note="", row=None, opening=None, fi
             + ((STEP_LINE if step else LOCKED_LINE) if first is None and not shell_off(agent) and
                (step or locked_task(agent, task_id)) else "")
             + holdings_team_text(agent, task_id)                            # 2. holdings and the team directory (L8)
+            # and the capability packs of its tool list, with their rules (R20): only where the list starts lean, so
+            # never in a window's brief, a narrowed task, a browser step or a person's session while people.apart is on
+            + ("" if first is not None or bare or apart is not None else packs_start_text(agent, task_id))
             # 3. standing items (L3), with the sentence that puts crowded ones in order in a task's own session
             + ("" if bare else standing_start_text(agent, kpis=kpis, tidy=first is None, reader=steer_reader(
                 lambda: task_person(task_id) if task_id is not None else None)))
@@ -12603,8 +12607,9 @@ def rules_parts(agent):
     server through the door, at any level; the part on duties for an agent that holds a duty that is not retired, and
     for the manager, which may hold one and whose standing conversation keeps the parts that it began with (since 20
     November 2026, lanes/agent-context-size.md: what a duty is, and how its holder keeps it and builds its watch, which
-    RULES.md said to every agent; the chain of a case stays in RULES.md for each agent that works a case, its holder or
-    not). A worker's or a lead's first duty reaches the part at its next task session. And the part of a session whose
+    RULES.md said to every agent; the chain of a case is in rules/duties_cases.md since R20, which each session that works
+    a case gets with that pack, its holder's or not, and rules/shell-off.md names the steps of a Shell-off one). A
+    worker's or a lead's first duty reaches the part at its next task session. And the part of a session whose
     Shell box is off, for such an agent (shell_off): what its own sessions have and where their words go, which
     RULES.md said to every agent too. And the part of wishes, for an agent with people on its list and for a lead and
     the manager, which get what such an agent passes up: a person's wish for others, and how a step that a person keeps
@@ -13397,13 +13402,19 @@ def doing_words(call):
     comes first (`says`: Claude Code's description of a shell command, which the helper keeps since this version).
     Then fixed words: for a tool of the fleet its line of DOING_FLEET, with no task, case or message code in it; for
     another MCP server its name; for a file its name without its folder. No model writes any of it, and no text of
-    the call's output is in it. `call` is a cleaned tool_call record (clean_record)."""
+    the call's output is in it. `call` is a cleaned tool_call record (clean_record). R20: call_capability has the
+    words of the tool that its title names (Claude Code's title names it, Codex's does not), and enable_capabilities
+    is a search for tools."""
     if call.get("says"):
         return call["says"]
     parts = (call.get("title") or "").split(": ")
     label, kind, server = parts[0], call.get("kind"), call.get("server")
     if server == "fleet":
         tool = parts[1] if len(parts) > 1 else ""
+        if tool == "enable_capabilities":
+            return None
+        if tool == "call_capability":       # the title's first text field: a tool's name, or a code that it never shows
+            tool = parts[2] if len(parts) > 2 and re.fullmatch(r"[a-z][a-z0-9_]*", parts[2]) else ""
         return DOING_FLEET.get(tool) or (tool.replace("_", " ").capitalize() if tool else "Using a fleet tool")
     if server:
         return f"Using {server}"
@@ -22025,7 +22036,7 @@ def need_is_yours(agent, *texts, level=None, checked=()):
 # definitely needs me now"). An item that says in its own words that nothing is needed, or that it is only for their
 # information, is a notice, not a Needs-you item. Nor does a notice get a message of its own (the owner, 17 November
 # 2026: "Dont spam with messages!"): only news that they must have now goes to them, with message_owner, and the rest
-# waits for the next message that they need, or goes nowhere (RULES.md, "Write to the owner only when ...").
+# waits for the next message that they need, or goes nowhere (OWNER_WHEN, message_owner's "only when it changes ...").
 NOT_A_NEED = re.compile(
     r"\bnothing(?: is| at all)? (?:needed|required)\b|\bno action(?: is)? (?:needed|required)\b"
     r"|\bno need (?:for you )?to (?:act|do|reply|answer|decide)\b|\bnothing (?:needs|for) you\b|\bfyi\b"
@@ -34050,7 +34061,9 @@ CONVERSATION_NOT_WORK = ("deliver_result", "ask_my_requester", "set_reminder", "
                          # conversation opened to the files of its own task's steers (owner_file_refused)
                          # Telegram (19.6): a post reaches a whole group, which a person's words do not choose; work
                          # for a group goes to open_work, whose task has the tool
-                         "post_to_chat")
+                         "post_to_chat",
+                         # R20: a conversation's list stays whole, so it has no pack to turn on (tools_listed)
+                         "enable_capabilities", "call_capability")
 # The helper feature of conversations with contacts.v2: a session with the agent's own tools, a closed one on the
 # chosen runtime at its pinned version, and the records of both kinds (lifecycle.FEATURES)
 CONVERSATION_TASKS = "conversation_tasks"
@@ -69870,6 +69883,7 @@ def manager_resume_text(parts=True):
                             + skills_start_text(manager_name(), not parts).rstrip("\n")
                             + knowledge_start_text(manager_name()).rstrip("\n")     # the knowledge files, no text
                             + manager_checks_text(t0).rstrip("\n")         # its checks and its reports' new ones (L4)
+                            + packs_brief_text()            # the capability packs of its list, with their rules (R20)
                             + "\nThen call read_messages: its read is the receipt.")
 
 
@@ -69890,6 +69904,280 @@ def S(props, required=()):
 STR = {"type": "string"}
 TASK_ID = {"type": "string", "description": "Task id, for example T-7"}
 REQUEST_ID = wakeups.REQUEST_ID         # one rule for every agent tool's request_id (wakeups.request_ref)
+
+
+# ---------------------------------------------------------------- capability packs (R20)
+#
+# A session's tools/list holds the core kernel and the packs that its work implies, and not every tool of its role:
+# on 1 December 2026 the list of a worker's task session was 92,864 characters and the manager's 117,118, which each
+# session loads, and the tools' whole text stood 22 characters under its ceiling. tools_for stays the list of what a
+# session may call, and call_tool still runs a tool of it that a session calls by its name; tools_listed is what
+# tools/list gives. enable_capabilities turns packs on for the session (session_packs) and gives their rules
+# (rules/<pack>.md) and their tools' schemas; call_capability calls a tool of a pack through call_tool itself. This hub
+# announces no change of a list (listChanged false), so a client lists a pack's tools at its next tools/list, and
+# call_capability is the route until then. A session with a fixed list of its own (an owner chat, a conversation, a
+# Shell-off session, a person's narrowed or apart session, a browser step) keeps it whole, and has neither tool.
+#
+# The core: the task's own lifecycle, communication up the line, the history, the agent's memory, the knowledge files
+# and the questions to the owner (raise_needs_you, the manager's). Each session reads the subset of its role.
+CORE_TOOLS = ("read_messages", "list_my_tasks", "report_progress", "deliver_result", "ask_my_requester",
+              "raise_needs_you", "report_up", "resolve_outcome", "message_agent", "read_attachment", "attach_file",
+              "search_history", "read_history", "remember", "recall", "read_knowledge", "enable_capabilities",
+              "call_capability")
+# Each pack: its one line in enable_capabilities's description, and its tools. A tool can be in more than one pack;
+# test_context_size holds every tool of TOOLS to the core or to a pack.
+CAPABILITY_PACKS = {
+    "duties_cases": ("duties and their cases: read, write and change duties; open, record and close cases; typed "
+                     "reports between duties, and the tickets of a case",
+                     ("see_responsibilities", "set_duty", "change_duty", "open_case", "record_step", "close_case",
+                      "tell_tickets", "report_defect", "ask_reporter", "answer_report", "join_report",
+                      "attach_watch")),
+    "wakeups": ("coming back later: reminders at a time or on a commit's runs, wake-up rules and their checks, a rule "
+                "as a duty's watch",
+                ("set_reminder", "see_triggers", "save_trigger", "change_trigger", "attach_watch")),
+    "vault_logins": ("logins and keys: sign-ins in your browser, a hand-over, new logins and keys, API calls with a "
+                     "saved login, a secret asked of the owner or noted, a take-over of your screen",
+                     ("sign_in", "hand_over", "create_login", "save_key", "call_api", "request_secret", "note_secret",
+                      "request_takeover", "switch_key_site")),
+    "google_workspace": ("the Google Drive and Gmail that your grants give, at their levels",
+                         ("drive_search", "drive_read", "drive_write", "drive_sheet", "drive_move", "gmail_search",
+                          "gmail_read", "gmail_draft", "gmail_label", "gmail_send")),
+    "people_channels": ("people and chats: words to the owner, a message to a person on your list, a conversation's "
+                        "own tools, Telegram posts, Needs-you cards that the owner asked about",
+                        ("tell_owner", "message_owner", "post_to_chat", "message_contact", "reply", "ask_owner",
+                         "request_work", "remind", "ask_team", "open_work", "start_task", "discuss_need",
+                         "withdraw_need")),
+    "team_admin": ("giving and checking tasks: create, cancel, restart, answer, check, permissions and reports; the "
+                   "team and its capacity, goals and spends, models, grants, team changes, MCP servers and the door",
+                   ("create_task", "cancel_task", "restart_task", "answer", "check_result", "decide_permission",
+                    "decide_report", "see_team", "see_capacity", "set_agent_model", "see_goals", "update_goal",
+                    "record_spend", "grant_access", "move_agent", "change_team", "add_mcp_server", "door_rollout",
+                    "door_hold", "door_fleet", "door_gitops", "switch_key_site", "read_output")),
+    "kpis_costs": ("costs and KPIs: what your work cost, KPIs and targets, goals and spends",
+                   ("see_history", "set_kpi", "set_target", "see_goals", "update_goal", "record_spend")),
+    "repo_narrow": ("the repositories of a session that a person's list narrows: files, reads, searches, changes, "
+                    "pull requests and runs",
+                    ("repo_files", "repo_read", "repo_search", "repo_change", "repo_pull_request", "repo_checks")),
+    "knowledge_memory": ("knowledge files and skills, your notes, a lesson to forget, standing items and targets, "
+                         "earlier work and a task's outputs",
+                         ("search_knowledge", "write_knowledge", "summarize_knowledge", "write_skill", "write_notes",
+                          "see_notes", "forget", "keep_instruction", "end_standing", "see_standing", "set_target",
+                          "see_earlier_work", "read_output")),
+}
+# The words to the owner (R20: until 1 December 2026 the bullets "Short, like a text to a friend" and "Write to the
+# owner only when it changes what they do" of RULES.md, which every session read): in the two tools that carry them,
+# which an owner chat and the manager always list, and no task session of a worker or a lead has (WORKER_CHAT_ONLY).
+OWNER_SHORT = ("Short, like a text to a friend: a chat, not a report, of one to three short sentences, under about 300 "
+               "characters. Say only what the owner needs now: the answer, the result, or the one thing that you need "
+               "from them. Leave out how you did it, the cause, the checks and the evidence unless they ask, and then "
+               "answer just that. Keep whole what they need to act: the exact link or code, a risk that stays open, the "
+               "options of a choice. The rest stays in the task's result, the case's steps or a file. No heading, bold "
+               "label or table; a list only for the options of a choice or for two or more steps, one short line each; "
+               "code only for what they type or copy. Not \"**Cause:** the mail filter dropped messages with a PDF. "
+               "**Fix:** a new rule…\", but \"Fixed: invoices with a PDF reach the inbox again.\" They often read on a "
+               "phone, or on a PC with no setup pages (via=Windows): give each link as its full address, and say when a "
+               "step needs the Mac.")
+OWNER_WHEN = ("only when it changes what they do: a decision or a step that is theirs, the result of "
+              "work they asked for, or news they must have now (a customer, money, security). Do not write that nothing "
+              "is needed from them, how work goes on, or a correction of a message that needed nothing: what can wait "
+              "goes into the next message they need. A problem you told them about gets its own line when it ends, or "
+              "when it does not end as you said. Say each thing once, with no server, session, token or version number "
+              "that they need not type. Give the owner no steps for what a tool of yours, an agent that holds the "
+              "access or a card's press can do: do it, or ask for the access.")
+# What the manager's standing session lists from its start, beside the core: its daily work
+MANAGER_PACKS = ("duties_cases", "people_channels", "team_admin")
+# The part of the rules (RULES_PARTS) that says how a pack's tools go, which enable_capabilities gives with the pack
+# to a session that did not read it at its start (rules_parts): a duty's holder reads rules/duty.md, and a holder of
+# logins rules/logins.md, from their start
+PACK_PARTS = {"duties_cases": ("duty",), "vault_logins": ("logins",)}
+PACK_RULES = {}         # rules/<pack>.md as the hub's own code folder holds it: {path: (its mtime, its text)}
+PACKS_MARK = 16         # hex characters of a session credential's SHA-256 that its packs' record keeps
+
+
+def pack_tools(packs):
+    """The tools of these packs, as a set."""
+    return {name for pack in packs if pack in CAPABILITY_PACKS for name in CAPABILITY_PACKS[pack][1]}
+
+
+def pack_rules_text(pack):
+    """The rules of one pack (rules/<pack>.md), or of one part of RULES_PARTS, from the files of the hub's own release:
+    the same files that each machine's checkout holds. "" when the file is not there. Kept by its mtime, so a release's
+    new text is read once."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "rules", f"{pack}.md")
+    try:
+        at = os.stat(path).st_mtime
+    except OSError:
+        return ""
+    kept = PACK_RULES.get(path)
+    if kept and kept[0] == at:
+        return kept[1]
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read().strip()
+    except (OSError, UnicodeDecodeError):
+        return ""
+    PACK_RULES[path] = (at, text)
+    return text
+
+
+def packs_window(agent, context=None):
+    """The window whose packs the hub keeps, as listed_window names it: "manager" for the manager's standing session
+    and T-<id> for a task session; None for any other session, whose list is fixed or whole."""
+    if context is None:
+        return "manager" if role_of(agent) == "manager" else None
+    kind, ref = session_place(agent, context)
+    return tref(ref) if kind == "task" else None
+
+
+def session_packs(agent, context=None):
+    """The packs that enable_capabilities turned on for the session that calls, in its window, for its credential
+    (CALL.credential, of which the record keeps a short start): a new session of the window, with a new credential,
+    starts with none again. read_row only."""
+    window = packs_window(agent, context)
+    if window is None:
+        return []
+    try:
+        kept = json.loads(kv_get(f"packs:{agent}:{window}") or "{}")
+    except ValueError:
+        return []
+    if not isinstance(kept, dict) or kept.get("c") != (CALL.credential or "")[:PACKS_MARK]:
+        return []
+    return [p for p in kept.get("p") or () if p in CAPABILITY_PACKS]
+
+
+def auto_packs(agent, context=None):
+    """The packs that the session's own work implies, which its list holds from its start: the manager's daily work
+    (MANAGER_PACKS), in each of its sessions; a lead's team tools, where it gives its team their tasks; the Google tools of an agent with a
+    Google grant; and from the task itself: a duty's or a case's task (duties_cases), a wake-up rule's (wakeups), a
+    task in the browser or on the screen (vault_logins: its sign-ins and its take-over), and one that a conversation
+    opened (people_channels). read_row only: start_text asks inside admit_task's transaction."""
+    role, on = role_of(agent), set()
+    if role == "manager":
+        on.update(MANAGER_PACKS)
+    if role == "lead" and not shell_off(agent):
+        on.add("team_admin")
+    if role in ("worker", "lead") and any(google_allowed(agent, name) for name in GOOGLE_TOOLS):
+        on.add("google_workspace")
+    kind, ref = session_place(agent, context) if context is not None else (None, None)
+    t = read_row("SELECT duty_case, responsibility, trigger_id, needs, source_conversation FROM tasks WHERE id=?",
+                 (ref,)) if kind == "task" else None
+    if t:
+        if t["duty_case"] or t["responsibility"]:
+            on.add("duties_cases")
+        if t["trigger_id"]:
+            on.add("wakeups")
+        if t["needs"] in ("browser", "screen"):
+            on.add("vault_logins")
+        if t["source_conversation"]:
+            on.add("people_channels")
+    return on
+
+
+def lean_session(agent, context, tools):
+    """True for a session whose tools/list starts lean: one that has enable_capabilities, in a window whose packs the
+    hub keeps (packs_window)."""
+    return packs_window(agent, context) is not None and any(t["name"] == "enable_capabilities" for t in tools)
+
+
+def tools_listed(agent, context=None):
+    """What tools/list gives the session that calls: of what it may call (tools_for), the core and the tools of its
+    packs, the ones that its work implies (auto_packs) and the ones that it turned on (session_packs); a session with
+    a fixed list of its own gets it whole. The same packs give the same bytes, so two tasks of one agent with the same
+    packs list the same tools, in the order of TOOLS."""
+    tools = tools_for(agent, context)
+    if not lean_session(agent, context, tools):
+        return tools
+    shown = set(CORE_TOOLS) | pack_tools(auto_packs(agent, context) | set(session_packs(agent, context)))
+    return [t for t in tools if t["name"] in shown]
+
+
+def capability_call(args):
+    """(name, arguments) of a call_capability call, or ToolError: the tool's name and its own fields, nothing else.
+    A task_id beside them is the session's field (call_tool's fence), and the call of the tool takes its own."""
+    extra = sorted(set(args) - {"name", "arguments", "task_id"})
+    if extra:
+        raise ToolError(stale_instructions("call_capability", extra))
+    name, inner = args.get("name"), args.get("arguments")
+    if not isinstance(name, str) or not name.strip():
+        raise ToolError("call_capability needs name: the name of the tool to call, for example see_triggers.")
+    if inner is None:
+        inner = {}
+    if not isinstance(inner, dict):
+        raise ToolError("call_capability's arguments are the fields of the tool, as one object.")
+    if name.strip() == "call_capability":
+        raise ToolError("call_capability calls another tool: name the tool itself.")
+    return name.strip(), inner
+
+
+def t_call_capability(agent, a):
+    """call_tool runs call_capability itself (capability_call), before its own checks: this never runs."""
+    raise ToolError("call_capability runs in call_tool.")
+
+
+def t_enable_capabilities(agent, a):
+    """enable_capabilities: the packs, turned on for this session where the hub keeps its packs, and for each one its
+    rules and the schemas of its tools that this session may call (tools_for, as call_tool holds them)."""
+    packs = a.get("packs")
+    if isinstance(packs, str):
+        packs = [packs]
+    if not isinstance(packs, list) or not packs or not all(isinstance(p, str) for p in packs):
+        raise ToolError("packs is a list of pack names: " + ", ".join(CAPABILITY_PACKS) + ".")
+    wrong = [p for p in packs if p not in CAPABILITY_PACKS]
+    if wrong:
+        raise ToolError(f"No pack is named {', '.join(wrong)}. The packs: {', '.join(CAPABILITY_PACKS)}.")
+    packs = list(dict.fromkeys(packs))
+    context = CALL.context
+    window = packs_window(agent, context)
+    if window is not None:
+        on = sorted(set(session_packs(agent, context)) | set(packs))
+        kv_set(f"packs:{agent}:{window}", json.dumps({"c": (CALL.credential or "")[:PACKS_MARK], "p": on}))
+    tools, read_parts = tools_for(agent, context), rules_parts(agent)
+    out = [(f"On for this session: {', '.join(packs)}. Your next tool list holds their tools; until your client lists "
+            f"them, call each one with call_capability (name, and its fields as arguments)."
+            if window is not None else
+            "This session lists every tool of yours already: call each one by its name.")]
+    for pack in packs:
+        mine = [{"name": t["name"], "description": t["description"], "inputSchema": t["inputSchema"]}
+                for t in tools if t["name"] in CAPABILITY_PACKS[pack][1] and t["name"] not in CORE_TOOLS]
+        rules = pack_rules_text(pack)
+        parts = "".join(f"The part of the rules that your start did not give (rules/{part}.md):\n{text}\n"
+                        for part in PACK_PARTS.get(pack, ()) if part not in read_parts
+                        and (text := pack_rules_text(part)))
+        out.append(f"PACK {pack}: {CAPABILITY_PACKS[pack][0]}.\n"
+                   + (f"Its rules (rules/{pack}.md):\n{rules}\n" if rules else "") + parts
+                   + (f"Its tools that this session may call, as JSON:\n"
+                      f"{json.dumps(mine, ensure_ascii=False, separators=(',', ':'))}" if mine else
+                      "None of its tools is yours in this session."))
+    return "\n\n".join(out)
+
+
+def packs_line(on):
+    """The line of a start that names the packs of the session's list, and the two tools that reach the others."""
+    return (f"CAPABILITY PACKS: your tool list holds the core tools"
+            + (f" and the packs {', '.join(sorted(on))}" if on else ", and no pack yet")
+            + ". enable_capabilities turns on another pack and gives its rules, and call_capability calls a tool of "
+              "a pack that your list does not show.")
+
+
+def packs_rules_text(on):
+    """The rules of these packs, each under its own head, for a start that lists them."""
+    return "".join(f"\n\nTHE RULES OF THE PACK {pack} (rules/{pack}.md):\n{text}"
+                   for pack in sorted(on) if (text := pack_rules_text(pack)))
+
+
+def packs_start_text(agent, task_id):
+    """The packs of a task session's list (auto_packs) and their rules, in its start block, for a session whose list
+    starts lean; "" for one with a fixed list of its own, which has neither tool and keeps its list whole."""
+    if task_id is None or shell_off(agent):
+        return ""
+    on = auto_packs(agent, (None, tref(task_id), None))
+    return "\n" + packs_line(on) + packs_rules_text(on) + "\n"
+
+
+def packs_brief_text():
+    """The same for the manager's standing session, in its brief."""
+    return "\n\n" + packs_line(MANAGER_PACKS) + packs_rules_text(MANAGER_PACKS)
+
 
 TOOLS = [
     ("all", "read_messages", t_read_messages,
@@ -71408,9 +71696,9 @@ TOOLS = [
     *[("all", name, {"see_triggers": t_see_triggers, "save_trigger": t_save_trigger,
                      "change_trigger": t_change_trigger}[name], desc, schema) for name, desc, schema in wakeups.TOOL_SPECS],
     ("all", "tell_owner", t_tell_owner,
-     "Reply in this agent's owner chat: the answer first, and short (RULES.md, \"Short, like a text to a "
-     "friend\"). A worker's reply needs "
-     "in_reply_to from read_messages. Task workers report through their task tools; managers may also post "
+     "Reply in this agent's owner chat, the answer first. " + OWNER_SHORT + " When to write at all: as message_owner "
+     "says. A worker's reply needs in_reply_to from read_messages. Task workers report through their task tools; "
+     "managers may also post "
      "checked results. No notification. Name a task or a duty by what it is about, never by its code (T-61, R-3), and "
      "an agent by its name; a code goes in about.",
      S({"text": STR, "files": CHAT_FILES_FIELD,
@@ -71429,9 +71717,9 @@ TOOLS = [
                                                    "ask joined wrongly: its own card"}},
        ["text"])),
     ("all", "message_owner", t_message_owner,
-     "Write to the owner first, only as RULES.md says (\"Write to the owner only when it changes what they do\" and "
-     "\"Short, like a text to a friend\"); a decision or a step of theirs, the manager raises as a card. It goes "
-     "where the owner last wrote to you (the "
+     "Write to the owner first, " + OWNER_WHEN + " As short as tell_owner says: one to three short sentences, under "
+     "about 300 characters. A decision or a step of theirs, the manager raises as a card. It goes where the owner "
+     "last wrote to you (the "
      "app, or a chat app), else to your own WhatsApp number, Discord bot or Telegram bot; without one it stays in the "
      "app. The first one after a task's result came back into your owner chat answers the owner's message that opened "
      "that task, where they wrote it. Answer an owner message with tell_owner instead. Never put a login in the text. "
@@ -71592,6 +71880,19 @@ TOOLS = [
         "subject": {"type": "string"}, "body": {"type": "string", "description": "Plain text"},
         "reply_to": {"type": "string", "description": "The ID of the message that this email answers"}},
        ["task_id", "request_id", "to", "subject", "body"])),
+    # R20: the two tools of the capability packs (CAPABILITY_PACKS), in each session whose list starts lean
+    ("all", "enable_capabilities", t_enable_capabilities,
+     "Turn on capability packs for this session: tools beyond your core that your list does not show. It gives each "
+     "pack's rules and the schemas of its tools that are yours; your next tool list holds them, and call_capability "
+     "calls one at once. Ask again after a summary of your conversation, for the rules of the packs that you use. The "
+     "packs: " + "; ".join(f"{name} ({line})" for name, (line, _tools) in CAPABILITY_PACKS.items()) + ".",
+     S({"packs": {"type": "array", "items": {"type": "string", "enum": list(CAPABILITY_PACKS)},
+                  "description": "One or more pack names"}}, ["packs"])),
+    ("all", "call_capability", t_call_capability,
+     "Call a tool of a capability pack that your tool list does not show, or any other tool of yours that a start or "
+     "a message names. It is that tool's own call: the same checks, refusals and records.",
+     S({"name": {"type": "string", "description": "The tool, for example see_triggers"},
+        "arguments": {"type": "object", "description": "The tool's own fields"}}, ["name"])),
 ]
 # The tools of the chat window. see_responsibilities and recall only read, so the owner can ask an agent in chat what
 # it is responsible for and what it has learned; a duty is still written by the manager (owner API 1.13) and a memory
@@ -72715,6 +73016,12 @@ def call_tool(agent, name, args, context=None):
     scope = session_scope(agent, context)
     mark = scope["person"] if scope else None
     try:
+        # R20: call_capability is the call of the tool that it names, made by this same function: the same fence, gate,
+        # fields, refusals and record as a call by the tool's own name. A session that may not call that tool is
+        # refused in the words of a direct call.
+        if name == "call_capability" and any(t["name"] == name for t in tools_for(agent, context)):
+            inner, inner_args = capability_call(sent)
+            return call_tool(agent, inner, inner_args, context)
         conversation = conversation_context(agent, context)
         if conversation:
             conv, person = conversation_fence(agent, context)   # a window that the owner closed says STOP, not "no such tool"
@@ -78108,6 +78415,7 @@ def stop_finished_sessions(t0):
         if t0 - (t["delivered"] or t0) > CFG["stop_after"] or "turn_close" in helper_features(t["owner"]):
             q("UPDATE tasks SET stop_sent=1 WHERE id=?", (t["id"],))
             kv_set(f"listed:{t['owner']}:{tref(t['id'])}", None)      # its window's listings end with it
+            kv_set(f"packs:{t['owner']}:{tref(t['id'])}", None)       # and the packs that its sessions turned on
             emit(t["owner"], "stop", f"close the session of {tref(t['id'])}", task=t["id"],
                  extra={"generation": kv_get("db_id"), "needs": t["needs"],
                         **({"browser_step": True} if browser_step(t["id"]) else {})})       # R7b
@@ -87709,7 +88017,8 @@ AGENT_KV = ("account_refused:",     # account_refused, 23 November 2026
             "first_agent:",         # P5 piece J: the fleet's first agent (FIRST_AGENT)
             "helper_prints:", "helper_prints_said:")    # the fingerprint route's hour and its log marks (Vault)
 # The same, with more after the name: `<prefix><agent>:<window, task or item>`.
-AGENT_KV_SCOPED = ("listed:", "untaken:", "chased:")
+AGENT_KV_SCOPED = ("listed:", "untaken:", "chased:",
+                   "packs:")        # R20: the capability packs that a session turned on (session_packs)
 # Keys that hold two agents' names, in their sorted order: `<prefix><one>:<two>` (agent_limit's talk guard).
 AGENT_KV_PAIRS = ("talk_guard:",)
 # Columns that hold a JSON list of agents' names: the agents that passed a question up (question_passers).
@@ -99175,7 +99484,7 @@ def rules_news(old, new):
         return ("The rules may have changed: read RULES.md and your parts of rules/ again before you act on a rule "
                 "you hold from memory. No release changes a profile.")
     said = []
-    for path in rules_files(RULES_PARTS):
+    for path in rules_files(RULES_PARTS) + [f"rules/{pack}.md" for pack in CAPABILITY_PACKS]:     # R20: the packs
         texts = []
         for rev in (old, new):
             code, out, _ = git_kit("show", f"{rev}:{path}")
@@ -113426,7 +113735,8 @@ def rpc(agent, m, headers, context=None, credential=None):
         elif method == "ping":
             result = {}
         elif method == "tools/list":
-            result = {"tools": tools_for(agent, context)}
+            CALL.credential = credential        # R20: the packs that this session turned on (session_packs)
+            result = {"tools": tools_listed(agent, context)}
             # **What the standing session is running with.** The manager's session stands for days, so this is the
             # only record of which contract it got; a worker's session is one task long and asks again with it.
             if context is None and agents().get(agent, {}).get("role") == "manager":
@@ -113444,14 +113754,19 @@ def rpc(agent, m, headers, context=None, credential=None):
             # read_attachment puts the owner's picture here (CALL.picture), and this answer sends it after the words:
             # None before the call, so that no picture of an earlier call on this thread rides along
             CALL.picture = None
+            CALL.credential = credential        # R20: enable_capabilities keeps the packs for this credential
             text, is_error = call_tool(agent, params.get("name"), params.get("arguments") or {}, context)
             picture, CALL.picture = CALL.picture, None
             result = {"content": [{"type": "text", "text": text}] + ([picture] if picture and not is_error else []),
                       "isError": is_error}
+            # the tool that ran: call_capability's is the one that it names (R20), whose answer is as it would be
+            called = params.get("name")
+            if called == "call_capability" and isinstance(params.get("arguments"), dict):
+                called = params["arguments"].get("name")
             # plan P9.4: a task's unread messages come with the answer of its session's other fleet calls, as a block
             # of their own, so the tool's answer stays what it is and the session needs no read_messages for them
             if not is_error and context and re.fullmatch(r"T-[1-9][0-9]{0,17}", str(context[1])) and \
-                    params.get("name") not in NO_TAIL and role_of(agent) in ("worker", "lead"):
+                    called not in NO_TAIL and role_of(agent) in ("worker", "lead"):
                 CALL.context = context              # the read is the session's own, fenced as its call was
                 try:
                     tail = unread_tail(agent, parse_task(context[1]))
@@ -113476,6 +113791,8 @@ def rpc(agent, m, headers, context=None, credential=None):
             raise
         print_fault()
         return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": f"Hub error: {e}"}}
+    finally:
+        CALL.credential = None          # no other request of this thread reads this session's packs
     return {"jsonrpc": "2.0", "id": mid, "result": result}
 
 

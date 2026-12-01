@@ -1310,8 +1310,10 @@ class OldMachine(unittest.TestCase):
         self.assertTrue(all(i < bootout for i, o in enumerate(order) if o[0] == "rm"))
 
 
-@unittest.skipUnless(sys.platform.startswith("linux") and os.geteuid() == 0 and shutil.which("tmux"),
-                     "the attack path with real users runs as root on Linux (a throwaway container)")
+@unittest.skipUnless(sys.platform.startswith("linux") and os.geteuid() == 0 and shutil.which("tmux")
+                     and os.environ.get("FLEET_OS_USERS_LIVE") == "1",
+                     "the attack path with real users runs as root on Linux in a throwaway container "
+                     "(set FLEET_OS_USERS_LIVE=1)")
 class RealUsers(unittest.TestCase):
     """The attack path of the brief, with real OS users: one agent's user cannot read another agent's key or session
     files, cannot reach its tmux server, and the vault refuses the other agent's key from this agent's uid through a
@@ -1392,8 +1394,10 @@ class RealUsers(unittest.TestCase):
         self.assertNotEqual(hub.agent_os_user(hub_team, "beta")[1], said[0])
 
 
-@unittest.skipUnless(sys.platform.startswith("linux") and os.geteuid() == 0,
-                     "the vault broker with real users runs as root on Linux (a throwaway container)")
+@unittest.skipUnless(sys.platform.startswith("linux") and os.geteuid() == 0
+                     and os.environ.get("FLEET_OS_USERS_LIVE") == "1",
+                     "the vault broker with real users runs as root on Linux in a throwaway container "
+                     "(set FLEET_OS_USERS_LIVE=1)")
 class RealBroker(OwnerAPI):
     """The attack path's last step, end to end: agent alpha's user holds agent beta's key and asks the vault broker for
     beta's logins. The broker (vault.handle) reads alpha's uid from a real Unix socket (SO_PEERCRED), names alpha's

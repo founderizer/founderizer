@@ -473,6 +473,9 @@ class Serving(OwnerAPI):
         for stopping, said in ((False, None), (True, "close")):
             with self.subTest(stopping=stopping):
                 if stopping:
+                    with self.server.idle:
+                        self.assertTrue(self.server.idle.wait_for(lambda: not self.server.busy, 5),
+                                        "the first request did not end before the stop")
                     hub.STOPPING.set()
                 kept.request("GET", "/health")
                 answer = kept.getresponse()

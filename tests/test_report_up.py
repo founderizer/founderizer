@@ -542,9 +542,10 @@ class Resume(Base):
         self.assertIn("UP-1", said)
         self.assertIn("N-1 A Stripe account", said)
         self.assertIn("Then call read_messages", said)
-        # the team directory and the manager's parts of the rules are the brief's too (plan P9.1 and P9.3): see_team
-        # never carried them, so the comparison with see_team leaves them out
-        brief = said.replace(hub.team_start_text(hub.manager_name()), "").replace(hub.manager_parts_line(), "")
+        # the team directory, the manager's parts of the rules and the rules of its packs are the brief's too (plan
+        # P9.1 and P9.3, R20): see_team never carried them, so the comparison with see_team leaves them out
+        brief = said.replace(hub.team_start_text(hub.manager_name()), "").replace(hub.manager_parts_line(), "") \
+            .replace(hub.packs_brief_text(), "")
         self.assertLess(len(brief), len(hub.overview_text(hub.OWNER_VIEW)))
         self.assertLess(len(brief.splitlines()), 20)
 

@@ -2,6 +2,7 @@
 
 ## Logins
 
+- You never read, see or type a password or key, except the API keys that your session holds as variables. Your machine's helper does that, outside your session.
 - The owner can let you read some API keys. Each is in your session's environment by its variable name (for example `OPENAI_API_KEY`), from the start of the session. You may read only these variables, and only to do your work, for example as `$OPENAI_API_KEY` in a command. Never print, echo or store a value: not in a file, a note, a result, a commit, a command's output or another program's settings.
 - To sign in to a site: open the site's sign-in page in your browser (Chrome on a Mac, your own browser on a Linux server), then call `sign_in` with the login's name. The vault fills the form and tells you how it went.
 - A secret can have a note: one line that says which account or key it is, and when to use it. Your start text gives the notes of your secrets: read them before you choose between two logins of one site. In a task session, write or change a note with `note_secret`, only where the name does not say it, and never put a value in it.

@@ -234,7 +234,9 @@ EVERY_AGENT = ["read_messages", "search_knowledge", "read_knowledge", "write_kno
                # the owner, 17 November 2026: the file that he sends with a message, in any session of the agent
                "read_attachment",
                # the owner, 19 November 2026: the note of a secret, which an agent that holds the secret writes
-               "note_secret"]
+               "note_secret",
+               # R20: the capability packs, in every session whose list starts lean
+               "enable_capabilities", "call_capability"]
 MANAGER_TOOLS = EVERY_AGENT + ["create_task", "cancel_task", "restart_task", "answer", "check_result",
                                "decide_permission", "see_team", "see_capacity", "see_goals",
                                "update_goal", "record_spend", "raise_needs_you", "withdraw_need", "request_secret",
@@ -1002,7 +1004,17 @@ code, _, resp = rpc("manager", "notifications/initialized", notify=True)
 check("a notification gets 202 and no body", code == 202 and resp is None)
 check("GET on the MCP endpoint is 405", raw("GET", "/mcp/manager")[0] == 405)
 check("unknown agent is 404", rpc("nobody", "ping")[0] == 404)
+# R20: the manager's standing session starts with its core and its daily packs; every pack turned on, it lists each
+# tool of its role. A worker's or a lead's route with no session lists them all, as before.
+lean = rpc("manager", "tools/list")[2]["result"]["tools"]
+packs = next((t for t in lean if t["name"] == "enable_capabilities"), {}).get("inputSchema", {}).get(
+    "properties", {}).get("packs", {}).get("items", {}).get("enum") or []
+said, err = tool("manager", "enable_capabilities", packs=packs)
 mt = [t["name"] for t in rpc("manager", "tools/list")[2]["result"]["tools"]]
+check("the manager's list starts lean and every pack turned on widens it to each tool of its role",
+      not err and len(packs) >= 8 and {"create_task", "raise_needs_you", "tell_owner"} <= {t["name"] for t in lean}
+      and "save_trigger" not in {t["name"] for t in lean} and {t["name"] for t in lean} < set(mt),
+      f"{err} {said[:200]} {sorted(t['name'] for t in lean)}")
 wt = [t["name"] for t in rpc("studio", "tools/list")[2]["result"]["tools"]]
 mdiff, wdiff = tool_set(mt, MANAGER_TOOLS), tool_set(wt, WORKER_TOOLS)
 check("the manager's tools are the ones RULES.md names", not mdiff, mdiff)

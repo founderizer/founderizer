@@ -1601,16 +1601,23 @@ class GoogleHub(OwnerAPI):
             self.assertIsNone(hub.google_start())                  # nothing to seal, and the two are gone
         self.assertEqual([path.exists() for path in left], [False, False])
         self.assertTrue(kept.exists())
-        # On a Mac, F_FULLFSYNC for the key, the file and their folders (fsync there stops at the drive's cache).
-        full = getattr(hub.fcntl, "F_FULLFSYNC", None)
-        if full is None:
-            self.skipTest("this system has no F_FULLFSYNC")
+        # On a Mac, F_FULLFSYNC for the key, the file and their folders (fsync there stops at the drive's cache);
+        # where the platform has none or the file system refuses it, os.fsync syncs all four.
+        full = getattr(hub.fcntl, "F_FULLFSYNC", 51)
         asked = []
-        with patch.object(hub.fcntl, "fcntl", side_effect=lambda fd, op, *a: asked.append(op)):
+        with patch.object(hub.fcntl, "F_FULLFSYNC", full, create=True), \
+                patch.object(hub.fcntl, "fcntl", side_effect=lambda fd, op, *a: asked.append(op)):
             self.key_file.unlink()
             self.restart()
             hub.google_store({"accounts": {}})
         self.assertGreaterEqual(asked.count(full), 4)               # the key, its folder, the file and its folder
+        synced = []
+        with patch.object(hub.fcntl, "F_FULLFSYNC", None, create=True), \
+                patch.object(hub.os, "fsync", side_effect=lambda fd: synced.append(fd)):
+            self.key_file.unlink()
+            self.restart()
+            hub.google_store({"accounts": {}})
+        self.assertGreaterEqual(len(synced), 4)
 
     def test_an_account_that_moves_from_an_own_client_keeps_its_other_service(self):
         """Google adds what an account granted before only inside one project, and Founderizer's app is a project of

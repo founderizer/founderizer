@@ -847,6 +847,13 @@ class OwnerAPI(unittest.TestCase):
         self.assertEqual(words(call("fleet: deliver_result: T-485", "other", server="fleet")), "Delivering the result")
         self.assertEqual(words(call("fleet: see_standing", "read", server="fleet")), "See standing")
         self.assertEqual(words(call("github: list_issues: acme/web", "read", server="github")), "Using github")
+        # R20: call_capability has the words of the tool that its title names (Claude Code's; Codex's names none), and
+        # never a code; enable_capabilities is a search for tools. Bug: every pack call reads "Call capability".
+        self.assertEqual(words(call("fleet: call_capability: set_reminder", "other", server="fleet")), "Setting a reminder")
+        self.assertEqual(words(call("fleet: call_capability: see_standing", "other", server="fleet")), "See standing")
+        self.assertEqual(words(call("fleet: call_capability: T-485", "other", server="fleet")), "Using a fleet tool")
+        self.assertEqual(words(call("fleet: call_capability", "other", server="fleet")), "Using a fleet tool")
+        self.assertIsNone(words(call("fleet: enable_capabilities: wakeups", "other", server="fleet")))
         # A file by its name without its folder; a search for a tool says nothing to a person.
         self.assertEqual(words(call("Read: /home/fleet-leo/work/hub.py", "read",
                                     locations=[{"path": "/home/fleet-leo/work/hub.py"}])), "Reading hub.py")
