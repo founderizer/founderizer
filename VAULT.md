@@ -581,6 +581,24 @@ The vault protects the value of each secret. The design gives these results:
     address when the new value names none, and it takes the user name and the seed from the new value only (`vault.py`).
   - **What this rule cannot see:** a login that was saved with no user name and no seed has the shape of a key
     (limit 5).
+- **A person's session, while people are apart** (`people.apart`, B5 `b5-privacy.md`, R7 and R7b; off until its switch,
+  piece 6). Until a box holds it, a person's conversation window and each task with that person's label run locked: the
+  pinned Claude of the agent's own account, started as a Shell-off session (`fleet.py` `closed_task_command`, `hub.py`
+  `locked_extra`). The session gets no key and no GitHub token in its environment, no shell, no file tool, no page fetch
+  and no screen. It reaches the agent's holdings only through the hub: `call_api` for its keys (the broker sends, as
+  above), the door's repository calls for its repositories (`thread_call`, the agent's own repositories at their
+  levels), the Google tools, and of the agent's MCP servers only a remote one over HTTPS (`lifecycle.mcp_remote`): a
+  global address, or a name of two labels or more that is not localhost, a `.localhost` or `.ts.net` name, or a host
+  that a browser reads as an address (127.1, 0x7f000001). A program server and a server on the machine's own address or
+  network run as the agent's user beside its other sessions, and stay out. A name whose DNS gives a local address is not
+  seen there. An agent whose Shell box is off keeps its own closed start for a person's task, with the same filter of
+  its servers and no page fetch. An agent of a runtime other than the closed one (Codex, Grok and OpenCode today) has no
+  locked form, a known hole of the owner's rule of 30 November 2026 that Setup's locked forms close; a helper that does
+  not report `locked_form` starts none (`locked_form_refusal`). A browser step that such a window opens runs in a Chrome
+  of its own, with a fresh profile and the step's proxy, never in the agent's own Chrome, so no sign-in that the vault
+  filled there reaches it (the Linux browser area's half: `Helper.step_browser_start`). Whatever the switch says, a
+  step's context holds the rules, its task and its own person only: no profile, knowledge file, holding, standing item,
+  note, lesson, check or other person of the agent's, which a page could make it send out.
 
 ## The key swap
 

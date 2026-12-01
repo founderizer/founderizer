@@ -2417,7 +2417,7 @@ def knowledge_texts(agent):
     return texts
 
 
-def stable_text(agent, opening, parts, head=None, skills=True, knowledge=False):
+def stable_text(agent, opening, parts, head=None, skills=True, knowledge=False, profile=True):
     """The stable start of a session of `agent` whose runtime reads its rules by `opening` (plan P9.2), or None when
     this checkout cannot give it: a file is missing. With the opening "prompt" (Codex) RULES.md and the parts are not
     in it, because the session gets them as its developer instructions (codex_rules), but this checkout must have them
@@ -2427,13 +2427,13 @@ def stable_text(agent, opening, parts, head=None, skills=True, knowledge=False):
     skills: the list of the agent's own skills comes last (design v4 D3, helper feature stable_skills), so a new
     skill leaves the rules and the profile in the cache; the owner chat, which reads no file, has none. knowledge:
     the text of each file that the profile's "Knowledge files" lists comes after the profile (knowledge_texts), for a
-    session that reads no file itself."""
+    session that reads no file itself. profile: False for a browser step's start (R7b), which gets the rules alone."""
     def read(name):
         with open(os.path.join(KIT, name), encoding="utf-8") as f:
             return f.read().strip()
     try:
         rules = [read("RULES.md")] + [read(f"rules/{part}.md") for part in RULES_PARTS if part in parts]
-        texts = (rules if opening in ("read", "system") else []) + [read(f"profiles/{agent}.md")]
+        texts = (rules if opening in ("read", "system") else []) + ([read(f"profiles/{agent}.md")] if profile else [])
     except OSError:
         return None
     texts += knowledge_texts(agent) if knowledge else []
@@ -2708,7 +2708,7 @@ def session_command(agent, conf, prompt, task=None, needs="none", attempt=1, gen
         raise Refused("only the standing Claude or Codex session continues a conversation")
     if task and (shell_off(conf) or isinstance(closed, dict)):     # this checkout's box, or the hub's start says so
         return closed_task_command(agent, conf, prompt, task, needs, attempt, generation, session, token, env, opening,
-                                   rules, closed, minted)
+                                   rules, closed, minted, browser=browser if locked_start(closed) else None)
     values, minted = dict(env or {}), dict(minted or {})
     if token and (runtime_fact(conf.get("runtime"), "token_in_env", True) or needs == "screen"):
         values["FLEET_SESSION_TOKEN"] = token
@@ -2931,7 +2931,7 @@ def closed_start(conf, closed):
 
 
 def closed_task_command(agent, conf, prompt, task, needs, attempt, generation, session, token, env, opening, rules,
-                        closed=None, minted=None):
+                        closed=None, minted=None, browser=None):
     """The start of a task session of an agent whose Shell box is off (support plan F1, H1), as a closed conversation
     starts: the Claude Code version of closed sessions, which passed the lockdown test, with its updater off; no
     setting source of this machine; --tools with only the built-in tools that the hub names and the boxes allow (the
@@ -2946,7 +2946,14 @@ def closed_task_command(agent, conf, prompt, task, needs, attempt, generation, s
     only (CLOSED_PAGE_TOOL), at a version that passed the host list's live test, and at no other. Codex and
     the screen runner are refused: Fleet's own lockdown test shows that Codex cannot be held to a list of tools. task
     "conversation" is a conversation with the agent's own tools (conversation_work_command): its route is the
-    conversation's, and attempt is its id."""
+    conversation's, and attempt is its id. A locked start (locked_start, b5-privacy.md R7: a person's window or task
+    while people.apart is on, on an agent whose Shell box is on) loads only the remote servers of the hub's list
+    (lifecycle.mcp_remote), only the built-in tools that the hub names and never a page fetch, and it refuses a host
+    list, a browser task and a screen task. Its one browser is a browser step's (R7b, a task of needs none whose start
+    says browser_step): `browser` is the step's own server (Helper.step_browser_start, in browser_tool's shape, passed
+    on unchanged), whose tools must be exactly STEP_BROWSER_TOOLS; the session loads it as BROWSER_SERVER, may call
+    those tools only, and has no --chrome and no other browser. Without it the session has no browser at all: no step
+    falls back to the agent's own Chrome."""
     tested = lifecycle.runtime_fact(conf.get("runtime"), "closed_versions") or ()
     if not tested:
         raise Refused(f"an agent whose Shell box is off runs only on a runtime whose sessions passed the lockdown "
@@ -2958,6 +2965,12 @@ def closed_task_command(agent, conf, prompt, task, needs, attempt, generation, s
     if not (token and session and generation):
         raise Refused("a closed task session needs its credential, its session id and its generation")
     closed = closed if isinstance(closed, dict) else {}
+    locked = locked_start(closed)
+    if locked and (closed.get("web_hosts") is not None or needs != "none"):
+        # b5-privacy.md, R7: a person's locked session fetches no page and has no browser task or screen: its one
+        # browser is a browser step's own (R7b), which comes as `browser`, never the agent's
+        raise Refused("a locked session of a person's work has no page fetch, no browser task and no screen")
+    step = step_browser_tools(browser) if locked and browser is not None else None
     runtime, version = closed_start(conf, closed)
     hosts = closed.get("web_hosts")
     if hosts is not None:           # the host list: a start that this helper cannot hold to its hosts starts nothing
@@ -2974,6 +2987,8 @@ def closed_task_command(agent, conf, prompt, task, needs, attempt, generation, s
     allowed = [name for box, names in CLOSED_BUILT_INS.items() if box in (conf.get("can") or []) for name in names]
     named = closed.get("built_ins")
     built_ins = [name for name in allowed if not isinstance(named, list) or name in named]
+    if locked:      # R7: a list that the hub names, and never a page fetch, with or without a host list
+        built_ins = [name for name in built_ins if isinstance(named, list) and name != CLOSED_PAGE_TOOL]
     paged = bool(hosts) and "web" in (conf.get("can") or []) and isinstance(named, list) and CLOSED_PAGE_TOOL in named
     if paged:
         built_ins.append(CLOSED_PAGE_TOOL)
@@ -2986,13 +3001,22 @@ def closed_task_command(agent, conf, prompt, task, needs, attempt, generation, s
     tools = loadable([t for t in values.get("FLEET_TOOLS", "").split()
                       if t in catalog and conf.get("runtime") in catalog[t]["runtimes"] and
                       (t in servers if isinstance(servers, list) else not catalog[t].get("mint")) and
-                      (t in minted or not catalog[t].get("mint"))], catalog, conf.get("runtime"), values)
+                      (t in minted or not catalog[t].get("mint")) and
+                      # R7: a locked session loads the hub's list of remote servers, never a program of this machine
+                      (not locked or (isinstance(servers, list) and lifecycle.mcp_remote(catalog[t])))],
+                     catalog, conf.get("runtime"), values)
     servers = {t: claude_server(t, catalog, values) for t in tools}
     url = f"{HUB}/mcp/{agent}/{generation}/{task}/{attempt}"
     allow = ["mcp__fleet__*"] + [f"mcp__{t}__*" for t in tools] + \
         [name for name in built_ins if name != CLOSED_PAGE_TOOL] + (host_rules(hosts) if paged else [])
     deny = list(DENY)
-    if needs == "browser":
+    if step is not None:
+        # R7b, Door's condition 3: the step's server, an exact allow list of its tools, and each other tool of the
+        # package denied, so that a later version adds none to the session
+        servers[BROWSER_SERVER] = claude_server(BROWSER_SERVER, {BROWSER_SERVER: browser})
+        allow += [f"mcp__{BROWSER_SERVER}__{name}" for name in step]
+        deny += [f"mcp__{BROWSER_SERVER}__{name}" for name in sorted(set(BROWSER_MCP_TOOLS) - set(step))]
+    elif needs == "browser":
         allow.append(CHROME_TOOLS)
         deny += CLOSED_CHROME_DENY
     hook = f"{shlex.quote(sys.executable)} {shlex.quote(os.path.join(KIT, 'fleet.py'))} hook"
@@ -3005,19 +3029,26 @@ def closed_task_command(agent, conf, prompt, task, needs, attempt, generation, s
                                                clean_hook()],      # and hidden characters out (hook_clean.py)
                                "PostToolUseFailure": [clean_hook()]}},
                     **{k: v for k, v in kept_user_settings().items() if k != "env"})   # the pinned version's updater
+    # A browser step's own check of each call (http and https only for new_page and navigate_page, no file path) is
+    # not a hook here: the Linux browser area's filter of the step's server holds it, inside the step's scope
+    # (Helper.step_browser_start; branch linux-browser-b5-step, 61568b772). This start adds no second check.
     if paged:
         # its hook, and no lookup of each host at the vendor before a read: the owner chose these hosts, and the lookup
         # would give each name to one more site
         settings["hooks"]["PreToolUse"] = [hosts_hook(hosts)]
         settings["skipWebFetchPreflight"] = True
     # its rules, its profile and its knowledge files in its start, because it reads no file; no skill list, whose
-    # SKILL.md it could not open either. A start without that text would tell it to read files: none is made.
-    text = stable_text(agent, opening, rules, skills=False, knowledge=True) \
+    # SKILL.md it could not open either. A start without that text would tell it to read files: none is made. A
+    # browser step (R7b) gets the rules alone: it reads strangers' pages, so nothing of the agent's own work is in it
+    bare = step_start(closed)
+    text = stable_text(agent, opening, rules, skills=False, knowledge=not bare, profile=not bare) \
         if stable_start(conf, needs, opening, rules) else None
     if text is None:
         raise Refused("a session whose Shell box is off starts only with its rules, its profile and its knowledge "
                       "files in its start, and this start has not got them")
-    first = ["--append-system-prompt-file", session_file(agent, task, "md", text + github_text(values, tools))]
+    # a step's system text names no server, repository or token of the agent's (R7b)
+    first = ["--append-system-prompt-file", session_file(agent, task, "md",
+                                                         text + ("" if bare else github_text(values, tools)))]
     words = ["env", f"FLEET_ATTEMPT={attempt}", f"FLEET_GENERATION={generation}", f"FLEET_HUB={HUB}",
              f"FLEET_AGENT={agent}", f"FLEET_TASK={task}", NO_TIMERS, NO_TEAMS, NO_FILE_MENTIONS, MOTION,
              NO_REMOTE_TOOLS, OWN_TASK_LIST, CLOSED_NO_UPDATES] + \
@@ -3030,7 +3061,7 @@ def closed_task_command(agent, conf, prompt, task, needs, attempt, generation, s
             session_file(agent, task, "json", json.dumps({"mcpServers": dict({"fleet": {
                 "type": "http", "url": url, "headers": {"Authorization": f"Bearer {token}"}}}, **servers)})),
             "--settings", session_file(agent, task, "json", json.dumps(settings))] + \
-        (["--chrome"] if needs == "browser" else []) + first + shlex.split(model_flags(conf))
+        (["--chrome"] if needs == "browser" and step is None else []) + first + shlex.split(model_flags(conf))
     return shlex.join(words + args)
 
 
@@ -3546,6 +3577,35 @@ CONVERSATION_TOOLS = ("read_messages", "reply", "ask_owner", "request_work", "as
 NARROWED_TOOLS = ("read_messages", "reply", "search_history", "read_history", "call_api", "resolve_outcome",
                   "read_attachment",
                   "repo_files", "repo_read", "repo_search", "repo_change", "repo_pull_request", "repo_checks")
+# b5-privacy.md, R7: the mode of a person's conversation window while people.apart is on (hub.LOCKED_MODE). It
+# starts as a Shell-off task session starts (closed_task_command), from the hub's start with "locked" (locked_start).
+LOCKED_MODE = "locked"
+
+
+def step_browser_tools(browser):
+    """The sorted tools of a browser step's server (R7b), which must be exactly STEP_BROWSER_TOOLS (Door's condition
+    3: an exact allow list; upload_file, the screenshot, screencast, lighthouse and performance tools stay out), or
+    Refused: a server of another list, of no list, or a helper that has no list of a step's tools."""
+    wanted = globals().get("STEP_BROWSER_TOOLS")      # the Linux browser area's list, with step_browser_start
+    tools = browser.get("tools") if isinstance(browser, dict) else None
+    if not wanted or not isinstance(tools, list) or sorted(tools) != sorted(wanted):
+        raise Refused("a browser step's server must offer exactly the step's own list of browser tools")
+    return sorted(tools)
+
+
+def step_start(closed):
+    """True for the locked start of a browser step (R7b): the hub's word `step` in it, at each attempt of the step,
+    with or without its Chrome (hub.closed_extra). This helper reports hub.BROWSER_STEP, so it must keep this rule:
+    the hub opens a step only on a helper that reports that feature."""
+    return locked_start(closed) and closed.get("step") is True
+
+
+def locked_start(closed):
+    """True for a hub's closed start of the locked form (hub.locked_extra): its session runs a person's work, with the
+    agent's remote MCP servers only (lifecycle.mcp_remote), no page fetch, no browser and no screen."""
+    return isinstance(closed, dict) and closed.get("locked") is True
+
+
 def narrowed_mode(mode):
     """True for a narrowed conversation's mode: "narrowed", or "narrowed:<the list's time>", which changes with each
     new list, so that a window of the old list ends (the person access plan, section 7)."""
@@ -7829,6 +7889,10 @@ class Helper:
                 if data.get("closed") is False:
                     # AUTONOMY.md P2: a role with tools on runs with this agent's own tools, as a task session does,
                     # with a session id by which its records reach the hub
+                    if (data.get("mode") == LOCKED_MODE) != locked_start(data.get("shell_off")):
+                        # b5-privacy.md, R7: a locked window starts only from the hub's locked start, and never with
+                        # this agent's own tools
+                        raise Refused(f"the hub's start of {window} names mode {data.get('mode')} with another start")
                     session = str(uuid.uuid4())
                     try:
                         self.start(window, lambda: conversation_work_command(
@@ -7863,7 +7927,8 @@ class Helper:
                 if data.get("mode"):        # how it started, which Helper.retire_conversations holds to the hub's
                     tmux("set-option", "-w", "-t", f"={self.session}:={window}", "@fleet_conversation", data["mode"])
                 self.conversation_seen[window] = time.monotonic()
-                tools = " with the agent's own tools" if data.get("closed") is False else ""
+                tools = " locked, for a person's work" if data.get("mode") == LOCKED_MODE else \
+                    " with the agent's own tools" if data.get("closed") is False else ""
                 self.say(f"{window}: conversation session started{tools}; the agent's read and reply are still pending")
             else:
                 self.want(window, ev["id"])     # it stays pending until the session reads it (plan C5)
@@ -8982,7 +9047,7 @@ class Helper:
             return True
         # AUTONOMY.md P2: a conversation's session with the agent's tools runs in this checkout, with its hooks
         windows = [w for w in names if re.fullmatch(r"T-\d+", w) or
-                   (CONVERSATION_WINDOW.fullmatch(w) and self.conversation_kind(w) in ("tools", None))]
+                   (CONVERSATION_WINDOW.fullmatch(w) and self.conversation_kind(w) in ("tools", LOCKED_MODE, None))]
         if not windows:
             return False
         if self.hub_turns is None:
@@ -9570,6 +9635,7 @@ class Helper:
         for window in open_windows:
             modes = getattr(self, "conversation_modes", None)
             narrowed = isinstance(modes, dict) and narrowed_mode(modes.get(window[2:]))
+            locked = isinstance(modes, dict) and modes.get(window[2:]) == LOCKED_MODE
             try:
                 switched = self.conversation_switched(window)
             except Silent:
@@ -9578,6 +9644,10 @@ class Helper:
                 # the person access plan, section 7: the person's access was narrowed, so a window of another mode
                 # ends at once, in the middle of a turn too: its shell and its tokens must not outlive the list
                 why = "its person's access was narrowed"
+            elif locked and switched:
+                # b5-privacy.md, R7: people are apart now, so a window with this agent's own tools ends at once, in
+                # the middle of a turn too: its shell must not read another person's work
+                why = "its person's work runs locked now"
             elif switched and not self.working(f"={self.session}:={window}"):
                 why = "its conversation runs another way now"
             elif self.conversations is not None:

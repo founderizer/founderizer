@@ -246,6 +246,91 @@ class RestartTask(Dying, Capacity):
             self.assertFalse(error, text)
         self.assertNotIn(gate, self.call("seo", "sign_in", {"login": LOGIN_A}, self.task)[0])
 
+    def check_reason_out(self, name, marked):
+        real = getattr(hub, name)
+        with patch.object(hub, name, lambda tid, *a, **k: marked if tid == self.task else real(tid, *a, **k)):
+            self.assertFalse(self.restart()[1])
+            self.stop_arrives()
+        titles = [o["title"] for o in hub.q("SELECT title FROM outcomes WHERE task=? AND tool_call_id LIKE "
+                                            "'restart-%'", (self.task,))]
+        self.assertEqual(len(titles), 1)
+        self.assertNotIn(WHY, titles[0])
+
+    def test_a_steps_restart_keeps_the_requesters_reason_out_of_its_next_start(self):
+        """The outcome that a restart leaves names its reason for the agent's own task (the test above), and not for
+        a browser step (R7b): its title reaches the next attempt's start (unknown_start_text), and the reason is the
+        words of another session. The bug: the requester's words reach a session that a stranger's page drives."""
+        self.check_reason_out("browser_step", True)
+
+    def test_a_steps_next_start_reads_its_settled_outcomes_without_their_notes(self):
+        """A step restarted after its line settled an outcome with its evidence reads that outcome's title and state in
+        its next start (resume_plan's check), and not the note, which is another session's words (R7b). The bug: the
+        requester's evidence, which can name another person, reaches a session that a stranger's page drives."""
+        real = hub.browser_step
+        with patch.object(hub, "browser_step", lambda tid, *a, **k: tid == self.task or real(tid, *a, **k)):
+            self.assertFalse(self.restart()[1])
+            self.stop_arrives()
+            hub.q("UPDATE outcomes SET state='done', resolved=?, by='pma', note='Zelda paid already.' WHERE task=?",
+                  (hub.now(), self.task))
+            self.assertFalse(self.restart(expected_attempt=2)[1])
+            self.stop_arrives()
+        start = hub.q1("SELECT text FROM events WHERE agent='seo' AND kind='task' ORDER BY id DESC LIMIT 1")["text"]
+        self.assertIn("done (it took effect)", start)
+        self.assertNotIn("Zelda", start)
+
+    def check_after_restart(self, step):
+        """A restart of seo's task as a step (or not), then the hub's sweep: (who checks each unknown outcome, the
+        deliver_result refusal of the new session, the requester's line of the restart)."""
+        real = hub.browser_step
+        # a browser call of attempt 1 with no answer, whose title ends with the person's words: the stop records it
+        hub.ins("INSERT INTO thread_events(task,attempt,session,seq,ts,type,data,created) VALUES(?,1,'s1',1,?,"
+                "'tool_call',?,?)", (self.task, hub.now(), json.dumps({
+                    "tool_call_id": "toolu_fill", "kind": "edit", "status": "in_progress", "server": "fleet_browser",
+                    "title": "fleet_browser: fill: the card of Zelda Example"}), hub.now()))
+        with patch.object(hub, "browser_step", lambda tid, *a, **k: (step and tid == self.task) or real(tid, *a, **k)):
+            self.assertFalse(self.restart()[1])
+            self.stop_arrives()
+            hub.kv_set("turn_ended:pma", hub.now() - 10)       # the requester can have a turn
+            hub.outcome_check_sweep(hub.now())
+            refused = self.call("seo", "deliver_result", {"what_was_done": "x", "where_output_is": "y",
+                                                         "how_checked": "z"}, self.task)
+        checkers = {o["checker"] for o in hub.q("SELECT checker FROM outcomes WHERE task=? AND state='unknown'",
+                                                (self.task,))}
+        line = [text for text in self.told("pma") if "runs again in a new session" in text][-1]
+        self.pma_words = "\n".join(self.told("pma"))
+        return checkers, refused, line
+
+    def test_a_restarted_steps_outcomes_go_to_its_line_and_its_gate_names_no_tool_it_lacks(self):
+        """A step has no resolve_outcome (R7b): after its restart, the check of its unknown outcomes goes to its
+        requester, the requester reads that its line checks, and the step's gate does not send it to resolve_outcome;
+        the line reads the step's actions by server and tool only. The bugs: the check stays with the step, which
+        cannot record it, so the step never delivers a completed result (the Opus reader's round 7 of piece 4); the
+        line reads the person's words in the titles of the step's browser calls (round 8)."""
+        checkers, refused, line = self.check_after_restart(True)
+        self.assertEqual(checkers, {"pma"})
+        self.assertTrue(refused[1], refused[0])
+        self.assertNotIn("resolve_outcome", refused[0])
+        self.assertIn("its line checks", line)
+        # the line reads the step's actions by server and tool only, never the person's words in their titles, and
+        # gets no look task to give (it would have none of the step's browser)
+        self.assertIn("fleet_browser: fill", self.pma_words)
+        self.assertNotIn("Zelda", self.pma_words)
+        self.assertIn("it is a browser step, whose session records no finding", self.pma_words)
+        self.assertNotIn("create_task(follows=", self.pma_words)
+
+    def test_a_restarted_tasks_own_session_checks_its_outcomes(self):
+        """The control of the test above: a task that is no step keeps the check with its own session, whose gate
+        names resolve_outcome."""
+        checkers, refused, line = self.check_after_restart(False)
+        self.assertEqual(checkers, {""})
+        self.assertIn("resolve_outcome", refused[0])
+        self.assertIn("seo first checks", line)
+        self.assertIn("Zelda", line)           # a task's own line reads its titles whole
+
+    def test_a_persons_restart_keeps_the_requesters_reason_out_of_its_next_start(self):
+        """The same for a session whose label is a person's while people.apart is on (b5-privacy.md, R3)."""
+        self.check_reason_out("apart_task_person", 7)
+
     def test_a_stop_that_is_not_confirmed_or_not_reported_starts_nothing(self):
         self.assertFalse(self.restart()[1])
         self.stop_arrives(confirmed=False)

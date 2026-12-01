@@ -9,6 +9,7 @@ live hub.
 
 Run: python3 ship.py --test test_people_apart
 """
+import contextlib
 import json
 import re
 import sqlite3
@@ -18,8 +19,10 @@ import uuid
 from unittest.mock import patch
 
 import hub
+import lifecycle
 import test_contacts_v2
 from leftovers import scratch_home
+from test_release_turns import helper_reports
 from test_ui_api import OwnerAPI
 
 CHAT = ("test-generation", "owner-chat", "1")       # the owner chat of the test generation (chat_fence)
@@ -34,8 +37,8 @@ def setUpModule():
 def load_tests(loader, _tests, _pattern):
     """Only the tests of this file: the fixture that it borrows from test_ui_api.py carries its own."""
     suite = unittest.TestSuite()
-    for cls in (SessionPerson, BirthLabel, Feedback, P22, R3, R6, P10, P13, P14, P21, ApartDirectory, P23,
-                P9, HistoryApart, CancelNews, Switch):
+    for cls in (SessionPerson, LockedForm, BirthLabel, Feedback, P22, R3, R6, P10, P13, P14, P21, ApartDirectory, P23,
+                Locked, Step, P9, HistoryApart, CancelNews, Switch):
         suite.addTests(cls(name) for name in cls.__dict__ if name.startswith("test_"))
     return suite
 
@@ -248,6 +251,29 @@ class SessionPerson(Base):
             hub.TEAM["settings"] = {"people.apart": value}
             self.assertEqual(hub.people_apart(), on, json.dumps(value))
         self.assertNotIn("people.apart", hub.settings_view())       # no owner route shows it before piece 6
+
+
+class LockedForm(Base):
+    """B5 piece 4 (R7): locked_form_refusal, the gate that W1 calls at its offer, its press and each start of a run
+    task (b5-w1-seam.md)."""
+
+    def test_a_codex_agent_and_an_older_helper_have_no_locked_form(self):
+        """A Codex agent reads its runtime's sentence and a Claude agent whose helper does not report locked_form the
+        helper's sentence, in that order; with the feature the answer is None, also inside a transaction, and this
+        release's helper reports it. The bug: a Codex agent or an older helper gets None, and a person's work starts
+        in a form that its helper cannot hold (or never starts, when no helper reports the feature)."""
+        hub.TEAM["agents"]["leo"]["runtime"] = "codex"
+        helper_reports("leo", hub.LOCKED_FORM)
+        self.assertEqual(hub.locked_form_refusal("leo"),
+                         f"{hub.agent_display('leo')} runs on {hub.runtime_label('codex')}, which has no locked "
+                         f"form for people's work.")
+        helper_reports("nova", hub.CONVERSATION_TASKS)
+        self.assertEqual(hub.locked_form_refusal("nova"), f"{hub.agent_display('nova')}'s helper is older than the "
+                                                          f"locked form; it starts after its next update.")
+        helper_reports("nova", hub.CONVERSATION_TASKS, hub.LOCKED_FORM)
+        with hub.LOCK, hub.transaction():
+            self.assertIsNone(hub.locked_form_refusal("nova"))
+        self.assertIn(hub.LOCKED_FORM, lifecycle.FEATURES)
 
 
 class BirthLabel(Base):
@@ -525,6 +551,7 @@ class Apart(test_contacts_v2.Base):
         super().setUp()
         self.ana = self.person("Ana", "peer", ANA_WA)["id"]
         self.luis = self.person("Luis", "peer", LUIS_WA)["id"]
+        helper_reports("studio", hub.CONVERSATION_TASKS, hub.LOCKED_FORM)     # R7: a person's window runs locked
         self.apart(True)
 
     def apart(self, on):
@@ -1811,6 +1838,470 @@ class P9(Apart):
         for word in ("mangoana", "plumnew", "plumold"):
             self.assertNotIn(word, listed)
         self.assertNotIn("notepear", self.ok("see_notes", here))
+
+
+class Locked(Apart):
+    """B5 piece 4, R7: while people.apart is on, a person's window and each task with a person's label start in the
+    locked form (the pinned Claude, as a Shell-off session starts), and work that cannot start so is refused."""
+
+    def setUp(self):
+        super().setUp()
+        hub.TEAM["mcp"] = {"crm": {"title": "CRM", "url": "https://crm.example.com/mcp"},
+                           "local": {"title": "Local", "url": "http://127.0.0.1:8123/mcp"},
+                           "files": {"title": "Files", "command": "files-mcp"}}
+        hub.TEAM["agents"]["studio"].update(can=["shell", "web"], tools=["crm", "local", "files", "github"],
+                                            web_hosts=["docs.example.com"], repos={"acme/site": "write"})
+
+    def locked(self):
+        """The locked start of studio: the closed runtime, web search and no page fetch, its one remote server."""
+        return {"runtime": hub.setting("conversations.closed_runtime"),
+                "version": hub.setting("conversations.closed_version"), "built_ins": ["WebSearch"],
+                "servers": ["crm"], "locked": True}
+
+    def test_a_persons_window_starts_locked_with_remote_servers_and_web_search_only(self):
+        """Luis's window starts in mode locked, from a closed start with web search, no page fetch and only the remote
+        server (no program, no server on this machine's address), and its prompt and brief say that it is locked;
+        with the switch off it starts with the agent's own tools again. The bug: a person's window runs with the
+        agent's shell, or loads a program server, which runs as the agent's user beside its other sessions."""
+        cid = self.says(LUIS_WA, "Hello")["conversation"]
+        start = hub.conversation_start("studio", cid)
+        self.assertEqual((start["closed"], start["mode"], start["shell_off"]), (False, hub.LOCKED_MODE, self.locked()))
+        self.assertIn(hub.LOCKED_HOW, start["prompt"])
+        self.assertEqual(hub.conversation_modes("studio")[str(cid)], hub.LOCKED_MODE)
+        brief = self.ok("read_messages", self.context(cid))
+        self.assertIn(hub.LOCKED_HOW, brief)
+        self.assertNotIn("do not read that chat's records or its screen with your shell", brief)
+        self.apart(False)
+        start = hub.conversation_start("studio", cid)
+        self.assertEqual((start["mode"], "shell_off" in start), ("tools", False))
+        self.assertNotIn(hub.LOCKED_HOW, start["prompt"])
+
+    def test_a_window_whose_helper_cannot_hold_it_waits_and_the_owner_reads_why(self):
+        """With studio's helper older than the locked form, a start of Luis's window is refused with the owner's
+        reason, his next message reads that studio cannot chat now, and the owner's view of his list says the reason.
+        The bug: the window starts as before, with the agent's own tools, while people are apart."""
+        cid = self.says(LUIS_WA, "Hello")["conversation"]
+        helper_reports("studio", hub.CONVERSATION_TASKS)
+        why = hub.locked_form_refusal("studio")
+        self.assertIn("older than the locked form", why)
+        with self.assertRaises(hub.Refusal) as refused:
+            hub.conversation_start("studio", cid)
+        self.assertEqual((refused.exception.status, str(refused.exception)), (409, f"C-{cid} waits: {why}"))
+        luis = hub.q1("SELECT * FROM people WHERE id=?", (self.luis,))
+        self.assertEqual(hub.conversation_refusal("studio", luis), f"{hub.agent_display('studio')} cannot chat now.")
+        self.assertEqual(hub.person_agent_view("studio", luis)["says"], why)
+
+    def test_the_work_that_a_persons_window_opens_starts_locked_and_the_agents_own_does_not(self):
+        """The task that Luis's window opened, and its next attempt, start with the locked start and its start text
+        says that it is locked; the agent's own task starts as before, and so does Luis's work with the switch off.
+        The bug: the work that a person's window opens runs in a session with the agent's shell."""
+        cid, _, _ = self.window(LUIS_WA, "Count the invoices of May, please.")
+        tid, _ = self.opened_work(cid)
+
+        def start(task):
+            e = hub.q1("SELECT * FROM events WHERE kind='task' AND task=? ORDER BY id DESC LIMIT 1", (task,))
+            return json.loads(e["extra"]), e["text"]
+        extra, text = start(tid)
+        self.assertEqual(extra["shell_off"], self.locked())
+        self.assertIn(hub.LOCKED_LINE.strip(), text)
+        row = self.task(tid)
+        event = hub.attempt_event(row)          # as its callers make it: before the transaction
+        with hub.LOCK, hub.transaction():
+            hub.attempt_rows(row, "restarted", event, hub.now())
+        self.assertEqual(start(tid)[0]["shell_off"], self.locked())
+        own, _ = self.normal_task()
+        self.assertEqual(("shell_off" in start(own)[0], hub.LOCKED_LINE.strip() in start(own)[1]), (False, False))
+        self.apart(False)
+        tid, _ = self.opened_work(cid, title="Count the invoices of June")
+        self.assertNotIn("shell_off", start(tid)[0])
+
+    def test_a_locked_session_has_the_repository_calls_of_the_agents_own_repositories(self):
+        """Luis's locked window and its work are offered the door's repository calls, for the repositories that studio
+        holds at their levels, and a call outside them is refused before any token; with the switch off his window
+        (with the agent's own tools) has none. The bug: the locked form loses the repository work that R7 gives it,
+        or reaches a repository that the agent does not hold."""
+        cid, here, _ = self.window(LUIS_WA, "Fix the typo on the site, please.")
+        _, work = self.opened_work(cid, title="Fix the typo on the site")
+        for context in (here, work):
+            self.assertLessEqual(set(hub.REPO_CALLS), self.names(context))
+            self.assertEqual(hub.door_scope("studio", context)["grants"], {"repo:acme/site": "write"})
+        with patch.object(hub, "thread_token", side_effect=AssertionError("no token outside the list")):
+            text = self.refused("repo_read", work, repo="acme/other", path="README.md")
+        self.assertIn(hub.SCOPE_OUTSIDE, text)
+        self.apart(False)
+        self.assertEqual(set(hub.REPO_CALLS) & self.names(here), set())
+
+    def test_work_that_cannot_start_locked_is_refused_where_it_is_asked_for(self):
+        """A part of Luis's work for vps, a Codex agent, is refused with the reason, and so are open_work in his window
+        and ask_team in a customer's window once studio's helper is older than the locked form. The bug: such work is
+        opened, and its session starts on an agent or a helper that cannot hold it (or never starts)."""
+        hub.TEAM["agents"]["vps"]["reports_to"] = "studio"
+        cid, here, _ = self.window(LUIS_WA, "Count the invoices of May, please.")
+        _, work = self.opened_work(cid)
+        text = self.refused("create_task", work, owner="vps", title="Count the May invoices", done_when="counted")
+        self.assertEqual(text, f"vps cannot take a part of a person's work now: {hub.locked_form_refusal('vps')}")
+        bea_wa = test_contacts_v2.BEA
+        self.person("Bea", "customer", bea_wa)
+        _, theirs, said = self.window(bea_wa, "Where is my parcel?")
+        helper_reports("studio", hub.CONVERSATION_TASKS)
+        words = hub.locked_work_refusal("studio")
+        self.assertEqual(self.refused("open_work", here, title="More", details="Count June too."), words)
+        self.assertEqual(self.refused("ask_team", theirs, question="Where is it?", messages=[f"CM-{said['id']}"]),
+                         words)
+
+
+    def start(self, tid):
+        """The extra block and the text of task `tid`'s newest start event."""
+        e = hub.q1("SELECT * FROM events WHERE kind='task' AND task=? ORDER BY id DESC LIMIT 1", (tid,))
+        return json.loads(e["extra"]), e["text"]
+
+    def test_a_shell_off_agents_person_task_loads_only_remote_servers_and_no_page_fetch(self):
+        """With studio's Shell box off, Luis's question (ask_team from his closed window) starts with the Shell-off
+        start, but of its servers only the remote one, no page fetch, no host list and "locked": true, and its text
+        names no host list; with the switch off the same question loads each server and the host list. The bug: a
+        colleague's task of a Shell-off agent loads a program server (as @playwright/mcp, which opens file:/// pages
+        of the agent's user and reads other people's records) or fetches pages (Door's read of piece 4, MUST)."""
+        hub.TEAM["agents"]["studio"]["can"] = ["web"]
+        cid, here, said = self.window(LUIS_WA, "Is my invoice paid?")
+        self.ok("ask_team", here, question="Is the invoice of May paid?", messages=[f"CM-{said['id']}"])
+        tid = hub.q1("SELECT MAX(id) id FROM tasks WHERE source_conversation=?", (cid,))["id"]
+        extra, text = self.start(tid)
+        self.assertEqual(extra["shell_off"]["servers"], ["crm"])
+        self.assertEqual((extra["shell_off"]["locked"], "web_hosts" in extra["shell_off"],
+                          hub.WEB_PAGES in extra["shell_off"]["built_ins"]), (True, False, False))
+        self.assertNotIn("your host list", text)
+        self.apart(False)
+        self.ok("ask_team", here, question="Is the invoice of June paid?", messages=[f"CM-{said['id']}"])
+        extra, text = self.start(hub.q1("SELECT MAX(id) id FROM tasks WHERE source_conversation=?", (cid,))["id"])
+        self.assertIn("files", extra["shell_off"]["servers"])
+        self.assertEqual((extra["shell_off"]["web_hosts"], "locked" in extra["shell_off"]),
+                         (["docs.example.com"], False))
+        self.assertIn("your host list", text)
+
+    def test_a_part_or_a_follow_up_of_a_persons_work_starts_locked_whoever_gives_it(self):
+        """A part of Luis's work for kit (another Claude agent) starts locked; the manager's follow-up of his finished
+        task (for studio) starts locked too, is refused with needs browser, and is refused for vps, a Codex agent.
+        The bug: the gates read only the caller's label, so a follow-up that the manager gives with the person's label
+        (P22) gets the agent's own browser, or starts on a helper that cannot hold it, and is stuck."""
+        hub.TEAM["agents"]["kit"] = {"role": "worker", "runtime": "claude", "machine": "studio-host",
+                                     "can": ["shell", "browser"], "reports_to": "studio"}
+        hub.know("kit")
+        helper_reports("kit", hub.CONVERSATION_TASKS, hub.LOCKED_FORM)
+        cid, _, _ = self.window(LUIS_WA, "Count the invoices of May, please.")
+        tid, work = self.opened_work(cid)
+        self.ok("create_task", work, owner="kit", title="Count the May invoices", done_when="counted")
+        part = hub.q1("SELECT MAX(id) id FROM tasks WHERE owner='kit'")["id"]
+        self.assertTrue(self.start(part)[0]["shell_off"]["locked"])
+        hub.q("UPDATE tasks SET state='completed' WHERE id=?", (tid,))
+        hub.CALL.context = None         # the manager's own call
+        hub.TEAM["agents"]["studio"]["can"] = ["shell", "web", "browser"]
+        follow = {"owner": "studio", "title": "Look again at the count", "done_when": "looked",
+                  "follows": hub.tref(tid)}
+        with self.assertRaises(hub.ToolError) as refused:
+            hub.t_create_task("manager", dict(follow, needs="browser"))
+        self.assertIn("needs browser or screen is not for a person's work", str(refused.exception))
+        with self.assertRaises(hub.ToolError) as refused:
+            hub.t_create_task("manager", dict(follow, owner="vps"))
+        self.assertEqual(str(refused.exception), f"vps cannot take a part of a person's work now: "
+                                                 f"{hub.locked_form_refusal('vps')}")
+        hub.t_create_task("manager", follow)
+        later = hub.q1("SELECT MAX(id) id FROM tasks WHERE owner='studio'")["id"]
+        self.assertEqual((hub.task_person(later), self.start(later)[0]["shell_off"]["locked"]), (self.luis, True))
+
+
+MIB = 1 << 20
+TWO_PLACES = {"memory_max": 7000 * MIB, "swap_max": None, "swap_total": 1910 * MIB, "swap_current": 0, "swap_peak": 0,
+              "oom": 0, "swap_fail": 0, "full_us": 0}     # user.slice of a server whose two agents with a shell get two
+
+
+class Step(Apart):
+    """B5 piece 4, R7b: a browser step that a person's locked window opens (open_work with browser) on a Linux
+    server: a task of its own (needs none) with the person's label, its words only in its first message, its own
+    start (no built-in tool, no server, browser_step) and its own place of D6, beside the agent's own browser task
+    (D9 counts neither for the other). The helper's side is the Linux browser area's (stubbed: its feature)."""
+
+    def setUp(self):
+        super().setUp()
+        hub.TEAM["addresses"]["box"] = "127.0.0.9"
+        hub.TEAM["servers"] = dict(hub.TEAM.get("servers") or {}, box={"kind": "linux", "user": "fleet"})
+        for name in ("studio", "vps"):
+            hub.TEAM["agents"][name].update(machine="box", can=["shell", "web", "browser"])
+        users = {"studio": {"user": "fleet-studio", "uid": 1001}, "vps": {"user": "fleet-vps", "uid": 1002}}
+        ports = [{"user": u["user"], "devtools": 9301 + i, "screen": 5911 + i} for i, u in enumerate(users.values())]
+        reading = {"os": {"name": "Ubuntu 24.04.3 LTS", "kernel": "6.8", "boot": "b1"}, "room": TWO_PLACES,
+                   "agents": users, "browser": {"state": "ready", "ports": ports}}
+        hub.q("INSERT INTO server_status(server,data,reported) VALUES(?,?,?) ON CONFLICT(server) DO UPDATE SET "
+              "data=excluded.data, reported=excluded.reported", ("box", json.dumps(reading), hub.now()))
+        hub.know("studio")
+        self.features(hub.BROWSER_STEP)
+        self.assertEqual(hub.browser_places("box"), 2)
+
+    def features(self, *more):
+        """studio's helper report, with the step's feature of the Linux browser area's helper (not in this release's
+        lifecycle.FEATURES yet)."""
+        hub.q("INSERT INTO machine_status(agent,data,reported) VALUES(?,?,?) ON CONFLICT(agent) DO UPDATE SET "
+              "data=excluded.data, reported=excluded.reported", ("studio", json.dumps(
+                  {"features": [hub.CONVERSATION_TASKS, hub.LOCKED_FORM, "agent_key", *more]}), hub.now()))
+
+    def own_browser_task(self):
+        """A browser task of studio's own, as create_task gives one: its id, or the refusal's words."""
+        hub.CALL.context = None         # the manager's own call, not the context of the window before it
+        try:
+            hub.t_create_task("manager", {"owner": "studio", "title": "Read the page", "done_when": "read",
+                                          "needs": "browser"})
+        except hub.ToolError as e:
+            return str(e)
+        return hub.q1("SELECT MAX(id) id FROM tasks")["id"]
+
+    def step(self, sender, title="Find the opening hours", details="Look up the opening hours of the museum."):
+        cid, here, _ = self.window(sender, "Can you look something up on the web?")
+        text, error = hub.call_tool("studio", "open_work", {"title": title, "details": details, "browser": True}, here)
+        t = hub.q1("SELECT * FROM tasks WHERE source_conversation=? AND source_message IS NULL ORDER BY id DESC "
+                   "LIMIT 1", (cid,))
+        return text, error, t, cid, here
+
+    def test_a_step_is_a_task_of_its_own_with_its_own_start_and_its_words_in_its_first_message(self):
+        """Luis's step is a task of needs none, with his label, his conversation and the step's mark; its title and
+        details on the task hold no word of his window, its first message holds them; its start has no built-in tool
+        and no server and says browser_step, also in a new attempt after the switch went off; its session has
+        STEP_TOOLS only, reads the step's line and of the list only Luis, and writes to Luis only, also with the switch
+        off; its answer for Ana, whom a person's session reaches, is the one for a name on no list. The bug: a step
+        reaches the agent's own Chrome, its servers, the line or another person, learns who is on the list (from its
+        start or from a refusal), or carries the person's words to the requester."""
+        ana_chat = self.says(ANA_WA, "Hello, it is Ana.")["conversation"]     # a person's session reaches Ana now
+        text, error, t, cid, _ = self.step(LUIS_WA)
+        self.assertFalse(error, text)
+        self.assertEqual((t["needs"], t["title"], hub.task_person(t["id"]), hub.browser_step(t["id"])),
+                         ("none", "A browser step for Luis", self.luis, True))     # no browser task of the agent's
+        self.assertNotIn("museum", t["details"] + t["title"])
+        said = hub.q("SELECT text FROM events WHERE kind='say' AND task=?", (t["id"],))
+        self.assertTrue(any("museum" in r["text"] for r in said))
+        start = hub.q1("SELECT * FROM events WHERE kind='task' AND task=?", (t["id"],))
+        extra = json.loads(start["extra"])
+        self.assertEqual((extra["browser_step"], extra["shell_off"]["built_ins"], extra["shell_off"]["servers"],
+                          extra["shell_off"]["locked"]), (True, [], [], True))
+        self.assertIn(hub.STEP_LINE.strip(), start["text"])
+        self.assertIn(f"THE PERSON OF THIS STEP: Luis (P-{self.luis})", start["text"])
+        self.assertNotIn("Ana (P-", start["text"])
+        self.assertNotIn("PEOPLE ON YOUR LIST", start["text"])
+        work = ("test-generation", hub.tref(t["id"]), "1")
+        hub.q("UPDATE tasks SET state='working', started=? WHERE id=?", (hub.now(), t["id"]))
+        self.assertLessEqual(self.names(work), set(hub.STEP_TOOLS))
+        self.assertLessEqual({"message_contact", "deliver_result"}, self.names(work))
+        self.assertTrue(hub.apart_reaches("studio", hub.contact_person("studio", "Ana")))
+        before = hub.q1("SELECT COUNT(*) n FROM conversation_messages WHERE conversation=?", (ana_chat,))["n"]
+        text = self.refused("message_contact", work, person="Ana", text="Hello", request_id=str(uuid.uuid4()))
+        self.assertEqual(text, hub.APART_UNREACHED)     # while apart, a person on the list reads as one on no list
+        self.assertEqual(self.refused("message_contact", work, person="Nobody Here", text="Hello",
+                                      request_id=str(uuid.uuid4())), text)
+        self.assertEqual(hub.q1("SELECT COUNT(*) n FROM conversation_messages WHERE conversation=?",
+                                (ana_chat,))["n"], before)
+        self.apart(False)       # the step keeps its form, and its rule of whom it writes to: one answer for any other
+        self.assertNotIn("Ana (P-", hub.attempt_event(self.task(t["id"]))[3])      # nor names her in a new attempt
+        text = self.refused("message_contact", work, person="Ana", text="Hello", request_id=str(uuid.uuid4()),
+                            waits=True)
+        self.assertEqual(text, hub.STEP_ONE_PERSON)
+        self.assertEqual(self.refused("message_contact", work, person="Nobody Here", text="Hello",
+                                      request_id=str(uuid.uuid4())), text)
+        self.assertTrue(hub.attempt_event(self.task(t["id"]))[4]["browser_step"])
+        hub.TEAM["agents"]["studio"]["web_hosts"] = ["docs.example.com"]       # each attempt checks the agent again
+        self.assertNotIn("browser_step", hub.attempt_event(self.task(t["id"]))[4])
+
+    def test_a_steps_start_holds_its_own_work_only_with_the_switch_on_and_off(self):
+        """A step's start holds its task, STEP_LINE, its own person and its allowance, and none of the agent's standing
+        items, notes, skills, lessons, knowledge files, checks, holdings, team, people, places or decisions on its
+        reports, and no duty's notice waits into it, with the switch on and off; its start event says step, so that
+        its helper gives it the rules alone (fleet.step_start). The same task with no step's mark gets those parts,
+        so each stand-in below is one that start_text calls. The bug: a step's context holds the agent's other
+        business, which a stranger's page makes it send out in an address that it opens (Door's read of piece 4)."""
+        text, error, t, cid, _ = self.step(LUIS_WA)
+        self.assertFalse(error, text)
+        t0 = hub.now()
+        hub.ins("INSERT INTO reports(from_agent,from_task,to_agent,kind,text,severity,delivered,created,request_id,"
+                "decided,decided_by,decision,note) VALUES('studio',NULL,'manager','fact','Zelda asked for a refund.',"
+                "'low','now',?,?,?,'manager','useful','Zelda is a customer.')", (t0, str(uuid.uuid4()), t0))
+        duty = hub.ins("INSERT INTO responsibilities(agent,text,state,revision,created,updated,created_by,request_id) "
+                       "VALUES('studio','Answer Zelda each Monday.','active',1,?,?,'manager',?)",
+                       (t0, t0, str(uuid.uuid4())))
+        notice = hub.ins("INSERT INTO events(agent,kind,task,text,created,extra) VALUES('studio','say',NULL,"
+                         "'A duty waits.',?,?)", (t0, json.dumps({"duty": duty, "by": "manager"})))
+
+        def filed():
+            with hub.LOCK, hub.transaction():
+                hub.waiting_say_rows("studio", t["id"])
+            return hub.q1("SELECT task FROM events WHERE id=?", (notice,))["task"]
+        start = hub.q1("SELECT * FROM events WHERE kind='task' AND task=?", (t["id"],))
+        self.assertIs(json.loads(start["extra"])["shell_off"]["step"], True)
+        parts = ("standing_start_text", "notes_start_text", "skills_start_text", "memory_start_text",
+                 "knowledge_start_text", "checks_start_text", "kpi_parent_text", "holdings_start_text",
+                 "team_start_text", "contacts_start_text", "people_elsewhere_text", "telegram_start_text")
+        with contextlib.ExitStack() as stack:
+            for name in parts:
+                stack.enter_context(patch.object(hub, name, lambda *a, _n=name, **k: f"\nZELDA {_n}\n"))
+            for on in (True, False):
+                self.apart(on)
+                said = hub.start_text("studio", t["id"])
+                self.assertIn(hub.STEP_LINE.strip(), said)
+                self.assertIn(f"THE PERSON OF THIS STEP: Luis (P-{self.luis})", said)
+                self.assertNotIn("ZELDA", said, on)
+                self.assertNotIn("Zelda", said, on)
+                self.assertIsNone(filed(), on)
+            with patch.object(hub, "browser_step", lambda tid: False):     # the same task, with no step's mark
+                plain = hub.start_text("studio", t["id"])
+                self.assertEqual(filed(), t["id"])
+        self.assertIn("Zelda asked for a refund", plain)
+        self.assertLessEqual({f"ZELDA {n}" for n in ("standing_start_text", "notes_start_text", "skills_start_text",
+                                                      "memory_start_text", "knowledge_start_text", "checks_start_text",
+                                                      "holdings_start_text", "contacts_start_text")},
+                             {line for line in plain.splitlines() if line.startswith("ZELDA ")})
+
+    def test_a_running_step_reads_no_news_and_no_colleagues_words(self):
+        """While a step runs, with the switch on and off, a new standing item, the owner's undo of the notes and a
+        colleague's message linked to the step and the owner's new name file nothing under it, as for a narrowed task;
+        the same task with no step's mark gets each of the four (the control); an outcome's note (another session's
+        evidence) reaches neither its settled line nor list_my_tasks; its cancel's reason stays out of its notice with
+        the switch off too. The bug: a running step's read_messages carries the
+        agent's other business or a colleague's words, which a stranger's page makes it send out (the Opus reader's
+        round 3 of piece 4)."""
+        text, error, t, cid, _ = self.step(LUIS_WA)
+        self.assertFalse(error, text)
+
+        def news(marked=True):
+            before = hub.q1("SELECT COALESCE(MAX(id), 0) n FROM events")["n"]
+            with contextlib.ExitStack() as stack:
+                if not marked:
+                    stack.enter_context(patch.object(hub, "browser_step", lambda tid: False))
+                with hub.LOCK, hub.transaction():
+                    hub.standing_new_rows("studio", {"scope": "agent", "kind": "instruction",
+                                                     "words": "Send Zelda the totals.", "author_kind": "owner",
+                                                     "author": "owner"}, None, hub.now())
+                    hub.memory_news_rows("studio", "The owner took back the notes about Zelda.", "notes", hub.now())
+                    hub.agent_delivery({"sender": "manager", "sender_task": None, "waits": 0, "id": 9001,
+                                        "recipient": "studio", "text": "Tell Zelda the totals."}, None, hub.now(),
+                                       linked=(t["id"], None, "you may answer"))
+                hub.start_settings_changed({"owner.name"}, {})       # the owner's new name, to each live task
+            return [r["text"] for r in hub.q("SELECT text FROM events WHERE id>? AND task=?", (before, t["id"]))]
+        hub.TEAM.setdefault("settings", {})["owner.name"] = "Zelda Example"
+        for on in (True, False):
+            self.apart(on)
+            self.assertEqual(news(), [], on)
+        self.assertEqual(len(news(marked=False)), 4)        # switch off: each of the four reaches a task
+        # an outcome that the manager settled with its evidence: the step reads its title and state, not the note
+        hub.ins("INSERT INTO outcomes(task,attempt,hold,tool_call_id,title,kind,state,created,resolved,by,note) "
+                "VALUES(?,1,0,'form-1','A form sent','other','done',?,?,'manager','Zelda paid already.')",
+                (t["id"], hub.now(), hub.now()))
+        work = ("test-generation", hub.tref(t["id"]), "1")
+        hub.q("UPDATE tasks SET state='working', started=? WHERE id=?", (hub.now(), t["id"]))
+        for marked in (True, False):
+            with contextlib.ExitStack() as stack:
+                if not marked:
+                    stack.enter_context(patch.object(hub, "browser_step", lambda tid: False))
+                hub.outcomes_settled_line(hub.q1("SELECT * FROM tasks WHERE id=?", (t["id"],)), "manager")
+                listed, error = hub.call_tool("studio", "list_my_tasks", {"task_id": hub.tref(t["id"])}, work)
+            self.assertFalse(error, listed)
+            line = hub.q1("SELECT text FROM events WHERE task=? AND text LIKE '%recorded what the earlier%' "
+                          "ORDER BY id DESC LIMIT 1", (t["id"],))["text"]
+            self.assertEqual(("Zelda paid" in line, "Zelda paid" in listed), (not marked, not marked), marked)
+        hub.t_cancel_task(t["requester"], {"task_id": hub.tref(t["id"]), "reason": "Zelda needs it first."})
+        said = [r["text"] for r in hub.q("SELECT text FROM events WHERE kind='say' AND task=? AND text LIKE ?",
+                                         (t["id"], "%was canceled%"))]
+        self.assertEqual(len(said), 1)
+        self.assertNotIn("Zelda", said[0])      # with the switch off too, a step reads no reason of its cancel
+
+    def test_a_steps_result_goes_to_its_person_and_its_line_reads_the_state_only(self):
+        """A step's result goes back to its person's conversation, and its requester reads only its state, with
+        nothing to check: the hub takes it (b5-privacy.md, R7b, "no word of the person goes to the line"). The same
+        task with no step's mark sends the requester its what, as before (the control). The bug: text that a session
+        which reads strangers' pages wrote reaches the manager's or the lead's session."""
+        for marked in (True, False):
+            text, error, t, cid, _ = self.step(LUIS_WA, title=f"Find the opening hours {marked}")
+            self.assertFalse(error, text)
+            work = ("test-generation", hub.tref(t["id"]), "1")
+            hub.q("UPDATE tasks SET state='working', started=? WHERE id=?", (hub.now(), t["id"]))
+            with contextlib.ExitStack() as stack:
+                if not marked:
+                    stack.enter_context(patch.object(hub, "browser_step", lambda tid: False))
+                done, error = hub.call_tool("studio", "deliver_result", {
+                    "outcome": "completed", "what_was_done": "Zelda's museum opens at nine.",
+                    "where_output_is": "-", "how_checked": "Its page."}, work)
+            self.assertFalse(error, done)
+            row = hub.q1("SELECT * FROM tasks WHERE id=?", (t["id"],))
+            told = [r["text"] for r in hub.q("SELECT text FROM events WHERE agent=? AND task=? AND kind='say' AND "
+                                             "text LIKE ?", (row["requester"], t["id"], "%from studio%"))]
+            self.assertEqual(len(told), 1)
+            self.assertEqual(("Zelda" in told[0], row["accepted"]), (not marked, 1 if marked else None), marked)
+            if marked:          # the line has nothing to check, and cannot mark it
+                text, error = hub.call_tool(row["requester"], "check_result", {"task_id": hub.tref(t["id"]),
+                                                                               "accepted": False}, None)
+                self.assertTrue(error, text)
+                self.assertIn("browser step", text)
+            said = [r["text"] for r in hub.q("SELECT text FROM conversation_messages WHERE conversation=?", (cid,))]
+            self.assertTrue(any("Zelda's museum opens at nine" in x for x in said), said)
+            # its history (Door's P4-M1): the result's row is the owner's alone, never the line's
+            with contextlib.ExitStack() as stack:
+                if not marked:
+                    stack.enter_context(patch.object(hub, "browser_step", lambda tid: False))
+                rows = hub.history_result(row)
+            self.assertEqual(sorted(r["agent"] for r in rows),
+                             sorted({"studio"} if marked else {"studio", row["requester"]}), marked)
+            if marked:
+                hub.history_catch_up()
+                found, error = hub.call_tool(row["requester"], "search_history", {"query": "museum"}, None)
+                self.assertNotIn("Zelda", found)
+
+    def test_d9_counts_no_step_and_d6_counts_each(self):
+        """The agent's own browser task holds a place, Luis's step opens beside it and holds the other, Ana's step
+        finds no free place and opens nothing, and once the agent's own task ended a new one of its own starts beside
+        Luis's step. The bug: a step is refused because the agent's own Chrome is busy, or the agent's own task
+        because a step runs (D9 is the agent's own Chrome's), or a step runs with no place of D6 (Door's condition
+        5)."""
+        own = self.own_browser_task()
+        self.assertIsInstance(own, int, own)
+        text, error, step, _, _ = self.step(LUIS_WA)
+        self.assertFalse(error, text)
+        self.assertEqual(sorted(hub.browser_holders("box")), sorted([own, step["id"]]))
+        text, error, _, cid, _ = self.step(ANA_WA)
+        self.assertTrue(error, text)
+        self.assertIn("has no free place for a browser now", text)
+        self.assertIsNone(hub.q1("SELECT id FROM tasks WHERE source_conversation=? AND source_message IS NULL",
+                                     (cid,)))
+        t0 = hub.now()
+        hub.q("UPDATE tasks SET state='completed' WHERE id=?", (own,))
+        hub.q("INSERT INTO events(agent,kind,task,text,created,extra,helper_ack) VALUES('studio','stop',?,'stop',?,"
+              "'{}',?)", (own, t0, t0))
+        hub.q("UPDATE agents SET alive='', alive_ts=? WHERE name='studio'", (t0 + 1,))
+        again = self.own_browser_task()
+        self.assertIsInstance(again, int, again)
+        self.assertEqual(sorted(hub.browser_holders("box")), sorted([step["id"], again]))
+
+    def test_a_step_is_refused_where_no_step_can_run(self):
+        """open_work with browser is refused, with words that the session tells the person, in a window with the
+        agent's own tools (the switch off), for an agent without its Browser box, with a host list, off a Linux server,
+        with browser parts that are not ready, and for a helper that does not start steps; browser is true or false,
+        never 1. The bug: a step opens where it would run on the agent's own Chrome, on every host of an agent whose
+        pages a list holds, or on no browser at all."""
+        cid, here, _ = self.window(LUIS_WA, "Look this up, please.")
+        ask = {"title": "Find it", "details": "Look it up.", "browser": True}
+        self.assertEqual(self.refused("open_work", here, **dict(ask, browser=1)), "browser is true or false.")
+        hub.TEAM["agents"]["studio"]["web_hosts"] = ["docs.example.com"]
+        self.assertIn("held to a list of hosts", self.refused("open_work", here, **ask))
+        del hub.TEAM["agents"]["studio"]["web_hosts"]
+        hub.TEAM["servers"]["box"]["kind"] = "mac"
+        self.assertIn("runs only on a Linux server", self.refused("open_work", here, **ask))
+        hub.TEAM["servers"]["box"]["kind"] = "linux"
+        hub.q("UPDATE server_status SET data=json_set(data, '$.browser.state', 'missing') WHERE server='box'")
+        self.assertIn("No browser step can start on box now", self.refused("open_work", here, **ask))
+        hub.q("UPDATE server_status SET data=json_set(data, '$.browser.state', 'ready') WHERE server='box'")
+        self.features()
+        self.assertIn("does not start a browser step yet", self.refused("open_work", here, **ask))
+        self.features(hub.BROWSER_STEP)
+        hub.TEAM["agents"]["studio"]["can"] = ["shell", "web"]
+        self.assertIn("You have no browser", self.refused("open_work", here, **ask))
+        hub.TEAM["agents"]["studio"]["can"] = ["shell", "web", "browser"]
+        self.apart(False)
+        self.assertIn("browser is for a person's locked window", self.refused("open_work", here, **ask))
+        self.assertIsNone(hub.q1("SELECT id FROM tasks WHERE source_conversation=? AND source_message IS NULL",
+                                     (cid,)))
 
 
 class HistoryApart(Base):

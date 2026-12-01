@@ -15,6 +15,7 @@ import fcntl
 import glob
 import hashlib
 import http.client
+import ipaddress
 import json
 import math
 import os
@@ -446,7 +447,11 @@ FEATURES = ["trigger_check", "agent_setup", "trigger_code", "screen_model", "age
             "runner_rules",
             # owner feature chat_stop: it interrupts the turn of its standing window for the owner's press of Stop in
             # the chat box, and keeps the session (the event chat_stop, fleet.Helper.chat_stop)
-            "chat_stop"]
+            "chat_stop",
+            # b5-privacy.md, R7: a start that says "locked" runs a person's session in the locked form: a conversation
+            # window of mode locked, and a task, start as a Shell-off session (fleet.closed_task_command), with the
+            # agent's remote MCP servers only (mcp_remote), no page fetch, no browser and no screen
+            "locked_form"]
 # ---------------------------------------------------------------- the host list
 #
 # The host list of an agent whose Shell box is off and whose Web box is on (team.json "web_hosts"): the hosts on which
@@ -1541,6 +1546,34 @@ def mcp_address(value):
     if parts.scheme not in ("https", "http") or not parts.hostname or parts.username or parts.password or parts.fragment:
         return None
     return value
+
+
+def mcp_remote(tool):
+    """True for a catalog entry that a locked session of a person's work may load (b5-privacy.md, R7): a url server
+    (mcp_address) over https on a host that is not this machine, its network or the tailnet by its name or its number.
+    So no localhost or .localhost name, no name of one label (a name of the local network or of MagicDNS), no .ts.net
+    or .beta.tailscale.net name (Tailscale's names, new and old, and `tailscale serve` behind them), no address that is
+    not global (loopback, private, CGNAT 100.64.0.0/10, link-local, reserved), no host whose last label is a number or
+    a hex number, which a browser and Node read as an IPv4 address (127.1, 2130706433, 0x7f000001) though Python does
+    not, and no "%" in the address's host part, which Python keeps and Node decodes (127.0.0.%31, ts%2enet). A program
+    server (command, package) runs as the agent's user beside the agent's other sessions, and so does a server on
+    this machine's own address. The one rule of the hub (hub.remote_servers) and the helper
+    (fleet.closed_task_command). A public name that its DNS gives a local address (as localtest.me) cannot be seen
+    here: what stops it there is that the server must show a valid TLS certificate for that name."""
+    url = tool.get("url") if isinstance(tool, dict) and not ({"command", "package"} & set(tool)) else None
+    if not mcp_address(url):
+        return False
+    parts = urllib.parse.urlsplit(url)
+    host = (parts.hostname or "").rstrip(".").lower()
+    if parts.scheme != "https" or not host or "%" in parts.netloc or host == "localhost" or \
+            host.endswith((".localhost", ".ts.net", ".beta.tailscale.net")):
+        return False
+    try:
+        return ipaddress.ip_address(host).is_global
+    except ValueError:
+        pass
+    last = host.rsplit(".", 1)[-1]
+    return "." in host and not re.fullmatch(r"[0-9]+|0x[0-9a-f]*", last)
 
 
 def setting_name(name):
