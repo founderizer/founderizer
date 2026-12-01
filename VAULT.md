@@ -358,12 +358,12 @@ The vault protects the value of each secret. The design gives these results:
 
 | Key | Kind | Where it is | Who uses it |
 | --- | --- | --- | --- |
-| Owner key | ECDSA P-256 | The owner's Mac. In the Secure Enclave when the Mac has one, else a software key. One item of the login Keychain for each fleet, not synchronized. The app writes it with "when unlocked, this device only", but into the file-based login keychain (it does not ask for the data-protection keychain), where that rule has no effect: see limit 13. | Founderizer for Mac, to sign the owner's statements (`Sources/FleetCore/OwnerKey.swift`) |
+| Owner key | ECDSA P-256 | The owner's Mac. In the Secure Enclave when the Mac has one, else a software key. One item for each fleet, not synchronized (`ThisDeviceOnly`): in the macOS Data Protection Keychain (`kSecUseDataProtectionKeychain: true`) once the app carries its Developer ID provisioning profile (migrating and deleting any earlier `login.keychain-db` item), and in `login.keychain-db` until provisioned: see limit 13. | Founderizer for Mac, to sign the owner's statements (`Sources/FleetCore/OwnerKey.swift`) |
 | Central vault key | age (X25519) | `/var/lib/fleet-vault-central/age.key`, mode 600, user `founderizer-vault` | The central vault, to open what the owner sealed (`hubsetup.py`, `vault.py`) |
 | Central store key | age (X25519) | `/var/lib/fleet-vault-central/store.key` | The central vault (`hubsetup.py`) |
 | Broker store key | age (X25519) | Linux: `/var/lib/fleet-vault/store.key`, mode 600, user `fleet-vault`. Mac: the Keychain item `store`. | The broker (`hubsetup.py`, `Sources/FleetVaultCore/VaultLocalStore.swift`) |
 | Broker handover key | age (X25519) | Linux: `/var/lib/fleet-vault/age.key`, mode 600. Mac: the Keychain item `age`. Made one time and never replaced. The hub pins its public half. | The broker, to open copies that are sealed to its machine (`hubsetup.py`, `Sources/FleetVaultCore/VaultPrograms.swift`) |
-| Recovery code | 26 symbols of Crockford's base32 (130 random bits) | The owner's Mac, in the login Keychain, and a phone that enrolled after the Mac had the code | The central vault seals its backup to an age key that comes from this code with HKDF-SHA-256 (`Sources/FleetCore/RecoveryCode.swift`, `Sources/Founderizer/RecoveryCopy.swift`). It opens nothing new once the vault has the list of the owner's devices (`vault.py`) |
+| Recovery code | 26 symbols of Crockford's base32 (130 random bits) | The owner's Mac, in its Data Protection Keychain once provisioned (`login.keychain-db` before provisioning, migrated one-way: see limit 13), and a phone that enrolled after the Mac had the code | The central vault seals its backup to an age key that comes from this code with HKDF-SHA-256 (`Sources/FleetCore/RecoveryCode.swift`, `Sources/Founderizer/RecoveryCopy.swift`). It opens nothing new once the vault has the list of the owner's devices (`vault.py`) |
 | Sign key, list key and save key of a device | ECDSA P-256, public halves only | `/var/lib/fleet-vault-central/clients.json`, mode 600, user `founderizer-vault`: the list of the owner's devices, when the vault has one | The central vault, to check who signs the owner's decisions and who changes the list (`vault.py`). No app makes a list key yet |
 | Fingerprint key | 32 random bytes | The hub's database | The hub, to make the salt of each fingerprint (`hub.py`) |
 | Google file key | 32 random bytes | `/var/lib/fleet-vault-central/hub-google.key`, mode 600, user `founderizer-vault`. On a hub with no central vault of this program yet, and on a Mac: `~/.config/founderizer/google-file.key` of the hub's user, outside `~/.fleet`. | The hub, to seal its Google file with ChaCha20-Poly1305 (`vault.py` `hub_key`, `hub.py`, `atrest.py`) |
@@ -1209,12 +1209,18 @@ host.
     knows the owner's computer"). So a program that runs on the Mac as the owner uses every owner route. A VM or a
     container on the Mac has the Mac's address and not that file, and the hub refuses it, unless the owner gives it
     the folder `~/.founderizer`.
-    The app's own Keychain items are in the file-based login keychain (`login.keychain-db`), not in the
-    data-protection keychain (`FleetKeychainItem` in `Sources/FleetCore/OwnerKey.swift` sets no
-    `kSecUseDataProtectionKeychain`; checked on the owner's Mac on 22 November 2026 for the recovery code). There,
-    "this device only" has no effect. So the recovery code, the access key, the software form of the owner key and
-    the app's other items are in each Time Machine backup of the Mac, locked by the Mac's login password. A key in
-    the Secure Enclave is not: only a reference to it is in the file, and it opens on no other Mac.
+    When `Founderizer.app` carries its Developer ID provisioning profile (`dataProtectionEntitled`), `FleetKeychainItem`
+    in `Sources/FleetCore/OwnerKey.swift` keeps the owner key, the recovery code, the owner access key and the app's
+    other credentials in the macOS Data Protection Keychain (`kSecUseDataProtectionKeychain: true`,
+    `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`), where hardware key wrapping enforces "this device only", and
+    atomically migrates and deletes any earlier `login.keychain-db` items once recorded in `keychain-move.ledger`.
+    While the app build carries no provisioning profile (`!dataProtectionEntitled`, or `-34018` before any item has
+    moved on that Mac), `FleetKeychainItem` falls back to the file-based login keychain (`login.keychain-db`), where
+    "this device only" is not enforced and Time Machine backups carry those items under the Mac's login password (for a
+    Secure Enclave owner key, only its wrapped chip blob, which opens on no other Mac). Once a provisioned release has
+    migrated items on a Mac, later Mac releases are fix-forward only (never reverting the provisioning profile): an
+    unprovisioned build cannot read Data Protection Keychain items and fails closed (`-34018`, `.notNow`) rather than
+    falling back to an empty `login.keychain-db` and minting second keys.
 14. **The hub's own sign-ins.** The Google refresh tokens and their client secret, the GitHub App private key, the
     credentials of the MCP servers and the Discord and Telegram bot tokens are not in the vault. They are files of the hub's OS user
     on the hub's server, so a person who controls that user has them (`hub.py`, `channels.py`). The Google file is
@@ -1914,8 +1920,9 @@ host.
 
 ## What the owner must do
 
-1. **Protect the Mac.** The owner key and the recovery code are in its login Keychain, and the app uses the owner key
-   with no prompt (`Sources/FleetCore/OwnerKey.swift`, `Sources/FleetCore/RecoveryCode.swift`).
+1. **Protect the Mac.** The owner key and the recovery code are in its Data Protection Keychain once provisioned
+   (`login.keychain-db` before provisioning, migrated one-way: limit 13), and the app uses the owner key with no prompt
+   (`Sources/FleetCore/OwnerKey.swift`, `Sources/FleetCore/RecoveryCode.swift`).
 2. **Run the root steps.** Only a root step installs and updates the central vault. The Mac app runs it over the
    owner's own SSH connection (`hubsetup.py`, `Sources/FleetCore/CentralVault.swift`). On a Mac with agents, the
    install of Fleet Vault needs an administrator, because it runs as root (`Vault/install.py`). After that install,
@@ -1941,14 +1948,16 @@ host.
 5. **Delete an export file.** After an import, select **Delete export file**, or delete the file in Finder and empty
    the Trash (`Sources/Founderizer/SecretImportView.swift`). Delete each other copy of the file too, for example in a
    backup.
-6. **Keep the recovery code.** It is only in the Mac's login Keychain and on a phone that enrolled after the Mac had
+6. **Keep the recovery code.** It is only in the Mac's Data Protection Keychain (`login.keychain-db` before
+   provisioning, migrated one-way: limit 13) and on a phone that enrolled after the Mac had
    the code (`Sources/FleetCore/RecoveryCode.swift`, `Sources/Founderizer/RecoveryCopy.swift`). Without it, a backup
    of the central vault cannot be opened (`vault.py`). A vault with the list of the owner's devices makes no new backup.
 7. **Know what a new Mac changes.** The root step from a new Mac, whose key is not one of the central vault's owner
    keys, makes its key the only owner key of the central vault (`hubsetup.py`, `Sources/FleetCore/OwnerKey.swift`),
    while the vault has no list of the owner's devices. A Mac that Migration Assistant or a Time Machine restore made
-   from another Mac takes the same path: the old Mac's owner key comes with the login keychain, but this Mac's chip
-   refuses to sign with it while a new key of the same chip signs (a locked Mac or a token daemon that restarts fails
+   from another Mac takes the same path (where an earlier unmigrated `login.keychain-db` item carried the old Mac's
+   wrapped key, this Mac's chip
+   refuses to sign with it while a new key of the same chip signs — a locked Mac or a token daemon that restarts fails
    that control and keeps the key), so Founderizer holds no owner key there, the Vault row says Set up, and only the
    owner's Set up makes this Mac's own key in its place: no automatic round of the vault, and no Try again, replaces an
    owner key. The first old item stays aside as "Founderizer · owner key of another Mac", so its form is not lost
