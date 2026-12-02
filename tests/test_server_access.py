@@ -154,12 +154,14 @@ class ServerKind(Access):
         for kind, agent, was in jobs:
             hub.q("INSERT INTO server_jobs(server,kind,agent,runtime,state,created,updated,was) VALUES(?,?,?,?,?,?,?,?)",
                   ("web-1", kind, agent, "claude", "done", 1.0, 1.0, was))
-        with patch.dict(hub.TEAM, door={"address": DOOR}):
+        # vps keeps the OS user of its first name, which the door matches with what its operator box answers
+        with patch.dict(hub.TEAM, door={"address": DOOR}), patch.dict(hub.TEAM["agents"]["vps"], user="fleet-first"):
             self.assertEqual(self.request("/door/peer-policy", source=OTHER)[0], 403)
             status, policy = self.request("/door/peer-policy", source=DOOR)
             self.assertEqual(status, 200)
             self.assertEqual(policy["servers"]["vps"], {"mac-studio": "read", "web-1": None})
             self.assertEqual(policy["renamed"], {"first": "vps", "mid": "vps"})
+            self.assertEqual(policy["users"], {"vps": "fleet-first"})
         # The Access page shows nothing new: the app gives a server by its business tag (plan C5, "Yes, by business")
         view = self.request("/ui/resources?db=test-generation", source=OWNER)[1]
         self.assertNotIn("server", [k["kind"] for k in view["kinds"]])

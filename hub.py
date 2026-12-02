@@ -98227,7 +98227,11 @@ def door_peer_policy(src):
     for row in q("SELECT DISTINCT agent, resource FROM resource_grants WHERE resource LIKE 'server:%'"):
         if row["agent"] in servers:
             servers[row["agent"]].setdefault(row["resource"][7:], None)
-    return dict(policy, renamed=door_renames(servers))
+    # each agent's OS user, which the door matches with the OS user that its operator box answers: an agent that
+    # the owner renamed keeps the OS user of its first name, so fleet-<name> alone does not name it
+    users = {name: a["user"] for name, a in (TEAM.get("agents") or {}).items()
+             if isinstance(a, dict) and isinstance(a.get("user"), str)}
+    return dict(policy, renamed=door_renames(servers), users=users)
 
 
 def door_approvals(src):

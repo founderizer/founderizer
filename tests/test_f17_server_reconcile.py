@@ -237,6 +237,41 @@ class DoorPolicy(unittest.TestCase):
                 door.reconcile_peers(service)
                 self.assertNotIn("address", service.access()["agents"]["worker"])
 
+    def test_an_operator_box_whose_os_user_is_not_fleet_name_keeps_its_caller(self):
+        """An agent renamed since its install keeps the OS user of its first name. A bug here: the door dropped the
+        address of every operator box whose user was not fleet-<name>, and the door knew none of them (R22)."""
+        box, web = "100.64.0.2", "100.64.0.3"
+        base = {"hub": {"address": "100.64.0.1"},
+                "hosts": {"box": {"business": "fleet", "address": box, "host_key": "pinned-box", "mode": "rule-only"},
+                          "web": {"business": "shop", "address": web, "host_key": "pinned-web", "mode": "fix"}},
+                "agents": {"ops": {"address": box, "business": "shop", "servers": {"web": "fix"}}}}
+        peers = [("box", box, {"tag:operator-shop"}), ("web", web, {"tag:business-shop"})]
+        policy = {"hub": base["hub"], "holds": {}, "servers": {"ops": {"web": "fix"}}, "repos": {},
+                  "credentials": {}, "users": {"ops": "fleet-shop-devops"}}
+        view = door.peer_access(base, peers, {box: "fleet-shop-devops"}, policy)
+        self.assertEqual(view["agents"]["ops"].get("address"), box)
+        self.assertEqual(view["agents"]["ops"]["servers"], {"web": "fix"})
+        view = door.peer_access(base, peers, {box: "fleet-someone-else"}, policy)
+        self.assertNotIn("address", view["agents"]["ops"], "another OS user on the box still ends the caller")
+        # The hub's user keeps the caller and root's servers, and never gains a business host (a hub cannot widen).
+        policy["servers"] = {"ops": {}}
+        base["agents"]["ops"]["servers"] = {}
+        view = door.peer_access(base, peers, {box: "fleet-shop-devops"}, policy)
+        self.assertEqual((view["agents"]["ops"].get("address"), view["agents"]["ops"]["servers"]), (box, {}))
+        view = door.peer_access(base, peers, {box: "fleet-ops"}, policy)
+        self.assertEqual(view["agents"]["ops"]["servers"], {"web": "fix"}, "fleet-<name> still widens as before")
+        for user in ("root", "fleet-", "fleet-Ops"):
+            policy["users"] = {"ops": user}
+            self.assertNotIn("address", door.peer_access(base, peers, {box: user}, policy)["agents"]["ops"],
+                             f"only a user of the shape fleet-<name> counts, not {user!r}")
+        # Root's file still names the agent by its old name (the hub's `renamed`), and the hub gives the user under
+        # the name now: the box keeps its caller and root's servers.
+        base["agents"] = {"first": {"address": box, "business": "shop", "servers": {"web": "fix"}}}
+        policy.update(servers={"ops": {"web": "fix"}}, renamed={"first": "ops"}, users={"ops": "fleet-shop-devops"})
+        view = door.peer_access(base, peers, {box: "fleet-shop-devops"}, policy)
+        self.assertEqual((view["agents"]["first"].get("address"), view["agents"]["first"]["servers"]),
+                         (box, {"web": "fix"}))
+
     def test_a_renamed_agent_keeps_its_access_and_a_removed_one_loses_it(self):
         """rename_agent leaves the old name in root's file until the owner's Mac writes it again. A bug here: the door
         took that name for a removed agent and ended all its servers, repositories and cards (round 1 of R22)."""

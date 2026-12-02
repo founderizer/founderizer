@@ -278,6 +278,9 @@ VENDOR_TOKEN_WORDS = ("it is one of the product's own repositories, and the door
                       "fleet: no grant of it works, so do not ask for its access")
 NAME = re.compile(r"[a-z][a-z0-9-]{1,30}")
 HOST = re.compile(r"[a-z0-9][a-z0-9.-]{0,62}")
+# An agent's OS user on a Linux server (team.json "user"), the shape of hub.AGENT_OS_USER: fleet-<the name that the
+# agent had when it was installed>.
+AGENT_OS_USER = re.compile(r"fleet-[a-z][a-z0-9-]{1,25}")
 REF = re.compile(r"bws://[0-9a-f-]{36}", re.I)
 
 
@@ -4214,6 +4217,13 @@ def peer_access(base, peers, users, policy):
         # The name whose limits count: the entry's own, or the name now of an agent that the owner renamed.
         who = renamed.get(name) if name not in policy.get("servers", {}) and isinstance(renamed.get(name), str) else name
         own = {"fleet-" + name, "fleet-" + who}
+        # The OS user that team.json gives the agent (the hub's `users`): an agent made under one name and renamed
+        # since keeps its first OS user, which is not fleet-<name> (2 December 2026: each business operator box of the fleet).
+        # Only a user of that shape (AGENT_OS_USER) counts, and it only keeps the address that root's file gives the
+        # agent; it never gains a business host (below), so a hub still cannot widen access.
+        os_users = policy.get("users") if isinstance(policy.get("users"), dict) else {}
+        kept = own | {u for u in (os_users.get(name), os_users.get(who))
+                      if isinstance(u, str) and AGENT_OS_USER.fullmatch(u)}
         old = entry.get("servers") or {}
         allowed = {n: level for n, level in old.items() if n in hosts}
         business, address = entry.get("business"), entry.get("address")
@@ -4222,7 +4232,7 @@ def peer_access(base, peers, users, policy):
             boxes = [(addr, tags) for _, addr, tags in peers if tag in tags and "tag:door" not in tags]
             if (len(boxes) != 1 or boxes[0][0] != address or
                     {key for key in boxes[0][1] if key.startswith("tag:operator-")} != {tag}
-                    or address in users and users[address] not in own):
+                    or address in users and users[address] not in kept):
                 # No caller at an address whose operator identity changed or is ambiguous.
                 entry.pop("address", None)
                 allowed = {}
