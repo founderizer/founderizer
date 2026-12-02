@@ -806,10 +806,11 @@ class Health(OwnerAPI):
             first = float(hub.kv_get("tick_ok"))
             self.assertAlmostEqual(first, hub.now(), delta=10)
             # A step that raises stops only itself: every step after it still runs, the restarts too, and so the
-            # heartbeat moves. Before, this one bad row ended the pass at chat_sweep, every five seconds.
+            # heartbeat moves. Before, this one bad row ended the pass at chat_sweep, every five seconds. (Since R13
+            # chat_sweep and restart_sweep run only when their own read finds a row: these are steps with none.)
             ran = []
-            with unittest.mock.patch.object(hub, "chat_sweep", side_effect=RuntimeError("a bad row")), \
-                    unittest.mock.patch.object(hub, "restart_sweep", side_effect=ran.append), \
+            with unittest.mock.patch.object(hub, "chat_late_sweep", side_effect=RuntimeError("a bad row")), \
+                    unittest.mock.patch.object(hub, "liveness", side_effect=ran.append), \
                     unittest.mock.patch.object(hub, "trigger_sweep", side_effect=ran.append), \
                     unittest.mock.patch.object(hub.traceback, "print_exc"):
                 hub.tick()
@@ -818,7 +819,7 @@ class Health(OwnerAPI):
             self.assertGreaterEqual(second, first)
             # A step that restarts work and raises holds the heartbeat, so the warning above is what the owner reads,
             # and what it says is then true: no stuck task or session is restarted. This is S13: nothing else says it.
-            with unittest.mock.patch.object(hub, "restart_sweep", side_effect=RuntimeError("a bad row")), \
+            with unittest.mock.patch.object(hub, "liveness", side_effect=RuntimeError("a bad row")), \
                     unittest.mock.patch.object(hub, "trigger_sweep", side_effect=ran.append), \
                     unittest.mock.patch.object(hub.traceback, "print_exc"):
                 hub.tick()

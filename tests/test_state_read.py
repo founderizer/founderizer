@@ -571,7 +571,7 @@ class AfterTheLock(StateCase):
                    "SELECT * FROM attachments WHERE message IS NOT NULL ORDER BY id",
                    "SELECT u.*,e.read_at FROM ui_requests u JOIN events e ON e.id=u.event_id ORDER BY u.created,"
                    "u.request_id"}
-        real_q, real_q1 = hub.q, hub.q1
+        real_q, real_q1, real_read = hub.q, hub.q1, hub.db_read
 
         def q(sql, args=()):
             if getattr(inside, "view", False):
@@ -584,6 +584,11 @@ class AfterTheLock(StateCase):
                 statements.append(sql)
             return real_q1(sql, args)
 
+        def db_read(sql, args=()):          # kv_get and the reads of one row, with no LOCK since R13
+            if getattr(inside, "view", False):
+                statements.append(sql)
+            return real_read(sql, args)
+
         def watched(real):
             def view(*args, **kwargs):
                 views.append(hub.LOCK._is_owned())
@@ -593,7 +598,7 @@ class AfterTheLock(StateCase):
                 finally:
                     inside.view = False
             return view
-        with patch.object(hub, "q", q), patch.object(hub, "q1", q1), \
+        with patch.object(hub, "q", q), patch.object(hub, "q1", q1), patch.object(hub, "db_read", db_read), \
                 patch.object(hub, "need_view", watched(hub.need_view)), \
                 patch.object(hub, "duty_view", watched(hub.duty_view)):
             self.assertEqual(self.state_bytes(), body)
@@ -1566,10 +1571,11 @@ class OwnMoment(StateCase):
 
     def test_the_build_reads_the_records_and_the_team_only_through_its_moment(self):
         """Every function that the body of the state's `with state_moment()` reaches in hub.py reads the records through
-        q, q1, read_rows or read_row and the team through team_read, which read the moment's, and none writes. One that
-        named DB or TEAM itself would read the records or the team of now, and a writer would write from a read. The
-        scan follows names: a call through an attribute (self.x(), obj.y()), a function in a table or code in another
-        module is not followed. The block has no self. at all, and this test keeps it so."""
+        q, q1, read_rows, read_row or db_read (kv_get's since R13), and the team through team_read, which read the
+        moment's (SNAP) first, and none writes. One that named DB or TEAM itself would read the records or the team of
+        now, and a writer would write from a read. The scan follows names: a call through an attribute (self.x(),
+        obj.y()), a function in a table or code in another module is not followed. The block has no self. at all, and
+        this test keeps it so."""
         tree = ast.parse(inspect.getsource(hub))
         functions = {}
         for node in tree.body:
@@ -1598,7 +1604,8 @@ class OwnMoment(StateCase):
                    "commit"}
         self.assertEqual({name: names(functions[name]) & watched for name in reached
                           if names(functions[name]) & watched},
-                         {"read_rows": {"DB", "LOCK"}, "team_read": {"TEAM"}, "held": {"LOCK"}})
+                         {"read_rows": {"DB", "LOCK"}, "team_read": {"TEAM"}, "held": {"LOCK"},
+                          "db_read": {"LOCK"}, "reader": {"DB"}})
         self.assertGreater(len(reached), 50)
         self.assertTrue({"agents", "chat_apps", "setting", "unplaced", "goal_view", "DutyReads"} <= reached)
         writes = re.compile(r"\s*(INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER)\b", re.I)     # through q: refused

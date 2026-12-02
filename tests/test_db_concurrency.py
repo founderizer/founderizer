@@ -1,0 +1,576 @@
+"""R13 of the architecture plan of 1 December 2026: one writer at a time, reads that wait for no writer, and a pass of
+the timers that holds the hub's lock one step at a time (write_tx, db_read and tick_slice in hub.py).
+
+Until R13 each read through q() committed under LOCK, and inside a transaction it was refused; a transaction inside a
+transaction was refused; an owner command's write let go of LOCK in the middle of its stack to run its git
+(KitOutside), and took it back after; and tick() held LOCK across all of its steps, so that a tool call, a helper's
+poll or an owner command that came during a pass waited for the whole pass. Each check here breaks if one of those
+comes back. R13's first round let a step of the pass write team.json in the middle of an owner command's turn, which
+then went over it, and let a block that went past an error that ended its transaction commit its second half alone:
+Turn and Nesting break if either comes back.
+
+Run: python3 test_db_concurrency.py"""
+import ast
+import collections
+import gc
+import json
+import sqlite3
+import threading
+import time
+import unittest
+import uuid
+from pathlib import Path
+from unittest.mock import patch
+
+import hub
+import leftovers
+import test_config_ref
+import test_ui_api
+
+HOLD_MOST = 0.020       # seconds: the longest hold of LOCK, by any thread, in a pass of the timers under load
+READERS = 8             # reads at one time while a writer holds LOCK
+PASSES = 5              # passes of the timers under load, and each one counts
+
+
+def setUpModule():
+    leftovers.scratch_home()
+
+
+def load_tests(loader, _tests, _pattern):
+    """Only this file's own checks: its classes inherit OwnerAPI's helpers, not its tests."""
+    suite = unittest.TestSuite()
+    for cls in (Shape, Nesting, Repair, Reads, Pass, Turn):
+        suite.addTests(cls(name) for name in cls.__dict__ if name.startswith("test_"))
+    return suite
+
+
+class Holds:
+    """hub.LOCK as it is, which keeps each outermost hold of each thread: [(thread, its start, seconds)]."""
+
+    def __init__(self, lock):
+        self.lock, self.mine, self.held = lock, threading.local(), []
+
+    def acquire(self, blocking=True, timeout=-1):
+        got = self.lock.acquire(blocking, timeout)
+        if got:
+            depth = getattr(self.mine, "depth", 0)
+            if not depth:
+                self.mine.began = time.perf_counter()
+            self.mine.depth = depth + 1
+        return got
+
+    def release(self):
+        self.mine.depth -= 1
+        if not self.mine.depth:
+            self.held.append((threading.get_ident(), self.mine.began, time.perf_counter() - self.mine.began))
+        self.lock.release()
+
+    __enter__ = acquire
+
+    def __exit__(self, *exc):
+        self.release()
+
+    def _is_owned(self):
+        return self.lock._is_owned()
+
+    def __getattr__(self, name):        # give_way and waiting, as the hub's own lock has them
+        return getattr(self.lock, name)
+
+
+# ---------------------------------------------------------------- the hub's code as text
+
+class Shape(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tree = ast.parse(Path(hub.__file__).read_text())
+        cls.defs = {n.name: n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef))}
+        cls.code = tree
+
+    def test_no_code_lets_go_of_the_lock_in_the_middle_of_its_stack(self):
+        """KitOutside let go of LOCK at each depth that an owner command's thread held it, ran the git of its write, and
+        took LOCK back: each frame above it believed that it still held LOCK, and what it had read under LOCK could
+        change under it. An owner command whose git runs outside LOCK now runs its act in the turn alone (kit_turn).
+        Only the stop's drain takes LOCK by hand, and nothing gives it back by hand."""
+        self.assertNotIn("KitOutside", self.defs)
+        by_hand = [f"line {n.lineno}: {ast.unparse(n)}" for n in ast.walk(self.code) if isinstance(n, ast.Call)
+                   and isinstance(n.func, ast.Attribute) and n.func.attr == "release"
+                   and ast.unparse(n.func.value) == "LOCK"]
+        self.assertEqual(by_hand, [])
+
+    def test_the_pass_of_the_timers_holds_no_lock_around_its_steps_and_reads_first_what_each_step_reads(self):
+        """tick() takes LOCK in no block of its own: each step takes it in tick_slice. A step with a read of its own
+        rows first (when) does nothing when that read finds no row, so that the read never skips work that the sweep
+        would have done: the sweep's last statement is its one loop over that same read, or it returns at once when
+        that read finds none (with or without LIMIT 1). Before it, only an empty value or a return while an owner's
+        write runs (kit_flying)."""
+        tick = self.defs["tick"]
+        self.assertEqual([n.lineno for n in ast.walk(tick) if isinstance(n, ast.With) and
+                          any("LOCK" in ast.unparse(i.context_expr) for i in n.items)], [])
+        calls = [c for c in ast.walk(tick) if isinstance(c, ast.Call) and getattr(c.func, "id", None) == "step"]
+        self.assertGreater(len(calls), 50)
+        self.assertIn("tick_slice", {n.id for n in ast.walk(tick) if isinstance(n, ast.Name)})
+        read_first = {ast.unparse(c.args[0]): next(k.value for k in c.keywords if k.arg == "when")
+                      for c in calls if any(k.arg == "when" for k in c.keywords)}
+        self.assertGreaterEqual(len(read_first), 16)
+        for sweep, when in sorted(read_first.items()):
+            with self.subTest(sweep=sweep):
+                self.assertTrue(idle_without(self.defs[sweep], when), ast.unparse(self.defs[sweep]))
+
+
+def idle_without(sweep, when):
+    """True when the function `sweep` (its tree) writes nothing unless the read `when` (its words and its values, as
+    tick's step gives them) finds a row."""
+    words, values = ast.unparse(when.elts[0]), ast.unparse(when.elts[1])
+
+    def the_read(node):             # q(<the words>, <the values>), or a read of one row of them, or with LIMIT 1
+        return isinstance(node, ast.Call) and getattr(node.func, "id", None) in READS and bool(node.args) and \
+            ast.unparse(node.args[0]) in (words, f"{words} + ' LIMIT 1'") and \
+            ([ast.unparse(a) for a in node.args[1:]] or ["()"]) == [values]
+
+    def returns(node):              # if <test>: return
+        return isinstance(node, ast.If) and not node.orelse and len(node.body) == 1 and \
+            isinstance(node.body[0], ast.Return) and node.body[0].value is None
+    body = [b for b in sweep.body if not (isinstance(b, ast.Expr) and isinstance(b.value, ast.Constant))]
+    for at, b in enumerate(body):
+        if isinstance(b, ast.For) and the_read(b.iter):
+            return at == len(body) - 1
+        if returns(b):
+            tests = b.test.values if isinstance(b.test, ast.BoolOp) and isinstance(b.test.op, ast.Or) else [b.test]
+            if any(isinstance(t, ast.UnaryOp) and isinstance(t.op, ast.Not) and the_read(t.operand) for t in tests):
+                return True
+            if ast.unparse(b.test) == "kit_flying()":
+                continue
+        elif isinstance(b, ast.Assign) and len(b.targets) == 1 and isinstance(b.targets[0], ast.Name):
+            if the_read(b.value):           # rows = q(...), then: if not rows: return
+                after = body[at + 1] if at + 1 < len(body) else None
+                return after is not None and returns(after) and ast.unparse(after.test) == f"not {b.targets[0].id}"
+            if ast.unparse(b.value) in ("set()", "{}", "[]"):
+                continue
+        return False
+    return False
+
+
+READS = ("q", "q1", "read_row", "read_rows", "db_read", "db_read_one")
+
+
+# ---------------------------------------------------------------- a write inside a write
+
+class Nesting(test_ui_api.OwnerAPI):
+    """write_tx() inside write_tx() is a savepoint of the outer one, and q, ins and kv_set inside one join it."""
+
+    EVENT = "INSERT INTO events(agent,kind,text,created) VALUES('manager','say',?,?)"
+
+    def counts(self):
+        """(the count of the manager's topic, the count of the chat apps' topic, the change token, the count of the
+        topic of every agent, which each change of the state moves)."""
+        return (hub.TOPICS.seq("agent:manager"), hub.TOPICS.seq("bridge"), hub.change_token(),
+                hub.TOPICS.seq(hub.EVERY_AGENT))
+
+    def test_an_error_inside_a_nested_write_takes_back_its_rows_and_their_news_alone(self):
+        """The inner block's error takes back the inner rows and nothing of the outer block's, which commits; a wait on
+        the inner rows' topic does not wake for rows that are gone, and the outer rows' topic moves at the commit."""
+        manager, bridge = self.counts()[:2]
+        woke = []
+        waiter = threading.Thread(target=lambda: woke.append(hub.TOPICS.wait(["agent:manager"], manager, 2)),
+                                  daemon=True)
+        waiter.start()
+        with hub.write_tx():
+            hub.kv_set("chat_apps_paused", "1")                 # the outer block's row: the topic "bridge"
+            with self.assertRaises(ValueError):
+                with hub.write_tx():
+                    hub.ins(self.EVENT, ("the inner row", hub.now()))
+                    hub.q("UPDATE kv SET v='2' WHERE k='chat_apps_paused'")
+                    raise ValueError("the inner block fails")
+            self.assertIsNone(hub.q1("SELECT 1 FROM events WHERE text='the inner row'"))
+            self.assertEqual(hub.kv_get("chat_apps_paused"), "1")
+            self.assertEqual(self.counts()[:2], (manager, bridge))     # nothing moves before the commit
+        waiter.join(5)
+        self.assertEqual(woke, [manager])                       # the wait ran to its end: no news of the inner rows
+        self.assertGreater(hub.TOPICS.seq("bridge"), bridge)
+        self.assertEqual((hub.kv_get("chat_apps_paused"), hub.q1("SELECT 1 FROM events WHERE text='the inner row'")),
+                         ("1", None))
+        self.assertFalse(hub.DB.in_transaction)
+        before = self.counts()                  # a block whose only writes went with its nested error changed nothing
+        with hub.write_tx():
+            with self.assertRaises(ValueError):
+                with hub.write_tx():
+                    hub.ins(self.EVENT, ("the inner row", hub.now()))
+                    raise ValueError("the inner block fails")
+        self.assertEqual(self.counts(), before)
+
+    def test_an_error_of_the_outer_write_takes_back_both_and_counts_no_change(self):
+        """A nested block that ended well lands with the outer block's commit, or goes with its rollback: no row, no
+        wake-up and no change of the state that the apps read."""
+        before = self.counts()
+        with self.assertRaises(ValueError):
+            with hub.write_tx():
+                hub.kv_set("chat_apps_paused", "1")
+                with hub.write_tx():
+                    hub.ins(self.EVENT, ("the inner row", hub.now()))
+                raise ValueError("the outer block fails")
+        self.assertEqual(self.counts(), before)
+        self.assertEqual((hub.kv_get("chat_apps_paused"), hub.q1("SELECT 1 FROM events WHERE text='the inner row'")),
+                         (None, None))
+        with hub.write_tx():                    # and the next one writes as usual
+            with hub.write_tx():
+                hub.ins(self.EVENT, ("the inner row", hub.now()))
+        self.assertGreater(hub.TOPICS.seq("agent:manager"), before[0])
+
+    def test_a_block_that_goes_past_an_error_that_ended_its_transaction_commits_nothing(self):
+        """SQLite ends the whole transaction on some errors and takes back what the block wrote before it: a full disk
+        (SQLITE_FULL) when its cache spills, and here RAISE(ROLLBACK) of a trigger, which does it every time. A block
+        that goes past such an error commits none of its writes, and says so: until R13's second round a write_tx()
+        inside it began a new transaction, and so did a plain write after it, and the end of the block committed the
+        writes after the error alone (the first reader's finding 5)."""
+        hub.DB.execute("CREATE TEMP TABLE r13_end(x)")
+        hub.DB.execute("CREATE TEMP TRIGGER r13_end_all BEFORE INSERT ON r13_end BEGIN "
+                       "SELECT RAISE(ROLLBACK, 'SQLite ends the transaction'); END")
+        try:
+            for nested in (True, False):
+                with self.subTest(nested=nested):
+                    with self.assertRaises(RuntimeError) as caught:
+                        with hub.write_tx():
+                            hub.kv_set("r13 before", "1")
+                            with self.assertRaises(sqlite3.IntegrityError):     # and the block goes past the error
+                                hub.DB.execute("INSERT INTO r13_end VALUES(1)")
+                            if nested:
+                                with self.assertRaises(RuntimeError):
+                                    with hub.write_tx():
+                                        hub.kv_set("r13 after", "1")
+                            else:
+                                hub.kv_set("r13 after", "1")
+                    self.assertEqual(str(caught.exception), hub.TX_LOST)
+                    self.assertFalse(hub.DB.in_transaction)
+                    self.assertEqual([hub.kv_get("r13 before"), hub.kv_get("r13 after")], [None, None])
+                    hub.kv_set("r13 next", "1")         # and the next write goes on as usual
+                    self.assertEqual(hub.kv_get("r13 next"), "1")
+        finally:
+            hub.DB.execute("DROP TABLE temp.r13_end")
+
+    def test_a_read_commits_nothing_and_a_write_outside_a_transaction_commits_at_once(self):
+        """Until R13 each read through q committed under LOCK (and counted its change). A write outside a transaction
+        still commits at once, also the rows that a plain DB.execute of its thread left open before it."""
+        with patch.object(hub, "commit", wraps=hub.commit) as commits:
+            hub.q("SELECT COUNT(*) FROM tasks")
+            hub.q1("SELECT 1")
+            hub.kv_get("db_id")
+            self.assertEqual(commits.call_count, 0)
+            hub.kv_set("written", "1")
+            self.assertEqual(commits.call_count, 1)
+            with hub.LOCK:
+                hub.DB.execute("INSERT INTO kv(k,v) VALUES('left open','1')")
+                hub.q("SELECT 1")
+            self.assertEqual(commits.call_count, 2)
+        self.assertFalse(hub.DB.in_transaction)
+        self.assertEqual(hub.kv_get("left open"), "1")
+
+
+# ---------------------------------------------------------------- an index in older words
+
+class Repair(test_ui_api.OwnerAPI):
+    """migrate() on records whose tables came from SCHEMA as one script, as a test's own do (OwnerAPI.connect)."""
+
+    def test_migrate_makes_a_partial_index_of_schema_again_in_its_own_words(self):
+        """An index of SCHEMA that the records keep in other words (IF NOT EXISTS kept the first ones for ever) is made
+        again in SCHEMA's words, and only once. test_schema_guard holds the same for a release's start."""
+        hub.DB.execute("DROP INDEX task_follows")
+        hub.DB.execute("CREATE INDEX task_follows ON tasks(follows) WHERE follows > 0")
+        hub.DB.commit()
+        self.assertEqual(hub.migrate(), [])
+        words = hub.q1("SELECT sql FROM sqlite_master WHERE name='task_follows'")["sql"]
+        self.assertEqual(hub.index_words(words), "CREATE INDEX task_follows ON tasks(follows) WHERE follows IS NOT NULL")
+        self.assertEqual(hub.migrate(), [])
+        self.assertEqual(hub.q1("SELECT COUNT(*) n FROM log WHERE what LIKE 'the index task_follows %'")["n"], 1)
+
+
+# ---------------------------------------------------------------- reads with no lock
+
+class Reads(test_ui_api.OwnerAPI):
+    """db_read on records in WAL mode with read connections of their own, as main() opens them."""
+
+    def setUp(self):
+        super().setUp()
+        self.assertEqual(hub.wal_on(), (True, None))
+        hub.readers_for(self.path)
+        self.addCleanup(hub.readers_for, None)
+
+    def test_reads_at_one_time_wait_for_no_writer_and_read_what_is_committed(self):
+        """READERS reads at one moment, while another thread holds LOCK in an open write_tx: each answers, with the
+        value that was committed, and none waits for the writer. After its commit they read its value."""
+        hub.kv_set("r13", "before")
+        inside, finish = threading.Event(), threading.Event()
+
+        def write():
+            with hub.write_tx():
+                hub.kv_set("r13", "after")
+                inside.set()
+                finish.wait(30)
+        writer = threading.Thread(target=write, daemon=True)
+        writer.start()
+        self.addCleanup(writer.join, 30)
+        self.addCleanup(finish.set)
+        self.assertTrue(inside.wait(10))
+        got, together = [], threading.Barrier(READERS)
+
+        def read():
+            together.wait(10)
+            got.append(hub.db_read_one("SELECT v FROM kv WHERE k='r13'")["v"])
+        readers = [threading.Thread(target=read, daemon=True) for _ in range(READERS)]
+        for thread in readers:
+            thread.start()
+        for thread in readers:
+            thread.join(10)
+        self.assertEqual(got, ["before"] * READERS)
+        self.assertTrue(writer.is_alive())          # all of them while the writer held LOCK
+        finish.set()
+        writer.join(10)
+        self.assertEqual(hub.db_read_one("SELECT v FROM kv WHERE k='r13'")["v"], "after")
+        self.assertLessEqual(len(hub.READERS["idle"]), hub.READERS_KEPT)
+
+    def test_a_writer_reads_its_own_rows_and_another_thread_reads_what_is_committed(self):
+        """A thread inside its own write_tx reads the rows that it has not committed yet; meanwhile another thread's
+        read gives what was committed, and does not wait for the commit."""
+        other = []
+        with hub.write_tx():
+            hub.kv_set("r13", "mine")
+            self.assertEqual(hub.db_read_one("SELECT v FROM kv WHERE k='r13'")["v"], "mine")
+            reader = threading.Thread(target=lambda: other.append(hub.db_read_one("SELECT v FROM kv WHERE k='r13'")),
+                                      daemon=True)
+            reader.start()
+            reader.join(10)
+            self.assertEqual(other, [None])
+        self.assertEqual(hub.db_read_one("SELECT v FROM kv WHERE k='r13'")["v"], "mine")
+
+    def test_records_with_no_read_connection_are_read_through_the_hub_s_own(self):
+        """Records in memory, or in a file that is not in WAL mode, get no read connection (readers_for): a connection
+        of its own to ":memory:" opens another database, an empty one, whose read fails or finds nothing."""
+        hub.kv_set("r13", "kept")
+        memory = sqlite3.connect(":memory:", check_same_thread=False)
+        memory.row_factory = sqlite3.Row
+        self.addCleanup(memory.close)
+        hub.DB.backup(memory)
+        with patch.object(hub, "DB", memory):
+            hub.readers_for(":memory:")
+            self.assertIsNone(hub.READERS["path"])
+            self.assertEqual(hub.db_read_one("SELECT v FROM kv WHERE k='r13'")["v"], "kept")
+        hub.DB.execute("PRAGMA journal_mode=DELETE").fetchone()
+        hub.readers_for(self.path)
+        self.assertIsNone(hub.READERS["path"])
+        self.assertEqual(hub.db_read_one("SELECT v FROM kv WHERE k='r13'")["v"], "kept")
+
+
+# ---------------------------------------------------------------- the timers' pass
+
+class Pass(test_ui_api.OwnerAPI):
+    """tick() on a hub with work: six workers with tasks, on records in WAL mode with read connections, as main()
+    opens them. The first pass makes the one-time catch-up of a new hub (the history's first pass), so each check
+    reads the passes after it."""
+
+    def setUp(self):
+        super().setUp()
+        self.assertEqual(hub.wal_on(), (True, None))
+        hub.readers_for(self.path)
+        self.addCleanup(hub.readers_for, None)
+        self.addCleanup(hub.STOPPING.clear)
+        self.faults = []
+        for p in (patch.dict(hub.CFG, {"silence": 180, "question_wait": 120, "manager_silence": 120, "stop_after": 60,
+                                       "offline_after": 90, "tick": 5}),
+                  patch.object(hub, "print_fault", lambda *a, **k: self.faults.append(a))):
+            p.start()
+            self.addCleanup(p.stop)
+        hub.TEAM = {"hub": {"machine": "hub", "port": 8765},
+                    "addresses": {"owner": "127.0.0.1", "hub": "127.0.0.2",
+                                  **{f"m{i}": f"127.0.0.{10 + i}" for i in range(6)}},
+                    "agents": {"manager": {"role": "manager", "runtime": "claude", "machine": "hub", "can": []},
+                               **{f"w{i}": {"role": "worker", "runtime": "claude", "machine": f"m{i}",
+                                            "can": ["shell"]} for i in range(6)}}}
+        for i in range(6):
+            hub.touch(f"w{i}")
+            for n in range(30):
+                hub.ins("INSERT INTO tasks(title,owner,requester,state,created) VALUES('A task',?,'manager',?,?)",
+                        (f"w{i}", "working" if n < 3 else "completed", hub.now()))
+        hub.tick()
+
+    def test_each_pass_under_load_holds_the_lock_less_than_20_ms_at_a_time(self):
+        """While the owner's app reads the state again at each change, two sessions read their tasks, one writes its
+        progress and owner commands write, each pass of the timers holds LOCK one step at a time, and in each pass no
+        thread holds it for 20 ms or more: the pass's own steps, the writers and the moments of the state's reads.
+        Every pass counts, not the quietest one (R13's first reader, finding 3). Until R13 a pass held LOCK across its
+        about 60 steps, and each read of a session waited for it. Under this load the longest step (liveness) holds it
+        for 2 to 8 ms on a Mac: each read in a hold gives the other threads their turn of the interpreter. The
+        collector of the process waits for the passes, so that its pauses are not taken for holds of the hub's."""
+        tid = hub.q1("SELECT id FROM tasks WHERE owner='w0' AND state='working'")["id"]
+        stop, done, failed = threading.Event(), collections.Counter(), []
+
+        def state():                    # the owner's app: GET /ui/state, whose moment takes LOCK (state_moment)
+            self.assertEqual(self.request()[0], 200)
+
+        def reads():                    # a session's reads of its task and of the hub's keys, with no LOCK
+            hub.get_task(tid)
+            hub.kv_get("db_id")
+            hub.db_read("SELECT * FROM tasks WHERE owner='w1' AND state='working'")
+
+        def progress():                 # report_progress's step under LOCK
+            with hub.LOCK:
+                hub.progress_note("w0", tid, "One more step of the work.")
+
+        def command():                  # an owner command: its receipt and its act
+            self.assertEqual(hub.command_run("r13/label", str(uuid.uuid4()), "founderizer-swift/1/test",
+                                             "test-generation", {"text": "A label."},
+                                             lambda body: hub.kv_set("r13 label", body["text"]) or {})[0], 200)
+
+        def load(name, work):
+            while not stop.is_set():
+                try:
+                    work()
+                except Exception as e:      # told in the test's own thread, below
+                    failed.append((name, e))
+                    return
+                done[name] += 1
+                time.sleep(0.002)
+        watched = Holds(hub.LOCK)
+        with patch.object(hub, "LOCK", watched):
+            threads = [threading.Thread(target=load, args=(name, work), name=name, daemon=True)
+                       for name, work in (("state", state), ("reads 1", reads), ("reads 2", reads),
+                                          ("progress", progress), ("command", command))]
+            for thread in threads:
+                thread.start()
+            gc.collect()
+            gc.disable()
+            try:
+                while min(done[t.name] for t in threads) < 1 and not failed:      # each load runs before the passes
+                    time.sleep(0.01)
+                passes, before = [], dict(done)
+                for _ in range(PASSES):
+                    began = time.perf_counter()
+                    hub.tick()
+                    passes.append((began, time.perf_counter()))
+            finally:
+                gc.enable()
+                stop.set()
+                for thread in threads:
+                    thread.join(30)
+        self.assertEqual(failed, [])
+        self.assertEqual(self.faults, [])           # each step ran whole: a step that raised would be quick
+        self.assertTrue(all(done[t.name] > before[t.name] for t in threads), (before, done))
+        me = threading.get_ident()
+        for n, (began, ended) in enumerate(passes):
+            with self.subTest(n=n):
+                inside = [(thread, seconds) for thread, start, seconds in watched.held
+                          if start <= ended and start + seconds >= began]
+                self.assertGreater(len([1 for thread, _ in inside if thread == me]), 40)     # a hold for each step
+                self.assertTrue(any(thread != me for thread, _ in inside))      # and the load's own, beside them
+                self.assertLess(max(seconds for _, seconds in inside), HOLD_MOST,
+                                sorted(seconds for _, seconds in inside)[-5:])
+
+    def test_a_pass_that_indexes_a_backlog_of_the_history_holds_the_lock_one_index_step_at_a_time(self):
+        """The history's step of a pass (history_sweep) indexes for up to HISTORY_STEP (50 ms), one transaction at a
+        time, each of which takes LOCK: the pass runs it with no hold of its own. Until R13's second round the pass's
+        hold covered all of it, here about 40 ms of 3,000 notes."""
+        tid = hub.q1("SELECT id FROM tasks WHERE owner='w0' AND state='working'")["id"]
+        with hub.write_tx():
+            hub.DB.executemany("INSERT INTO notes(task,agent,ts,text) VALUES(?,'w0',?,?)",
+                               [(tid, hub.now(), f"Step {n} of the work on the certificate.") for n in range(3000)])
+        before = hub.q1("SELECT COUNT(*) n FROM history")["n"]
+        watched = Holds(hub.LOCK)
+        with patch.object(hub, "LOCK", watched):
+            hub.tick()
+        self.assertEqual(self.faults, [])
+        self.assertGreater(hub.q1("SELECT COUNT(*) n FROM history")["n"], before + 400)    # more than one step's rows
+        self.assertLess(max(seconds for _, _, seconds in watched.held), HOLD_MOST,
+                        sorted(seconds for _, _, seconds in watched.held)[-5:])
+
+    def test_a_write_during_a_pass_waits_for_one_step_and_not_for_the_pass(self):
+        """A helper's poll, a tool call or an owner command that comes while a step runs takes LOCK when that step
+        ends, before the steps after it (TeamLock.give_way): here the pass's first step takes 0.3 s, and the write is
+        in the records when the pass's last step reads them."""
+        began, landed, write = threading.Event(), [], "a write during the pass"
+
+        def first(t0):
+            began.set()
+            time.sleep(0.3)
+
+        def last(t0):
+            landed.append(hub.q1("SELECT 1 FROM log WHERE what=?", (write,)) is not None)
+        with patch.object(hub, "end_limits", first), patch.object(hub, "tick_changes", last):
+            ticking = threading.Thread(target=hub.tick, daemon=True)
+            ticking.start()
+            self.assertTrue(began.wait(10))
+            hub.ins("INSERT INTO log(ts,agent,what) VALUES(?,'hub',?)", (hub.now(), write))
+            ticking.join(30)
+        self.assertEqual(landed, [True])
+
+    def test_a_stop_ends_the_pass_at_the_next_step_with_no_heartbeat(self):
+        """A hub that stops runs no more steps of the pass that runs, and does not say that the pass was whole."""
+        ran = []
+
+        def first(t0):
+            ran.append("the first step")
+            hub.STOPPING.set()
+        hub.kv_set("tick_ok", None)
+        with patch.object(hub, "end_limits", first), \
+                patch.object(hub, "tick_changes", lambda t0: ran.append("the last step")):
+            hub.tick()
+        self.assertEqual((ran, hub.kv_get("tick_ok")), (["the first step"], None))
+
+
+# ---------------------------------------------------------------- an owner command's turn against the timers' pass
+
+class Turn(test_config_ref.ConfigRef):
+    """An owner command whose git runs with no LOCK held (ui_command `unlocked`, which runs its act in kit_turn), beside
+    the steps of the timers' pass, which hold LOCK and not the turn of the hub's writes (KIT): on a repository in the
+    shape of the configuration ref (test_config_ref)."""
+
+    def test_a_sweep_during_an_owner_command_loses_no_change_of_team_json(self):
+        """An owner command in its turn holds no LOCK from its read of team.json to its commit, nor from its commit to
+        its apply_team. A tick step that writes team.json in that time (default_access_sweep, which gives an agent its
+        vault, and marks it given) made its commit, and the owner's commit, made from the team that it read before,
+        then went over it: the vault was gone from team.json and from the team in memory, and the mark kept the sweep
+        from giving it again (R13's second read, B1). The whole turn is a flight (kit_flying): the sweep waits for its
+        next pass, and a writer that holds LOCK alone and does not ask is refused (KIT_BUSY)."""
+        key = "age1" + "q" * 58
+        hub.kv_set("default_desktop:vps", 1)        # the vault alone is this agent's default to give
+        _, current, _ = hub.team_view(hub.kit_revision(fresh=True))
+        read, go, owner, done = threading.Event(), threading.Event(), [], []
+        real_view = hub.team_view
+
+        def team_view(rev):             # the owner command stops after its read of team.json
+            seen = real_view(rev)
+            if threading.get_ident() in owner and not read.is_set():
+                read.set()
+                go.wait(30)
+            return seen
+
+        def command():
+            owner.append(threading.get_ident())
+            try:
+                with hub.kit_turn():
+                    done.append(hub.save_agent_settings("vps", {"can": ["shell", "web"], "base_sha256": current}))
+            except BaseException as e:
+                done.append(e)
+        with patch.object(hub, "team_view", team_view), \
+                patch.object(hub, "vault_grant", lambda name, team, t0=None: {"ready": True}), \
+                patch.object(hub, "offered_store", lambda team, machine, t0=None: key), \
+                patch.dict(hub.DEFAULT_ACCESS, {"at": 0.0, "retry": {}}):
+            thread = threading.Thread(target=command, daemon=True)
+            thread.start()
+            self.addCleanup(thread.join, 30)
+            self.addCleanup(go.set)
+            self.assertTrue(read.wait(30))
+            hub.tick_slice(hub.default_access_sweep, hub.now())     # a step of the pass: LOCK, and no turn
+            with hub.LOCK, self.assertRaises(hub.KitFault) as caught:      # a writer of LOCK alone that does not ask
+                hub.commit_kit_file("team.json", self.team_bytes(title="Ops"), "A writer that holds LOCK alone")
+            self.assertEqual(caught.exception.status, 409)
+            go.set()
+            thread.join(30)
+            self.assertNotIsInstance(done[0], BaseException)
+            hub.tick_slice(hub.default_access_sweep, hub.now())     # the next pass, after the command
+        kept = json.loads((self.kit / "team.json").read_text())["agents"]["vps"]
+        self.assertEqual((kept["can"], kept.get("vault")), (["shell", "web"], "broker"))
+        self.assertEqual((hub.agents()["vps"]["can"], hub.agents()["vps"].get("vault")), (["shell", "web"], "broker"))
+        self.assertEqual(hub.kit_revision(fresh=True), self.ref(hub.CONFIG_BRANCH))
+        self.assertIsNone(hub.FLIGHT["thread"])
+
+
+if __name__ == "__main__":
+    unittest.main()

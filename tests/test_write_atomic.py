@@ -1,9 +1,11 @@
 """Every write of the hub lands whole or not at all. In-process hub, a temporary database, a set clock; no AI calls.
 
-`hub.q` commits. So a read or a probe reached from inside a `transaction()` commits the half-written rows around it,
-and the transaction's promise is gone — the caller believes it wrote the task, the lesson or the closed case together
-or not at all, and in fact it wrote the first half. Five separate instances of that were found in one day, each one
-fixed by `read_rows`, and each one was found by reading. Reading does not scale to 69 transactions.
+A commit reached from inside a `transaction()` commits the half-written rows around it, and the transaction's promise
+is gone — the caller believes it wrote the task, the lesson or the closed case together or not at all, and in fact it
+wrote the first half. Until R13 (1 December 2026) `hub.q` committed: five separate instances of that were found in one
+day, each one fixed by `read_rows`, and each one was found by reading. Since R13 `q` and `ins` join a transaction that
+is open (`commit_unless_tx`), and a transaction inside a transaction is a savepoint of it (`write_tx`), so neither is a
+commit; every other commit still is. Reading does not scale to 69 transactions.
 
 So `Structure` measures the property instead: it reads hub.py **and every module of this folder that hub.py imports**,
 follows every call a transaction body makes, and names the ones that can reach anything that commits. It needs no
@@ -45,6 +47,9 @@ def load_tests(loader, _tests, _pattern):
 # `anything.commit()` is a commit, whatever the connection is called.
 
 COMMIT = ("", "c", "commit")
+# The hub's own writers that join a transaction that is open, and commit only outside one (R13): q and ins commit
+# through commit_unless_tx, and a write_tx inside a write_tx is a savepoint. A call of them is no commit path.
+JOINS = {("hub", "f", name) for name in ("commit_unless_tx", "write_tx", "savepoint", "transaction", "committed")}
 PARSED = {}         # source text -> its tree (parsed); Structure.tearDownClass empties it
 
 
@@ -154,10 +159,9 @@ def commit_paths(sources, start="hub"):
     """[(module, line, the function it is in, the transaction's line, the call, the path down to the commit)] for
     every call a transaction body makes that can reach a commit.
 
-    Nothing is listed by hand: the seed is the functions that call `<connection>.commit()` themselves — q, ins,
-    record_session_tokens, memory_search_probe and `transaction` — and the rest is the closure of that. `transaction`
-    is in the seed on purpose, because a transaction inside a transaction commits the outer one's work, which is the
-    same defect wearing the other hat."""
+    Nothing is listed by hand but JOINS: the seed is the functions that call `<connection>.commit()` themselves — the
+    hub's commit(), and any other — and the rest is the closure of that, except through JOINS, which commit only where
+    no transaction is open."""
     if isinstance(sources, str):
         sources = {start: sources}
     trees = {m: parsed(src) for m, src in sources.items()}
@@ -174,8 +178,8 @@ def commit_paths(sources, start="hub"):
     for kind, table in (("f", funcs), ("m", methods)):
         for (module, name), bodies in table.items():
             key = (module, kind, name)
-            edges[key] = {k for b in bodies for k, _ in calls_in(b, module, *scope[module], seen)}
-            if COMMIT in edges[key]:
+            edges[key] = {k for b in bodies for k, _ in calls_in(b, module, *scope[module], seen)} - JOINS
+            if COMMIT in edges[key] and key not in JOINS:
                 commits.add(key)
     growing = True
     while growing:
@@ -212,7 +216,7 @@ def commit_paths(sources, start="hub"):
 
 
 WRITE_SQL = re.compile(r"\s*(INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER)\b", re.I)
-HOLDERS = ("LOCK", "transaction", "committed")
+HOLDERS = ("LOCK", "transaction", "committed", "write_tx")
 
 
 def sql_start(node):
@@ -313,8 +317,8 @@ class Structure(unittest.TestCase):
         self.assertIn("hub", sources)
         found = commit_paths(sources)
         self.assertEqual([], found, "A transaction() body reaches something that commits, so it writes its first "
-                                    "half on its own. Use read_rows for a read, and a plain DB.execute for a write "
-                                    "that belongs to the transaction:\n"
+                                    "half on its own. q, ins and a write_tx join the transaction; a call of commit() "
+                                    "does not:\n"
                          + "\n".join(f"  {module}.py:{line} in {fn}() (transaction at {tx}) calls {called}(): {how}"
                                      for module, line, fn, tx, called, how in found))
 
@@ -365,19 +369,25 @@ class Structure(unittest.TestCase):
                                            "    DB.commit()\n"})
         self.assertEqual([("hub", 5, "t_write", 4, "tool_catalog", "tool_catalog -> commit()")], found)
 
-    def test_a_transaction_inside_a_transaction_is_caught_too(self):
-        found = commit_paths("def transaction():\n"
-                             "    yield\n"
-                             "    DB.commit()\n"
-                             "\n"
-                             "def inner():\n"
-                             "    with transaction():\n"
-                             "        DB.execute('INSERT INTO rows(x) VALUES(1)')\n"
-                             "\n"
-                             "def outer():\n"
-                             "    with transaction():\n"
-                             "        inner()\n")
-        self.assertEqual([("hub", 11, "outer", 10, "inner", "inner -> transaction -> commit()")], found)
+    def test_a_writer_that_joins_is_no_path_and_one_that_commits_past_it_is(self):
+        """R13: q joins an open transaction through commit_unless_tx, which commits only outside one. A q that called
+        commit() itself again would land a transaction's first half at its first read, as before R13."""
+        joined = ("def commit():\n"
+                  "    DB.commit()\n"
+                  "\n"
+                  "def commit_unless_tx():\n"
+                  "    if not TX.open:\n"
+                  "        commit()\n"
+                  "\n"
+                  "def q(sql):\n"
+                  "    {}\n"
+                  "\n"
+                  "def t_write(a):\n"
+                  "    with transaction():\n"
+                  "        q('SELECT 1')\n")
+        self.assertEqual([], commit_paths(joined.format("commit_unless_tx()")))
+        self.assertEqual([("hub", 13, "t_write", 12, "q", "q -> commit -> commit()")],
+                         commit_paths(joined.format("commit()")))
 
     def test_a_library_call_of_the_same_name_is_not_one_of_the_hubs(self):
         """`row.get(...)` is sqlite3.Row.get and not hub.get, and `", ".join(...)` is str.join. Without this the
@@ -511,37 +521,39 @@ class Guard(Base):
                                      hub.q1("SELECT COUNT(*) n FROM attempts")["n"],
                                      hub.q1("SELECT COUNT(*) n FROM events WHERE kind='conversation'")["n"]))
 
-    def test_a_commit_inside_a_transaction_refuses_and_takes_nothing_with_it(self):
-        """The other half: a write that commits at once (q, q1, ins, emit, kv_get, kv_set, log, committed) inside an
-        open transaction landed its half-written rows. The structural check above reads the calls that resolve by
-        name; this holds the ones it cannot see (a dispatch table, a callback)."""
-        for name, call in (("q", lambda: hub.q("SELECT 1")), ("ins", lambda: hub.ins("INSERT INTO log(ts,agent,what) "
-                                                                                     "VALUES(1,'hub','x')")),
-                           ("emit", lambda: hub.emit("vps", "say", "x")), ("kv_get", lambda: hub.kv_get("db_id")),
-                           ("kv_set", lambda: hub.kv_set("half", "1")), ("log", lambda: hub.log("hub", "x")),
-                           ("committed", lambda: hub.committed().__enter__())):
-            with self.subTest(commits=name):
-                with self.assertRaises(RuntimeError) as caught:
+    def test_a_write_that_commits_alone_joins_a_transaction_and_its_error_takes_back_both(self):
+        """The other half: a write that commits at once outside a transaction (q, q1, ins, emit, kv_get, kv_set, log, a
+        committed or a transaction inside it) landed its half-written rows inside one until it was refused there; since
+        R13 it joins the transaction, and the transaction's error takes back the first half and its own row. The
+        structural check above reads the calls that resolve by name; this holds the ones it cannot see (a dispatch
+        table, a callback). A call of commit() itself inside one is still refused."""
+        def inner_write():
+            with hub.committed():
+                hub.DB.execute("INSERT INTO log(ts,agent,what) VALUES(1,'hub','the inner write')")
+        for name, call in (("q", lambda: hub.q("UPDATE notes SET text='the first half'")),
+                           ("ins", lambda: hub.ins("INSERT INTO log(ts,agent,what) VALUES(1,'hub','the inner write')")),
+                           ("emit", lambda: hub.emit("vps", "say", "the inner write")),
+                           ("kv_get", lambda: hub.kv_get("db_id")), ("kv_set", lambda: hub.kv_set("half", "1")),
+                           ("log", lambda: hub.log("hub", "the inner write")), ("committed", inner_write)):
+            with self.subTest(joins=name):
+                with self.assertRaises(ValueError):
                     with hub.LOCK, hub.transaction():
                         hub.DB.execute("INSERT INTO notes(task,agent,ts,text) VALUES(1,'vps',1,'the first half')")
                         call()
-                self.assertIn("inside an open transaction()", str(caught.exception))
+                        self.assertTrue(hub.DB.in_transaction)      # nothing committed it
+                        raise ValueError("the transaction fails after both")
                 self.assertIsNone(hub.q1("SELECT 1 FROM notes WHERE text='the first half'"))
-        hub.kv_set("whole", "1")                # and outside one they commit, as they always did
-        self.assertEqual(hub.kv_get("whole"), "1")
-
-    def test_a_transaction_inside_a_transaction_refuses_before_it_writes(self):
-        """One connection has one transaction: the inner block's commit was the outer block's commit too."""
+                self.assertEqual((hub.q1("SELECT COUNT(*) n FROM log WHERE what='the inner write'")["n"],
+                                  hub.q1("SELECT COUNT(*) n FROM events WHERE text='the inner write'")["n"],
+                                  hub.kv_get("half")), (0, 0, None))
         with self.assertRaises(RuntimeError) as caught:
             with hub.LOCK, hub.transaction():
-                hub.DB.execute("INSERT INTO notes(task,agent,ts,text) VALUES(1,'vps',1,'outer')")
-                with hub.transaction():
-                    hub.DB.execute("INSERT INTO notes(task,agent,ts,text) VALUES(1,'vps',1,'inner')")
-        self.assertIn("does not nest", str(caught.exception))
-        self.assertEqual(0, hub.q1("SELECT COUNT(*) n FROM notes")["n"])
-        with hub.LOCK, hub.transaction():       # and the next one opens as usual
-            hub.DB.execute("INSERT INTO notes(task,agent,ts,text) VALUES(1,'vps',1,'next')")
-        self.assertEqual(1, hub.q1("SELECT COUNT(*) n FROM notes")["n"])
+                hub.DB.execute("INSERT INTO notes(task,agent,ts,text) VALUES(1,'vps',1,'the first half')")
+                hub.commit()
+        self.assertIn("inside an open transaction()", str(caught.exception))
+        self.assertIsNone(hub.q1("SELECT 1 FROM notes WHERE text='the first half'"))
+        hub.kv_set("whole", "1")                # and outside one they commit, as they always did
+        self.assertEqual(hub.kv_get("whole"), "1")
 
     def test_the_writers_that_said_inside_a_transaction_in_other_words_refuse_outside_one(self):
         """The audit of 7 November 2026: nine more said "inside chat_route's transaction", "inside the run's
@@ -589,14 +601,61 @@ class Guard(Base):
         self.assertEqual(1, hub.q1("SELECT COUNT(*) n FROM notes WHERE text='whole'")["n"])
 
     def test_the_guard_counts_the_transaction_and_not_the_lock(self):
-        """getattr(TX, "open", 0) and not DB.in_transaction: sqlite3 opens its implicit transaction at the first
-        statement, so a helper that is the FIRST write of a transaction would see in_transaction False and refuse.
-        resource_record is exactly that: grant_resource's transaction holds nothing else."""
+        """getattr(TX, "open", 0) and not DB.in_transaction: a plain DB.execute write under LOCK alone leaves an
+        implicit transaction of sqlite3 open, which no block will commit or take back as one, so a helper that wrote
+        into it would see in_transaction True and write. Since R13 a transaction() is open from its first line (BEGIN
+        IMMEDIATE), before its first write: resource_record, which is grant_resource's only write, passes there."""
         with hub.LOCK, hub.transaction():
-            self.assertFalse(hub.DB.in_transaction)     # nothing written yet
-            hub.in_transaction("a helper")              # and the guard lets it through anyway
+            self.assertTrue(hub.DB.in_transaction)      # nothing written yet, and the transaction is open
+            hub.in_transaction("a helper")
         with hub.LOCK:
-            self.assertRaises(RuntimeError, hub.in_transaction, "a helper")
+            hub.DB.execute("INSERT INTO notes(task,agent,ts,text) VALUES(1,'vps',1,'a stray write')")
+            try:
+                self.assertTrue(hub.DB.in_transaction)
+                self.assertRaises(RuntimeError, hub.in_transaction, "a helper")
+            finally:
+                hub.rollback()
+
+    def test_a_callers_own_rollback_takes_back_its_block_and_a_rollback_past_it_is_a_loss(self):
+        """A caller's own rollback() inside its transaction() takes back what its block wrote, and the block ends with
+        no error: test_people's read of a role does it, to show that person_access commits nothing, and so may a
+        writer that finds it must not write. Inside a nested block it takes back that block's writes alone, and the
+        outer block commits its own. Bug (R13's fourth round): rollback() ended SQLite's whole transaction there, with
+        every savepoint, and the block's end raised TX_LOST for that caller's own rollback. A DB.rollback() that goes
+        past rollback() is SQLite's loss to the block, as a full disk is: its end raises TX_LOST and commits nothing of
+        the block, the writes after it included, also when it came in a nested block that the outer one went past."""
+        def write(text):
+            hub.DB.execute("INSERT INTO notes(task,agent,ts,text) VALUES(1,'vps',1,?)", (text,))
+
+        def notes():
+            return [r["text"] for r in hub.q("SELECT text FROM notes ORDER BY id")]
+        with hub.transaction():
+            write("taken back")
+            hub.rollback()
+            self.assertTrue(hub.DB.in_transaction)      # the block goes on in its own transaction
+            write("after the rollback")
+        with hub.transaction():
+            write("the outer block's")
+            with hub.transaction():
+                write("the inner block's")
+                hub.rollback()
+            write("the outer block's, after it")
+        kept = ["after the rollback", "the outer block's", "the outer block's, after it"]
+        self.assertEqual((notes(), hub.DB.in_transaction), (kept, False))
+        for nested in (False, True):
+            with self.subTest(nested=nested):
+                with self.assertRaises(RuntimeError) as caught:
+                    with hub.transaction():
+                        write("lost")
+                        if nested:
+                            with self.assertRaises(RuntimeError):       # and the outer block goes past it
+                                with hub.transaction():
+                                    hub.DB.rollback()
+                        else:
+                            hub.DB.rollback()
+                        write("lost, after")
+                self.assertEqual(str(caught.exception), hub.TX_LOST)
+                self.assertEqual((notes(), hub.DB.in_transaction), (kept, False))
 
 
 class CloseCase(Base):

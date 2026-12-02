@@ -301,28 +301,41 @@ class Wakeups(test_ui_api.OwnerAPI):
         self.assertEqual(hub.q1("SELECT COUNT(*) n FROM chat_out WHERE state='queued'")["n"], 70)
 
     def traced_delivery(self, agent):
-        """GET /events/<agent>?delivery=1 on a WAL database: (its answer, the reader's statements, the writer's)."""
+        """GET /events/<agent>?delivery=1 on a WAL database: (its answer, the reader's statements in the snapshot of a
+        round (delivery_rows), the reader's others, the writer's). Since R13 the reads of one row with no LOCK
+        (db_read: kv_get, agent_key, helper_features) take the same read connection between two snapshots."""
         self.assertTrue(hub.wal_on()[0])
         hub.readers_for(self.path)
         self.addCleanup(hub.readers_for, None)
         conn, turn = hub.reader()
-        reads, writer = [], []
+        reads, writer, snapshot = [], [], []
         conn.set_trace_callback(reads.append)
         hub.reader_back(conn, turn)
         hub.DB.set_trace_callback(writer.append)
+
+        def rows(agent, worker, _real=hub.delivery_rows):
+            start = len(reads)
+            try:
+                return _real(agent, worker)
+            finally:
+                snapshot.extend(reads[start:])
+                del reads[start:]
         try:
-            status, body = self.request(f"/events/{agent}?delivery=1&wait=0", source=hub.address_of(agent))
+            with patch.object(hub, "delivery_rows", rows):
+                status, body = self.request(f"/events/{agent}?delivery=1&wait=0", source=hub.address_of(agent))
         finally:
             hub.DB.set_trace_callback(None)
             conn.set_trace_callback(None)
         self.assertEqual(status, 200, body)
-        return body, [sql for sql in reads if sql.startswith("SELECT") and "sqlite_master" not in sql], writer
+        selects = lambda sqls: [sql for sql in sqls if sql.startswith("SELECT") and "sqlite_master" not in sql]
+        return body, selects(snapshot), selects(reads), writer
 
     def test_a_delivery_reads_each_row_once_in_its_snapshot(self):
         """A worker's delivery with six messages of one take-over in a conversation's task, deposits, withdrawals and
-        jobs reads them all in two statements of one WAL snapshot (the events, then their tasks), and the writer gets
-        no read for each event: one check at the handoff reads the rows that close (delivery_still_due). An id counts
-        as SQLite's `id=?` finds it ("7", " +7 ", "7.0", "7e0", 7.0), and a held take-over keeps its messages back."""
+        jobs reads them all in two statements of one WAL snapshot (the events, then their tasks), and neither the writer
+        nor a read with no LOCK (db_read) gets a read for each event: one check at the handoff reads the rows that
+        close (delivery_still_due). An id counts as SQLite's `id=?` finds it ("7", " +7 ", "7.0", "7e0", 7.0), and a
+        held take-over keeps its messages back."""
         tid = self.task("w1")
         hub.q("UPDATE tasks SET source_message=1, source_conversation=23 WHERE id=?", (tid,))
         t0 = hub.now()
@@ -349,7 +362,7 @@ class Wakeups(test_ui_api.OwnerAPI):
         answers = [say(5) for _ in range(6)]
         for _ in range(6):
             say(6)                  # its sharing has not stopped yet (takeover_close, no ack)
-        body, reads, writer = self.traced_delivery("w1")
+        body, reads, others, writer = self.traced_delivery("w1")
         self.assertEqual(sorted(e["id"] for e in body["events"] if e["kind"] != "task"),       # and the task's start
                          sorted([*jobs, *carried, held, *answers]))
         self.assertEqual({e["window"] for e in body["events"] if e["kind"] == "say"}, {"C-23"})
@@ -359,7 +372,8 @@ class Wakeups(test_ui_api.OwnerAPI):
         per_event = ("FROM deposits WHERE id=", "FROM withdrawals WHERE id=", "FROM jobs WHERE id=",
                      "AND kind='takeover_close' AND helper_ack IS NULL", "source_conversation, source_message FROM tasks")
         handoff = [sql for sql in writer if "delivery_match" in sql]
-        self.assertEqual([sql for sql in writer if sql not in handoff and any(one in sql for one in per_event)], [])
+        self.assertEqual([sql for sql in writer + others
+                          if sql not in handoff and any(one in sql for one in per_event)], [])
         self.assertEqual(len(handoff), 1, writer)
 
     def test_a_sign_in_that_ends_after_the_snapshot_is_not_handed_out(self):
@@ -517,8 +531,7 @@ class ConnectionTopics(unittest.TestCase):
         hub.q("SELECT 1")
         state = lambda: (hub.TOPICS.seq(hub.EVERY_AGENT, "agent:gone-0", "agent:gone"), hub.CHANGE["state"])
         before = state()
-        with hub.transaction():
-            self.a.execute("BEGIN")
+        with hub.transaction():             # its BEGIN IMMEDIATE since R13 (write_tx)
             self.a.execute("SAVEPOINT inner_write")
             for n in range(1000):
                 self.a.execute("INSERT INTO events VALUES(?, ?)", (10 + n, f"gone-{n}"))

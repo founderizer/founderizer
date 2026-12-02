@@ -680,7 +680,8 @@ class OnTheHub(OwnerAPI):
         with open(hub.__file__, encoding="utf-8") as f:
             source = f.read()
         self.assertEqual(source.count("traceback.print_exc()"), 1)      # only print_fault's own
-        self.assertIn("step(fault_flush, t1)", source)
+        self.assertIn("step(fault_steps)", inspect.getsource(hub.tick))     # each pass counts the faults (R13)
+        self.assertIn("fault_flush", inspect.getsource(hub.fault_steps))
         start = inspect.getsource(hub.main)                           # read at the start, and a dying thread
         self.assertIn("diagnostics.code_id()", start)
         self.assertIn("threading.excepthook = thread_fault", start)

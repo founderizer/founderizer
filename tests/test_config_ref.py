@@ -219,9 +219,9 @@ class ConfigRef(OwnerAPI):
 
     def settings(self, **change):
         """The owner's settings write of vps (save_agent_settings) on the team.json that the hub reads now, as its
-        owner command runs it: in the turn of the hub's writes, with its git outside LOCK (ui_command unlocked). It
-        commits, then applies the team and asks the machine of vps to follow."""
-        with hub.kit_lock(), hub.kit_turn(True):
+        owner command runs it: in the turn of the hub's writes with no LOCK held (ui_command unlocked, kit_turn), so
+        that its git runs outside LOCK. It commits, then applies the team and asks the machine of vps to follow."""
+        with hub.kit_turn():
             _, current, _ = hub.team_view(hub.kit_revision(fresh=True))
             return hub.save_agent_settings("vps", dict(change, base_sha256=current))
 
@@ -807,8 +807,9 @@ class ConfigRef(OwnerAPI):
         a caller can read that refusal as final: the first review of 17 November 2026 found an owner's key swap answer
         dropped so, and a restore answered "try again". So an owner route whose act can reach commit_kit_file passes
         kit or unlocked to ui_command; any other `with LOCK:` around such a call is `with kit_lock():`; the tick,
-        which holds LOCK for each pass, calls kit_flying() first in each sweep that can commit; and a tool of the
-        table TOOLS that call_tool runs under LOCK is in KIT_TOOLS (door_fleet came on 18 November 2026 without it)."""
+        which holds LOCK for each of its steps (tick_slice), calls kit_flying() first in each sweep that can commit;
+        and a tool of the table TOOLS that call_tool runs under LOCK is in KIT_TOOLS (door_fleet came on 18 November
+        2026 without it)."""
         tree = ast.parse(Path(hub.__file__).read_text())
         defs = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
 
@@ -839,11 +840,17 @@ class ConfigRef(OwnerAPI):
                 if not (isinstance(block, ast.With) and "LOCK" in [ast.unparse(i.context_expr) for i in block.items]):
                     continue
                 reach = names(ast.Module(body=block.body, type_ignores=[])) & writes
-                if owner.name != "tick" and reach:
+                if reach:
                     missing.append(f"{owner.name}: with LOCK at line {block.lineno} reaches {sorted(reach)[0]}")
-                for sweep in sorted(reach) if owner.name == "tick" else []:
-                    if "kit_flying" not in used[sweep]:
-                        missing.append(f"tick: {sweep} can commit and does not ask kit_flying()")
+        # Each step of tick runs under LOCK of its own (tick_slice): the function that a step(...) names, and what
+        # fault_steps runs under its one hold
+        steps = [call for call in ast.walk(defs["tick"]) if isinstance(call, ast.Call) and
+                 getattr(call.func, "id", None) == "step"]
+        self.assertGreater(len(steps), 50, "the scan found too few steps: its pattern no longer matches tick")
+        sweeps = {ast.unparse(call.args[0]) for call in steps} | used["fault_steps"]
+        for sweep in sorted(sweeps & writes):
+            if "kit_flying" not in used[sweep]:
+                missing.append(f"tick: {sweep} can commit and does not ask kit_flying()")
         # call_tool runs a tool's function from TOOLS under `kit_lock() if name in KIT_TOOLS else LOCK`, except the
         # tools of its tuple that names deliver_result, which it runs with no lock (commit_kit_file takes the turn then)
         free = next(t for t in ({e.value for e in c.comparators[0].elts} for c in ast.walk(defs["call_tool"])

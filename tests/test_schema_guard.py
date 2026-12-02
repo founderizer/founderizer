@@ -168,6 +168,80 @@ class CheckSchema(unittest.TestCase):
         names = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
         self.assertIn("trigger_open_run", names)        # it ran the migration, on the copy
 
+    def reworded(self, path, *indexes):
+        """The records at `path` with each of `indexes` ((name, words)) made again in those older words, as a release
+        of before made it: IF NOT EXISTS then kept those words for ever."""
+        db = sqlite3.connect(path)
+        for name, words in indexes:
+            db.execute(f"DROP INDEX {name}")
+            db.execute(words)
+        db.commit()
+        db.close()
+        return path
+
+    def words(self, path, name):
+        db = sqlite3.connect(path)
+        try:
+            return db.execute("SELECT sql FROM sqlite_master WHERE type='index' AND name=?", (name,)).fetchone()[0]
+        finally:
+            db.close()
+
+    def test_an_index_in_older_words_is_made_again_in_this_code_s_words(self):
+        """lanes/area-hub-core.md, item 3 of its known limits: a database kept an index's first words (IF NOT EXISTS),
+        so a change of the words of a partial index left it on the old ones, and the read that the new words were for
+        on a scan. Here task_stop_unsent (migrate's) has the end states of before, which the timer's read of the ended
+        tasks (STOPS_UNSENT) cannot use, and task_follows (SCHEMA's) another clause: the check, which is the start's
+        migrate, makes both again in this code's words, and the read goes through its index again."""
+        path = fleet_database(self.root / "older.db")
+        self.assertEqual(self.check(path)[0], 0)        # the first start: migrate's indexes too
+        older = [("task_stop_unsent", "CREATE INDEX task_stop_unsent ON tasks(id) WHERE state IN "
+                                      "('completed','failed') AND stop_sent=0"),
+                 ("task_follows", "CREATE INDEX task_follows ON tasks(follows) WHERE follows > 0")]
+        self.reworded(path, *older)
+        db = sqlite3.connect(path)
+        plan = " ".join(r[3] for r in db.execute("EXPLAIN QUERY PLAN " + hub.STOPS_UNSENT))
+        db.close()
+        self.assertNotIn("task_stop_unsent", plan)      # the older words: a scan of every task
+        code, out = self.check(path)
+        self.assertEqual((code, releases.schema_summary(out)), (0, (0, [])))
+        self.assertEqual(hub.index_words(self.words(path, "task_stop_unsent")),
+                         hub.index_words(f"CREATE INDEX IF NOT EXISTS task_stop_unsent ON tasks(id) WHERE "
+                                         f"{hub.STOP_UNSENT}"))
+        self.assertEqual(hub.index_words(self.words(path, "task_follows")),
+                         hub.index_words("CREATE INDEX IF NOT EXISTS task_follows ON tasks(follows) WHERE follows IS "
+                                         "NOT NULL"))
+        db = sqlite3.connect(path)
+        plan = " ".join(r[3] for r in db.execute("EXPLAIN QUERY PLAN " + hub.STOPS_UNSENT))
+        log = [r[0] for r in db.execute("SELECT what FROM log WHERE what LIKE 'the index %'")]
+        db.close()
+        self.assertIn("task_stop_unsent", plan)
+        self.assertEqual(sorted(log), [f"the index {name} had other words in the records than in this code, so it "
+                                       f"was made again" for name in ("task_follows", "task_stop_unsent")])
+        self.assertEqual(self.check(path)[0], 0)        # and a start after it makes nothing again
+        db = sqlite3.connect(path)
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM log WHERE what LIKE 'the index %'").fetchone()[0], 2)
+        db.close()
+
+    def test_new_words_that_the_rows_refuse_leave_the_older_index_and_name_the_step(self):
+        """A UNIQUE index whose new words two rows break (here two open cases of one key, which the older words left
+        out) is a refused step, as every step that the customer's rows refuse, and the drop of the older index goes
+        back with it: the database keeps an index, never none."""
+        path = fleet_database(self.root / "refused.db")
+        older = "CREATE UNIQUE INDEX duty_case_open ON duty_cases(responsibility, key) WHERE state='open' AND key<>'x'"
+        self.reworded(path, ("duty_case_open", older))
+        db = sqlite3.connect(path)
+        for n in (1, 2):
+            db.execute("INSERT INTO duty_cases(id,responsibility,key,title,source,state,opened,by) "
+                       "VALUES(?,7,'x','A case','a watch','open',?,'hub')", (n, n))
+        db.commit()
+        db.close()
+        code, out = self.check(path)
+        refused, says = releases.schema_summary(out)
+        self.assertEqual((code, refused), (1, 1))
+        self.assertIn("duty_case_open", says[0])
+        self.assertIn("UNIQUE constraint failed", says[0])
+        self.assertEqual(self.words(path, "duty_case_open"), older)
+
 
 # ---------------------------------------------------------------- the floor under the check
 

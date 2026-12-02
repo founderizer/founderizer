@@ -1434,8 +1434,9 @@ class Conversations(Base):
                 "event_id) VALUES('studio',?,'desk','risk','That street floods.','now','now',?,?,?)",
                 (w, t0, str(uuid.uuid4()), line))
         # ... and the owner's change of her, with a note; a pause of her conversation, whose receipt has her newest
-        # message; the outcome of her task that the owner settled; and her reminder, which the owner paused
-        noted = dict(self.command(), id=ana, note="Lives at Calle Zafiro 7.")
+        # message; the outcome of her task that the owner settled; and her reminder, which the owner paused. The
+        # change's request id, which its row keeps, holds her card's digits as a random id can (the check below)
+        noted = dict(self.command(request_id=str(uuid.UUID(int=0x4242))), id=ana, note="Lives at Calle Zafiro 7.")
         noted.pop("text")
         self.assertEqual(self.request("/ui/people", noted)[0], 200)
         commands = {f"/ui/conversations/{cid}": {"action": "pause"},
@@ -1558,7 +1559,11 @@ class Conversations(Base):
                                                      "holds", "restart_holds", "questions", "ui_controls")
                  for r in hub.q(f"SELECT * FROM {table}")]
         self.assertIn("Good day from Bea", " ".join(said))
-        self.assertEqual([w for w in ("Zafiro", "4242", "Hello") if w in " ".join(said)], [])
+        # each of her words as a word: a whole row has its request ids, hashes and times too, whose digits held "4242"
+        # in about one run of 25 (R13's ship run of 2 December 2026 failed on one), and the owner's change of her
+        # holds it in its request id on purpose (above)
+        self.assertEqual([w for w in ("Zafiro", "4242", "Hello")
+                          if re.search(rf"(?<![\w.-]){w}(?![\w-])", " ".join(said))], [])
         # what each of those records is stays: the turn of the late session, the call's method and status, the
         # lead's own line, and the owner's own answer to her card (hers goes, with her name)
         turn = hub.turn_state(w, 1)

@@ -148,17 +148,44 @@ class TeamLock:
     that holds the lock, is not asked again."""
     def __init__(self):
         self.lock = threading.RLock()
+        self.waiting = 0                    # the threads that wait for the lock now (give_way)
+        self.count_lock = threading.Lock()  # held only while `waiting` changes
 
     def acquire(self, blocking=True, timeout=-1):
         agent = CALL.agent
         if agent is None or self.lock._is_owned():      # no request of one agent, or a take from inside
-            return self.lock.acquire(blocking, timeout)
-        if not self.lock.acquire(blocking, timeout):
+            return self.take(blocking, timeout)
+        if not self.take(blocking, timeout):
             return False
         if agent not in agents():
             self.lock.release()
             raise Left(agent)
         return True
+
+    def take(self, blocking, timeout):
+        """The take of the lock itself, counted in `waiting` while it waits: a free lock is taken at once."""
+        if self.lock.acquire(False):
+            return True
+        if not blocking:
+            return False
+        with self.count_lock:
+            self.waiting += 1
+        try:
+            return self.lock.acquire(True, timeout)
+        finally:
+            with self.count_lock:
+                self.waiting -= 1
+
+    def give_way(self, most):
+        """For a thread that holds no lock and takes it again soon, such as the timers' pass between two of its steps
+        (tick): the threads that wait for the lock now take it first, for at most `most` seconds. A thread that let go
+        of a lock can take it again before a thread that waited for it wakes, and so on at each step of the pass, so
+        that a tool call waited for the whole pass all the same."""
+        time.sleep(0)
+        if self.waiting:
+            deadline = time.monotonic() + most
+            while self.waiting and time.monotonic() < deadline:
+                time.sleep(0.0002)
 
     def release(self):
         self.lock.release()
@@ -864,117 +891,6 @@ EFFECTFUL = ("execute", "edit", "delete", "move", "other")
 UUID_TEXT = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 
-# ---------------------------------------------------------------- database
-
-def q(sql, args=()):
-    if SNAP.conn is not None:           # a read of the state, from its own moment of the records (state_moment)
-        return SNAP.conn.execute(sql, args).fetchall()
-    return execute_committed(sql, args)
-
-
-def execute_committed(sql, args, insert=False):
-    """One statement on the hub's writer, committed: its rows, or with `insert` its lastrowid. A statement that SQLite
-    refuses raises, and what it wrote is gone with it (commit)."""
-    with LOCK:
-        ensure_topics_wired()
-        cursor = DB.execute(sql, args)
-        result = cursor.lastrowid if insert else cursor.fetchall()
-        commit()
-        return result
-
-
-def q1(sql, args=()):
-    rows = q(sql, args)
-    return rows[0] if rows else None
-
-
-def ins(sql, args=()):
-    return execute_committed(sql, args, insert=True)
-
-
-def read_rows(sql, args=()):
-    """A read that commits nothing, so it is safe inside a transaction() as well as outside one.
-
-    start_text reads an agent's own memories and notes, and admit_task calls start_text inside its transaction: the
-    task, its first attempt and its start event are written together or not at all. q() commits at once, so a q() on
-    that path would commit the half-written task. test_runtime and test_triggers measure exactly that. The lock is
-    the same reentrant one that q() and transaction() take, so a read from a request thread that holds none is safe
-    too: see_earlier_work reads from there."""
-    if SNAP.conn is not None:           # a read of the state, from its own moment of the records (state_moment)
-        return SNAP.conn.execute(sql, args).fetchall()
-    with LOCK:
-        return DB.execute(sql, args).fetchall()
-
-
-def read_row(sql, args=()):
-    rows = read_rows(sql, args)
-    return rows[0] if rows else None
-
-
-SQLITE_INTEGER = re.compile(r"([+-]?)([0-9]+)")
-SQLITE_NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")     # no two parts that
-                                                                                            # take the same digits
-SQLITE_SPACE = " \t\n\v\f\r"        # what SQLite skips around a number in text (sqlite3AtoF)
-
-
-def sqlite_id(value):
-    """The integer row id that `id=?` finds for a value of event metadata, as SQLite's integer affinity reads it: an
-    int (not a bool), a whole finite float, or text of a decimal number in ASCII with SQLite's spaces around it, such
-    as "7", " +7 ", "0007", "7.0" or "7e0". None for anything else, and for a number outside a 64-bit row id."""
-    if isinstance(value, str):
-        text = value.strip(SQLITE_SPACE)
-        integer = SQLITE_INTEGER.fullmatch(text)
-        if integer:                             # digits alone: exactly, without float's rounding
-            digits = integer.group(2).lstrip("0") or "0"
-            if len(digits) > 19:
-                return None
-            value = int(integer.group(1) + digits)
-        elif SQLITE_NUMBER.fullmatch(text):
-            value = float(text)
-        else:
-            return None
-    if isinstance(value, float):
-        if not math.isfinite(value) or not value.is_integer():
-            return None
-        value = int(value)
-    if isinstance(value, int) and not isinstance(value, bool) and -(1 << 63) <= value < (1 << 63):
-        return value
-    return None
-
-
-def rows_in(sql, ids, *args):
-    """Read all distinct row ids with one bound parameter, including batches above SQLite's variable limit."""
-    ids = sorted({n for value in ids if (n := sqlite_id(value)) is not None})
-    if not ids:
-        return []
-    return read_rows(sql.format("SELECT value FROM json_each(?)"), (*args, json.dumps(ids)))
-
-
-@contextlib.contextmanager
-def transaction():
-    """Plain DB.execute statements that commit together or not at all. q, q1, ins, emit and kv_get each commit at
-    once, so none of them may run inside; read_rows is the read that may. commit() refuses them (no_commit_inside).
-
-    It does not nest. The one connection has one transaction, so an inner block's commit was the outer block's
-    commit too: it landed the outer block's half-written rows, and the outer rollback could undo only what came
-    after it. An inner block is refused instead, before it writes anything."""
-    with LOCK:
-        if getattr(TX, "open", 0):
-            raise RuntimeError("transaction() does not nest: an inner block's commit commits the outer block's "
-                               "half-written rows. Inside one, call the *_rows form of the write, which joins it.")
-        ensure_topics_wired()
-        TX.open = 1
-        try:
-            yield
-            TX.open = 0         # the one commit that no_commit_inside lets through: this block's own
-            commit()
-        except BaseException:
-            rollback()
-            raise
-        finally:
-            TX.open = 0
-
-
 # ---------------------------------------------------------------- a read of the state from one moment, without LOCK
 #
 # GET /ui/state reads the whole state for each open Mac app every 3 seconds, and it read it under LOCK: every other
@@ -997,8 +913,9 @@ class Snapshot(threading.local):
 SNAP = Snapshot()
 READERS = {"db": None, "path": None, "turn": 0, "idle": [], "told": None}   # readers_for: read connections of DB
 READERS_LOCK = threading.Lock()         # held only while READERS changes, never with LOCK
-READERS_KEPT = 4                        # idle read connections kept open: more than the reads of the state and of the
-                                        # phone's page (Handler.ui_mobile) at one time; a read beyond them opens its own
+READERS_KEPT = 16                       # idle read connections kept open: more than the reads of the state, of the
+                                        # phone's page (Handler.ui_mobile) and db_read at one time; a read beyond them
+                                        # opens its own
 # The most bytes that the WAL file keeps after SQLite starts it again from its beginning. While reads of the state
 # follow each other with no gap, a writer cannot start it again, and it grows; it does not get smaller by itself after.
 WAL_MOST = 64 * 1024 * 1024
@@ -1024,6 +941,17 @@ def wal_on():
     return True, None
 
 
+def wal_file():
+    """True when DB's records are a file in WAL mode, which a connection of its own can read while DB writes."""
+    try:
+        with LOCK:
+            main = [r for r in DB.execute("PRAGMA database_list").fetchall() if r[1] == "main"]
+            mode = str(DB.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+    except (sqlite3.Error, AttributeError, TypeError):
+        return False
+    return bool(main and main[0][2]) and mode == "wal"
+
+
 def secure_delete_on():
     """Text that the hub clears or deletes is written over in the tables of the records' file (PRAGMA secure_delete),
     whatever this build of SQLite does by itself: person_remove clears a person's words, and a copy of the file must
@@ -1039,7 +967,11 @@ def secure_delete_on():
 def readers_for(path):
     """Read connections of the records at `path`, for DB as it is now, or none at all with None. main() calls it once
     the records are in WAL mode (wal_on): a reader of records in another journal mode would hold back every writer. A
-    connection open from before is closed, and a busy one is closed when it comes back (reader_back)."""
+    connection open from before is closed, and a busy one is closed when it comes back (reader_back). Records that are
+    no file in WAL mode get none either (wal_file): a connection of its own to an in-memory database opens another,
+    empty one, and db_read and a read of the state then read under LOCK."""
+    if path is not None and not wal_file():
+        path = None
     with READERS_LOCK:
         idle = READERS["idle"]
         READERS.update(db=DB if path else None, path=path, turn=READERS["turn"] + 1, idle=[], told=None)
@@ -1423,19 +1355,21 @@ def counted():
 
 
 def no_commit_inside():
-    """Refuse a commit while this thread has a transaction() open: it would land that transaction's half-written rows,
+    """Refuse a commit while this thread has a write_tx() open: it would land that transaction's half-written rows,
     and the rollback after a later error could not take them back. Four reads that committed (a q() for a flag, a
     count or a capability probe) were found on transaction paths in one day, each one looking innocent, so the rule
-    is held here and not by each caller."""
+    is held here and not by each caller. Since R13 q and ins join the open transaction instead of a commit
+    (commit_unless_tx), and so does every writer that commits through them: only a call of commit() itself meets
+    this."""
     if getattr(TX, "open", 0):
         raise RuntimeError("This commits at once, inside an open transaction(), and would land its half-written rows. "
-                           "Inside one, a read is read_rows or read_row, a write is DB.execute and a message is "
-                           "event_rows.")
+                           "Inside one, q, ins, kv_set, emit and log join it, and only its own end commits it.")
 
 
 def commit():
-    """DB.commit(), counted: every write commits through here, transaction() or committed(). Never inside an open
-    transaction() (no_commit_inside), and only from the thread that holds LOCK (held).
+    """DB.commit(), counted: every write commits through here, at the end of a write_tx() or after the statement of a
+    q or an ins (commit_unless_tx). Never inside an open write_tx() (no_commit_inside), and only from the thread that
+    holds LOCK (held).
 
     What it changed is what this connection's triggers wrote into temp.hub_pending (topics_wire), which is part of the
     transaction: a failed statement, a ROLLBACK TO and a rollback take those rows back with the rows that they name.
@@ -1467,18 +1401,30 @@ def commit():
 
 
 def rollback():
-    """DB.rollback(): what it undid is no change, and moves no topic. Only from the thread that holds LOCK (held)."""
+    """DB.rollback(): what it undid is no change, and moves no topic. Only from the thread that holds LOCK (held).
+
+    Inside an open write_tx() of this thread it takes back what the innermost block wrote so far (ROLLBACK TO its
+    savepoint, whose marks in temp.hub_pending go too), and the block goes on in the same transaction: its end commits
+    what it writes after, and an outer block keeps its own writes. Until R13's fourth round it ended SQLite's whole
+    transaction there, with every block's savepoint, and the end of the block then raised TX_LOST, as after an error on
+    which SQLite ends the transaction: a caller's own rollback() is no such loss. When SQLite has ended the transaction
+    already (its savepoint is gone), that loss stands (TX.lost): the block's end raises TX_LOST, and commits nothing."""
     held("rollback()")
+    depth = getattr(TX, "open", 0)
+    if depth:
+        try:
+            DB.execute(f"ROLLBACK TO write_tx_{depth - 1}")
+            return
+        except sqlite3.OperationalError:
+            TX.lost = True
     DB.rollback()
     TOPICS.undo(DB)
 
 
-@contextlib.contextmanager
 def committed():
-    """The same write boundary as transaction(), with the committing callers' guard."""
-    no_commit_inside()
-    with transaction():
-        yield
+    """write_tx() by the name of the `with DB:` that it was until R13: one commit, or a rollback on an error. A *_rows
+    writer may run inside it (in_transaction), and it nests as write_tx does."""
+    return write_tx()
 
 
 def change_token():
@@ -1528,8 +1474,242 @@ def held(what):
                            f"thread's open transaction would take its rows. Put the call in a `with LOCK:` block.")
 
 
+# ---------------------------------------------------------------- database
+#
+# One connection writes the records (DB), and LOCK lets one writer at a time use it (R13 of the architecture plan of 1
+# December 2026). Writes that must land together are one `with write_tx():` block: one transaction, which takes
+# SQLite's write lock at its first line (BEGIN IMMEDIATE) and commits at its end, or rolls back on an error. A write_tx
+# inside a write_tx of the same thread is a savepoint of it, and q, q1, ins, kv_get, kv_set, emit and log inside one
+# join it: nothing commits it but its own end. Outside one, q and ins commit a write at once, and a read commits
+# nothing. A read that needs no row that its own thread has not committed, and must not wait for the writers, is
+# db_read: a read connection of its own (reader), with no LOCK at all. kv_get and the reads of one row by its key
+# (get_task, agent_key, duty_row, case_row, trigger_row, helper_features and the like) read through it, so that a
+# thread that holds LOCK reads its own view, and any other reads with none.
+
+def commit_unless_tx():
+    """After the statement of a q or an ins: what it wrote commits now, unless a write_tx() of this thread holds it,
+    whose end commits it. A read leaves nothing open, so it commits nothing. Until R13 each read committed, which
+    inside a transaction was refused (no_commit_inside), so that every read on a transaction's path had to be
+    read_rows. Rows that an earlier plain DB.execute of this thread left open outside a transaction land with it, as
+    they did."""
+    if DB.in_transaction and not getattr(TX, "open", 0):
+        commit()
+
+
+@contextlib.contextmanager
+def write_tx():
+    """One write transaction of the records: the writes of its block commit together at its end, or none of them does
+    when the block raises, which it raises again. It holds LOCK, the turn of the one writer, for its whole block, and
+    takes SQLite's write lock at its first line (BEGIN IMMEDIATE), so that what the block reads and what it writes
+    after are of one moment of the records. Rows that this thread left open before it (a plain DB.execute outside a
+    transaction) commit with it, as they did with transaction().
+
+    Inside an open one of the same thread it is a savepoint of that one: its writes land with the outer block's
+    commit, and an error in it takes back its own writes alone, with their wake-ups (WaitTopics) and their count of a
+    change (counted), before the error goes on to the outer block, which may go on. Until R13 a transaction inside a
+    transaction was refused, because its commit was the outer one's too; a savepoint has no commit of its own.
+
+    An error on which SQLite ends the whole transaction (a full disk, SQLITE_FULL) takes back what the block wrote
+    before it, also when the block goes past the error. The block then commits none of its writes: its end rolls back
+    and raises (TX.lost). Until R13's second round the writes after such an error began a new transaction, which the
+    end committed alone: the second half of the block with no first half. A savepoint marks the loss when it finds no
+    transaction, or cannot take back its own writes alone; and the block's own savepoint (write_tx_0), which no new
+    transaction holds, finds it at the end: so does a DB.rollback() that a caller made past rollback(). The block's own
+    rollback() takes back its own writes alone, and is no loss (rollback). commit() stays refused inside one
+    (no_commit_inside), and so does a thread without LOCK (held)."""
+    with LOCK:
+        depth = getattr(TX, "open", 0)
+        if depth:
+            with savepoint(depth):
+                yield
+            return
+        ensure_topics_wired()
+        if not DB.in_transaction:
+            DB.execute("BEGIN IMMEDIATE")
+        DB.execute("SAVEPOINT write_tx_0")
+        TX.open, TX.lost = 1, False
+        try:
+            yield
+            try:
+                DB.execute("RELEASE write_tx_0")    # gone with the transaction that SQLite ended under the block
+            except sqlite3.OperationalError:
+                TX.lost = True
+            if TX.lost:
+                raise RuntimeError(TX_LOST)
+            TX.open = 0         # the one commit that no_commit_inside lets through: this block's own
+            commit()
+        except BaseException:
+            TX.open = 0
+            rollback()
+            raise
+        finally:
+            TX.lost = False
+
+
+TX_LOST = ("SQLite ended this write_tx()'s transaction on an error that the block went past, and took back what the "
+           "block wrote before it: nothing of it was committed.")
+
+
+@contextlib.contextmanager
+def savepoint(depth):
+    """The block of a write_tx() inside another one of the same thread, at `depth` (write_tx says what it does)."""
+    name = f"write_tx_{depth}"
+    if not DB.in_transaction:           # SQLite ended the outer transaction on an error that its block went past:
+        TX.lost = True                  # a new one here would hold the writes after that error alone
+        raise RuntimeError(TX_LOST)
+    DB.execute(f"SAVEPOINT {name}")
+    TX.open = depth + 1
+    try:
+        yield
+    except BaseException:
+        undone = False
+        if DB.in_transaction:
+            try:
+                DB.execute(f"ROLLBACK TO {name}")       # its marks in temp.hub_pending go too (topics_wire)
+                DB.execute(f"RELEASE {name}")
+                undone = True
+            except sqlite3.Error:
+                pass
+        if not undone:
+            TX.lost = True
+        raise
+    else:
+        try:
+            DB.execute(f"RELEASE {name}")
+        except sqlite3.OperationalError:        # gone with the transaction that SQLite ended under the block
+            TX.lost = True
+            raise RuntimeError(TX_LOST) from None
+    finally:
+        TX.open = depth
+
+
+def transaction():
+    """write_tx() by its first name, which most writers of the hub use: it nests since R13 (write_tx)."""
+    return write_tx()
+
+
+def q(sql, args=()):
+    """The rows of one statement through the hub's connection, under LOCK. Outside a write_tx() a write commits at once
+    and a read commits nothing (commit_unless_tx); inside one of this thread the statement joins it."""
+    if SNAP.conn is not None:           # a read of the state, from its own moment of the records (state_moment)
+        return SNAP.conn.execute(sql, args).fetchall()
+    return execute_committed(sql, args)
+
+
+def execute_committed(sql, args, insert=False):
+    """One statement on the hub's writer: its rows, or with `insert` its lastrowid. Outside a write_tx() it is
+    committed at once, and inside one of this thread it joins it (commit_unless_tx). A statement that SQLite refuses
+    raises, and what it wrote is gone with it (commit)."""
+    with LOCK:
+        ensure_topics_wired()
+        cursor = DB.execute(sql, args)
+        result = cursor.lastrowid if insert else cursor.fetchall()
+        commit_unless_tx()
+        return result
+
+
+def q1(sql, args=()):
+    rows = q(sql, args)
+    return rows[0] if rows else None
+
+
+def ins(sql, args=()):
+    return execute_committed(sql, args, insert=True)
+
+
+def read_rows(sql, args=()):
+    """A read through the hub's connection under LOCK, which commits nothing: the read of a writer that must see its
+    own transaction's rows. Since R13 q reads the same way (commit_unless_tx); the many callers that a transaction's
+    path made read_rows before then keep it. A read that need not see this thread's open rows and must not wait for
+    LOCK is db_read."""
+    if SNAP.conn is not None:           # a read of the state, from its own moment of the records (state_moment)
+        return SNAP.conn.execute(sql, args).fetchall()
+    with LOCK:
+        return DB.execute(sql, args).fetchall()
+
+
+def read_row(sql, args=()):
+    rows = read_rows(sql, args)
+    return rows[0] if rows else None
+
+
+def db_read(sql, args=()):
+    """The rows of one read that waits for no writer (R13): from a read connection of the records (reader), as SQLite
+    has them committed now, with no LOCK, while another thread may hold LOCK and its write_tx open. A read that this
+    thread's own open write_tx must see, it does not see there: so a thread that holds LOCK reads through the hub's
+    connection (read_rows), its own view with the rows that it has not committed yet, which waits for nobody either.
+    In a read of the state, its moment (SNAP). With no read connection (records that are not in WAL mode, which
+    readers_for then leaves without one, a test's own or an in-memory database, a stand-in of DB) or one that SQLite
+    does not open, it reads under LOCK, as read_rows. Its statement must only read: a read connection refuses every
+    write (query_only)."""
+    if SNAP.conn is not None:
+        return SNAP.conn.execute(sql, args).fetchall()
+    if not LOCK._is_owned():
+        try:
+            got = reader()
+        except sqlite3.Error:
+            got = None
+        if got is not None:
+            conn, turn = got
+            try:
+                rows = conn.execute(sql, args).fetchall()
+            except BaseException:
+                conn.close()
+                raise
+            reader_back(conn, turn)
+            return rows
+    return read_rows(sql, args)
+
+
+def db_read_one(sql, args=()):
+    rows = db_read(sql, args)
+    return rows[0] if rows else None
+
+
+SQLITE_INTEGER = re.compile(r"([+-]?)([0-9]+)")
+SQLITE_NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")     # no two parts that
+                                                                                            # take the same digits
+SQLITE_SPACE = " \t\n\v\f\r"        # what SQLite skips around a number in text (sqlite3AtoF)
+
+
+def sqlite_id(value):
+    """The integer row id that `id=?` finds for a value of event metadata, as SQLite's integer affinity reads it: an
+    int (not a bool), a whole finite float, or text of a decimal number in ASCII with SQLite's spaces around it, such
+    as "7", " +7 ", "0007", "7.0" or "7e0". None for anything else, and for a number outside a 64-bit row id."""
+    if isinstance(value, str):
+        text = value.strip(SQLITE_SPACE)
+        integer = SQLITE_INTEGER.fullmatch(text)
+        if integer:                             # digits alone: exactly, without float's rounding
+            digits = integer.group(2).lstrip("0") or "0"
+            if len(digits) > 19:
+                return None
+            value = int(integer.group(1) + digits)
+        elif SQLITE_NUMBER.fullmatch(text):
+            value = float(text)
+        else:
+            return None
+    if isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            return None
+        value = int(value)
+    if isinstance(value, int) and not isinstance(value, bool) and -(1 << 63) <= value < (1 << 63):
+        return value
+    return None
+
+
+def rows_in(sql, ids, *args):
+    """Read all distinct row ids with one bound parameter, including batches above SQLite's variable limit."""
+    ids = sorted({n for value in ids if (n := sqlite_id(value)) is not None})
+    if not ids:
+        return []
+    return read_rows(sql.format("SELECT value FROM json_each(?)"), (*args, json.dumps(ids)))
+
+
 def kv_get(k, default=None):
-    row = q1("SELECT v FROM kv WHERE k=?", (k,))
+    """The value of key `k`, or `default`. A thread that holds no LOCK reads it with none (db_read), as SQLite has it
+    committed now, and waits for no writer; one that holds LOCK reads its own view, its open write_tx with it (R13).
+    Until R13's second round each read took LOCK, also a read outside every write."""
+    row = db_read_one("SELECT v FROM kv WHERE k=?", (k,))
     return row["v"] if row else default
 
 
@@ -2467,7 +2647,7 @@ def shared_machine(name):
 
 def agent_key(name):
     """{sha256, created} of the agent's registered key (owner API 1.12), or None. The hub keeps only the SHA-256."""
-    row = q1("SELECT sha256, created FROM agent_keys WHERE agent=?", (name,))
+    row = db_read_one("SELECT sha256, created FROM agent_keys WHERE agent=?", (name,))
     return dict(row) if row else None
 
 
@@ -2842,7 +3022,7 @@ def owner_device_class(device):
     device is None. A device whose key came before the kind is an iPhone."""
     if device is None:
         return None
-    row = q1("SELECT kind FROM owner_devices WHERE device=?", (device,))
+    row = db_read_one("SELECT kind FROM owner_devices WHERE device=?", (device,))
     return OWNER_DEVICE_KINDS.get((row["kind"] if row else None) or "iphone", OWNER_DEVICE_KINDS["iphone"])["via"]
 
 
@@ -3715,14 +3895,13 @@ def draws_heard(app, key, value, front=False):
         row = read_row("SELECT key, db, names FROM app_draws WHERE app=?", (app,))
         wrote = (draws_row(row) if row else None) != want
         if wrote:
-            with area("quiet"):
+            with area("quiet"), write_tx():
                 if want is None:
                     DB.execute("DELETE FROM app_draws WHERE app=?", (app,))
                 else:
                     DB.execute("INSERT INTO app_draws(app,key,db,names,said) VALUES(?,?,?,?,?) ON CONFLICT(app) DO "
                                "UPDATE SET key=excluded.key, db=excluded.db, names=excluded.names, said=excluded.said",
                                (app, want[0], want[1], json.dumps(list(want[2])), now()))
-                commit()
         DRAWN["apps"][app] = want
     if wrote:
         who = "the owner's computer" if app == DRAWS_COMPUTER else f"the owner device {app.split('/', 1)[1]}"
@@ -11003,11 +11182,65 @@ def sql_steps(script):
 
 
 def sql_step(sql, problems):
-    """One schema statement, and what the database refused. It raises nothing: see build_schema."""
+    """One schema statement, and what the database refused. It raises nothing: see build_schema. An index statement
+    goes through index_step, which also makes an index again whose words changed."""
+    found = INDEX_STEP.match(sql)
+    if found:
+        return index_step(found.group(2), sql, problems)
     try:
         q(sql)
     except sqlite3.Error as e:
         problems.append(f"{' '.join(sql.split())[:160]}: {e}")
+    return problems
+
+
+# An index statement of the schema: SCHEMA's, migrate's and older_schema's are each `CREATE [UNIQUE] INDEX IF NOT
+# EXISTS <name> ON ...`. Group 2 is the name.
+INDEX_STEP = re.compile(r"\s*CREATE\s+(UNIQUE\s+)?INDEX\s+IF\s+NOT\s+EXISTS\s+([A-Za-z_][A-Za-z0-9_]*)\s+ON\s", re.I)
+
+
+def index_words(sql):
+    """The words of an index statement as SQLite keeps them in sqlite_master, for a comparison: no IF NOT EXISTS, its
+    first keywords in capitals, each run of white space as one space, and no ; at its end."""
+    words = " ".join(sql.split()).rstrip(";").rstrip()
+    first = re.match(r"(?i)CREATE (UNIQUE )?INDEX (IF NOT EXISTS )?", words)
+    if first:
+        words = ("CREATE UNIQUE INDEX " if first.group(1) else "CREATE INDEX ") + words[first.end():]
+    return words
+
+
+def index_step(name, sql, problems):
+    """One index statement of the schema, and what the database refused: the index `name` is made when the database has
+    no index of that name, and made again when it has one in other words (lanes/area-hub-core.md, item 3 of its known
+    limits). IF NOT EXISTS kept an index's first words for ever: a change of the words of a partial index (TERMINAL,
+    ENDED_STATES, OLDER_OPEN, STOP_UNSENT, JOB_EVENT_KINDS) left task_open, task_owner_open, task_stop_unsent or
+    event_job on the old words, and the reads that its new words were for on scans. The drop and the new index are one
+    transaction: a new index that the rows refuse (a UNIQUE one over two equal rows) leaves the old one in place, and
+    is a refused step, as every step of the schema."""
+    try:
+        row = q1("SELECT sql FROM sqlite_master WHERE type='index' AND name=?", (name,))
+        if row is None or row["sql"] is None:
+            q(sql)
+        elif index_words(row["sql"]) != index_words(sql):
+            with write_tx():
+                DB.execute(f'DROP INDEX "{name}"')
+                DB.execute(sql)
+            log("hub", f"the index {name} had other words in the records than in this code, so it was made again")
+    except sqlite3.Error as e:
+        problems.append(f"{' '.join(sql.split())[:160]}: {e}")
+    return problems
+
+
+def repair_indexes(problems):
+    """SCHEMA's own index statements, each through index_step, at the end of migrate(): an index of SCHEMA whose words
+    the records keep from an older release is made again with this code's words. build_schema runs them through
+    sql_step already, and migrate then leaves this out; a database whose tables came from SCHEMA as one script (a
+    test's own) gets it here. The indexes of migrate and older_schema go through sql_step, and so through index_step,
+    each time."""
+    for statement in sql_steps(SCHEMA):
+        found = INDEX_STEP.match(statement)
+        if found:
+            index_step(found.group(2), statement, problems)
     return problems
 
 
@@ -11035,7 +11268,7 @@ def build_schema():
     problems = []
     for statement in sql_steps(SCHEMA):
         sql_step(statement, problems)
-    problems += migrate() + teams_schema()
+    problems += migrate(schema_stepped=True) + teams_schema()
     # the triggers of the long waits on the tables of the Teams parts too, which came after migrate's (topics_wire)
     return problems + [one for one in topics_wire(DB, again=True) if one not in problems]
 
@@ -11064,10 +11297,12 @@ def check_schema(path):
     return 1 if problems else 0
 
 
-def migrate():
+def migrate(schema_stepped=False):
     """Add only the columns needed by an existing pilot database, and the indexes that came after it.
 
-    It returns the steps this database refused, one line each, and raises nothing (build_schema says why)."""
+    It returns the steps this database refused, one line each, and raises nothing (build_schema says why).
+    schema_stepped: its caller ran SCHEMA's statements one at a time (build_schema), and with them its indexes through
+    index_step; else SCHEMA's indexes go through it here (repair_indexes)."""
     problems = []
     try:
         unready = "ready" not in {r["name"] for r in q("PRAGMA table_info(session_credentials)")}
@@ -11805,6 +12040,8 @@ def migrate():
         message_labels_rows()
     except Exception as e:      # a start goes on: such a row reads as no person's until then
         problems.append(f"the task labels: {e}")
+    if not schema_stepped:
+        repair_indexes(problems)    # SCHEMA's indexes whose words changed, after every column step
     older_schema(problems)      # the lane "A bound for the state page": last, after every column of its six tables
     row_schema(problems)        # the lane "A bound for the rest of the state page": after every column of its tables
     problems.extend(topics_wire(DB, again=True))
@@ -13237,7 +13474,7 @@ def get_task(task_id, owner=None, requester=None):
     such caller runs inside call_tool, where session_scope reads that session's context): a narrowed pair's task that
     is not that session's own (narrowed_from) answers as a task that does not exist, before the fence and the owner's
     check, whose words named its owner. The bare get_task(id) is the hub's own read, and reads every task."""
-    t = q1("SELECT * FROM tasks WHERE id=?", (task_id,))
+    t = db_read_one("SELECT * FROM tasks WHERE id=?", (task_id,))   # with no LOCK outside a write (R13)
     who = owner or requester
     if not t or (who and narrowed_from(t, session_scope(who), who)):
         raise ToolError(f"There is no task {tref(task_id)}.")
@@ -13315,7 +13552,8 @@ def silent_words(agent, last_seen, t0=None):
 
 
 def active_hold(task_id):
-    return q1("SELECT * FROM holds WHERE task=? AND state<>'released' ORDER BY id DESC LIMIT 1", (task_id,)) if task_id else None
+    return db_read_one("SELECT * FROM holds WHERE task=? AND state<>'released' ORDER BY id DESC LIMIT 1",
+                       (task_id,)) if task_id else None
 
 
 def browser_waits(agent, closed=None, alive=None):
@@ -13378,8 +13616,8 @@ def active_limit(agent, route="primary"):
     """The open usage-limit hold of one route of this agent, the newest, or None. The primary route's hold is the
     agent's own: it holds all of its work, and the apps show it as the agent's limit. A screen route's hold holds only
     the agent's screen tasks (needs_limit)."""
-    return q1(f"SELECT * FROM agent_limits WHERE agent=? AND ended IS NULL AND {LIMIT_ROUTE_SQL}=? ORDER BY id DESC "
-              f"LIMIT 1", (agent, route))
+    return db_read_one(f"SELECT * FROM agent_limits WHERE agent=? AND ended IS NULL AND {LIMIT_ROUTE_SQL}=? ORDER BY "
+                       f"id DESC LIMIT 1", (agent, route))
 
 
 def needs_route(agent, needs, held=False, usage=NOT_READ):
@@ -14393,7 +14631,7 @@ def tools_never_came(t, t0):
 def turn_end_sweep(t0):
     """The tick's reconcile of the turn-end check (plan C9): each open task whose current attempt has a stored turn
     end that was not decided yet, as after a hub restart between the store and the decision."""
-    for t in q(f"SELECT * FROM tasks WHERE {OPEN_TASK}"):
+    for t in q(TASKS_OPEN):
         state = turn_state(t["id"], t["attempt"])
         if state and not state.get("running") and state.get("turns") and \
                 kv_get(f"turn_checked:{t['id']}") != f"{t['attempt']}:{state['turns']}":
@@ -15286,12 +15524,15 @@ def restart_continue(hold_id):
     log("hub", f"restarted {name} for {r['by']} from H-{hold_id}: attempt {t['attempt'] + 1}")
 
 
+RESTARTS_PENDING = "SELECT * FROM restart_holds WHERE state='pending' ORDER BY hold"   # restart_sweep's rows
+
+
 def restart_sweep(t0):
     """The restarts that wait. One whose stop is confirmed continues (also after a hub restart). One whose stop the
     helper did not report waits for that report with no cut (plan C6): a helper that cannot complete the stop
     reports it, and an offline helper is told at its offline notice. A helper without START_ONCE keeps the old cut
     at the hub's silence time."""
-    for r in q("SELECT * FROM restart_holds WHERE state='pending' ORDER BY hold"):
+    for r in q(RESTARTS_PENDING):
         h = q1("SELECT h.*, t.owner, t.title FROM holds h JOIN tasks t ON t.id=h.task WHERE h.id=?", (r["hold"],))
         if h and h["state"] == "requested":
             if START_ONCE not in helper_features(h["owner"]) and t0 - r["created"] > CFG["silence"]:
@@ -25356,6 +25597,9 @@ def t_discuss_need(agent, a):
             f"to the item comes as its own message.{again}")
 
 
+NEEDS_AWAITING = "SELECT * FROM needs WHERE answer IS NULL AND awaits IS NOT NULL ORDER BY id"   # need_wait_sweep's
+
+
 def need_wait_sweep(t0):
     """The end of a card's wait for the manager that its own calls did not end (owner API 1.316, feature need_updates),
     from the tick, at events and never at a time. The owner, 22 November 2026: after his Needs clarification message
@@ -25366,7 +25610,7 @@ def need_wait_sweep(t0):
     - the manager read his words (awaits_told) and a turn of its ended after that: the hub asks it once (awaits_asked);
     - it read that ask and a turn of its ended after that too: the wait ends, and the manager's next second look names
       the card (need_look_sweep), which then clears awaits_asked."""
-    rows = q("SELECT * FROM needs WHERE answer IS NULL AND awaits IS NOT NULL ORDER BY id")
+    rows = q(NEEDS_AWAITING)
     if not rows:
         return
     mgr = manager_name()
@@ -28424,10 +28668,13 @@ def deposit_refusal(r):
     return None
 
 
+DEPOSITS_OPEN = "SELECT * FROM deposits WHERE finished IS NULL"         # expire_deposits' rows
+
+
 def expire_deposits(t0):
     """A copy that its machine did not take in DEPOSIT_WAIT is dropped, and so is one that its machine may not take
     any more (deposit_refusal): no broker could take it, or no agent there holds it."""
-    for r in q("SELECT * FROM deposits WHERE finished IS NULL"):
+    for r in q(DEPOSITS_OPEN):
         why = "Its server did not take it in a week." if t0 - r["created"] > DEPOSIT_WAIT else deposit_refusal(r)
         if why:
             finish_deposit(r, False, why, t0)
@@ -29731,10 +29978,13 @@ def finish_withdrawal(row, ok, text, t0=None):
                       f"{'done' if ok else 'failed: ' + text}")
 
 
+WITHDRAWALS_OPEN = "SELECT * FROM withdrawals WHERE finished IS NULL"   # expire_withdrawals' rows
+
+
 def expire_withdrawals(t0):
     """A withdrawal that its machine did not take in WITHDRAW_WAIT is dropped, and so is one whose carrier lost its
     broker access: no broker could take it any more."""
-    for r in q("SELECT * FROM withdrawals WHERE finished IS NULL"):
+    for r in q(WITHDRAWALS_OPEN):
         why = ("Its server did not take it in a week." if t0 - r["created"] > WITHDRAW_WAIT else
                f"{r['agent']} has no broker access any more." if agents().get(r["agent"], {}).get("vault") != "broker"
                else None)
@@ -32993,6 +33243,10 @@ def chat_inbound(m):
     return result
 
 
+CHATS_SENDING = ("SELECT id, account, given, begun, files FROM chat_out WHERE kind='message' AND state='sending' AND "
+                 "given IS NOT NULL ORDER BY id")      # chat_sweep's rows
+
+
 def chat_sweep(t0):
     """A message item that the bridge has sent nothing of for 120 seconds becomes unknown, and one that carries files
     150 seconds more for each file (CHAT-APPS.md 20): the bridge uploads each one before it sends it. The bridge sends
@@ -33002,8 +33256,7 @@ def chat_sweep(t0):
     that waits counts from when the hub gave it out, so the items that a bridge lost when it stopped all become unknown
     when the first of them does, and never one after another."""
     busy = set()            # the accounts with an item that is still being sent, in the order of the items
-    for r in q("SELECT id, account, given, begun, files FROM chat_out WHERE kind='message' AND state='sending' AND "
-               "given IS NOT NULL ORDER BY id"):
+    for r in q(CHATS_SENDING):
         if r["begun"] is None and r["account"] in busy:
             continue
         files = len(json.loads(r["files"] or "[]"))
@@ -34269,10 +34522,9 @@ def waits_on_message(task_id):
 
 def wait_over(m, end, said):
     """End the wait of one waited message and tell its asking task once, while that task is open. Committing."""
-    with LOCK:
+    with write_tx():
         ended = DB.execute("UPDATE agent_messages SET wait_end=? WHERE id=? AND wait_end IS NULL",
                            (end, m["id"])).rowcount
-        commit()
     if not ended:
         return
     if q1(f"SELECT 1 FROM tasks WHERE id=? AND {OPEN_TASK}", (m["sender_task"],)):
@@ -34329,12 +34581,15 @@ def end_waits(task_id):
     tags_check(task_id)                 # owner feature agent_tags: the manager hears of a tagged agent left out
 
 
+WAITS_OPEN = "SELECT * FROM agent_messages WHERE waits=1 AND wait_end IS NULL"      # wait_sweep's rows
+
+
 def wait_sweep(t0):
     """A waited message to an agent that is no longer active will get no answer: its asker is told once. Nor will one
     to an agent whose Shell box is off from an agent outside its reporting line, which its chat cannot answer, unless
     it is a question about a report (ask_reporter), which a session of its own answers: four such waits stood for a
     day and more on 12 November 2026, from before message_agent refused them."""
-    for m in q("SELECT * FROM agent_messages WHERE waits=1 AND wait_end IS NULL"):
+    for m in q(WAITS_OPEN):
         if not agent_active(m["recipient"]):
             wait_over(m, f"{m['recipient']} is not active", f"AM-{m['id']} will get no answer: {m['recipient']} is "
                                                           f"not active any more. Go on without it, or "
@@ -43345,6 +43600,7 @@ def t_remind(agent, a):
 GOAL_REF = re.compile(r"(?i)^\s*G-?(\d+)\s*$")
 CURRENCY = re.compile(r"[A-Z]{3}")
 OPEN_TASK = "state NOT IN (" + ",".join(f"'{s}'" for s in TERMINAL) + ")"      # made from TERMINAL, never typed
+TASKS_OPEN = f"SELECT * FROM tasks WHERE {OPEN_TASK}"       # turn_end_sweep's rows
 GOAL_ACTIONS = {"pause": (("active",), "paused"), "resume": (("paused",), "active"), "done": (("active", "paused"), "done"),
                 "drop": (("active", "paused"), "dropped"), "reopen": (("done", "dropped"), "active")}
 GOAL_OPEN = ("active", "paused")    # the goals the fleet is working on; the others are there to look back at
@@ -43611,7 +43867,7 @@ def record_session_tokens(agent, rows, runtime=None, reading=None, own=False, sc
     t0 = now()
     # the AI providers build: its account's group key
     account = (None if screen else model_group(agent)) or reading_account(reading)
-    with area("activity"), LOCK:
+    with area("activity"), write_tx():
         ids = [r["session_id"] for r in rows]
         known = {r["session_id"]: r for at in range(0, len(ids), 500) for r in read_rows(
             f"SELECT session_id, total, kind, input, cache_read, cache_write, output, calls, model, models "
@@ -43653,7 +43909,6 @@ def record_session_tokens(agent, rows, runtime=None, reading=None, own=False, sc
         slot_write(slots)
         if account:
             window_shares(agent, account, reading, t0)
-        commit()
 
 
 def session_kind(agent, session_id):
@@ -44972,14 +45227,13 @@ KIT_TERM_GRACE = 2                  # seconds from a push group's SIGTERM, which
 # after the other, as they did when LOCK held each of them for its whole git work. A thread that holds LOCK never waits
 # for KIT, because the write that holds KIT can wait for LOCK: such a thread writes in LOCK, and is refused while
 # another write runs its git without LOCK (kit_flying). An owner command whose route says so (ui_command `unlocked`)
-# runs the fetch, the clone, the commit and the push of its write without LOCK, in its turn: an Add secret held LOCK
-# for about 4 seconds of git, and the owner's state read, every tool call, every helper poll and the tick waited for
-# it (17 November 2026).
+# runs its act in its turn with no LOCK held (kit_turn), and the fetch, the clone, the commit and the push of its write
+# with none: an Add secret held LOCK for about 4 seconds of git, and the owner's state read, every tool call, every
+# helper poll and the tick waited for it (17 November 2026).
 KIT = threading.RLock()
-KIT_TURN = threading.local()        # .unlocked: the owner command that this thread runs lets its git go without LOCK
-FLIGHT = {"thread": None, "restore": False}     # the thread whose commit_kit_file runs its git without LOCK now, or
-                                                # whose restore unpacks under KIT without LOCK (ui_restore, "restore"
-                                                # True); under LOCK
+FLIGHT = {"thread": None, "restore": False}     # the thread whose turn writes without LOCK now (kit_turn, and the
+                                                # git of commit_kit_file), or whose restore unpacks under KIT without
+                                                # LOCK (ui_restore, "restore" True); under LOCK
 KIT_BUSY = "The hub is saving another change of its files now. Nothing was written: try again in a few seconds."
 # The same refusal while a restore unpacks a copy under KIT (ui_restore), which takes minutes for a large copy: "a few
 # seconds" would not be true (the hub-side second reader's R4-2, 22 November 2026).
@@ -45006,39 +45260,40 @@ def kit_lock():
 
 
 @contextlib.contextmanager
-def kit_turn(unlocked):
-    """The act of one owner command (command_run): unlocked lets the git work of its commit_kit_file run without
-    LOCK. The act keeps the turn (KIT) from its first read of the hub's files to its last step after the commit."""
-    before = getattr(KIT_TURN, "unlocked", False)
-    KIT_TURN.unlocked = bool(unlocked)
-    try:
+def kit_turn():
+    """KIT alone, with no LOCK: the turn of an owner command whose route lets the git work of its write run with no
+    lock held (ui_command `unlocked`, command_run). The act keeps the turn from its first read of the hub's files to
+    its last step after the commit; each of its steps on the records takes LOCK for itself (q, ins, write_tx and
+    apply_team do), and its commit_kit_file runs its git with none held. Until R13 such an act held LOCK, and
+    commit_kit_file let go of it at each depth in the middle of the stack (KitOutside) and took it back after each
+    stretch of git. A thread that holds LOCK already never waits for KIT (kit_lock): its act runs under that LOCK, and
+    so does its git.
+
+    The whole turn is a flight (FLIGHT, kit_flying), and not only the git of its commit_kit_file, whose own mark of the
+    flight gives this one back at its end: a writer that holds LOCK and no turn (a step of tick) never waits for KIT,
+    and between two steps of the act it would write the hub's files under it. The act's commit, made from the team
+    that it read before, then went over that write, and its apply_team put the older team in memory after it (R13's
+    second read, B1: a vault that default_access_sweep gave, gone). So such a writer is refused (KIT_BUSY), or its
+    sweep waits for its next pass, from the act's first read to its last step."""
+    if LOCK._is_owned() and not KIT._is_owned():
         yield
-    finally:
-        KIT_TURN.unlocked = before
+        return
+    with KIT:
+        with LOCK:
+            flown, FLIGHT["thread"] = FLIGHT["thread"], threading.get_ident()
+        try:
+            yield
+        finally:
+            with LOCK:
+                FLIGHT["thread"] = flown
 
 
 def kit_flying():
-    """True while another thread's commit_kit_file runs its git without LOCK: between its push and its fast-forward,
-    the ref holds a commit of the hub's own (KIT_PUSHED) that the checkout does not, and nothing may take it back or
-    write past it. Read under LOCK."""
+    """True while another thread writes the hub's files in its turn without LOCK: an owner command's act in kit_turn,
+    from its first read to its last step, and the git of a commit_kit_file outside LOCK, between whose push and
+    fast-forward the ref holds a commit of the hub's own (KIT_PUSHED) that the checkout does not. Nothing may take it
+    back or write past it then. Read under LOCK."""
     return FLIGHT["thread"] not in (None, threading.get_ident())
-
-
-class KitOutside:
-    """One stretch of commit_kit_file's git work. In an unlocked turn it lets go of LOCK, at each depth that this thread
-    holds it, and takes it back at its end, also when the stretch raises; else it changes nothing."""
-    def __init__(self, on):
-        self.on, self.depth = on, 0
-
-    def __enter__(self):
-        while self.on and LOCK._is_owned():
-            LOCK.release()
-            self.depth += 1
-
-    def __exit__(self, *exc):
-        while self.depth:
-            LOCK.acquire()              # an owner command works for no agent (CALL.agent), so it is never Left
-            self.depth -= 1
 
 
 def undo_kit_push(remote):
@@ -45528,12 +45783,13 @@ def commit_kit_file(path, data, message, more=None, author=None, allow=None, che
     or the hub's start undoes it on the ref (undo_kit_push). Before that, every later write of those files was refused
     as code that the hub does not run (7 November 2026), and the steps of the write after its commit were lost.
 
-    Each write runs in its turn (KIT, which a write from outside LOCK takes here). In the turn of an owner command whose
-    route lets it (ui_command `unlocked`), the git work runs in two stretches without LOCK (KitOutside): the checks and
-    the fetch, then the clone, the commit, the push and the fetch after it. LOCK is held for the rest: the take-in of
-    origin's newer commits, the mark (kv_set takes it), the fast-forward of the checkout and the act's steps around
-    the write. So the checkout still moves only under LOCK, and while the stretches run, a writer that holds LOCK
-    without a turn is refused (kit_flying) and nothing takes the pushed commit back (undo_kit_push).
+    Each write runs in its turn (KIT, which a write from outside LOCK takes here). A write whose caller holds no LOCK
+    (an owner command whose route lets it, ui_command `unlocked`, which runs its act in kit_turn; an agent's knowledge
+    or skill; a task's output) runs its git with no lock held: the checks and the fetch, then the clone, the commit,
+    the push and the fetch after it. It takes LOCK for the rest alone: the take-in of origin's newer commits, the mark
+    (kv_set takes it), and the fast-forward of the checkout with its marks. So the checkout still moves only under
+    LOCK, and while the git runs (FLIGHT), a writer that holds LOCK without a turn is refused (kit_flying) and nothing
+    takes the pushed commit back (undo_kit_push). A caller that holds LOCK runs all of it under that LOCK.
 
     **A release that a run of this hub sent, and whose end nobody saw yet** (release_attempts), can be what the ref
     holds and the checkout does not. Its commit is taken in as other commits are (release_sent_here), and the write
@@ -45570,149 +45826,154 @@ def commit_kit_file(path, data, message, more=None, author=None, allow=None, che
                 return commit_kit_file(path, data, message, more, author, allow, check, pushing)
         if kit_flying():                # LOCK alone never waits for KIT: refused, before it reads or writes anything
             raise KitFault(409, KIT_BUSY_RESTORE if FLIGHT["restore"] else KIT_BUSY)
-    unlocked = KIT._is_owned() and LOCK._is_owned() and getattr(KIT_TURN, "unlocked", False) and check is None \
-        and not getattr(TX, "open", 0)
-    out = KitOutside(unlocked)
+    # Outside LOCK in its turn (an owner command of kit_turn, an agent's knowledge or skill, a task's output), its git
+    # runs with no lock held, and LOCK is taken for its steps on the records and on the checkout alone. Its caller
+    # holds LOCK else, and it all runs under that (R13: until then an owner command held LOCK here, and KitOutside let
+    # go of it at each depth in the middle of the stack, and took it back after each stretch of git).
+    outside = not LOCK._is_owned()
     fleet = any(fleet_code(one) for one in [path, *(more or {})])
-    if unlocked:
-        FLIGHT["thread"] = threading.get_ident()
+    if outside:
+        with LOCK:
+            flown, FLIGHT["thread"] = FLIGHT["thread"], threading.get_ident()
     try:
-        with out:
-            rev = first = kit_revision(fresh=True)  # no write moves the checkout outside its turn: LOCK adds nothing
-            if git_kit("status", "--porcelain", "--untracked-files=no")[1]:
-                raise Refusal(409, "the hub checkout has local changes")
-            code, _, err = git_kit("fetch", "-q", "origin", timeout=60)
-            if code != 0:
-                raise KitFault(502, "the hub could not fetch its repository: " + err[-200:])
-            branch = config_ref()
+        rev = first = kit_revision(fresh=True)  # no write moves the checkout outside its turn: LOCK adds nothing
+        if git_kit("status", "--porcelain", "--untracked-files=no")[1]:
+            raise Refusal(409, "the hub checkout has local changes")
+        code, _, err = git_kit("fetch", "-q", "origin", timeout=60)
+        if code != 0:
+            raise KitFault(502, "the hub could not fetch its repository: " + err[-200:])
+        branch = config_ref()
+        code, remote, _ = git_kit("rev-parse", f"origin/{branch}")
+        if code != 0:
+            raise Refusal(409, f"origin has no {branch} ref: the hub's configuration ref is missing")
+        # The hub's own write, whose push landed and whose steps after it never ran, is taken back before anything
+        # else.
+        if remote != rev and remote == kv_get(KIT_PUSHED) and \
+                git_kit("merge-base", "--is-ancestor", rev, remote)[0] == 0:
+            problem = undo_kit_push(remote)
+            if problem:             # it can pass: each next write tries the undo again
+                raise KitFault(409, f"origin/{branch} ends with a write of the hub's own that the hub could "
+                                    f"not take back: {problem}")
+            rev = kit_revision(fresh=True)
             code, remote, _ = git_kit("rev-parse", f"origin/{branch}")
             if code != 0:
                 raise Refusal(409, f"origin has no {branch} ref: the hub's configuration ref is missing")
-            # The hub's own write, whose push landed and whose steps after it never ran, is taken back before anything
-            # else.
-            if remote != rev and remote == kv_get(KIT_PUSHED) and \
-                    git_kit("merge-base", "--is-ancestor", rev, remote)[0] == 0:
-                problem = undo_kit_push(remote)
-                if problem:             # it can pass: each next write tries the undo again
-                    raise KitFault(409, f"origin/{branch} ends with a write of the hub's own that the hub could "
-                                        f"not take back: {problem}")
+        with kit_lock():    # the take-in moves the checkout, which moves only under LOCK
+            if remote != rev:
+                ahead = git_kit("merge-base", "--is-ancestor", rev, remote)[0] == 0
+                sent = False
+                if not (ahead and same_code(rev, remote)):
+                    sent = ahead and release_sent_here(rev, remote)
+                    if not sent:
+                        raise Refusal(409, f"origin/{branch} " + ("carries changes that the hub does not run" if ahead
+                                                                  else "lacks commits that the hub has"))
+                    if release_applying():
+                        raise KitFault(409, RELEASE_LANDS)
+                problem = move_kit(remote)
+                if problem:
+                    raise Refusal(409, f"the hub could not take in origin/{branch}: {problem}")
                 rev = kit_revision(fresh=True)
-                code, remote, _ = git_kit("rev-parse", f"origin/{branch}")
-                if code != 0:
-                    raise Refusal(409, f"origin has no {branch} ref: the hub's configuration ref is missing")
-        if remote != rev:
-            ahead = git_kit("merge-base", "--is-ancestor", rev, remote)[0] == 0
-            sent = False
-            if not (ahead and same_code(rev, remote)):
-                sent = ahead and release_sent_here(rev, remote)
-                if not sent:
-                    raise Refusal(409, f"origin/{branch} " + ("carries changes that the hub does not run" if ahead else
-                                                              "lacks commits that the hub has"))
-                if release_applying():
-                    raise KitFault(409, RELEASE_LANDS)
-            problem = move_kit(remote)
-            if problem:
-                raise Refusal(409, f"the hub could not take in origin/{branch}: {problem}")
-            rev = kit_revision(fresh=True)
-            if rev != remote:
-                raise Refusal(409, f"the hub checkout did not reach origin/{branch}")
-            if sent:
-                # The hub's process still runs the code before it: new sessions wait from here, as for a release that
-                # a look found (release_holds_starts), and the look puts it in place at the first tick that no turn runs
-                _release["look"] = True
-                release_found(_release["found"] or now())
+                if rev != remote:
+                    raise Refusal(409, f"the hub checkout did not reach origin/{branch}")
+                if sent:
+                    # The hub's process still runs the code before it: new sessions wait from here, as for a release
+                    # that a look found (release_holds_starts), and the look puts it in place at the first tick that
+                    # no turn runs
+                    _release["look"] = True
+                    release_found(_release["found"] or now())
         if check:
             check(rev)
-        with out:
-            code, url, _ = git_kit("remote", "get-url", "origin")
-            url = kit_origin_path(url) if code == 0 else url     # as config_kit_origin reads it, not from the clone
-            tmp = tempfile.mkdtemp(prefix=kit_clone_prefix())
-            try:
-                name, mail = (f"Fleet agent {author}", f"{author}@fleet.invalid") if author else \
-                    ("Fleet owner", "owner@fleet.invalid")
-                program, env = kit_git()    # no configuration of the user's: git takes author.* over user.*
-                who = [w for key in ("user", "author", "committer") for w in
-                       ("-c", f"{key}.name={name}", "-c", f"{key}.email={mail}")]
+        code, url, _ = git_kit("remote", "get-url", "origin")
+        url = kit_origin_path(url) if code == 0 else url     # as config_kit_origin reads it, not from the clone
+        tmp = tempfile.mkdtemp(prefix=kit_clone_prefix())
+        try:
+            name, mail = (f"Fleet agent {author}", f"{author}@fleet.invalid") if author else \
+                ("Fleet owner", "owner@fleet.invalid")
+            program, env = kit_git()    # no configuration of the user's: git takes author.* over user.*
+            who = [w for key in ("user", "author", "committer") for w in
+                   ("-c", f"{key}.name={name}", "-c", f"{key}.email={mail}")]
 
-                def tgit(*args):
-                    r = subprocess.run([program, "-C", tmp + "/kit", *who, *args], capture_output=True, text=True,
-                                       timeout=60, stdin=subprocess.DEVNULL, env=env)
-                    return r.returncode, r.stdout.strip(), r.stderr.strip()
+            def tgit(*args):
+                r = subprocess.run([program, "-C", tmp + "/kit", *who, *args], capture_output=True, text=True,
+                                   timeout=60, stdin=subprocess.DEVNULL, env=env)
+                return r.returncode, r.stdout.strip(), r.stderr.strip()
 
-                def tpush(*args):
-                    return kit_push([program, "-C", tmp + "/kit", *args])
-                r = subprocess.run([program, "clone", "-q", "--shared", kit_dir(), tmp + "/kit"], capture_output=True,
-                                   text=True, timeout=60, stdin=subprocess.DEVNULL, env=env)
-                if r.returncode != 0 or tgit("checkout", "-q", rev)[0] != 0:
-                    raise Refusal(500, "the hub could not prepare the change")
-                staged, failed = True, None
-                for one, content in [(path, data), *(more or {}).items()]:
-                    if content is None:
-                        # a removal that a landed push of before made already stages nothing (task outputs)
-                        staged = staged and tgit("rm", "-q", "--ignore-unmatch", "--", one)[0] == 0
-                    else:
-                        os.makedirs(os.path.dirname(os.path.join(tmp, "kit", one)), exist_ok=True)
-                        with open(os.path.join(tmp, "kit", one), "wb") as f:
-                            f.write(content)
-                        staged = staged and tgit("add", "-f", one)[0] == 0
-                    failed = failed or (None if staged else one)    # the refusal names the file that git refused
-                if staged:
-                    kit_names(tgit, [one for one, content in [(path, data), *(more or {}).items()]
-                                     if content is not None], allow is not None)
-                # The revision holds these bytes already: a push of this write that landed with no answer (a time
-                # limit), taken in above. No commit, so its next try after a KitFault ends well.
-                same = staged and tgit("diff", "--cached", "--quiet")[0] == 0
-                if not same:
-                    if not staged or tgit("commit", "-q", "-m", message)[0] != 0:
-                        raise Refusal(500, f"the hub could not commit {failed or path}")
-                    commit = tgit("rev-parse", "HEAD")[1]
-                    if not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", commit or ""):
-                        raise KitFault(500, "git gave no id of the new commit, so nothing was pushed")
-                    if fleet:           # before the push: one that lands with no answer is the hub's own all the same
-                        with area("quiet"):
-                            kv_set(KIT_PUSHED, commit)
-                    if pushing:         # a restore keeps the commit before the push (config_keyed_restoring)
-                        pushing(commit, "pushing")
-                    code, said, err = tpush("push", "--porcelain", "-q", url, f"HEAD:{branch}")
-                    # git's status line of this branch alone (stdout): a hook's words, a path, a tag beside it are
-                    # no refusal of it
-                    status = "\n".join(line for line in said.split("\n") if line.startswith("!\t") and
-                                       line.split("\t")[1:2] == [f"HEAD:refs/heads/{branch}"])
-                    if code != 0 and pushing and status and kit_ref_lacks(url, branch, commit):
-                        pushing(commit, "rejected")     # the push ended, git refused it, and git says the ref lacks it
-                    if code != 0:
-                        told = (status + "\n" + err).strip()
-                        if "[remote rejected]" in status and "cannot lock ref" not in told:
-                            raise Refusal(409, "the push failed: " + told[-200:])   # the remote refused it: final
-                        if "cannot lock ref" in told:   # a git that a kill ended inside its ref transaction
-                            raise KitFault(409, f"the push failed: {told[-200:]} (if no git of the hub runs, the "
-                                                f"lock file refs/heads/{branch}.lock in {url} is left over: remove it)")
-                        # another write came first (rejected), or git failed: the next try goes on top
-                        raise KitFault(409 if "rejected" in status or "non-fast-forward" in status else 502,
-                                       "the push failed: " + told[-200:])
-            except subprocess.TimeoutExpired:
-                raise KitFault(502, "git did not answer in time")
-            finally:
-                shutil.rmtree(tmp, ignore_errors=True)
-            fetched = same or git_kit("fetch", "-q", "origin", timeout=60)[0] == 0
-        if same:
-            if rev != first:
-                changed()               # the take-in of origin's newer commits
-            return rev
-        if not fetched or move_kit(commit):     # it can pass: the next write takes the commit back, or in
-            raise KitFault(500, f"{path} is in origin as {commit[:12]}, but the hub checkout did not fast-forward: "
-                                + ("the hub takes that commit back, so make the change again" if fleet else
-                                   "the hub takes it in at its next write"))
-        if fleet:
-            with area("quiet"):
-                q("DELETE FROM kv WHERE k=? AND v=?", (KIT_PUSHED, commit))
-        kit_revision(fresh=True)
-        changed()                   # a profile, a knowledge file or team.json: not in the database (live_changes)
-        TOPICS.bump("kit")          # a write that waits to go on top of this one goes now (commit_outputs)
-        return commit
+            def tpush(*args):
+                return kit_push([program, "-C", tmp + "/kit", *args])
+            r = subprocess.run([program, "clone", "-q", "--shared", kit_dir(), tmp + "/kit"], capture_output=True,
+                               text=True, timeout=60, stdin=subprocess.DEVNULL, env=env)
+            if r.returncode != 0 or tgit("checkout", "-q", rev)[0] != 0:
+                raise Refusal(500, "the hub could not prepare the change")
+            staged, failed = True, None
+            for one, content in [(path, data), *(more or {}).items()]:
+                if content is None:
+                    # a removal that a landed push of before made already stages nothing (task outputs)
+                    staged = staged and tgit("rm", "-q", "--ignore-unmatch", "--", one)[0] == 0
+                else:
+                    os.makedirs(os.path.dirname(os.path.join(tmp, "kit", one)), exist_ok=True)
+                    with open(os.path.join(tmp, "kit", one), "wb") as f:
+                        f.write(content)
+                    staged = staged and tgit("add", "-f", one)[0] == 0
+                failed = failed or (None if staged else one)    # the refusal names the file that git refused
+            if staged:
+                kit_names(tgit, [one for one, content in [(path, data), *(more or {}).items()]
+                                 if content is not None], allow is not None)
+            # The revision holds these bytes already: a push of this write that landed with no answer (a time
+            # limit), taken in above. No commit, so its next try after a KitFault ends well.
+            same = staged and tgit("diff", "--cached", "--quiet")[0] == 0
+            if not same:
+                if not staged or tgit("commit", "-q", "-m", message)[0] != 0:
+                    raise Refusal(500, f"the hub could not commit {failed or path}")
+                commit = tgit("rev-parse", "HEAD")[1]
+                if not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", commit or ""):
+                    raise KitFault(500, "git gave no id of the new commit, so nothing was pushed")
+                if fleet:           # before the push: one that lands with no answer is the hub's own all the same
+                    with area("quiet"):
+                        kv_set(KIT_PUSHED, commit)
+                if pushing:         # a restore keeps the commit before the push (config_keyed_restoring)
+                    pushing(commit, "pushing")
+                code, said, err = tpush("push", "--porcelain", "-q", url, f"HEAD:{branch}")
+                # git's status line of this branch alone (stdout): a hook's words, a path, a tag beside it are
+                # no refusal of it
+                status = "\n".join(line for line in said.split("\n") if line.startswith("!\t") and
+                                   line.split("\t")[1:2] == [f"HEAD:refs/heads/{branch}"])
+                if code != 0 and pushing and status and kit_ref_lacks(url, branch, commit):
+                    pushing(commit, "rejected")     # the push ended, git refused it, and git says the ref lacks it
+                if code != 0:
+                    told = (status + "\n" + err).strip()
+                    if "[remote rejected]" in status and "cannot lock ref" not in told:
+                        raise Refusal(409, "the push failed: " + told[-200:])   # the remote refused it: final
+                    if "cannot lock ref" in told:   # a git that a kill ended inside its ref transaction
+                        raise KitFault(409, f"the push failed: {told[-200:]} (if no git of the hub runs, the "
+                                            f"lock file refs/heads/{branch}.lock in {url} is left over: remove it)")
+                    # another write came first (rejected), or git failed: the next try goes on top
+                    raise KitFault(409 if "rejected" in status or "non-fast-forward" in status else 502,
+                                   "the push failed: " + told[-200:])
+        except subprocess.TimeoutExpired:
+            raise KitFault(502, "git did not answer in time")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        fetched = same or git_kit("fetch", "-q", "origin", timeout=60)[0] == 0
+        with kit_lock():    # the fast-forward of the checkout, and its marks
+            if same:
+                if rev != first:
+                    changed()               # the take-in of origin's newer commits
+                return rev
+            if not fetched or move_kit(commit):     # it can pass: the next write takes the commit back, or in
+                raise KitFault(500, f"{path} is in origin as {commit[:12]}, but the hub checkout did not fast-forward: "
+                                    + ("the hub takes that commit back, so make the change again" if fleet else
+                                       "the hub takes it in at its next write"))
+            if fleet:
+                with area("quiet"):
+                    q("DELETE FROM kv WHERE k=? AND v=?", (KIT_PUSHED, commit))
+            kit_revision(fresh=True)
+            changed()                   # a profile, a knowledge file or team.json: not in the database (live_changes)
+            TOPICS.bump("kit")          # a write that waits to go on top of this one goes now (commit_outputs)
+            return commit
     finally:
-        if unlocked:
-            FLIGHT["thread"] = None     # under LOCK: each stretch took it back at its end
+        if outside:
+            with LOCK:
+                FLIGHT["thread"] = flown
 
 
 # A long profile (the design "An agent keeps its own rules", version 2, slice 1; the owner's yes of 20 November 2026 to
@@ -52502,11 +52763,11 @@ def cref(c):
 
 
 def duty_row(duty_id):
-    return q1("SELECT * FROM responsibilities WHERE id=?", (duty_id,))
+    return db_read_one("SELECT * FROM responsibilities WHERE id=?", (duty_id,))
 
 
 def case_row(case_id):
-    return q1("SELECT * FROM duty_cases WHERE id=?", (case_id,))
+    return db_read_one("SELECT * FROM duty_cases WHERE id=?", (case_id,))
 
 
 def duty_ref(value):
@@ -55773,6 +56034,9 @@ def case_reminder_over(rem, said, t0):
                                            f"{said}"))
 
 
+CASE_REMINDERS_DUE = "SELECT * FROM case_reminders WHERE done IS NULL AND due<=? ORDER BY due, id"    # its rows
+
+
 def case_reminder_notices(t0):
     """One session for each time of a case that came (case_reminder): for the case's key, in its open case or in a
     new case of that key, inside the pool of the duty's line watch, as report_notices starts the session of a covered
@@ -55781,7 +56045,7 @@ def case_reminder_notices(t0):
     whose key got a later session that completed starts nothing, and neither does one of a duty that is retired or
     has no watch of lines any more. A time whose start raises is logged and left for the next tick, so that it stops
     no other time. Called with LOCK held."""
-    for rem in q("SELECT * FROM case_reminders WHERE done IS NULL AND due<=? ORDER BY due, id", (t0,)):
+    for rem in q(CASE_REMINDERS_DUE, (t0,)):
         try:
             case_reminder_start(rem, t0)
         except Exception as e:      # noqa: BLE001 -- one time's fault is that time's
@@ -56048,6 +56312,10 @@ def t_ask_reporter(agent, a):
     return said
 
 
+REPORT_QUESTIONS_OPEN = ("SELECT rq.message, rq.report FROM report_questions rq JOIN agent_messages m ON "
+                         "m.id=rq.message WHERE rq.task IS NULL AND m.wait_end IS NULL ORDER BY rq.message")    # rows
+
+
 def report_question_sweep(t0):
     """One session for each question about a report that has none yet, in the duty that reported, for the report's
     ticket: in the ticket's open case, or in a new case of that key, inside the pool of that duty's line watch, as
@@ -56056,8 +56324,7 @@ def report_question_sweep(t0):
     One that no session can answer gets no answer, and its asker is told once: a duty that is retired, that another
     agent holds now or that has no line watch, and a reporter whose Shell box is on now. A question whose start
     raises is logged and left for the next tick, so that it stops no other question. Called with LOCK held."""
-    for rq in q("SELECT rq.message, rq.report FROM report_questions rq JOIN agent_messages m ON m.id=rq.message "
-                "WHERE rq.task IS NULL AND m.wait_end IS NULL ORDER BY rq.message"):
+    for rq in q(REPORT_QUESTIONS_OPEN):
         try:
             report_question_start(rq, t0)
         except Exception as e:      # noqa: BLE001 -- one question's fault is that question's
@@ -56570,14 +56837,14 @@ def memory_search_probe():
     index recall searches with a scan, which is what it has always done — the same answer, read linearly.
 
     **And at startup, not lazily.** It was in memory_search_ready, which memory_indexed calls from inside
-    t_remember's transaction, and the DB.commit() here committed that half-written lesson. That is the fourth time
+    t_remember's transaction, and the commit here committed that half-written lesson. That is the fourth time
     today that a read or a write on a transaction's path has committed it; migrate runs outside every transaction.
     It holds LOCK itself, as every commit must (held)."""
     with LOCK:
         try:
-            DB.execute("CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(text, prevents, about, "
-                       "content='memories', content_rowid='id', tokenize='unicode61')")
-            commit()
+            with write_tx():
+                DB.execute("CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(text, prevents, about, "
+                           "content='memories', content_rowid='id', tokenize='unicode61')")
             MEMORY_FTS[0] = True
         except sqlite3.Error as e:
             log("hub", f"memory search runs without FTS5 on this machine: {e}")
@@ -57916,16 +58183,15 @@ def history_search_probe():
     It holds LOCK itself, as every commit must (held)."""
     with LOCK:
         try:
-            made = not DB.execute("SELECT 1 FROM sqlite_master WHERE name='history_fts'").fetchone()
-            DB.execute("CREATE VIRTUAL TABLE IF NOT EXISTS history_fts USING fts5(text, agent, content='', "
-                       "tokenize='unicode61 remove_diacritics 2')")
-            if made:
-                DB.execute("INSERT INTO history_fts(rowid, text, agent) SELECT h.id, h.text, 'a' || k.v FROM history "
-                           "h JOIN kv k ON k.k='history_agent:' || h.agent WHERE h.text IS NOT NULL")
-            commit()
+            with write_tx():
+                made = not DB.execute("SELECT 1 FROM sqlite_master WHERE name='history_fts'").fetchone()
+                DB.execute("CREATE VIRTUAL TABLE IF NOT EXISTS history_fts USING fts5(text, agent, content='', "
+                           "tokenize='unicode61 remove_diacritics 2')")
+                if made:
+                    DB.execute("INSERT INTO history_fts(rowid, text, agent) SELECT h.id, h.text, 'a' || k.v FROM "
+                               "history h JOIN kv k ON k.k='history_agent:' || h.agent WHERE h.text IS NOT NULL")
             HISTORY_FTS[0] = True
         except sqlite3.Error as e:
-            rollback()
             log("hub", f"history search runs without FTS5 on this machine: {e}")
             HISTORY_FTS[0] = False
         return HISTORY_FTS[0]
@@ -58507,7 +58773,10 @@ def history_behind():
 
 def history_sweep(t0):
     """The tick's pass over the history: what was written since the last one, a few milliseconds at most. An error
-    is told once, until a pass succeeds again: the records themselves are untouched, and the next pass tries again."""
+    is told once, until a pass succeeds again: the records themselves are untouched, and the next pass tries again.
+    The tick runs it with no LOCK of its own (step free): each step of the index is a transaction of its own, which
+    takes LOCK (history_step), as for the start's thread (history_indexer). Until R13's second round the tick held
+    LOCK for all of its HISTORY_STEP."""
     try:
         history_catch_up(HISTORY_STEP)
         HISTORY_FAILED[0] = None
@@ -65133,12 +65402,14 @@ def team_plan_droppable(nid, mark):
         return False
 
 
+TEAM_PLAN_MARKS = "SELECT 1 FROM kv WHERE k>=? AND k<?"     # with kv_range(TEAM_PLAN_MARK): the pressed plans
+
+
 def team_plans_retry(t0):
     """From tick, inside LOCK: one pass over the pressed plans, at most once in TEAM_PLAN_EVERY seconds, while one is
-    there. A pass while an owner's write runs its git (kit_flying) waits for the next tick: LOCK alone never waits
+    there. A pass while an owner's write runs (kit_flying) waits for the next tick: LOCK alone never waits
     for that write, so the plan's commit would be refused (KIT_BUSY) and count as a failed try."""
-    if kit_flying() or not read_row("SELECT 1 FROM kv WHERE k>=? AND k<? LIMIT 1",
-                                    (TEAM_PLAN_MARK, TEAM_PLAN_MARK[:-1] + ";")):
+    if kit_flying() or not read_row(TEAM_PLAN_MARKS + " LIMIT 1", kv_range(TEAM_PLAN_MARK)):
         return
     last = kv_get(TEAM_PLAN_RETRY)
     if last and 0 <= t0 - float(last) < TEAM_PLAN_EVERY:
@@ -65359,11 +65630,14 @@ def team_plan_job(job, state, detail=None):
              f"needs.")
 
 
+TEAM_PLANS_OPEN = "SELECT 1 FROM needs WHERE team_plan IS NOT NULL AND answer IS NULL"     # an open team card
+
+
 def team_plan_sweep(t0):
     """The open team card, at most once in TEAM_PLAN_EVERY seconds: a card whose plan cannot be made any more, or whose
     facts changed since the card, closes by itself, and the manager hears it. A refusal that can pass by itself leaves
     the card for the press. tick runs it under LOCK, which the close needs too."""
-    if not read_row("SELECT 1 FROM needs WHERE team_plan IS NOT NULL AND answer IS NULL LIMIT 1"):
+    if not read_row(TEAM_PLANS_OPEN + " LIMIT 1"):
         return                          # no team card is open: the sweep writes nothing
     last = kv_get(TEAM_PLAN_SWEEP)
     if last and 0 <= t0 - float(last) < TEAM_PLAN_EVERY:
@@ -73260,7 +73534,7 @@ def stale_instructions(name, extra):
 
 
 # The tools whose function commits team.json under call_tool's LOCK (save_integration, save_grant, move_agent,
-# switch_key_site). A tool left out of it is refused while an owner's write runs its git (KIT_BUSY), and writes nothing;
+# switch_key_site). A tool left out of it is refused while an owner's write runs (KIT_BUSY), and writes nothing;
 # test_every_writer_that_takes_the_lock_from_outside_takes_the_turn reads TOOLS for one.
 KIT_TOOLS = ("grant_access", "add_mcp_server", "move_agent", "set_agent_model", "switch_key_site", "door_rollout",
              "door_hold", "door_gitops", "door_fleet", "request_secret", "note_secret",
@@ -74107,7 +74381,7 @@ def latest_due(schedule, anchor, due, t0):
 
 
 def trigger_row(trigger_id):
-    return q1("SELECT * FROM triggers WHERE id=?", (trigger_id,))
+    return db_read_one("SELECT * FROM triggers WHERE id=?", (trigger_id,))
 
 
 def trigger_tasks_24h(trigger_id, t0):
@@ -74507,12 +74781,12 @@ def check_catalog():
 
 
 def helper_features(agent):
-    st = q1("SELECT data FROM machine_status WHERE agent=?", (agent,))
+    st = db_read_one("SELECT data FROM machine_status WHERE agent=?", (agent,))
     return (json.loads(st["data"]).get("features") or []) if st else []
 
 
 def helper_online(agent, t0):
-    row = q1("SELECT last_seen FROM agents WHERE name=?", (agent,))
+    row = db_read_one("SELECT last_seen FROM agents WHERE name=?", (agent,))
     return bool(row and row["last_seen"] and t0 - row["last_seen"] <= CFG.get("offline_after", 90))
 
 
@@ -76617,6 +76891,9 @@ def timers():
             print_fault()
 
 
+REMINDERS_DUE = "SELECT * FROM reminders WHERE done=0 AND due<=? AND ci_open IS NULL"     # reminder_sweep's rows
+
+
 def reminder_sweep(t0):
     """What an agent asked to come back to, put in front of it at the time it named (asking_and_waiting).
 
@@ -76626,7 +76903,7 @@ def reminder_sweep(t0):
     usage limit that resets -- and the new session is NOT counted as a restart, because coming back at nine is not
     a crash loop and the three restarts are there for crash loops."""
     # (ci_open: an open CI wait has a time only for a hub of an older release, CI_OLD_DUE; its end is ci_store's)
-    for r in q("SELECT * FROM reminders WHERE done=0 AND due<=? AND ci_open IS NULL", (t0,)):
+    for r in q(REMINDERS_DUE, (t0,)):
         # agent is null on a reminder written before this version, and every one of those was the manager's.
         agent = r["agent"] or manager_name()
         t = q1("SELECT * FROM tasks WHERE id=?", (r["task"],)) if r["task"] else None
@@ -78747,114 +79024,159 @@ def tick_changes(t0):
 
 
 STOP_UNSENT = f"state IN {ENDED_STATES} AND stop_sent=0"     # the words of the index task_stop_unsent
+STOPS_UNSENT = f"SELECT * FROM tasks WHERE {STOP_UNSENT}"     # stop_finished_sessions' rows
 
 
 def stop_finished_sessions(t0):
-    """The stop for each session of a finished task (a step of tick)."""
-    for t in q(f"SELECT * FROM tasks WHERE {STOP_UNSENT}"):
+    """The stop for each session of a finished task (a step of tick). Each helper's features are read once in a pass,
+    not once for each of its finished tasks: the step holds LOCK while it reads them."""
+    features = {}
+    for t in q(STOPS_UNSENT):
+        if t["owner"] not in features:
+            features[t["owner"]] = helper_features(t["owner"])
         # plan C5: a helper that closes the window at the end of its turn (turn_close) gets the stop at once;
         # an older one still after stop_after, because it closes at the stop
-        if t0 - (t["delivered"] or t0) > CFG["stop_after"] or "turn_close" in helper_features(t["owner"]):
-            q("UPDATE tasks SET stop_sent=1 WHERE id=?", (t["id"],))
-            kv_set(f"listed:{t['owner']}:{tref(t['id'])}", None)      # its window's listings end with it
-            kv_set(f"packs:{t['owner']}:{tref(t['id'])}", None)       # and the packs that its sessions turned on
-            emit(t["owner"], "stop", f"close the session of {tref(t['id'])}", task=t["id"],
-                 extra={"generation": kv_get("db_id"), "needs": t["needs"],
-                        **({"browser_step": True} if browser_step(t["id"]) else {})})       # R7b
+        if t0 - (t["delivered"] or t0) > CFG["stop_after"] or "turn_close" in features[t["owner"]]:
+            with write_tx():        # the mark and the stop land together: a stop of the hub between them lost it
+                q("UPDATE tasks SET stop_sent=1 WHERE id=?", (t["id"],))
+                kv_set(f"listed:{t['owner']}:{tref(t['id'])}", None)      # its window's listings end with it
+                kv_set(f"packs:{t['owner']}:{tref(t['id'])}", None)       # and the packs that its sessions turned on
+                emit(t["owner"], "stop", f"close the session of {tref(t['id'])}", task=t["id"],
+                     extra={"generation": kv_get("db_id"), "needs": t["needs"],
+                            **({"browser_step": True} if browser_step(t["id"]) else {})})       # R7b
+
+
+TICK_GIVE_WAY = 0.005       # seconds that the timers' pass waits at most, between two steps, for the threads that wait
+#                             for LOCK to take it (TeamLock.give_way)
+
+
+def tick_slice(fn, *args):
+    """One step of tick(), in a hold of LOCK of its own (R13 of the architecture plan of 1 December 2026)."""
+    with LOCK:
+        fn(*args)
+
+
+def fault_steps():
+    """The two steps of tick() that count the faults of the pass and send the day's report, at one time t1 that is read
+    here, under LOCK, in the same hold as both of them: t0 came before the wait for LOCK, and so may come before a bound
+    that a holder of LOCK wrote meanwhile (the owner's yes, the stamp of a report), which a count dated t0 would then be
+    before (fault_pass_time). Each one runs on its own, as every step of the pass."""
+    t1 = fault_pass_time()
+    for fn in (fault_flush,             # the lane "Bug reports": what diagnostics.py counted in this pass
+               error_report_sweep):     # the lane "Error reports": the day's report, while the owner has it on
+        try:
+            fn(t1)
+        except Exception:
+            print_fault()
 
 
 def tick():
     """One pass of the timers. Each step runs on its own: a step that raises is printed to the journal and the pass
     goes on, so one bad row stops only the step that reads it. Before, the first eight steps had no guard, and one
     raising row ended the whole pass every five seconds: nothing after it was nudged, restarted or swept. The order
-    still matters, and it stays: what brings work back runs before the clocks that would call that work silent."""
+    still matters, and it stays: what brings work back runs before the clocks that would call that work silent.
+
+    Each step holds LOCK for itself alone (tick_slice) and lets it go before the next one, and between two steps the
+    pass gives way to the threads that wait for it (R13). Until then the pass held LOCK across all of its steps, and a
+    tool call, a helper's poll or an owner command that came during a pass waited for the whole of it. A step reads the
+    records again for itself, as it always did, so a write that comes between two steps is in the next one. A stop of
+    the hub (STOPPING) ends the pass at the next step, with no heartbeat."""
     t0 = now()
     mgr = manager_name()
     held = []           # the steps that restart work and raised in this pass: they hold the heartbeat (tick_ok)
 
-    def step(fn, *args, restarts=False):
+    def step(fn, *args, restarts=False, when=None, free=False):
+        """when: the step's own read of its rows and its values, which runs first with no LOCK (db_read): with no
+        row, the step neither runs nor takes LOCK. free: the step takes LOCK for each of its own writes."""
+        if STOPPING.is_set():
+            return
         try:
-            fn(*args)
+            if when is None or db_read_one(when[0] + " LIMIT 1", when[1]) is not None:
+                (fn if free else functools.partial(tick_slice, fn))(*args)
         except Exception:
             print_fault()
             if restarts:
                 held.append(fn)
+        LOCK.give_way(TICK_GIVE_WAY)    # the threads that wait for LOCK take it before the next step
 
-    with LOCK:
-        step(end_limits, t0)
-        # Before the clocks, and for the same reason end_limits is: both bring work back, and a task whose park has
-        # just ended is not a silent task. Run after the silence loop it was nudged at the very tick it came back.
-        step(reminder_sweep, t0)        # what an agent asked to come back to, at the time it named
-        step(wait_sweep, t0)            # plan C8: a waited message to an agent that is no longer active
-        step(secret_wakes, t0)          # owner feature secret_requests: a saved secret that can reach its waiting task now
-        step(chat_sweep, t0)            # owner feature chat_apps: a message item without a report for 120 seconds
-        step(chat_late_sweep, t0)       # an owner's chat message with no read, or no reply, for CHAT_LATE seconds
-        # plan C9: no clock nudges a task. Each stored turn end decides once, at intake and here after a restart.
-        step(turn_end_sweep, t0)
-        step(liveness, t0, restarts=True)
-        step(restart_sweep, t0, restarts=True)
-        step(door_grants_sweep, t0)         # a grant that the owner's Mac's door rounds gave the door holds no restart
-        step(door_changes_sweep, t0)        # and a hold or a fleet holder that they gave it gets no more words
-        step(goal_sweep, t0)
-        step(need_wait_sweep, t0)           # owner API 1.316: a card that waits for a manager that does not answer
-        step(need_look_sweep, t0)           # the owner, 17 November 2026: a second look at the open cards
-        step(duty_sweep, t0)                # owner API 1.13: the duties that are not in order
-        step(kpi_sweep, t0)                 # lanes/agent-kpis.md: once a day, a KPI with no value for two windows
-        step(circle_sweep, t0)              # what looks like running in circles
-        step(outcome_check_sweep, t0)       # the owner, 23 November 2026: an unknown outcome goes up the chain first
-        step(lead_unread_sweep, t0)         # what a lead left unread, to the manager
-        step(allowance_sweep, t0)           # the manager's own allowance, while it can still act on it
-        step(integrity_check, t0)
-        step(expire_handovers, t0)
-        step(expire_deposits, t0)           # owner feature central_vault: a copy no vault may take any more
-        step(expire_withdrawals, t0)        # owner feature central_vault: a withdrawal no vault can take any more
-        step(pin_end_sweep, t0)             # package 4 of the vault's gates: the owner's trust in a vault that ends
-        step(settle_checks, t0)
-        step(attachment_sweep, t0)          # owner feature attachments: the files that the hub may let go
-        step(raw_sweep, t0)                 # F14-3: the raw records of the tasks that ended RAW_KEEP ago
-        step(action_runs_sweep, t0)         # D143: the run hashes of customers' words, ACTION_RUNS_DAYS after their call
-        step(release_sweep, t0)             # owner feature releases: the automatic poll, when the owner opted in
-        step(teams_sweep, t0)               # Founderizer for Teams: the package of the code that runs (design 2, 3.5)
-        step(names_sweep, t0)               # devops task 1.1: the Tailscale names, when the start found none
-        step(history_sweep, t0)             # AUTONOMY.md P6: what was written since the last pass, into the history
-        step(default_access_sweep, t0)      # the owner, 28 October 2026: every agent's vault, and a Mac's desktop
-        step(machine_names_sweep, t0)       # the owner, 30 October 2026: a machine's name is its name in Tailscale
-        step(mac_setup_sweep, t0)           # the owner, 31 October 2026: one sitting at a new Mac
-        step(server_watch_sweep, t0)        # the owner, 3 November 2026: each server against its own baseline
-        step(os_user_sweep, t0)             # the owner, 10 November 2026: one OS user for each agent
-        step(browser_place_sweep, t0)       # the owner, 17 November 2026: a browser for each agent with a shell
-        step(signin_clear_sweep, t0)        # plan 04, S5: a grant's end clears its sign-ins in the agent's browser
-        step(mac_desktop_sweep)             # what only hands at a Mac can put right
-        step(first_message_sweep, t0)       # the owner, 4 November 2026: a new fleet's manager writes first, once
-        step(agent_first_message_sweep, t0)     # the owner, 12 November 2026: and so does each new agent
-        step(team_plan_sweep, t0)           # owner API 1.214: a team card whose plan cannot be made any more
-        step(team_plans_retry, t0)          # and a pressed plan whose last pass failed, once a minute
-        step(profile_orders_repair, t0)     # F15: what a stop of the hub left open of an order
-        step(profile_orders_measure, t0)    # F15 piece 3: an agent's results before and after an order, to the manager
-        step(mcp_renew_sweep, t0)           # the owner, 15 November 2026: an MCP server's access ends (Needs you)
-        step(stop_finished_sessions, t0)
-        step(offline_sweep, t0)
-        step(signed_out_sweep, t0)          # the owner, 16 November 2026: the line knows when an agent cannot work
-        step(trigger_sweep, t0)
-        step(report_notices, t0)            # support plan F4: the covered tickets that waited for a place
-        step(report_question_sweep, t0)     # and the questions about a report that waited for one
-        step(case_reminder_notices, t0)     # and the times that a session whose Shell box is off set for its case
-        step(manager_flag_update, t0)
-        # Read here, under LOCK: t0 came before the wait for LOCK, and so may come before a bound that a holder of LOCK
-        # wrote meanwhile (the owner's yes, the stamp of a report), which a count dated t0 would then be before.
-        t1 = fault_pass_time()
-        step(fault_flush, t1)               # the lane "Bug reports": what diagnostics.py counted in this pass
-        step(error_report_sweep, t1)        # the lane "Error reports": the day's report, while the owner has it on
-        step(licence_sweep, t0)             # Founderizer for Teams: the licence's own poll, only with a licence
-        step(tick_changes, t0)
-        # The last line of the pass, and the only thing that says the pass reached it (tick_heartbeat). It moves
-        # unless a step that restarts work raised: the warning it holds up says "no stuck task or session is
-        # restarted", which is then true, and a hub whose sweep of one row breaks no longer stops restarting the
-        # rest. A step that raises elsewhere is in the journal, as the guarded half's were before. t0 and not now(),
-        # because what the owner needs is when the last complete pass began: a pass that takes longer than TICK_WARN
-        # to finish is also a pass to look at.
-        if not held:
-            kv_set("tick_ok", t0)
+    step(end_limits, t0)
+    # Before the clocks, and for the same reason end_limits is: both bring work back, and a task whose park has
+    # just ended is not a silent task. Run after the silence loop it was nudged at the very tick it came back.
+    step(reminder_sweep, t0, when=(REMINDERS_DUE, (t0,)))   # what an agent asked to come back to, at the time it named
+    step(wait_sweep, t0, when=(WAITS_OPEN, ()))     # plan C8: a waited message to an agent that is no longer active
+    step(secret_wakes, t0)          # owner feature secret_requests: a saved secret that can reach its waiting task now
+    # owner feature chat_apps: a message item without a report for 120 seconds
+    step(chat_sweep, t0, when=(CHATS_SENDING, ()))
+    step(chat_late_sweep, t0)       # an owner's chat message with no read, or no reply, for CHAT_LATE seconds
+    # plan C9: no clock nudges a task. Each stored turn end decides once, at intake and here after a restart.
+    step(turn_end_sweep, t0, when=(TASKS_OPEN, ()))
+    step(liveness, t0, restarts=True)
+    step(restart_sweep, t0, restarts=True, when=(RESTARTS_PENDING, ()))
+    step(door_grants_sweep, t0)         # a grant that the owner's Mac's door rounds gave the door holds no restart
+    step(door_changes_sweep, t0)        # and a hold or a fleet holder that they gave it gets no more words
+    step(goal_sweep, t0)
+    # owner API 1.316: a card that waits for a manager that does not answer
+    step(need_wait_sweep, t0, when=(NEEDS_AWAITING, ()))
+    step(need_look_sweep, t0)           # the owner, 17 November 2026: a second look at the open cards
+    step(duty_sweep, t0)                # owner API 1.13: the duties that are not in order
+    step(kpi_sweep, t0)                 # lanes/agent-kpis.md: once a day, a KPI with no value for two windows
+    step(circle_sweep, t0)              # what looks like running in circles
+    step(outcome_check_sweep, t0)       # the owner, 23 November 2026: an unknown outcome goes up the chain first
+    step(lead_unread_sweep, t0)         # what a lead left unread, to the manager
+    step(allowance_sweep, t0)           # the manager's own allowance, while it can still act on it
+    step(integrity_check, t0, free=True)
+    step(expire_handovers, t0, when=(HANDOVERS_DUE, (t0 - HANDOVER_UNOPENED,)))
+    step(expire_deposits, t0, when=(DEPOSITS_OPEN, ()))     # owner feature central_vault: a copy no vault may take
+    step(expire_withdrawals, t0, when=(WITHDRAWALS_OPEN, ()))   # and a withdrawal no vault can take any more
+    step(pin_end_sweep, t0)             # package 4 of the vault's gates: the owner's trust in a vault that ends
+    step(settle_checks, t0)
+    step(attachment_sweep, t0)          # owner feature attachments: the files that the hub may let go
+    step(raw_sweep, t0)                 # F14-3: the raw records of the tasks that ended RAW_KEEP ago
+    step(action_runs_sweep, t0)         # D143: the run hashes of customers' words, ACTION_RUNS_DAYS after their call
+    step(release_sweep, t0)             # owner feature releases: the automatic poll, when the owner opted in
+    step(teams_sweep, t0)               # Founderizer for Teams: the package of the code that runs (design 2, 3.5)
+    step(names_sweep, t0)               # devops task 1.1: the Tailscale names, when the start found none
+    # AUTONOMY.md P6: what was written since the last pass, into the history, one transaction of LOCK at a time
+    step(history_sweep, t0, free=True)
+    step(default_access_sweep, t0)      # the owner, 28 October 2026: every agent's vault, and a Mac's desktop
+    step(machine_names_sweep, t0)       # the owner, 30 October 2026: a machine's name is its name in Tailscale
+    step(mac_setup_sweep, t0, when=(MAC_SETUPS_OPEN, ()))     # the owner, 31 October 2026: one sitting at a new Mac
+    step(server_watch_sweep, t0)        # the owner, 3 November 2026: each server against its own baseline
+    step(os_user_sweep, t0)             # the owner, 10 November 2026: one OS user for each agent
+    step(browser_place_sweep, t0)       # the owner, 17 November 2026: a browser for each agent with a shell
+    step(signin_clear_sweep, t0)        # plan 04, S5: a grant's end clears its sign-ins in the agent's browser
+    step(mac_desktop_sweep)             # what only hands at a Mac can put right
+    step(first_message_sweep, t0)       # the owner, 4 November 2026: a new fleet's manager writes first, once
+    # the owner, 12 November 2026: and so does each new agent
+    step(agent_first_message_sweep, t0, when=(AGENT_FIRSTS_WAITING, kv_range(AGENT_FIRST_MESSAGE)))
+    # owner API 1.214: a team card whose plan cannot be made any more, and a pressed plan whose last pass failed,
+    # once a minute
+    step(team_plan_sweep, t0, when=(TEAM_PLANS_OPEN, ()))
+    step(team_plans_retry, t0, when=(TEAM_PLAN_MARKS, kv_range(TEAM_PLAN_MARK)))
+    step(profile_orders_repair, t0)     # F15: what a stop of the hub left open of an order
+    step(profile_orders_measure, t0)    # F15 piece 3: an agent's results before and after an order, to the manager
+    step(mcp_renew_sweep, t0)           # the owner, 15 November 2026: an MCP server's access ends (Needs you)
+    step(stop_finished_sessions, t0, when=(STOPS_UNSENT, ()))
+    step(offline_sweep, t0)
+    step(signed_out_sweep, t0)          # the owner, 16 November 2026: the line knows when an agent cannot work
+    step(trigger_sweep, t0)
+    step(report_notices, t0)            # support plan F4: the covered tickets that waited for a place
+    # and the questions about a report that waited for one
+    step(report_question_sweep, t0, when=(REPORT_QUESTIONS_OPEN, ()))
+    # and the times that a session whose Shell box is off set for its case
+    step(case_reminder_notices, t0, when=(CASE_REMINDERS_DUE, (t0,)))
+    step(manager_flag_update, t0)
+    step(fault_steps)                   # the lanes "Bug reports" and "Error reports", at a time read under LOCK
+    step(licence_sweep, t0)             # Founderizer for Teams: the licence's own poll, only with a licence
+    step(tick_changes, t0)
+    # The last line of the pass, and the only thing that says the pass reached it (tick_heartbeat). It moves
+    # unless a step that restarts work raised: the warning it holds up says "no stuck task or session is
+    # restarted", which is then true, and a hub whose sweep of one row breaks no longer stops restarting the
+    # rest. A step that raises elsewhere is in the journal, as the guarded half's were before. t0 and not now(),
+    # because what the owner needs is when the last complete pass began: a pass that takes longer than TICK_WARN
+    # to finish is also a pass to look at.
+    if not held and not STOPPING.is_set():
+        kv_set("tick_ok", t0)
 
 
 # ---------------------------------------------------------------- practice site
@@ -79177,7 +79499,7 @@ NAMES_FEATURE = "server_names"  # a server service that takes its new name from 
 def machine_names_sweep(t0):
     """Inside LOCK: a machine's name in Fleet is its name in Tailscale, so a machine renamed there is renamed here, by
     itself. Every MACHINE_NAMES_EVERY seconds a thread reads the status outside LOCK (returned, else None); the next
-    tick follows it. A pass while an owner's write runs its git (kit_flying) waits for the next tick: its fetch and
+    tick follows it. A pass while an owner's write runs (kit_flying) waits for the next tick: its fetch and
     its commit go after that write."""
     if kit_flying():
         return None
@@ -83568,7 +83890,7 @@ def default_access_sweep(t0):
     """Give each worker and lead the defaults it lacks (give_defaults). A vault that cannot serve the agent yet and a
     machine of no known kind wait for a later pass; a default with nothing left to give ends for that agent. On a Linux
     server the browser is the Linux default's (linux_browser_default), which also waits for its server. A pass while
-    an owner's write runs its git (kit_flying) waits for the next tick."""
+    an owner's write runs (kit_flying) waits for the next tick."""
     if t0 - DEFAULT_ACCESS["at"] < DEFAULT_ACCESS_EVERY or kit_flying():
         return
     DEFAULT_ACCESS["at"] = t0
@@ -84243,14 +84565,18 @@ def mac_setup_proved(row):
                                 f"with message_owner, and nothing more: {line}")
 
 
+# mac_setup_sweep's rows
+MAC_SETUPS_OPEN = "SELECT * FROM mac_setups WHERE state IN ('add','waiting','finished','checking','proving')"
+
+
 def mac_setup_sweep(t0):
     """Each pass moves each open setup one step, from what the hub reads. Nothing here waits on a clock. No pass runs
-    while an owner's write runs its git (kit_flying): its commit would be refused (KIT_BUSY). A refusal that a step
+    while an owner's write runs (kit_flying): its commit would be refused (KIT_BUSY). A refusal that a step
     does not take itself stops the setup; a short fault of git (KitFault) in the commit of a step stops none at once
     (mac_setup_fault)."""
     if kit_flying():
         return
-    for row in q("SELECT * FROM mac_setups WHERE state IN ('add','waiting','finished','checking','proving')"):
+    for row in q(MAC_SETUPS_OPEN):
         try:
             if row["state"] == "add":
                 mac_setup_add(row, t0)
@@ -84634,7 +84960,7 @@ def server_kind(reading):
 
 def server_features(name):
     """The features of the newest reading of this server's own service, [] without one."""
-    row = q1("SELECT data FROM server_status WHERE server=?", (name,))
+    row = db_read_one("SELECT data FROM server_status WHERE server=?", (name,))
     return (json.loads(row["data"]).get("features") or []) if row else []
 
 
@@ -86691,7 +87017,7 @@ def config_keyed_restoring(records, fleet, t0):
     back. It reads each value that it may put back first (config_keyed_before) and refuses before any write when git
     gave no answer. Those values go into kv (CODE_RESTORING) before the close. The function that this yields notes the
     restore's commit there (Door's MUST 1 of round 11): "pushing" with the commit's id before its push starts,
-    "rejected" when the push ended and git refused it, "landed" when commit() returned. So a hub that stops, or a push
+    "rejected" when the push ended and git refused it, "landed" when the commit returned. So a hub that stops, or a push
     whose child outlives its time, keeps step (c) on (config_restore_landed). On an exception in that time,
     config_keyed_revert decides at once. A staging that finished keeps step (c) on, and the start that takes the copy
     finds it in the copy's records. All of this runs git under LOCK (ui_restore holds it): about 10 git commands of up
@@ -89521,12 +89847,15 @@ def manager_had_its_turn(agent, t0):
     return not ended or ended > told["read_at"]
 
 
+AGENT_FIRSTS_WAITING = "SELECT k FROM kv WHERE k >= ? AND k < ? AND v='wait'"   # with kv_range(AGENT_FIRST_MESSAGE)
+
+
 def agent_first_message_sweep(t0):
     """One step of each new agent's first message to the owner, from what the hub reads; nothing waits on a clock.
     The ask is one chat event, so it goes to the agent's own chat window, which its helper starts for it as for an
     owner's message, and it stays until that session reads it (t_read_messages). It says only what the first message
     is: what the agent does with the owner's answer is in RULES.md, which a chat session that starts again reads."""
-    for row in q("SELECT k FROM kv WHERE k >= ? AND k < ? AND v='wait'", kv_range(AGENT_FIRST_MESSAGE)):
+    for row in q(AGENT_FIRSTS_WAITING, kv_range(AGENT_FIRST_MESSAGE)):
         agent = row["k"][len(AGENT_FIRST_MESSAGE):]
         a = agents().get(agent) or {}
         # An agent whose Shell box is off opens no work from its chat and writes no duty (SHELL_OFF_CHAT), so the
@@ -95538,17 +95867,19 @@ def copy_makers():
 
 
 HANDOVER_UNOPENED = 24 * 3600      # an unopened sealed handover is thrown away after a day
+HANDOVERS_DUE = ("SELECT s.id, s.bound_task FROM sealed s LEFT JOIN tasks t ON t.id=s.bound_task WHERE "
+                 "s.expired IS NULL AND ((s.bound_task IS NULL AND s.created < ?) OR "
+                 "t.state IN ('completed','failed','rejected','canceled'))")   # expire_handovers' rows
 
 
 def expire_handovers(t0):
     """A sealed handover is used for one task, then thrown away: when the task that opened it ends, or a day
     after it was made if nobody opened it. Only the record stays, without the locked copy."""
-    for r in q("SELECT s.id, s.bound_task FROM sealed s LEFT JOIN tasks t ON t.id=s.bound_task WHERE s.expired IS NULL "
-               "AND ((s.bound_task IS NULL AND s.created < ?) OR t.state IN ('completed','failed','rejected','canceled'))",
-               (t0 - HANDOVER_UNOPENED,)):
-        q("UPDATE sealed SET ciphertext=NULL, expired=? WHERE id=?", (t0, r["id"]))
-        log("hub", f"threw away sealed handover S-{r['id']}" +
-            (f" after {tref(r['bound_task'])} ended" if r["bound_task"] else " that nobody opened in a day"))
+    for r in q(HANDOVERS_DUE, (t0 - HANDOVER_UNOPENED,)):
+        with write_tx():            # its copy goes, and its line is written, together
+            q("UPDATE sealed SET ciphertext=NULL, expired=? WHERE id=?", (t0, r["id"]))
+            log("hub", f"threw away sealed handover S-{r['id']}" +
+                (f" after {tref(r['bound_task'])} ended" if r["bound_task"] else " that nobody opened in a day"))
 
 
 # ---------------------------------------------------------------- one copy of this fleet, and the way back
@@ -96127,8 +96458,8 @@ def records_file(source, folder):
     with contextlib.closing(sqlite3.connect(path)) as target:
         for pragma in ("journal_mode=OFF", "synchronous=OFF", "secure_delete=ON"):
             target.execute(f"PRAGMA {pragma}")
-        target.execute("UPDATE chat_link SET qr=NULL WHERE qr IS NOT NULL")
-        target.commit()
+        with target:                    # its own transaction, committed at the block's end
+            target.execute("UPDATE chat_link SET qr=NULL WHERE qr IS NOT NULL")
     return path
 
 
@@ -96806,10 +97137,12 @@ def restore_by_hand(path, db_path):
 
 
 def integrity_check(t0):
-    """A quick SQLite integrity check every six hours, from the hub tick."""
+    """A quick SQLite integrity check every six hours, from the hub tick. Its check reads a read connection of the
+    records with no LOCK (db_read), so that the writers do not wait for it: it reads all of the records, which took
+    seconds under LOCK on a large file. tick runs it outside a slice of LOCK (step `free`)."""
     if t0 - float(kv_get("integrity_at") or 0) < INTEGRITY_EVERY:
         return
-    rows = [str(r[0]) for r in q("PRAGMA quick_check")]
+    rows = [str(r[0]) for r in db_read("PRAGMA quick_check")]
     kv_set("integrity", "ok" if rows == ["ok"] else "; ".join(rows[:5])[:500])
     kv_set("integrity_at", t0)
 
@@ -102112,7 +102445,7 @@ def phone_knowledge(query, internal=False, reader=None):
 
 
 def command_kept(route, request_id, client, keep, result):
-    """The receipt of an owner command that was carried out, filled into its claim. Called with LOCK held."""
+    """The receipt of an owner command that was carried out, filled into its claim, in one write_tx of its own."""
     result = dict(result, ok=True, request_id=request_id, client=client, replayed=False)
     with transaction():
         DB.execute("UPDATE ui_controls SET result=? WHERE request_id=?",
@@ -102136,20 +102469,22 @@ def command_run(route, request_id, client, db, body, act, keep=None, outside=Non
     if secret_hit(json.dumps(body)):
         return 422, refusal_words.answer("login_as_text")
     canonical = json.dumps(body, sort_keys=True)
-    turn = kit_lock if kit or unlocked else lambda: LOCK
+    kit = kit or bool(unlocked)         # an act that may run unlocked writes the hub's files
     unlocked = unlocked(body) if callable(unlocked) else unlocked
-    with turn(), kit_turn(unlocked):
-        if db != kv_get("db_id"):
-            return 409, refusal_words.answer("hub_changed_sending")
-        old = q1("SELECT * FROM ui_controls WHERE request_id=?", (request_id,))
-        if old:
-            if (old["route"], old["body"], old["client"]) != (route, canonical, client):
-                return 409, refusal_words.answer("command_reused")
-            if not old["result"]:
-                return 409, refusal_words.answer("command_interrupted")
-            return 200, dict(json.loads(old["result"]), replayed=True)
-        ins("INSERT INTO ui_controls(request_id,route,body,client,created,result,hand,session) "
-            "VALUES(?,?,?,?,?,'',?,?)", (request_id, route, canonical, client, now(), hand, session))
+    turn = kit_turn if unlocked else kit_lock if kit else lambda: LOCK
+    with turn():
+        with LOCK:              # the read of the receipt and its claim are one step, also in an unlocked turn
+            if db != kv_get("db_id"):
+                return 409, refusal_words.answer("hub_changed_sending")
+            old = q1("SELECT * FROM ui_controls WHERE request_id=?", (request_id,))
+            if old:
+                if (old["route"], old["body"], old["client"]) != (route, canonical, client):
+                    return 409, refusal_words.answer("command_reused")
+                if not old["result"]:
+                    return 409, refusal_words.answer("command_interrupted")
+                return 200, dict(json.loads(old["result"]), replayed=True)
+            ins("INSERT INTO ui_controls(request_id,route,body,client,created,result,hand,session) "
+                "VALUES(?,?,?,?,?,'',?,?)", (request_id, route, canonical, client, now(), hand, session))
         if outside is None:
             try:
                 with acting(hand):
@@ -102161,7 +102496,7 @@ def command_run(route, request_id, client, db, body, act, keep=None, outside=Non
     if outside is not None:
         try:
             answer = outside(body)
-            with turn(), kit_turn(unlocked), acting(hand):
+            with turn(), acting(hand):
                 result = command_kept(route, request_id, client, keep, act(body, answer))
         except Refusal as e:
             q("DELETE FROM ui_controls WHERE request_id=?", (request_id,))
@@ -102945,7 +103280,7 @@ def phone_submit(data, client, need_id=None, address=None, connection=None, sess
     # the lane "Give on a card": a press of Give makes the item's grant and writes its answer in one turn of the hub's
     # writes, under LOCK from its first read to its answer (kit_lock, as the manager's grant_access runs), so that no
     # other write of team.json comes between the grant's read and its commit, and no other answer of the item between
-    # the grant and this one: its git cannot run without LOCK (kit_turn), because the press checked that the item is
+    # the grant and this one: its act cannot run without LOCK (kit_turn), because the press checked that the item is
     # open. A grant that fails writes no answer, and the manager hears every grant
     ahead = None                        # the phone whose yes was checked before LOCK
     if yes is not None and address and not getattr(GIVE_TURN, "on", False):
@@ -105535,14 +105870,13 @@ class Handler(BaseHTTPRequestHandler):
         place = owner_place(self.ui_device)
         with LOCK:
             try:
-                row_id = DB.execute("INSERT INTO attachments(id,request_id,name,mime,size,sha256,created,client,"
-                                    "device) VALUES(?,?,?,?,?,?,?,?,?)",
-                                    (unused_id("attachments"), request_id, name, mime, len(data), digest, t0, client,
-                                     place)).lastrowid
-                commit()
+                with write_tx():
+                    row_id = DB.execute("INSERT INTO attachments(id,request_id,name,mime,size,sha256,created,client,"
+                                        "device) VALUES(?,?,?,?,?,?,?,?,?)",
+                                        (unused_id("attachments"), request_id, name, mime, len(data), digest, t0,
+                                         client, place)).lastrowid
                 fresh = attachment_view(DB.execute("SELECT * FROM attachments WHERE id=?", (row_id,)).fetchone())
             except sqlite3.IntegrityError:
-                rollback()
                 old = DB.execute("SELECT * FROM attachments WHERE request_id=?", (request_id,)).fetchone()
                 if not old or (old["sha256"], old["mime"], old["client"], old["device"]) != \
                         (digest, mime, client, place) or not attachment_same_name(old["name"], name, mime):
@@ -111543,10 +111877,9 @@ class Handler(BaseHTTPRequestHandler):
             # follows a change of its windows at once, not at the next tick.
             with area("quiet"):
                 q("UPDATE agents SET alive_ts=? WHERE name=?", (now(), agent))
-            with LOCK:
+            with write_tx():
                 moved = DB.execute("UPDATE agents SET alive=? WHERE name=? AND alive IS NOT ?",
                                    (query["alive"], agent, query["alive"])).rowcount
-                commit()
             if moved and agent == manager_name():
                 manager_flag_update(now())
         newest = q1("SELECT COALESCE(MAX(id),0) m FROM events")["m"]
@@ -114240,10 +114573,9 @@ class Handler(BaseHTTPRequestHandler):
         with area("quiet"):     # tmux did not answer: the windows are not known now, and no list is read
             q("UPDATE agents SET alive_ts=? WHERE name=?", (t0 if alive is not None else None, agent))
         if alive is not None:
-            with LOCK:
+            with write_tx():
                 moved = DB.execute("UPDATE agents SET alive=? WHERE name=? AND alive IS NOT ?",
                                    (alive, agent, alive)).rowcount
-                commit()
             if moved and agent == manager_name():
                 manager_flag_update(t0)
         with LOCK:

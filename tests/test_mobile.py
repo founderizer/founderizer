@@ -1895,12 +1895,12 @@ class MobileMoment(unittest.TestCase):
 
     def test_the_build_reads_the_records_and_the_team_only_through_its_moment(self):
         """Every function that the body of the phone's `with state_moment()` reaches in hub.py reads the records through
-        q, q1, read_rows or read_row and the team through team_read, which read the moment's, and none writes, as
-        test_state_read holds for GET /ui/state. One that named DB or TEAM itself would read the records or the team of
-        now, and a writer would write from a read. scrub is not reached: it reads the logins after the build, so that a
-        login registered meanwhile is masked. The scan follows names: a call through an attribute (self.x(), obj.y()),
-        a function in a table or code in another module is not followed. The block has no self. at all, and this test
-        keeps it so."""
+        q, q1, read_rows, read_row or db_read (kv_get's since R13), and the team through team_read, which read the
+        moment's (SNAP) first, and none writes, as test_state_read holds for GET /ui/state. One that named DB or TEAM
+        itself would read the records or the team of now, and a writer would write from a read. scrub is not reached:
+        it reads the logins after the build, so that a login registered meanwhile is masked. The scan follows names: a
+        call through an attribute (self.x(), obj.y()), a function in a table or code in another module is not followed.
+        The block has no self. at all, and this test keeps it so."""
         tree = ast.parse(inspect.getsource(hub))
         functions = {}
         for node in tree.body:
@@ -1932,7 +1932,8 @@ class MobileMoment(unittest.TestCase):
                    "commit"}
         self.assertEqual({name: names(functions[name]) & watched for name in reached
                           if names(functions[name]) & watched},
-                         {"read_rows": {"DB", "LOCK"}, "team_read": {"TEAM"}, "held": {"LOCK"}})
+                         {"read_rows": {"DB", "LOCK"}, "team_read": {"TEAM"}, "held": {"LOCK"},
+                          "db_read": {"LOCK"}, "reader": {"DB"}})
         self.assertGreater(len(reached), 25)
         self.assertTrue({"mobile_state", "mobile_agent", "need_view", "agents", "setting", "kv_get"} <= reached)
         self.assertNotIn("scrub", reached)
