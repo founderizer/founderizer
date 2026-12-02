@@ -699,13 +699,18 @@ class Reasons(OwnerAPI):
                 (dict(needs_access=f"secret:{unknown}"), "goes through request_secret"),
                 (dict(give, needs_access=f"secret:{unknown}", needs_level="use"), "goes through request_secret"),
                 (dict(give, needs_access="gmail:nobody@acme.com", needs_level="read"), "only the owner can connect"),
-                (dict(give, needs_access="drive:nobody@acme.com", needs_level="read"), "only the owner can connect"),
-                (dict(needs_access="server:web-9"),
-                 "Not raised: server:web-9 is no server of the fleet's record: no agent holds it, and it is no machine "
-                 "of the fleet. Check the name with see_capacity. The owner's app gives a business's own server once "
-                 "it carries that business's Tailscale tag.")):
+                (dict(give, needs_access="drive:nobody@acme.com", needs_level="read"), "only the owner can connect")):
             with self.subTest(fields=fields):
                 self.refused(words, reason="access", **fields)
+        # a server that is no name of the record: with a door, the owner's app gives it by its business tag; with no
+        # door nobody gives it, and the manager names no page or tag to the owner (a report of 2 December 2026)
+        unknown_server = ("Not raised: server:web-9 is no server of the fleet's record: no agent holds it, and it is no "
+                          "machine of the fleet. Check the name with see_capacity. ")
+        with patch.dict(hub.TEAM, door={"address": "127.0.0.20", "port": 8766}):
+            self.refused(unknown_server + "The owner's app gives a business's own server once it carries that "
+                         "business's Tailscale tag.", reason="access", needs_access="server:web-9")
+        self.refused(unknown_server + "This fleet has no door, so nobody can give web-9 to an agent",
+                     reason="access", needs_access="server:web-9")
         # a server of the fleet's record goes on as before: a machine of the fleet, and one that an agent holds through
         # the door (the Setup area, 26 November 2026). Bug: a real server's card is refused as a name of nothing
         hub.TEAM["agents"]["ivy"]["servers"] = {"web-1": "fix"}

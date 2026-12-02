@@ -17986,6 +17986,8 @@ def access_route(asker, rid, requester, want=None, restarts=None, apart=False):
             # design section 5: the advice for a folder holder names the folder grant, never the whole account
             out.append(f'One more folder of it is yours to give, up to {top}: grant_access(agent="{asker}", '
                        f'resource="{rid}", level="{level}", folder="<the folder\'s link>"), and then {restart}.')
+    elif not enough and not others and kind == "server" and no_door_for(what):
+        out.append(no_door_words(what) if manager else f"This fleet has no door, so nobody can give {what} to an agent.")
     elif not enough and not others:
         out.append("It stays the owner's to give and no agent holds it, so the manager cannot give it" +
                    (": raise a Needs-you item and say what the work needs it for." if manager else "."))
@@ -24641,8 +24643,9 @@ def card_access(words, level, agent=None):
         # the Setup area, 26 November 2026: resource_known reads only the form of a host's name. The record only:
         # tailnet_status() can take seconds, and this runs under LOCK
         return (f"Not raised: server:{what} is no server of the fleet's record: no agent holds it, and it is no "
-                f"machine of the fleet. Check the name with see_capacity. The owner's app gives a business's own "
-                f"server once it carries that business's Tailscale tag.")
+                f"machine of the fleet. Check the name with see_capacity. " +
+                (no_door_words(what) if door_none() else
+                 "The owner's app gives a business's own server once it carries that business's Tailscale tag."))
     said = str(level or "").strip().lower()
     if said in ("value", "placeholder"):
         entry = logins().get(what) if kind == "secret" else None
@@ -64129,8 +64132,8 @@ def resource_entry(rid, entry, team, carried=()):
                          f"resource {rid!r}: {what!r} is no {RESOURCE_WORDS[kind]} that this team has")
     if kind == "server":
         raise ValueError(f"resource {rid!r}: a server is the owner's alone to give: their app gives each server to the "
-                         f"DevOps agent of the business whose Tailscale tag it carries, or to the manager while the "
-                         f"business has none, and no pool holds it")
+                         f"DevOps agent of the business whose Tailscale tag it carries, and to no other agent, and no "
+                         f"pool holds it")
     if entry == {"owner": True} and kind == "repo" and REPO_ACCOUNT.fullmatch(what):
         raise ValueError(f"resource {rid!r}: an account takes a level for all of its repositories; \"Only you\" "
                          f"goes on one repository's own row")
@@ -64441,8 +64444,9 @@ def take_resource(body):
         raise Refusal(404, f"the fleet does not hold {rid}")    # rule which came later leaves out of the catalog
     if kind == "server":        # DevOps plan C4 and "Yes, by business": the app gives a server and takes it back
         raise Refusal(409, "A server goes with its business: the owner's app gives each server to the DevOps agent of "
-                           "the business whose Tailscale tag it carries, or to the manager while the business has "
-                           "none, and takes it back when the tag goes.")
+                           "the business whose Tailscale tag it carries (the agent that runs alone on a server of its "
+                           "own with that business's operator tag), and to no other agent, and takes it back when the "
+                           "tag goes. A fleet with no door gives no such server.")
     phrase = resource_phrase(kind, what)
     held = next((h["level"] for h in resource_holders(kind, what) if h["agent"] == agent), None)
     result = grant_resource("owner", rid, agent, None, phrase)
@@ -64516,6 +64520,27 @@ def grant_default(team=None):
             "kept": kept}
 
 
+def door_none():
+    """True when this fleet has no door (team.json "door" gives no address): no server outside the fleet goes to an
+    agent then, because only the owner's app gives one, at its door round."""
+    return not isinstance(TEAM.get("door"), dict) or not TEAM["door"].get("address")
+
+
+def no_door_for(what):
+    """True when nobody can give the server `what` to an agent: the fleet has no door, it is no machine of the fleet
+    (by name: with no door, fleet_server is False for every one), and no agent holds it from an earlier record (that
+    holder still takes the work). A report of 2 December 2026: in such a fleet the manager sent the owner to a page of
+    the app that has no step for it."""
+    known = {str(s).lower() for s in {*server_names(TEAM), *held_servers(TEAM)}}
+    return door_none() and str(what).lower() not in known
+
+
+def no_door_words(what):
+    return (f"This fleet has no door, so nobody can give {what} to an agent: a server outside the fleet goes to an "
+            f"agent only through the door. Tell the owner that in plain words, and name no page or setting of their "
+            f"app for it.")
+
+
 def grant_check(agent, rid, level, folder=False):
     """The reason the manager may not give this agent this resource at this level, or None when it may. The pool
     decides, then the audience, then the level. A refusal says what the owner would have to do, so the manager asks
@@ -64549,11 +64574,14 @@ def grant_check(agent, rid, level, folder=False):
     if kind == "server" and fleet_server(what):
         # the owner, 17 November 2026: a problem on one of the fleet's own servers is an agent's work, never his
         return FLEET_SERVER_NOTE.format(server=what) + door_fleet_change_words()
+    if kind == "server" and no_door_for(what):
+        return no_door_words(what)
     if kind == "server":        # DevOps plan C4 and "Yes, by business": the owner's app gives it, by its tag
         return (f"A server is the owner's alone to give: their app gives each server that carries a business's Tailscale "
-                f"tag to that business's DevOps agent, by itself. Give the work on {what} to the agent that holds it, "
-                f"which does it through the door, and raise no Needs-you item that asks the owner to do the step by "
-                f"hand.")
+                f"tag to that business's DevOps agent, by itself (the agent that runs alone on a server of its own with "
+                f"that business's operator tag), and to no other agent, the manager neither. Give the work on {what} "
+                f"to the agent that holds it, which does it through the door, and raise no Needs-you item that asks the "
+                f"owner to do the step by hand.")
     entry = resource_standing(rid) or {}
     if (entry.get("by") != "owner" or entry.get("account")) and not resource_kept(rid) and kind == "repo" and \
             door_made(what):    # N3 holds under an account's level too: only the repository's own row lifts it

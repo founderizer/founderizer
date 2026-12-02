@@ -354,9 +354,9 @@ NOT_TOOLS = {
                          "app moves the agents for it, and for one server it runs root's part on the hub's server "
                          "over the owner's own SSH (hubsetup.py one-server)",
     "/ui/servers/grant": "a server goes with its business: the owner's app gives each server that carries a "
-                         "business's Tailscale tag to that business's DevOps agent (or the manager while it has "
-                         "none), puts the host's parts in place and writes the door's access file over the owner's "
-                         "own SSH (DevOps plan C4)",
+                         "business's Tailscale tag to that business's DevOps agent and to no other agent, puts the "
+                         "host's parts in place and writes the door's access file over the owner's own SSH (DevOps "
+                         "plan C4)",
     "/ui/vault/recovery": "a statement signed with the owner's own key, which only their app on their Mac holds",
     "/ui/vault/client": "a statement signed with the list key of one of the owner's devices, which only that device "
                         "holds, and which asks for the owner's finger, face or password",
@@ -1880,8 +1880,10 @@ def grant_access(args):
     kind, _, what = str(rid or "").partition(":")
     if kind == "server":            # DevOps plan C4 and "Yes, by business": the app gives it, and sets up the host
         raise Refused("A server goes with its business: the owner's app gives each server that carries a business's "
-                      "Tailscale tag to that business's DevOps agent (or the manager while it has none), puts the "
-                      "host's parts in place and writes the door's access file. Nothing here gives it.")
+                      "Tailscale tag to that business's DevOps agent (the agent that runs alone on a server of its own "
+                      "with that business's operator tag) and to no other agent, puts the host's parts in place and "
+                      "writes the door's access file. A fleet with no door gives no such server. Nothing here gives "
+                      "it.")
     if kind not in GRANTS or not what:
         raise Refused("resource must be <kind>:<what>, with a kind of " + ", ".join(sorted(GRANTS)) +
                       " — for example repo:acme/web, secret:bws://<uuid>, gmail:a@b.com or tool:github.")

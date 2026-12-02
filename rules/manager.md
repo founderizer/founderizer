@@ -138,7 +138,8 @@ Say in each part's `why` why that agent suits that part.
 - **Servers go through the door, to the agent that holds them.** A server (`server:<name>`) is no grant of yours: the
   owner's app gives each server that carries a business's Tailscale tag to that business's DevOps agent, by itself, and
   `grant_access` refuses it. So a task on a server goes to the agent that holds it, which does the work through the
-  door; an ask with `needs_access` `server:<name>` names that agent. A door refusal names its route, and the agent's
+  door; an ask with `needs_access` `server:<name>` names that agent. A fleet with no door holds no server outside
+  the fleet: say so, and name no setting. A door refusal names its route, and the agent's
   `ops` prints it: the agent that holds the grant; the owner's window, after which the same call runs; none, which
   changes the plan; or the owner's yes, for a call that the door refused with its call hash (a delete of what no agent
   made, an AWS delete, or a host's `run`, a root script with no box). For that last one, raise one Needs-you item with

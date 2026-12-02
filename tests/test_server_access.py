@@ -193,8 +193,21 @@ class ServerKind(Access):
         self.assertEqual(self.grant(note="x")[0], 400)
 
     def test_only_the_owner_gives_a_server(self):
-        self.grant(level="read")
+        """The manager's words for a server say what is true of this fleet: with a door, the owner's app gives it by
+        its business, to its DevOps agent alone; with no door, nobody gives a server outside the fleet, and the manager
+        names no page of the app for it, in grant_access, in the route of an ask with no level and in a Needs-you
+        item's check (a report of 2 December 2026: a manager with no door sent the owner to a Settings page that has
+        no such step, and to tag the server)."""
+        no_door = "This fleet has no door, so nobody can give web-1 to an agent"
+        self.assertIn(no_door, hub.grant_check("vps", "server:web-1", "read"))
+        self.assertIn(no_door, hub.access_route("studio", "server:web-1", "manager"))
+        self.assertNotIn("raise a Needs-you item", hub.access_route("studio", "server:web-1", "manager"))
+        self.assertIn(no_door, hub.card_access("server:web-1", "fix", "manager"))
+        self.assertNotIn("Tailscale tag", hub.card_access("server:web-1", "fix", "manager"))
+        self.grant(level="read")            # a holder of an earlier record still takes the work, with or without a door
         self.assertIn("the owner's alone to give", hub.grant_check("vps", "server:web-1", "read"))
+        with patch.dict(hub.TEAM, door={"address": DOOR, "port": 8766}):
+            self.assertIn("and to no other agent, the manager neither", hub.grant_check("lead", "server:db-9", "read"))
         status, answer = self.owner("/ui/resources/take", resource="server:web-1", agent="vps")
         self.assertEqual(status, 409)
         self.assertIn("A server goes with its business: the owner's app gives each server to the DevOps agent of "
@@ -297,7 +310,9 @@ class ServerKind(Access):
         self.assertIn("raise a Needs-you item and say what the work needs it for",
                       hub.access_route("studio", "server:vps", "manager"))
         self.assertNotIn("door_fleet", hub.access_route("studio", "server:vps", "manager", "fix"))
-        self.assertIn("the owner's alone to give", hub.grant_check("vps", "server:web-1", "read"))     # as before
+        # a server outside the fleet that no agent holds: with no door, nobody gives it
+        self.assertIn("This fleet has no door, so nobody can give web-1",
+                      hub.grant_check("vps", "server:web-1", "read"))
         # a Fix of before on a server where an agent runs, which no grant gives now: the manager hears of it once, to
         # ask the owner (the validator's S3 of 24 November 2026). The bug: such root stays and nobody is told
         team = self.origin_team()
