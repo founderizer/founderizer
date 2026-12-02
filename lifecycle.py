@@ -454,7 +454,10 @@ FEATURES = ["trigger_check", "agent_setup", "trigger_code", "screen_model", "age
             "locked_form",
             # R19: its sessions read pages only through the fleet_web server (tool_proxy.py web-mcp), which checks
             # the host list at each redirect; OpenCode's own webfetch is off (hub.acp_tool_words, web_hosts_text)
-            "web_mcp"]
+            "web_mcp",
+            # agent artifacts, stage 1 (piece 1, step A): it sends pages/<name>/ to the hub (fleet.collect_page,
+            # send_page) and refuses the whole version when any path component is a symbolic link
+            "page_files"]
 # ---------------------------------------------------------------- the host list
 #
 # The host list of an agent whose Shell box is off and whose Web box is on (team.json "web_hosts"): the hosts on which

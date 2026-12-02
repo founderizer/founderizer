@@ -35,6 +35,7 @@ import base64
 import collections
 import contextlib
 import datetime
+import errno
 import fcntl
 import glob
 import plistlib
@@ -3360,7 +3361,7 @@ def codex_server(name, catalog=None):
 # which a compaction keeps, and reads no AGENTS.md of the folder (CODEX_NO_FOLDER_RULES), and its profile and then its
 # task as its first prompt.
 RULES_PARTS = ("lead", "manager", "conversations", "logins", "github", "servers", "duty",
-               "shell-off", "wishes")  # hub.RULES_PARTS, in that order
+               "shell-off", "wishes", "manager-first-jobs", "manager-door")  # hub.RULES_PARTS, in that order
 STABLE_TASK = ('You are agent "{agent}" in Founderizer, in a session for one task of yours. {where} Your helper '
                'brought this folder up to date just before this session; do not pull at the start. ')
 STABLE_RULES = "{rules} are in your context, so do not read them again."
@@ -7235,6 +7236,146 @@ def collect_outputs(kit, ref, blobs=False):
     return files, skipped
 
 
+# ---------------------------------------------------------------- agent artifacts (helper feature page_files)
+# When an agent writes an artifact (write_page), the hub asks this helper for the files of pages/<name>/ in its
+# checkout. Unlike collect_outputs (which skips bad entries), a symbolic link or non-regular file anywhere in the path
+# refuses the whole version so no file outside pages/<name>/ can ever be read. The name and extension rules match
+# app/vectors/page-box.json.
+PAGE_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+PAGE_FILES = 100
+PAGE_FILE_MAX = 8 * 1024 * 1024
+PAGE_TOTAL_MAX = 24 * 1024 * 1024
+PAGE_DEPTH = 6                          # path segments below pages/<name>/, the file name included
+PAGE_PATH_MAX = 200                     # longest relative path inside pages/<name>/ (page-box.json names.longest)
+PAGE_SEGMENT = re.compile(r"(?!(?i:agents\.md)\Z)[A-Za-z0-9_-][A-Za-z0-9._-]{0,119}")
+PAGE_EXTENSIONS = frozenset(("html", "css", "js", "json", "csv", "txt", "png", "jpg", "webp", "woff2", "svg"))
+PAGE_BAD_NAME = ("its name must use ASCII letters, digits, . _ -, not start with ., be at most 200 characters, "
+                 "not be AGENTS.md, and use an allowed extension")
+
+
+def _open_dir_nofollow(parent_fd, segment, label):
+    """Open one directory segment inside `parent_fd` without following symbolic links, returning its fd or raising
+    ValueError with a plain-English refusal."""
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(segment, flags, dir_fd=parent_fd)
+    except OSError as e:
+        if e.errno in (errno.ELOOP, errno.EMLINK):
+            raise ValueError(f"{label} is a symbolic link") from None
+        if e.errno == errno.ENOTDIR:
+            try:
+                if stat.S_ISLNK(os.lstat(segment, dir_fd=parent_fd).st_mode):
+                    raise ValueError(f"{label} is a symbolic link") from None
+            except OSError:
+                pass
+            raise ValueError(f"{label} is not a folder") from None
+        if e.errno == errno.ENOENT:
+            raise ValueError(f"{label} does not exist") from None
+        raise ValueError(f"{label} could not be opened") from None
+    st = os.fstat(fd)
+    if not stat.S_ISDIR(st.st_mode):
+        os.close(fd)
+        raise ValueError(f"{label} is not a folder")
+    return fd
+
+
+def collect_page(kit, name):
+    """([{path, data}], error) of pages/<name>/ in `kit`: regular files in name order, each relative to pages/<name>/
+    with base64 bytes, or ([], reason) when anything in the path or folder fails the rules. A symbolic link anywhere
+    from `kit` down through `pages/`, `<name>/`, or any child folder or file refuses the whole version."""
+    if not isinstance(name, str) or not PAGE_NAME.fullmatch(name):
+        return [], "invalid page folder name"
+    if not isinstance(kit, str) or not kit:
+        return [], "the checkout folder is missing or is a symbolic link"
+    kit = kit.rstrip(os.sep) or os.sep
+    if os.path.islink(kit) or not os.path.isdir(kit):
+        return [], "the checkout folder is missing or is a symbolic link"
+    kit_real = os.path.realpath(kit)
+    kit_fd = pages_fd = root_fd = None
+    try:
+        kit_fd = os.open(kit, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+        pages_fd = _open_dir_nofollow(kit_fd, "pages", "pages")
+        root_fd = _open_dir_nofollow(pages_fd, name, f"pages/{name}")
+        expected_root = os.path.join(kit_real, "pages", name)
+        if os.path.realpath(os.path.join(kit, "pages", name)) != expected_root:
+            return [], f"pages/{name} leaves the checkout folder"
+
+        files, seen_lower, total = [], set(), 0
+
+        def walk(dir_fd, prefix, depth):
+            nonlocal total
+            for entry in sorted(os.listdir(dir_fd)):
+                rel = f"{prefix}/{entry}" if prefix else entry
+                try:
+                    st = os.lstat(entry, dir_fd=dir_fd)
+                except OSError:
+                    raise ValueError(f"{rel} could not be read") from None
+                if stat.S_ISLNK(st.st_mode):
+                    raise ValueError(f"{rel} is a symbolic link")
+                if stat.S_ISDIR(st.st_mode):
+                    if not PAGE_SEGMENT.fullmatch(entry):
+                        raise ValueError(f"{rel}: {PAGE_BAD_NAME}")
+                    if depth + 1 >= PAGE_DEPTH:
+                        raise ValueError(f"{rel}: deeper than {PAGE_DEPTH} names")
+                    sub_fd = _open_dir_nofollow(dir_fd, entry, rel)
+                    try:
+                        walk(sub_fd, rel, depth + 1)
+                    finally:
+                        os.close(sub_fd)
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    raise ValueError(f"{rel} is not a regular file")
+                if (len(rel) > PAGE_PATH_MAX or not PAGE_SEGMENT.fullmatch(entry) or "." not in entry or
+                        entry.rsplit(".", 1)[1] not in PAGE_EXTENSIONS):
+                    raise ValueError(f"{rel}: {PAGE_BAD_NAME}")
+                low = rel.lower()
+                if low in seen_lower:
+                    raise ValueError(f"{rel} duplicates another file name in different letter case")
+                seen_lower.add(low)
+                if len(files) >= PAGE_FILES:
+                    raise ValueError(f"more than {PAGE_FILES} files")
+                if st.st_size > PAGE_FILE_MAX:
+                    raise ValueError(f"{rel}: over {PAGE_FILE_MAX // (1024 * 1024)} MiB")
+                if total + st.st_size > PAGE_TOTAL_MAX:
+                    raise ValueError(f"over {PAGE_TOTAL_MAX // (1024 * 1024)} MiB in all")
+                file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                try:
+                    fd = os.open(entry, file_flags, dir_fd=dir_fd)
+                except OSError as e:
+                    if e.errno in (errno.ELOOP, errno.EMLINK):
+                        raise ValueError(f"{rel} is a symbolic link") from None
+                    raise ValueError(f"{rel} could not be read") from None
+                try:
+                    fst = os.fstat(fd)
+                    if not stat.S_ISREG(fst.st_mode):
+                        raise ValueError(f"{rel} is not a regular file")
+                    with os.fdopen(fd, "rb") as f:
+                        fd = None
+                        data = f.read(PAGE_FILE_MAX + 1)
+                except ValueError:
+                    raise
+                except OSError:
+                    raise ValueError(f"{rel} could not be read") from None
+                finally:
+                    if fd is not None:
+                        os.close(fd)
+                if len(data) > PAGE_FILE_MAX or total + len(data) > PAGE_TOTAL_MAX:
+                    raise ValueError(f"{rel} grew while it was read")
+                total += len(data)
+                files.append({"path": rel, "data": base64.b64encode(data).decode("ascii")})
+
+        walk(root_fd, "", 0)
+        return files, None
+    except ValueError as e:
+        return [], str(e)
+    except OSError:
+        return [], f"pages/{name} could not be opened"
+    finally:
+        for fd in (root_fd, pages_fd, kit_fd):
+            if fd is not None:
+                os.close(fd)
+
+
 def send_blob(agent, full, sha, size, timeout=120):
     """PUT /helper/blobs/<agent>/<sha256> with the bytes of the file `full`, in pieces from the disk (R15): (the hub's
     code, its answer). A hub of before R15 answers 404, 405 or 501. full None: no bytes (EMPTY_SHA, send_blobs' question
@@ -9527,6 +9668,9 @@ class Helper:
         if kind == "outputs":
             ref = extra.get("task") or task
             return ref if isinstance(ref, str) and re.fullmatch(r"T-[1-9][0-9]*", ref) else None
+        if kind == "page_files":
+            name = extra.get("page")
+            return f"page:{name}" if isinstance(name, str) and PAGE_NAME.fullmatch(name) else None
         if kind in ("control", "stop"):
             return task if isinstance(task, str) and task else None
         if kind == "chat_stop":
@@ -10538,6 +10682,8 @@ class Helper:
             self.mcp_program(extra)
         elif kind == "outputs":
             self.send_outputs(extra)
+        elif kind == "page_files":
+            self.send_page(extra)
         if kind not in ("say", "task", "chat", "conversation") and kind not in JOB_KINDS:
             code, data = http("POST", f"/helper/ack/{self.agent}", {"ids": [ev["id"]]})
             if code != 200:
@@ -10600,6 +10746,28 @@ class Helper:
             self.say(f"{ref}: the hub no longer waits for these output files")
         else:
             self.say(f"{ref}: sent {len(files)} output file(s)" + (f", {len(skipped)} not sent" if skipped else ""))
+
+    def send_page(self, extra):
+        """The agent called write_page, and the hub asks for the files of pages/<name>/ (helper feature page_files).
+        Refuses the whole version on any symbolic link or invalid file; retries on 5xx, logs and acknowledges on 4xx."""
+        name, token = extra.get("page"), extra.get("token")
+        if not (isinstance(name, str) and PAGE_NAME.fullmatch(name) and isinstance(token, str) and token):
+            raise Refused("invalid page request")
+        files, error = collect_page(KIT, name)
+        body = {"page": name, "token": token, "files": files}
+        if error:
+            body["error"] = error
+        code, data = http("POST", f"/helper/pages/{self.agent}", body, timeout=120)
+        if code is None or code >= 500:
+            raise Refused(f"pages/{name}: the hub could not take the page files now ({code}); the next poll sends them")
+        if code != 200:
+            self.say(f"pages/{name}: the hub refused the page files ({code}): {str(data.get('error') or '')[:200]}")
+        elif not data.get("taken"):
+            self.say(f"pages/{name}: the hub no longer waits for these page files")
+        elif error:
+            self.say(f"pages/{name}: refused before send: {error}")
+        else:
+            self.say(f"pages/{name}: sent {len(files)} page file(s)")
 
     def outputs_post(self, ref, path, body):
         """Send task `ref`'s outputs folder to the hub as it is now, for a delivery or a send before it (send_outputs)

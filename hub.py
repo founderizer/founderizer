@@ -13802,7 +13802,7 @@ def start_text(agent, task_id, resume=False, note="", row=None, opening=None, fi
 # The rules split by role (AUTONOMY.md P9.3): RULES.md is the core that every agent reads, and each part of
 # rules/<part>.md loads only for the agents it is about, in this order.
 RULES_PARTS = ("lead", "manager", "conversations", "logins", "github", "servers", "duty", "shell-off",
-               "wishes")
+               "wishes", "manager-first-jobs", "manager-door")
 
 
 def rules_parts(agent):
@@ -13835,7 +13835,9 @@ def rules_parts(agent):
               # W1 2.3: a duty with a person is none that the agent's sessions work
               "duty": role == "manager" or bool(read_row("SELECT 1 FROM responsibilities WHERE agent=? AND "
                                                          "state!='retired' AND person IS NULL LIMIT 1", (agent,))),
-              "shell-off": shell_off(agent), "wishes": people or gives}
+              "shell-off": shell_off(agent), "wishes": people or gives,
+              "manager-first-jobs": role == "manager" and first_jobs_open(),
+              "manager-door": role == "manager" and bool((TEAM.get("door") or {}).get("address"))}
     return [part for part in RULES_PARTS if wanted[part]]
 
 

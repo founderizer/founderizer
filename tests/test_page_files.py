@@ -1,0 +1,170 @@
+"""Agent artifacts stage 1, piece 1 step A: helper feature page_files, fleet.collect_page (refuses a symlink anywhere
+in the path), Helper.send_page, and pages/ in .gitignore so verify.py never warns on an agent's artifacts."""
+import base64
+import os
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import fleet
+import lifecycle
+from leftovers import scratch_home
+
+
+def setUpModule():
+    scratch_home()
+
+
+def write(root, files):
+    for rel, data in files.items():
+        full = Path(root) / rel
+        full.parent.mkdir(parents=True, exist_ok=True)
+        full.write_bytes(data if isinstance(data, bytes) else data.encode())
+
+
+class PageFiles(unittest.TestCase):
+    """fleet.collect_page and Helper.send_page (helper feature page_files)."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="fleet-pages-"))
+        self.addCleanup(shutil.rmtree, str(self.root), True)
+        self.kit = self.root / "kit"
+        self.kit.mkdir()
+
+    def test_feature_and_gitignore_are_published(self):
+        """pages/ in .gitignore stops verify.py from warning on untracked artifacts; page_files tells the hub."""
+        self.assertIn("page_files", lifecycle.FEATURES)
+        lines = (Path(fleet.__file__).resolve().parent / ".gitignore").read_text(encoding="utf-8").splitlines()
+        self.assertIn("pages/", lines)
+
+    def test_collects_valid_files_in_order_and_nothing_else(self):
+        write(self.kit, {
+            "pages/tracker/index.html": "<h1>Tracker</h1>",
+            "pages/tracker/page.json": '{"lists": {}}',
+            "pages/tracker/sub/app.js": "console.log(1);",
+            "pages/tracker/assets/a_b-1.png": b"\x89PNG\r\n\x1a\n",
+            "pages/other/index.html": "other",
+            "RULES.md": "outside",
+        })
+        files, err = fleet.collect_page(str(self.kit), "tracker")
+        self.assertIsNone(err)
+        self.assertEqual([f["path"] for f in files],
+                         ["assets/a_b-1.png", "index.html", "page.json", "sub/app.js"])
+        self.assertEqual(base64.b64decode(files[0]["data"]), b"\x89PNG\r\n\x1a\n")
+
+    def test_symlink_anywhere_in_path_refuses_whole_version(self):
+        """A symlink at kit, pages/, pages/<name>, a subfolder, or any file must refuse the whole version."""
+        outside = self.root / "secret.html"
+        outside.write_text("secret", encoding="utf-8")
+        outside_dir = self.root / "outside-dir"
+        outside_dir.mkdir()
+        (outside_dir / "index.html").write_text("secret", encoding="utf-8")
+
+        # 1. Symlinked file inside pages/<name>
+        write(self.kit, {"pages/p1/index.html": "ok"})
+        os.symlink(str(outside), str(self.kit / "pages/p1/leak.html"))
+        files, err = fleet.collect_page(str(self.kit), "p1")
+        self.assertEqual(files, [])
+        self.assertIn("symbolic link", err)
+
+        # 2. Symlinked subfolder inside pages/<name>
+        write(self.kit, {"pages/p2/index.html": "ok"})
+        os.symlink(str(outside_dir), str(self.kit / "pages/p2/sub"))
+        files, err = fleet.collect_page(str(self.kit), "p2")
+        self.assertEqual(files, [])
+        self.assertIn("symbolic link", err)
+
+        # 3. Symlinked pages/<name>
+        os.symlink(str(outside_dir), str(self.kit / "pages/p3"))
+        files, err = fleet.collect_page(str(self.kit), "p3")
+        self.assertEqual(files, [])
+        self.assertIn("symbolic link", err)
+
+        # 4. Symlinked pages/ ancestor
+        kit2 = self.root / "kit2"
+        kit2.mkdir()
+        real_pages = self.root / "real-pages"
+        write(real_pages, {"p4/index.html": "ok"})
+        os.symlink(str(real_pages), str(kit2 / "pages"))
+        files, err = fleet.collect_page(str(kit2), "p4")
+        self.assertEqual(files, [])
+        self.assertIn("symbolic link", err)
+
+        # 5. Symlinked kit itself (with and without trailing slash)
+        kit_link = self.root / "kit-link"
+        os.symlink(str(self.kit), str(kit_link))
+        for arg in (str(kit_link), str(kit_link) + os.sep):
+            files, err = fleet.collect_page(arg, "p1")
+            self.assertEqual(files, [])
+            self.assertIn("symbolic link", err)
+
+    def test_invalid_names_extensions_depth_and_limits_refuse_whole_version(self):
+        cases = [
+            ("dot-file", {"pages/a/index.html": "ok", "pages/a/.hidden.html": "x"}),
+            ("upper-ext", {"pages/b/index.HTML": "x"}),
+            ("bad-ext", {"pages/c/index.html": "ok", "pages/c/run.py": "x"}),
+            ("agents-md", {"pages/d/index.html": "ok", "pages/d/AGENTS.md": "x"}),
+            ("too-deep", {"pages/e/1/2/3/4/5/6/a.txt": "x"}),
+            ("too-long", {"pages/f/" + ("a" * 197) + ".txt": "x"}),
+        ]
+        for label, tree in cases:
+            write(self.kit, tree)
+            name = next(iter(tree)).split("/")[1]
+            files, err = fleet.collect_page(str(self.kit), name)
+            self.assertEqual(files, [], label)
+            self.assertIsNotNone(err, label)
+
+        # Invalid page folder name
+        self.assertEqual(fleet.collect_page(str(self.kit), "../escape")[0], [])
+        self.assertIsNotNone(fleet.collect_page(str(self.kit), "Bad_Name")[1])
+
+        # File count limit
+        write(self.kit, {f"pages/many/f{i}.txt": "x" for i in range(fleet.PAGE_FILES + 1)})
+        files, err = fleet.collect_page(str(self.kit), "many")
+        self.assertEqual(files, [])
+        self.assertIn(f"more than {fleet.PAGE_FILES}", err)
+
+        # Single file size limit (monkeypatched small so test stays fast)
+        write(self.kit, {"pages/big/a.txt": b"x" * 20})
+        with patch.object(fleet, "PAGE_FILE_MAX", 10):
+            files, err = fleet.collect_page(str(self.kit), "big")
+            self.assertEqual(files, [])
+            self.assertIsNotNone(err)
+
+    def test_send_page_posts_files_or_error_and_retries_on_5xx(self):
+        write(self.kit, {"pages/board/index.html": "<p>hi</p>"})
+        helper = fleet.Helper.__new__(fleet.Helper)
+        helper.agent = "ada"
+        helper.say = lambda *_a, **_k: None
+        seen = []
+
+        def fake_http(method, path, data=None, timeout=40):
+            seen.append((method, path, data))
+            return 200, {"taken": True}
+
+        with patch.object(fleet, "KIT", str(self.kit)), patch.object(fleet, "http", side_effect=fake_http):
+            helper.send_page({"page": "board", "token": "tok-1"})
+            self.assertEqual(seen[-1][0], "POST")
+            self.assertEqual(seen[-1][1], "/helper/pages/ada")
+            self.assertEqual(seen[-1][2]["page"], "board")
+            self.assertEqual(seen[-1][2]["token"], "tok-1")
+            self.assertEqual([f["path"] for f in seen[-1][2]["files"]], ["index.html"])
+            self.assertNotIn("error", seen[-1][2])
+
+            # Missing page posts error so the waiting hub tool gets a refusal rather than timing out
+            helper.send_page({"page": "missing", "token": "tok-2"})
+            self.assertEqual(seen[-1][2]["files"], [])
+            self.assertIn("does not exist", seen[-1][2]["error"])
+
+        with patch.object(fleet, "KIT", str(self.kit)), \
+                patch.object(fleet, "http", return_value=(503, {"error": "busy"})):
+            with self.assertRaises(fleet.Refused):
+                helper.send_page({"page": "board", "token": "tok-3"})
+
+        self.assertEqual(helper._async_event_window({"kind": "page_files", "extra": {"page": "board"}}), "page:board")
+
+
+if __name__ == "__main__":
+    unittest.main()
