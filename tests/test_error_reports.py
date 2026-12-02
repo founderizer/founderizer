@@ -626,6 +626,7 @@ class OnTheHub(OwnerAPI):
 
     def test_no_tool_of_the_owners_mcp_server_turns_it_on(self):
         self.assertIn("/ui/error-reports", owner_mcp.NOT_TOOLS)
+        self.assertNotIn("/ui/error-reports", {op["path"] for op in owner_mcp.python_operations()})
         with open(owner_mcp.__file__) as f:
             whole = f.read()
         start = whole.index("NOT_TOOLS = {")

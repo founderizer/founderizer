@@ -313,6 +313,7 @@ class Shape(WithServer):
         routes = self.hub_routes()
         mine = {self.norm(m.group(1)) for m in re.finditer(r'"(/ui/[^"]*)"', (HERE / "owner_mcp.py").read_text())}
         self.assertGreater(len(routes), 50, "the owner API should have more routes than this: check the pattern")
+        mine.update(self.norm(op["path"]) for op in owner_mcp.python_operations())
         missing = sorted(set(routes) - mine - set(owner_mcp.NOT_TOOLS))
         self.assertEqual(missing, [], f"owner routes that are neither a tool nor in NOT_TOOLS: {missing}")
         src = (HERE / "hub.py").read_text()
@@ -339,11 +340,10 @@ class Shape(WithServer):
         /ui/team/agents, four powers `agent_settings` named in its own words and could not send."""
         own = (HERE / "owner_mcp.py").read_text()
         sent = {}
-        for m in re.finditer(r'(?:plain|with_base)\(\s*"(/ui/[^"]*)",\s*\(([^)]*)\)', own):
-            route = self.norm(m.group(1))
-            sent.setdefault(route, set()).update(
-                {x.strip().strip("\"'") for x in m.group(2).split(",") if x.strip()})
-            sent[route] |= set(re.findall(r"\{(\w+)\}", m.group(1)))     # a path variable rides in the path
+        for op in owner_mcp.python_operations():
+            if op["method"] == "POST":
+                sent.setdefault(self.norm(op["path"]), set()).update(
+                    op["body"], op.get("alternate_body", {}), op["path_fields"])
         checked, gaps = 0, {}
         for route, (name, fields) in sorted(self.hub_routes().items()):
             if route in owner_mcp.NOT_TOOLS:
@@ -372,9 +372,7 @@ class Shape(WithServer):
                 self.assertNotIn(f'"{field}"', own, (route, field))      # no tool sends it
 
     def test_what_this_server_repeats_from_the_hub_is_what_the_hub_says(self):
-        """`owner_mcp.py` runs on the owner's Mac with the standard library alone, so it cannot import the hub's
-        own names: it repeats them as text in `FROM_THE_HUB`, and the schemas are built from that one copy. This is
-        what keeps the copy honest. It found `repo: read|write` after the hub gained `deploy`."""
+        """The enums in the released catalog must match the installed hub and lifecycle modules."""
         import lifecycle
         for name, repeated in owner_mcp.FROM_THE_HUB.items():
             module, _, attribute = name.partition(".")
@@ -1009,6 +1007,7 @@ class NoSecret(WithServer):
         for route in ("/ui/releases/entitlement", "/ui/github-app", "/ui/secrets/add", "/ui/secrets/fingerprints",
                       "/ui/mcp/connect", "/ui/mcp/finish",
                       "/ui/chat-apps/{account}/token", "/token", "/ui/restore", "/ui/owner/enroll"):
+            self.assertNotIn(route, {op["path"] for op in owner_mcp.python_operations()})
             self.assertNotIn(f'"{route}"', text, route)
             self.assertNotIn(f"'{route}'", text, route)
         for t in owner_mcp.tools():         # and no nested field of a tool is one either, only its own prose
@@ -1348,9 +1347,10 @@ class Install(unittest.TestCase):
         self.assertIn("sh /root/fleet-kit/hub.sh --port 9000 --check", hub_sh()[4])
         self.assertIn('setsid sh -c "sh /root/fleet-kit/hub.sh --port 9000 < /dev/null', hub_sh()[5])
         # The providers of `runtime` are hub.sh's own list, and no other.
-        self.assertIn('case "$runtime" in ' + "|".join(owner_mcp.HUB_SH_RUNTIMES) + ") ;;",
-                      (HERE / "hub.sh").read_text())
         listed = {one["name"]: one for one in owner_mcp.tools()}["install_hub"]
+        offered = listed["inputSchema"]["properties"]["runtime"]["enum"]
+        self.assertEqual(list(owner_mcp.HUB_SH_RUNTIMES), offered)
+        self.assertIn('case "$runtime" in ' + "|".join(offered) + ") ;;", (HERE / "hub.sh").read_text())
         self.assertIn("servers", listed["inputSchema"]["required"])
         self.assertEqual(listed["inputSchema"]["properties"]["servers"]["enum"], [1, 2])
         self.assertIn("Never choose for them", listed["description"])
@@ -5746,7 +5746,70 @@ def parity_programs(programs, scratch, work):
         yield lambda: [json.loads(line) for line in lines()[mark:]]
 
 
+@contextlib.contextmanager
+def trace_catalog_requests():
+    """Only a request built from the changed descriptor carries its operation ID to the transport."""
+    ops = owner_mcp.OPERATIONS
+    tagged = {key: dict(op, path="/catalog/" + key + op["path"]) for key, op in ops.items()}
+    call, tool = owner_mcp.call, owner_mcp.call_tool
+    seen, active = {}, None
+
+    def send(method, path, *args, **kwargs):
+        match = re.fullmatch(r"/catalog/(\w+)(/ui/.*)", path)
+        assert match, (active, "request bypassed the catalog", method, path)
+        key, original = match.groups()
+        allowed = owner_mcp.TOOL_ENTRIES[active]["operations"]
+        assert key in allowed or key == "head", (active, key, allowed)
+        assert method == ops[key]["method"], (active, method, key)
+        seen.setdefault(active, set()).add(key)
+        return call(method, original, *args, **kwargs)
+
+    def invoke(name, args):
+        nonlocal active
+        active = name
+        return tool(name, args)
+
+    with patch.dict(ops, tagged), patch.dict(owner_mcp.TOOLS), patch.object(owner_mcp, "call", send), \
+            patch.object(owner_mcp, "call_tool", invoke):
+        yield seen
+
+
+def python_only_requests(folder):
+    """Run the four Python-only HTTP adapters with a local transport and a stand-in consent callback."""
+    home = pathlib.Path(folder)
+    responses = {"/ui/state": {"db": "g"}, "/ui/servers/join": {"line": "join"},
+                 "/ui/google/connect": {"state": "test", "url": owner_mcp.GOOGLE_CONSENT + "test"},
+                 "/ui/google/finish": {"email": "test@example.com"}}
+
+    def send(method, path, *args, **kwargs):
+        return owner_mcp.Answer(200, responses[path.split("?")[0]], b"", {})
+
+    with patch.object(owner_mcp, "call", send), patch.object(owner_mcp, "HOME", home), \
+            patch.object(owner_mcp, "CLIENT_FILE", home / "client"), patch.object(owner_mcp, "HUB_FILE", home / "hub"), \
+            patch.dict(owner_mcp.GENERATION, db=None), patch.object(owner_mcp, "on_a_mac", return_value=True), \
+            patch.object(owner_mcp, "open_in_browser"), patch.object(owner_mcp, "GoogleLoopback") as loop, \
+            trace_catalog_requests() as seen:
+        loop.return_value.done.is_set.return_value = False
+        loop.return_value.redirect_uri = "http://127.0.0.1/callback"
+        loop.return_value.code.return_value = "test"
+        owner_mcp.TOOLS.update({t["name"]: t for t in owner_mcp.tools()})
+        for name, args in [("use_hub", {"address": "127.0.0.1"}), ("which_hub", {}),
+                           ("add_machine", {"kind": "linux"}), ("connect_google", {"service": "drive"})]:
+            result, failed = owner_mcp.call_tool(name, args)
+            assert not failed, (name, result)
+        return {name: sorted(keys) for name, keys in seen.items()}
+
+
 def parity_fixture():
+    with trace_catalog_requests() as seen:
+        fixture = shared_parity_fixture()
+    with tempfile.TemporaryDirectory() as folder:
+        seen.update(python_only_requests(folder))
+    fixture["catalog_execution"] = {name: sorted(keys) for name, keys in seen.items()}
+    return fixture
+
+
+def shared_parity_fixture():
     """Run each case on owner_mcp.py against the stand-in hub, and give the fixture that the Swift test replays."""
     owner_mcp.TOOLS.update({t["name"]: t for t in owner_mcp.tools()})
     hub_ = ParityHub()
@@ -6235,15 +6298,10 @@ class Table(unittest.TestCase):
         self.assertEqual(sum(len(kinds.get(k, [])) for k in self.TABLE_KINDS), built)
         self.assertEqual((len(owner_mcp.SWIFT_READS), len(owner_mcp.SWIFT_WRITES), len(owner_mcp.ABSENT), built),
                          (4, 13, 7, 58))
-        # A tool of no kind stops the dump: somebody decides which it is. And a tool of no category stops the program:
-        # it would stand in no line of the map, so a client with tool search would not learn of it.
-        stray = owner_mcp.tool("Read", "stray", "A tool of no kind.", {}, (), lambda _args: {})
-        with self.assertRaises(ValueError) as caught:
-            owner_mcp.dump_tools(owner_mcp.tools() + [stray])
-        self.assertIn("stray", str(caught.exception))
-        with self.assertRaises(ValueError) as caught:
-            owner_mcp.tool("Other", "stray", "A tool of no category.", {}, (), lambda _args: {})
-        self.assertIn("stray", str(caught.exception))
+        # A runtime tool that has no catalog entry must not enter the published tool map.
+        stray = dict(owner_mcp.tools()[0], name="stray")
+        with self.assertRaisesRegex(ValueError, "stray"):
+            owner_mcp.dump_tools([stray])
 
     def test_each_feature_is_a_name_that_every_hub_lists_and_names_a_table_tool(self):
         table = {t["name"]: t for t in owner_mcp.dump_tools()["tools"]}

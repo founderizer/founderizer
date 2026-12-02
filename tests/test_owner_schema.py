@@ -1,0 +1,169 @@
+"""The released tool catalog and the generated clients use the same owner API contract."""
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import owner_mcp
+from leftovers import ROOT as KIT
+
+
+ROOT = Path(KIT)
+SWIFT = "app/Sources/FleetCore/Generated/HubWireModels.generated.swift"
+CS = "app/windows/Founderizer.Core/Generated/HubWireModels.g.cs"
+OUTPUTS = (SWIFT, CS, "owner-tools.json", "api/REFERENCE.md")
+
+
+def check(root):
+    return subprocess.run([sys.executable, "-B", "api/generate.py", "--check"], cwd=root,
+                          capture_output=True, text=True, timeout=5)
+
+
+class OwnerCatalog(unittest.TestCase):
+    @unittest.skipUnless((ROOT / "api/owner_schema.py").is_file(), "schema belongs to the source checkout")
+    def test_runtime_constants_match_the_source_schema(self):
+        from api import owner_schema
+
+        for name in sorted(vars(owner_schema).keys() & vars(owner_mcp).keys()):
+            if not name.isupper():
+                continue
+            schema, runtime = getattr(owner_schema, name), getattr(owner_mcp, name)
+            if name in {"ABSENT", "SWIFT_WRITES", "SWIFT_READS", "READ_ONLY"}:
+                schema, runtime = sorted(schema), sorted(runtime)
+            if name == "FROM_THE_HUB":
+                # The SSH install command lives in the runtime. Only the enums come from the schema.
+                runtime = {k: v for k, v in runtime.items() if k != "hub.TAILSCALE_INSTALL"}
+            with self.subTest(name=name):
+                self.assertEqual(json.dumps(schema, sort_keys=True), json.dumps(runtime, sort_keys=True))
+
+    @unittest.skipUnless((ROOT / "api/owner_schema.py").is_file(), "schema belongs to the source checkout")
+    def test_unknown_category_cannot_enter_the_tool_map(self):
+        from api import owner_schema
+
+        with self.assertRaisesRegex(ValueError, "stray: unknown category Other"):
+            owner_schema.tool("Other", "stray", "A tool without a category.", {}, (), "adapter")
+
+    def test_clients_use_the_same_catalog_with_their_own_tools_enabled(self):
+        table = json.loads((ROOT / "owner-tools.json").read_bytes())
+        python = {t["name"] for t in owner_mcp.tools()}
+        apps = {name for _, name in owner_mcp.PROGRAM_TOOLS}
+        tools = {t["name"]: t for t in table["tools"] + table["program_tools"]}
+        self.assertEqual(python, {name for name, tool in tools.items() if "python" in tool["clients"]})
+        self.assertEqual(python | apps, set(tools))
+        for tool in tools.values():
+            for key in tool["operations"] + tool.get("swift_operations", []) + tool.get("after_write", []):
+                op = table["operations"][key]
+                self.assertIn(op["method"], ("GET", "POST"))
+                self.assertTrue(op["path"].startswith("/ui/"))
+                self.assertEqual(op["path_fields"], re.findall(r"{(\w+)}", op["path"]))
+                self.assertTrue(op["request"] and op["response"] and op["auth"])
+        if (ROOT / SWIFT).is_file():
+            for language in (SWIFT, CS):
+                source = (ROOT / language).read_text()
+                names = re.search(r'// Owner tool names\n(.*?)// End owner tool names', source, re.S)
+                self.assertEqual(set(re.findall(r'"(\w+)"', names[1])), set(tools))
+
+    @unittest.skipUnless((ROOT / "app").is_dir(), "the native parity vectors belong to the source checkout")
+    def test_shared_requests_follow_the_declared_method_path_and_fields(self):
+        # The Python fixture producer and the Swift parity suite execute these same calls.
+        fixture = json.loads((ROOT / "app/Tests/FleetOwnerAPITests/Fixtures/owner-parity.json").read_bytes())
+        cases = fixture["cases"]
+        observed = fixture["catalog_execution"]  # IDs recovered at transport after changing the descriptor paths
+        self.assertGreaterEqual(100 * len(observed), 85 * len(owner_mcp.tools()))
+        for name, keys in observed.items():
+            declared = set(owner_mcp.TOOL_ENTRIES[name]["operations"])
+            self.assertTrue(declared.intersection(keys), name)
+            self.assertFalse(set(keys) - declared - {"head"}, name)
+        table = owner_mcp.OWNER_TABLE
+        tools = {t["name"]: t for t in table["tools"] if "swift" in t["clients"] and t["operations"]}
+        covered = set()
+        for case in cases:
+            tool = tools.get(case["tool"])
+            if tool is None:
+                continue
+            for request in case["requests"]:
+                matches = set()
+                for key in set(tool["operations"]) | {"head", "overview"}:
+                    op = table["operations"][key]
+                    path = re.sub(r"{\w+}", "[^/]+", op["path"])
+                    if (op["method"] == request["method"] and re.fullmatch(path, request["path"])
+                            and request["query"].keys() <= op["query"].keys()
+                            and (op["binary"] or set(request["body"] or {}) <= op["body"].keys())):
+                        matches.add(key)
+                self.assertTrue(matches, (case["name"], request["method"], request["path"]))
+                if matches.intersection(tool["operations"]):
+                    covered.add(tool["name"])
+        self.assertEqual(covered, set(tools))
+
+    def test_each_page_and_automatic_team_base_reaches_the_transport(self):
+        from test_owner_mcp import parity_sample, trace_catalog_requests
+
+        def respond(method, path, *args, **kwargs):
+            return owner_mcp.Answer(200, {"db": "g", "sha256": "team-base"}, b"", {})
+
+        with tempfile.TemporaryDirectory() as folder, patch.object(owner_mcp, "HOME", Path(folder)), \
+                patch.object(owner_mcp, "CLIENT_FILE", Path(folder) / "client"), \
+                patch.dict(owner_mcp.GENERATION, db="g"), patch.object(owner_mcp, "call", respond), \
+                trace_catalog_requests() as seen:
+            owner_mcp.TOOLS.update({t["name"]: t for t in owner_mcp.tools()})
+            for page in owner_mcp.PAGES:
+                key = "page_" + page
+                args = {part: 1 if part == "id" else "example" for part in owner_mcp.OPERATIONS[key]["path_fields"]}
+                with self.subTest(page=page):
+                    result, failed = owner_mcp.call_tool("fleet_read", dict(args, page=page))
+                    self.assertFalse(failed, result)
+                    self.assertIn(key, seen["fleet_read"])
+            for entry in owner_mcp.OWNER_TABLE["tools"]:
+                if entry["kind"] != "with_base" or "base_sha256" in entry["inputSchema"]["required"]:
+                    continue
+                schema = entry["inputSchema"]
+                args = {field: parity_sample(field, schema["properties"][field]) for field in schema["required"]}
+                with self.subTest(tool=entry["name"]):
+                    result, failed = owner_mcp.call_tool(entry["name"], args)
+                    self.assertFalse(failed, result)
+                    self.assertTrue({"page_team", entry["name"]} <= seen[entry["name"]])
+
+    def test_generated_path_segments_match_the_python_transport(self):
+        for raw, escaped in [("/", "%2F"), ("?", "%3F"), ("#", "%23"), (" ", "%20"), ("%", "%25"),
+                             ("\0", "%00"), ("é", "%C3%A9")]:
+            self.assertEqual(owner_mcp.operation("profile", agent=raw)[1], "/ui/profiles/" + escaped)
+        for raw in ("", ".", ".."):
+            with self.assertRaises(owner_mcp.Refused):
+                owner_mcp.operation("profile", agent=raw)
+
+    def test_declarative_command_and_native_adapter_send_the_schema_route(self):
+        declared = next(t for t in owner_mcp.OWNER_TABLE["tools"] if t["name"] == "check_machine")
+        with patch.dict(declared, fields=["note"]), patch.dict(owner_mcp.OPERATIONS["check_machine"],
+                path="/ui/test/{agent}", body={"note": {}}), patch.object(owner_mcp, "command") as send:
+            run = next(t["run"] for t in owner_mcp.tools() if t["name"] == "check_machine")
+            run({"agent": "a/b", "note": "from schema", "ignored": True})
+            self.assertEqual(send.call_args.args[:2], ("/ui/test/a%2Fb", {"note": "from schema"}))
+        with patch.dict(owner_mcp.OPERATIONS["decline"], path="/ui/test/{need}"), patch.object(owner_mcp, "command") as send:
+            run = next(t["run"] for t in owner_mcp.tools() if t["name"] == "decline_secret_request")
+            run({"need": " 3", "reason": "later"})
+            self.assertEqual(send.call_args.args[:2], ("/ui/test/3", {"decline": "later"}))
+
+    @unittest.skipUnless((ROOT / "api").is_dir(), "generator belongs to the source checkout")
+    def test_checked_in_artifacts_are_current(self):
+        result = check(ROOT)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless((ROOT / "api").is_dir(), "generator belongs to the source checkout")
+    def test_check_detects_one_byte_of_drift_without_repair(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for name in (*OUTPUTS, "api/generate.py", "api/owner_schema.py"):
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(ROOT / name, root / name)
+            damaged = root / SWIFT
+            old = damaged.read_bytes().replace(b"\n", b"\r\n", 1)
+            damaged.write_bytes(old)
+            result = check(root)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn(SWIFT, result.stderr)
+            self.assertEqual(old, damaged.read_bytes())

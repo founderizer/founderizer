@@ -552,11 +552,8 @@ def board():
     return raw("GET", "/board")[2]
 
 # 0 the owner's own MCP server against the owner API it wraps (OWNER-MCP.md, OWNER-MCP-BOUNDARY.md)
-# owner_mcp.py is the owner's admin server: every tool is one route of the hub's owner API. It runs on his Mac with
-# the standard library alone, so it cannot import a single name from here -- it repeats the routes, the fields and
-# the enums as text. These checks are the whole of the upkeep, and they are here and not only in test_owner_mcp.py
-# because selftest.py is what a release runs: a lane that adds an owner route, a field or a value fails the release
-# until it has decided whether the owner's own agent can reach it. Source only: no hub, no network, nothing started.
+# The owner server reads routes, fields and enums from the released catalog. Compare them with the hub
+# dispatch before a release so that each new command is either available to the owner or explicitly excluded.
 
 def constants(path, name):
     """One tuple, list or dict constant of a module, as the source has it (its keys, for a dict), or one text."""
@@ -589,11 +586,18 @@ def owner_api_routes():
 
 try:
     import lifecycle, owner_mcp
+    # The published kit carries the catalog. Only a source checkout has the generators and native clients.
+    if os.path.isfile(os.path.join(KIT, "publish.py")):
+        generated = subprocess.run([sys.executable, "-B", "api/generate.py", "--check"], cwd=KIT,
+                                   capture_output=True, text=True)
+        check("the owner API artifacts match the schema", generated.returncode == 0, generated.stderr.strip())
     OWNER_MCP = open(os.path.join(KIT, "owner_mcp.py")).read()
     API = owner_api_routes()
     check("the owner API has routes to compare at all", len(API) > 50, f"{len(API)} found")
 
     named = {re.sub(r"\{[^}]*\}", "{}", m.group(1)).rstrip("/") for m in re.finditer(r'"(/ui/[^"]*)"', OWNER_MCP)}
+    operations = owner_mcp.python_operations()
+    named.update(re.sub(r"\{[^}]*\}", "{}", op["path"]) for op in operations)
     loose = sorted(set(API) - named - set(owner_mcp.NOT_TOOLS))
     check("every owner command route is a tool of the owner's MCP server, or in its NOT_TOOLS with a reason",
           not loose, f"neither a tool nor excluded: {loose}")
@@ -616,10 +620,10 @@ try:
           f"NOT_TOOLS names routes the hub no longer has: {gone}")
 
     sends = {}
-    for m in re.finditer(r'(?:plain|with_base)\(\s*"(/ui/[^"]*)",\s*\(([^)]*)\)', OWNER_MCP):
-        route = re.sub(r"\{[^}]*\}", "{}", m.group(1)).rstrip("/")
-        sends.setdefault(route, set()).update({x.strip().strip("\"'") for x in m.group(2).split(",") if x.strip()})
-        sends[route] |= set(re.findall(r"\{(\w+)\}", m.group(1)))      # a path variable rides in the path
+    for op in operations:
+        if op["method"] == "POST":
+            route = re.sub(r"\{[^}]*\}", "{}", op["path"])
+            sends.setdefault(route, set()).update(op["body"], op.get("alternate_body", {}), op["path_fields"])
     dropped = {}
     for route, (name, fields) in sorted(API.items()):
         if route in owner_mcp.NOT_TOOLS:

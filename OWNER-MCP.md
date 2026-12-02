@@ -188,10 +188,12 @@ Claude Code's own "always allow" button in its window, and Codex, which has no r
 
 **Its tools in this version.** The tools of this server, with the same names, words, fields and
 `readOnlyHint` (one exception: the program's words of `answer_needs_you` have its sentences about the
-door's card after the table's). 58 come from a table that this file prints, `python3 owner_mcp.py --dump-tools`,
-from the same objects that its own tools are: `release.sh` and `run.sh` put it in the app as
+door's card after the table's). The Python server and the app build 58 tools directly from
+`owner-tools.json`. Run `python3 api/generate.py` to build this table from `api/owner_schema.py`.
+`python3 owner_mcp.py --dump-tools` prints the installed table. `release.sh` and `run.sh` copy it to
 `Contents/Resources/owner-tools.json`, from the same revision as `onboard.py`. Seventeen are written
-again in Swift (the table's kind `swift`): four reads, `fleet_overview`, `fleet_read`,
+in Swift (the table's kind `swift`). The Swift and Python adapters use the schema routes for HTTP requests.
+The seventeen include four reads, `fleet_overview`, `fleet_read`,
 `search_history` and `see_costs`, since 14 November 2026 the nine that write: `save_profile`,
 `attach_file`, `read_attachment`, `take_backup`, `grant_access`, `share_resource`, `send_message`,
 `answer_needs_you` and `decline_secret_request`, and since 22 November 2026 the three tools of a server
@@ -1835,10 +1837,10 @@ This server is a client of the owner API, and the hub is built by several thread
 can go wrong is **drift**: the hub grows a route, a field or a value, and this file does not. It cannot be caught by
 reading the file, because the failure is silent in three different ways, and each has a check of its own.
 
-`owner_mcp.py` runs on the owner's Mac with the standard library alone, and the hub is on another machine, so it
-**cannot import one name from the hub**. It repeats the routes, the fields and the enums as text. Two constants in
-the file are where that repetition lives — `NOT_TOOLS` (the routes left out, each with its reason) and
-`FROM_THE_HUB` (every value copied from `hub.py` or `lifecycle.py`) — and the checks below hold both to the hub.
+`owner_mcp.py` runs on the owner's Mac with the standard library and the published `owner-tools.json`.
+The table gives the routes, fields and enums from `api/owner_schema.py`. Each route in `NOT_TOOLS` has a
+reason for its exclusion. The checks compare the routes and the enums in `FROM_THE_HUB` with the hub.
+In the source checkout, `selftest.py` also checks the generated files against the schema.
 
 | What drifts | How it fails if nothing checks | The check |
 | --- | --- | --- |
