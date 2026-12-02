@@ -456,14 +456,24 @@ class Talk(NeedsCase):
         with self.assertRaisesRegex(hub.ToolError, "why is at most 140 characters.*Put the reasoning.*This one has "
                                                    "141"):
             self.raise_item(why="y " * 70 + "y")
+        # Plain manager-written details stay short and scannable (ADVICE_DETAILS_CHARS = 1200); hub-generated details
+        # such as a multi-repo Give list still have NEED_DETAILS_CHARS (4000).
+        with self.assertRaisesRegex(hub.ToolError, "details is at most 1200 characters.*short bullet lines.*This one "
+                                                   "has 1201"):
+            self.raise_item(details="d" * 1201)
         with self.assertRaisesRegex(hub.ToolError, "what_to_do is at most 4000 characters"):     # read under a lock
             self.raise_item(what_to_do="Press one. " * 400)
         self.raise_item(why="Two short sentences. He decides now.", details="The reasoning, and the facts, at length.")
         item = self.item()
         self.assertEqual((item["why"], item["details"], item["multi"], item["talk"]),
                          ("Two short sentences. He decides now.", "The reasoning, and the facts, at length.", False, []))
-        said = self.raise_item(title="A reason at the limit", why="y " * 69 + "yy")
-        self.assertEqual(len(self.item(int(said.split("N-")[1].split(".")[0]))["why"]), 140)
+        said = self.raise_item(title="A reason at the limit", why="y " * 69 + "yy", details="d" * 1200)
+        at_limit = self.item(int(said.split("N-")[1].split(".")[0]))
+        self.assertEqual((len(at_limit["why"]), len(at_limit["details"])), (140, 1200))
+        # Hub-appended repository lists on a Give card can pass 1,200 characters as long as the manager's own details
+        # stay within 1,200 and the combined details stay within 4,000.
+        self.assertIsNone(hub.need_words("Give access?", "Needs repos.", details="Short note.\n\n" + "- acme/repo-long-name-01\n" * 60,
+                                         own_details="Short note."))
 
     def test_a_code_is_refused_anywhere_he_reads_it(self):
         for field, value in (("title", "Close T-61"), ("why", "R-3 needs it"), ("details", "as Q-59 says"),

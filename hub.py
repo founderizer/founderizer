@@ -4649,6 +4649,7 @@ NEED_WHY_CHARS = 240
 # reads it since owner API 1.380: each why that the hub checks is an agent's.
 ADVICE_WHY_CHARS = 140
 ADVICE_OPTION_CHARS = 50
+ADVICE_DETAILS_CHARS = 1200
 # Where the refusal of a long why sends the rest: a field that the card takes, so that no two refusals send the agent
 # back and forth (P7 piece 2's readers: the door's card, a sign-in's and a key swap's refuse details, and change_team
 # has words). The door's card shows its whole script, so its why names the changes by kind and number.
@@ -4670,16 +4671,21 @@ NEED_CODES = re.compile(r"(?<![A-Za-z0-9-])(?:AM|UP|OR|[CGIMNPQRT])-[0-9]+(?![0-
 NEED_FENCED = re.compile(r"^[ \t]*```[^\n]*\n.*?^[^\S\n]*```[^\n]*$", re.M | re.S)
 
 
-def need_words(title, why, todo="", options=(), details="", rest=NEED_WHY_REST):
+def need_words(title, why, todo="", options=(), details="", rest=NEED_WHY_REST, own_details=None):
     """What is wrong with the words of a Needs-you item that the owner reads, or None: a title and a why that a
     glance takes in, and no code anywhere (T-61, R-3, Q-59): he reads names and plain words. rest: where the refusal
-    of a long why sends the rest, a field that this card takes (NEED_WHY_REST and its kin)."""
+    of a long why sends the rest, a field that this card takes (NEED_WHY_REST and its kin). own_details: the manager's
+    own details before the hub appends a repository list or key line, kept to ADVICE_DETAILS_CHARS."""
     if len(title) > NEED_TITLE_CHARS:
         return (f"The title is at most {NEED_TITLE_CHARS} characters: name what the owner decides, in a few words. "
                 f"This one has {len(title)}.")
     if len(why) > ADVICE_WHY_CHARS:     # each why that reaches here is an agent's (P7 section 5)
         return (f"why is at most {ADVICE_WHY_CHARS} characters, one or two plain sentences: what the owner decides and "
                 f"why it matters now. {rest} This one has {len(why)}.")
+    if own_details is not None and len(own_details) > ADVICE_DETAILS_CHARS:
+        return (f"details is at most {ADVICE_DETAILS_CHARS} characters: keep only the facts the owner needs to choose, "
+                f"as short bullet lines or a small Markdown table, and put the rest in the task. This one has "
+                f"{len(own_details)}.")
     if len(details) > NEED_DETAILS_CHARS:
         return f"details is at most {NEED_DETAILS_CHARS} characters. This one has {len(details)}."
     if len(todo) > NEED_DETAILS_CHARS:          # the steps, which the hub reads under its lock as it reads details
@@ -26062,6 +26068,7 @@ def t_raise_needs_you(agent, a):
     # owner feature need_talk: a short card, its long part behind Details, options that combine, and the item that
     # this one takes the place of
     details = str(a.get("details") or "").strip()
+    own_details = details
     if give is None:
         # an item with a door_host takes only the door's three answers, word for word, and the door's check below
         # says so: its options get no agent's limit first, which no shorter words of a server's name could meet
@@ -26164,7 +26171,7 @@ def t_raise_needs_you(agent, a):
     rest = NEED_WHY_REST_SCRIPT if a.get("door_script") is not None or a.get("door_host") is not None else \
         NEED_WHY_REST_NONE if sign_in or a.get("key_swap_server") is not None else NEED_WHY_REST
     wrong = need_words("" if door_title or swap_title or sign_in else title, why, todo,
-                       offered() + step_texts, details, rest=rest)
+                       offered() + step_texts, details, rest=rest, own_details=own_details)
     if wrong:
         raise ToolError(wrong)
     replaces = None if a.get("replaces") in (None, "") else parse_id(a.get("replaces"), "Needs-you item")
@@ -74032,10 +74039,10 @@ TOOLS = [
                                                 "owner decides and why now; for a choice, the answer that you "
                                                 "recommend and why, with its numbers, and one thing that you did not "
                                                 "check, only when it can change the answer."},
-        "details": {"type": "string", "description": f"The longer part, behind Details on the owner's card: the "
-                    f"reasoning, an agent's words and the facts that the why and the options do not say, at most "
-                    f"{NEED_DETAILS_CHARS} characters, in plain words. Say each fact once on the card. With "
-                    f"question_id the hub adds the asker's own words here: do not copy them."},
+        "details": {"type": "string", "description": f"Behind Details on the owner's card: only the facts the owner "
+                    f"needs to choose, as short bullet lines or a small Markdown table (not long paragraphs), at most "
+                    f"{ADVICE_DETAILS_CHARS} characters, in plain words. Say each fact once; put the rest in the task. "
+                    f"With question_id the hub adds the asker's own words here: do not copy them."},
         "multi": {"type": "boolean", "description": "True when the owner may tick several of the options: they send "
                   "the ones they ticked, and the words of those options, joined, are the answer."},
         "recommended": {"type": "string", "description": "The answer that you recommend, which the card marks. With "
