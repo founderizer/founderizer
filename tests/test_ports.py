@@ -158,6 +158,33 @@ class Rule(unittest.TestCase):
                           "ip6 saddr ::1 tcp sport 8767 meta skuid != @gate drop"])
         self.assertEqual((ports.HUB_PORT, ports.GIT_PORT, ports.GATE_PORT), (8765, 9418, gate.PORT))
 
+    def test_browser_units_and_raw_ports_use_the_paired_browser_account(self):
+        rules = ports.browser_filter([(3210, 9300, 5910), (3211, 9301, 5911)], 700)
+        for uid, cdp, vnc in ((3210, 9300, 5910), (3211, 9301, 5911)):
+            self.assertIn(f"tcp dport {{ {cdp}, {vnc} }} meta skuid {{ 0, 700 }} return\n"
+                          f"tcp flags & (syn | ack) == syn tcp dport {{ {cdp}, {vnc} }} reject", rules)
+            self.assertIn(f"tcp sport {{ {cdp}, {vnc} }} meta skuid != {uid} drop", rules)
+        files = ports.browser_unit_files("fleet-alpha")
+        for unit in ("fleet-browser@alpha", "fleet-vnc@alpha"):
+            text, _ = files[f"{ports.UNITS}/{unit}.service"]
+            self.assertIn("User=fleet-browser-alpha\n", text)
+            self.assertIn(f"{ports.BROWSER_ADMIN} browser-check fleet-alpha\n", text)
+        sudo = files["/etc/sudoers.d/fleet-browser-alpha"][0]
+        self.assertNotIn("*", sudo)
+        self.assertNotIn("NOPASSWD: ALL", sudo)
+        self.assertNotIn("beta", sudo)
+
+    def test_long_agent_names_get_distinct_linux_browser_accounts(self):
+        import fleet
+        import vault
+        for size in (18, 19, 26):
+            suffix = "a" * size
+            name = ports.browser_account("fleet-" + suffix)
+            self.assertEqual(name, fleet.browser_account(suffix))
+            self.assertEqual(name, vault.browser_account(suffix))
+            self.assertLessEqual(len(name), 32)
+            self.assertNotEqual(name, ports.browser_account("fleet-" + suffix[:-1] + "b"))
+
     def test_each_set_is_root_and_the_ports_own_user_and_a_load_is_one_transaction(self):
         """Root stays in each set: the owner claim and its second claim listen as root or as the hub's user. The git
         service runs as the hub's user. A gate's user that this server does not have yet (no `connect on`) leaves

@@ -4,8 +4,20 @@ and a hub with no door keeps its own key; the door's record each minute; and the
 central vault, whose sealed copies wait for the door at its own address."""
 import base64
 import contextlib
+import errno
+import grp
 import json
 import os
+from pathlib import Path
+import pwd
+import re
+import shutil
+import secrets
+import select
+import socket
+import sqlite3
+import subprocess
+import sys
 import threading
 import time
 import unittest
@@ -25,7 +37,7 @@ STEPS = "1. Open https://keys.example.com/new. 2. Click Create key, and copy it 
 
 def load_tests(loader, _tests, _pattern):
     return unittest.TestSuite(cls(name) for cls in (ServerKind, DoorTokens, DoorCalls, PhoneYes, PhoneRecoveryCopy,
-                                                    AppServers)
+                                                    AppServers, BrowserBoundary)
                               for name in cls.__dict__ if name.startswith("test_"))
 
 
@@ -3849,5 +3861,590 @@ class AppServers(Access):
         self.assertEqual(len(self.told("call door_rollout with go true")), 1)
 
 
+@unittest.skipUnless(sys.platform == "linux" and os.environ.get("FLEET_R05_CONTAINER") == "1",
+                     "requires a disposable privileged Linux container")
+class BrowserBoundary(unittest.TestCase):
+    def test_browser_and_vault_as_separate_linux_users(self):
+        """Real bind, connect, VNC handshake, profile permissions, filtered CDP and a two-step login.
+        FLEET_R05_CONTAINER=1 python3 -m unittest test_server_access.BrowserBoundary"""
+        import fleet
+        from leftovers import ROOT, TEST_DIR
+        tag = "fleet-r05-test-" + uuid.uuid4().hex[:12]
+        package = fleet.BROWSER_MCP_PACKAGE
+        image = f"""FROM node:{fleet.NODE_VERSION}-bookworm-slim
+RUN apt-get update -q && apt-get install -y --no-install-recommends \
+    python3 nftables chromium chromium-sandbox xvfb xauth x11vnc openbox fonts-liberation util-linux passwd systemd sudo && \
+    rm -rf /var/lib/apt/lists/*
+ENV NPM_CONFIG_MIN_RELEASE_AGE=7 NPM_CONFIG_IGNORE_SCRIPTS=true PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 PUPPETEER_SKIP_DOWNLOAD=true
+RUN npm install --prefix /opt/r05 --ignore-scripts --min-release-age=7 --before={package['as_of']} \
+    --no-audit --no-fund {package['name']}@{package['version']} playwright-core@1.61.0
+"""
+        container = tag + "-run"
+        subprocess.run(["docker", "build", "-q", "-t", tag, "-"], text=True, input=image, check=True, timeout=1200)
+        try:
+            tests = os.path.normpath("/kit/" + os.path.relpath(TEST_DIR, ROOT))
+            subprocess.run(["docker", "run", "--rm", "--name", container, "--privileged", "--cgroupns=private",
+                            "--network=none", "--shm-size=256m", "--tmpfs", "/run", "-v", f"{ROOT}:/kit:ro",
+                            "-w", "/kit", "-e", f"PYTHONPATH=/kit:{tests}", "-e", "PYTHONDONTWRITEBYTECODE=1",
+                            "-e", "FLEET_R05_INSIDE=1", tag, "python3", tests + "/test_server_access.py",
+                            "browser-boundary"], check=True, timeout=240)
+        finally:
+            subprocess.run(["docker", "rm", "-f", container], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+            subprocess.run(["docker", "rmi", tag], check=True, timeout=60)
+
+
+def boundary_broker():
+    """Run the actual socket broker. Supply the test site's login only to its private store fixture."""
+    import vault
+    conf = {"socket": "/run/fleet-vault/vault.sock", "store": "/var/lib/fleet-vault/store", "worker_group": "fleet-agents"}
+    login = input()
+    item_id = "00000000-0000-4000-8000-000000000005"
+
+    def store_item(key):
+        assert key == item_id
+        return {"key": "test", "value": login}
+
+    def test_hub(caller, method, path, body):
+        assert method == "POST" and body["job"] == 1
+        assert (caller["caller_user"], caller["agent"], caller["agent_key"]) == ("fleet-alpha", "alpha", "A" * 43)
+        if path == "/helper/vault/alpha":
+            assert body["kind"] == "signin"
+            return 200, {"ok": True, "job": 1, "login": "bws://" + item_id,
+                         "fingerprint_salts": {"password": "a" * 32, "totp": "b" * 32}}
+        if path == "/helper/vault/alpha/fingerprints":
+            assert {item["kind"] for item in body["fingerprints"]} == {"password", "totp"}
+            return 200, {"ok": True, "job": 1, "stored": len(body["fingerprints"]), "known": 0}
+        assert path == "/helper/vault/alpha/signed" and body["origins"]
+        return 200, {"ok": True, "job": 1}
+
+    with patch.object(vault, "LocalStore") as store, patch.object(vault, "hub", test_hub):
+        store.return_value.item.side_effect = store_item
+        with contextlib.closing(vault.Broker(conf).open()) as broker:
+            threading.Thread(target=broker.serve, daemon=True).start()
+            print("ready", flush=True)
+            sys.stdin.read()  # The test supervisor closes this pipe to stop the service.
+
+
+def boundary_clients(url):
+    """Run both installed automation clients as the ordinary agent, against the offline fixture."""
+    import fleet
+    tool = fleet.browser_tool(9300)
+    binary = "/opt/r05/node_modules/.bin/" + tool["package"]["bin"]
+    installed = {"program": [shutil.which("node"), binary], "path": os.environ["PATH"]}
+    with patch.object(fleet, "package_ready", return_value=installed):
+        command, args = fleet.program_start(tool)
+    with subprocess.Popen([command, *args], env=dict(os.environ, **tool["settings"]),
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as server:
+        def send(**message):
+            server.stdin.write(json.dumps({"jsonrpc": "2.0", **message}) + "\n")
+            server.stdin.flush()
+
+        def request(number, method, params):
+            send(id=number, method=method, params=params)
+            for line in server.stdout:
+                reply = json.loads(line)
+                if reply.get("id") == number:
+                    assert "result" in reply, reply
+                    result = reply["result"]
+                    assert not result.get("isError"), result
+                    return result
+            raise AssertionError(f"browser MCP ended during {method}")
+
+        def call(number, name, **arguments):
+            result = request(number, "tools/call", {"name": name, "arguments": arguments})
+            return "\n".join(part["text"] for part in result["content"] if part["type"] == "text")
+
+        watchdog = threading.Timer(35, server.kill)
+        watchdog.start()
+        try:
+            request(1, "initialize", {"protocolVersion": "2025-03-26", "capabilities": {},
+                                      "clientInfo": {"name": "browser-test", "version": "1"}})
+            send(method="notifications/initialized")
+            assert "about:blank" in call(2, "list_pages")
+            listed = call(3, "new_page", url=url)
+            page = int(re.search(r"(?m)^(\d+): .*\[selected\]", listed)[1])
+            snapshot = call(4, "take_snapshot", pageId=page)
+            assert "button" in snapshot and "Go" in snapshot, snapshot
+            boundary_probe("signin", url.removesuffix("/login"))
+            snapshot = call(5, "take_snapshot", pageId=page)
+            field = re.search(r'uid=(\S+) textbox "Note"', snapshot)[1]
+            button = re.search(r'uid=(\S+) button "Save"', snapshot)[1]
+            call(6, "fill", pageId=page, uid=field, value="signed action")
+            call(7, "click", pageId=page, uid=button)
+            assert "Saved" in call(8, "wait_for", pageId=page, text=["Saved"], timeout=5000)
+            shot = request(9, "tools/call", {"name": "take_screenshot", "arguments": {"pageId": page}})
+            assert any(item.get("type") == "image" and item.get("data") for item in shot["content"])
+        finally:
+            watchdog.cancel()
+            server.kill()
+
+    script = """
+const {chromium} = require('/opt/r05/node_modules/playwright-core');
+(async () => {
+    const browser = await chromium.connectOverCDP(process.argv[1], {noDefaults: true, timeout: 10000});
+    const page = await browser.contexts()[0].newPage();
+    await page.goto(process.argv[2].replace("127.0.0.1","localhost"), {waitUntil: 'domcontentloaded', timeout: 10000});
+    if (await page.getByRole('button', {name: 'Go'}).count() !== 1)
+        throw Error('Playwright did not see the local form');
+    await page.goto(new URL('/edit', process.argv[2]).href);
+    await page.getByRole('textbox', {name: 'Note'}).fill('signed Playwright action');
+    await page.getByRole('button', {name: 'Save'}).click();
+    await page.getByText('Saved').waitFor({state: 'visible', timeout: 5000});
+    const client = await page.context().newCDPSession(page);
+    for (const [method, params] of [['Network.getAllCookies', {}], ['Runtime.evaluate', {expression:'document.cookie'}]]) {
+        try {
+            await client.send(method, params);
+            throw Error('unexpected success: ' + method);
+        } catch (error) {
+            if (!String(error).includes('CDP_METHOD_BLOCKED')) throw error;
+        }
+    }
+    await client.detach();
+    await page.close();
+    await browser.close();
+})().catch(err => { console.error(err); process.exit(1); });
+"""
+    endpoint = "ws+unix://" + fleet.browser_socket_path() + ":/devtools/browser/fleet"
+    subprocess.run(["node", "-e", script, endpoint, url], check=True, timeout=25)
+
+
+def boundary_probe(kind, value):
+    import fleet
+    if kind == "clients":
+        return boundary_clients(value)
+    if kind == "signin":
+        answer = fleet.vault_call({"op": "signin", "job": 1, "agent": "alpha", "agent_key": "A" * 43})
+        assert answer == {"ok": True, "v": 2, "origin": value, "label": "test", "job": 1, "authenticator": True}
+        return
+    if kind in ("hold", "resume", "signed"):
+        with fleet.Cdp(9300, timeout=5) as cdp:
+            assert cdp.call("Browser.getVersion").get("product")
+
+            def blocked(method, session=None, params=None):
+                message = {"id": 100, "method": method, "params": params or {}}
+                expected = {"id": 100, "error": {"code": -32000, "message": "CDP_METHOD_BLOCKED"}}
+                if session is not None:
+                    message["sessionId"] = expected["sessionId"] = session
+                cdp.send(message)
+                end = time.monotonic() + 5
+                while True:
+                    answer = cdp.message(end)
+                    if answer.get("id") == 100:
+                        assert answer == expected
+                        return
+
+            blocked("Network.getAllCookies")
+            if kind == "hold":
+                value, other, framed = value.split()
+                # A page of another origin where the agent's script leaves a marker that a timer keeps setting: a
+                # listener of the agent would run on in it the same way. The viewer must get a new document there.
+                scripted = cdp.call("Target.createTarget", {"url": other, "background": True})["targetId"]
+                end = time.monotonic() + 5
+                while not any(t["targetId"] == scripted and t["url"] == other for t in cdp.call("Target.getTargets")["targetInfos"]):
+                    assert time.monotonic() < end, "the scripted page did not open"
+                    time.sleep(0.1)
+                marking = cdp.call("Target.attachToTarget", {"targetId": scripted, "flatten": True})["sessionId"]
+                marker = "const mark=()=>document.documentElement.dataset.r05='agent'; setInterval(mark, 25); mark()"
+                assert cdp.call("Runtime.evaluate", {"expression": marker}, marking)["result"]["value"] == "agent"
+                # Chrome's site isolation runs a frame of another site in an `iframe` target of its own, which the
+                # frame tree of its page does not show: a marker of the agent in such a frame must go too.
+                framing = cdp.call("Target.createTarget", {"url": framed, "background": True})["targetId"]
+                end = time.monotonic() + 5
+                while not any(t["targetId"] == framing and t["url"] == framed for t in cdp.call("Target.getTargets")["targetInfos"]):
+                    assert time.monotonic() < end, "the framing page did not open"
+                    time.sleep(0.1)
+                page = cdp.call("Target.attachToTarget", {"targetId": framing, "flatten": True})["sessionId"]
+                planted = None
+                while planted != "agent":
+                    assert time.monotonic() < end, "the agent's script did not run in the frame of another site"
+                    time.sleep(0.1)
+                    document = cdp.call("DOM.getDocument", {}, page)["root"]["nodeId"]
+                    owner = cdp.call("DOM.querySelector", {"nodeId": document, "selector": "iframe"}, page)["nodeId"]
+                    frame = owner and cdp.call("DOM.describeNode", {"nodeId": owner}, page)["node"].get("frameId")
+                    with contextlib.suppress(fleet.CdpError):   # until its document of the other site is there
+                        inner = cdp.call("Target.attachToTarget", {"targetId": frame, "flatten": True})["sessionId"]
+                        planted = cdp.call("Runtime.evaluate", {"expression": marker}, inner)["result"].get("value")
+                target = cdp.call("Target.createTarget", {"url": value})["targetId"]
+                end = time.monotonic() + 5
+                while not any(t["targetId"] == target and t["url"] == value for t in cdp.call("Target.getTargets")["targetInfos"]):
+                    assert time.monotonic() < end, "the challenge page did not open"
+                    time.sleep(0.1)
+                session = cdp.call("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
+                cdp.call("Target.activateTarget", {"targetId": target})
+                while True:
+                    document = cdp.call("DOM.getDocument", {}, session)["root"]["nodeId"]
+                    field = cdp.call("DOM.querySelector", {"nodeId": document, "selector": "#challenge"}, session)["nodeId"]
+                    if field:
+                        break
+                    assert time.monotonic() < end, "the challenge field did not appear"
+                    time.sleep(0.1)
+                cdp.call("DOM.focus", {"nodeId": field}, session)
+                cdp.call("Input.insertText", {"text": "a"}, session)
+                print(target, scripted, framing, flush=True)
+                assert input() == "check"
+                try:
+                    cdp.call("Runtime.evaluate", {"expression": "1+1"}, session)
+                except (OSError, fleet.CdpLost):
+                    pass
+                else:
+                    raise AssertionError("an old agent channel still worked during take-over")
+                try:
+                    with fleet.Cdp(9300, timeout=3) as other:
+                        other.call("Browser.getVersion")
+                except (OSError, ValueError, fleet.CdpError):
+                    pass
+                else:
+                    raise AssertionError("a new agent channel opened during take-over")
+            elif kind == "resume":
+                value, frame = value.split()
+                # a frame of another site in the tab that the owner had: no script of the agent reads what was typed
+                inner = cdp.call("Target.attachToTarget", {"targetId": frame, "flatten": True})["sessionId"]
+                blocked("Runtime.evaluate", inner, {"expression": "document.body.textContent"})
+                assert any(t["targetId"] == value for t in cdp.call("Target.getTargets")["targetInfos"])
+                session = cdp.call("Target.attachToTarget", {"targetId": value, "flatten": True})["sessionId"]
+                nodes = cdp.call("Accessibility.getFullAXTree", {}, session)["nodes"]
+                fields = [n for n in nodes if n.get("role", {}).get("value") == "textbox"
+                          and n.get("name", {}).get("value") == "Verification"]
+                assert len(fields) == 1 and fields[0]["value"]["value"] == "aok", "the viewer's change was lost"
+                document = cdp.call("DOM.getDocument", {}, session)["root"]["nodeId"]
+                button = cdp.call("DOM.querySelector", {"nodeId": document, "selector": "#finish"}, session)["nodeId"]
+                assert button
+                box = cdp.call("DOM.getBoxModel", {"nodeId": button}, session)["model"]["content"]
+                point = {"x": sum(box[::2]) / 4, "y": sum(box[1::2]) / 4, "button": "left", "clickCount": 1}
+                for event in ("mousePressed", "mouseReleased"):
+                    cdp.call("Input.dispatchMouseEvent", dict(point, type=event), session)
+            else:
+                pages = [t for t in cdp.call("Target.getTargets")["targetInfos"] if t["url"].startswith(value + "/")]
+                assert pages, "the signed site was absent"
+                for page in pages:
+                    session = cdp.call("Target.attachToTarget", {"targetId": page["targetId"], "flatten": True})["sessionId"]
+                    blocked("Runtime.evaluate", session, {"expression": "document.cookie"})
+        return
+    if kind == "foreign":
+        with socket.socket(socket.AF_UNIX) as sock:
+            try:
+                sock.connect("/run/fleet-browser/alpha/cdp.sock")
+            except PermissionError as e:
+                assert e.errno == errno.EACCES
+                return
+        raise AssertionError("an unrelated user reached the proxy")
+    if kind in ("files", "private-file"):
+        paths = (value, "/run/fleet-vault/signed/alpha") if kind == "files" else (value,)
+        for path in paths:
+            for mode in ("rb", "r+b"):
+                try:
+                    with open(path, mode):
+                        pass
+                except PermissionError as e:
+                    assert e.errno == errno.EACCES
+                else:
+                    raise AssertionError(f"agent opened {path} in {mode}")
+        return
+    for family, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+        for port in (9300, 5910):
+            with socket.socket(family) as sock:
+                sock.settimeout(3)
+                try:
+                    getattr(sock, kind)((host, port))
+                except OSError as e:
+                    assert e.errno in ({errno.EPERM, errno.EACCES} if kind == "bind" else {errno.EPERM, errno.ECONNREFUSED}), e
+                else:
+                    raise AssertionError(f"agent could {kind} port {port}")
+
+
+def boundary_viewer(sock, password):
+    """Authenticate as the viewer with x11vnc's own library, then type into the focused challenge field."""
+    import ctypes
+    import struct
+    with sock.makefile("rb") as stream:
+        assert stream.read(12) == b"RFB 003.008\n"
+        sock.sendall(b"RFB 003.008\n")
+        count = stream.read(1)[0]
+        assert 2 in stream.read(count), "VNC password authentication was absent"
+        sock.sendall(b"\x02")
+        raw = stream.read(16)
+        assert len(raw) == 16
+        challenge = (ctypes.c_ubyte * 16).from_buffer_copy(raw)
+        encrypt = ctypes.CDLL("libvncserver.so.1").rfbEncryptBytes
+        encrypt.argtypes = [ctypes.POINTER(ctypes.c_ubyte), ctypes.c_char_p]
+        encrypt.restype = None
+        encrypt(challenge, password)
+        sock.sendall(bytes(challenge))
+        assert stream.read(4) == bytes(4), "the viewer did not authenticate"
+        sock.sendall(b"\x01")  # shared ClientInit
+        server = stream.read(24)
+        assert len(server) == 24
+        length = int.from_bytes(server[20:], "big")
+        assert length < 65536 and len(stream.read(length)) == length
+        for key in b"ok":
+            for down in (1, 0):
+                sock.sendall(struct.pack(">BB2xI", 4, down, key))
+
+
+def boundary_inside():
+    import ports
+    import vault
+    subprocess.run(["groupadd", "fleet-agents"], check=True)
+    for name in ("fleet-alpha", "fleet-vault", "fleet-beta"):
+        groups = [] if name == "fleet-vault" else ["-G", "fleet-agents"]
+        subprocess.run(["useradd", "-m", "-U", "-K", "HOME_MODE=0700", *groups, name], check=True)
+
+    # This container runs its services directly. Skip only the calls to the absent system manager.
+    # Run the production provisioning code, including its private groups, home mode, and tmpfiles ACLs.
+    run = subprocess.run
+    def install_command(args, **opts):
+        if tuple(args) == ("systemctl", "is-active", "--quiet", "fleet-browser@alpha.service"):
+            return subprocess.CompletedProcess(args, 3)  # Chrome starts directly below.
+        if tuple(args) in (("systemctl", "daemon-reload"), ("systemctl", "try-restart", "fleet-vault.service"),
+                           ("systemctl", "--user", "--machine=fleet-alpha@.host", "stop", "fleet_browser.service", "fleet_vnc.service")):
+            return subprocess.CompletedProcess(args, 0)
+        return run(args, **opts)
+    with patch.object(subprocess, "run", install_command):
+        ports.browser_setup("fleet-alpha")
+    agent, browser, broker, foreign = (pwd.getpwnam(name) for name in ("fleet-alpha", "fleet-browser-alpha", "fleet-vault", "fleet-beta"))
+    agents_gid = grp.getgrnam("fleet-agents").gr_gid
+    for folder, gid, mode in (("/run/fleet-vault", agents_gid, 0o750), ("/var/lib/fleet-vault", broker.pw_gid, 0o700)):
+        os.makedirs(folder)
+        os.chown(folder, broker.pw_uid, gid)
+        os.chmod(folder, mode)
+    Path("/etc/fleet-browser").mkdir()
+    Path("/etc/fleet-browser/ports").write_text("fleet-alpha 9300 5910\n")
+    # All children inherit this disposable scope. The container has its own network and cgroup namespace.
+    scope, pins = Path("/sys/fs/cgroup/r05-test"), Path("/run/r05-bpf")
+    scope.mkdir()
+    (scope / "cgroup.procs").write_text(str(os.getpid()))
+    pins.mkdir()
+    subprocess.run(["mount", "-t", "bpf", "bpf", str(pins)], check=True)
+    rows = ports.browser_rows()
+    assert rows == [(browser.pw_uid, 9300, 5910)]
+    ports.browser_guard(rows, scope=str(scope), pins=str(pins))
+
+    def launch(user, args, wait=True, group=None, timeout=20, **options):
+        command = [sys.executable] + list(args)
+        ident = dict(user=user.pw_uid, group=user.pw_gid if group is None else group,
+                     extra_groups=os.getgrouplist(user.pw_name, user.pw_gid), cwd=user.pw_dir,
+                     env=dict(os.environ, HOME=user.pw_dir, USER=user.pw_name, LOGNAME=user.pw_name))
+        if wait:
+            return subprocess.run(command, check=True, timeout=timeout, **ident, **options)
+        return subprocess.Popen(command, **ident, **options)
+
+    from leftovers import TEST_DIR
+    script = os.path.join(TEST_DIR, "test_server_access.py")
+    def probe(kind, value="", user=agent):
+        launch(user, [script, "boundary-probe", kind, value], timeout=75 if kind in ("signin", "clients") else 20)
+
+    def line_from(process, timeout):
+        data = bytearray()
+        end = time.monotonic() + timeout
+        while len(data) < 2048 and time.monotonic() < end:
+            if not select.select([process.stdout], [], [], max(0, end - time.monotonic()))[0]:
+                break
+            part = os.read(process.stdout.fileno(), 1024)
+            if not part:
+                break
+            data.extend(part)
+            if data.endswith(b"\n"):
+                return data.decode().rstrip("\n")
+        raise AssertionError("the vault process did not return a complete answer in time")
+
+    def start_broker(login):
+        service = launch(broker, [script, "boundary-broker"], wait=False, group=agents_gid,
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        service.stdin.write(json.dumps(login) + "\n")
+        service.stdin.flush()
+        assert line_from(service, 10) == "ready"
+        sock = Path("/run/fleet-vault/vault.sock").stat()
+        assert (sock.st_uid, sock.st_gid, sock.st_mode & 0o777) == (broker.pw_uid, agents_gid, 0o660)
+        return service
+
+    def stop_broker(service):
+        service.stdin.close()
+        assert service.wait(timeout=10) == 0
+
+    def listening(process, port):
+        end = time.monotonic() + 20
+        while vault.signin_listeners(port) != {browser.pw_uid}:
+            assert process.poll() is None and time.monotonic() < end, f"browser service did not open port {port}"
+            time.sleep(0.1)
+
+    stage = "/run/fleet-browser/alpha/staging/example"
+    launch(browser, ["-c", "import os, sys; part=sys.argv[1]+'.crdownload'; "
+                           "fd=os.open(part, os.O_CREAT|os.O_EXCL|os.O_WRONLY, 0o600); "
+                           "os.write(fd, b'ordinary download'); os.close(fd); os.rename(part, sys.argv[1])", stage])
+    assert Path(stage).stat().st_mode & 0o777 == 0o600
+    probe("private-file", stage)
+    from leftovers import ROOT
+    launch(browser, ["-I", os.path.join(ROOT, "ports.py"), "browser-downloads", "fleet-alpha"])
+    launch(agent, ["-c", "from pathlib import Path; import sys; assert Path(sys.argv[1]).read_text() == 'ordinary download'", stage])
+    probe("private-file", stage, user=foreign)
+    probe("bind")  # both ports are vacant
+    password = secrets.token_urlsafe(24)
+    seed = base64.b32encode(os.urandom(16)).decode()
+    accepted = []
+    viewer_typed, resumed = threading.Event(), threading.Event()
+    class Site(BaseHTTPRequestHandler):
+        frame = None        # the address of the hand-off page's frame of another site
+
+        def log_message(self, *_):
+            pass
+
+        def page(self, form=None):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            if form is None:
+                self.send_header("Set-Cookie", "r05_session=synthetic; HttpOnly; Max-Age=3600; Path=/")
+            self.end_headers()
+            self.wfile.write((form or '<form method="post" action="/save"><label>Note<input name="note"></label><button>Save</button></form>').encode())
+
+        def do_GET(self):
+            if self.path == "/handoff":
+                self.page("""<form method="post" action="/finish">
+                    <label>Verification<input id="challenge" name="challenge"
+                      oninput="if (this.value === 'aok') fetch('/viewer-ready')"></label>
+                    <button id="finish">Continue</button></form><iframe src="%s"></iframe>""" % self.frame)
+            elif self.path == "/frame":
+                self.page("<p>Frame</p>")
+            elif self.path == "/framed":          # this site under its other loopback name: a frame of another site
+                self.page(f'<iframe src="http://localhost:{self.server.server_port}/frame"></iframe>')
+            elif self.path == "/edit":
+                if self.headers.get("Cookie") != "r05_session=synthetic":
+                    return self.send_error(403)
+                self.page('<form method="post" action="/save"><label>Note<input name="note"></label><button>Save</button></form>')
+            elif self.path == "/viewer-ready":
+                viewer_typed.set()
+                self.page("Ready")
+            else:
+                self.page('<form method="post" action="/challenge"><input type="password" name="password"><button>Go</button></form>')
+
+        def do_POST(self):
+            data = urllib.parse.parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode())
+            if self.path == "/challenge" and data.get("password") == [password]:
+                accepted.append("password")
+                self.page('<form method="post" action="/done"><input name="otp" autocomplete="one-time-code"><button>Go</button></form>')
+            elif self.path == "/done" and data.get("otp") in ([vault.totp_now(seed, time.time() + d)] for d in (-30, 0)):
+                accepted.append("otp")
+                self.page()
+            elif (self.path == "/save" and self.headers.get("Cookie") == "r05_session=synthetic"
+                  and data.get("note") in (["signed action"], ["signed Playwright action"])):
+                accepted.append(data["note"][0])
+                self.page("Saved")
+            elif self.path == "/finish" and data.get("challenge") == ["aok"]:
+                resumed.set()
+                self.page("Complete")
+            else:
+                self.send_error(403)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Site) as site:
+        threading.Thread(target=site.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{site.server_port}/login"
+        chrome = launch(browser, ["-c", "import fleet; fleet.BROWSER_CHROME='/usr/bin/chromium'; fleet.cmd_browser_run(None)"],
+                        wait=False)
+        listening(chrome, 9300)
+        login = {"url": url, "username": "example", "password": password, "totp": seed}
+        service = start_broker(login)
+        probe("foreign", user=foreign)
+        probe("clients", url)
+        handoff = f"http://localhost:{site.server_port}/handoff"
+        other_site = ThreadingHTTPServer(("127.0.0.1", 0), Site)
+        threading.Thread(target=other_site.serve_forever, daemon=True).start()
+        other = f"http://localhost:{other_site.server_port}/note"
+        Site.frame = f"http://127.0.0.1:{other_site.server_port}/frame"
+        framed = f"http://127.0.0.1:{other_site.server_port}/framed"
+        held = launch(agent, [script, "boundary-probe", "hold", f"{handoff} {other} {framed}"], wait=False,
+                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        old_target, scripted_target, framing_target = line_from(held, 15).split()
+        password_command = "from argparse import Namespace; import fleet; fleet.cmd_browser_control(Namespace(action='vnc-password'))"
+        viewer_password = launch(browser, ["-c", password_command], stdout=subprocess.PIPE).stdout.strip()
+        vnc = launch(browser, ["-c", "import fleet; fleet.cmd_vnc_run(None)"], wait=False)
+        listening(vnc, 5910)
+        assert (Path(browser.pw_dir).stat().st_mode & 0o777) == 0o700
+        probe("connect")  # a real browser and VNC server now own both ports
+        probe("connect", user=browser)
+        held.stdin.write("check\n")
+        held.stdin.close()
+        assert held.wait(timeout=10) == 0
+        with vault.SigninCdp(9300, browser.pw_uid) as cdp:
+            end = time.monotonic() + 5
+            while True:
+                tabs = cdp.call("Target.getTargets")["targetInfos"]
+                assert old_target in {t["targetId"] for t in tabs}
+                clean = [t for t in tabs if t.get("type") == "page" and t.get("url") == handoff]
+                if clean:
+                    page, = clean
+                    assert page["targetId"] == old_target
+                    break
+                assert time.monotonic() < end, "the viewer's original tab is missing"
+                time.sleep(0.1)
+            assert page.get("browserContextId") not in cdp.call("Target.getBrowserContexts")["browserContextIds"]
+            session = cdp.call("Target.attachToTarget", {"targetId": page["targetId"], "flatten": True})["sessionId"]
+            assert cdp.call("Runtime.evaluate", {"expression": "document.visibilityState==='visible' && "
+                                                "document.activeElement?.id==='challenge' && document.activeElement.value==='a'"}, session)["result"]["value"] is True
+            # the tab that the agent's script reached stays, on its address, with a new document and no marker
+            again, = [t for t in cdp.call("Target.getTargets")["targetInfos"] if t["targetId"] == scripted_target]
+            assert again["url"] == other, again
+            session = cdp.call("Target.attachToTarget", {"targetId": scripted_target, "flatten": True})["sessionId"]
+            time.sleep(0.2)     # eight ticks of the old document's timer, if it still ran
+            assert cdp.call("Runtime.evaluate", {"expression": "document.readyState!=='loading' && "
+                                                "document.documentElement.dataset.r05===undefined"}, session)["result"]["value"] is True
+            # so is the tab whose frame of another site the agent's script reached, and that frame with it; the frame
+            # of another site in the owner's tab is the one that the agent tries after the take-over
+            again, = [t for t in cdp.call("Target.getTargets")["targetInfos"] if t["targetId"] == framing_target]
+            assert again["url"] == framed, again
+            end = time.monotonic() + 5
+            while True:
+                frames = [t for t in cdp.call("Target.getTargets")["targetInfos"] if t.get("type") == "iframe"]
+                inner = [t["targetId"] for t in frames if t["url"] == f"http://localhost:{other_site.server_port}/frame"]
+                shown = [t["targetId"] for t in frames if t["url"] == Site.frame]
+                if len(inner) == len(shown) == 1:
+                    break
+                assert time.monotonic() < end, f"the frames of other sites are missing: {frames}"
+                time.sleep(0.1)
+            session = cdp.call("Target.attachToTarget", {"targetId": inner[0], "flatten": True})["sessionId"]
+            time.sleep(0.2)
+            assert cdp.call("Runtime.evaluate", {"expression": "document.readyState!=='loading' && "
+                                                "document.documentElement.dataset.r05===undefined"}, session)["result"]["value"] is True
+        with socket.create_connection(("127.0.0.1", 5910), 5) as viewer:
+            boundary_viewer(viewer, viewer_password)
+            assert viewer_typed.wait(5), "the viewer's input did not reach the foreground tab"
+        assert vnc.wait(timeout=10) == 0  # x11vnc -once ends after the authenticated viewer disconnects.
+        probe("resume", f"{old_target} {shown[0]}")
+        assert resumed.wait(5), "the agent could not submit the viewer's answer on the original tab"
+        assert accepted == ["password", "otp", "signed action", "signed Playwright action"]
+        signed = Path("/run/fleet-vault/signed/alpha")
+        assert signed.stat().st_uid == broker.pw_uid and signed.stat().st_mode & 0o777 == 0o600
+        assert url.removesuffix("/login") in json.loads(signed.read_text())
+        probe("signed", url.removesuffix("/login"))
+        stop_broker(service)
+        # Reboot discards the tmpfs state. The new broker must restore it before the first script on the signed site.
+        signed.unlink()
+        service = start_broker(login)
+        probe("signed", url.removesuffix("/login"))
+        assert signed.stat().st_uid == broker.pw_uid and signed.stat().st_mode & 0o777 == 0o600
+        assert url.removesuffix("/login") in json.loads(signed.read_text())
+        stop_broker(service)
+        # A normal Chrome exit commits queued cookie writes before we open the actual database.
+        with vault.SigninCdp(9300, browser.pw_uid) as cdp:
+            cdp.send({"id": 1, "method": "Browser.close"})
+        assert chrome.wait(timeout=20) == 0
+        cookies = next(path for path in (Path(browser.pw_dir) / ".fleet/browser/Default").rglob("Cookies") if path.is_file())
+        assert cookies.stat().st_uid == browser.pw_uid
+        with contextlib.closing(sqlite3.connect(cookies.as_uri() + "?mode=ro", uri=True)) as db:
+            assert db.execute("SELECT COUNT(*) FROM cookies WHERE name='r05_session'").fetchone()[0] == 1
+        probe("files", str(cookies))
+        site.shutdown()
+        other_site.shutdown()
+        other_site.server_close()
+
+
 if __name__ == "__main__":
-    unittest.main()
+    if os.environ.get("FLEET_R05_INSIDE") == "1" and sys.platform == "linux" and os.path.isfile("/.dockerenv"):
+        if sys.argv[1:] == ["browser-boundary"]:
+            boundary_inside()
+        elif sys.argv[1:] == ["boundary-broker"]:
+            boundary_broker()
+        elif len(sys.argv) == 4 and sys.argv[1] == "boundary-probe":
+            boundary_probe(sys.argv[2], sys.argv[3])
+        else:
+            unittest.main()
+    else:
+        unittest.main()

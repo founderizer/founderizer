@@ -19,6 +19,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import re
 import shlex
 import shutil
 import stat
@@ -4113,14 +4114,20 @@ class Configure(unittest.TestCase):
     def test_no_rule_of_the_sudoers_file_reaches_the_vault_program(self):
         """The service user's root rights are two other programs: fleet-agent-user, which takes one agent user name
         and checks it itself, and fleet-vault-program, which takes no argument at all. Its third right is to run a
-        command as an agent user, which configure refuses (it runs only as root)."""
+        command as an agent user, which configure refuses (it runs only as root), and its fourth (R05) a browser
+        user's fixed port proof. Of the vault's folder they name only root's own copies of the browsers' port program
+        and of the verified release with its source, never the vault program."""
         rules = [line for line in hubsetup.sudoers_text("fleet").splitlines() if line and not line.startswith("#")]
+        proof = f"/usr/bin/python3 -I {hubsetup.VAULT_LIB}/browser-ports.py browser-proof"
         self.assertEqual(rules, [f"fleet ALL=(root) NOPASSWD: {hubsetup.HELPER}",
                                  f'fleet ALL=(root) NOPASSWD: {hubsetup.VAULT_UPDATE} ""',
-                                 f"fleet ALL=(%{hubsetup.AGENT_GROUP}) NOPASSWD: ALL"])
+                                 f"fleet ALL=(%{hubsetup.AGENT_GROUP}) NOPASSWD: ALL",
+                                 f"fleet ALL=(%fleet-browsers) NOSETENV: NOPASSWD: {proof}, {proof} screen"])
         for text in ("\n".join(rules), hubsetup.helper_script()):
             self.assertNotIn("vault.py", text)
-            self.assertNotIn(hubsetup.VAULT_LIB + "/", text)
+            self.assertLessEqual(set(re.findall(re.escape(hubsetup.VAULT_LIB) + r"/[^\s\"';)]*", text)),
+                                 {f"{hubsetup.VAULT_LIB}/{name}" for name in ("browser-ports.py", "release-floor",
+                                                                             "source.git")})
         program = hubsetup.vault_program_script("git://100.80.1.2/fleet")
         self.assertIn('test "$#" = 0 ||', program)                      # it takes no argument
         self.assertNotIn("configure", program)                          # and runs no configure

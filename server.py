@@ -55,6 +55,7 @@ import urllib.request
 
 import lifecycle
 import onboard
+import ports
 from lifecycle import shown_name      # a name as the apps show it
 
 KIT = os.path.dirname(os.path.abspath(__file__))
@@ -605,6 +606,8 @@ class Service:
         self.stuck = None               # a revision that did not fast-forward: no new try for it
         self.updating = None            # the revision that this checkout moves to now, which each reading says
         self.proof_lock = threading.Lock()     # one live proof of the browser ports at a time (browser_proof)
+        self.browser_prepared = {}
+        self.browser_setup_lock = threading.Lock()
         self.run_folder = "/run/user"   # where each agent's runtime folder is, with its browser lock
         self.listening = lifecycle.browser_listening
         self.lock_path, self.lock_wait = lifecycle.BROWSER_PORTS_LOCK, 10.0     # browser_now
@@ -704,6 +707,45 @@ class Service:
                                                   which=lambda name: self.agent_exe(name, user))
         return self.kept[user]
 
+    def prepare_browser_user(self, user):
+        """Install the browser account and refresh its signed system programs. Its sub-uids, which the helper repaired
+        as an agent user's (hubsetup.browser_runtime_script), are then checked as an agent user's are (user_step)."""
+        browser = ports.browser_account(user)
+        code, out, err = self.run(["sudo", "-n", AGENT_HELPER, "--browser=" + user], timeout=120)
+        if code or not self.users(browser):
+            raise StepFailed("user", f"{browser} is waiting for its browser helper: {tail(err or out, 240)}")
+        fault = check_agent_subuid(browser)
+        if fault:
+            raise StepFailed("user", f"{browser} has no private subordinate UID range: {fault}")
+
+    def prepare_browser_users(self):
+        """Refresh each assigned browser once per verified release. A failed provision can retry."""
+        if self.platform == "darwin":
+            return
+        try:
+            revision = os.readlink("/usr/local/lib/fleet-browser")
+            helper = (os.stat(AGENT_HELPER).st_mtime_ns, os.stat("/usr/local/lib/fleet-vault/vault.py").st_mtime_ns)
+        except OSError:
+            revision, helper = "", None
+        with self.browser_setup_lock:
+            for agent, entry in self.agents_here():
+                if not {"browser", "shell"}.issubset(entry.get("can") or []):
+                    continue
+                user = self.agent_user(agent, entry.get("user"))
+                if not user or not lifecycle.browser_port(user):
+                    continue
+                owner = self.users(ports.browser_account(user))
+                stamp = (self.loaded, revision, helper, owner)
+                last, retry = self.browser_prepared.get(user, (None, 0))
+                if last == stamp and (retry is None or self.clock() < retry):
+                    continue
+                try:
+                    self.prepare_browser_user(user)
+                    self.browser_prepared[user] = (stamp, None)
+                except StepFailed as error:
+                    self.browser_prepared[user] = (stamp, self.clock() + 600)
+                    print(f"Could not prepare the browser for {user}: {error}", file=sys.stderr, flush=True)
+
     def user_step(self, job, agent):
         """The agent's own OS user, made by the one root command the installers put in place. This service runs as
         the machine's service user and has no root, so that command and nothing else is what it may run as root."""
@@ -776,6 +818,7 @@ class Service:
         """The service's reading; its features carry the outgoing gate's words (with_gate)."""
         life = self.life
         try:
+            self.prepare_browser_users()
             browser = self.browser_now()
         except Exception as e:          # the browser parts never stop this server's report
             print(f"The browser parts of this server could not be read: {e}", flush=True)
@@ -861,8 +904,21 @@ class Service:
             return browser
         steps = lifecycle.browser_step_rows(browser.get("step_ports")) or {}
         with self.proof_lock:
-            proof = {row["user"]: self.prove_port(row["user"], row["devtools"], lock=lifecycle.BROWSER_LOCK)
-                     if prove else "unread" for row in rows}
+            def verdict(row, field, lock):
+                return self.prove_port(ports.browser_account(row["user"]), row[field], lock=lock) if prove else "unread"
+
+            proof = {row["user"]: verdict(row, "devtools", lifecycle.BROWSER_LOCK) for row in rows}
+            screens = {row["user"]: verdict(row, "screen", "screen") for row in rows}
+            held = self.kept_holds(keep, browser["files"]["ports"])
+            for user in proof:
+                if screens[user] == "busy":
+                    # The owner's take-over: x11vnc -once took the viewer and listens no more, while its start holds
+                    # the screen's lock. The DevTools try of this reading proves the table loaded, and the screen
+                    # keeps the verdict that this table's version had before, so that the take-over goes on.
+                    on = self.run(["systemctl", "is-active", "--quiet",
+                                   "fleet-vnc@" + user.removeprefix("fleet-") + ".service"], timeout=10)[0] == 0
+                    screens[user] = "holds" if on and proof[user] == "holds" and user in held else "unread"
+                proof[user] = self.both(proof[user], screens[user])
             stepped = {row["user"]: (steps[row["user"]], self.prove_port(row["user"], steps[row["user"]],
                                                                          lock=lifecycle.STEP_LOCK)
                                      if prove else "unread") for row in rows if row["user"] in steps}
@@ -877,16 +933,35 @@ class Service:
             if "open" in both.values():
                 for row in rows:
                     if self.users(row["user"]):
-                        self.run(self.as_agent(row["user"], ["systemctl", "--user", "stop",
-                                                             *lifecycle.BROWSER_UNITS]), timeout=30)
+                        for unit in ("fleet-browser", "fleet-vnc"):
+                            target = unit + "@" + row["user"].removeprefix("fleet-") + ".service"
+                            self.run(self.as_agent(row["user"], ["sudo", "-n", "/usr/bin/systemctl",
+                                                                 "stop", target]), timeout=30)
                         # a command of its own: a unit of the line above that is not loaded fails that command alone
                         self.run(self.as_agent(row["user"], ["systemctl", "--user", "stop", lifecycle.STEP_SCOPES]),
                                  timeout=30)
-        state = "table_missing" if "open" in both.values() and browser["state"] == "ready" else browser["state"]
+        state = browser["state"]
+        if state == "ready" and ("open" in both.values() or "holds" not in proof.values()):
+            state = "table_missing"
         # the reading has how many agents got each verdict, so that it keeps its size with many agents; each agent's
         # own verdict is in the file, for its helper
         counts = {word: list(both.values()).count(word) for word in ("holds", "open", "unread")}
-        return dict(browser, proof=counts, proof_kept=kept, state=state)
+        verified = {row["user"]: row["screen"] for row in rows if proof[row["user"]] == "holds" and kept}
+        return dict(browser, proof=counts, proof_kept=kept, verified_screens=verified, state=state)
+
+    @staticmethod
+    def kept_holds(path, version):
+        """The users whose verdict in the proof file (keep_proof) is `holds` for this version of the table, from a
+        reading of the last BROWSER_PROOF_AGE seconds."""
+        try:
+            with open(path, encoding="ascii") as f:
+                lines = f.read(1 << 16).splitlines()
+            age = time.time() - os.path.getmtime(path)
+        except (OSError, UnicodeDecodeError):
+            return set()
+        if not version or not lines or lines[0] != version or not -60 <= age <= lifecycle.BROWSER_PROOF_AGE:
+            return set()
+        return {line.split()[0] for line in lines[1:] if len(line.split()) == 2 and line.split()[1] == "holds"}
 
     @staticmethod
     def both(devtools, step=None):
@@ -900,22 +975,31 @@ class Service:
         browser_verdict). A reset says nothing where nobody listens there, because the kernel resets that too: so a
         listener of the agent's own takes the port first (PROOF_LISTENER), or its browser or its step holds it already,
         and a reset counts only while the kernel lists a socket of the agent's own that listens there. `unread` where
-        the agent has no user here, or its listener could not take its lock or did not start. `lock`: the lock of
+        the agent has no user here, or its listener could not take its lock or did not start; `busy` for a screen port
+        whose own start holds its lock with no listener: a take-over runs (browser_proof). `lock`: the lock of
         that port in the agent's runtime folder, which its own start takes too (lifecycle.BROWSER_LOCK for the
         DevTools port, lifecycle.STEP_LOCK for the step port)."""
         found = self.users(user)
         if not found:
             return "unread"
-        lock = os.path.join(self.run_folder, str(found[0]), lock)
+        if lock == "screen" or lock == lifecycle.BROWSER_LOCK and user.startswith(("fleet-browser-", "fbr-")):
+            command = ["sudo", "-n", "-H", "-u", user, "--", PROOF_PYTHON, "-I",
+                       "/usr/local/lib/fleet-vault/browser-ports.py", "browser-proof"] + (["screen"] if lock == "screen" else [])
+        else:
+            lock = os.path.join(self.run_folder, str(found[0]), lock)
+            command = self.as_agent(user, [PROOF_PYTHON, "-I", "-c", PROOF_LISTENER, lock, str(port)])
         try:
-            listener = self.popen(self.as_agent(user, [PROOF_PYTHON, "-I", "-c", PROOF_LISTENER, lock, str(port)]),
+            listener = self.popen(command,
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         except OSError:
             return "unread"
         try:
             word = listener.stdout.readline().strip() if select.select([listener.stdout], [], [], 10)[0] else ""
-            if word not in ("ready", "taken"):
+            if word not in ("ready", "taken", "locked"):
                 return "unread"
+            if word == "locked" and not self.listening(port, found[0]):
+                # the screen's start holds its lock through x11vnc, whose -once listener closes once a viewer came
+                return "busy" if lock == "screen" else "unread"
             said = lifecycle.browser_connect(port)
             return lifecycle.browser_verdict(said, said == "refused" and self.listening(port, found[0]))
         finally:
@@ -1187,7 +1271,12 @@ class Service:
             self.post_egress({"gate": None, "table": egress_loaded(), "rows": [], "other_users": 0})
             return
         counts = self.egress_ask({"op": "counts"}) or {}
-        whose = {v["uid"]: name for name, v in self.agent_users().items() if v.get("uid") is not None}
+        accounts = self.agent_users()
+        whose = {v["uid"]: name for name, v in accounts.items() if v.get("uid") is not None}
+        for name, account in accounts.items():
+            if account.get("user") and account.get("uid") is not None:
+                with contextlib.suppress(ports.Refused, KeyError):
+                    whose[ports.browser_uid(account["user"])] = name
         rows, other = [], 0
         for r in counts.get("rows") or []:
             agent = whose.get(r.get("uid")) if isinstance(r, dict) else None
@@ -1348,6 +1437,8 @@ class Service:
             raise failed("runtime", f"{label} did not install. Try again.",
                          f"{LABELS[runtime]} has no pinned program for a Mac")
         user = self.user_step(job, agent)
+        # The Mac's browser-parts sweep assigns ports after this install. The next
+        # reading provisions their dedicated accounts, including on an upgraded server.
         if pinned:
             folder = self.checkout_step(job, agent, user)
             exe = self.runtime_step(job, runtime, user)
@@ -1429,6 +1520,12 @@ class Service:
         self.retire(job, agent, user)
         self.post(job, "running", "files", f"Removing {shown_name(agent)}'s files.")
         if user:
+            browser = ports.browser_account(user)
+            if ports.member(browser, ports.BROWSER_GROUP) or os.path.exists(f"/etc/tmpfiles.d/fleet-browser-{user[6:]}.conf"):
+                code, out, err = self.run(["sudo", "-n", AGENT_HELPER, "--remove-browser=" + user], timeout=120)
+                if code:
+                    raise failed("user", f"{shown_name(agent)}'s account on {self.name} could not be removed. Run the join "
+                                         f"line again on {self.name}.", f"Browser user {browser}: {err or out}")
             home = self.home_of(user)
             self.run(self.as_agent(user, ["find", home, "-mindepth", "1", "-maxdepth", "1", "-exec", "rm", "-rf", "--",
                                           "{}", "+"]), timeout=300)

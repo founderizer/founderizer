@@ -646,13 +646,80 @@ def agent_users(team, machine, check=False, run=None):
     return done
 
 
+def browser_runtime_script():
+    """Install the browser commands from the exact release that the local broker verified. The browser user that
+    browser-setup makes (ports.browser_account: `fleet-browser-<agent>`, or `fbr-<agent>` past 32 bytes) then gets
+    the sub-id repair of an agent user (_SUBID_REPAIR_PY, as user_script runs it): useradd's own pick of its sub-ids,
+    the lowest free gap, can be a range that root's record still holds for another agent this boot, so `made` has
+    that pick checked as a new range in the run that made the user."""
+    return r"""PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+u=${1#*=}
+x=${u#fleet-}
+b=fleet-browser-$x
+[ "${#b}" -le 32 ] || b=fbr-$x
+exec 8>/run/fleet-browser-install.lock
+flock -x 8
+if [ "${1%%=*}" = --remove-browser ]; then
+  admin=/usr/local/lib/fleet-vault/browser-ports.py
+  [ -f "$admin" ] || admin=/usr/local/lib/fleet-browser/ports.py
+  exec /usr/bin/python3 -I "$admin" browser-remove "$u"
+fi
+grep -qxE "^$u 93[0-9]{2} 59[1-9][0-9]$" /etc/fleet-browser/ports || exit 4
+base=/usr/local/lib/fleet-browser-releases
+lib=/usr/local/lib/fleet-browser
+rev=$(cat /usr/local/lib/fleet-vault/release-floor)
+printf '%s' "$rev" | grep -qxE '[0-9a-f]{40,64}' || exit 4
+install -d -m 755 "$base"
+if [ ! -d "$base/$rev" ]; then
+  tmp=$(mktemp -d "$base/.install-XXXXXX")
+  trap 'rm -rf -- "$tmp"' EXIT
+  for f in fleet.py threads.py usage.py acp_programs.py lifecycle.py desktop.py onboard.py ports.py; do
+    env -i PATH="$PATH" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_REPLACE_OBJECTS=1 \
+      git -C /usr/local/lib/fleet-vault/source.git cat-file blob "$rev:$f" > "$tmp/$f"
+    test -s "$tmp/$f"
+    chmod 644 "$tmp/$f"
+  done
+  printf '{"agents":{},"hub":""}\n' > "$tmp/team.json"
+  chmod 644 "$tmp/team.json"
+  chmod 755 "$tmp"
+  mv -T "$tmp" "$base/$rev"
+fi
+last=$(readlink "$lib" || :)
+if [ "$last" != "$base/$rev" ]; then
+  ln -sfn "$base/$rev" "$lib.new"
+  mv -Tf "$lib.new" "$lib"
+  for dir in "$base"/*; do
+    [ "$dir" = "$base/$rev" ] || [ "$dir" = "$last" ] || rm -rf -- "$dir"
+  done
+fi
+admin=/usr/local/lib/fleet-vault/browser-ports.py
+if ! cmp -s "$lib/ports.py" "$admin"; then
+  install -o root -g root -m 644 "$lib/ports.py" "$admin.new"
+  mv -Tf "$admin.new" "$admin"
+fi
+made=
+id -u "$b" >/dev/null 2>&1 || made=made
+before=$(sha256sum /etc/subuid /etc/group 2>/dev/null || :)
+/usr/bin/python3 -I /usr/local/lib/fleet-vault/browser-ports.py browser-setup "$u"
+if [ -w /etc/subuid ] || [ -w /etc/subgid ]; then
+  /usr/bin/python3 -I -c """ + shlex.quote(_SUBID_REPAIR_PY) + r""" "$b" fleet-browsers $made
+fi
+after=$(sha256sum /etc/subuid /etc/group 2>/dev/null || :)
+if [ "$before" != "$after" ] && systemctl is-active --quiet fleet-egress.service; then
+  systemctl start fleet-egress-rules.service
+fi
+exit 0
+"""
+
+
 def helper_script():
     """The one root command of this machine: `/usr/local/sbin/fleet-agent-user fleet-<agent>` makes that agent's OS
     user, and `fleet-agent-user --remove=fleet-<agent>` takes it away with its home once the owner deleted the agent
     (owner feature agent_remove), and nothing else. Its only input is that one argument, and it is checked against a
     closed pattern of the agent users this fleet can have, with or without `--remove=`, before any line reads it or
     any line of `user_script` or `remove_script` runs (selftest: a root command checks its argument first)."""
-    name = r"(--remove=)?fleet-[a-z][a-z0-9-]{1,%d}" % (USER_LIMIT - len(AGENT_USER % "") - 1)
+    name = r"(--remove=|--browser=|--remove-browser=)?fleet-[a-z][a-z0-9-]{1,%d}" % (USER_LIMIT - len(AGENT_USER % "") - 1)
     return ("#!/bin/sh\n"
             "# Founderizer: make the OS user of one agent, or remove it, and nothing else. hubsetup.py writes this file.\n"
             "#\n"
@@ -667,8 +734,15 @@ def helper_script():
             ' >&2; exit 2; }\n'
             'printf %%s "$1" | grep -qxE %(name)s || { echo "fleet-agent-user: $1 is no agent user of a fleet" >&2;'
             ' exit 2; }\n'
+            'case "$1" in *[!a-z0-9=-]*) echo "fleet-agent-user: $1 is no agent user of a fleet" >&2; exit 2;; esac\n'
+            'case "$1" in --browser=*|--remove-browser=*)\n%(browser)s;; esac\n'
             "u=${1#--remove=}\n"
             'if [ "$u" != "$1" ]; then\n'
+            'if [ -f /usr/local/lib/fleet-vault/browser-ports.py ]; then\n'
+            '  exec 8>/run/fleet-browser-install.lock\n'
+            '  flock -x 8\n'
+            '  /usr/bin/python3 -I /usr/local/lib/fleet-vault/browser-ports.py browser-remove "$u"\n'
+            'fi\n'
             "%(remove)s\n"
             'echo "fleet-agent-user: $u is removed"\n'
             "exit 0\n"
@@ -676,7 +750,7 @@ def helper_script():
             "%(script)s\n"
             'echo "fleet-agent-user: $u is the OS user of that agent"\n') % {
                 "sudoers": SUDOERS, "group": AGENT_GROUP, "name": shlex.quote(name), "script": user_script("$u"),
-                "remove": remove_script("$u")}
+                "remove": remove_script("$u"), "browser": browser_runtime_script()}
 
 
 def vault_program_script(repo, branch=lifecycle.CONFIG_BRANCH):
@@ -748,34 +822,60 @@ def sudoers_text(service_user):
     the user may run the command with any arguments they choose"), and `""` is how sudoers says "with no
     arguments". The program refuses an argument itself as well, so the two layers say the same thing; this is the
     one that holds whatever the program on the machine turns out to be."""
-    return ("# Founderizer: hubsetup.py writes this file. Three rights for the user that runs this machine's\n"
+    return ("# Founderizer: hubsetup.py writes this file for the user that runs this machine's\n"
             "# Founderizer services, and nothing else: the helper that makes one agent's OS user, as root; the\n"
             "# helper that brings this machine's vault broker onto the vault.py of the fleet's configuration ref,\n"
-            "# as root; and any command as a member of the group %(group)s, which holds the agent users alone.\n"
+            "# as root; any command as a member of the group %(group)s, which holds the agent users alone;\n"
+            "# and the fixed port proof as a browser user. The proof cannot run a command of its caller.\n"
             "# Each root command does one mechanical thing and takes nothing from the caller: the first takes one\n"
             "# agent user name, which it checks itself, and the second takes no argument and fetches what it\n"
             "# installs itself. The empty argument list is sudoers saying \"with no arguments at all\"; a command\n"
             "# written with none may be run with any. This user may not become root.\n"
             "%(user)s ALL=(root) NOPASSWD: %(helper)s\n"
             '%(user)s ALL=(root) NOPASSWD: %(vault)s ""\n'
-            "%(user)s ALL=(%%%(group)s) NOPASSWD: ALL\n") % {
+            "%(user)s ALL=(%%%(group)s) NOPASSWD: ALL\n"
+            "%(user)s ALL=(%%fleet-browsers) NOSETENV: NOPASSWD: /usr/bin/python3 -I "
+            "/usr/local/lib/fleet-vault/browser-ports.py browser-proof, /usr/bin/python3 -I "
+            "/usr/local/lib/fleet-vault/browser-ports.py browser-proof screen\n") % {
                 "group": AGENT_GROUP, "user": service_user, "helper": HELPER, "vault": VAULT_UPDATE}
 
 
-def helper_install_script(helper_from, vault_from, sudoers_from, check_from, keys_from, early_from):
+def upgrade_browser_helper():
+    """The root sweep upgrades only the agent helper, browser guard and its service permissions."""
+    import ports
+    with open("/run/fleet-browser-install.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        # Keep the service account of the original installation. It can differ from 'fleet'.
+        sudoers = pathlib.Path(SUDOERS).read_text(encoding="utf-8")
+        users = re.findall(r"^([a-z_][a-z0-9_-]{0,31}) ALL=\(root\) NOPASSWD: " + re.escape(HELPER) + "$",
+                           sudoers, re.M)
+        if len(users) != 1:
+            raise Stop("the installed agent helper has no unique service account")
+        rights = sudoers_text(users[0]).encode()
+        subprocess.run(["/usr/sbin/visudo", "-cqf", "-"], input=rights, check=True)
+        subprocess.run(["/usr/sbin/groupadd", "-f", "fleet-browsers"], check=True)
+        for path, data, mode in ((VAULT_LIB + "/browser-ports.py", pathlib.Path(KIT, "ports.py").read_bytes(), 0o644),
+                                 (HELPER, helper_script().encode(), 0o755), (SUDOERS, rights, 0o440)):
+            if not ports.same(path, data, mode):
+                ports.put(path, data, mode)
+
+
+def helper_install_script(helper_from, vault_from, sudoers_from, check_from, keys_from, early_from, browser_from):
     """The shell that puts the group, the two root helpers, the sudoers file and the root-owned copies of the release
     check and of both release key files in place. `visudo -c` reads the new file before it is moved in, because a file that sudo
     cannot parse takes sudo away from the whole machine."""
     return ("groupadd -f %(group)s\n"
+            "groupadd -f fleet-browsers\n"
             "install -d -o root -g root -m 755 %(lib)s\n"
             "install -o root -g root -m 644 %(check_from)s %(check)s\n"
             "install -o root -g root -m 644 %(keys_from)s %(keys)s\n"
             "install -o root -g root -m 644 %(early_from)s %(early)s\n"
+            "install -o root -g root -m 644 %(browser_from)s %(lib)s/browser-ports.py\n"
             "install -o root -g root -m 755 %(helper_from)s %(helper)s\n"
             "install -o root -g root -m 755 %(vault_from)s %(vault)s\n"
             "visudo -cqf %(sudoers_from)s\n"
             "install -o root -g root -m 440 %(sudoers_from)s %(sudoers)s\n") % {
-                "group": AGENT_GROUP, "helper_from": shlex.quote(helper_from), "helper": HELPER,
+                "group": AGENT_GROUP, "browser_from": shlex.quote(browser_from), "helper_from": shlex.quote(helper_from), "helper": HELPER,
                 "vault_from": shlex.quote(vault_from), "vault": VAULT_UPDATE,
                 "sudoers_from": shlex.quote(sudoers_from), "sudoers": SUDOERS, "lib": VAULT_LIB,
                 "check_from": shlex.quote(check_from), "check": RELEASE_CHECK,
@@ -814,10 +914,12 @@ def agent_helper(service_user="fleet", repo=None, check=False, run=None, read=No
     # DevOps plan 0.3: the vault program checks a release with root's own copies of this checkout's check and keys
     release_check = pathlib.Path(kit, "releases.py").read_text(encoding="utf-8")
     release_keys = pathlib.Path(kit, "release-key.pub").read_text(encoding="utf-8")
+    browser_ports = pathlib.Path(kit, "ports.py").read_text(encoding="utf-8")
     early_keys = pathlib.Path(kit, releases.EARLY_KEY_FILE).read_text(encoding="utf-8")
     try:
         there = read(HELPER) == helper and read(VAULT_UPDATE) == program and read(SUDOERS) == sudoers and \
-            read(RELEASE_CHECK) == release_check and read(RELEASE_KEYS) == release_keys and read(EARLY_KEYS) == early_keys
+            read(RELEASE_CHECK) == release_check and read(RELEASE_KEYS) == release_keys and read(EARLY_KEYS) == early_keys and \
+            read(VAULT_LIB + "/browser-ports.py") == browser_ports
     except OSError:
         there = False
     if there:
@@ -836,10 +938,10 @@ def agent_helper(service_user="fleet", repo=None, check=False, run=None, read=No
         three, four, five, six = (os.path.join(folder, name) for name in ("sudoers", "releases.py", "release-key.pub",
                                                                           releases.EARLY_KEY_FILE))
         for path, text in ((one, helper), (two, program), (three, sudoers), (four, release_check), (five, release_keys),
-                           (six, early_keys)):
+                           (six, early_keys), (os.path.join(folder, "browser-ports.py"), browser_ports)):
             with open(path, "w", encoding="utf-8") as f:
                 f.write(text)
-        code, out, err = run(helper_install_script(one, two, three, four, five, six))
+        code, out, err = run(helper_install_script(one, two, three, four, five, six, os.path.join(folder, "browser-ports.py")))
         if code != 0:
             raise Stop(f"the root helpers of this machine's agents and its vault broker could not be put in place: "
                        f"{(err or out).strip()[-300:]}")

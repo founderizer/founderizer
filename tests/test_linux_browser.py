@@ -33,16 +33,24 @@ from unittest.mock import patch
 import fleet
 import hub
 import lifecycle
+import ports
 import server
+import vault
 from leftovers import scratch_home
 
-STOPS = [["systemctl", "--user", "--no-block", "stop", "fleet_browser.service"],
-         ["systemctl", "--user", "--no-block", "stop", "fleet_vnc.service"]]
+STOPS = [["sudo", "-n", "/usr/bin/systemctl", "stop", "fleet-browser@ivy.service"],
+         ["sudo", "-n", "/usr/bin/systemctl", "stop", "fleet-vnc@ivy.service"]]
 
 
 def setUpModule():
     scratch_home()      # no test of this file reads or writes the real ~/.fleet (leftovers.scratch_home)
     os.makedirs(fleet.HOME, exist_ok=True)      # a helper's own folder is always there: its files are written in it
+    # The test runner is not a Linux fleet account. Select the fixture account
+    # for the client and the separate server process at their OS boundaries.
+    for name, result in (("browser_suffix", "ivy"), ("browser_owner", "fleet-ivy")):
+        mock = patch.object(fleet, name, return_value=result)
+        mock.start()
+        unittest.addModuleCleanup(mock.stop)
 
 
 class SweepBrowser(unittest.TestCase):
@@ -70,8 +78,8 @@ class SweepBrowser(unittest.TestCase):
         stops = []
 
         def run(argv, **_):
-            if argv[:3] == ["systemctl", "--user", "is-active"]:
-                said = dict(zip(fleet.lifecycle.BROWSER_UNITS, state))[argv[3]]
+            if argv[:2] == ["/usr/bin/systemctl", "is-active"]:
+                said = dict(zip([cmd[-1] for cmd in STOPS], state))[argv[2]]
                 return subprocess.CompletedProcess(argv, 0 if said == "active" else 3, said + "\n", "")
             stops.append(argv)
             return subprocess.CompletedProcess(argv, answer, "", "Failed to connect to bus")
@@ -263,14 +271,14 @@ class BrowserUnit(unittest.TestCase):
     """D5 and D12: the agent's browser unit, which only the helper writes and starts."""
 
     def test_the_unit_holds_one_place_restarts_twice_and_is_never_enabled(self):
-        text = fleet.browser_unit_text("/usr/bin/python3", "/kit")
+        text = ports.browser_unit_files("fleet-ivy")[ports.UNITS + "/fleet-browser@ivy.service"][0]
         for line in ("MemoryMax=1G", "MemorySwapMax=0", "OOMScoreAdjust=900", "Restart=on-failure",
                      "StartLimitBurst=3", "StartLimitIntervalSec=infinity",
-                     "ExecStart=/usr/bin/python3 -E -s /kit/fleet.py browser-run",
-                     "ExecStartPost=/usr/bin/python3 -E -s /kit/fleet.py browser-ready"):
+                     "ExecStart=/usr/bin/python3 -Es /usr/local/lib/fleet-browser/fleet.py browser-run",
+                     "ExecStartPost=/usr/bin/python3 -Es /usr/local/lib/fleet-browser/fleet.py browser-ready"):
             self.assertIn(line + "\n", text)
         self.assertNotIn("[Install]", text)         # no boot and no login start it: the helper alone
-        self.assertNotIn("Environment=", text)
+        self.assertIn("User=fleet-browser-ivy\n", text)
 
     def test_chrome_takes_the_owners_language_and_the_fleets_zone_and_nothing_else(self):
         """A new profile takes its languages from LANG (live: navigator.language "es-ES"), and the pages' times from
@@ -297,14 +305,7 @@ class BrowserUnit(unittest.TestCase):
             mixed = team(tag, "Europe/Madrid")
             mixed["settings"]["owner.app_language"] = app
             self.assertEqual(fleet.browser_locale(mixed, zones=zones)[0], lang, mixed)
-        text = fleet.browser_unit_text("/py", "/kit", locale=fleet.browser_locale(hostile, zones=zones))
-        self.assertEqual([line for line in text.splitlines() if line.startswith("Exec")],
-                         ["ExecStart=/py -E -s /kit/fleet.py browser-run", "ExecStartPost=/py -E -s /kit/fleet.py browser-ready"])
-        self.assertIn("Environment=LANG=es_ES.UTF-8\nEnvironment=TZ=Europe/Madrid\n", fleet.browser_unit_text(
-            "/py", "/kit", locale=("es_ES.UTF-8", "Europe/Madrid")))
-        # with no team given, team.json as it is now: a new owner's language needs no helper restart
-        with patch.object(fleet, "checkout_team", lambda: team("de-DE", "Europe/Madrid")):
-            self.assertEqual(fleet.browser_locale(zones=zones), ("de_DE.UTF-8", "Europe/Madrid"))
+
 
 
 # A stdio MCP server as the DevTools MCP answers: a log line and its answer in one write, and its tools in pages.
@@ -377,6 +378,30 @@ class ToolServer(unittest.TestCase):
             # a second navigate_page with another input would hide behind the first; a name that is no text
             self.assertIsNotNone(fleet.browser_tools_fault([dict(tools[0], inputSchema=wider)] + tools))
             self.assertIsNotNone(fleet.browser_tools_fault(tools + [{"name": ["x"], "inputSchema": {}}]))
+
+
+class SocketTransport(unittest.TestCase):
+    @unittest.skipUnless(fleet.shutil.which("node"), "needs the MCP Node runtime")
+    def test_pinned_clients_websocket_upgrade_uses_the_private_socket(self):
+        with tempfile.TemporaryDirectory() as folder, socket.socket(socket.AF_UNIX) as listener:
+            path = os.path.join(folder, "cdp.sock")
+            listener.bind(path)
+            listener.listen(1)
+            listener.settimeout(2)
+            program = """const http = require('node:http');
+                const req = http.request('http://fleet-browser.invalid/devtools/browser/fleet',
+                  {headers: {Connection:'Upgrade', Upgrade:'websocket'}}, res => process.exit(1));
+                req.on('upgrade', (_res, sock) => sock.destroy());
+                req.end();"""
+            env = dict(os.environ, FLEET_CDP_SOCKET=path)
+            with subprocess.Popen(["node", "--require", os.path.join(fleet.KIT, "browser-socket.cjs"),
+                                   "-e", program], env=env) as node:
+                with listener.accept()[0] as peer:
+                    request = peer.recv(4096)
+                    self.assertIn(b"GET /devtools/browser/fleet HTTP/1.1", request)
+                    self.assertIn(b"fleet-browser.invalid", request)
+                    peer.sendall(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+                self.assertEqual(node.wait(timeout=2), 0)
 
 
 class SetupCheck(unittest.TestCase):
@@ -465,15 +490,27 @@ class BrowserStart(unittest.TestCase):
         checked = {}
 
         def tool_list(command, args, env=None, **_):
-            checked.update(command=command, args=list(args), env={k: env[k] for k in fleet.BROWSER_MCP_SETTINGS})
+            checked.update(command=command, args=list(args), env={k: env[k] for k in (*fleet.BROWSER_MCP_SETTINGS, "FLEET_CDP_SOCKET")})
             if listed is not None:
                 listed.append(1)
             if hang:
                 raise fleet.Refused("the browser's tool server gave no answer to tools/list in 90 s")
             return []
+        def control(action, data=None):
+            if action == "mark":
+                key = Path(self.run_dir, "fleet-browser", "screen-key")
+                return f"{key.stat().st_ino}:{key.stat().st_mtime_ns}" if key.exists() else ""
+            if action == "keep":
+                Path(self.flag).touch()
+            if action == "fresh":
+                Path(self.flag).unlink(missing_ok=True)
+                caches.append(1)
+            return ""
+
         h = h or helper(conf, browser_caches=lambda: caches.append(1), browser_clears=clears or (lambda port: None))
         h.open_tasks = list(open_tasks) if open_tasks is not None else None
-        with patch.object(fleet, "browser_port", lambda user=None: port), \
+        with patch.object(fleet, "browser_control", control), patch.object(fleet, "vault_call", return_value={"ok": True}), \
+                patch.object(fleet, "browser_port", lambda user=None: port), \
                 patch.object(fleet, "browser_proof_holds", lambda user: proof), \
                 patch.object(fleet, "package_ready", lambda package: {"program": ["node"], "path": "/bin"} if ready
                              else None), patch.object(fleet, "package_install", lambda package: calls.append(
@@ -592,7 +629,9 @@ class BrowserStart(unittest.TestCase):
         for _ in range(3):
             self.assertEqual(self.start(h=h, listed=listed)[2], fleet.browser_tool(9300))
         self.assertEqual(listed, [1])
-        self.start(h=h, listed=listed, port=9301)          # another command: the check runs again
+        # A new command requires a fresh check. Reassigning the raw TCP port no longer changes the client.
+        with patch.object(fleet, "BROWSER_MCP_ARGS", fleet.BROWSER_MCP_ARGS + ["--test-option"]):
+            self.start(h=h, listed=listed)
         self.assertEqual(listed, [1, 1])
         for hang in (False, True):          # its tools not the pinned ones, or a tool server that does not answer
             bad = helper(CLAUDE, browser_caches=lambda: None, browser_clears=lambda port: None)
@@ -615,15 +654,15 @@ class BrowserStart(unittest.TestCase):
             self.assertIn("no such version", str(result))
             self.assertNotIn(folder, fleet.PACKAGE_INSTALLS)            # the next start tries the install again
 
-    def test_the_unit_is_written_when_it_changed_and_keeps_its_pages_at_a_waits_end_and_for_its_own_task(self):
+    def test_the_root_unit_keeps_its_pages_at_a_waits_end_and_for_its_own_task(self):
         """D5: a task's start loses the profile's last pages, and a wait's end keeps them. A new attempt of the task
         whose pages the running Chrome holds goes on in that Chrome as it is (live, 20 November 2026: the owner passed
         a check by Take over, and the attempt after it, whose cache had gone cold, found a blank page)."""
         calls, _, tool = self.start()
         self.assertEqual(tool, fleet.browser_tool(9300))
-        self.assertIn(("daemon-reload",), calls)
+        self.assertNotIn(("daemon-reload",), calls)
         self.assertEqual(calls[-2:], [("flag", False), ("caches", 1)])       # a task's start: no pages, its caches
-        self.assertEqual(self.unit.read_text(), fleet.browser_unit_text(locale=fleet.browser_locale()))
+        self.assertFalse(self.unit.exists())
         calls, _, _ = self.start(keep=True)
         self.assertNotIn(("daemon-reload",), calls)          # the same text: no reload
         self.assertEqual(calls[-2:], [("flag", True), ("caches", 0)])        # a wait's end keeps its pages
@@ -669,9 +708,10 @@ class BrowserStart(unittest.TestCase):
         self.name("T-9")
         calls, _, _ = self.start(keep=True)                  # a wait's end keeps no page of another task's
         self.assertEqual(calls[-2:], [("flag", False), ("caches", 1)])
+        self.unit.parent.mkdir(parents=True, exist_ok=True)
         self.unit.write_text("[Unit]\n")                     # a release changed the unit: its Chrome goes on, and the
         calls, _, _ = self.start(answers=ACTIVE)             # new text holds from its next start
-        self.assertIn(("daemon-reload",), calls)
+        self.assertNotIn(("daemon-reload",), calls)
         self.assertEqual([c for c in calls if c[0] in ("stop", "start")], [])
         fleet.browser_clears_write(fleet.Helper.clears_file(types.SimpleNamespace(agent="ivy")),
                                    {"7:a": {"origins": ["https://a.test"], "cookies": []}})
@@ -759,7 +799,7 @@ class BrowserStart(unittest.TestCase):
         self.assertNotIn("--chrome", claude)
         allow = json.loads(claude[claude.index("--settings") + 1])["permissions"]["allow"]
         self.assertEqual(sorted(a for a in allow if "browser" in a or "chrome" in a),
-                         sorted(f"mcp__{fleet.BROWSER_SERVER}__{name}" for name in fleet.BROWSER_MCP_TOOLS))
+                         sorted(f"mcp__{fleet.BROWSER_SERVER}__{name}" for name in fleet.browser_tools()))
         envfile = re.match(r"\. (\S+) && rm -f ", codex).group(1)
         said = next(line for line in Path(envfile).read_text().splitlines() if line.startswith("set -- "))
         key = f"mcp_servers.{fleet.BROWSER_SERVER}."
@@ -768,11 +808,11 @@ class BrowserStart(unittest.TestCase):
                           "env": {k[len(key + "env."):]: json.loads(v) for k, v in options.items()
                                   if k.startswith(key + "env.")}}, wrapped)
         self.assertEqual(options[key + "default_tools_approval_mode"], '"approve"')
-        self.assertEqual(json.loads(options[key + "enabled_tools"]), sorted(fleet.BROWSER_MCP_TOOLS))
+        self.assertEqual(json.loads(options[key + "enabled_tools"]), fleet.browser_tools())
 
 
 class FakeChrome:
-    """Chrome's DevTools as cdp_clear calls it: its pages, its cookies and each call. Like Chrome 158 (live, 17
+    """Chrome's DevTools as the vault broker calls it: its pages, its cookies and each call. Like Chrome 158 (live, 17
     November 2026), it takes a cookie's delete, a storage clear and a navigation only in a page's session; on the
     browser's own target the clear answers "Internal error". `sticky`: the names of cookies that its delete leaves;
     `again`: the names of cookies that an open page of their site sets again, with a new value."""
@@ -787,7 +827,7 @@ class FakeChrome:
     def call(self, method, params=None, session=None):
         self.calls.append((method, params, session))
         if method in self.lost:
-            raise fleet.CdpLost(f"{method}: DevTools ended the connection")
+            raise vault.Refused(f"{method}: DevTools ended the connection")
         if method == "Storage.getCookies":
             self.limits.append(None if self.limit is None else self.limit - time.monotonic())
             return {"cookies": [dict(c) for c in self.cookies]}
@@ -811,7 +851,7 @@ class FakeChrome:
         if method == "Target.detachFromTarget":
             return {}
         if session is None:
-            raise fleet.CdpError(f"{method}: Internal error")
+            raise vault.Refused(f"{method}: Internal error")
         if method == "Network.deleteCookies":
             assert not (self.strict and self.closing), "a cookie went while a closed page could still set it"
             same = lambda c: (c["name"], c["domain"], c["path"], c.get("partitionKey")) == \
@@ -847,31 +887,33 @@ class BrowserClear(unittest.TestCase):
         clear = lifecycle.browser_clear_valid({"origins": ["https://login.practice.test/account?x=1"], "cookies": [
             {"name": "NID", "domain": ".google.com", "partitionKey": {"topLevelSite": "https://practice.test"}},
             {"name": "NID", "domain": ".google.com", "path": "/"}]})
-        fleet.cdp_clear(chrome, "S", clear)
+        vault.browser_clear(chrome, clear)
         self.assertEqual(sorted((c["name"], c["domain"], c["value"]) for c in chrome.cookies),
                          [("NID", ".google.com", "10"), ("SID", ".google.com", "7"), ("keep", "127.0.0.1", "9"),
                           ("keep", "notpractice.test", "8")])
         self.assertEqual(chrome.pages, {"P1": "https://news.test/"})        # the site's pages closed, and gone first
         self.assertIn(("Storage.clearDataForOrigin", {"origin": "https://login.practice.test", "storageTypes": "all"},
-                       "S"), chrome.calls)
-        closed = [n for n, c in enumerate(chrome.calls) if c[0] == "Target.closeTarget"]
+                       "S-OWN"), chrome.calls)
+        closed = [n for n, c in enumerate(chrome.calls) if c[0] == "Target.closeTarget" and c[1]["targetId"] != "OWN"]
         self.assertLess(max(closed), min(n for n, c in enumerate(chrome.calls) if c[0] == "Network.deleteCookies"))
 
     def test_a_page_that_takes_no_call_is_passed_over_and_the_clears_own_page_stays(self):
         """A page that is gone takes no close: the clear goes on, and its cookie check decides. The clear's own blank
         page stays, so that Chrome never closes its last window and ends."""
         chrome = FakeChrome(COOKIES, pages=("https://login.practice.test/", "https://www.practice.test/"))
-        chrome.pages["OWN"] = "https://login.practice.test/x"     # the session took the clear's own page there
         call = chrome.call
 
         def gone(method, params=None, session=None):
             if method == "Target.closeTarget" and params["targetId"] == "P0":
-                raise fleet.CdpError("Target.closeTarget: No target with given id found")
-            return call(method, params, session)
+                del chrome.pages["P0"]
+                raise vault.Refused("Target.closeTarget: No target with given id found")
+            result = call(method, params, session)
+            if method == "Target.createTarget":
+                chrome.pages["OWN"] = "https://login.practice.test/x"  # the helper navigates its own tab
+            return result
         chrome.call = gone
-        fleet.cdp_clear(chrome, "S", lifecycle.browser_clear_valid({"origins": ["https://login.practice.test"]}),
-                        own="OWN")
-        self.assertEqual(chrome.pages, {"P0": "https://login.practice.test/", "OWN": "https://login.practice.test/x"})
+        vault.browser_clear(chrome, lifecycle.browser_clear_valid({"origins": ["https://login.practice.test"]}))
+        self.assertEqual(chrome.pages, {"OWN": "https://login.practice.test/x"})
         self.assertNotIn("sid", [c["name"] for c in chrome.cookies])
 
     def test_one_clear_that_fails_stops_no_other(self):
@@ -885,16 +927,8 @@ class BrowserClear(unittest.TestCase):
         self.addCleanup(lambda: [os.path.exists(f) and os.remove(f) for f in (path, fleet.Helper.clears_file(h, True))])
         chrome = FakeChrome(COOKIES, sticky={"sid"})
 
-        class Opened:
-            def __init__(self, port, timeout):
-                pass
-
-            def __enter__(self):
-                return chrome
-
-            def __exit__(self, *_):
-                pass
-        with patch.object(fleet, "Cdp", Opened), self.assertRaisesRegex(fleet.Refused, "7: 1 cookie"):
+        with patch.object(fleet, "vault_call", self.broker(chrome)), self.assertRaisesRegex(fleet.Refused,
+                                                                                                    "7: 1 cookie"):
             fleet.Helper.browser_clears(h, 9300)
         self.assertEqual(list(fleet.browser_clears_read(path)), ["7:a"])
         self.assertEqual(fleet.browser_clears_read(fleet.Helper.clears_file(h, True)), {"done": ["8:b", "9:c"]})
@@ -905,17 +939,17 @@ class BrowserClear(unittest.TestCase):
         self.assertGreater(chrome.limits[0], 50)            # a limit of the run: 60 s from its start
         chrome.pages["P9"] = "https://news.test/"
         fleet.browser_clears_write(path, {"10:d": {"origins": ["https://other.test"], "cookies": []}})
-        with patch.object(fleet, "Cdp", Opened):
+        with patch.object(fleet, "vault_call", self.broker(chrome)):
             fleet.Helper.browser_clears(h, 9300)
         self.assertEqual(chrome.pages, {"P9": "https://news.test/"})       # with another page there, it goes
 
     def test_a_cookie_that_stays_with_its_value_fails_the_clear_and_one_set_again_does_not(self):
         clear = lifecycle.browser_clear_valid({"origins": ["https://login.practice.test"]})
-        with self.assertRaises(fleet.CdpError):
-            fleet.cdp_clear(FakeChrome(COOKIES, sticky={"sid"}), "S", clear)
+        with self.assertRaises(vault.Refused):
+            vault.browser_clear(FakeChrome(COOKIES, sticky={"sid"}), clear)
         # another site's page that embeds the cleared site stays open, and the embedded part sets its cookie again
         chrome = FakeChrome(COOKIES, pages=("https://news.test/?embed=practice.test",), again={"sid"})
-        fleet.cdp_clear(chrome, "S", clear)
+        vault.browser_clear(chrome, clear)
         self.assertIn(("sid", "1-new"), [(c["name"], c["value"]) for c in chrome.cookies])
 
     def test_only_an_origin_is_a_clear(self):
@@ -934,27 +968,29 @@ class BrowserClear(unittest.TestCase):
                       {"origins": ["https://a.test./"]}, {"origins": ["https://bücher.test"]}):     # S5 checks the same
             self.assertIsNone(valid(extra), extra)
 
+    @staticmethod
+    def broker(chrome):
+        def request(body, timeout):
+            assert body["op"] == "browser_clear"
+            chrome.limit = time.monotonic() + min(timeout, 60)
+            try:
+                vault.browser_clear(chrome, body["clear"])
+            except vault.Refused as e:
+                raise fleet.Refused(str(e)) from None
+        return request
+
     def clears(self, h, chrome, clears, write=None):
         """One run of browser_clears on `chrome` with this list; `write` stands for browser_clears_write."""
         fleet.browser_clears_write(fleet.Helper.clears_file(h), clears)
         self.addCleanup(lambda: [os.path.exists(f) and os.remove(f)
                                  for f in (fleet.Helper.clears_file(h), fleet.Helper.clears_file(h, True))])
 
-        class Opened:
-            def __init__(self, port, timeout):
-                pass
-
-            def __enter__(self):
-                return chrome
-
-            def __exit__(self, *_):
-                pass
-        with patch.object(fleet, "Cdp", Opened), patch.object(fleet, "browser_clears_write",
-                                                              write or fleet.browser_clears_write):
+        with patch.object(fleet, "vault_call", self.broker(chrome)), \
+                patch.object(fleet, "browser_clears_write", write or fleet.browser_clears_write):
             fleet.Helper.browser_clears(h, 9300)
 
-    def test_a_lost_connection_ends_the_run_and_its_clears_stay(self):
-        """After a lost connection nothing on it is to be read (a frame cut off): no later clear runs on it."""
+    def test_each_clear_keeps_its_queue_entry_when_the_broker_loses_its_connection(self):
+        """Each queued clear gets a fresh connection to the broker; only confirmed clears may leave the list."""
         chrome = FakeChrome(COOKIES)
         chrome.lost = {"Network.deleteCookies"}
         h = helper()
@@ -962,7 +998,7 @@ class BrowserClear(unittest.TestCase):
             self.clears(h, chrome, {"7:a": {"origins": ["https://login.practice.test"], "cookies": []},
                                     "8:b": {"origins": ["https://practice.test"], "cookies": []}})
         self.assertEqual(list(fleet.browser_clears_read(fleet.Helper.clears_file(h))), ["7:a", "8:b"])
-        self.assertEqual(sum(1 for c in chrome.calls if c[0] == "Network.deleteCookies"), 1)
+        self.assertEqual(sum(1 for c in chrome.calls if c[0] == "Network.deleteCookies"), 2)
 
     def test_a_done_mark_comes_before_the_clear_leaves_the_list(self):
         """A run that stops between the two writes runs the clear again (it does nothing more), never not at all; a
@@ -987,8 +1023,9 @@ class BrowserClear(unittest.TestCase):
         for sticky in ((), ("sid",)):
             chrome = FakeChrome(COOKIES, pages=("https://login.practice.test/",), slow=10 ** 6,   # never gone in time
                                 strict=False, sticky=sticky)
-            with patch.object(fleet, "BROWSER_PAGES_WAIT", 0.2), contextlib.suppress(fleet.Refused):
-                self.clears(helper(), chrome, {"7:a": {"origins": ["https://login.practice.test"], "cookies": []}})
+            chrome.limit = time.monotonic() + 0.15
+            with self.assertRaisesRegex(vault.Refused, "still open"):
+                vault.browser_clear(chrome, {"origins": ["https://login.practice.test"], "cookies": []})
             self.assertIn("OWN", chrome.pages, sticky)
 
     def test_a_clear_that_fails_is_tried_after_its_back_off_and_not_at_each_event(self):
@@ -1165,7 +1202,8 @@ class BrowserCloseAndWaits(unittest.TestCase):
                 (folder / "pages-task").unlink(missing_ok=True)
             else:
                 (folder / "pages-task").write_text(before)
-            with patch.object(fleet, "tmux", tmux_of(windows, f"{generation}:1")), \
+            with patch.object(fleet, "screen_key_mark", return_value=f"{st.st_ino}:{st.st_mtime_ns}"), \
+                    patch.object(fleet, "tmux", tmux_of(windows, f"{generation}:1")), \
                     patch.object(fleet.sys, "platform", "linux"), \
                     patch.object(fleet, "systemctl_user", systemd({"is-active": (0, state + "\n")})[1]), \
                     patch.object(fleet, "chrome_answers", lambda port, wait=5.0: "c-2"), \
@@ -1242,6 +1280,9 @@ class ScreenAndReady(unittest.TestCase):
             def __init__(self, args, **kw):
                 started.append(args)
 
+            def poll(self):
+                return 0
+
             def wait(self):
                 seen.append((Path(shown).read_text(), os.path.exists(key)))
                 return 0
@@ -1257,6 +1298,7 @@ class ScreenAndReady(unittest.TestCase):
         self.assertEqual(started[0], fleet.screen_arguments(os.path.join(folder, "screen-key"), fd))
         self.assertEqual(started[0][-3:], ["-screen", "0", "1280x800x24"])
         self.assertIn("--window-size=1280,800", started[2])         # one size for the screen and Chrome's window
+        self.assertIn("--remote-debugging-address=127.0.0.1", started[2])
         self.assertEqual((seen, os.path.exists(shown), os.path.exists(key)), ([("7", True)], False, True))
         Path(shown).write_text("7")                 # a stop of the unit (SIGTERM) while Chrome runs
         Path(key).write_text("xauth wrote it")
@@ -1320,12 +1362,15 @@ class ScreenAndReady(unittest.TestCase):
         for pid, target in (("100", "socket:[555]"), ("101", "/dev/null")):
             os.makedirs(os.path.join(proc, pid, "fd"))
             os.symlink(target, os.path.join(proc, pid, "fd", "7"))
-        with patch.object(fleet, "browser_port", lambda user=None: 9300):
-            with patch.object(fleet, "listening_inodes", lambda port, uid=None: {"555"}):
-                self.assertIsNone(fleet.cmd_browser_ready(None, wait=2, proc=proc, cgroups=cgroups))
-            with patch.object(fleet, "listening_inodes", lambda port, uid=None: {"999"}):
-                with self.assertRaises(SystemExit):
-                    fleet.cmd_browser_ready(None, wait=0.3, proc=proc, cgroups=cgroups)
+        with patch.object(fleet, "browser_port", return_value=9300), patch.object(fleet.lifecycle, "screen_port", return_value=5910):
+            for screen, port in ((False, 9300), (True, 5910)):
+                args = types.SimpleNamespace(screen=screen)
+                with patch.object(fleet, "listening_inodes", return_value={"555"}) as listeners:
+                    self.assertIsNone(fleet.cmd_browser_ready(args, wait=2, proc=proc, cgroups=cgroups))
+                    listeners.assert_called_once_with(port, os.getuid())
+                with patch.object(fleet, "listening_inodes", return_value={"999"}):
+                    with self.assertRaises(SystemExit):
+                        fleet.cmd_browser_ready(args, wait=0.3, proc=proc, cgroups=cgroups)
 
     def test_the_kernels_whole_list_of_sockets_is_read(self):
         """An agent with many sockets pushed another agent's listener past the first 4 MiB of /proc/net/tcp, which
@@ -1343,6 +1388,11 @@ class ScreenAndReady(unittest.TestCase):
 
 class DevTools(unittest.TestCase):
     """fleet.Cdp, the helper's own DevTools client (S2), against a stand-in Chrome on a port of this machine."""
+
+    def setUp(self):
+        connect = patch.object(fleet, "cdp_connection", lambda port, timeout: socket.create_connection(("127.0.0.1", port), timeout))
+        connect.start()
+        self.addCleanup(connect.stop)
 
     def chrome(self, frames, path="/devtools/browser/abc", hold=None):
         """A one-connection stand-in: /json/version, then the WebSocket upgrade, then `frames` (bytes) after the
@@ -1438,9 +1488,6 @@ class DevTools(unittest.TestCase):
             port, _ = self.chrome(b"", path="/devtools/browser/abc HTTP/1.1\r\nX-Header: 1")
             with self.assertRaises(fleet.CdpError):
                 fleet.Cdp(port, 2)
-        port, _ = self.chrome(b"")
-        with patch.object(fleet, "listening_inodes", lambda port, uid=None: set()), self.assertRaises(fleet.CdpError):
-            fleet.Cdp(port, 2)                                  # no listener of this agent's own uid: no connection
 
 
 class ProofGate(unittest.TestCase):
@@ -1516,14 +1563,23 @@ class TakeOver(unittest.TestCase):
         self.assertEqual(args[args.index("-passwdfile") + 1], "rm:/run/vnc-password")
         self.assertEqual(args[args.index("-rfbport") + 1], "5911")
         self.assertFalse({"-forever", "-shared", "-passwd", "-nopw"} & set(args))
-        unit = fleet.vnc_unit_text(python="/usr/bin/python3", kit="/kit")
-        self.assertIn("ExecStart=/usr/bin/python3 -E -s /kit/fleet.py vnc-run\n", unit)
-        self.assertIn("Restart=no\n", unit)
-        self.assertNotIn("[Install]", unit)             # never enabled: only the helper starts it
+        unit = ports.browser_unit_files("fleet-ivy")[ports.UNITS + "/fleet-vnc@ivy.service"][0]
+        self.assertIn("ExecStart=/usr/bin/python3 -Es /usr/local/lib/fleet-browser/fleet.py vnc-run\n", unit)
+        self.assertIn("ExecStartPost=/usr/bin/python3 -Es /usr/local/lib/fleet-browser/fleet.py browser-ready --screen\n", unit)
+        self.assertIn("User=fleet-browser-ivy\n", unit)
+        self.assertNotIn("[Install]", unit)
 
     def test_vnc_run_starts_x11vnc_only_on_a_running_screen_with_a_new_password(self):
         ran = []
-        with patch.object(fleet, "browser_folder", lambda: self.folder), \
+        from unittest.mock import MagicMock
+        broker = MagicMock()
+        broker.makefile.return_value.__enter__.return_value = io.BytesIO(b'{"ok":true}\n')
+        def control(path, timeout, end):
+            self.assertEqual(path, "/run/fleet-browser/ivy/vnc.sock")
+            return contextlib.nullcontext(broker)
+        with patch.object(fleet, "broker_socket", control), patch.object(fleet, "peer_uid", return_value=99), \
+                patch.object(fleet.pwd, "getpwnam", return_value=types.SimpleNamespace(pw_uid=99)), \
+                patch.object(fleet, "browser_folder", lambda: self.folder), \
                 patch.object(fleet.lifecycle, "screen_port", lambda user=None: 5911), \
                 patch.object(fleet.os, "execv", lambda program, args: ran.append((program, args))):
             # only the display file names a screen: a key that a dead screen left names a number that another OS
@@ -1540,111 +1596,26 @@ class TakeOver(unittest.TestCase):
             with patch.object(fleet.lifecycle, "screen_port", lambda user=None: None), \
                     self.assertRaisesRegex(SystemExit, "no screen-sharing port"):
                 fleet.cmd_vnc_run(None)
+        broker.sendall.assert_called_once_with(b'{"op":"browser_takeover"}\n')
         self.assertEqual(ran, [("/usr/bin/x11vnc", fleet.vnc_arguments(
             "7", os.path.join(self.folder, "screen-key"), 5911, os.path.join(self.folder, fleet.VNC_PASSWORD)))])
 
-    def x_server(self, sockets, display, cookie, size=(4, 2)):
-        """A stand-in for the agent's X server on the socket file of `display`: it takes the protocol's setup with the
-        screen's cookie and answers GetImage of the root window. Returns what each client sent."""
-        listener = socket.socket(socket.AF_UNIX)
-        listener.bind(os.path.join(sockets, f"X{display}"))
-        listener.listen(8)
-        self.addCleanup(listener.close)
-        got, (w, h) = [], size
-        pad = lambda b: b + b"\0" * (-len(b) % 4)
-
-        def serve():
-            while True:
-                try:
-                    client, _ = listener.accept()
-                except OSError:
-                    return
-                with client:
-                    client.settimeout(5)
-                    try:
-                        hello = client.recv(4096)
-                        got.append(hello)
-                        if cookie not in hello:
-                            client.sendall(struct.pack("<BBHHH", 0, 0, 11, 0, 0))
-                            continue
-                        vendor = b"stand-in"
-                        screen = struct.pack("<IIIIIHHHHHHIBBBB", 0x123, 0, 0, 0, 0, w, h, 1, 1, 1, 1, 0, 0, 0, 24, 0)
-                        body = struct.pack("<IIIIHHBBBBBBBBI", 0, 0, 0, 0, len(vendor), 0xffff, 1, 1, 0, 0, 32, 32, 8,
-                                           255, 0) + pad(vendor) + struct.pack("<BBBxI", 24, 32, 32, 0) + screen
-                        client.sendall(struct.pack("<BBHHH", 1, 0, 11, 0, len(body) // 4) + body)
-                        ask = client.recv(4096)
-                        got.append(ask)
-                        code, kind, _, root, x, y, aw, ah, planes = struct.unpack("<BBHIhhHHI", ask)
-                        if (code, kind, root, x, y, aw, ah) != (73, 2, 0x123, 0, 0, w, h):
-                            continue
-                        client.sendall(struct.pack("<BBHII20x", 1, 24, 2, w * h, 0) + b"BGRx" * (w * h))
-                    except OSError:
-                        pass
-        threading.Thread(target=serve, daemon=True).start()
-        return got
-
-    def test_the_capture_gives_a_frame_of_the_agent_s_own_screen_that_the_hub_takes(self):
-        """Build plan 04, S7: the live view's capture program reads the screen that browser-run started (its display's
-        socket file, with its cookie) with the X protocol's GetImage, makes a JPEG of it through ffmpeg by its path,
-        and prints the line that the hub takes as a frame. It gives no line (the view then waits) where the picture is
-        not one whole JPEG of at most 1 MiB, and while the screen is not this task's own: the Chrome's pages are named
-        for another task or for an earlier start of the unit (an earlier task's Chrome would show under this task), the
-        unit does not run, or the process at the other end of the socket is not this OS user's. That last one gets no
-        byte of the cookie: another user's X server there would get the screen's key, and the owner would see its
-        picture under this task."""
-        jpeg, ran = b"\xff\xd8\xff" + b"screen" * 9 + b"\xff\xd9", []
-        shots = [(0, jpeg), (1, jpeg), (0, jpeg[:-2]), (0, b"PNG" + jpeg), (0, jpeg[:-2] + b"x" * (1 << 20) + jpeg[-2:])]
-
-        def run(args, **kw):
-            ran.append((args, kw))
-            code, out = shots.pop(0)
-            return subprocess.CompletedProcess(args, code, out, b"")
-        key, cookie = os.path.join(self.folder, "screen-key"), bytes(range(16))
-        field = lambda b: len(b).to_bytes(2, "big") + b
-        Path(key).write_bytes(b"".join(                 # xauth's file: display 0 with another cookie, then display 7
-            b"\x01\x00" + field(b"box") + field(number) + field(b"MIT-MAGIC-COOKIE-1") + field(data)
-            for number, data in ((b"0", b"\xee" * 16), (b"7", cookie))))
-        sockets = tempfile.mkdtemp(prefix="x", dir="/tmp")           # short: a socket's path holds 104 characters
-        self.addCleanup(lambda: __import__("shutil").rmtree(sockets, True))
-        got = self.x_server(sockets, 7, cookie)
-        said = {"pages": ("db", "T-4", "chrome-1", "5:9"), "mark": "5:9", "unit": "active", "peer": os.getuid()}
-        task = types.SimpleNamespace(db="db", task="T-4")
-        with patch.object(fleet, "browser_folder", lambda: self.folder), \
-                patch.object(fleet.subprocess, "run", run), \
-                patch.object(fleet, "browser_pages_read", lambda: said["pages"]), \
-                patch.object(fleet, "screen_key_mark", lambda: said["mark"]), \
-                patch.object(fleet, "browser_unit_state", lambda: said["unit"]), \
-                patch.object(fleet, "peer_uid", lambda sock: said["peer"]), \
-                patch.object(fleet, "X_SOCKETS", sockets), patch.object(fleet.time, "sleep", lambda s: None):
-            self.assertIsNone(fleet.screen_frame(self.folder, "db", "T-4"))         # no display is written
-            Path(self.folder, "display").write_text("7")
-            for change in (dict(pages=("db", "T-5", "chrome-1", "5:9")), dict(pages=("db2", "T-4", "chrome-1", "5:9")),
-                           dict(pages=None), dict(pages=()), dict(mark="6:1"), dict(unit="inactive"), dict(unit=""),
-                           dict(peer=os.getuid() + 1)):
-                with patch.dict(said, change):
-                    self.assertIsNone(fleet.screen_frame(self.folder, "db", "T-4"), change)
-            Path(self.folder, "display").write_text("9")
-            self.assertIsNone(fleet.screen_frame(self.folder, "db", "T-4"))         # no screen listens there
-            Path(self.folder, "display").write_text("7")
-            time.sleep(0.2)
-            self.assertEqual((ran, [g for g in got if g]), ([], []))    # no picture made; the screen got no byte
-            out = io.StringIO()
-            with contextlib.redirect_stdout(out):
-                fleet.cmd_screen_capture(task, rounds=3)        # a frame, then two rounds with none: one line
-            line = json.loads(out.getvalue())
-            self.assertEqual((out.getvalue().count("\n"), len(ran)), (1, 3))
-            others = [fleet.screen_frame(self.folder, "db", "T-4") for _ in range(2)]
-        args, kw = ran[0]
-        self.assertTrue(any(cookie in g for g in got))
-        self.assertEqual((args[0], args[args.index("-i") + 1], args[-1], kw["input"]),
-                         ("/usr/bin/ffmpeg", "-", "-", b"BGRx" * 8))       # the screen's own picture, of its own size
-        self.assertEqual((args[args.index("-video_size") + 1], args[args.index("-pixel_format") + 1]), ("4x2", "bgr0"))
-        self.assertNotIn("x11grab", args)               # it puts the picture in a memory segment of mode 777
-        frames = __import__("desktop").Frames()
-        frames.view("k", line["captured_at"])
-        self.assertTrue(frames.put("k", line, line["captured_at"]))
-        self.assertEqual(__import__("base64").b64decode(line["image"]), jpeg)
-        self.assertEqual(others, [None, None])
+    def test_preview_reads_only_a_visible_page_through_the_broker(self):
+        calls = []
+        def call(method, params=None, session=None):
+            calls.append(method)
+            return {"Target.getTargets": {"targetInfos": [{"type": "page", "targetId": "p"}]},
+                    "Target.attachToTarget": {"sessionId": "s"},
+                    "Fleet.visibility": {"visible": True},
+                    "Page.captureScreenshot": {"data": "/9j/AP/Z"}}.get(method, {})
+        with patch.object(fleet, "Cdp") as cdp, patch.object(fleet, "screen_key_mark", return_value="1:2"), \
+                patch.object(fleet, "browser_pages_read", return_value=("db", "T-1", "c", "1:2")):
+            connection = cdp.return_value.__enter__.return_value
+            connection.browser, connection.call = "c", call
+            self.assertIsNone(fleet.screen_frame(self.folder, "db", "T-2"))
+            self.assertEqual(calls, [])
+            self.assertEqual(fleet.screen_frame(self.folder, "db", "T-1")["image"], "/9j/AP/Z")
+            self.assertEqual(calls[-2:], ["Page.captureScreenshot", "Target.detachFromTarget"])
 
     def press(self, pages=None, browser="active", listens=True, taken=True, cdp_fault=None, fault=None, keep=False,
               helper_h=None):
@@ -1678,8 +1649,17 @@ class TakeOver(unittest.TestCase):
             if fault:
                 raise fault
             return 200, {"taken": taken}
+        def control(action, data=None):
+            if action == "vnc-cancel":
+                Path(secret).unlink(missing_ok=True)
+                return ""
+            self.assertEqual(action, "vnc-password")
+            password = fleet.secrets.token_hex(4)
+            fleet.write_private(secret, password + "\n")
+            return password
         h = helper_h or helper()
-        with patch.object(fleet, "systemctl_user", call), patch.object(fleet, "Cdp", FakeCdp), \
+        with patch.object(fleet, "browser_control", control), patch.object(fleet.pwd, "getpwnam", return_value=types.SimpleNamespace(pw_uid=800)), \
+                patch.object(fleet, "systemctl_user", call), patch.object(fleet, "Cdp", FakeCdp), \
                 patch.object(fleet, "http", http), patch.object(fleet, "browser_folder", lambda: self.folder), \
                 patch.object(fleet.lifecycle, "browser_port", lambda user=None: 9301), \
                 patch.object(fleet.lifecycle, "screen_port", lambda user=None: 5911), \
@@ -1724,16 +1704,6 @@ class TakeOver(unittest.TestCase):
         self.assertEqual(calls[-1], ("stop", "fleet_vnc.service"))
         self.assertFalse(os.path.exists(os.path.join(self.folder, fleet.VNC_PASSWORD)))
 
-        unit = os.path.join(self.folder, ".config", "systemd", "user", "fleet_vnc.service")
-        Path(unit).write_text("an older unit\n")
-        os.makedirs(unit + ".new")      # its new text cannot be written: an error before the stop of the sharing before
-        posted, calls, said, _ = self.press()
-        self.assertEqual(posted, [("/helper/takeover/ivy", {"nonce": "n" * 24, "refused": "screen"})])
-        self.assertNotIn(("start", "fleet_vnc.service"), calls)
-        self.assertEqual(calls[-1], ("stop", "fleet_vnc.service"))
-        self.assertTrue(any("could not start (IsADirectoryError)" in line for line in said), said)
-        os.rmdir(unit + ".new")
-
         def full(path, text):
             with open(path, "w", encoding="utf-8") as f:
                 f.write(text[:3])
@@ -1767,7 +1737,11 @@ class TakeOver(unittest.TestCase):
                             ("failed", True)):
             calls, call = systemd({"is-active": (0 if state == "active" else 3, state + "\n")})
             h = helper()
-            with patch.object(fleet, "systemctl_user", call), patch.object(fleet, "browser_folder", lambda: self.folder), \
+            def cancel(action):
+                self.assertEqual(action, "vnc-cancel")
+                Path(self.folder, fleet.VNC_PASSWORD).unlink(missing_ok=True)
+            with patch.object(fleet, "browser_control", cancel), patch.object(fleet, "systemctl_user", call), \
+                    patch.object(fleet, "browser_folder", lambda: self.folder), \
                     patch.object(fleet.sys, "platform", "linux"):
                 if ends:
                     fleet.Helper.takeover_close(h, {"need": 5})

@@ -8211,10 +8211,9 @@ SIGNIN_TOLD = set()             # the rows and profiles whose read failed, each 
 
 def signin_record_keep(agent, login, task, clear):
     """One sign-in's record (lifecycle.browser_clear_valid) merged into the one that the agent's use of that login
-    keeps, the newest entries first, within the rule's limits (50 origins, 200 cookies). The agent's own processes can
-    post a record of their job too, which the hub cannot tell from the broker's: one posted after the broker's can push
-    the broker's entries out (VAULT.md item 26 says so: such an agent can copy its cookies anyway). Called with LOCK
-    held."""
+    keeps, the newest entries first, within the rule's limits (50 origins, 200 cookies). The agent can also post
+    records for its job. The hub names the login in the clear event. The Linux broker uses its own private record
+    for that login to choose what it clears. Called with LOCK held."""
     row = q1("SELECT origins, cookies FROM signin_records WHERE agent=? AND login=?", (agent, login))
     origins, cookies = (json.loads(row["origins"]), json.loads(row["cookies"])) if row else ([], [])
     origins = (clear["origins"] + [o for o in origins if o not in clear["origins"]])[:50]
@@ -8302,7 +8301,7 @@ def signin_clear_sweep(t0):
                 clear = None
             if clear:
                 emit(agent, "browser_clear", f"the use of {login} ended: its sites' sign-ins leave your browser",
-                     extra=clear)
+                     extra=dict(clear, login=login))
                 log(agent, f"the use of {login} ended: its browser clears {len(clear['origins'])} site(s) and "
                            f"{len(clear['cookies'])} cookie(s) of other sites")
             else:
@@ -29111,10 +29110,14 @@ def takeover_screen_port(agent, team=None):
     browser = reading.get("browser") if isinstance(reading.get("browser"), dict) else {}
     users = reading.get("agents") if isinstance(reading.get("agents"), dict) else {}
     user = (users.get(agent) or {}).get("user") if isinstance(users.get(agent), dict) else None
-    if browser.get("state") != "ready" or not user:
+    reported = reading.get("reported_at")
+    if (reading.get("source") != "server" or type(reported) not in (int, float)
+            or not -5 <= now() - reported < MACHINE_STALE
+            or browser.get("state") != "ready" or not user):
         return None
     return next((row["screen"] for row in browser.get("ports") or []
-                 if isinstance(row, dict) and row.get("user") == user and isinstance(row.get("screen"), int)), None)
+                 if isinstance(row, dict) and row.get("user") == user and isinstance(row.get("screen"), int)
+                 and (browser.get("verified_screens") or {}).get(user) == row["screen"]), None)
 
 
 def takeover_linux_way(agent):
@@ -29175,6 +29178,9 @@ def takeover_open(nid):
         if got["refused"] == "provider":
             raise Refusal(409, code="takeover_provider", names={"agent": shown_role(agent)})
         raise Refusal(409, code="takeover_screen_failed", names={"agent": shown_role(agent)})
+    with LOCK:
+        if takeover_screen_port(agent) != got["port"]:
+            raise Refusal(409, code="takeover_no_screen", names={"agent": shown_role(agent)})
     log(agent, f"its screen is open for the owner's take-over of N-{nid}")
     return {"agent": agent, "server": browser_server(agent), "port": got["port"], "password": got["password"]}
 
@@ -83896,9 +83902,13 @@ def browser_status(value):
                 type(n) is int and 0 <= n <= 99 for n in proof.values())) or kept not in (None, True, False) \
             or not isinstance(value.get("added"), bool) or not uid(value.get("broker")) or not uid(value.get("worker")):
         return None
+    verified = value.get("verified_screens")
+    screens = {row["user"]: row["screen"] for row in ports if isinstance(verified, dict) and
+               type(verified.get(row["user"])) is int and verified[row["user"]] == row["screen"]}
     return {"state": value["state"], "chrome": chrome, "missing": sorted(set(missing)), "files": dict(files),
             "unit": unit, "ports": ports, "added": value["added"], "broker": value.get("broker"),
             "worker": value.get("worker"), "proof": proof, "proof_kept": kept,
+            **({"verified_screens": screens} if verified is not None else {}),
             # B5 piece 4: the agents' step ports beside the rows, never in them, for the Mac's writer of the ports file;
             # {} from an older service or for a value of another shape, which never drops the rest
             "step_ports": lifecycle.browser_step_rows(value.get("step_ports")) or {}}

@@ -333,6 +333,7 @@ class OldHelper(unittest.TestCase):
                 patch.object(fleet, "tmux", lambda *args, **kw: tmux.append(args)), \
                 patch.object(fleet.sys, "platform", platform), patch.object(h, "own_user", lambda: own, create=True), \
                 patch.object(fleet, "BROWSER_MOVED_WAIT", 0), \
+                patch.object(fleet, "browser_suffix", lambda user=None: "scout"), \
                 patch.object(fleet.subprocess, "run",
                              lambda argv, **kw: runs.append(argv) or fleet.subprocess.CompletedProcess(argv, 0, "", "")), \
                 patch.object(fleet.os, "remove", lambda path: runs.append(["rm", path])):
@@ -346,11 +347,12 @@ class OldHelper(unittest.TestCase):
         self.assertTrue(runs[0][1].endswith("/.fleet/agent-scout.key"))
         self.assertEqual(runs[-1], ["systemctl", "--user", "--no-block", "disable", "--now", "fleet-scout.service"])
         # An agent with an OS user of its own: its browser and its screen-sharing server here stop too (build plan 04,
-        # S2a), and never a unit of another name.
+        # S2a), and never a unit of another name: root's units of its paired browser user (R05), which its sudo rule
+        # names, as the helper runs as fleet-scout (browser_suffix).
         _tmux, runs = self.run_it("linux", own=True)
-        self.assertEqual([r for r in runs if r[0] == "systemctl" and "is-active" not in r],     # S5: its units' end
-                         [["systemctl", "--user", "--no-block", "stop", "fleet_browser.service"],
-                          ["systemctl", "--user", "--no-block", "stop", "fleet_vnc.service"],
+        self.assertEqual([r for r in runs if r[0] in ("sudo", "systemctl") and "is-active" not in r],   # S5: their end
+                         [["sudo", "-n", "/usr/bin/systemctl", "stop", "fleet-browser@scout.service"],
+                          ["sudo", "-n", "/usr/bin/systemctl", "stop", "fleet-vnc@scout.service"],
                           ["systemctl", "--user", "--no-block", "disable", "--now", "fleet-scout.service"]])
 
     def test_the_ops_command_is_put_on_the_box_once(self):

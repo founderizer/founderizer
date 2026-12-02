@@ -354,11 +354,13 @@ class Linux(Fixture):
     call, code, enroll, enrolled = (test_mobile.Devices.call, test_mobile.Devices.code, test_mobile.Devices.enroll,
                                     test_mobile.Devices.enrolled)
 
-    def reading(self, state="ready", user="fleet-nora", screen=5911, room=None):
+    def reading(self, state="ready", user="fleet-nora", screen=5911, room=None, verified=True):
         """The server's own reading of its browser parts (S1b): their state, and the ports of the agent's OS user; and
         the room of its user.slice (D6), which gives its browser tasks their places."""
         data = {"browser": {"state": state, "ports": [{"user": user, "devtools": 9301, "screen": screen}]},
                 "agents": {"nora": {"user": "fleet-nora"}}}
+        if verified:
+            data["browser"]["verified_screens"] = {user: screen}
         if room:
             data["room"] = room
         hub.q("DELETE FROM server_status WHERE server='srv1'")
@@ -404,7 +406,10 @@ class Linux(Fixture):
         self.assertTrue(hub.takeover_way("nora"))
         self.assertEqual(hub.takeover_screen_port("nora"), 5911)
         self.asked()                                    # request_takeover takes it as a way
-        for change in (lambda: self.reading(state="missing"), lambda: self.reading(user="fleet-other"),
+        for change in (lambda: self.reading(state="missing"), lambda: self.reading(verified=False),
+                       lambda: self.reading(user="fleet-other"),
+                       lambda: hub.q("UPDATE server_status SET reported=? WHERE server='srv1'",
+                                     (hub.now() - hub.MACHINE_STALE,)),
                        lambda: self.helper(features=[]), lambda: self.helper([hub.TAKEOVER_FEATURE], seen=1.0)):
             change()
             self.assertFalse(hub.takeover_way("nora"))

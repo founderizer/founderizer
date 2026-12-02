@@ -1313,6 +1313,8 @@ class SigninCdp:
     MOST = 1 << 23          # the largest message that it reads, 8 MiB
 
     def __init__(self, port, uid, timeout=10.0, tables=None, limit=None):
+        self.port = port
+        self.world_ids = {}
         self.timeout, self.limit, self.last, self.rest, self.events, self.kept, self.size = \
             timeout, limit, 0, b"", [], 0, 0
         if signin_listeners(port, tables) != {uid}:
@@ -1324,6 +1326,7 @@ class SigninCdp:
             raise Refused(f"the agent's browser gave no DevTools address ({type(e).__name__})") from None
         if not re.fullmatch(r"/devtools/browser/[A-Za-z0-9-]{1,64}", path):
             raise Refused("the agent's browser gave no DevTools address of Chrome's own form")
+        self.browser = path.rsplit("/", 1)[1]
         try:
             self.sock = socket.create_connection(("127.0.0.1", port), timeout=max(0.1, end - time.monotonic()))
         except OSError as e:
@@ -1401,60 +1404,81 @@ class SigninCdp:
             raise Refused(f"the DevTools connection to the agent's browser failed: {e}") from None
 
     def send(self, message, opcode=0x1):
-        data = message if isinstance(message, bytes) else json.dumps(message).encode()
+        data = message if isinstance(message, (bytes, bytearray)) else json.dumps(message).encode()
         size, mask = len(data), os.urandom(4)
         length = bytes([0x80 | size]) if size < 126 else bytes([0x80 | 126]) + size.to_bytes(2, "big") \
             if size < 65536 else bytes([0x80 | 127]) + size.to_bytes(8, "big")
         try:
             self.sock.sendall(bytes([0x80 | opcode]) + length + mask +
-                              bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
+                              websocket_mask(data, mask))
         except OSError as e:
             raise Refused(f"the DevTools connection to the agent's browser failed: {e}") from None
 
     def take(self, n, end):
-        while len(self.rest) < n:
+        if len(self.rest) >= n:
+            data, self.rest = self.rest[:n], self.rest[n:]
+            return data
+        data = bytearray(self.rest)
+        while len(data) < n:
             part = self.recv(end)
             if not part:
                 raise Refused("the agent's browser ended the DevTools connection")
-            self.rest += part
-        data, self.rest = self.rest[:n], self.rest[n:]
-        return data
+            data.extend(part)
+        self.rest = bytes(data[n:])
+        return bytes(memoryview(data)[:n])
 
     def message(self, end):
         """Chrome's next whole message; its first bytes before `end`, and a message that began is read whole within a
         call's own time, so that the connection never stops in the middle of one. A ping gets its pong."""
-        parts = []
+        body = bytearray()
         while True:
             first, second = self.take(2, end)
             end = max(end, self.end(self.timeout))
             size = second & 0x7F
             if size >= 126:
                 size = int.from_bytes(self.take(2 if size == 126 else 8, end), "big")
-            if size + sum(map(len, parts)) > self.MOST:
+            if size + len(body) > self.MOST:
                 raise Refused("a DevTools message above 8 MiB")
             mask = self.take(4, end) if second & 0x80 else None
             data = self.take(size, end)
             if mask:
-                data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+                data = websocket_mask(data, mask)
             opcode = first & 0x0F
             if opcode == 0x8:
                 raise Refused("the agent's browser ended the DevTools connection")
             if opcode == 0x9:
                 self.send(data, 0xA)
             elif opcode != 0xA:
-                parts.append(data)
+                body.extend(data)
                 if first & 0x80:
-                    self.size = sum(map(len, parts))
+                    self.size = len(body)
                     try:
-                        return json.loads(b"".join(parts))
+                        return json.loads(body)
                     except ValueError:
                         raise Refused("the agent's browser sent a DevTools message that is not JSON") from None
+
+    def track_context(self, event):
+        if not isinstance(event, dict):
+            return
+        session, method = event.get("sessionId"), event.get("method")
+        p = event.get("params") or {}
+        if method == "Runtime.executionContextCreated":
+            world = p.get("context") or {}
+            if isinstance(world.get("uniqueId"), str) and len(self.world_ids) < 8192:
+                self.world_ids[session, world["id"]] = world
+        elif method == "Runtime.executionContextDestroyed":
+            self.world_ids.pop((session, p.get("executionContextId")), None)
+        elif method in ("Runtime.executionContextsCleared", "Target.detachedFromTarget"):
+            if method == "Target.detachedFromTarget":
+                session = p.get("sessionId")
+            self.world_ids = {k: v for k, v in self.world_ids.items() if k[0] != session}
 
     def keep(self, event):
         """An event that signin_settle reads (a document request of a frame, a navigation, a load), with only the
         fields that it reads, while the kept events stay under SIGNIN_KEPT bytes on the connection; every other
         message goes."""
         params = event.get("params") if isinstance(event, dict) and isinstance(event.get("params"), dict) else {}
+        self.track_context(event)
         size = max(self.size, SIGNIN_EVENT)
         if not isinstance(event, dict) or event.get("method") not in SIGNIN_EVENTS or \
                 self.kept + size > SIGNIN_KEPT or \
@@ -1664,13 +1688,28 @@ def totp_now(seed, at=None):
 
 def signin_run(cdp, session, script):
     """One script in the page's main frame, in a world of the vault's own: its answer, or None where the page went
-    away under it (a navigation in between). A new world for each run: a navigation ends the old one."""
+    away under it. A stable world name reuses the isolated world until the document changes."""
     try:
         frame = (((cdp.call("Page.getFrameTree", session=session).get("frameTree") or {}).get("frame")) or {}).get("id")
-        world = cdp.call("Page.createIsolatedWorld", {"frameId": frame, "worldName": "fleet-vault"},
-                         session=session).get("executionContextId")
-        said = cdp.call("Runtime.evaluate", {"expression": script, "contextId": world, "returnByValue": True},
-                        session=session)
+        if not isinstance(frame, str) or not frame:
+            return None
+        name = getattr(cdp, "vault_world", None)
+        if not name:
+            name = cdp.vault_world = "fleet-vault-" + secrets.token_hex(12)
+        world = cdp.call("Page.createIsolatedWorld", {"frameId": frame, "worldName": name}, session=session)
+        context = world.get("executionContextId")
+        if type(context) is not int or context <= 0:
+            return None
+        unique = world.get("executionContextUniqueId")
+        if not unique:
+            lookup = getattr(cdp, "world_ids", {})
+            meta = lookup.get((session, context), {})
+            if meta.get("name") == name and (meta.get("auxData") or {}).get("frameId") == frame:
+                unique = meta.get("uniqueId")
+            elif any(s == session for s, _ in lookup):
+                return None  # The renderer moved before the new world's identity was confirmed.
+        address = {"uniqueContextId": unique} if unique else {"contextId": context}
+        said = cdp.call("Runtime.evaluate", {"expression": script, **address, "returnByValue": True}, session=session)
     except Refused:
         return None
     value = (said.get("result") or {}).get("value") if not said.get("exceptionDetails") else None
@@ -1767,6 +1806,25 @@ def signin_record(seen, before, after):
     return {"origins": origins[:SIGNIN_ORIGINS], "cookies": made[:SIGNIN_COOKIES]}
 
 
+def cookie_digest(cookie):
+    """A short hash of one cookie with its value, so that a record can tell a changed cookie and holds no value."""
+    return hashlib.sha256(json.dumps([cookie.get(k) for k in ("name", "domain", "path", "partitionKey", "value")],
+                                     sort_keys=True).encode()).hexdigest()[:32]
+
+
+def signin_scopes(before, after):
+    """The cookie domains that page scripts can read after a sign-in: each cookie with no HttpOnly that it created or
+    changed (`before`: the cookie_digest of each cookie before it). A cookie of `Domain=example.com` set at
+    login.example.com is in document.cookie at www.example.com, on any port and scheme, so its scope `.example.com`
+    covers that domain and each host under it (origin_signed)."""
+    scopes = set()
+    for c in after:
+        bare = str(c.get("domain") or "").lower().removeprefix(".")
+        if c.get("httpOnly") is not True and cookie_digest(c) not in before and signin_host(bare):
+            scopes.add("." + bare)
+    return sorted(scopes)
+
+
 def signin_page(cdp, login, code=None, keep=None, step=SIGNIN_STEP, tick=SIGNIN_TICK, quiet=SIGNIN_QUIET,
                 first=SIGNIN_FIRST_LOOK):
     """**The fill in the agent's own Chrome**, as VaultBrowser.signIn fills in the owner's: in the first of at most
@@ -1787,12 +1845,26 @@ def signin_page(cdp, login, code=None, keep=None, step=SIGNIN_STEP, tick=SIGNIN_
     if not tabs:
         raise Refused(f"no tab of the agent's browser shows {origin}: open the site's sign-in page there first, then "
                       f"ask again")
+    tabs = tabs[:SIGNIN_TABS]
+    if len(tabs) > 1:
+        # Chrome's target list is unordered. Try the agent's foreground tab first.
+        for index, tab in enumerate(tabs):
+            check = cdp.call("Target.attachToTarget", {"targetId": tab["targetId"], "flatten": True})["sessionId"]
+            try:
+                cdp.call("Runtime.enable", session=check)
+                visible = signin_run(cdp, check, "Object.getOwnPropertyDescriptor(Document.prototype,'visibilityState').get.call(document)")
+            finally:
+                cdp.call("Target.detachFromTarget", {"sessionId": check})
+            if visible == "visible":
+                tabs.insert(0, tabs.pop(index))
+                break
     session = frame = state = said = None
     seen, with_code, said_all, coded = {origin}, False, set(), ""
     try:
-        for tab in tabs[:SIGNIN_TABS]:
+        for tab in tabs:
             session = cdp.call("Target.attachToTarget", {"targetId": tab.get("targetId"), "flatten": True}).get(
                 "sessionId")
+            cdp.call("Runtime.enable", session=session)
             cdp.call("Page.enable", session=session)
             cdp.call("Network.enable", session=session)
             frame = (((cdp.call("Page.getFrameTree", session=session).get("frameTree") or {}).get("frame")) or {}).get(
@@ -1854,12 +1926,2318 @@ def signin_page(cdp, login, code=None, keep=None, step=SIGNIN_STEP, tick=SIGNIN_
                     after = signin_cookies(cdp)
                 except Refused:
                     after = before                  # the cookies cannot be read now: the record keeps its origins
-                keep(signin_record(seen, before, after))
+                # the hub's record (signin_record), and the cookie domains that the broker protects (signin_scopes)
+                keep(dict(signin_record(seen, before, after),
+                          scopes=signin_scopes({cookie_digest(c) for c in before}, after)))
             try:
                 cdp.call("Target.detachFromTarget", {"sessionId": session})
             except Refused:
                 pass
     return state == "none", with_code
+
+
+# The raw browser ports are private. A connection to cdp.sock has one peer and one
+# upstream connection. Commands are decoded and re-encoded at this boundary. In
+# particular a Target.sendMessageToTarget wrapper can never hide a second command.
+BROWSER_RUN = "/run/fleet-browser"
+BROWSER_METHOD_BLOCKED = {"code": -32000, "message": "CDP_METHOD_BLOCKED"}
+
+
+def browser_account(suffix):
+    # ports.browser_account: keep the complete suffix within the 32-byte account limit.
+    name = "fleet-browser-" + suffix
+    return name if len(name) <= 32 else "fbr-" + suffix
+
+
+def browser_pair(uid):
+    user = caller_user(uid)
+    suffix = user.removeprefix("fleet-")
+    if uid == 0 or not user.startswith("fleet-") or not AGENT_NAME.fullmatch(suffix):
+        raise Refused("this user has no dedicated browser")
+    name = browser_account(suffix)
+    try:
+        agent, owner = pwd.getpwuid(uid), pwd.getpwnam(name)
+        agents, browsers = grp.getgrnam("fleet-agents"), grp.getgrnam("fleet-browsers")
+    except KeyError:
+        raise Refused("the dedicated browser user is missing") from None
+
+    def member(account, group):
+        return account.pw_gid == group.gr_gid or account.pw_name in group.gr_mem
+
+    if (owner.pw_uid in (0, uid, os.geteuid()) or not member(agent, agents) or member(agent, browsers) or
+            not member(owner, browsers) or member(owner, agents) or owner.pw_dir != "/home/" + name or
+            owner.pw_shell != "/usr/sbin/nologin"):
+        raise Refused("the browser must have a separate, provisioned user")
+    return user, owner.pw_uid
+
+
+BROWSER_STATE_LOCK = threading.Lock()
+
+
+def browser_records(conf, user, login=None, record=None):
+    """Only sign-in writes these records. The hub's event identifies the login to
+    revoke. The browser always clears the origins and cookies observed by the broker."""
+    folder = os.path.join(os.path.dirname(conf["socket"]), "signed")
+    agent = user.removeprefix("fleet-")
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    info = os.lstat(folder)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise Refused("the signed-origin record needs a private runtime directory")
+    marker = os.path.join(folder, agent)
+    path = os.path.join(state_folder(conf), "signed-" + agent) if conf.get("store") else \
+        os.path.join(folder, "." + agent + ".records")
+    with BROWSER_STATE_LOCK:
+        records = json.loads(read_private(path, "browser logins")) if os.path.lexists(path) else {}
+        if not isinstance(records, dict):
+            raise Refused("the broker's browser login record is invalid")
+        if record is not None:
+            kept = records.setdefault(login, {"origins": [], "cookies": []})
+            kept["origins"] = sorted(set(kept["origins"]).union(record["origins"]))
+            kept["cookies"].extend(c for c in record["cookies"] if c not in kept["cookies"])
+            if record.get("scopes") or "scopes" in kept:
+                kept["scopes"] = sorted(set(kept.get("scopes", [])).union(record.get("scopes", [])))
+            keep_file(path, records, "browser logins")
+        if record is not None or (records and not os.path.exists(marker)):
+            # the mark: each signed origin, and each cookie domain `.example.com` of a sign-in (origin_signed)
+            keep_file(marker, sorted({o for group in records.values() for key in ("origins", "scopes")
+                                      for o in group.get(key, [])}), "signed origins")
+        elif not records and not os.path.exists(marker):
+            # Root removes both records when it removes the agent. A later account
+            # with this name can start with an empty profile in this same broker.
+            conf.get("_signed_origins", {}).pop(marker, None)
+        return records
+
+
+def browser_mark(conf, user):
+    marker = os.path.join(os.path.dirname(conf["socket"]), "signed", user.removeprefix("fleet-"))
+    with BROWSER_STATE_LOCK:
+        cache = conf.setdefault("_signed_origins", {})
+        try:
+            info = os.stat(marker, follow_symlinks=False)
+        except FileNotFoundError:
+            if marker in cache:
+                raise Refused("the signed-origin record is missing")
+            return frozenset()
+        stamp = (info.st_mtime_ns, info.st_size, info.st_ino)
+        if marker not in cache or cache[marker][0] != stamp:
+            cache[marker] = stamp, frozenset(json.loads(read_private(marker, "signed origins")))
+        return cache[marker][1]
+
+
+def origin_signed(origin, signed):
+    """True where the mark (browser_mark) holds this origin, or a cookie domain `.example.com` that holds its host on
+    any port and scheme (signin_scopes)."""
+    if origin in signed:
+        return True
+    if not signed or not isinstance(origin, str):
+        return False
+    try:
+        host = urllib.parse.urlsplit(origin).hostname or ""
+    except ValueError:
+        return False
+    labels = host.split(".") if host else []
+    return any("." + ".".join(labels[i:]) in signed for i in range(len(labels)))
+
+
+def origins_signed(origins, signed):
+    return any(origin_signed(origin, signed) for origin in origins)
+
+
+def browser_frame_origins(tree):
+    pending, origins = [tree], set()
+    while pending:
+        node = pending.pop()
+        frame = node["frame"]
+        for url in (frame.get("securityOrigin"), frame.get("url")):
+            if browser_web_url(url) and url != "about:blank":
+                origins.add(signin_origin(url))
+        pending.extend(node.get("childFrames", []))
+    return origins
+
+
+def browser_scripts(conf, user, add=(), clear=()):
+    """Keep the origins on which an agent has run its own code before a first credential fill or a take-over
+    (`clear`: the origins whose documents and workers browser_prepare_login replaced since)."""
+    directory = state_folder(conf) if conf.get("store") else os.path.join(os.path.dirname(conf["socket"]), "signed")
+    path = os.path.join(directory, "scripted-" + user.removeprefix("fleet-"))
+    with BROWSER_STATE_LOCK:
+        cache = conf.setdefault("_scripted_sites", {})
+        if path not in cache:
+            cache[path] = frozenset(json.loads(read_private(path, "browser scripts"))) if os.path.exists(path) else frozenset()
+        old = cache[path]
+        sites = (old | set(add)) - set(clear)
+        if len(sites) > 1024 or "*" in sites:
+            sites = {"*"}  # Bound durable state. Refresh on each fill if the ledger filled.
+        if sites != old:
+            keep_file(path, sorted(sites), "browser scripts")
+            cache[path] = frozenset(sites)
+        return cache[path]
+
+
+def browser_frame_hosts(infos, trees=None):
+    """{each `iframe` target of `infos`: the page target that holds it, or None where no frame known here is its
+    parent}. Chrome's site isolation runs a frame of another site in an `iframe` target of its own, which its page's
+    Page.getFrameTree does not show. Its parentFrameId names a frame of its page or of another such target: a
+    target's id is its own top frame's, and `trees` ({target: its Page.getFrameTree}) gives the frames inside."""
+    kinds = {t.get("targetId"): t.get("type") for t in infos}
+    owner = {target: target for target in kinds}
+    for target, tree in (trees or {}).items():
+        pending = [tree]
+        while pending:
+            node = pending.pop()
+            owner[node["frame"].get("id")] = target
+            pending.extend(node.get("childFrames", []))
+    parents = {t.get("targetId"): t.get("parentFrameId") for t in infos if t.get("type") == "iframe"}
+    hosts = {}
+    for frame in parents:
+        at, passed = frame, set()
+        while kinds.get(at) == "iframe" and at not in passed:
+            passed.add(at)
+            at = owner.get(parents[at])
+        hosts[frame] = at if kinds.get(at) == "page" else None
+    return hosts
+
+
+def browser_prepare_login(cdp, origins):
+    """Replace each page that shows one of `origins` in any frame (each web page for "*"), and the service workers
+    and cache storage of those origins, keeping the tabs and their addresses. A frame of another site shows in an
+    `iframe` target of its own (browser_frame_hosts): its page is replaced, and each web page where no page is known
+    to hold it. Returns the origins replaced."""
+    # Code that ran before the grant could have installed a handler in an existing
+    # document or service worker, or kept a window.open handle in a frame. Replace only
+    # affected documents, keeping their tabs. This browser runs with the back/forward
+    # document cache disabled.
+    origins = set(origins)
+    infos = [t for t in cdp.call("Target.getTargets")["targetInfos"] if t.get("type") in ("page", "iframe")]
+    pages = [t["targetId"] for t in infos if t["type"] == "page"]
+    sessions, trees, restore, replaced, attached = {}, {}, [], set(), set()
+    end = min(cdp.limit or time.monotonic() + 15, time.monotonic() + 15)
+
+    def detach(session):
+        # A session that a failed detach leaves ends with this connection of the broker's own, which no agent client
+        # reads: the clean-up goes on.
+        attached.discard(session)
+        with contextlib.suppress(Refused):
+            cdp.call("Target.detachFromTarget", {"sessionId": session})
+
+    try:
+        try:
+            for target in infos:
+                tid = target["targetId"]
+                try:
+                    session = cdp.call("Target.attachToTarget", {"targetId": tid, "flatten": True})["sessionId"]
+                    attached.add(session)
+                    trees[tid] = cdp.call("Page.getFrameTree", session=session)["frameTree"]
+                except Refused:
+                    # A frame that went away meanwhile (an advertisement's turn) took its document with it.
+                    if target["type"] == "page" or any(t.get("targetId") == tid for t in
+                                                       cdp.call("Target.getTargets")["targetInfos"]):
+                        raise
+                    continue
+                sessions[tid] = session
+                if target["type"] == "iframe":
+                    detach(session)
+            hosts = browser_frame_hosts(infos, trees)
+            hits = {page: set() for page in pages}
+            for target, tree in trees.items():
+                shown = browser_frame_origins(tree)
+                hit = shown if "*" in origins else shown & origins
+                host = hosts.get(target, target)
+                for page in [host] if host else [p for p in pages if browser_web_url(trees[p]["frame"].get("url"))]:
+                    hits[page] |= hit
+            for page in pages:
+                session, url = sessions[page], trees[page]["frame"].get("url")
+                if not hits[page]:
+                    detach(session)
+                    continue
+                if not browser_web_url(url):
+                    raise Refused("the login page has an unexpected address")
+                restore.append((session, url))
+                replaced |= hits[page]
+                cdp.call("Runtime.enable", session=session)
+                cdp.call("Page.navigate", {"url": "about:blank"}, session)
+                while cdp.call("Page.getFrameTree", session=session)["frameTree"]["frame"]["url"] != "about:blank":
+                    if time.monotonic() >= end:
+                        raise Refused("the previous login document is still open")
+                    time.sleep(0.05)
+            for origin in sorted(replaced):
+                cdp.call("Storage.clearDataForOrigin", {"origin": origin,
+                                                        "storageTypes": "service_workers,cache_storage"}, restore[0][0])
+        finally:
+            navigation, failed = [], False
+            for session, url in restore:
+                try:
+                    reply = cdp.call("Page.navigate", {"url": url}, session)
+                    if reply.get("errorText") or not reply.get("loaderId"):
+                        failed = True
+                    else:
+                        navigation.append((session, reply["loaderId"]))
+                except Refused:
+                    failed = True
+            if failed:
+                raise Refused("the login page could not be opened again")
+        for session, loader in navigation:
+            while True:
+                frame = cdp.call("Page.getFrameTree", session=session)["frameTree"]["frame"]
+                if frame.get("loaderId") == loader and signin_run(cdp, session, "document.readyState") in (
+                        "interactive", "complete"):
+                    break
+                if time.monotonic() >= end:
+                    raise Refused("the new login page did not finish loading")
+                time.sleep(0.05)
+            detach(session)
+    finally:
+        # No session of the broker's stays on a tab or a frame after a fault: a frame that went away took its own.
+        for session in sorted(attached):
+            with contextlib.suppress(Refused):
+                cdp.call("Target.detachFromTarget", {"sessionId": session})
+    return replaced
+
+
+def browser_revoke(conf, user, cdp, request):
+    if not isinstance(request, dict):
+        raise Refused("the login clear is invalid")
+    records = browser_records(conf, user)
+    if "login" in request:
+        ref = request["login"]
+        if not isinstance(ref, str):
+            raise Refused("the login clear is invalid")
+        selected = [records[ref]] if ref in records else []
+    else:
+        # A queued event from an older hub has no login ID. It can select a locally
+        # recorded login, but cannot supply an origin or cookie to the privileged CDP call.
+        origins = request.get("origins")
+        if not isinstance(origins, list) or not all(isinstance(o, str) for o in origins):
+            raise Refused("the login clear needs origins")
+        selected = [record for record in records.values() if set(origins).intersection(record["origins"])]
+    for record in selected:
+        browser_clear(cdp, record)
+    # A caller can request a clear directly. It cannot remove a mark or make a
+    # previously protected origin scriptable by claiming that its grant ended.
+
+
+def browser_clear(cdp, clear):
+    """Clear only data in this caller's protected profile. The reply never contains a cookie.
+    Even after a clear, proxy clients cannot run code in the profile that held the login."""
+    if not isinstance(clear, dict):
+        raise Refused("the login clear needs origins")
+    origins, named = clear.get("origins"), clear.get("cookies", [])
+    if not isinstance(origins, list) or not origins or not isinstance(named, list) or not all(isinstance(c, dict) for c in named):
+        raise Refused("the login clear is invalid")
+    hosts = set()
+    for origin in origins:
+        if not isinstance(origin, str) or not origin.startswith(("https://", "http://")) or signin_origin(origin) != origin:
+            raise Refused("the login clear names an invalid origin")
+        hosts.add(urllib.parse.urlsplit(origin).hostname)
+    cookies = signin_cookies(cdp)
+    bases = {min((c["domain"].lstrip(".") for c in cookies if host == c["domain"].lstrip(".") or
+                  c["domain"].startswith(".") and host.endswith(c["domain"])), key=len, default=host) for host in hosts}
+
+    def within(host):
+        return host and any(host == b or host.endswith("." + b) for b in bases)
+
+    def matches(cookie):
+        return within(cookie["domain"].lstrip(".")) or any(
+            cookie.get("name") == item.get("name") and cookie.get("domain") == item.get("domain") and
+            ("path" not in item or cookie.get("path") == item["path"]) and
+            (cookie.get("partitionKey") or {}).get("topLevelSite") ==
+            (item.get("partitionKey") or {}).get("topLevelSite") for item in named)
+
+    def cookie_id(c):
+        return (c.get("name"), c.get("domain"), c.get("path"), json.dumps(c.get("partitionKey"), sort_keys=True),
+                c.get("value"))
+
+    def pages():
+        return {t["targetId"]: t.get("url") or "" for t in cdp.call("Target.getTargets").get("targetInfos", [])
+                if isinstance(t, dict) and t.get("type") == "page" and isinstance(t.get("targetId"), str)}
+
+    own = cdp.call("Target.createTarget", {"url": "about:blank", "background": True})["targetId"]
+    closed = set()
+    try:
+        session = cdp.call("Target.attachToTarget", {"targetId": own, "flatten": True})["sessionId"]
+        for target, url in pages().items():
+            if target != own and within(urllib.parse.urlsplit(url).hostname):
+                closed.add(target)
+                try:
+                    cdp.call("Target.closeTarget", {"targetId": target})
+                except Refused:
+                    if target in pages():
+                        raise
+        close_end = min(cdp.limit or time.monotonic() + 5, time.monotonic() + 5)
+        while closed.intersection(pages()):
+            if time.monotonic() >= close_end:
+                raise Refused("a page of the ended login is still open")
+            time.sleep(0.1)
+        doomed = [c for c in signin_cookies(cdp) if matches(c)]
+        for cookie in doomed:
+            cdp.call("Network.deleteCookies", {k: cookie[k] for k in ("name", "domain", "path", "partitionKey")
+                                                if k in cookie}, session)
+        for origin in origins:
+            cdp.call("Storage.clearDataForOrigin", {"origin": origin, "storageTypes": "all"}, session)
+        stale = len(set(map(cookie_id, doomed)).intersection(map(cookie_id, signin_cookies(cdp))))
+        if stale:
+            raise Refused(f"{stale} cookie(s) of the ended login are still present")
+    finally:
+        if set(pages()) - closed - {own}:
+            cdp.call("Target.closeTarget", {"targetId": own})
+
+
+def websocket_mask(data, mask):
+    # Work in bounded words in C. Full chunks start at the same four-byte mask offset.
+    size = 16384
+    word = mask * ((min(len(data), size) + 3) // 4)
+    full = int.from_bytes(word, "little")
+    out = bytearray(len(data))
+    for pos in range(0, len(data), size):
+        part = memoryview(data)[pos:pos + size]
+        key = full if len(part) == size else int.from_bytes(word[:len(part)], "little")
+        out[pos:pos + len(part)] = (int.from_bytes(part, "little") ^ key).to_bytes(len(part), "little")
+    return out
+
+
+class BrowserClient(SigninCdp):
+    """WebSocket server side. Accept bounded, masked text frames and handle control frames between fragments."""
+    def __init__(self, sock):
+        self.sock, self.rest, self.limit = sock, b"", None
+
+    def send(self, message, opcode=1):
+        data = message if isinstance(message, (bytes, bytearray)) else json.dumps(message).encode()
+        size = len(data)
+        length = bytes([size]) if size < 126 else b"\x7e" + struct.pack(">H", size) if size < 65536 else \
+            b"\x7f" + struct.pack(">Q", size)
+        self.sock.sendall(bytes([0x80 | opcode]) + length + data)
+
+    def message(self, end):
+        body, started = bytearray(), False
+        while True:
+            first, second = self.take(2, end)
+            op, size = first & 15, second & 127
+            if first & 0x70 or not second & 128 or op not in (0, 1, 8, 9, 10) or op >= 8 and (
+                    not first & 128 or size >= 126):
+                raise Refused("invalid WebSocket frame")
+            if size >= 126:
+                size = int.from_bytes(self.take(2 if size == 126 else 8, end), "big")
+            if len(body) + size > self.MOST:
+                raise Refused("the CDP message is too large")
+            mask = self.take(4, end)
+            data = websocket_mask(self.take(size, end), mask)
+            if op == 8:
+                raise Refused("the CDP connection ended")
+            if op == 9:
+                self.send(data, 10)
+            if op in (9, 10) and not started:
+                # The MCP client can send a heartbeat while idle. Resume polling
+                # both sockets once it has its pong.
+                return None
+            if op < 8:
+                if (op == 0) != started:
+                    raise Refused("invalid WebSocket continuation")
+                body.extend(data)
+                started = True
+                if first & 128:
+                    return json.loads(body.decode("utf-8"))
+
+
+class BrowserUpstream(SigninCdp):
+    """Retain events during a request so a CDP client also receives unsolicited events."""
+    def call(self, method, params=None, session=None):
+        self.limit = time.monotonic() + self.timeout
+        try:
+            return super().call(method, params, session)
+        finally:
+            self.limit = None
+
+    def message(self, end):
+        # A partial event or a stream of tiny frames has the same deadline as a
+        # whole message, even when the channel has no command waiting.
+        limit = self.limit
+        self.limit = min(end, limit) if limit is not None else end
+        try:
+            return super().message(end)
+        finally:
+            self.limit = limit
+
+    def keep(self, event):
+        self.track_context(event)
+        self.kept += max(1024, self.size)
+        if self.kept > self.MOST:
+            raise Refused("too many pending browser events")
+        self.events.append(event)
+
+
+# chrome-devtools-mcp 1.12.0 (Puppeteer 25.16). Match complete function bodies, including
+# the nested selector functions used by wait_for. The digest selects a fixed operation.
+# No client function, sourceURL, context ID, or option is copied into a script.
+LOCATOR_WAIT = object()
+LOCATOR_OPERATIONS = {
+    "80cac546cf33f74d929f2386b2af1fbaabbea015e3419ed5005ee3039f83f707": "view_pixels",
+    "e097474efe343c5b29fbdc031004a9bcebbb3d6859530e1c8e0f331173e6d920": "page_pixels",
+    "591975f5c5b2945e69efd38b5bcda97c0bded74dcdf183be63bb173c171b758d": "pixel_offset",
+    "27157b457a102e2236c2cebeb97cd2e88a21e081d20d09cab2059fed14a550c9": "svg_root",
+    "5590db5480854c4c64796aec8a85e7f25c7cf64c414c4f6c079478b18c478be7": "full_dimensions",
+    "336135320b374fb0922608e066d63eb44ffcead4112e00df6a7ef1ffb0030bdf": "cast_size",
+    "efcd4445fe111d7df7babe55e1e675931453753c703862621954c902c52b4747": "visual_offset",
+    "90a2bf7d1b6ce3f531b8f517f99aaf509abc409d82f2e9f77803e11f6050319c": "parent_offset",
+    "3800baea2e46b752534fdaf62e476e19a7598c3464575a06026fea5d5b83bfb6": "box",
+    "120c0d41122b1709fbe6bdb06dc993ba774fed9995d10d08af9eaecd5770a325": "aria_query",
+    "8ba1afb5c654b716f61bf033b1ba5d4d276348b857d606419a9376fe71d97ce9": "bind",
+    "b99a114ade2ea84a7ef84eaf14c408a8e8cdb51906e7cf6156ac486d5b0281df": "clear_files",
+    "8f2ade2b0a5d8ff6bdbb94a5dbfa9efa5850b37e166e3f1e4f6845ef5fc044d3": "connected",
+    "a7787419e242420f35f7666f62b1014f62aed281718a49880721681dd438c0c2": "element",
+    "0fd275b76aa6bfc8f29c075f41aa57f8c603132dda989a9995ffd370c416ae93": "enabled_query",
+    "3e6c333a7e7ee754e5ffec413ad4d5b55d5bb41e9e0f259fa0024e6c63cd0d7c": "fill_direct",
+    "eee9c1e5675e877a5bf13dbc6a599924c5cd0037a3861b7cd07f0dbbc07c9925": "find_query",
+    "37b0ef838130d6cc8f00d0e4c9f6fa28052ef9f7ec00e8e521caeb03be47c2c6": "focus",
+    "e5a091ad297e0210ba2124a16069bd292550b3ec4c80bd71c758adad4107f8ac": "input_kind",
+    "ee634f0233822623af9501e7ee4eece3a5539b9afc997fb10a1a82ec9d483c7f": "intersects",
+    "1d201f97f84dbd3c1ed49f279fdc6643fb565de9c3e09a3147e6889bc5ecb756": "json_node",
+    "4d7aa51868f15e84c104b5fcbecfdf55e151143b9c7d9ccfbd9e3cc49857d554": "multiple",
+    "14365ea1f4eae263b6d0fb102f0eba806944a07e249e70c6b64f85941d51b3e8": "mutation",
+    "43916a2281a7b89f9a3079d8593669d744365ed5e8dbd1e7140ed083fdb7de7b": "observe",
+    "324532e06670106c2a433f6e5c611f9ac4bf9b0b79d2422325b98ebb5199eb63": "option_value",
+    "c2d57e932897b0e40bacdea0d29096a8904fdeb036b0551150a3a34ebdb99f37": "raf",
+    "73431afa75138751d30413759880ff71f896c542f19d40b0fffaddd58c37a380": "rects",
+    "5c4b2b2ecfe46276450fd1766df87a1daa611b3cf892786391ee85816c182787": "replace",
+    "eacb4b0ddd935ef55db58d0bb00627087c33673e8aaeca0f9759d28d366e6b6d": "result",
+    "97d5d9157f0b0cfd27c5ddec4577e56ed978e5242d87ea09c71baa7ba397b984": "select",
+    "57c603fee3f61564956ebebe629fdc5c2babefd1eab0528f4a8e450d420ad336": "settled",
+    "925ea08552067f6ec4627b64f0214f77f3c0316804873ffb10830ad971000260": "stable_rects",
+    "0475b1390511d74d4a2337c355fa743a9f349db5363e96b64d9049d98569119b": "start",
+    "3acfeb709dcd56491af51de518e8accafe1e3bf85f2801a110995120ad54306f": "stop",
+    "2c8743b54d70539a636d7f6511108be55a7f6b293ab105ffa1ced5bc57ce276d": "svg",
+    "c946e6e21d15dc6e7557e0e177a5438a9604ca581cb7c9c635b116f8d8b7f85d": "text_query",
+    "7839ddc772156d760ac73810ecef222bc44cb5a741512c9f27e3744d9ea93c9c": "toggle",
+    "dcaa1799f6a2ec54324ea6cc5c5e789084fdb8b570b90b65073baf96c628c68b": "toggle_state",
+    "3fd8621d8166626a6ecd2e83ec078451801f9edc0f22c5028b3bf2e058fdb0d1": "utility",
+    "d60d8f509ff0294d948233a57f146eb0da236a06614f17ca70e452b7059380f5": "viewport",
+    "4db52556c0ef86f32e87817d700d09a5039e38108c5a11919da257a987a60a49": "visible",
+}
+
+
+def locator_operation(source):
+    if not isinstance(source, str) or len(source) > 32768:
+        return None
+    source = re.sub(r"\n//# sourceURL=pptr:[^\r\n]*\Z", "", source.strip()).strip()
+    return LOCATOR_OPERATIONS.get(hashlib.sha256(source.encode()).hexdigest())
+
+
+# These fixed operations run only on a DOM node resolved in the broker's own isolated world.
+# Read native DOM properties there. Never return the current contents of an input to a caller.
+LOCATOR_NODE = {
+    "element": "return this.nodeType===3 ? this.parentElement : this",
+    "toggle": "return (this instanceof HTMLInputElement && ['checkbox','radio'].includes(this.type))"
+              " || ['checkbox','radio','switch'].includes(Element.prototype.getAttribute.call(this,'role'))",
+    "toggle_state": "const a=Element.prototype.getAttribute.call(this,'aria-checked');"
+                    "return this instanceof HTMLInputElement ? (this.indeterminate?'mixed':this.checked)"
+                    " : a==='mixed'?'mixed':a==='true'",
+    "connected": "if(!this.isConnected || this.nodeType!==1) return 'Node is detached from document'",
+    "svg": "return this instanceof SVGElement",
+    "multiple": "return this instanceof HTMLInputElement && this.type==='file' && this.multiple",
+    "box": "if(!(this instanceof Element) || !Element.prototype.getClientRects.call(this).length)return null;"
+           "const {x,y,width,height}=Element.prototype.getBoundingClientRect.call(this);return {x,y,width,height}",
+    "parent_offset": "if(!(this instanceof Element) || !Element.prototype.getClientRects.call(this).length)return null;"
+                     "const r=Element.prototype.getBoundingClientRect.call(this),s=getComputedStyle(this);"
+                     "return {left:r.left+parseInt(s.paddingLeft)+parseInt(s.borderLeftWidth),"
+                     "top:r.top+parseInt(s.paddingTop)+parseInt(s.borderTopWidth)}",
+    "svg_root": "return this instanceof SVGSVGElement?this:this.ownerSVGElement",
+    "enabled": "return !Element.prototype.matches.call(this,':disabled')",
+    "visible": "const r=Element.prototype.getBoundingClientRect.call(this);"
+               "return (r.width>0 && r.height>0 && !['hidden','collapse'].includes(getComputedStyle(this).visibility))===v",
+    "intersects": "const r=Element.prototype.getBoundingClientRect.call(this);"
+                  "if(v===1)return r.width>0 && r.height>0 && r.left>=0 && r.top>=0 && r.right<=innerWidth && r.bottom<=innerHeight;"
+                  "return r.width>0 && r.height>0 && r.right>0 && r.bottom>0 && r.left<innerWidth && r.top<innerHeight",
+    "rects": "return Array.from(Element.prototype.getClientRects.call(this),({x,y,width,height})=>({x,y,width,height}))",
+    "stable_rects": "const rect=()=>{const {x,y,width,height}=Element.prototype.getBoundingClientRect.call(this);"
+                    "return {x,y,width,height}};const before=rect();"
+                    "return new Promise(done=>setTimeout(()=>done([before,rect()]),32))",
+    "input_kind": """
+        if(this instanceof HTMLSelectElement)return 'select';
+        if(this instanceof HTMLTextAreaElement)return this.readOnly?'unknown':'typeable-input';
+        if(this instanceof HTMLInputElement){
+            if(['checkbox','radio'].includes(this.type))return 'checkable-input';
+            if(this.readOnly || this.type==='file')return 'unknown';
+            return ['text','url','tel','search','password','number','email'].includes(this.type)?'typeable-input':'other-input'
+        }
+        if(['checkbox','radio','switch'].includes(Element.prototype.getAttribute.call(this,'role')))return 'checkable-input';
+        return this instanceof HTMLElement && this.isContentEditable?'contenteditable':'unknown'""",
+    "option_value": "if(this instanceof HTMLOptionElement)return this.value",
+    "select": """
+        if(!(this instanceof HTMLSelectElement))throw Error();
+        const chosen=[];for(const opt of this.options){const yes=v.includes(opt.value) && (this.multiple||!chosen.length);
+            opt.selected=yes;if(yes)chosen.push(opt.value)}
+        EventTarget.prototype.dispatchEvent.call(this,new Event('input',{bubbles:true}));
+        EventTarget.prototype.dispatchEvent.call(this,new Event('change',{bubbles:true}));return chosen""",
+    "clear_files": """
+        if(!(this instanceof HTMLInputElement) || this.type!=='file')throw Error();
+        this.value=''; EventTarget.prototype.dispatchEvent.call(this,new Event('input',{bubbles:true}));
+        EventTarget.prototype.dispatchEvent.call(this,new Event('change',{bubbles:true}))""",
+}
+LOCATOR_PAGE = {
+    "pixel_offset": "return {x:scrollX,y:scrollY,devicePixelRatio}",
+    "page_pixels": "return {width:Math.max(document.documentElement.scrollWidth,document.body?.scrollWidth||0),"
+                   "height:Math.max(document.documentElement.scrollHeight,document.body?.scrollHeight||0),devicePixelRatio}",
+    "view_pixels": "return {x:scrollX,y:scrollY,width:innerWidth,height:innerHeight,devicePixelRatio}",
+    "visual_offset": "return [visualViewport.pageLeft,visualViewport.pageTop]",
+    "full_dimensions": "return {width:document.documentElement.scrollWidth,height:document.documentElement.scrollHeight}",
+    "cast_size": "return [Math.round(visualViewport.width*devicePixelRatio),Math.round(visualViewport.height*devicePixelRatio),devicePixelRatio]",
+}
+LOCATOR_SET_TEXT = """
+    if(this instanceof HTMLInputElement || this instanceof HTMLTextAreaElement){
+        if(this.readOnly || this.disabled || (this instanceof HTMLInputElement && this.type==='file')) throw Error();
+        this.value=v
+    } else if(this instanceof HTMLElement && this.isContentEditable) this.textContent=v;
+    else throw Error();
+    """
+
+
+# Playwright 1.61 locator operations. Validate each nested call and reconstruct
+# each result in the protocol's expected form. Browser JavaScript comes from
+# the broker, including when a client reuses a known Playwright wrapper.
+PW_OPERATIONS = {
+    "9481118999553140bb29c500b352ef77504700f3b3899451b647f68439f38f44": "screenshot_prepare",
+    "beef2b6d7896068e3ccffa208d0311d1a1ca2f43ae12aeec8d6e335957839e81": "query",
+    "93825e5dd91410f8121b77355dca5e03119541cf7df9fb8d3084ebd1585141a0": "wait_query",
+    "656bc65e65eb5f5d1b88eaf57fa2880a9068652ca0e62a68757b07a6dd0db799": "fill",
+    "c7f708046f13d8abee20ac59feed058dd41c987b73fc4c6f27aa40d6c48f85d2": "states",
+    "4029e8c7ff767ef93a9e82b83e55f007929e5c8ece48f220db6f88c94c384ca5": "viewport_wait",
+    "6853be72f0e1a5eb5512aebe8549f7efd3342fb57e51395edf5140f427241065": "preview",
+    "18199ce648296f6f8b1f795b33a75df910dc52a304db1b718a4551ff9d442ecd": "matched",
+    "fc7979cb4b448adcdbfe2b2c5e67625006952f62dd51601b5dbb1de8a2fae297": "wait_matched",
+    "bdd01e4db0ddc472370cd30a4db6baf4d4ae12dabad1059b4c57d88a4be29139": "element",
+    "21cd1553bc5e27302d5681ac59b191dd00541c07e77d076a98e312b43fbdf580": "viewport",
+    "79e936ac8f630aa519d628d5f18761cd4105a3e9ab3803dac166c5ebc1ff149d": "intercept",
+    "8028c72dcb507bf6b4c9bfef4eb9e2daf2a6af0759ee731970646e8a9126681f": "stop",
+    "3f85a97b5a0c3c734908f4e84a1d80d348a63deb166b4bc8dc81ffd782bab2a0": "await_viewport",
+    "6d7ae019d615dc2bee34c1d35a5b4be2e1ca76ab5d03bbafd1f21a90880147e1": "screenshot_fonts",
+    "ef0ac4fbea3b27be0737a24cdae9d426ce9ad6e006b2bb3bf094e1c3d212459a": "screenshot_restore",
+    "06d9f0fd38c600b4a89525db7cc290c7cfec0dc4a825a8630b61f88c85ac8315": "viewport_json",
+    "3fc2ec24a4359c88a30f650d4daf23c0554eda935fb19bf1fe81f687f65d8dcd": "pw_utility",
+    "219b161932480469c7ebe3baf2d66a8101276625916b6a60ad4e57f4858eb6cc": "pw_injected",
+    "77234fd3e290da3221d0e42a4eb155297de7064b613df42f0cf73f1895dc2224": "pw_injected",
+    "2c197c7b3202c5dd44b5913b772cfb7bb8fe0ffba79fdf71945ababd1b3a9b1d": "pw_injected",
+    "a4554e41304be444cef74b95d62db32fdb916f5750d3a372f175bed02585864b": "pw_injected",
+}
+PW_UTILITY_CALL = "(utilityScript, ...args) => utilityScript.evaluate(...args)"
+
+
+def pw_value(data, handles, depth=0):
+    """Decode bounded Playwright locator data. A handle must come from this CDP session."""
+    if depth > 12:
+        raise ValueError()
+    if type(data) in (str, bool, int, float):
+        if isinstance(data, str) and len(data) > 65536:
+            raise ValueError()
+        return data
+    if not isinstance(data, dict):
+        raise ValueError()
+    if data == {"v": "undefined"} or data == {"v": "null"}:
+        return None
+    if set(data) == {"h"} and type(data["h"]) is int and 0 <= data["h"] < len(handles):
+        return handles[data["h"]]
+    if set(data) == {"id", "a"} and isinstance(data["a"], list) and len(data["a"]) <= 64:
+        return [pw_value(v, handles, depth + 1) for v in data["a"]]
+    if set(data) == {"id", "o"} and isinstance(data["o"], list) and len(data["o"]) <= 32:
+        out = {}
+        for pair in data["o"]:
+            if not isinstance(pair, dict) or set(pair) != {"k", "v"} or not isinstance(pair["k"], str):
+                raise ValueError()
+            if pair["k"] in out or pair["k"] in ("__proto__", "prototype", "constructor"):
+                raise ValueError()
+            out[pair["k"]] = pw_value(pair["v"], handles, depth + 1)
+        return out
+    raise ValueError()
+
+
+def pw_result(value):
+    if isinstance(value, dict):
+        value = {"o": [{"k": k, "v": v} for k, v in value.items()], "id": 1}
+    if value is None:
+        return {"result": {"type": "undefined"}}
+    kind = {str: "string", bool: "boolean", int: "number", float: "number", dict: "object"}[type(value)]
+    return {"result": {"type": kind, "value": value}}
+
+
+def pw_digest(source):
+    if isinstance(source, str) and len(source) <= 2 << 20:
+        try:
+            return PW_OPERATIONS.get(hashlib.sha256(source.encode()).hexdigest())
+        except UnicodeEncodeError:
+            return None
+
+
+def pw_find(loc, session, frame, opts):
+    """Resolve the public accessibility role/name or text from a simple Playwright locator."""
+    info = opts["info"]
+    selector, = info["parsed"]["parts"]
+    source, kind = selector["body"], selector["name"]
+    if not isinstance(source, str) or len(source) > 4096 or selector["source"] != source:
+        raise ValueError()
+    if kind == "internal:text":
+        role = "StaticText"
+        selector_text = source
+    elif kind == "internal:role":
+        m = re.fullmatch(r'([A-Za-z]+)(?:\[name=(".*"[is])\])?', source)
+        if not m:
+            raise ValueError()
+        role, selector_text = m.groups()
+    else:
+        raise ValueError()
+    name = None
+    if selector_text is not None:
+        if selector_text[-1:] not in ("i", "s"):
+            raise ValueError()
+        name = json.loads(selector_text[:-1])
+        if not isinstance(name, str):
+            raise ValueError()
+    params = {"frameId": frame} if frame else {}
+    nodes = loc.up.call("Accessibility.getFullAXTree", params, session).get("nodes", [])
+    matches = []
+    for ax in nodes:
+        backend = ax.get("backendDOMNodeId")
+        if not backend or ax.get("ignored") or ax.get("role", {}).get("value") != role:
+            continue
+        label = ax.get("name", {}).get("value", "")
+        if name is None or (label == name if selector_text[-1] == "s" else name.casefold() in label.casefold()):
+            matches.append(backend)
+    if len(matches) > 1 and info.get("strict"):
+        raise ValueError("ambiguous selector")
+    if not matches:
+        return None
+    return frame, matches[0], role == "StaticText"
+
+
+def pw_locator(loc, method, params, session):
+    if method == "Runtime.evaluate" and set(params) == {"expression", "contextId"} and type(params.get("contextId")) is int:
+        kind = pw_digest(params["expression"])
+        if kind in ("pw_utility", "pw_injected"):
+            context = session, params["contextId"]
+            world = loc.up.world_ids.get(context, {})
+            if not (world.get("auxData", {}).get("isDefault") is True or re.fullmatch(
+                    r"__playwright_utility_world_page@[0-9a-f]{32}", world.get("name", ""))):
+                return None
+            frame = loc.frames.get(context)
+            return loc.virtual(session, kind, frame) if frame else None
+        return None
+    if method != "Runtime.callFunctionOn" or params.get("functionDeclaration") != PW_UTILITY_CALL:
+        return None
+    if set(params) != {"functionDeclaration", "objectId", "arguments", "returnByValue", "awaitPromise", "userGesture"}:
+        return None
+    try:
+        key, args = params["objectId"], params["arguments"]
+        kind, frame = loc.handles[session, key]
+        if kind != "pw_utility" or args[0] != {"objectId": key} or not 5 <= len(args) <= 16:
+            return None
+        if any(not isinstance(arg, dict) or set(arg) != {"value"} for arg in args[1:5]):
+            return None
+        is_func, by_value, source, count = [arg["value"] for arg in args[1:5]]
+        op = pw_digest(source)
+        if is_func is not (op not in ("screenshot_prepare", "screenshot_restore", "screenshot_fonts")):
+            return None
+        if by_value is not (op not in ("query", "wait_query", "element", "intercept", "viewport_wait", "await_viewport")):
+            return None
+        if not op or type(count) is not int or not 0 <= count <= len(args) - 5:
+            return None
+        if by_value is not params["returnByValue"] or type(by_value) is not bool:
+            return None
+        handles = []
+        for arg in args[5 + count:]:
+            if not isinstance(arg, dict) or set(arg) != {"objectId"} or not isinstance(arg["objectId"], str):
+                return None
+            held = arg["objectId"]
+            handle_kind, payload = loc.handles[session, held]
+            handles.append((handle_kind, held, payload))
+        if any(not isinstance(arg, dict) or set(arg) != {"value"} for arg in args[5:5 + count]):
+            return None
+        vals = [pw_value(arg["value"], handles) for arg in args[5:5 + count]]
+        return pw_operation(loc, session, frame, op, vals)
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError):
+        return None
+
+
+def pw_operation(loc, session, frame, op, vals):
+    def kind(arg, required):
+        return isinstance(arg, tuple) and len(arg) == 3 and arg[0] == required
+
+    if op in ("query", "wait_query") and len(vals) == 2 and kind(vals[0], "pw_injected"):
+        if not isinstance(vals[1], dict) or vals[1].get("root") is not None:
+            return None
+        node = pw_find(loc, session, frame, vals[1])
+        return loc.virtual(session, "pw_match", node)
+    first = vals[0] if vals else None
+    if op in ("matched", "wait_matched", "element") and vals[1:] in ([], [None]) and kind(first, "pw_match"):
+        match = first[2]
+        if op == "matched":
+            return pw_result({"log": "", "success": bool(match)})
+        if op == "element" and match:
+            source_frame, backend, is_text = match
+            res = loc.resolve(session, {"backendNodeId": backend}, source_frame)
+            if res and is_text:
+                original = res["result"]["objectId"]
+                try:
+                    return loc.fixed(session, source_frame, "return this.nodeType===3 ? this.parentElement : this",
+                                     node=original, result_node=True)
+                finally:
+                    loc.dispatch("Runtime.releaseObject", {"objectId": original}, session)
+            return res
+        if op == "element":
+            return loc.undefined()
+        return pw_result({"log": "", "attached": bool(match), "visible": bool(match)})
+    if op == "preview" and len(vals) == 2 and kind(first, "pw_injected") and kind(vals[1], "node"):
+        return pw_result("JSHandle@element")
+    if op == "viewport" and vals in ([], [None]):
+        viewport = loc.up.call("Page.getLayoutMetrics", session=session)["cssLayoutViewport"]
+        return pw_result({"width": viewport["clientWidth"], "height": viewport["clientHeight"]})
+    if op in ("fill", "states", "intercept") and len(vals) == 1 and isinstance(first, list) and len(first) == 3:
+        if not kind(first[0], "pw_injected") or not kind(first[1], "node"):
+            return None
+        node = first[1][1]
+        if op == "states":
+            opts = first[2]
+            if not isinstance(opts, dict) or opts.get("elementStates") not in (
+                    ["visible", "stable"], ["visible", "enabled", "stable"]):
+                return None
+            result = loc.fixed(session, frame, """
+                if(!this.isConnected)return 'error:notconnected';
+                const rect=()=>Element.prototype.getBoundingClientRect.call(this), a=rect();
+                if(!a.width || !a.height || getComputedStyle(this).visibility==='hidden')return 'visible';
+                if(v && Element.prototype.matches.call(this,':disabled'))return 'enabled';
+                return new Promise(done=>{
+                    const timer=setTimeout(()=>done('stable'),250);
+                    requestAnimationFrame(()=>{
+                        clearTimeout(timer);
+                        const b=rect();
+                        done(['x','y','width','height'].every(k=>a[k]===b[k])?'':'stable')
+                    })
+                })""", ["enabled" in opts["elementStates"]], node)
+            if result is None:
+                return None
+            missing = result["result"]["value"]
+            if missing.startswith("error:"):
+                return pw_result(missing)
+            return pw_result({"missingState": missing} if missing else None)
+        opts = first[2]
+        if not isinstance(opts, dict):
+            return None
+        if op == "fill" and isinstance(opts.get("value"), str):
+            return loc.fixed(session, frame, LOCATOR_SET_TEXT + """
+                EventTarget.prototype.dispatchEvent.call(this,new Event('input',{bubbles:true}));
+                EventTarget.prototype.dispatchEvent.call(this,new Event('change',{bubbles:true}));
+                return 'done'""", [opts["value"]], node)
+        if op == "intercept":
+            point = opts.get("hitPoint", {})
+            if not all(type(point.get(v)) in (int, float) for v in ("x", "y")):
+                return None
+            result = loc.fixed(session, frame, """
+                const hit=document.elementFromPoint(v.x,v.y);
+                return hit && (this===hit || this.contains(hit)) ? 'done' : 'obstructed'""",
+                [{"x": point["x"], "y": point["y"]}], node)
+            if result and result["result"].get("value") == "done":
+                return loc.virtual(session, "pw_hit")
+            return pw_result("obstructed")
+    if op == "stop" and vals[1:] in ([], [None]) and kind(first, "pw_hit"):
+        return pw_result("done")
+    if op == "viewport_wait" and len(vals) == 2 and kind(first, "pw_injected"):
+        if not isinstance(vals[1], dict) or pw_digest(vals[1].get("expression")) != "viewport_json":
+            return None
+        viewport = loc.up.call("Page.getLayoutMetrics", session=session)["cssLayoutViewport"]
+        return loc.virtual(session, "pw_view", json.dumps({"width": viewport["clientWidth"], "height": viewport["clientHeight"]}))
+    if op == "await_viewport" and vals[1:] in ([], [None]) and kind(first, "pw_view"):
+        return pw_result(first[2])
+    if op in ("screenshot_prepare", "screenshot_restore", "screenshot_fonts") and vals in ([], [None]):
+        return loc.undefined()
+    return None
+
+
+class LocatorCalls:
+    def __init__(self, up):
+        self.up = up
+        self.world_name = "fleet-locator-" + secrets.token_hex(16)
+        self.frames, self.handles = {}, {}
+
+    def event(self, event):
+        method, p, session = event.get("method"), event.get("params", {}), event.get("sessionId")
+        if method == "Runtime.executionContextCreated":
+            ctx = p.get("context", {})
+            frame = (ctx.get("auxData") or {}).get("frameId")
+            if frame and len(self.frames) < 4096:
+                self.frames[session, ctx.get("id")] = frame
+        elif method == "Runtime.executionContextDestroyed":
+            self.frames.pop((session, p.get("executionContextId")), None)
+        elif method in ("Runtime.executionContextsCleared", "Target.detachedFromTarget"):
+            if method == "Target.detachedFromTarget":
+                session = p.get("sessionId")
+            for table in (self.frames, self.handles):
+                for key in list(table):
+                    if key[0] == session:
+                        del table[key]
+
+    def world(self, session, frame):
+        if not frame:
+            frame = self.up.call("Page.getFrameTree", session=session)["frameTree"]["frame"]["id"]
+        return self.up.call("Page.createIsolatedWorld", {"frameId": frame, "worldName": self.world_name},
+                            session)["executionContextId"]
+
+    def handle(self, session, key, kind, value=None):
+        if (session, key) not in self.handles and len(self.handles) >= 4096:
+            raise ValueError("too many live locator handles")
+        self.handles[session, key] = kind, value
+
+    def virtual(self, session, kind, value=None):
+        key = "locator-" + secrets.token_hex(16)
+        self.handle(session, key, kind, value)
+        return {"result": {"type": "object", "objectId": key}}
+
+    @staticmethod
+    def undefined():
+        return {"result": {"type": "undefined"}}
+
+    def node_result(self, session, remote):
+        if remote.get("subtype") != "node" or not isinstance(remote.get("objectId"), str):
+            return None
+        self.handle(session, remote["objectId"], "node")
+        return {"result": {k: remote[k] for k in ("type", "subtype", "objectId")}}
+
+    def resolve(self, session, address, frame):
+        params = dict(address, executionContextId=self.world(session, frame))
+        return self.node_result(session, self.up.call("DOM.resolveNode", params, session).get("object", {}))
+
+    def fixed(self, session, frame, body, args=(), node=None, result_node=False):
+        target = {"objectId": node} if node else {"executionContextId": self.world(session, frame)}
+        params = dict(target, functionDeclaration="function(v){" + body + "}",
+                      arguments=[{"value": arg} for arg in args], returnByValue=not result_node,
+                      awaitPromise=True)
+        res = self.up.call("Runtime.callFunctionOn", params, session)
+        if res.get("exceptionDetails"):
+            # A JavaScript exception can contain DOM state, even in an error description.
+            return None
+        remote = res.get("result", {})
+        if result_node:
+            return self.node_result(session, remote)
+        return {"result": {k: remote[k] for k in ("type", "value", "subtype") if k in remote}}
+
+    def dispatch(self, method, params, session):
+        if not session:
+            return None
+        if method == "Page.addScriptToEvaluateOnNewDocument":
+            worlds = ("__puppeteer_utility_world__25.16.0", "__playwright_utility_world__")
+            if (set(params) == {"source", "worldName"} and isinstance(params["worldName"], str) and
+                    (params["worldName"] in worlds or re.fullmatch(r"__playwright_utility_world_page@[0-9a-f]{32}", params["worldName"])) and
+                    isinstance(params["source"], str) and
+                    params["source"].strip() in ("", "//# sourceURL=pptr:internal")):
+                # Chrome creates this harmless world on each navigation. Puppeteer waits for its
+                # executionContextCreated event before it can address the new document's nodes.
+                return self.up.call(method, {"source": "//# sourceURL=pptr:internal", "worldName": params["worldName"]}, session)
+            return None
+        if method == "Runtime.addBinding":
+            return {} if params.get("name") in ("puppeteer___ariaQuerySelector", "puppeteer___ariaQuerySelectorAll") else None
+        if method == "Runtime.releaseObject":
+            key = params.get("objectId")
+            if not isinstance(key, str):
+                return None
+            held = self.handles.pop((session, key), None)
+            if held and held[0] == "node":
+                return self.up.call(method, {"objectId": key}, session)
+            return {} if held else None
+        context = params.get("executionContextId", params.get("contextId"))
+        if context is not None and type(context) is not int:
+            return None
+        frame = self.frames.get((session, context))
+        if method == "DOM.resolveNode":
+            addr = {k: params[k] for k in ("nodeId", "backendNodeId") if type(params.get(k)) is int and params[k] > 0}
+            if len(addr) != 1:
+                return None
+            result = self.resolve(session, addr, frame)
+            return {"object": result["result"]} if result else None
+        if method == "Runtime.evaluate" and not params.keys() - {
+                "expression", "contextId", "returnByValue", "awaitPromise", "userGesture"}:
+            return self.virtual(session, "utility") if locator_operation(params.get("expression")) == "utility" else None
+        if method != "Runtime.callFunctionOn" or params.keys() - {
+                "functionDeclaration", "executionContextId", "arguments", "returnByValue", "awaitPromise", "userGesture"}:
+            return None
+        op = locator_operation(params.get("functionDeclaration"))
+        args = params.get("arguments", [])
+        if (not op or not isinstance(args, list) or len(args) > 12 or
+                not all(isinstance(a, dict) and (not a or set(a) in ({"objectId"}, {"value"})) for a in args)):
+            return None
+
+        def handle(i, kind):
+            key = args[i].get("objectId") if i < len(args) else None
+            if isinstance(key, str) and self.handles.get((session, key), (None,))[0] == kind:
+                return key
+            return None
+
+        def value(i):
+            return args[i].get("value") if i < len(args) else None
+
+        if op == "bind" and len(args) == 3 and [value(i) for i in (0, 2)] == ["internal", "puppeteer_"] and value(1) in (
+                "__ariaQuerySelector", "__ariaQuerySelectorAll"):
+            return self.undefined()
+        if op == "viewport" and not args:
+            size = self.up.call("Page.getLayoutMetrics", session=session)["cssLayoutViewport"]
+            return {"result": {"type": "object", "value": {"documentWidth": size["clientWidth"],
+                                                           "documentHeight": size["clientHeight"]}}}
+        if op in LOCATOR_PAGE and (not args or op == "visual_offset" and len(args) == 1 and handle(0, "node")):
+            return self.fixed(session, frame, LOCATOR_PAGE[op])
+        if op == "observe" and len(args) == 1 and type(value(0)) is int and 0 <= value(0) <= 1000:
+            return self.virtual(session, "observer", value(0))
+        if op == "settled" and len(args) == 1 and handle(0, "observer"):
+            delay = self.handles[session, handle(0, "observer")][1]
+            return self.fixed(session, frame, """
+                return new Promise(done=>{
+                    let timer;const end=()=>{o.disconnect();clearTimeout(timer);clearTimeout(limit);done()};
+                    const tick=()=>{clearTimeout(timer);timer=setTimeout(end,v)};
+                    const o=new MutationObserver(tick),limit=setTimeout(end,1000);
+                    o.observe(document,{subtree:true,attributes:true,childList:true});tick()
+                })""", [delay])
+        if op in ("raf", "mutation") and handle(0, "utility"):
+            i = 1 if op == "raf" else 2
+            if op == "mutation" and args[1:2] != [{}]:
+                return None
+            query = locator_operation(value(i))
+            if op == "raf" and query == "enabled_query" and len(args) == i + 2 and handle(i + 1, "node"):
+                return self.virtual(session, "poller", ("enabled", handle(i + 1, "node"), frame))
+            query_kind = locator_operation(value(i + 2))
+            if (query == "find_query" and len(args) == i + 6 and handle(i + 1, "utility")
+                    and query_kind in ("aria_query", "text_query") and isinstance(value(i + 3), str)
+                    and len(value(i + 3)) <= 4096 and args[i + 4] == {} and args[i + 5] == {}):
+                return self.virtual(session, "poller", (query_kind, value(i + 3), frame))
+            return None
+        if op in ("start", "stop", "result") and len(args) == 1 and handle(0, "poller"):
+            key = handle(0, "poller")
+            if op == "stop":
+                self.handles[session, key] = ("stopped", None)
+                return self.undefined()
+            if op == "start":
+                return self.undefined()
+            return self.poll(session, *self.handles[session, key][1])
+        if op == "visible" and (len(args) != 3 or not handle(1, "utility") or type(value(2)) is not bool):
+            return None
+        values = [arg.get("value") for arg in args[1:]]
+        return self.node(session, frame, handle(0, "node"), op, values)
+
+    def node(self, session, frame, node, op, args):
+        count = {"visible": 2, "intersects": 1, "option_value": 1, "select": 1,
+                 "input_kind": 1, "replace": 1, "fill_direct": 1}.get(op, 0)
+        if not node or len(args) != count:
+            return None
+        value = args[-1] if args else None
+        if op == "input_kind" and type(value) not in (str, bool):
+            return None
+        if op == "json_node":
+            # Puppeteer's wait returns the JSON representation of a node, an empty object.
+            return {"result": {"type": "object", "value": {}}}
+        if op == "focus":
+            self.up.call("DOM.focus", {"objectId": node}, session)
+            return self.undefined()
+        if op == "option_value" and value != "value":
+            return None
+        if op == "intersects" and (type(value) not in (int, float) or not 0 <= value <= 1):
+            return None
+        if op == "select" and not (isinstance(value, list) and len(value) <= 256
+                                    and all(isinstance(x, str) and len(x) <= 4096 for x in value)):
+            return None
+        if op in ("replace", "fill_direct"):
+            if not isinstance(value, str) or len(value) > (1 << 20):
+                return None
+            if op == "replace":
+                # Never compute a suffix or compare with the current input: that could disclose a password.
+                res = self.fixed(session, frame, LOCATOR_SET_TEXT, [""], node)
+                return {"result": {"type": "string", "value": value}} if res else None
+            return self.fixed(session, frame, LOCATOR_SET_TEXT + """
+                EventTarget.prototype.dispatchEvent.call(this,new Event('input',{bubbles:true}));
+                EventTarget.prototype.dispatchEvent.call(this,new Event('change',{bubbles:true}))""", [value], node)
+        if op in LOCATOR_NODE and op != "enabled":
+            values = [value] if op in ("intersects", "select", "visible") else []
+            return self.fixed(session, frame, LOCATOR_NODE[op], values, node, result_node=op in ("element", "svg_root"))
+        return None
+
+    def poll(self, session, kind, value, frame):
+        if kind == "enabled":
+            if self.handles.get((session, value)) != ("node", None):
+                return None
+            res = self.fixed(session, frame, LOCATOR_NODE["enabled"], node=value)
+            return res if res and res["result"].get("value") else LOCATOR_WAIT
+        if kind == "aria_query":
+            params = {"frameId": frame} if frame else {}
+            nodes = self.up.call("Accessibility.getFullAXTree", params, session).get("nodes", [])
+            for node in nodes:
+                backend = node.get("backendDOMNodeId")
+                if backend and not node.get("ignored") and node.get("name", {}).get("value") == value:
+                    return self.resolve(session, {"backendNodeId": backend}, frame) or LOCATOR_WAIT
+            return LOCATOR_WAIT
+        # Inspect text nodes, including hidden text. Do not inspect scripts, styles, form values or attributes.
+        res = self.fixed(session, frame, """
+            const roots=[document];let n=0;
+            while(roots.length){const tree=document.createTreeWalker(roots.pop(),NodeFilter.SHOW_ELEMENT|NodeFilter.SHOW_TEXT);
+                for(let e; (e=tree.nextNode()) && ++n<=20000;){
+                    if(e.nodeType===1){if(e.shadowRoot)roots.push(e.shadowRoot);continue}
+                    const p=e.parentElement;if(p && !Element.prototype.closest.call(p,'script,style,noscript,input,textarea') &&
+                        e.nodeValue.includes(v))return p
+                }if(n>=20000)break}return null""", [value], result_node=True)
+        return res or LOCATOR_WAIT
+
+
+BROWSER_TYPES = ("tab", "page", "iframe")
+
+
+BROWSER_PAGE_CALLS = frozenset("""
+    Runtime.enable Runtime.disable Runtime.runIfWaitingForDebugger Runtime.evaluate Runtime.callFunctionOn
+    Runtime.releaseObject Runtime.releaseObjectGroup Runtime.getProperties Runtime.addBinding Runtime.removeBinding
+    Page.enable Page.disable Page.getFrameTree Page.getNavigationHistory Page.getLayoutMetrics Page.reload
+    Page.bringToFront Page.createIsolatedWorld Page.addScriptToEvaluateOnNewDocument Page.removeScriptToEvaluateOnNewDocument
+    Page.setFontFamilies Page.setLifecycleEventsEnabled Page.handleJavaScriptDialog Page.captureScreenshot Page.navigateToHistoryEntry
+    Page.startScreencast Page.stopScreencast Page.screencastFrameAck Page.getResourceTree
+    DOM.enable DOM.disable DOM.getDocument DOM.describeNode DOM.resolveNode DOM.requestNode DOM.getBoxModel
+    DOM.getContentQuads DOM.scrollIntoViewIfNeeded DOM.getNodeForLocation DOM.focus DOM.getOuterHTML
+    DOM.getAttributes DOM.querySelector DOM.querySelectorAll DOM.requestChildNodes DOM.getFrameOwner
+    DOM.pushNodesByBackendIdsToFrontend DOM.setFileInputFiles
+    Accessibility.enable Accessibility.disable Accessibility.getFullAXTree Accessibility.getPartialAXTree
+    Accessibility.getRootAXNode Accessibility.getChildAXNodes Accessibility.queryAXTree
+    Input.dispatchMouseEvent Input.dispatchKeyEvent Input.dispatchTouchEvent Input.insertText Input.imeSetComposition
+    Network.enable Network.disable Network.setUserAgentOverride Network.setCacheDisabled Network.setBypassServiceWorker
+    Emulation.setDeviceMetricsOverride Emulation.clearDeviceMetricsOverride Emulation.setTouchEmulationEnabled
+    Emulation.setEmulatedMedia Emulation.setFocusEmulationEnabled Emulation.setCPUThrottlingRate
+    Emulation.setGeolocationOverride Emulation.clearGeolocationOverride Emulation.setUserAgentOverride
+    Emulation.setTimezoneOverride Emulation.setLocaleOverride Emulation.setDefaultBackgroundColorOverride
+    Emulation.setEmitTouchEventsForMouse Emulation.setIdleOverride Emulation.clearIdleOverride
+    Network.emulateNetworkConditions Network.emulateNetworkConditionsByRule Network.overrideNetworkState
+    Performance.enable Performance.getMetrics Log.enable Log.disable Audits.enable Audits.disable
+    CSS.enable CSS.disable CSS.getComputedStyleForNode CSS.getMatchedStylesForNode Inspector.enable Page.setInterceptFileChooserDialog
+    Fleet.visibility
+""".split())
+
+
+def browser_web_url(url):
+    if url == "about:blank":
+        return True
+    if not isinstance(url, str) or not url.startswith(("https://", "http://")) or any(ord(c) < 33 or c == chr(92) for c in url):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        return bool(parsed.hostname) and parsed.username is None and parsed.password is None and parsed.port != 0
+    except ValueError:
+        return False
+
+
+def browser_public_url(url, signed, every=False):
+    """A page's address as an agent may read it: its origin alone on a signed origin, or on each origin while a
+    sign-in fills (`every`): the address of a redirect can hold a token (`#access_token=`, `?code=`)."""
+    if not browser_web_url(url):
+        return "about:blank"
+    if url == "about:blank":
+        return url
+    return signin_origin(url) + "/" if every or origin_signed(signin_origin(url), signed) else url
+
+
+def browser_dom(data, signed, every=False):
+    """Filter nested documents as well as the top frame, including DOM/AX update events."""
+    if isinstance(data, list):
+        return [browser_dom(item, signed, every) for item in data]
+    if not isinstance(data, dict):
+        return data
+    node = {k: browser_dom(v, signed, every) for k, v in data.items()}
+    hidden = False
+    for key in ("url", "documentURL", "baseURL", "unreachableUrl", "userTypedURL"):
+        if isinstance(node.get(key), str):
+            public = browser_public_url(node[key], signed, every)
+            hidden = hidden or public != node[key]
+            node[key] = public
+    origin = node.get("securityOrigin")
+    if "urlFragment" in node and (every or hidden or isinstance(origin, str) and browser_web_url(origin) and
+                                  origin_signed(signin_origin(origin), signed)):
+        # Page.Frame keeps the address's `#...` apart from its url
+        del node["urlFragment"]
+    if node.get("name") == "url" and isinstance(node.get("value"), dict):
+        value = node["value"].get("value")
+        if isinstance(value, str):
+            node["value"]["value"] = browser_public_url(value, signed, every)
+    attrs = node.get("attributes")
+    if isinstance(attrs, list):
+        pairs = list(zip(attrs[::2], attrs[1::2]))
+        if any(k.lower() == "type" and v.lower() == "password" for k, v in pairs):
+            node["attributes"] = [part for k, v in pairs if k.lower() != "value" for part in (k, v)]
+            node.pop("shadowRoots", None)
+            node.pop("children", None)
+    return node
+
+
+class BrowserChannel:
+    """One filtered connection to the persistent profile of one dedicated browser UID."""
+    def __init__(self, upstream, conf, user, uid):
+        self.up, self.conf, self.user, self.uid = upstream, conf, user, uid
+        self.sessions, self.targets, self.responses = {}, {}, {}
+        self.root_session = None
+        self.browser_session = None
+        self.client_objects = set()
+        self.staging = os.path.join(BROWSER_RUN, user.removeprefix("fleet-"), "staging")
+        self.locators = LocatorCalls(upstream)
+
+    def navigable(self, url):
+        if not browser_web_url(url):
+            return False
+        parts = urllib.parse.urlsplit(url)
+        if parts.port is None or parts.port != getattr(self.up, "port", None):
+            return True
+        host = parts.hostname.lower().rstrip(".")
+        if host == "localhost" or host.endswith(".localhost"):
+            return False
+        try:
+            ip = ipaddress.ip_address(host)
+        except ValueError:
+            try:  # Numeric IPv4 spellings accepted by Chromium, including 127.1.
+                ip = ipaddress.ip_address(socket.inet_aton(host))
+            except OSError:
+                return True
+        address = getattr(ip, "ipv4_mapped", None) or ip
+        return not (address.is_loopback or address.is_unspecified)
+
+    def protected(self, target):
+        return self.uid in SIGNING or not self.navigable(target.get("url")) or origin_signed(
+            signin_origin(target["url"]), browser_mark(self.conf, self.user))
+
+    def frame_signed(self, session, origins):
+        tree = self.up.call("Page.getFrameTree", session=session).get("frameTree")
+        if not isinstance(tree, dict):
+            return True
+        return origins_signed(browser_frame_origins(tree), origins)
+
+    def client_runtime(self, method, params, session, signed, target):
+        # A check of the target URL alone can race a navigation. Bind code to the
+        # exact renderer world, or to an object previously issued by that world.
+        object_id = params.get("objectId")
+        args = params.get("arguments", [])
+        if not isinstance(args, list) or not all(isinstance(a, dict) for a in args):
+            return None
+        handles = [a["objectId"] for a in args if "objectId" in a]
+        if object_id is not None:
+            handles.append(object_id)
+        if any(not isinstance(key, str) or (session, key) not in self.client_objects for key in handles):
+            return None
+        if method in ("Runtime.evaluate", "Runtime.callFunctionOn"):
+            tree = self.up.call("Page.getFrameTree", session=session)["frameTree"]
+            origins = browser_frame_origins(tree)
+            if origins_signed(origins, signed):
+                return None
+            if browser_web_url(target.get("url")) and target["url"] != "about:blank":
+                origins.add(signin_origin(target["url"]))
+        if not object_id and method in ("Runtime.evaluate", "Runtime.callFunctionOn"):
+            self.up.call("Runtime.enable", session=session)
+            top = tree["frame"]["id"]
+            selectors = params.keys() & {"contextId", "executionContextId", "uniqueContextId"}
+            if len(selectors) > 1:
+                return None
+            requested = params.get("contextId", params.get("executionContextId"))
+            unique = params.get("uniqueContextId")
+            matches = []
+            for (owner, number), world in self.up.world_ids.items():
+                if owner != session or str(world.get("name", "")).startswith("fleet-") or \
+                        origin_signed(world.get("origin"), signed):
+                    continue
+                aux = world.get("auxData") or {}
+                if (requested == number or unique is not None and unique == world["uniqueId"]
+                        or not selectors and aux.get("isDefault") and aux.get("frameId") == top):
+                    matches.append(world["uniqueId"])
+            if len(matches) != 1:
+                return None
+            params = {k: v for k, v in params.items() if k not in selectors}
+            params["uniqueContextId"] = matches[0]
+        elif not object_id:
+            return None
+        if method in ("Runtime.evaluate", "Runtime.callFunctionOn"):
+            browser_scripts(self.conf, self.user, add=origins)
+        result = self.up.call(method, params, session)
+        if method == "Runtime.releaseObject":
+            self.client_objects.discard((session, object_id))
+        else:
+            if method == "Runtime.getProperties":
+                remotes = [desc.get(key) for group in ("result", "internalProperties", "privateProperties")
+                           for desc in result.get(group, []) for key in ("value", "get", "set", "symbol")]
+            else:
+                remotes = [result.get("result")]
+            # A by-value result may contain any user-supplied key. Only the
+            # protocol's RemoteObject fields can introduce a new object reference.
+            for remote in remotes:
+                if isinstance(remote, dict) and isinstance(remote.get("objectId"), str):
+                    if len(self.client_objects) >= 8192:
+                        raise Refused("too many live browser objects")
+                    self.client_objects.add((session, remote["objectId"]))
+        return result
+
+    def refresh(self):
+        infos = self.up.call("Target.getTargets", {"filter": [{"type": kind} for kind in BROWSER_TYPES] +
+                                                           [{"exclude": True}]}).get("targetInfos", [])
+        self.targets = {t["targetId"]: t for t in infos if t.get("type") in BROWSER_TYPES}
+        return list(self.targets.values())
+
+    def visible(self, target):
+        info = {k: target[k] for k in ("targetId", "type", "title", "url", "attached", "openerId", "subtype",
+                                        "browserContextId") if k in target}
+        if self.protected(target):
+            # URLs on a protected tab can contain tokens from a redirected login.
+            info.update(url=signin_origin(info["url"]) + "/" if str(info.get("url")).startswith(("https://", "http://"))
+                        else "about:blank", title="")
+        return info
+
+    @staticmethod
+    def visible_browser(target):
+        return {"targetId": target["targetId"], "type": "browser", "title": "", "url": "", "attached": True}
+
+    def command(self, msg):
+        mid = msg.get("id")
+        session = msg.get("sessionId", self.root_session)
+        if type(mid) is not int or session is not None and not isinstance(session, str):
+            raise Refused("invalid CDP request")
+        reply = {"id": mid}
+        if "sessionId" in msg:
+            reply["sessionId"] = session
+        method, p = msg.get("method"), msg.get("params", {})
+        result = self.dispatch(method, p, session) if isinstance(method, str) and isinstance(p, dict) else None
+        if result is LOCATOR_WAIT:
+            return LOCATOR_WAIT
+        if result is None:
+            return dict(reply, error=BROWSER_METHOD_BLOCKED)
+        return dict(reply, result=result)
+
+    def dispatch(self, method, p, session):
+        if self.uid in SIGNING:
+            return None
+        parent_session = None
+        if session and session == self.browser_session:
+            # Playwright creates a browser session to attach a raw CDP client to a page.
+            # Keep its attachment events on that parent and filter each child in this channel.
+            if method not in ("Target.attachToTarget", "Target.detachFromTarget"):
+                return None
+            parent_session, session = session, None
+        if session is not None and session not in self.sessions:
+            return None
+        up = self.up
+        if method == "Target.attachToBrowserTarget" and not session and not p:
+            if not self.browser_session:
+                self.browser_session = up.call(method)["sessionId"]
+            return {"sessionId": self.browser_session}
+        if method == "Target.detachFromTarget" and self.browser_session and p.get("sessionId") == self.browser_session:
+            result = up.call(method, {"sessionId": self.browser_session})
+            self.browser_session = None
+            return result
+        if method == "Browser.getVersion":
+            return up.call(method)
+        if method == "Target.getBrowserContexts":
+            return {"browserContextIds": []}    # its single ordinary context appears to the client as the default
+        if method == "Target.getTargets":
+            return {"targetInfos": [self.visible(t) for t in self.refresh() if t.get("type") == "page"]}
+        if method == "Target.getTargetInfo" and not session and not p.get("targetId"):
+            return {"targetInfo": {"targetId": up.browser, "type": "browser", "title": "", "url": "", "attached": True}}
+        if method == "Target.setDiscoverTargets" and not session:
+            return up.call(method, {"discover": p.get("discover") is True, "filter": [{}]})
+        if method == "Target.setAutoAttach" and p.get("flatten") is True:
+            # Puppeteer uses the tab -> page hierarchy. Playwright attaches pages directly.
+            tabs = p.get("filter") or []
+            kind = "tab" if not session and any(isinstance(x, dict) and x.get("type") == "page" and x.get("exclude")
+                                                for x in tabs) else "page"
+            return up.call(method, {"autoAttach": p.get("autoAttach") is True, "waitForDebuggerOnStart": False,
+                                    "flatten": True, "filter": [{"type": kind}, {"type": "iframe"},
+                                                               {"exclude": True}]}, session)
+        if method == "Target.createTarget" and self.navigable(p.get("url")) and not session:
+            return up.call(method, {"url": p["url"],
+                                    "background": p.get("background") is True})
+        if method == "Browser.setDownloadBehavior":
+            if p.get("behavior") == "deny":
+                return up.call(method, {"behavior": "deny"})
+            if p.get("behavior") == "default" and p.get("downloadPath", self.staging) == self.staging:
+                return up.call(method, {"behavior": "allow", "downloadPath": self.staging})
+            if p.get("behavior") in ("allow", "allowAndName") and p.get("downloadPath") == self.staging:
+                return up.call(method, {"behavior": p["behavior"], "downloadPath": self.staging})
+            return None
+        if method == "Target.detachFromTarget":
+            child = p.get("sessionId")
+            if isinstance(child, str) and child in self.sessions:
+                result = up.call(method, {"sessionId": child}, parent_session)
+                self.sessions.pop(child, None)
+                return result
+            return None
+        if method not in BROWSER_PAGE_CALLS and method not in (
+                "Target.getTargetInfo", "Target.attachToTarget", "Target.activateTarget", "Target.closeTarget",
+                "Page.navigate", "Network.getResponseBody", "Browser.getWindowForTarget"):
+            return None
+        self.refresh()
+        target = self.targets.get(self.sessions.get(session) if session else p.get("targetId"))
+        if not target:
+            return None
+        if method == "Browser.getWindowForTarget":
+            return up.call(method, {"targetId": target["targetId"]})
+        if method == "Target.getTargetInfo":
+            return {"targetInfo": self.visible(target)}
+        if method in ("Target.attachToTarget", "Target.activateTarget", "Target.closeTarget") and not session:
+            if method == "Target.attachToTarget":
+                result = up.call(method, {"targetId": target["targetId"], "flatten": True}, parent_session)
+                self.sessions[result["sessionId"]] = target["targetId"]
+                return result
+            return up.call(method, {"targetId": target["targetId"]})
+        if not session:
+            return None
+        signed = browser_mark(self.conf, self.user)
+        if method == "Page.navigate":
+            return up.call(method, {"url": p["url"]}, session) if self.navigable(p.get("url")) else None
+        if not self.navigable(target.get("url")):
+            return None
+        if method == "Page.navigateToHistoryEntry":
+            entries = up.call("Page.getNavigationHistory", {}, session).get("entries", [])
+            if any(e.get("id") == p.get("entryId") and self.navigable(e.get("url")) for e in entries):
+                return up.call(method, {"entryId": p["entryId"]}, session)
+            return None
+        if method == "Page.reload":
+            return up.call(method, {"ignoreCache": p.get("ignoreCache") is True}, session)
+        if method == "Network.getResponseBody":
+            rid = p.get("requestId")
+            url = self.responses.get((session, rid)) if isinstance(rid, str) else None
+            if (url and not self.protected(target) and not origin_signed(signin_origin(url), signed)
+                    and not re.search(r"(?:auth|login|sign.?in|password|session|token|credential)", urllib.parse.unquote(url), re.I)):
+                return up.call(method, {"requestId": rid}, session)
+            return None
+        if method == "Fleet.visibility":
+            result = signin_run(up, session, "Object.getOwnPropertyDescriptor(Document.prototype,'visibilityState').get.call(document)")
+            return {"visible": result == "visible"}
+        if method == "Page.createIsolatedWorld":
+            if str(p.get("worldName", "")).startswith("fleet-"):
+                return None
+            return up.call(method, {k: p[k] for k in ("frameId", "worldName") if k in p}, session)
+        if method == "DOM.setFileInputFiles":
+            return self.upload(p, session)
+        if method in ("DOM.querySelector", "DOM.querySelectorAll"):
+            selector = p.get("selector")
+            # An attribute selector, or an escape that can spell one, tells a password field's value attribute one
+            # character at a time by the node that it matches: input[type=password][value^="a"].
+            if (not isinstance(selector, str) or "[" in selector or "\\" in selector) and (
+                    self.protected(target) or signed and self.frame_signed(session, signed)):
+                return None
+        if method in ("DOM.getAttributes", "DOM.getOuterHTML"):
+            if method == "DOM.getAttributes":
+                node = up.call("DOM.describeNode", {"nodeId": p.get("nodeId")}, session).get("node", {})
+                return {"attributes": browser_dom(node, signed).get("attributes", [])}
+            from html.parser import HTMLParser
+            class PasswordField(HTMLParser):
+                found = False
+                def handle_starttag(self, tag, attrs):
+                    fields = dict(attrs)
+                    if tag == "input" and (fields.get("type") or "").lower() == "password" and "value" in fields:
+                        self.found = True
+            result = up.call(method, p, session)
+            parser = PasswordField()
+            parser.feed(result.get("outerHTML", ""))
+            parser.close()
+            return None if parser.found else result
+        if method in ("Runtime.evaluate", "Runtime.callFunctionOn", "Page.addScriptToEvaluateOnNewDocument",
+                      "Runtime.addBinding", "Runtime.getProperties", "Runtime.releaseObject", "DOM.resolveNode"):
+            result = self.locators.dispatch(method, p, session)
+            if result is not None:
+                return result
+            # A preload survives a navigation onto a signed origin. Only the pinned
+            # client's empty world bootstrap may be registered for future documents.
+            if method in ("Page.addScriptToEvaluateOnNewDocument", "Runtime.addBinding"):
+                return None
+            if self.protected(target) or signed and self.frame_signed(session, signed):
+                return pw_locator(self.locators, method, p, session)
+            return self.client_runtime(method, p, session, signed, target)
+        if method in BROWSER_PAGE_CALLS:
+            result = up.call(method, p, session)
+            if method.startswith("Accessibility."):
+                return self.accessibility(result, session, signed)
+            if method.startswith(("DOM.", "Page.get")):
+                return browser_dom(result, signed)
+            return result
+        return None
+
+    def accessibility(self, result, session, signed):
+        for node in result.get("nodes", []) + ([result["node"]] if result.get("node") else []):
+            if "value" not in node:
+                continue
+            backend = node.get("backendDOMNodeId")
+            if not backend:
+                node.pop("value", None)
+            else:
+                desc = self.up.call("DOM.describeNode", {"backendNodeId": backend}, session).get("node", {})
+                attrs = desc.get("attributes", [])
+                if any(k.lower() == "type" and v.lower() == "password" for k, v in zip(attrs[::2], attrs[1::2])):
+                    node.pop("value", None)
+        return browser_dom(result, signed)
+
+    def upload(self, params, session):
+        files = params.get("files")
+        selector = {key: params[key] for key in ("nodeId", "backendNodeId", "objectId") if key in params}
+        if not selector or not isinstance(files, list) or len(files) > 100:
+            return None
+        if not files:
+            return self.up.call("DOM.setFileInputFiles", dict(selector, files=[]), session)
+        if not all(isinstance(path, str) and path.startswith("/") and os.path.normpath(path) == path
+                   and os.path.basename(path) not in ("", ".", "..") and "\x00" not in path for path in files):
+            return None
+        request = json.dumps(files).encode() + b"\n"
+        if len(request) > 65536:
+            return None
+        directory = os.path.dirname(self.staging)
+        uploads = os.path.join(directory, "uploads")
+        # Chrome can open a selected file long after this command returns. Keep its basename and a private
+        # snapshot until the unit stops. Only the broker can replace a snapshot. The broker never opens a
+        # caller-supplied path. The source process has only this agent's home and file permissions.
+        folders, copies = [], []
+        try:
+            with contextlib.ExitStack() as stack:
+                root = os.open(uploads, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                stack.callback(os.close, root)
+                info = os.fstat(root)
+                if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o2750:
+                    return None
+                fcntl.flock(root, fcntl.LOCK_EX)
+                previous = os.listdir(root)
+                if len(previous) + len(files) > 1024:
+                    return None
+                # Bound the runtime filesystem use per browser, including repeated calls from different clients.
+                available = 512 << 20
+                for folder in previous:
+                    for entry in os.scandir(os.path.join(uploads, folder)):
+                        available -= entry.stat(follow_symlinks=False).st_size
+                reader = stack.enter_context(socket.socket(socket.AF_UNIX))
+                reader.settimeout(5)
+                reader.connect(os.path.join(directory, "upload.sock"))
+                reader.sendall(request)
+                end = time.monotonic() + 30
+                def read(size):
+                    left = end - time.monotonic()
+                    if left <= 0:
+                        raise ValueError("upload timed out")
+                    reader.settimeout(min(5, left))
+                    data = reader.recv(size)
+                    if not data:
+                        raise ValueError("incomplete upload")
+                    return data
+                for path in files:
+                    header = bytearray()
+                    while len(header) < 8:
+                        header.extend(read(8 - len(header)))
+                    size = int.from_bytes(header, "big")
+                    if size > available:
+                        raise ValueError("browser upload storage is full")
+                    available -= size
+                    folder = tempfile.mkdtemp(prefix="file-", dir=uploads)
+                    folders.append(folder)
+                    copy = os.path.join(folder, os.path.basename(path))
+                    with open(copy, "xb") as output:
+                        while size:
+                            data = read(min(size, 256 << 10))
+                            output.write(data)
+                            size -= len(data)
+                        os.fchmod(output.fileno(), 0o640)
+                    os.chmod(folder, 0o750)
+                    copies.append(copy)
+        except (OSError, ValueError):
+            for folder in folders:
+                shutil.rmtree(folder, ignore_errors=True)
+            return None
+        return self.up.call("DOM.setFileInputFiles", dict(selector, files=copies), session)
+
+    def event(self, event):
+        self.locators.event(event)
+        # Some events arrived between requests, without passing through up.keep().
+        if hasattr(self.up, "track_context"):
+            self.up.track_context(event)
+        if event.get("method") in ("Runtime.executionContextsCleared", "Target.detachedFromTarget"):
+            ended = (event.get("params", {}).get("sessionId") if event["method"] == "Target.detachedFromTarget"
+                     else event.get("sessionId"))
+            self.client_objects = {key for key in self.client_objects if key[0] != ended}
+        method = event.get("method")
+        p, session = event.get("params", {}), event.get("sessionId")
+        if method in ("Target.targetInfoChanged", "Target.targetCreated", "Target.attachedToTarget"):
+            target = p.get("targetInfo") or {}
+            if target.get("type") == "browser" and method == "Target.targetCreated":
+                return {"method": method, "params": {"targetInfo": self.visible_browser(target)}}
+            if target.get("type") not in BROWSER_TYPES:
+                return None
+            self.targets[target["targetId"]] = target
+            p = dict(p, targetInfo=self.visible(target))
+            if method == "Target.attachedToTarget":
+                self.sessions[p["sessionId"]] = target["targetId"]
+        elif method == "Target.detachedFromTarget":
+            if self.sessions.pop(p.get("sessionId"), None) is None:
+                return None
+        elif method == "Target.targetDestroyed":
+            self.targets.pop(p.get("targetId"), None)
+        else:
+            t = self.targets.get(self.sessions.get(session), {})
+            if not t:
+                return None
+            if method == "Page.screencastFrame":
+                last = self.conf.get("_last_fill", {}).get(self.uid)
+                if self.uid in SIGNING or last is not None and p.get("metadata", {}).get("timestamp", 0) <= last:
+                    # Chrome stops after a small number of unacknowledged frames. Acknowledge
+                    # the withheld image here so the same stream resumes after the fill.
+                    self.up.call("Page.screencastFrameAck", {"sessionId": p["sessionId"]}, session)
+                    return None
+            if self.uid in SIGNING and method not in (
+                    "Runtime.executionContextCreated", "Runtime.executionContextDestroyed", "Runtime.executionContextsCleared",
+                    "Page.frameAttached", "Page.frameDetached", "Page.frameNavigated", "Page.lifecycleEvent",
+                    "Page.loadEventFired", "Page.domContentEventFired", "DOM.documentUpdated"):
+                return None
+            signed = browser_mark(self.conf, self.user)
+            if method == "Runtime.executionContextCreated" and str(p.get("context", {}).get("name", "")).startswith("fleet-"):
+                return None
+            if method in ("Network.requestWillBeSent", "Network.responseReceived"):
+                # Redirect and request metadata can contain authentication headers or POST bodies.
+                obj = "request" if method == "Network.requestWillBeSent" else "response"
+                fields = ("url", "method", "status", "statusText", "mimeType")
+                info = {k: p[obj][k] for k in fields if k in p.get(obj, {})}
+                key = session, p.get("requestId")
+                self.responses.pop(key, None)
+                if (obj == "response" and browser_web_url(info.get("url")) and not self.protected(t)
+                        and not (signed and self.frame_signed(session, signed))):
+                    if len(self.responses) >= 1024:
+                        self.responses.pop(next(iter(self.responses)))
+                    self.responses[key] = info["url"]
+                address = info.get("url")
+                if isinstance(address, str) and origin_signed(signin_origin(address), signed):
+                    info["url"] = signin_origin(address) + "/"
+                info["headers"] = {}
+                p = {k: p[k] for k in ("requestId", "loaderId", "frameId", "timestamp", "wallTime", "type")
+                     if k in p}
+                p[obj] = info
+            elif method in ("DOM.attributeModified", "DOM.characterDataModified"):
+                if method == "DOM.characterDataModified" or str(p.get("name", "")).lower() == "value":
+                    return None
+            elif method in ("Accessibility.nodesUpdated", "Accessibility.loadComplete"):
+                p = self.accessibility({"nodes": p.get("nodes", [p.get("root", {})])}, session, signed)
+                if method.endswith("loadComplete"):
+                    p = {"root": p["nodes"][0]}
+            elif method in ("Runtime.consoleAPICalled", "Runtime.exceptionThrown", "Runtime.bindingCalled",
+                            "Page.javascriptDialogOpening", "Page.windowOpen"):
+                if self.protected(t) or signed and self.frame_signed(session, signed):
+                    return None
+            elif not isinstance(method, str) or not method.startswith(("Page.", "Runtime.", "DOM.", "Inspector.",
+                                                                        "Accessibility.")) and method not in (
+                    "Network.loadingFinished", "Network.loadingFailed"):
+                return None
+            if method.startswith(("DOM.", "Page.")):
+                # while a sign-in fills, its redirects reach origins that the mark does not hold yet
+                p = browser_dom(p, signed, every=self.uid in SIGNING)
+        if self.root_session and session != self.root_session:
+            return None
+        return dict({"method": method, "params": p}, **({"sessionId": session} if session and not self.root_session else {}))
+
+
+def browser_ports(user):
+    port = signin_port(user)
+    data = egress_root_file(SIGNIN_PORTS, 65536)
+    if not data:
+        raise Refused("the browser port configuration is missing")
+    rows = [line.split() for line in data.splitlines()]
+    screens = [int(row[2]) for row in rows if len(row) == 3 and row[:2] == [user.encode(), str(port).encode()]
+               and re.fullmatch(rb"59[1-9][0-9]", row[2])]
+    if len(screens) != 1:
+        raise Refused("the browser has no screen port")
+    return port, screens[0]
+
+
+def takeover_lease(conf, user):
+    """The lease of the agent's last take-over (BrowserProxies.takeover), with each earlier end that no read took yet
+    (takeover_unread). It lies in the broker's private state folder, beside the record of signed origins
+    (browser_records), and never in BROWSER_RUN, which each boot empties: Chrome's profile keeps the owner's cookies
+    and web storage across a restart of the server, so the end of a take-over stays to be read then too."""
+    folder = state_folder(conf) if conf.get("store") else os.path.join(os.path.dirname(conf["socket"]), "signed")
+    return os.path.join(folder, "takeover-" + user.removeprefix("fleet-"))
+
+
+def takeover_boot():
+    """The id of this boot of the server, which a lease keeps: after a restart, a process id and its start time (in
+    clock ticks since the boot) can name another process, and time.monotonic() starts again. A system with no such file
+    (macOS) gives None; each other fault of the read raises, so that a take-over counts as running (takeover_active)
+    and none begins (takeover)."""
+    try:
+        with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as f:
+            return f.read(64).strip()
+    except FileNotFoundError:
+        return None
+
+
+def takeover_moved(conf, user):
+    """Move the lease that a broker of before 2 December 2026 kept in BROWSER_RUN (each boot empties it, so the lease is
+    of this boot) to takeover_lease, with each end that a lease in the state folder keeps already (takeover_unread): an
+    update of the broker keeps the take-over that runs, and the end of one that no read took yet."""
+    old = os.path.join(BROWSER_RUN, user.removeprefix("fleet-"), ".takeover")
+    if not os.path.lexists(old):
+        return
+    try:
+        with open(old, encoding="ascii") as f:
+            lease = json.load(f)
+        unread = takeover_unread(conf, user) + list(lease.get("unread", ()))
+    except (ValueError, AttributeError, TypeError):
+        raise Refused("the take-over reservation is invalid") from None
+    keep_file(takeover_lease(conf, user), dict(lease, boot=takeover_boot(), unread=unread), "take-over reservation")
+    os.unlink(old)
+
+
+def takeover_process(pid):
+    # Field 22, process start time. The executable changes from the fixed browser
+    # runner to x11vnc with execv; the PID and start time stay the same.
+    try:
+        with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace") as f:
+            return f.read(4096).rsplit(")", 1)[1].split()[19]
+    except (FileNotFoundError, IndexError):
+        return None
+
+
+def takeover_active(conf, user, screen):
+    # x11vnc -once can close its listener when it accepts the viewer. A lease of an earlier boot holds no viewer.
+    try:
+        with open(takeover_lease(conf, user), encoding="ascii") as f:
+            lease = json.load(f)
+            return (lease.get("boot") == takeover_boot() and takeover_process(lease["pid"]) == lease["start"] and
+                    (lease.get("ready") or time.monotonic() < lease["until"]))
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError, TypeError, KeyError):
+        return True
+
+
+def takeover_clean_page(cdp):
+    """Check all open pages and keep the selected document in its current tab: (the selected tab, each page and
+    `iframe` target as it shows then)."""
+    def listed():
+        infos = [t for t in cdp.call("Target.getTargets")["targetInfos"] if t.get("type") in ("page", "iframe")]
+        for target in infos:
+            url = target.get("url", "")
+            if not browser_web_url(url):
+                raise Refused("screen")
+            if provider_site(urllib.parse.urlsplit(url).hostname):
+                raise Refused("provider")
+        return infos
+
+    tabs = [t for t in listed() if t["type"] == "page"]
+    if not 1 <= len(tabs) <= 64:
+        raise Refused("screen")
+    selected = tabs[0] if len(tabs) == 1 else None
+    if not selected:
+        focused, visible = [], []
+        for t in tabs:
+            session = cdp.call("Target.attachToTarget", {"targetId": t["targetId"], "flatten": True})["sessionId"]
+            try:
+                status = signin_run(cdp, session, "(()=>{const D=Document.prototype;"
+                                    "const v=Object.getOwnPropertyDescriptor(D,'visibilityState').get.call(document);"
+                                    "return v==='visible' && D.hasFocus.call(document)?'focus':v})()")
+            finally:
+                cdp.call("Target.detachFromTarget", {"sessionId": session})
+            if status == "focus":
+                focused.append(t)
+            if status in ("focus", "visible"):
+                visible.append(t)
+        candidates = focused or visible
+        if len(candidates) != 1:
+            raise Refused("screen")
+        selected = candidates[0]
+    target = selected["targetId"]
+    cdp.call("Target.activateTarget", {"targetId": target})
+    current = listed()
+    if not any(t["targetId"] == target and t["type"] == "page" for t in current):
+        raise Refused("screen")
+    return target, current
+
+
+TAKEOVER_READ = 3.0    # seconds for one frame tree of a take-over, and for Chrome to close a page that gave none
+
+
+def takeover_read(cdp, session):
+    """A target's Page.getFrameTree within TAKEOVER_READ seconds. Its renderer answers it on its main thread, which a
+    page's endless loop holds, and a crashed renderer ("Aw, Snap") never answers; the browser process answers
+    Target.getTargets, Target.closeTarget and Storage.getCookies."""
+    timeout = getattr(cdp, "timeout", None)
+    if timeout is not None:
+        cdp.timeout = min(timeout, TAKEOVER_READ)
+    try:
+        return cdp.call("Page.getFrameTree", session=session)["frameTree"]
+    finally:
+        if timeout is not None:
+            cdp.timeout = timeout
+
+
+def takeover_frames(cdp, targets):
+    """({each of `targets` that still shows: its Page.getFrameTree}, [each of them that still shows and gave none]),
+    each read in a session of the broker's own that ends before any agent client can see it."""
+    trees, mute, ours = {}, [], set()
+    try:
+        for tid in targets:
+            session = None
+            try:
+                session = cdp.call("Target.attachToTarget", {"targetId": tid, "flatten": True})["sessionId"]
+                ours.add(session)
+                trees[tid] = takeover_read(cdp, session)
+            except Refused:
+                # A tab or a frame that went away meanwhile took its document with it.
+                if any(t.get("targetId") == tid for t in cdp.call("Target.getTargets")["targetInfos"]):
+                    mute.append(tid)
+            finally:
+                if session is not None:
+                    with contextlib.suppress(Refused):
+                        cdp.call("Target.detachFromTarget", {"sessionId": session})
+    finally:
+        # The agent's own connection keeps each event for its client (BrowserUpstream): not those of these sessions.
+        events = getattr(cdp, "events", None)
+        if isinstance(events, list):
+            events[:] = [e for e in events if not isinstance(e, dict) or e.get("sessionId") not in ours and
+                         (e.get("params") if isinstance(e.get("params"), dict) else {}).get("sessionId") not in ours]
+    return trees, mute
+
+
+def takeover_close(cdp, targets):
+    """Close each of `targets` by the browser process (Target.closeTarget), so that no frame of a renderer that gave no
+    frame tree stays for the agent's scripts. The address of each that still shows after TAKEOVER_READ seconds."""
+    for tid in targets:
+        with contextlib.suppress(Refused):
+            cdp.call("Target.closeTarget", {"targetId": tid})
+    end = time.monotonic() + TAKEOVER_READ
+    while True:
+        left = [t.get("url", "") for t in cdp.call("Target.getTargets")["targetInfos"] if t.get("targetId") in targets]
+        if not left or time.monotonic() >= end:
+            return left
+        time.sleep(0.1)
+
+
+def takeover_site(url):
+    """A domain mark (origin_signed) that holds each host of the site of the web address `url`, as Chrome's site
+    isolation puts a site's frames in one renderer: its last two name labels (under a suffix of two labels, such as
+    co.uk, that whole suffix), or an IP address or a name of one label alone. None for another address."""
+    host = urllib.parse.urlsplit(url).hostname if browser_web_url(url) and url != "about:blank" else None
+    return takeover_host_site(host) if host else None
+
+
+def takeover_host_site(host):
+    """The domain mark of the site of the host name `host` (takeover_site)."""
+    try:
+        ipaddress.ip_address(host)
+        return "." + host
+    except ValueError:
+        return "." + ".".join(host.split(".")[-2:])
+
+
+def takeover_cookie_sites(before, after):
+    """The site (takeover_host_site) of each cookie of `after` that came or changed since `before` (the cookie_digest
+    of each cookie then), HttpOnly ones too: page scripts cannot read such a cookie, but they run signed in where it
+    goes, and a site holds the pages that a sign-in on it leads to."""
+    sites = set()
+    for c in after:
+        bare = str(c.get("domain") or "").lower().removeprefix(".").strip("[]")
+        if bare and cookie_digest(c) not in before:
+            sites.add(takeover_host_site(bare))
+    return sites
+
+
+def takeover_targets(infos, tabs, before=None):
+    """The origin of each page and `iframe` target of `infos` that shows a web address ({target: origin}), and the
+    targets where the owner types in a take-over: those of `tabs`, of each tab whose origin is not the one that
+    `before` holds for it, and the frames of other sites in those tabs (browser_frame_hosts) or in no known tab."""
+    hosts = browser_frame_hosts(infos)
+    shown = {t["targetId"]: signin_origin(t["url"]) for t in infos if t.get("type") in ("page", "iframe")
+             and browser_web_url(t.get("url")) and t["url"] != "about:blank"}
+    tabs = set(tabs) | {None} | {tid for tid, origin in shown.items() if before is not None and tid not in hosts
+                                 and before.get(tid) != origin}
+    return shown, [t["targetId"] for t in infos if t.get("type") in ("page", "iframe")
+                   and hosts.get(t["targetId"], t["targetId"]) in tabs]
+
+
+def takeover_marks(cdp, infos, tabs, before=None):
+    """The origins of the targets of `infos` (takeover_targets), the origins where the owner types in a take-over
+    (each origin in the frames of the targets that takeover_targets names), and the targets of those that gave no
+    frame tree (takeover_frames). A frame of the same site but of another origin (a card field of secure.shop.example
+    in www.shop.example) runs in its page's target, or in its `iframe` target's: only that target's frame tree shows
+    it."""
+    shown, marked = takeover_targets(infos, tabs, before)
+    trees, mute = takeover_frames(cdp, marked)
+    return shown, sorted({shown[tid] for tid in marked if tid in shown}.union(
+        *(browser_frame_origins(tree) for tree in trees.values()))), mute
+
+
+def takeover_prepare(conf, user, cdp):
+    """The browser as the owner gets it: (the selected tab, the origin of each web tab and frame, a hash of each
+    cookie)."""
+    # A listener that the agent's code left in a page goes on running after its channel closed, and would read the
+    # owner's keys: replace each page that shows an origin of the agent's scripts (browser_scripts), in its own
+    # frames or in a frame of another site that it holds. A page that no agent script reached keeps what is typed in
+    # it.
+    scripted = browser_scripts(conf, user)
+    if scripted:
+        browser_scripts(conf, user, clear=browser_prepare_login(cdp, scripted))
+    target, infos = takeover_clean_page(cdp)
+    # A tab or a frame that gives no frame tree (a crashed tab, which the owner takes over to reload) is protected by
+    # its address; the end of the take-over reads it again, or closes it.
+    origins, marks, _ = takeover_marks(cdp, infos, {target})
+    if marks:
+        browser_records(conf, user, "takeover", {"origins": marks, "cookies": []})
+    # Each cookie as it is now, by a hash and never its value: the return protects the domains of the cookies that
+    # the owner's own sign-in gives page scripts (signin_scopes).
+    return target, origins, sorted({cookie_digest(c) for c in signin_cookies(cdp)})
+
+
+def takeover_unread(conf, user):
+    """The end of each earlier take-over that no read took yet (its viewer ended before an agent's connection, a close
+    or a clear read it), oldest first, each with its own start: what a new take-over's lease keeps (takeover_return)."""
+    try:
+        with open(takeover_lease(conf, user), encoding="ascii") as f:
+            lease = json.load(f)
+    except FileNotFoundError:
+        return []
+    ends = list(lease.get("unread", ()))
+    if lease.get("ready"):
+        ends.append({key: lease[key] for key in ("target", "origins", "cookies", "browser") if key in lease})
+    return ends
+
+
+def takeover_return(conf, user, cdp, tabs=()):
+    """The end of the last take-over on the agent's Chrome `cdp`, before any agent client can run a script in what the
+    owner left there (BrowserProxies.returned), and of each earlier one that its lease keeps unread (takeover_unread),
+    also where that take-over failed: each against its own start (takeover_end). `tabs`: the address of each tab that
+    the broker keeps to reopen (BrowserProxies.tab_urls). The lease goes only after a whole read, so that the agent's
+    next connection reads again what is left."""
+    path = takeover_lease(conf, user)
+    try:
+        with open(path, encoding="ascii") as f:
+            lease = json.load(f)
+    except FileNotFoundError:
+        return
+    stays = False
+    for end in list(lease.get("unread", ())) + ([lease] if lease.get("ready") else []):
+        stays = takeover_end(conf, user, cdp, end, tabs) or stays
+    if stays:
+        raise Refused("a page that gives no frame tree stays open")
+    os.unlink(path)
+
+
+def takeover_end(conf, user, cdp, lease, tabs):
+    """The end of one take-over (`lease`: its selected tab, the origin of each tab and frame at its start, a hash of
+    each cookie then, and the id of its Chrome) on `cdp`. A viewer can finish on a different site, or in a frame of
+    another origin (a login's or a payment's) in the selected tab: each is protected. What it found is kept also where
+    it then fails. True where a page that gives no frame tree stays open."""
+    infos, before = cdp.call("Target.getTargets")["targetInfos"], set(lease.get("cookies", ()))
+    seen, scopes, stays = set(), set(), False
+    try:
+        if lease.get("browser") != cdp.browser:
+            # Chrome started again before this end was read (it crashed, or its unit stopped): the take-over's pages
+            # are gone, or Chrome's own restore brings them back. Each page and frame that this Chrome shows and each
+            # tab that the broker reopens protects its origin and its site; each page and frame where the take-over
+            # began protects its site (a sign-in there can keep its token in localStorage, with no cookie of that
+            # site); each cookie that came or changed since the take-over began protects its whole site, HttpOnly too.
+            urls = [t.get("url") for t in infos if t.get("type") in ("page", "iframe")] + list(tabs)
+            seen = {signin_origin(u) for u in urls if browser_web_url(u) and u != "about:blank"}
+            scopes = {takeover_site(u) for u in urls} | {takeover_site(o) for o in lease.get("origins", {}).values()}
+            scopes |= takeover_cookie_sites(before, signin_cookies(cdp))
+        else:
+            shown, marked = takeover_targets(infos, {lease.get("target")}, lease.get("origins", {}))
+            seen = {shown[tid] for tid in marked if tid in shown}
+            trees, mute = takeover_frames(cdp, marked)
+            seen = seen.union(*(browser_frame_origins(tree) for tree in trees.values()))
+            # One that gave no frame tree can hold a frame of its own site but of another origin, which no mark
+            # names, and that site's cookies stay in the profile: its whole site is protected, before it closes.
+            # Where Chrome keeps one that shows no web address, no site holds it, and the lease stays.
+            scopes = {takeover_site(t.get("url")) for t in infos if t.get("targetId") in mute}
+            kept = takeover_close(cdp, mute) if mute else []
+            stays = any(takeover_site(url) is None for url in kept)
+            scopes |= {takeover_site(url) for url in kept}
+            scopes |= set(signin_scopes(before, signin_cookies(cdp)))
+    finally:
+        scopes.discard(None)
+        if seen or scopes:
+            browser_records(conf, user, "takeover", {"origins": sorted(seen), "cookies": [], "scopes": sorted(scopes)})
+    return stays
+
+
+class BrowserProxies:
+    """One listener per private agent group. Root creates the parent directory and assigns
+    its group. SO_PEERCRED checks the individual agent even if a group changes later."""
+    def __init__(self):
+        self.listeners, self.contexts, self.connections = {}, {}, {}
+        self.returning = set()          # each agent whose connection runs the end of a take-over now (context)
+        self.lock = threading.Condition()
+        self.active_commands = {}
+        self.room = threading.BoundedSemaphore(32)
+        self.control_room = threading.BoundedSemaphore(8)
+
+    @contextlib.contextmanager
+    def agent_command(self, uid):
+        with self.lock:
+            self.active_commands[uid] = self.active_commands.get(uid, 0) + 1
+        try:
+            yield
+        finally:
+            with self.lock:
+                self.active_commands[uid] -= 1
+                if not self.active_commands[uid]:
+                    del self.active_commands[uid]
+                    self.lock.notify_all()
+
+    def before_fill(self, uid):
+        # SIGNING already blocks new dispatches. Let earlier Chrome commands finish
+        # before any credential can enter the page or an in-flight screenshot.
+        with self.lock:
+            if not self.lock.wait_for(lambda: uid not in self.active_commands, 15):
+                raise Refused("the browser is still processing a command")
+
+    def start(self, conf, user, uid):
+        path = os.path.join(BROWSER_RUN, user.removeprefix("fleet-"), "cdp.sock")
+        parent = os.lstat(os.path.dirname(path))
+        account = pwd.getpwuid(uid)
+        if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.getuid() or parent.st_gid != account.pw_gid or \
+                stat.S_IMODE(parent.st_mode) != 0o2750:
+            raise Refused("the browser socket directory is missing or has unsafe permissions")
+        _, owner = browser_pair(uid)
+        browser_records(conf, user)    # restore the runtime marker before either socket accepts connections
+        takeover_moved(conf, user)     # and the lease of a take-over that a broker of before began
+        for name, peer, mode in (("cdp.sock", uid, 0o660), ("vnc.sock", owner, 0o666)):
+            self.bind(conf, user, uid, os.path.join(os.path.dirname(path), name), peer, mode, account.pw_gid)
+
+    def bind(self, conf, user, uid, path, peer, mode, gid):
+        with self.lock:
+            if path in self.listeners:
+                old, inode = self.listeners[path]
+                try:
+                    if os.lstat(path).st_ino == inode:
+                        return
+                except FileNotFoundError:
+                    pass
+                old.close()
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(path)
+            sock = socket.socket(socket.AF_UNIX)
+            try:
+                sock.bind(path)
+                node = os.lstat(path)
+                if node.st_gid != gid:
+                    raise Refused("the browser socket has the wrong private group")
+                os.chmod(path, mode)
+                sock.listen(16)
+                sock.settimeout(5)
+                thread = threading.Thread(target=self.listen, args=(conf, user, uid, sock, path, node.st_ino, peer),
+                                          daemon=True)
+                thread.start()
+            except BaseException:
+                sock.close()
+                raise
+            self.listeners[path] = sock, node.st_ino
+
+    def listen(self, conf, user, uid, sock, path, inode, peer):
+        try:
+            while os.lstat(path).st_ino == inode:
+                try:
+                    client, _ = sock.accept()
+                except socket.timeout:
+                    continue
+                room = self.room if peer == uid else self.control_room
+                if peer_uid(client) != peer or caller_user(uid) != user or not room.acquire(False):
+                    client.close()
+                    continue
+                try:
+                    threading.Thread(target=self.connection, args=(conf, user, uid, client, peer), daemon=True).start()
+                except RuntimeError:
+                    client.close()
+                    room.release()
+        except OSError:
+            pass
+        finally:
+            sock.close()
+
+    def takeover(self, conf, user, uid, sock):
+        sock.settimeout(5)
+        req = json.loads(read_line(sock, 512))
+        if not isinstance(req, dict) or req.get("op") != "browser_takeover":
+            return
+        try:
+            pair, owner = browser_pair(uid)
+            if pair != user or peer_uid(sock) != owner:
+                return
+            port, screen = browser_ports(user)
+            pid = struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
+            start = takeover_process(pid)
+            if not start:
+                raise Refused("screen")
+            lease = {"pid": pid, "start": start, "until": time.monotonic() + 30, "boot": takeover_boot()}
+            # The end of the last take-over, which an agent's connection, a close or a clear may run now (returned),
+            # ends first: with no lock of the broker's held while it waits, and the reservation refuses while one runs.
+            with self.lock:
+                self.lock.wait_for(lambda: user not in self.returning, 5)
+            # The broker serializes this reservation with sign-in's decision to start.
+            with conf.get("_lock") or contextlib.nullcontext():
+                with self.lock:
+                    if uid in SIGNING or user in self.returning or takeover_active(conf, user, screen):
+                        raise Refused("screen")
+                    # An earlier take-over's end that no read took yet stays in this lease, also where this take-over
+                    # then fails, and is read with its end, against its own start (takeover_return).
+                    unread = takeover_unread(conf, user)
+                    if unread:
+                        lease["unread"] = unread
+                    keep_file(takeover_lease(conf, user), lease, "take-over reservation")
+                    for client, upstream in self.connections.get(user, {}).items():
+                        for conn in (client, upstream):
+                            if conn is not None:
+                                with contextlib.suppress(OSError):
+                                    conn.shutdown(socket.SHUT_RDWR)
+                    drained = self.lock.wait_for(lambda: not self.connections.get(user), 5)
+            if not drained:
+                raise Refused("screen")
+            with SigninCdp(port, owner, limit=time.monotonic() + 15) as cdp:
+                target, origins, cookies = takeover_prepare(conf, user, cdp)
+                browser = cdp.browser       # a Chrome that starts again has another id: its end is read otherwise
+            keep_file(takeover_lease(conf, user), dict(lease, ready=True, target=target, origins=origins,
+                                                       cookies=cookies, browser=browser), "take-over reservation")
+            reply = {"ok": True, "v": PROTOCOL}
+        except (Refused, KeyError, TypeError, OSError, ValueError) as e:
+            reply = {"ok": False, "error": "provider" if str(e) == "provider" else "screen"}
+        sock.sendall((json.dumps(reply) + "\n").encode())
+
+    def restore(self, conf):
+        # A broker update closes Unix listeners. Recreate each endpoint that root
+        # provisioned, so a running tool can reconnect without a new task.
+        try:
+            agents = os.listdir(BROWSER_RUN)
+        except OSError:
+            return
+        for agent in agents:
+            if AGENT_NAME.fullmatch(agent):
+                try:
+                    uid = pwd.getpwnam("fleet-" + agent).pw_uid
+                    user, _ = browser_pair(uid)
+                    signin_port(user)
+                    self.start(conf, user, uid)
+                except (KeyError, Refused, OSError):
+                    continue
+
+    @staticmethod
+    def tab_files(user):
+        folder = os.path.join(BROWSER_RUN, user.removeprefix("fleet-"), ".session")
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        info = os.lstat(folder)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise Refused("the browser session directory is unsafe")
+        return os.path.join(folder, "saved"), os.path.join(folder, "resume")
+
+    def tab_urls(self, user):
+        """The address of each tab that the broker keeps for the agent's next Chrome (tab_files)."""
+        urls = []
+        for path in self.tab_files(user):
+            if os.path.exists(path):
+                urls += [u for u in json.loads(read_private(path, "browser tabs"))["urls"] if isinstance(u, str)]
+        return urls
+
+    def returned(self, conf, user, cdp):
+        """The end of the last take-over (takeover_return) on the agent's Chrome `cdp`, before the broker gives that
+        Chrome to an agent client, saves its tabs, closes it or clears a login in it. The end reads the agent's own
+        pages, and a page can hold that for seconds: it runs outside the lock that every agent's browser needs, one at
+        a time for each agent, and never beside a new take-over's reservation (takeover)."""
+        with self.lock:
+            if not self.lock.wait_for(lambda: user not in self.returning, 60) or \
+                    takeover_active(conf, user, browser_ports(user)[1]):
+                raise Refused("screen")
+            tabs = self.tab_urls(user)
+            self.returning.add(user)
+        try:
+            takeover_return(conf, user, cdp, tabs)
+        finally:
+            with self.lock:
+                self.returning.discard(user)
+                self.lock.notify_all()
+
+    def returned_in_op(self, conf, user, uid, cdp):
+        """The end of the last take-over (returned) in a vault op of the agent's user `uid`, which the broker's lock
+        holds: that lock is free while the end is read (signin_free), so that every other agent's vault calls go on,
+        and the op refuses where a sign-in or a take-over of this browser started meanwhile."""
+        with signin_free(conf):
+            self.returned(conf, user, cdp)
+        if uid in SIGNING or takeover_active(conf, user, browser_ports(user)[1]):
+            raise Refused("the browser is in use")
+
+    def pages(self, user, request, cdp=None, conf=None, uid=None):
+        task = request.get("task")
+        valid = isinstance(task, list) and len(task) == 2 and all(isinstance(s, str) and 0 < len(s) <= 128 for s in task)
+        if cdp is not None and conf is not None:
+            # A close saves the addresses of the pages that a take-over left: they are protected first.
+            self.returned_in_op(conf, user, uid, cdp)
+        with self.lock:
+            saved, resume = self.tab_files(user)
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(resume)
+            if cdp is not None:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(saved)
+                if valid:
+                    urls = [t["url"] for t in cdp.call("Target.getTargets")["targetInfos"] if t.get("type") == "page"
+                            and browser_web_url(t.get("url"))
+                            and len(t["url"]) <= 8192]
+                    keep_file(saved, {"task": task, "urls": urls[:100]}, "browser tabs")
+                cdp.send({"id": cdp.last + 1, "method": "Browser.close"})
+            elif os.path.exists(saved):
+                if valid and request.get("keep") is True and json.loads(read_private(saved, "browser tabs")).get("task") == task:
+                    os.replace(saved, resume)
+                else:
+                    os.unlink(saved)
+
+    def context(self, cdp, user, conf=None):
+        # Chrome gives the default context an opaque ID on some versions. Commands
+        # that omit browserContextId always address this agent's persistent profile.
+        if conf is not None:
+            self.returned(conf, user, cdp)
+        with self.lock:
+            if self.contexts.get(user) == cdp.browser:
+                return
+            _, resume = self.tab_files(user)
+            urls = []
+            if os.path.exists(resume):
+                urls = json.loads(read_private(resume, "browser tabs"))["urls"]
+                os.unlink(resume)
+            staging = os.path.join(BROWSER_RUN, user.removeprefix("fleet-"), "staging")
+            cdp.call("Browser.setDownloadBehavior", {"behavior": "allow", "downloadPath": staging})
+            pages = [t for t in cdp.call("Target.getTargets")["targetInfos"] if t.get("type") == "page"]
+            for url in urls or ([] if pages else ["about:blank"]):
+                if browser_web_url(url):
+                    cdp.call("Target.createTarget", {"url": url})
+            self.contexts[user] = cdp.browser
+
+    def connection(self, conf, user, uid, sock, peer):
+        with sock:
+            try:
+                if peer != uid:
+                    self.takeover(conf, user, uid, sock)
+                else:
+                    with self.lock:
+                        if len(self.connections.get(user, {})) >= 8 or \
+                                takeover_active(conf, user, browser_ports(user)[1]):
+                            return
+                        self.connections.setdefault(user, {})[sock] = None
+                    self.serve_client(conf, user, uid, sock)
+            except (Refused, OSError, ValueError, UnicodeError, KeyError, TypeError, RecursionError, OverflowError):
+                pass
+            finally:
+                with self.lock:
+                    if user in self.connections:
+                        self.connections[user].pop(sock, None)
+                        if not self.connections[user]:
+                            del self.connections[user]
+                    self.lock.notify_all()
+                (self.room if peer == uid else self.control_room).release()
+
+    def serve_client(self, conf, user, uid, sock):
+        client = BrowserClient(sock)
+        end = time.monotonic() + 5
+        while b"\r\n\r\n" not in client.rest:
+            part = client.recv(end)
+            if not part or len(client.rest) + len(part) > 16384:
+                return
+            client.rest += part
+        header, client.rest = client.rest.split(b"\r\n\r\n", 1)
+        lines = header.decode("ascii").split("\r\n")
+        method, path, proto = lines[0].split(" ")
+        if method != "GET" or proto != "HTTP/1.1":
+            return
+        fields = {}
+        for line in lines[1:]:
+            name, sep, value = line.partition(":")
+            if not sep or name.lower() in fields:
+                return
+            fields[name.lower()] = value.strip()
+        host = fields.get("host", "")
+        if not re.fullmatch(r"(?:localhost|127\.0\.0\.1|fleet-browser\.invalid)(?::[0-9]{1,5})?", host) or \
+                "origin" in fields:
+            return
+        paired, owner = browser_pair(uid)
+        port, screen = browser_ports(user)
+        if paired != user or takeover_active(conf, user, screen):
+            return
+        with BrowserUpstream(port, owner, timeout=12) as up:
+            with self.lock:
+                if takeover_active(conf, user, screen):
+                    return
+                self.connections[user][sock] = up.sock
+            self.context(up, user, conf)
+            channel = BrowserChannel(up, conf, user, uid)
+            base = "ws://" + host + "/devtools/"
+            discovery = path.rstrip("/")
+            if discovery in ("/json", "/json/list", "/json/version"):
+                if discovery == "/json/version":
+                    data = {"Browser": up.call("Browser.getVersion").get("product"), "Protocol-Version": "1.3",
+                            "webSocketDebuggerUrl": base + "browser/" + up.browser}
+                else:
+                    data = []
+                    for t in channel.refresh():
+                        if t.get("type") != "page":
+                            continue
+                        info = channel.visible(t)
+                        data.append({"id": t["targetId"], "type": "page", "url": info["url"], "title": info["title"],
+                                     "webSocketDebuggerUrl": base + "page/" + t["targetId"]})
+                body = json.dumps(data).encode()
+                sock.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
+                             + f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+                return
+            if fields.get("upgrade", "").lower() != "websocket" or fields.get("sec-websocket-version") != "13":
+                return
+            key = fields.get("sec-websocket-key", "")
+            if len(base64.b64decode(key, validate=True)) != 16:
+                return
+            if path not in ("/devtools/browser/fleet", "/devtools/browser/" + up.browser):
+                match = re.fullmatch(r"/devtools/page/([A-Za-z0-9-]{1,64})", path)
+                if not match:
+                    return
+                attached = channel.dispatch("Target.attachToTarget", {"targetId": match.group(1)}, None)
+                if not attached:
+                    return
+                channel.root_session = attached["sessionId"]
+            digest = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest())
+            sock.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                         b"Sec-WebSocket-Accept: " + digest + b"\r\n\r\n")
+            def flush_events():
+                events, up.events, up.kept = up.events, [], 0
+                for event in events:
+                    out = channel.event(event)
+                    if out is not None:
+                        client.send(out)
+
+            pending = {}
+            def answer(msg, deadline):
+                try:
+                    with self.agent_command(uid):
+                        reply = channel.command(msg)
+                except Refused:
+                    # An upstream diagnostic can include a URL, script or a file name.
+                    reply = {"id": msg["id"], "error": {"code": -32000, "message": "CDP_COMMAND_FAILED"}}
+                    if "sessionId" in msg:
+                        reply["sessionId"] = msg["sessionId"]
+                if reply is LOCATOR_WAIT:
+                    if time.monotonic() < deadline and len(pending) < 32:
+                        pending[msg.get("sessionId"), msg["id"]] = (msg, deadline)
+                        return
+                    reply = {"id": msg["id"], "error": BROWSER_METHOD_BLOCKED}
+                    if "sessionId" in msg:
+                        reply["sessionId"] = msg["sessionId"]
+                if takeover_active(conf, user, screen):
+                    raise Refused("screen")
+                flush_events()  # Puppeteer expects attachedToTarget before its command reply.
+                client.send(reply)
+
+            retry = time.monotonic()
+            while True:
+                if takeover_active(conf, user, screen):
+                    return
+                flush_events()
+                if pending and time.monotonic() >= retry:
+                    for key in list(pending):
+                        msg, deadline = pending.pop(key)
+                        answer(msg, deadline)
+                    retry = time.monotonic() + 0.15
+                ready = [] if client.rest or up.rest else select.select(
+                    [sock, up.sock], [], [], max(0, retry - time.monotonic()) if pending else 30)[0]
+                if up.rest or up.sock in ready:
+                    event = up.message(time.monotonic() + 15)
+                    out = channel.event(event)
+                    if out is not None:
+                        client.send(out)
+                if client.rest or sock in ready:
+                    msg = client.message(time.monotonic() + 15)
+                    if msg is not None:
+                        if not isinstance(msg, dict) or type(msg.get("id")) is not int:
+                            return
+                        answer(msg, time.monotonic() + 60)
+
 
 
 def signin_keep(conf, job, record):
@@ -1887,11 +4265,16 @@ def signin(conf, job, uid, ports=None, tables=None):
     if uid in SIGNING:
         raise Refused("a sign-in of this agent runs already")
     store = LocalStore(conf)            # a store that does not open refuses before the hub's job is used
-    port = signin_port(caller_user(uid), ports)
+    user, browser_uid = browser_pair(uid)
+    port = signin_port(user, ports)
+    if conf.get("_browser_proxies") is not None and takeover_active(conf, user, browser_ports(user)[1]):
+        raise Refused("the owner is using this browser")
     SIGNING.add(uid)
     try:
         with signin_free(conf):
-            cdp = SigninCdp(port, uid, tables=tables, limit=time.monotonic() + SIGNIN_TOTAL)
+            if conf.get("_browser_proxies"):
+                conf["_browser_proxies"].before_fill(uid)
+            cdp = SigninCdp(port, browser_uid, tables=tables, limit=time.monotonic() + SIGNIN_TOTAL)
         with cdp:
             confirmed = confirm_job(conf, job, "signin")
             login, label, source = open_login(conf, confirmed["login"], confirmed.get("task"), store)
@@ -1903,17 +4286,24 @@ def signin(conf, job, uid, ports=None, tables=None):
             if login.get("totp"):
                 totp_now(login["totp"])
             origin = signin_origin(login["url"])
+            browser_records(conf, user, confirmed["login"], {"origins": [origin], "cookies": []})
             signin_keep(conf, job, {"origins": [origin], "cookies": []})
 
             def keep(record):
-                try:
-                    signin_keep(conf, job, record)
+                browser_records(conf, user, confirmed["login"], record)
+                try:                            # the hub keeps what the clear needs: never the broker's scopes
+                    signin_keep(conf, job, {key: record[key] for key in ("origins", "cookies")})
                 except Refused as e:            # the login's own origin is kept already
                     log(f"sign-in job {job}: {e}")
             with signin_free(conf):
+                scripted = browser_scripts(conf, user)
+                if origin in scripted or "*" in scripted:
+                    browser_prepare_login(cdp, {origin})
+                    browser_scripts(conf, user, clear={origin})
                 signed, with_code = signin_page(cdp, login, (lambda: totp_now(login["totp"])) if login.get("totp")
                                                 else None, keep)
     finally:
+        conf.setdefault("_last_fill", {})[uid] = time.time()
         SIGNING.discard(uid)
     if not signed:
         raise Refused(f"the sign-in on {origin} could not be confirmed: the page still asks for the login, or it went "
@@ -4503,6 +6893,25 @@ def handle(conf, line, uid):
         if conf.get("_swaps") is not None:          # only with the part "swap": this broker keeps keys out of sessions
             status["swaps"] = True
         return status
+    if op in ("browser_proxy", "browser_clear", "browser_close", "browser_pages"):
+        user, browser_uid = browser_pair(uid)
+        port = signin_port(user)
+        if op == "browser_pages":
+            conf["_browser_proxies"].pages(user, req)
+        elif op == "browser_close":
+            if uid in SIGNING or takeover_active(conf, user, browser_ports(user)[1]):
+                raise Refused("the browser is in use")
+            with SigninCdp(port, browser_uid) as cdp:
+                conf["_browser_proxies"].pages(user, req, cdp, conf, uid)
+        elif op == "browser_clear":
+            if uid in SIGNING or takeover_active(conf, user, browser_ports(user)[1]):
+                raise Refused("the browser is in use")
+            with SigninCdp(port, browser_uid, limit=time.monotonic() + 60) as cdp:
+                conf["_browser_proxies"].returned_in_op(conf, user, uid, cdp)    # a clear can close a page it left
+                browser_revoke(conf, user, cdp, req.get("clear"))
+        else:
+            conf["_browser_proxies"].start(conf, user, uid)
+        return {"ok": True, "v": PROTOCOL}
     who = caller(req)
     if who:                             # this request acts for its caller; the store does not change
         # One OS user for each agent: every hub call of this request names the user that it came from, read from
@@ -4640,7 +7049,7 @@ class Broker:
             self.conf = with_source(conf)
         else:
             self.conf = with_source(with_swaps(with_requests(with_writes(conf), self.lock)))
-        self.conf, self.sock = dict(self.conf, _lock=self.lock), None
+        self.conf, self.sock = dict(self.conf, _lock=self.lock, _browser_proxies=BrowserProxies()), None
         self.swap_sock, self.swap_room = None, threading.BoundedSemaphore(SWAP_ROOM)
 
     def open(self):
@@ -4658,6 +7067,8 @@ class Broker:
         finally:
             os.umask(old)
         self.sock.listen(8)
+        if not self.conf.get("central") and sys.platform == "linux":
+            self.conf["_browser_proxies"].restore(self.conf)
         if self.conf.get("_swaps") is not None:
             self.open_swaps()
         return self
@@ -7166,9 +9577,8 @@ EGRESS_LOADED = "/run/founderizer-egress-table"     # root's, mode 644: the vers
 EGRESS_LOCK = "/run/founderizer-egress-rules.lock"  # one rules step at a time: boot, the path units, nftables
 EGRESS_BROWSER = "/etc/fleet-browser/ports"     # the agents' browser parts (build plan 04, whose contract is devops's
 # scripts/fleet-browser/README.md): `<user> <DevTools port> <screen port>` on each line, and `<user> step <port>` for
-# an agent's browser step. Root's table of those parts lets a DevTools port reach only its own agent's user, by the
-# socket's UID, so that agent's own connection to it goes direct and never through the gate, whose own user that table
-# refuses (a review of 17 November 2026); a step's proxy refuses the gate's user too (B5's proof, 29 November 2026)
+# an agent's browser step. Only root and the vault can connect to the raw ports. The ordinary agent
+# reaches its own step proxy directly and reaches its browser through the Vault socket.
 EGRESS_PORT_RANGES = ((5910, 5999), (9300, 9399), (9500, 9599))   # ports.BROWSER_PORT_RANGES (a test holds them
 # equal: the safe copy runs alone): the agents' browsers' screen, DevTools and step ports, which the rows and the step
 # lines of the browsers' ports file take (egress_browser_ports, egress_step_ports)
@@ -7435,6 +9845,8 @@ table inet founderizer_egress {{
     ip daddr 127.0.0.1 tcp dport {SWAP_PORT} return
     ip daddr 127.0.0.1 meta skuid . tcp dport @browser return
     ip6 daddr ::1 meta skuid . tcp dport @browser return
+    ip daddr 127.0.0.1 meta skuid . tcp dport @screen return
+    ip6 daddr ::1 meta skuid . tcp dport @screen return
     ip daddr 127.0.0.1 meta skuid . tcp dport @step return
     meta l4proto {{ udp, tcp }} th dport 53 redirect to :{p["dns"]}
     {tailscale} meta l4proto tcp return
@@ -7469,6 +9881,8 @@ table inet founderizer_egress {{
     ip daddr 127.0.0.1 tcp dport {SWAP_PORT} accept
     ip daddr 127.0.0.1 meta skuid . tcp dport @browser accept
     ip6 daddr ::1 meta skuid . tcp dport @browser accept
+    ip daddr 127.0.0.1 meta skuid . tcp dport @screen accept
+    ip6 daddr ::1 meta skuid . tcp dport @screen accept
     ip daddr 127.0.0.1 meta skuid . tcp dport @step accept
     {tailscale} meta l4proto tcp accept
     ct status dnat ip daddr 127.0.0.1 meta l4proto {{ tcp, udp }} th dport {{ {p["out"]}, {p["local"]}, {p["dns"]} }} accept
@@ -7500,11 +9914,14 @@ def egress_rules_version(text):
 def egress_agents(group=EGRESS_GROUP, never=()):
     """The UIDs of this machine's agent users: each member of the group, and each user whose own group it is. Never
     root, and never a user that `never` names (the gate's, the service user's, the swap proxy's)."""
-    try:
-        g = grp.getgrnam(group)
-    except KeyError:
-        return []
-    names = set(g.gr_mem) | {p.pw_name for p in pwd.getpwall() if p.pw_gid == g.gr_gid}
+    names = set()
+    for group_name in {group, "fleet-browsers"}:
+        try:
+            g = grp.getgrnam(group_name)
+        except KeyError:
+            continue
+        names.update(g.gr_mem)
+        names.update(p.pw_name for p in pwd.getpwall() if p.pw_gid == g.gr_gid)
     out = set()
     for name in names - set(never):
         try:
@@ -7550,6 +9967,18 @@ def egress_root_file(path, most):
         os.close(fd)
 
 
+def egress_browser_uid(agent):
+    if not re.fullmatch(r"fleet-[a-z][a-z0-9-]{1,25}", agent) or agent == "fleet-vault":
+        return None
+    name = browser_account(agent[6:])
+    try:
+        g = grp.getgrnam("fleet-browsers")
+        browser = pwd.getpwnam(name)
+        return browser.pw_uid if browser.pw_gid == g.gr_gid or name in g.gr_mem else None
+    except KeyError:
+        return None
+
+
 def egress_browser_ports(agents, path=None, kept=None, free=None):
     """Each agent user's own loopback ports of the agents' browsers (EGRESS_BROWSER), as nft text `<uid> . <port>`, for
     the sets browser, screen and step: its DevTools port and its screen port, from each whole line `<user> <DevTools
@@ -7582,8 +10011,8 @@ def egress_browser_ports(agents, path=None, kept=None, free=None):
     rows, screens, steps = set(), set(), set()
     if len(named) == len(set(named)):               # no user and no port twice
         for user, devtools, screen in found_rows:
-            uid = egress_uid_of(user)
-            if uid in agents and devtools not in free and screen not in free:
+            uid = egress_browser_uid(user)
+            if egress_uid_of(user) in agents and uid in agents and devtools not in free and screen not in free:
                 rows.add((uid, devtools))
                 screens.add((uid, screen))
     if kept and data.isascii():                     # the step's proxy reads the file as ASCII, or reads no port
@@ -8458,7 +10887,7 @@ def acl_close(path, gid, perm, default=False, tag=ACL_GROUP):
         if not stat.S_ISDIR(info.st_mode):
             return False
         have = acl_read(path, default=True)
-        want = acl_with([(ACL_USER_OBJ, 7, ACL_NO_ID), (ACL_GROUP_OBJ, 7, ACL_NO_ID), (ACL_OTHER, 7, ACL_NO_ID)],
+        want = acl_with(have or [(ACL_USER_OBJ, 7, ACL_NO_ID), (ACL_GROUP_OBJ, 7, ACL_NO_ID), (ACL_OTHER, 7, ACL_NO_ID)],
                         gid, perm)
         if have is not None and sorted(have) == sorted(want):
             return False
@@ -8507,6 +10936,9 @@ def egress_close(conf, which=None):
         gid = grp.getgrnam(conf["group"]).gr_gid
     except KeyError:
         return [], []
+    groups = {gid}
+    with contextlib.suppress(KeyError):
+        groups.add(grp.getgrnam("fleet-browsers").gr_gid)
     done, failed = [], []
     for name, parts in EGRESS_CLOSED.items():
         if which and name != which:
@@ -8516,7 +10948,8 @@ def egress_close(conf, which=None):
             [(sock, 4, False, "") for sock in parts["sockets"]]
         for path, perm, default, words in steps:
             try:
-                if acl_close(path, gid, perm, default=default):
+                changed = [acl_close(path, group, perm, default=default) for group in groups]
+                if any(changed):
                     done.append(f"{name}: {words + ' ' if words else ''}{path} refuses the agents")
             except OSError as e:
                 failed.append(f"{name}: {path} ({e.strerror or type(e).__name__})")
@@ -8531,11 +10964,15 @@ def egress_open(conf):
         gid = grp.getgrnam(conf["group"]).gr_gid
     except KeyError:
         return
+    groups = {gid}
+    with contextlib.suppress(KeyError):
+        groups.add(grp.getgrnam("fleet-browsers").gr_gid)
     for parts in EGRESS_CLOSED.values():
         for path, default in ([(parts["default"], True)] if parts.get("default") else []) + \
                 [(p, False) for p in ([parts["folder"]] if parts.get("folder") else []) + list(parts["sockets"])]:
             try:
-                acl_open(path, gid, default=default)
+                for group in groups:
+                    acl_open(path, group, default=default)
             except OSError:
                 continue
     never = (conf["user"], conf["service_user"], conf["swap_user"])
@@ -11118,6 +13555,7 @@ User={user}
 Group={group}
 ExecStart=/usr/bin/python3 {script} serve --config {config}
 RuntimeDirectory=fleet-vault
+ReadWritePaths=-/run/fleet-browser
 RuntimeDirectoryMode=0750
 StateDirectory=fleet-vault
 StateDirectoryMode=0700

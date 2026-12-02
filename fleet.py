@@ -1507,7 +1507,8 @@ def settings_arg(agent, conf, task, tools=(), needs="none", browser=False, words
             # a conversation with the agent's own tools: its own list (conversation_denied)
             deny += runtime_fact(runtime, "conversation_denied") or []
         if browser:
-            allow += [f"mcp__{BROWSER_SERVER}__{name}" for name in sorted(BROWSER_MCP_TOOLS)]
+            allow += [f"mcp__{BROWSER_SERVER}__{name}" for name in sorted(browser_tools())]
+            deny += [f"mcp__{BROWSER_SERVER}__{name}" for name in BROWSER_TRACE_TOOLS]
         elif needs == "browser" and CHROME_TOOLS not in allow:
             allow.append(CHROME_TOOLS)
         settings = {"permissions": {"allow": allow, "deny": deny}}
@@ -1582,6 +1583,53 @@ BROWSER_MOVED_WAIT = 20        # seconds that a moved agent's helper waits for i
                                # unit's TimeoutStopSec (10), so that a Chrome that takes its whole stop ends first
 
 
+def browser_suffix(user=None):
+    name = user if user is not None else pwd.getpwuid(os.getuid()).pw_name
+    if not re.fullmatch(r"fleet-[a-z][a-z0-9-]{1,25}", name):
+        raise Refused("this account has no paired browser")
+    return name[len("fleet-"):]
+
+
+def browser_account(suffix):
+    # ports.browser_account: keep the complete suffix within the 32-byte account limit.
+    name = "fleet-browser-" + suffix
+    return name if len(name) <= 32 else "fbr-" + suffix
+
+
+def browser_owner():
+    """Only the account that root made for the browser can run its programs."""
+    account = pwd.getpwuid(os.getuid())
+    user = account.pw_name
+    if not user.startswith(("fleet-browser-", "fbr-")) or account.pw_shell != "/usr/sbin/nologin" or \
+            account.pw_dir != "/home/" + user:
+        raise Refused("the browser program requires its own OS user")
+    suffix = user.removeprefix("fleet-browser-") if user.startswith("fleet-browser-") else user.removeprefix("fbr-")
+    agent = "fleet-" + suffix
+    if browser_account(browser_suffix(agent)) != user:
+        raise Refused("the browser program requires its own OS user")
+    return agent
+
+
+def browser_systemctl(action, unit, suffix=None):
+    kind = dict(zip(lifecycle.BROWSER_UNITS, ("fleet-browser", "fleet-vnc")))[unit]
+    target = f"{kind}@{suffix or browser_suffix()}.service"
+    prefix = [] if action == "is-active" else ["sudo", "-n"]
+    return prefix + ["/usr/bin/systemctl", action, target]
+
+
+def browser_control(action, data=None, timeout=15):
+    """Call one fixed operation of the root-installed program under the paired browser UID."""
+    args = ["sudo", "-Hn", "-u", browser_account(browser_suffix()), "--", "/usr/bin/python3", "-Es",
+            "/usr/local/lib/fleet-browser/fleet.py", "browser-control", action]
+    try:
+        proc = subprocess.run(args, input=data or "", capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise Refused(f"browser control {action} failed ({type(e).__name__})") from None
+    if proc.returncode:
+        raise Refused(f"browser control {action} failed")
+    return proc.stdout.strip()
+
+
 def stop_browser_units(run=None):
     """This OS user's browser and screen-sharing units (lifecycle.BROWSER_UNITS) stop, each one queued (`--no-block`),
     so that nothing waits for them. True where systemd took each stop or has no such unit (exit 5); False otherwise,
@@ -1589,7 +1637,7 @@ def stop_browser_units(run=None):
     done_well = True
     for unit in lifecycle.BROWSER_UNITS:
         try:
-            done = (run or subprocess.run)(["systemctl", "--user", "--no-block", "stop", unit], capture_output=True,
+            done = (run or subprocess.run)(browser_systemctl("stop", unit), capture_output=True,
                                            text=True, timeout=10)
             said = None if done.returncode in (0, 5) else \
                 f"the stop of {unit} failed ({done.returncode}): {(done.stderr or '').strip()[:200]}"
@@ -1606,7 +1654,7 @@ def stop_browser_units(run=None):
 def browser_unit_state(run=None):
     """What systemd says of this OS user's browser unit (is-active), or "" where it does not answer in 5 s."""
     try:
-        done = (run or subprocess.run)(["systemctl", "--user", "is-active", lifecycle.BROWSER_UNITS[0]],
+        done = (run or subprocess.run)(browser_systemctl("is-active", lifecycle.BROWSER_UNITS[0]),
                                        capture_output=True, text=True, timeout=5)
     except (OSError, subprocess.SubprocessError):
         return ""
@@ -1620,7 +1668,7 @@ def browser_units_ended(run=None):
     ended."""
     for unit in lifecycle.BROWSER_UNITS:
         try:
-            done = (run or subprocess.run)(["systemctl", "--user", "is-active", unit], capture_output=True, text=True,
+            done = (run or subprocess.run)(browser_systemctl("is-active", unit), capture_output=True, text=True,
                                            timeout=5)       # a systemd that hangs holds the helper's loop for little
         except (OSError, subprocess.SubprocessError):
             return False
@@ -7819,6 +7867,9 @@ class Helper:
         the vault signs in again. The server's own parts are the owner's Mac's (S1b). Nothing is said where nothing was
         there."""
         home, gone = os.path.expanduser("~"), []
+        if os.path.isdir("/run/fleet-browser/" + browser_suffix()):
+            browser_control("purge")
+        # Also remove the old profile on hosts that used an agent-owned browser.
         profile = browser_profile()
         if os.path.isdir(profile) and not os.path.islink(profile):
             shutil.rmtree(profile, ignore_errors=True)
@@ -7887,6 +7938,7 @@ class Helper:
         if others:
             raise Refused(f"another browser task of this agent ({others[0]}) has its browser: one browser task for "
                           f"each agent at a time, so this one starts when that one ends")
+        vault_call({"op": "browser_proxy"})
         tool = browser_tool(port)
         package = browser_package(tool)
         command, args = program_start(tool)
@@ -7922,22 +7974,8 @@ class Helper:
                 self.fresh_tasks(self.fresh_tasks() | {task})
             return tool
         unit = lifecycle.BROWSER_UNITS[0]
-        path = os.path.join(os.path.expanduser("~"), ".config", "systemd", "user", unit)
-        text = browser_unit_text(locale=browser_locale())
-        try:
-            with open(path, encoding="utf-8") as f:
-                same = f.read() == text
-        except OSError:
-            same = False
-        if not same:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path + ".new", "w", encoding="utf-8") as f:
-                f.write(text)
-            os.replace(path + ".new", path)
-            systemctl_user("daemon-reload")
         folder = browser_folder()
         os.makedirs(folder, mode=0o700, exist_ok=True)
-        flag = os.path.join(folder, "keep-session")
         with open(os.path.join(folder, os.path.basename(lifecycle.BROWSER_LOCK)), "a") as lock:
             end = time.monotonic() + 15
             while True:
@@ -7957,18 +7995,17 @@ class Helper:
             self.browser_kept = None
             state, said, mine = systemctl_user("is-active", unit)[1].strip(), browser_pages_read(), \
                 self.browser_pages_mine(task)
-            kept = state == "active" and mine is not None and chrome_answers(port) == mine
-            systemctl_user("reset-failed", unit)        # each attempt's start count, as at a start (D5)
-            if kept:
-                # the owner's take-over of its screen ends first, as a start of Chrome ended it: the agent never goes
-                # on while the owner can still type on its screen (S6)
+            if state == "active" and mine is not None:
+                # The broker closes agent connections during take-over. End it before testing this Chrome's ID.
                 vnc = lifecycle.BROWSER_UNITS[1]
                 if systemctl_user("is-active", vnc)[1].strip() not in ("inactive", "failed", ""):
                     systemctl_user("stop", vnc)
                     if systemctl_user("is-active", vnc)[1].strip() not in ("inactive", "failed", ""):
                         raise Refused("the sharing of its screen for the owner's take-over has not ended, so this "
                                       "session waits for it")
-            else:
+            kept = state == "active" and mine is not None and chrome_answers(port) == mine
+            systemctl_user("reset-failed", unit)
+            if not kept:
                 if state not in ("inactive", "failed", ""):
                     systemctl_user("stop", unit, timeout=30)
                 # The task's own pages come back where its Chrome ended with no crash (at a wait, after a start that
@@ -7982,27 +8019,21 @@ class Helper:
                 theirs = said is not None and (not said or said[:2] != (self.__dict__.get("poll_db"), task))
                 keep = (keep or mine is not None) and not theirs and task not in self.fresh_tasks() and \
                     state == "inactive" and not browser_clears_read(self.clears_file())
-                if keep:
-                    open(flag, "w").close()
-                else:
-                    with contextlib.suppress(FileNotFoundError):
-                        os.remove(flag)
-                    # a start that keeps no page names nobody until it ran: one that fails before the unit's own
-                    # program ran leaves the old files, which no later start keeps
+                browser_control("keep" if keep else "fresh", json.dumps(browser_locale()))
+                vault_call({"op": "browser_pages", "keep": bool(keep),
+                            "task": [self.__dict__.get("poll_db"), task]})
+                if not keep:
                     browser_pages_write(None, task, None, None)
-                    self.browser_caches()           # at a task's start, with no Chrome running
                 code, out, err = systemctl_user("start", unit, timeout=90)
                 if code != 0:
-                    with contextlib.suppress(FileNotFoundError):
-                        os.remove(flag)
+                    browser_control("fresh", json.dumps(browser_locale()))
                     systemctl_user("stop", unit, timeout=30)      # no restart of its own after a start that failed
                     raise Refused(f"the browser did not start: {(err or out).strip()[-200:]}")
             try:
                 self.browser_clears(port)       # before a session gets it: the logins whose grants ended go
             except Refused:
                 systemctl_user("stop", unit, timeout=30)
-                with contextlib.suppress(FileNotFoundError):
-                    os.remove(flag)
+                browser_control("fresh", json.dumps(browser_locale()))
                 raise
             browser_pages_write(self.__dict__.get("poll_db"), task, mine if kept else chrome_answers(port),
                                 screen_key_mark())
@@ -8237,8 +8268,8 @@ class Helper:
                 reason, password, screen = self.takeover_start()
             except Exception as e:      # a failed step (a full disk): no sharing runs, and the press hears it now
                 systemctl_user("stop", lifecycle.BROWSER_UNITS[1])
-                with contextlib.suppress(OSError):
-                    os.remove(os.path.join(browser_folder(), VNC_PASSWORD))
+                with contextlib.suppress(Refused):
+                    browser_control("vnc-cancel")
                 self.say(f"the owner's take-over: its sharing could not start ({type(e).__name__})")
                 reason, password, screen = "screen", None, None
         body = {"nonce": nonce, "refused": reason} if reason else {"nonce": nonce, "port": screen, "password": password}
@@ -8263,6 +8294,8 @@ class Helper:
             return "screen", None, None
         if systemctl_user("is-active", lifecycle.BROWSER_UNITS[0])[1].strip() != "active":
             return "no_browser", None, None
+        unit = lifecycle.BROWSER_UNITS[1]
+        systemctl_user("stop", unit)
         try:
             with Cdp(port, 5.0) as cdp:
                 pages = [t.get("url") for t in cdp.call("Target.getTargets").get("targetInfos") or []
@@ -8271,37 +8304,18 @@ class Helper:
             return "no_browser", None, None
         if any(provider_page(url) for url in pages):
             return "provider", None, None           # never a take-over on a provider's sign-in (D7, rules/logins.md)
-        unit = lifecycle.BROWSER_UNITS[1]
-        path = os.path.join(os.path.expanduser("~"), ".config", "systemd", "user", unit)
-        text = vnc_unit_text()
-        try:
-            with open(path, encoding="utf-8") as f:
-                same = f.read() == text
-        except OSError:
-            same = False
-        if not same:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path + ".new", "w", encoding="utf-8") as f:
-                f.write(text)
-            os.replace(path + ".new", path)
-            systemctl_user("daemon-reload")
-        systemctl_user("stop", unit)                # a press before: its viewer and its password end here
-        folder = browser_folder()
-        os.makedirs(folder, mode=0o700, exist_ok=True)
-        secret = os.path.join(folder, VNC_PASSWORD)
-        with contextlib.suppress(OSError):
-            os.remove(secret)
-        password = "".join(secrets.choice(VNC_LETTERS) for _ in range(8))
-        write_private(secret, password + "\n")
-        systemctl_user("start", unit)
+        password = browser_control("vnc-password")
+        if not re.fullmatch(r"[A-Za-z0-9]{8}", password):
+            return "screen", None, None
+        uid = pwd.getpwnam(browser_account(browser_suffix())).pw_uid
+        code, _, _ = systemctl_user("start", unit)
         end = time.monotonic() + VNC_LISTEN_WAIT
-        while time.monotonic() < end:
-            if listening_inodes(screen, os.getuid()) and not os.path.exists(secret):
+        while not code and time.monotonic() < end:
+            if listening_inodes(screen, uid):
                 return None, password, screen
             time.sleep(0.2)
         systemctl_user("stop", unit)
-        with contextlib.suppress(OSError):
-            os.remove(secret)
+        browser_control("vnc-cancel")
         return "screen", None, None
 
     def takeover_close(self, extra):
@@ -8316,8 +8330,7 @@ class Helper:
         state = systemctl_user("is-active", unit)[1].strip()
         if state not in ("inactive", "failed"):
             raise Refused(f"{unit} has not ended ({state or 'no answer'})")
-        with contextlib.suppress(OSError):
-            os.remove(os.path.join(browser_folder(), VNC_PASSWORD))
+        browser_control("vnc-cancel")
         self.say(f"the owner's take-over of N-{extra.get('need')} ended: the sharing of this agent's screen stopped")
 
     def browser_clear(self, event, extra):
@@ -8326,9 +8339,8 @@ class Helper:
         an event that comes again adds nothing, and one whose clear ran already (its mark among the last ones done)
         runs none again. Where Chrome runs, the clear runs now (browser_try: a failure tries again after its back-off,
         at a round of browser_waits); else at Chrome's next start, before a session gets it. The event never waits on
-        Chrome. Linux and an OS user of the agent's own only. A limit: Chrome writes its cookies to disk up to 30 s
-        late, so a crash in that time can bring deleted ones back; the agent's own user can read its profile anyway,
-        so the clear ends the use of a login whose grant ended, and walls nothing off."""
+        Chrome. The broker performs the clear in the protected profile. Chrome can delay cookie writes to disk,
+        so a crash before it finishes can bring back a deleted cookie."""
         if sys.platform == "darwin" or not self.own_user():
             return
         clear = lifecycle.browser_clear_valid(extra)
@@ -8393,71 +8405,35 @@ class Helper:
         self.say(f"forget {event}: nothing of those sessions is left")
 
     def browser_clears(self, port):
-        """This agent's list of clears (browser_clear), done in its running Chrome through a blank page of its own.
-        Each clear runs on its own, so one that fails does not stop the others; a lost connection (CdpLost) ends the
-        run. A clear that ran goes into the done marks first, and then off the list. The run has 60 s at most. At its
-        end the blank page goes, unless it is the last page that stays (Chrome ends with its last window; a page that
-        a clear closed may be still on its way out). Raises Refused when a clear did not finish: it stays on the list,
-        and a start refuses the browser until it runs. That is on purpose: no session gets a browser that may still
-        hold a login whose grant ended, and the requester hears why at each start."""
+        """Ask the broker to clear each ended login in the dedicated browser. Keep each
+        failed clear for the next start. Save its done mark before removing a successful clear."""
         path, done_path = self.clears_file(), self.clears_file(done=True)
         clears = browser_clears_read(path)
         if not clears:
             return
         if not port:
             raise Refused("the browser did not lose a login whose grant ended: this agent has no DevTools port")
-        failed, closed, target = [], set(), None
-        try:
-            with Cdp(port, 15) as cdp:
-                cdp.limit = time.monotonic() + 60
+        failed = []
+        for mark in list(clears):
+            clear = lifecycle.browser_clear_valid(clears[mark])
+            if clear:
                 try:
-                    target = cdp.call("Target.createTarget", {"url": "about:blank", "background": True})["targetId"]
-                    session = cdp.call("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
-                    for mark in list(clears):
-                        clear = lifecycle.browser_clear_valid(clears[mark]) if isinstance(clears[mark], dict) else None
-                        try:
-                            if clear is not None:
-                                cdp_clear(cdp, session, clear, own=target, closed=closed)
-                        except CdpLost:
-                            raise
-                        except (KeyError, TypeError, CdpError) as e:
-                            failed.append(f"{mark.split(':')[0]}: {e}")
-                            continue
-                        done = browser_clears_read(done_path).get("done")
-                        browser_clears_write(done_path,
-                                             {"done": (done if isinstance(done, list) else [])[-499:] + [mark]})
-                        del clears[mark]
-                        browser_clears_write(path, clears)
-                        self.say(f"browser clear {mark.split(':')[0]}: " + (
-                            f"the logins of {', '.join(clear['origins'])} are gone from this agent's browser"
-                            if clear is not None else "an invalid clear in the list was dropped"))
-                finally:
-                    cdp.limit = time.monotonic() + 5            # the page's own close has a time of its own
-                    with contextlib.suppress(OSError, ValueError, KeyError, TypeError, CdpError):
-                        if target and any(isinstance(x, dict) and x.get("type") == "page" and
-                                          x.get("targetId") not in closed | {target}
-                                          for x in cdp.call("Target.getTargets").get("targetInfos") or []):
-                            cdp.call("Target.closeTarget", {"targetId": target})
-        except (OSError, ValueError, KeyError, TypeError, CdpError) as e:
-            raise Refused(f"the browser did not lose a login whose grant ended: {e}") from None
+                    vault_call({"op": "browser_clear", "clear": clear}, timeout=65)
+                except Refused as e:
+                    failed.append(f"{mark.split(':')[0]}: {e}")
+                    continue
+            done = browser_clears_read(done_path).get("done")
+            try:
+                browser_clears_write(done_path, {"done": (done if isinstance(done, list) else [])[-499:] + [mark]})
+                del clears[mark]
+                browser_clears_write(path, clears)
+            except OSError as e:
+                raise Refused(f"the browser clear record could not be saved: {e}") from None
+            self.say(f"browser clear {mark.split(':')[0]}: " + (
+                f"the logins of {', '.join(clear['origins'])} are gone from this agent's browser"
+                if clear else "an invalid clear in the list was dropped"))
         if failed:
             raise Refused(f"the browser did not lose a login whose grant ended: {'; '.join(failed)[:300]}")
-
-    def browser_caches(self, most=None):
-        """A profile above `most` bytes (BROWSER_PROFILE_MOST) loses Chrome's caches before its browser starts (S2):
-        DiskCacheSize bounds the HTTP cache only."""
-        most = BROWSER_PROFILE_MOST if most is None else most
-        profile = browser_profile()
-        size = 0
-        for root, _dirs, files in os.walk(profile):
-            for name in files:
-                with contextlib.suppress(OSError):
-                    size += os.lstat(os.path.join(root, name)).st_size
-        if size <= most:
-            return
-        for name in ("Cache", "Code Cache", "GPUCache", os.path.join("Service Worker", "CacheStorage"),
-                     os.path.join("Service Worker", "ScriptCache")):
-            shutil.rmtree(os.path.join(profile, "Default", name), ignore_errors=True)
 
     def browser_close(self):
         """**This agent's browser ends** (D10): by Chrome's own Browser.close, which keeps its cookies; a Chrome that
@@ -13263,13 +13239,21 @@ STEP_SERVER_TOOLS = dict(STEP_BROWSER_TOOLS, **{name: BROWSER_MCP_TOOLS[name] fo
                                                 "take_screenshot", "upload_file")})
 # The agent's own browser in a session's MCP configuration (Claude Code's tools: mcp__fleet_browser__*): no owner's
 # MCP server can have this name, because lifecycle.MCP_NAME has no "_".
+BROWSER_TRACE_TOOLS = ("performance_start_trace", "performance_stop_trace", "performance_analyze_insight", "lighthouse_audit")
+
+
+def browser_tools():
+    # These four tools need unfiltered tracing and IO streams. Keep validating the
+    # installed package's complete schema. Advertise only tools the broker serves.
+    return sorted(set(BROWSER_MCP_TOOLS) - set(BROWSER_TRACE_TOOLS))
+
+
 BROWSER_SERVER = "fleet_browser"
 BROWSER_PLACE = lifecycle.BROWSER_PLACE     # the browser unit's MemoryMax: one place is 1 GiB of Chrome (D6)
 BROWSER_CHROME = "/opt/google/chrome/google-chrome"
 BROWSER_PROFILE_MOST = 1 << 30  # bytes of a profile above which a task's start takes its caches away (S2)
 BROWSER_PROOF_AGE = lifecycle.BROWSER_PROOF_AGE     # seconds: a live proof older than this proves nothing
 BROWSER_CHECK_AGAIN = 600       # seconds in which a failed tool check of the same package and command stays failed
-BROWSER_PAGES_WAIT = 2          # seconds that a clear waits for the pages that it closed to go
 BROWSER_NO_BUS = 3              # rounds in a row with no bus to the user's systemd: then it runs no unit
 BROWSER_CLOSE_WAIT = 5          # seconds that Chrome has to end after Browser.close, before the unit stops (D10)
 PROGRAM_ARCHIVE_MOST = 160 << 20    # bytes of the archive of uv (about 17 MB) or of Node (about 55 MB)
@@ -13738,6 +13722,8 @@ def program_start(tool):
     else:
         program = [exe(tool["command"]) or tool["command"]]
         path = os.environ.get("PATH") or PROGRAM_PATH
+    if tool.get("browser_socket") and program:
+        program = [program[0], "--require", os.path.join(KIT, "browser-socket.cjs"), *program[1:]]
     step = tool.get("step")
     run = ["--folder=" + os.path.join(step, "run"), f"--step={step}"] if step else \
         ["--folder=" + os.path.join(programs_dir(), "run")]
@@ -13757,7 +13743,9 @@ def systemctl_user(*args, timeout=30):
     """(exit code, its output, its errors) of one systemctl call to this user's own systemd; 1 with the reason where
     it did not run."""
     try:
-        done = subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True, timeout=timeout)
+        command = (browser_systemctl(*args) if len(args) == 2 and args[1] in lifecycle.BROWSER_UNITS
+                   else ["systemctl", "--user", *args])
+        done = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
         return done.returncode, done.stdout, done.stderr
     except (OSError, subprocess.SubprocessError) as e:
         return 1, "", str(e)
@@ -13778,9 +13766,9 @@ browser_step_proof_holds = lifecycle.browser_step_proof_holds
 def browser_tool(port):
     """This agent's DevTools MCP server as a catalog tool (claude_server, codex_server, program_start): the pinned
     package, its DevTools port and its flags, and its fixed variables as settings."""
-    return {"custom": True, "package": dict(BROWSER_MCP_PACKAGE),
-            "args": ["--browserUrl", f"http://127.0.0.1:{port}"] + BROWSER_MCP_ARGS,
-            "settings": dict(BROWSER_MCP_SETTINGS), "tools": sorted(BROWSER_MCP_TOOLS)}
+    return {"custom": True, "package": dict(BROWSER_MCP_PACKAGE), "browser_socket": True,
+            "args": ["--wsEndpoint", "ws://fleet-browser.invalid/devtools/browser/fleet"] + BROWSER_MCP_ARGS,
+            "settings": dict(BROWSER_MCP_SETTINGS, FLEET_CDP_SOCKET=browser_socket_path()), "tools": browser_tools()}
 
 
 def tool_schema_hash(schema):
@@ -14909,9 +14897,30 @@ def cmd_step_browser(argv):
     step.run()
 
 
+def browser_socket_path():
+    return "/run/fleet-browser/" + browser_suffix() + "/cdp.sock"
+
+
+def cdp_connection(port, timeout):
+    """The broker's Unix endpoint. Check its process identity on each connection."""
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(timeout)
+        sock.connect(browser_socket_path())
+        if peer_uid(sock) != pwd.getpwnam("fleet-vault").pw_uid:
+            raise CdpError("the browser proxy does not belong to the vault")
+        return sock
+    except BaseException:
+        sock.close()
+        raise
+
+
 def browser_folder():
     """The agent's runtime folder of its browser (D5, D11): its lock, its screen's display, its one-shot flag and the
     name of the task whose pages its Chrome holds (BROWSER_PAGES). A reboot clears it."""
+    account = pwd.getpwuid(os.getuid())
+    if account.pw_name.startswith(("fleet-browser-", "fbr-")) and account.pw_shell == "/usr/sbin/nologin":
+        return os.path.join(HOME, "run")
     return os.path.join(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}", "fleet-browser")
 
 
@@ -14952,10 +14961,9 @@ def screen_key_mark():
     own program writes the key anew at each start of the unit (cmd_browser_run), in every release and at systemd's own
     restarts after a crash, so a mark that changed says that a start came after the one that the helper named."""
     try:
-        st = os.stat(os.path.join(browser_folder(), "screen-key"))
-    except OSError:
+        return browser_control("mark") or None
+    except Refused:
         return None
-    return f"{st.st_ino}:{st.st_mtime_ns}"
 
 
 def chrome_answers(port, wait=5.0):
@@ -14978,34 +14986,6 @@ def browser_profile():
     return os.path.join(HOME, "browser")
 
 
-def browser_unit_text(python=None, kit=None, locale=(None, None)):
-    """The agent's browser unit (D5): the screen, its window manager and Chrome in one unit of the user's systemd
-    (browser-run), with the memory of one place, no swap, the first to go when memory runs out, two restarts at most
-    after a crash (the helper's own start is the third of StartLimitBurst), a short stop, and a start that fails
-    unless a process of the unit's own cgroup listens on the agent's port (browser-ready). It is never enabled: nothing
-    starts it but the helper. `locale` is (LANG, TZ) of browser_locale (D12)."""
-    python, kit = python or sys.executable, kit or KIT
-    lang, zone = locale
-    return ("[Unit]\nDescription=Founderizer: this agent's own browser (build plan 04, D5)\n"
-            "StartLimitIntervalSec=infinity\nStartLimitBurst=3\n\n[Service]\nType=simple\n"
-            f"ExecStart={python} -E -s {kit}/fleet.py browser-run\n"
-            f"ExecStartPost={python} -E -s {kit}/fleet.py browser-ready\n"
-            + (f"Environment=LANG={lang}\n" if lang else "") + (f"Environment=TZ={zone}\n" if zone else "") +
-            f"Restart=on-failure\nRestartSec=2\nTimeoutStopSec=10\nMemoryMax={BROWSER_PLACE}\nMemorySwapMax=0\n"
-            "OOMScoreAdjust=900\n")
-
-
-def vnc_unit_text(python=None, kit=None):
-    """The sharing of the agent's screen for the owner's take-over (build plan 04, S6; D7): x11vnc in a unit of the
-    user's systemd (vnc-run), which the helper starts at each press of Take over and stops at his answer. It is never
-    enabled and never starts again by itself: with -once it ends when his window closes."""
-    python, kit = python or sys.executable, kit or KIT
-    return ("[Unit]\nDescription=Founderizer: the sharing of this agent's screen for the owner (build plan 04, D7)\n\n"
-            "[Service]\nType=simple\n"
-            f"ExecStart={python} -E -s {kit}/fleet.py vnc-run\n"
-            "Restart=no\nTimeoutStopSec=5\nMemoryMax=256M\nMemorySwapMax=0\n")
-
-
 VNC_PASSWORD = "vnc-password"   # the one-time password's file in browser_folder(), which x11vnc deletes at its start
 VNC_LISTEN_WAIT = 10            # seconds that a start of fleet_vnc.service has to listen on the agent's port
 VNC_LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"     # of a one-time password
@@ -15013,13 +14993,8 @@ X11VNC = "/usr/bin/x11vnc"      # the package's program (S1b installs x11vnc), b
 
 
 def vnc_arguments(display, key, port, secret):
-    """x11vnc's arguments for the owner's take-over (D7): the agent's own screen and its key, on 127.0.0.1 and the
-    agent's screen-sharing port only, for one viewer (-once), with no clipboard in either direction (-nosel), no remote
-    control, no reverse connection and no IPv6, and the one-time password of the helper's file, which x11vnc reads
-    and deletes at its start (rm:), so that it is on no command line and a second press never meets an old one; and
-    no rc file of the agent's (-norc) and no command of a viewer's (-nocmds) adds to them. They hold for an agent that
-    does not interfere: x11vnc runs as the agent's own user, so an agent that turns against the owner can replace it
-    (SECURITY.md)."""
+    """Share the browser user's X display with one loopback viewer. x11vnc reads and deletes the
+    password file. Disable clipboard, reverse connections, remote commands and user configuration."""
     return ["x11vnc", "-norc", "-nocmds", "-display", f":{display}", "-auth", key, "-rfbport", str(port),
             "-localhost", "-noipv6", "-nosel", "-noremote", "-novncconnect", "-once", "-passwdfile", f"rm:{secret}",
             "-noshm", "-quiet"]     # -noshm: no picture of the screen in a memory segment (screen_arguments)
@@ -15070,16 +15045,12 @@ class CdpLost(CdpError):
 
 
 class Cdp:
-    """**A DevTools connection to this agent's own Chrome** on 127.0.0.1:<port>, and only to a listener of the agent's
-    own uid (D11: an answer of another process proves nothing). One call at a time: `call` sends a method and reads
-    until its answer, past Chrome's events, within its own time; the start has one time for all of it. Raises
-    CdpError, OSError or ValueError."""
+    """One DevTools connection through the Vault socket for this agent. Each call skips Chrome
+    events until its reply or its deadline. The version reply identifies this instance of Chrome."""
 
     MOST = 1 << 26          # the largest message that it reads, 64 MiB: a profile's list of cookies is far smaller
 
     def __init__(self, port, timeout=10.0):
-        if not listening_inodes(port, os.getuid()):
-            raise CdpError(f"no process of this agent listens on 127.0.0.1:{port}")
         self.timeout, self.last, self.rest, self.limit = timeout, 0, b"", None   # limit: a run's end (monotonic)
         end = time.monotonic() + timeout
         try:
@@ -15089,7 +15060,7 @@ class Cdp:
         if not re.fullmatch(r"/devtools/browser/[A-Za-z0-9-]{1,64}", path):
             raise CdpError("no DevTools address of Chrome's own form")
         self.browser = path.rsplit("/", 1)[1]       # Chrome's id, new at each of its starts (chrome_answers)
-        self.sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+        self.sock = cdp_connection(port, timeout=timeout)
         try:
             key = base64.b64encode(os.urandom(16)).decode()
             self.sock.sendall((f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\n"
@@ -15111,7 +15082,7 @@ class Cdp:
     def version(port, end):
         """Chrome's /json/version, by HTTP on a socket of its own and before `end`: a slow answer holds nobody past it,
         and no proxy of the environment comes between. At most 64 KiB."""
-        with socket.create_connection(("127.0.0.1", port), timeout=max(0.1, end - time.monotonic())) as sock:
+        with cdp_connection(port, timeout=max(0.1, end - time.monotonic())) as sock:
             sock.sendall(f"GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode())
             said, length = b"", None
             while length is None or len(said.partition(b"\r\n\r\n")[2]) < length:
@@ -15212,13 +15183,12 @@ class Cdp:
 
 
 def cdp_browser_close(port, timeout=5.0):
-    """Chrome's own end (Browser.close, D10): it keeps its cookies, session cookies too. False where no process of
-    this agent listens on its port (Cdp), or it did not take the call."""
+    """Ask the broker to save this task's ordinary pages and close its browser."""
     try:
-        with Cdp(port, timeout) as cdp:
-            cdp.send({"id": 1, "method": "Browser.close"})
+        task = browser_pages_read()
+        vault_call({"op": "browser_close", **({"task": list(task[:2])} if task else {})}, timeout=timeout)
         return True
-    except (OSError, ValueError, CdpError):
+    except Refused:
         return False
 
 
@@ -15240,71 +15210,6 @@ def browser_clears_write(path, clears):
         os.remove(new)
     write_private(new, json.dumps(clears, sort_keys=True))
     os.replace(new, path)
-
-
-def cookie_domain_of(host, cookies):
-    """The cookie domain of an origin's host (S2): the shortest parent domain among the cookies that Chrome sends to
-    it. Chrome refuses a cookie on a public suffix, so it is never one; the host itself where it has none."""
-    sent = [c["domain"].lstrip(".") for c in cookies
-            if (host == c["domain"].lstrip(".") or c["domain"].startswith(".") and host.endswith(c["domain"]))]
-    return min(sent, key=len) if sent else host
-
-
-def cdp_clear(cdp, session, clear, own=None, closed=None):
-    """One clear (lifecycle.browser_clear_valid) in this agent's running Chrome (S2).
-    - First each page of the cleared sites closes: an open page keeps its login in its memory and sets its cookies
-      again. Target.closeTarget runs no unload handler, so no page can stop it with a dialog. `own`, the clear's own
-      blank page, stays, so that Chrome never closes its last window and ends.
-    - Then, for each origin, each cookie of its cookie domain and of that domain's subdomains, partitioned ones too;
-      each named cookie of an embedded domain, as Chrome lists it by its name, its exact domain and its partition
-      (none, or the top-level site that the clear names), and its path where the clear names one.
-    - Then the other storage of each origin, localStorage included. Storage.clearDataForOrigin keeps the domain's
-      cookies (probe 2), and it answers only in a page's session (live).
-    Raises CdpError when a deleted cookie stayed with its value (CdpLost when the connection failed). A cookie that
-    a page set again, with a new value, is no login of the grant that ended. Each page that it closes goes into
-    `closed` at once, also when it raises later: such a page may be still on its way out."""
-    def named(c, n):        # a cookie with no partition in the record is the unpartitioned one: another site's own
-        return c.get("name") == n["name"] and c.get("domain") == n["domain"] and \
-            ("path" not in n or c.get("path") == n["path"]) and \
-            (c.get("partitionKey") or {}).get("topLevelSite") == (n.get("partitionKey") or {}).get("topLevelSite")
-
-    def ident(c):
-        return (c.get("name"), c.get("domain"), c.get("path"), json.dumps(c.get("partitionKey"), sort_keys=True),
-                c.get("value"))
-    cookies = cdp.call("Storage.getCookies").get("cookies") or []
-    bases = {cookie_domain_of(urllib.parse.urlsplit(o).hostname, cookies) for o in clear["origins"]}
-    within = lambda host: any(host == b or host.endswith("." + b) for b in bases)
-    sent, closed = [], set() if closed is None else closed
-    for target in cdp.call("Target.getTargets").get("targetInfos") or []:
-        url = target.get("url") if isinstance(target, dict) else None
-        if isinstance(url, str) and target.get("type") == "page" and target.get("targetId") != own and \
-                within(urllib.parse.urlsplit(url).hostname or ""):
-            try:
-                closed.add(target["targetId"])          # before the call: a close that took and then lost its answer
-                cdp.call("Target.closeTarget", {"targetId": target["targetId"]})
-                sent.append(target["targetId"])
-            except CdpLost:
-                raise
-            except (CdpError, KeyError, TypeError):                     # one that is gone already: the check decides
-                pass
-    end = time.monotonic() + BROWSER_PAGES_WAIT      # a page goes a moment after its close: the deletes wait for it
-    while sent and time.monotonic() < end:
-        now = {t.get("targetId") for t in cdp.call("Target.getTargets").get("targetInfos") or [] if isinstance(t, dict)}
-        if not now & set(sent):
-            break
-        time.sleep(0.1)
-    doomed = [c for c in cdp.call("Storage.getCookies").get("cookies") or []
-              if within(str(c.get("domain")).lstrip(".")) or any(named(c, n) for n in clear["cookies"])]
-    for c in doomed:
-        cdp.call("Network.deleteCookies", {"name": c["name"], "domain": c["domain"], "path": c["path"],
-                                           **({"partitionKey": c["partitionKey"]} if c.get("partitionKey") else {})},
-                 session)
-    for origin in clear["origins"]:     # in the page's session: on the browser's own target Chrome 158 answers
-        cdp.call("Storage.clearDataForOrigin", {"origin": origin, "storageTypes": "all"}, session)  # "Internal error"
-    gone = {ident(c) for c in doomed}
-    left = [c for c in cdp.call("Storage.getCookies").get("cookies") or [] if ident(c) in gone]
-    if left:
-        raise CdpError(f"{len(left)} cookie(s) of a login whose grant ended stayed")
 
 
 def drop_session_files(profile, flag):
@@ -15353,19 +15258,20 @@ def screen_arguments(key, write_end):
 
 
 def cmd_browser_run(args):
-    """The agent's browser unit's own program (browser_unit_text), as the agent: a new screen key, Xvfb on a display
+    """Start the root-installed unit as the paired browser user: a new screen key, Xvfb on a display
     that it chooses itself (-displayfd, screen_display) with no TCP, Openbox, and Chrome on the agent's DevTools port
     with its own profile, with no session bus; the profile's session files go first (D5), except where the helper
     left a one-shot flag (keep-session) for a start with the task's own pages, so that Chrome restores them
     (RestoreOnStartup, D12).
     When Chrome ends, the rest ends, and the unit's result is Chrome's."""
+    agent = browser_owner()
     run = browser_folder()
     os.makedirs(run, mode=0o700, exist_ok=True)
     profile = browser_profile()
     os.makedirs(profile, mode=0o700, exist_ok=True)
     os.chmod(profile, 0o700)
     drop_session_files(profile, os.path.join(run, "keep-session"))
-    port = browser_port()
+    port = browser_port(agent)
     if not port:
         sys.exit("this agent has no DevTools port in /etc/fleet-browser/ports")
     key, cookie = os.path.join(run, "screen-key"), secrets.token_hex(16)
@@ -15416,11 +15322,25 @@ def cmd_browser_run(args):
     # (its own session log, live on 17 November 2026): so a wait's end brought back no page.
     openbox = subprocess.Popen(["openbox"], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                stderr=subprocess.DEVNULL)
-    chrome = subprocess.Popen([BROWSER_CHROME, f"--user-data-dir={profile}", f"--remote-debugging-port={port}",
-                               "--no-first-run", "--no-default-browser-check", "--password-store=basic",
-                               "--disable-back-forward-cache", "--hide-crash-restore-bubble",
-                               f"--window-size={BROWSER_SCREEN.replace('x', ',')}", "--window-position=0,0",
-                               "about:blank"], env=env, stdin=subprocess.DEVNULL)
+    try:
+        with open(os.path.join(run, "locale"), encoding="utf-8") as f:
+            lang, zone = json.load(f)
+        if lang:
+            env["LANG"] = lang
+        if zone:
+            env["TZ"] = zone
+    except FileNotFoundError:
+        pass
+    with open(os.path.join(run, "port.lock"), "a") as lock:
+        # The server's live proof can bind this port while Chrome is stopped.
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        chrome = subprocess.Popen([BROWSER_CHROME, f"--user-data-dir={profile}", "--remote-debugging-address=127.0.0.1",
+                                   f"--remote-debugging-port={port}", "--no-first-run", "--no-default-browser-check",
+                                   "--password-store=basic", "--disable-back-forward-cache", "--hide-crash-restore-bubble",
+                                   f"--window-size={BROWSER_SCREEN.replace('x', ',')}", "--window-position=0,0",
+                                   "about:blank"], env=env, stdin=subprocess.DEVNULL)
+        while chrome.poll() is None and not listening_inodes(port, os.getuid()):
+            time.sleep(0.1)  # systemd's browser-ready step bounds the start
     code = chrome.wait()
     gone()
     for process in (openbox, xvfb):
@@ -15444,39 +15364,7 @@ def screen_shown(run):
 
 # what desktop.Publisher runs for a Linux agent's live view: this file's screen-capture, as the browser unit runs it
 LINUX_CAPTURE = [sys.executable, *isolated_python(), os.path.join(KIT, "fleet.py"), "screen-capture"]
-FFMPEG = "/usr/bin/ffmpeg"      # the package's program (S1b installs ffmpeg), by its path, never by PATH
-CAPTURE_SECONDS = 1.0           # between two frames of the live view, as the Mac's capture program (FleetWorker.swift)
-X_SOCKETS = "/tmp/.X11-unix"    # where an X server of this machine listens: the socket file X<display>
-
-
-def capture_arguments(width, height):
-    """ffmpeg's arguments for one frame of the live view (build plan 04, S7): the raw picture of a screen of this
-    size on its input (X's own ZPixmap of depth 24: blue, green, red and a spare byte) as one JPEG on its output.
-    It takes no input from the terminal, reads no sound, opens no screen and writes no file."""
-    return [FFMPEG, "-nostdin", "-loglevel", "error", "-f", "rawvideo", "-pixel_format", "bgr0",
-            "-video_size", f"{width}x{height}", "-i", "-", "-frames:v", "1", "-q:v", "5", "-f", "mjpeg", "-"]
-
-
-def screen_cookie(key, display):
-    """The cookie of display `display` in the screen's key file (xauth's own format: for each entry a family and four
-    counted fields, the address, the number, the name and the data), or None."""
-    try:
-        with open(key, "rb") as f:
-            data = f.read(1 << 16)
-    except OSError:
-        return None
-    at = 0
-    while at + 2 <= len(data):
-        at, fields = at + 2, []
-        for _ in range(4):
-            if at + 2 > len(data):
-                return None
-            size = int.from_bytes(data[at:at + 2], "big")
-            fields.append(data[at + 2:at + 2 + size])
-            at += 2 + size
-        if fields[1] == str(display).encode() and fields[2] == b"MIT-MAGIC-COOKIE-1":
-            return fields[3]
-    return None
+CAPTURE_SECONDS = 1.0
 
 
 def peer_uid(sock):
@@ -15494,104 +15382,34 @@ def peer_uid(sock):
     return None
 
 
-MAX_SCREEN = 32 << 20           # bytes of one raw picture that the capture takes (a 1280x800 screen has 4,096,000)
-
-
-def screen_picture(display, key, wait=5.0):
-    """(width, height, the raw picture) of the agent's own screen, read from its X server with the protocol's own
-    GetImage, or None. It connects to the socket file of the display in X_SOCKETS, never to the abstract name
-    (which another OS user can bind while no Xvfb of the agent holds it), and **it sends the screen's cookie only
-    where the kernel says that the process at the other end runs as this OS user** (peer_uid): another user's X
-    server on that number gets nothing, and its picture is never shown. So the capture needs nothing of the
-    screen's own sockets (screen_arguments keeps the abstract one). No shared memory: the picture comes through
-    the socket.
-
-    Not ffmpeg's x11grab: it puts each picture in a System V memory segment of mode 777, which every OS user of the
-    server reads and writes, and on a screen with no MIT-SHM (cmd_browser_run) ffmpeg 6.1.1 gives no frame at all
-    (measured on x86 Ubuntu 24.04, 21 November 2026). The pointer is not in the picture."""
-    cookie = screen_cookie(key, display)
-    if not cookie:
-        return None
-    name = b"MIT-MAGIC-COOKIE-1"
-    pad = lambda b: b + b"\0" * (-len(b) % 4)
-
-    def take(sock, n):
-        out = bytearray()
-        while len(out) < n:
-            part = sock.recv(min(1 << 20, n - len(out)))
-            if not part:
-                raise OSError("the screen closed the connection")
-            out += part
-        return bytes(out)
-    try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-            sock.settimeout(wait)
-            sock.connect(os.path.join(X_SOCKETS, f"X{display}"))
-            if peer_uid(sock) != os.getuid():
-                return None
-            sock.sendall(b"l\0" + struct.pack("<HHHHH", 11, 0, len(name), len(cookie), 0) + pad(name) + pad(cookie))
-            head = take(sock, 8)
-            if head[0] != 1:
-                return None
-            setup = take(sock, struct.unpack("<H", head[6:8])[0] * 4)
-            vendor, = struct.unpack("<H", setup[16:18])
-            screens, formats, order = setup[20], setup[21], setup[22]
-            at = 32 + len(pad(b"x" * vendor))
-            depths = {setup[at + 8 * n]: setup[at + 8 * n + 1] for n in range(formats)}     # depth: bits of a pixel
-            at += 8 * formats
-            root, = struct.unpack("<I", setup[at:at + 4])
-            width, height = struct.unpack("<HH", setup[at + 20:at + 24])
-            depth = setup[at + 38]
-            if not screens or order != 0 or depth != 24 or depths.get(24) != 32 or \
-                    not 0 < width * height * 4 <= MAX_SCREEN:
-                return None
-            sock.sendall(struct.pack("<BBHIhhHHI", 73, 2, 5, root, 0, 0, width, height, 0xffffffff))
-            answer = take(sock, 32)
-            size = struct.unpack("<I", answer[4:8])[0] * 4
-            if answer[0] != 1 or size != width * height * 4:
-                return None
-            return width, height, take(sock, size)
-    except (OSError, struct.error, IndexError):
-        return None
-
-
-def screen_of_task(run, db, task):
-    """The display number of the agent's own screen while it shows task `task` of the hub's database `db`, else
-    None (build plan 04, S7). Each is read anew for each frame:
-
-    - **The Chrome on it is this task's**: the helper named its pages for this task (browser_pages_read), and no start
-      of the unit came since (the screen key's mark), as Helper.browser_pages_mine reads it. So the Chrome of an
-      earlier task, which a task that waits for its browser's start still finds there, never shows under a new task.
-    - **The agent's browser unit runs** (systemd's own word). With the unit down no X server of the agent holds the
-      display's number, and any OS user of the server can start one there (screen_picture then refuses it too)."""
-    said = browser_pages_read()
-    if not said or said[:2] != (db, task) or said[3] != screen_key_mark():
-        return None
-    display = screen_shown(run)
-    return display if display and browser_unit_state() == "active" else None
-
-
 def screen_frame(run, db, task):
-    """One line of the live view for desktop.Publisher, as the Mac's capture program gives it: the agent's own screen
-    now (the display and the key of browser-run, in its folder `run`) as a JPEG in base64 with its time. None, and so
-    no line, while the screen does not show this task (screen_of_task), where the screen gives no picture
-    (screen_picture), and where ffmpeg gives no whole JPEG of at most the size that the hub takes: the owner's view
-    then says that it waits. It never says `unavailable`, which the owner's apps explain with a Mac's worker
-    installer and screen permission."""
-    display = screen_of_task(run, db, task)
-    picture = screen_picture(display, os.path.join(run, "screen-key")) if display else None
-    if not picture:
+    """The visible page of this task, through the same filter as its MCP client."""
+    pages = browser_pages_read()
+    if not pages or pages[:2] != (db, task) or pages[3] != screen_key_mark():
         return None
     try:
-        shot = subprocess.run(capture_arguments(*picture[:2]), input=picture[2], stdout=subprocess.PIPE,
-                              stderr=subprocess.DEVNULL, timeout=10)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    image = shot.stdout or b""
-    if shot.returncode != 0 or not image.startswith(b"\xff\xd8\xff") or not image.endswith(b"\xff\xd9") or \
-            len(image) > MAX_FRAME:
-        return None
-    return {"status": "live", "image": base64.b64encode(image).decode("ascii"), "captured_at": time.time()}
+        with Cdp(browser_port(), 5) as cdp:
+            if cdp.browser != pages[2]:
+                return None
+            for target in cdp.call("Target.getTargets").get("targetInfos", []):
+                if target.get("type") != "page":
+                    continue
+                session = cdp.call("Target.attachToTarget", {"targetId": target["targetId"],
+                                                             "flatten": True})["sessionId"]
+                try:
+                    if not cdp.call("Fleet.visibility", {}, session).get("visible"):
+                        continue
+                    data = cdp.call("Page.captureScreenshot", {"format": "jpeg", "quality": 70}, session)["data"]
+                    raw = base64.b64decode(data, validate=True)
+                    if len(raw) <= MAX_FRAME and raw.startswith(b"\xff\xd8\xff") and raw.endswith(b"\xff\xd9"):
+                        return {"status": "live", "image": data, "captured_at": time.time()}
+                except CdpError:
+                    continue
+                finally:
+                    cdp.call("Target.detachFromTarget", {"sessionId": session})
+    except (Refused, KeyError, ValueError, CdpError, OSError):
+        pass
+    return None
 
 
 def cmd_screen_capture(args, rounds=None):
@@ -15614,12 +15432,65 @@ def cmd_screen_capture(args, rounds=None):
             time.sleep(CAPTURE_SECONDS)
 
 
-def cmd_vnc_run(args):
-    """fleet_vnc.service's own program (vnc_unit_text), as the agent: x11vnc on the screen that browser-run started
-    (its display and its key), with vnc_arguments. It stops when no screen runs, no port is the agent's, or no new
-    password waits for it."""
+def trim_browser_caches(most=None):
+    """A profile above `most` bytes (BROWSER_PROFILE_MOST) loses Chrome's caches before its browser starts (S2):
+    DiskCacheSize bounds the HTTP cache only."""
+    most = BROWSER_PROFILE_MOST if most is None else most
+    profile = browser_profile()
+    size = 0
+    for root, _dirs, files in os.walk(profile):
+        for name in files:
+            with contextlib.suppress(OSError):
+                size += os.lstat(os.path.join(root, name)).st_size
+    if size <= most:
+        return
+    for name in ("Cache", "Code Cache", "GPUCache", os.path.join("Service Worker", "CacheStorage"),
+                 os.path.join("Service Worker", "ScriptCache")):
+        shutil.rmtree(os.path.join(profile, "Default", name), ignore_errors=True)
+
+def cmd_browser_control(args):
+    """Run inside the private browser account with fixed paths and bounded input."""
+    agent = browser_owner()
     run = browser_folder()
-    port = lifecycle.screen_port()
+    os.makedirs(run, mode=0o700, exist_ok=True)
+    key = os.path.join(run, "screen-key")
+    if args.action == "mark":
+        if os.path.exists(key):
+            mark = os.stat(key)
+            print(f"{mark.st_ino}:{mark.st_mtime_ns}")
+    elif args.action == "purge":
+        if not listening_inodes(browser_port(agent) or 0, os.getuid()) and os.path.isdir(browser_profile()):
+            shutil.rmtree(browser_profile())
+    elif args.action == "vnc-cancel":
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(os.path.join(run, VNC_PASSWORD))
+    elif args.action == "vnc-password":
+        password = "".join(secrets.choice(VNC_LETTERS) for _ in range(8))
+        write_private(os.path.join(run, VNC_PASSWORD), password + "\n")
+        print(password)
+    elif args.action in ("fresh", "keep"):
+        lang, zone = json.loads(sys.stdin.buffer.readline(256))
+        if lang is not None and not re.fullmatch(r"[a-z]{2,3}(?:_[A-Z]{2})?\.UTF-8", lang):
+            raise Refused("invalid browser language")
+        if zone is not None and (not re.fullmatch(r"[a-zA-Z0-9_+-]+(?:/[a-zA-Z0-9_+-]+){0,2}", zone)
+                                 or not os.path.isfile(os.path.join("/usr/share/zoneinfo", zone))):
+            raise Refused("invalid browser time zone")
+        write_private(os.path.join(run, "locale"), json.dumps([lang, zone]))
+        flag = os.path.join(run, "keep-session")
+        if args.action == "keep":
+            write_private(flag, "")
+        else:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(flag)
+            trim_browser_caches()
+
+
+def cmd_vnc_run(args):
+    """Run x11vnc as the browser user. The broker prepares the visible page and closes agent
+    connections before the VNC listener opens. x11vnc takes the private display key and the one-time password."""
+    run = browser_folder()
+    agent = browser_owner()
+    port = lifecycle.screen_port(agent)
     if not port:
         sys.exit("this agent has no screen-sharing port in /etc/fleet-browser/ports")
     display = screen_shown(run)
@@ -15628,16 +15499,30 @@ def cmd_vnc_run(args):
     secret = os.path.join(run, VNC_PASSWORD)
     if not os.path.isfile(secret):
         sys.exit("no new one-time password waits for this start")
-    os.execv(X11VNC, vnc_arguments(display, os.path.join(run, "screen-key"), port, secret))
+    path = "/run/fleet-browser/" + browser_suffix(agent) + "/vnc.sock"
+    with open(os.path.join(run, "screen-port.lock"), "a") as lock:
+        # A reading releases this lock after its short proof. Keep it through exec
+        # so the proof can never take the port between this reservation and x11vnc.
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with broker_socket(path, 12, time.monotonic() + 1) as broker:
+            if peer_uid(broker) != pwd.getpwnam("fleet-vault").pw_uid:
+                raise Refused("the take-over socket does not belong to the vault")
+            broker.sendall(b'{"op":"browser_takeover"}\n')
+            with broker.makefile("rb") as stream:
+                reply = stream.readline(4096)
+            if not reply.endswith(b"\n") or json.loads(reply).get("ok") is not True:
+                raise Refused("the vault could not prepare a private take-over")
+        os.set_inheritable(lock.fileno(), True)
+        os.execv(X11VNC, vnc_arguments(display, os.path.join(run, "screen-key"), port, secret))
 
 
 def cmd_browser_ready(args, wait=10.0, proc="/proc", cgroups="/sys/fs/cgroup"):
     """The browser unit's ExecStartPost (D11): within `wait` seconds, a socket of a process of this unit's own
     cgroup listens on 127.0.0.1:<the agent's port>; else the start fails. An answer of /json/version proves nothing:
     with the port taken by another process of the agent, Chrome goes to [::1] and that process answers."""
-    port = browser_port()
+    port = lifecycle.screen_port(browser_owner()) if getattr(args, "screen", False) else browser_port(browser_owner())
     if not port:
-        sys.exit("this agent has no DevTools port")
+        sys.exit("this agent has no assigned browser port")
     try:
         with open(f"{proc}/self/cgroup", encoding="ascii") as f:
             path = next(line.split(":", 2)[2].strip() for line in f if line.startswith("0::"))
@@ -17403,7 +17288,11 @@ def main():
     p.set_defaults(fn=cmd_run)
     p = sub.add_parser("start"); p.add_argument("agent"); p.set_defaults(fn=cmd_start)
     p = sub.add_parser("browser-run"); p.set_defaults(fn=cmd_browser_run)          # build plan 04, D5: the unit's own
+    p = sub.add_parser("browser-control")
+    p.add_argument("action", choices=["keep", "fresh", "mark", "purge", "vnc-password", "vnc-cancel"])
+    p.set_defaults(fn=cmd_browser_control)
     p = sub.add_parser("browser-ready"); p.set_defaults(fn=cmd_browser_ready)      # and its start's check (D11)
+    p.add_argument("--screen", action="store_true")
     p = sub.add_parser("screen-capture"); p.set_defaults(fn=cmd_screen_capture)    # build plan 04, S7: the live view
     p.add_argument("--db", required=True); p.add_argument("--task", required=True)
     p = sub.add_parser("vnc-run"); p.set_defaults(fn=cmd_vnc_run)                  # build plan 04, S6: the take-over

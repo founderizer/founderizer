@@ -649,8 +649,10 @@ class Texts(unittest.TestCase):
                      "set browser { type uid . inet_service; }",
                      "ip daddr 127.0.0.1 meta skuid . tcp dport @browser return",
                      "ip6 daddr ::1 meta skuid . tcp dport @browser return",
+                     "ip daddr 127.0.0.1 meta skuid . tcp dport @screen return",
                      "ip daddr 127.0.0.1 meta skuid . tcp dport @browser accept",
                      "ip6 daddr ::1 meta skuid . tcp dport @browser accept",
+                     "ip daddr 127.0.0.1 meta skuid . tcp dport @screen accept",
                      # a sub-uid of an agent in a user namespace of its own meets a refusal, not no rule at all
                      "set subagents { type uid; flags interval; }", "meta skuid @subagents jump sub_out"):
             self.assertIn(line, text)
@@ -743,10 +745,12 @@ class Texts(unittest.TestCase):
                                 "fleet-ana:300000:10\nfleet-bo:1000:100\nfleet-ana:0:3\nfleet-bo:4294967000:9999\n")
         uids = {"fleet-ana": 2001, "fleet-bo": 2002, "fleet-vault": 999}
         with patch.object(vault, "EGRESS_BROWSER", ports), patch.object(vault, "EGRESS_SUBUID", subuid), \
+                patch.object(vault, "egress_browser_uid", {"fleet-ana": 3001, "fleet-bo": 3002}.get), \
                 patch.object(vault, "egress_uid_of", uids.get), patch.object(vault, "EGRESS_OWNER", os.getuid()), \
                 patch.object(vault, "EGRESS_KEPT_CONF", os.path.join(folder, "ports.json")), \
                 patch.object(vault.pwd, "getpwuid", lambda uid: types.SimpleNamespace(
-                    pw_name={2001: "fleet-ana", 2002: "fleet-bo"}[uid])), \
+                    pw_name={2001: "fleet-ana", 2002: "fleet-bo", 3001: "fleet-browser-ana",
+                             3002: "fleet-browser-bo"}[uid])), \
                 patch.object(vault.pwd, "getpwall", lambda: [types.SimpleNamespace(pw_uid=u) for u in (0, 1050, 2001,
                                                                                                      2002)]):
             elements = vault.egress_elements(dict(self.CONF), agents=[2001, 2002])
@@ -776,20 +780,22 @@ class Texts(unittest.TestCase):
             Path(subuid_sibling).write_text("fleet-ana:100000:65536\nfleet-bo:150000:65536\n")
             with self.assertRaisesRegex(vault.EgressSubuidOverlap, "overlap 100000-165535 of fleet-ana"):
                 vault.egress_subids([2001, 2002], path=subuid_sibling, strict=True)
-            Path(subuid).write_text("fleet-ana:100000:65536\n2002:165536:65536\nfleet-cy:231072:65536\n")
-            elements = vault.egress_elements(dict(self.CONF), agents=[2001, 2002])
-            self.assertEqual(elements["agents"], ["2001", "2002"])
-            self.assertEqual(elements["browser"], ["2001 . 9301", "2002 . 9304"])
+            subjects = [2001, 2002, 3001, 3002]
+            Path(subuid).write_text("fleet-ana:100000:65536\n2002:165536:65536\nfleet-browser-ana:231072:65536\n")
+            elements = vault.egress_elements(dict(self.CONF), agents=subjects)
+            self.assertEqual(elements["agents"], ["2001", "2002", "3001", "3002"])
+            self.assertEqual(elements["browser"], ["3001 . 9301", "3002 . 9304"])
+            self.assertEqual(elements["subagents"], ["100000-296607"])
             # the port of an agent's browser step goes into the set step, and a user that is no agent user gets none
             # (egress_step_ports holds the rule of the step lines); each row gives its DevTools port to the set
             # browser and its screen port to the set screen; the guarded ports are exactly those of the three sets
             Path(ports).write_text("fleet-ana 9301 5911\nfleet-bo 9304 5914\nfleet-ana step 9501\nfleet-cy step 9502\n")
-            both = {"browser": ["2001 . 9301", "2002 . 9304"], "screen": ["2001 . 5911", "2002 . 5914"],
+            both = {"browser": ["3001 . 9301", "3002 . 9304"], "screen": ["3001 . 5911", "3002 . 5914"],
                     "step": ["2001 . 9501"]}
-            self.assertEqual(vault.egress_browser_ports([2001, 2002]), both)
-            elements = vault.egress_elements(dict(self.CONF), agents=[2001, 2002])
+            self.assertEqual(vault.egress_browser_ports(subjects), both)
+            elements = vault.egress_elements(dict(self.CONF), agents=subjects)
             self.assertEqual((elements["step"], elements["screen"], elements["guarded"]),
-                             (["2001 . 9501"], ["2001 . 5911", "2002 . 5914"],
+                             (["2001 . 9501"], ["3001 . 5911", "3002 . 5914"],
                               ["5911", "5914", "9301", "9304", "9501"]))
             # ports.py's ports.json there and refused (no user names): the step's proxy keeps ports.py's defaults, so
             # its lines differ from the gate's by the hub's port 9550 (ana 9550 and bo 9551 for the proxy, ana 9551 for
@@ -797,8 +803,8 @@ class Texts(unittest.TestCase):
             Path(folder, "ports.json").write_text('{"ports": 1, "hub_port": 9550}')
             Path(ports).write_text("fleet-ana 9301 5911\nfleet-bo 9304 5914\nfleet-ana step 9550\nfleet-ana step 9551\n"
                                    "fleet-bo step 9551\n")
-            self.assertEqual(vault.egress_browser_ports([2001, 2002]), dict(both, step=[]))
-            self.assertEqual(vault.egress_elements(dict(self.CONF), agents=[2001, 2002])["guarded"],
+            self.assertEqual(vault.egress_browser_ports(subjects), dict(both, step=[]))
+            self.assertEqual(vault.egress_elements(dict(self.CONF), agents=subjects)["guarded"],
                              ["5911", "5914", "9301", "9304"])
             # a hub whose port is in a browsers' range goes on answering its local clients: a port that ports.py keeps
             # is never guarded, and a row on it gives no pair, as a step line on it is void, so no port goes direct
@@ -807,44 +813,44 @@ class Texts(unittest.TestCase):
                                                   'connect", "hub_port": 9350}')
             os.chmod(folder, 0o755)
             Path(ports).write_text("fleet-ana 9350 5911\nfleet-bo 9304 5914\nfleet-bo step 9551\n")
-            elements = vault.egress_elements(dict(self.CONF), agents=[2001, 2002])
+            elements = vault.egress_elements(dict(self.CONF), agents=subjects)
             self.assertEqual((elements["browser"], elements["screen"], elements["guarded"]),
-                             (["2002 . 9304"], ["2002 . 5914"], ["5914", "9304", "9551"]))
+                             (["3002 . 9304"], ["3002 . 5914"], ["5914", "9304", "9551"]))
             # rows that name one port or one user twice give no pair at all, as lifecycle.browser_ports refuses such a
             # file: bo's pair of ana's DevTools port would pass bo's listener there
             for rows in ("fleet-ana 9301 5911\nfleet-bo 9301 5912\n", "fleet-ana 9301 5911\nfleet-ana 9302 5912\n",
                          "fleet-ana 9301 5911\nfleet-bo 9302 5911\n"):
                 Path(ports).write_text(rows + "fleet-bo step 9552\n")
-                self.assertEqual(vault.egress_browser_ports([2001, 2002]), {"browser": [], "screen": [], "step": []},
+                self.assertEqual(vault.egress_browser_ports(subjects), {"browser": [], "screen": [], "step": []},
                                  rows)
             Path(ports).write_text("fleet-ana 9301 5911\nfleet-bo 9304 5914\nfleet-ana step 9550\nfleet-ana step 9551\n"
                                    "fleet-bo step 9551\n")
             os.unlink(os.path.join(folder, "ports.json"))
-            self.assertEqual(vault.egress_browser_ports([2001, 2002])["step"], ["2001 . 9550", "2002 . 9551"])
+            self.assertEqual(vault.egress_browser_ports(subjects)["step"], ["2001 . 9550", "2002 . 9551"])
             # a line that is no UTF-8 is left out alone; the step's proxy reads the file as ASCII, so no step port
             Path(ports).write_bytes(b"fleet-ana 9301 5911\nfleet-\xff 9303 5913\nfleet-bo 9304 5914\n"
                                     b"fleet-ana step 9501\n")
-            self.assertEqual(vault.egress_browser_ports([2001, 2002]), dict(both, step=[]))
+            self.assertEqual(vault.egress_browser_ports(subjects), dict(both, step=[]))
             # only a regular file of root's that no other user can change: another names no port, and a FIFO does not
             # hold the step
             none = {"browser": [], "screen": [], "step": []}
             os.chmod(ports, 0o664)
-            self.assertEqual(vault.egress_browser_ports([2001, 2002]), none)
+            self.assertEqual(vault.egress_browser_ports(subjects), none)
             os.chmod(ports, 0o644)
             with patch.object(vault, "EGRESS_OWNER", os.getuid() + 1):
-                self.assertEqual(vault.egress_browser_ports([2001, 2002]), none)
+                self.assertEqual(vault.egress_browser_ports(subjects), none)
             os.symlink(ports, ports + ".link")
             os.mkfifo(ports + ".fifo")
             for other in (ports + ".link", ports + ".fifo"):
-                self.assertEqual(vault.egress_browser_ports([2001, 2002], path=other), none, other)
+                self.assertEqual(vault.egress_browser_ports(subjects, path=other), none, other)
             os.unlink(ports)
-            self.assertEqual(vault.egress_elements(dict(self.CONF), agents=[2001, 2002])["browser"], [])
-        self.assertEqual(elements["agents"], ["2001", "2002"])
+            self.assertEqual(vault.egress_elements(dict(self.CONF), agents=subjects)["browser"], [])
+        self.assertEqual(elements["agents"], ["2001", "2002", "3001", "3002"])
         self.assertEqual(elements["direct4"], ["100.64.0.1 . 8765", "100.64.0.1 . 9418"])
         text = vault.egress_load_text("TABLE\n", elements)
         self.assertTrue(text.startswith("TABLE\n"))
         self.assertNotIn("flush set", text)         # the whole table each time: no refresh of an interval set
-        self.assertIn("add element inet founderizer_egress agents { 2001, 2002 }\n", text)
+        self.assertIn("add element inet founderizer_egress agents { 2001, 2002, 3001, 3002 }\n", text)
         self.assertNotIn(" relays ", text)          # a set with no element gets no line
 
     def test_root_s_step_gives_an_agent_whose_sub_uids_hold_a_host_uid_a_range_of_its_own(self):
@@ -1948,6 +1954,14 @@ class ServiceRound(unittest.TestCase):
         self.assertEqual(self.asked, ["status", "counts", "policy"])
         server.Service.egress_round(self.svc)
         self.assertEqual(self.asked[3:], ["status", "counts"])             # the gate has that policy now
+
+    def test_browser_traffic_is_counted_for_its_paired_agent(self):
+        with patch.object(server.ports, "browser_uid", return_value=3333):
+            server.Service.egress_round(self.svc)
+        body = self.posts[-1][1]
+        self.assertEqual([(r["agent"], r["host"]) for r in body["rows"]],
+                         [("vps", "a.example.com"), ("vps", "b.example.com")])
+        self.assertEqual(body["other_users"], 0)
 
     def test_rows_that_the_hub_did_not_take_wait_for_the_next_round(self):
         self.hub_status = 503

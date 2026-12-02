@@ -150,6 +150,19 @@ class PortOwners(unittest.TestCase):
     def test_an_agent_user_on_the_gates_port_gives_no_client_a_handshake(self):
         self.assertNoHandshake(GATE)
 
+    def test_browser_table_reload_keeps_the_agent_step_and_dedicated_browser_ports_separate(self):
+        got = self.got["browser step"]
+        self.assertEqual(got["agent step"], "answer held by fleet-alpha", self.log)
+        self.assertEqual(got["root step"], "answer held by fleet-alpha", self.log)
+        self.assertEqual(got["other step"], "refused", self.log)
+        self.assertEqual(got["browser step"], "refused", self.log)
+        self.assertEqual(got["agent browser"], "refused", self.log)
+        self.assertEqual(got["root browser"], "answer held by fleet-browser-alpha", self.log)
+        self.assertEqual(got["browser client on DevTools"], "refused", self.log)
+        self.assertEqual(got["browser client on VNC"], "refused", self.log)
+        self.assertEqual(got["root VNC"], "answer held by fleet-browser-alpha", self.log)
+        self.assertIn(got["foreign step listener"], ("refused", "no handshake"), self.log)
+
     def test_the_ports_own_user_and_root_still_answer(self):
         for port in (HUB, GIT, GATE):
             self.assertAnswered(port)
@@ -261,6 +274,39 @@ def stop(proc):
     proc.wait(timeout=10)
 
 
+def probe_browser_step():
+    """Exercise the production table inside this container's network namespace only."""
+    sys.path.insert(0, KIT)  # a published checkout keeps this fixture under tests/
+    import ports
+    import tempfile
+    subprocess.run(["groupadd", "-f", ports.BROWSER_GROUP], check=True)
+    subprocess.run(["useradd", "-m", "-G", ports.BROWSER_GROUP, "-s", "/usr/sbin/nologin", "fleet-browser-alpha"],
+                   check=True)
+    with tempfile.NamedTemporaryFile(mode="w") as records:
+        records.write("fleet-alpha 9300 5910\nfleet-alpha step 9500\n")
+        records.flush()
+        rows, steps, kept = ports.browser_assignments(records.name)
+    rules = ports.browser_filter(rows, None, steps, kept)
+    for _ in range(2):
+        subprocess.run(["nft", "-f", "-"], input=rules, text=True, check=True)
+    got = {}
+    for port, listener, clients in ((9500, AGENT, (("agent step", AGENT), ("root step", "root"),
+                     ("other step", "other"), ("browser step", "fleet-browser-alpha"))),
+            (9300, "fleet-browser-alpha", (("agent browser", AGENT), ("root browser", "root"),
+                                            ("browser client on DevTools", "fleet-browser-alpha"))),
+            (5910, "fleet-browser-alpha", (("root VNC", "root"), ("browser client on VNC", "fleet-browser-alpha"))),
+            (9500, "other", (("foreign step listener", AGENT),))):
+        process, first = listen(listener, "127.0.0.1", port)
+        try:
+            if first != "listening":
+                raise AssertionError(first)
+            for case, client in clients:
+                got[case] = as_user(client, f"python3 -I /opt/port-rig/probe.py 127.0.0.1 {port}")
+        finally:
+            stop(process)
+    return got
+
+
 def inside(phase):
     got = {}
     sh("for i in $(seq 1 60); do systemctl is-system-running 2>/dev/null | grep -qE 'running|degraded' && break; "
@@ -283,6 +329,8 @@ useradd -m -u 2500 other
         with open(f"/opt/port-rig/{name}", "w") as f:
             f.write(text)
         os.chmod(f"/opt/port-rig/{name}", 0o644)
+    if phase == 1:
+        got["browser step"] = probe_browser_step()
     with open("/proc/net/if_inet6") as f:
         got["ipv6"] = any(line.startswith("0" * 31 + "1") for line in f)
     own_address = sh("hostname -I").split()[0]

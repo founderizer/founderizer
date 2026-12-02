@@ -1002,6 +1002,9 @@ class BrowserRead(unittest.TestCase):
         make this agent's proof hold."""
         self.assertEqual(lifecycle.browser_verdict("connected", False), "open")
         self.assertEqual(lifecycle.browser_verdict("refused", True), "holds")
+        def denied(*_args, **_kwargs):
+            raise PermissionError("local connect guard")
+        self.assertEqual(lifecycle.browser_connect(9300, connect=denied), "refused")
         for said in ("refused", "silent"):
             self.assertEqual(lifecycle.browser_verdict(said, False), "unread", said)
         tcp = ("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
@@ -1063,6 +1066,55 @@ class BrowserRead(unittest.TestCase):
                 self.assertEqual(svc.prove_port("fleet-alpha", port), verdict)
         self.assertEqual(asked, [(port, os.getuid())] * 2)
 
+    def test_the_owners_take_over_keeps_the_screen_that_its_table_proved(self):
+        """During the owner's take-over, x11vnc -once listens no more once it took the viewer, and its start holds the
+        screen's lock: the screen's try says `busy`. The reading keeps that screen verified, and the agent's own
+        `holds`, only while its VNC unit runs, its DevTools port holds in the same reading, and the proof file of
+        before said `holds` for this version of the table. Bug: the screen reads `unread` mid take-over,
+        verified_screens loses the agent, a server with one browser agent reads table_missing, and the owner's Mac
+        starts a root install while the owner types."""
+        import server
+        svc, keep, active = self.service(), self.root / "proof" / "state", set()
+        keep.parent.mkdir()
+        svc.run = lambda argv, **_: (0 if argv[:2] != ["systemctl", "is-active"] or argv[-1] in active else 3, "", "")
+
+        class Locked:        # the screen's proof as it answers while x11vnc holds the lock
+            def __init__(self, *_a, **_k):
+                read, write = os.pipe()
+                os.write(write, b"locked\n")
+                os.close(write)
+                self.stdout, self.stdin = os.fdopen(read), io.StringIO()
+
+            def wait(self, timeout=None):
+                return 0
+        svc.popen, svc.listening = Locked, (lambda port, uid: False)
+        self.assertEqual(svc.prove_port("fleet-browser-alpha", 5910, lock="screen"), "busy")
+        self.assertEqual(svc.prove_port("fleet-browser-alpha", 9300), "unread")
+        parts = {"state": "ready", "files": {"ports": "ab" * 32},
+                 "ports": [{"user": "fleet-alpha", "devtools": 9300, "screen": 5910}]}
+        with patch.object(svc, "prove_port", side_effect=["holds", "holds"]):
+            self.assertEqual(svc.browser_proof(dict(parts), keep=str(keep))["verified_screens"], {"fleet-alpha": 5910})
+        active.add("fleet-vnc@alpha.service")
+        for _ in range(2):          # each reading of the same take-over
+            with patch.object(svc, "prove_port", side_effect=["holds", "busy"]):
+                got = svc.browser_proof(dict(parts), keep=str(keep))
+            self.assertEqual((got["state"], got["verified_screens"], got["proof"]["holds"]),
+                             ("ready", {"fleet-alpha": 5910}, 1))
+            self.assertEqual(keep.read_text(), f"{'ab' * 32}\nfleet-alpha holds\n")
+        for before, devtools, version, unit in (("unread", "holds", "ab", True), ("holds", "unread", "ab", True),
+                                                ("holds", "holds", "cd", True), ("holds", "holds", "ab", False)):
+            keep.write_text(f"{'ab' * 32}\nfleet-alpha {before}\n")
+            (active.add if unit else active.discard)("fleet-vnc@alpha.service")
+            with patch.object(svc, "prove_port", side_effect=[devtools, "busy"]):
+                got = svc.browser_proof(dict(parts, files={"ports": version * 32}), keep=str(keep))
+            self.assertEqual((got["state"], got["verified_screens"]), ("table_missing", {}),
+                             (before, devtools, version, unit))
+        keep.write_text(f"{'ab' * 32}\nfleet-alpha holds\n")
+        os.utime(keep, (time.time() - lifecycle.BROWSER_PROOF_AGE - 60,) * 2)     # a proof of long ago proves nothing
+        active.add("fleet-vnc@alpha.service")
+        with patch.object(svc, "prove_port", side_effect=["holds", "busy"]):
+            self.assertEqual(svc.browser_proof(dict(parts), keep=str(keep))["verified_screens"], {})
+
     def test_no_proof_while_the_macs_step_writes_the_ports(self):
         """The step of the owner's Mac moves a new ports file into place and then loads its table, under a lock: a
         reading in that moment would find a new port with no rule yet, call the table missing and stop every agent's
@@ -1086,7 +1138,7 @@ class BrowserRead(unittest.TestCase):
         self.assertEqual((busy["proof"], busy["proof_kept"], busy["worker"]),
                          ({"holds": 0, "open": 0, "unread": 2}, True, os.getuid()))
         self.assertEqual(kept.splitlines()[1:], ["fleet-alpha unread", "fleet-beta unread"])
-        self.assertEqual((free["proof"], tried), ({"holds": 2, "open": 0, "unread": 0}, ["fleet-alpha", "fleet-beta"]))
+        self.assertEqual((free["proof"], tried), ({"holds": 2, "open": 0, "unread": 0}, ["fleet-browser-alpha", "fleet-browser-beta"] * 2))
 
     def test_a_table_that_is_not_loaded_stops_the_agents_browsers(self):
         """The service's proof (server.Service.browser_proof), one verdict for each agent: one port that connects is a
@@ -1113,18 +1165,20 @@ class BrowserRead(unittest.TestCase):
         parts = {"state": "ready", "files": {"ports": "ab" * 32}, "ports": [
             {"user": "fleet-alpha", "devtools": 9300, "screen": 5910},
             {"user": "fleet-beta", "devtools": 9301, "screen": 5911}]}
-        with patch.object(svc, "prove_port", side_effect=["holds", "unread"]):
+        with patch.object(svc, "prove_port", side_effect=["holds", "holds", "holds", "unread"]):
             got = svc.browser_proof(dict(parts), keep=str(keep))
         self.assertEqual((got["proof"], got["proof_kept"]), ({"holds": 1, "open": 0, "unread": 1}, False))
         keep.parent.mkdir()
         for says, state, stops in ((["holds", "unread"], "ready", 0), (["unread", "open"], "table_missing", 2)):
             ran.clear()
-            with patch.object(svc, "prove_port", side_effect=says):
+            with patch.object(svc, "prove_port", side_effect=["holds", "holds", *says]):
                 got = svc.browser_proof(dict(parts), keep=str(keep))
             self.assertEqual((got["state"], got["proof_kept"]), (state, True))
+            self.assertEqual(got["verified_screens"], {"fleet-alpha": 5910} if says[0] == "holds" else {})
             self.assertEqual(keep.read_text(), f"{'ab' * 32}\nfleet-alpha {says[0]}\nfleet-beta {says[1]}\n")
-            self.assertEqual(len([a for a in ran if a[-3:] == ["stop", "fleet_browser.service", "fleet_vnc.service"]]),
-                             stops)
+            self.assertEqual(sorted(a[-1] for a in ran if a[-2] == "stop" and "@" in a[-1]),
+                             sorted(f"fleet-{kind}@{agent}.service" for kind in ("browser", "vnc")
+                                    for agent in ("alpha", "beta")) if stops else [])
             self.assertEqual(len([a for a in ran if a[-2:] == ["stop", "fleet-step-T-*.scope"]]), stops)
         stepped = dict(parts, step_ports={"fleet-beta": 9512})
         for says, state, counts in ((["holds", "holds", "holds"], "ready", dict(holds=2, open=0, unread=0)),
@@ -1133,11 +1187,12 @@ class BrowserRead(unittest.TestCase):
             ran.clear()
             seen.clear()
             tried = []
-            with patch.object(svc, "prove_port", side_effect=lambda user, port, lock, said=iter(says): tried.append(
+            with patch.object(svc, "prove_port", side_effect=lambda user, port, lock, said=iter([*says[:2], "holds", "holds", says[2]]): tried.append(
                     (user, port, lock)) or next(said)):
                 got = svc.browser_proof(dict(stepped), keep=str(keep))
-            self.assertEqual(tried, [("fleet-alpha", 9300, "fleet-browser/port.lock"),     # the browser start's lock
-                                     ("fleet-beta", 9301, "fleet-browser/port.lock"),
+            self.assertEqual(tried, [("fleet-browser-alpha", 9300, "fleet-browser/port.lock"),     # the browser start's lock
+                                     ("fleet-browser-beta", 9301, "fleet-browser/port.lock"),
+                                     ("fleet-browser-alpha", 5910, "screen"), ("fleet-browser-beta", 5911, "screen"),
                                      ("fleet-beta", 9512, "fleet-browser/step.lock")])     # the step's own
             self.assertEqual((got["state"], got["proof"]), (state, counts))
             written = f"{'ab' * 32}\nfleet-alpha holds\nfleet-beta holds\nfleet-beta step {says[2]} 9512\n"
@@ -1149,10 +1204,10 @@ class BrowserRead(unittest.TestCase):
             tried = []
             with patch.object(svc, "prove_port", side_effect=lambda user, port, lock: tried.append(port) or "holds"):
                 got = svc.browser_proof(dict(parts, step_ports=shape), keep=str(keep))
-            self.assertEqual((tried, got["state"]), ([9300, 9301], "ready"), shape)
+            self.assertEqual((tried, got["state"]), ([9300, 9301, 5910, 5911], "ready"), shape)
         keep.write_text(f"{'ab' * 32}\nfleet-alpha holds\nfleet-beta holds\nfleet-beta step holds 9512\n")
         seen.clear()
-        with patch.object(svc, "prove_port", side_effect=["holds", "holds", "open"]), \
+        with patch.object(svc, "prove_port", side_effect=["holds", "holds", "holds", "holds", "open"]), \
                 patch.object(server.tempfile, "mkstemp", side_effect=OSError(28, "No space left on device")):
             got = svc.browser_proof(dict(stepped), keep=str(keep))      # verdicts that cannot be written
         self.assertEqual((got["state"], got["proof_kept"], keep.exists(), set(seen)), ("table_missing", False, False,

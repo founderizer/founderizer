@@ -586,17 +586,21 @@ The vault protects the value of each secret. The design gives these results:
 
 ## What an agent gets
 
-- **A sign-in.** On a Mac, Fleet Vault types the user name, the password and the authenticator code into the page in
-  Chrome. First it checks the origin of the page and the origin where the form sends its data. The agent gets only
-  the outcome (`Sources/FleetVaultCore/VaultBrowser.swift`, `Sources/FleetVaultCore/VaultBroker.swift`). On a Linux
-  server the broker does the same in the agent's own Chrome, over DevTools on 127.0.0.1 and the agent's port of
-  root's ports file, only where each socket that listens there, and the far end of its own connection, is of the
-  agent's own user. Its scripts run in a world of their own and reach the page only through that world's prototypes,
-  so neither a script nor the markup of the page changes what they read. The whole fill has one minute, and the
-  broker's other work goes on meanwhile. It records the origins of the sign-in's top-level pages and the cookies of
-  other sites that the sign-in created (their names, never a value), and the hub has the agent's helper clear them in
-  that browser when the agent's use of the login ends (`vault.py` `signin`, `hub.py` `signin_clear_sweep`; build plan
-  04, S5). Item 26 says what this does not protect.
+- **A sign-in.** Fleet Vault fills the login in an open tab of the login's origin. On macOS, Vault first looks for
+  a running Chrome, Brave, Arc or Edge (the default browser first) whose default profile offers an unattended
+  DevTools endpoint with such a tab: the profile's `SingletonLock` names the process, its `DevToolsActivePort`
+  names the port, and Vault checks that this process, signed by the browser's own team, owns the listener and the
+  connection. There it fills in an isolated JavaScript world. Otherwise it fills Chrome through Apple Events, in
+  the page's world (item 12), and only while one copy of Chrome runs and the `SingletonLock` of Chrome's default
+  profile names it: a second Chrome that another program starts with a profile of its own and a debugging port
+  gets no fill. macOS asks once on this Mac's screen if Fleet Vault may control Chrome, as before. Vault sends
+  Brave, Arc and Edge no Apple Events and asks macOS nothing about them: where no browser offers such an
+  endpoint, the setup check and a sign-in read Chrome, also when another browser is the default, and say what
+  Chrome needs (it does not run, or macOS asks now). A sign-in does not ask the owner to approve a debugger
+  connection.
+  On Linux, Vault checks the owner of the listening socket and the established connection before it fills the
+  form. The login site receives the credentials. The agent gets the result and can continue in the same tab.
+  Vault records the origins and cookie descriptors needed to clear the login when its grant ends. See item 26.
 - **An API request** (`call_api`). The broker sends the request with the key only to the origin of the saved login,
   over HTTPS. It uses plain HTTP only inside the private range 100.64.0.0/10. The request follows no redirect. The
   agent gets the status and the body, but not a body that holds a key of 8 or more characters (`vault.py`,
@@ -929,10 +933,10 @@ host.
 - **The kernel rules.** One nftables table, `inet founderizer_egress`, matches each packet by the UID of the socket
   that made it, so it holds for each process of an agent's OS user: a session, a cron job, a program that ignores
   proxy variables. The hub's address with its port and its git port goes direct, also while the gate does not run,
-  and so does the swap proxy on `127.0.0.1:876`, and an agent's connection to its own browser's DevTools port on the
-  loopback address (`/etc/fleet-browser/ports`): the browsers' own table lets that port reach only its own agent's
-  user, by that user's UID, which a connection through the gate would not keep; another agent's connection to it goes
-  through the gate, which records it. The same holds, on `127.0.0.1` only, for the proxy of an agent's browser step,
+  and so does the swap proxy on `127.0.0.1:876`. The gate covers the agent UID, the paired browser UID
+  and their subordinate UID ranges. Only root, Vault and the paired browser user can open the raw browser ports.
+  The agent connects to its filtered Unix socket. A direct connection is also needed, on `127.0.0.1` only,
+  for the proxy of an agent's browser step,
   which runs as the agent's own user, refuses the gate's, and listens on `127.0.0.1` only: its port is that file's line
   `<user> step <port>`, which the gate reads by the proxy's own rule (`lifecycle.browser_step_ports`), so that both
   take the same line. A step line is voided alone, and the file's other lines stay, when its port is outside 9500 to
@@ -990,7 +994,9 @@ host.
   the table is there or `fleet-egress.service` runs). A new range is never one that the record holds for another
   agent, or that another agent's line leaves. The range that `useradd` picks for an agent user that the install makes
   (the lowest free gap) gets the same check in that run, and moves when it holds such an ID; a range that an agent had
-  before is not moved for it. Then the step ends the processes of each agent that lost a range, and those of each user
+  before is not moved for it. An agent's browser user (`fleet-browser-<agent>`, or `fbr-<agent>` past 32 bytes) gets
+  the same repair from the browser helper, after its `useradd` (`hubsetup.py` `browser_runtime_script`), and the
+  server's service checks its range as an agent user's (`server.py` `prepare_browser_user`). Then the step ends the processes of each agent that lost a range, and those of each user
   namespace that it made or that maps its old or new range (`loginctl terminate-user`, `pkill -KILL -u`, SIGKILL), and
   starts the agent's user manager again when the agent lingers (`loginctl enable-linger`, `systemctl --no-block start
   user@<UID>.service`, which does not wait for the user sessions at boot), so its helper runs again at once. An agent
@@ -1292,10 +1298,16 @@ host.
     signature and a higher build number, but not the manifest's own signature, which the app's own update checks
     (`Sources/FleetCore/AppUpdate.swift`). So a release channel's host that is broken into can give each Mac a newer
     build of the team's that the owner did not approve for customers, and root installs it.
-12. **A page in the browser.** On a Mac, Fleet Vault types the password and the code into the page in the Chrome that
-    the agent uses (`Sources/FleetVaultCore/VaultBrowser.swift`, `rules/logins.md`). A program that can run a script
-    in that page can read them, and it can use the session's cookies after the sign-in. The code says that it protects
-    the vault's keys, not the browser's session (`Sources/FleetVaultCore/VaultBrowser.swift`).
+12. **A page in the browser.** A DevTools sign-in uses an isolated JavaScript world with its own JavaScript
+    objects and the page's DOM. The macOS Apple Events fallback runs in the page's world, where page scripts can
+    replace those objects. Both paths check the login origin and the form action. The site that receives the
+    credentials can observe the form submission. On macOS the Apple Events path stays the default: Chrome 136 and
+    later refuse a debugging port on the default profile, so a normal Chrome has no unattended DevTools endpoint.
+    A program that can run a script in that page can read the login, and it can use the session's cookies after
+    the sign-in (`Sources/FleetVaultCore/VaultBrowser.swift`). Fleet Vault runs as the macOS user of the Mac's
+    agents, and checks the default profile's `SingletonLock` and `DevToolsActivePort` as that user. So a program
+    of that user that no macOS sandbox confines can rewrite those files, or quit the owner's Chrome and start a
+    Chrome of its own: a fill then reaches a browser that the program controls.
 13. **The owner's Mac while it is unlocked.** The app signs with the owner key with no Touch ID or password prompt
     (`Sources/FleetCore/OwnerKey.swift`). So a person or a program that controls the Mac as the owner can sign
     statements: with the app's own controls, or through the app's link, where the tool `grant_secret` of the
@@ -1486,42 +1498,94 @@ host.
     one record of each secret and agent name: after a rename, the grant stays under the old name, and when a new agent
     later gets that name and the same secret, the record moves to the new agent's machine, so the renamed agent's
     machine loses the secret until the owner gives it again, and no mark shows it.
-26. **A page in the agent's own browser on a Linux server** (build plan 04, S5 and section 6). The broker types the
-    password and the code into the page of the agent's own Chrome, so the agent's own programs can reach them:
-    - An agent with the Shell box can run a program as its own user. That program can connect to its own DevTools
-      port and read a filled field before its submit, or the request that sends it. With its Chrome stopped, it can
-      also be the listener on that port itself and get the vault's script, password included: the broker's check of
-      the listener's user stops only another user.
-    - The broker types into each tab of the login's origin that it tries (three at most), and any page of that origin
-      gets what it types: a page of the site that the agent opened there, a page of the site's own users' content
-      too.
-    - The browser's "show password" control and a snapshot of the page can show a field that stays filled; the
-      broker empties each password and code field of a sign-in that it could not confirm, also after an error, as far
-      as its DevTools connection to that browser still works.
-    - The page's CSS: the vault types a secret only into a readonly field whose size and glyphs it read back from the
-      computed style, with no transition or animation on it. A shadow root's `::slotted` rule whose condition comes
-      true after that look (a container query after an animation, `:target`, the focus that the page's script gives,
-      a class), while the secret stays in the page (a handler of the page took the submit, or a dialog form), can
-      still give another site a password's length or a code's digits (the comment of `VaultBrowser.dom`).
-    - A listener of the page can hide a submit from the vault, which then answers that the form sent nothing, though
-      the browser may have sent it to the login's own origin. The broker then watches that tab as after a submit
-      (a sign-in that went counts, and the record keeps where it went) and types the secret into no other tab; so
-      after a fill that gave no answer, whose script can still run in the page.
-    - With no keyring on a server, Chrome keeps its cookies where the agent's own programs can read them, so a
-      signed-in session can be copied, and a copy works until the site ends that session: the owner's step is the
-      site's "sign out everywhere" or a new password.
-    - The end of the agent's use of a login clears the sign-in's sites in its browser at the hub's next pass (within a
-      minute) while that browser runs, else at its next start, which waits for the clear. The owner's grant ends that
-      use at once; a login that the task made, and a sealed copy, end with their task. The agent's own processes can
-      post a record of a sign-in job, which the hub cannot tell from the broker's, so an agent can keep a site of its
-      own sign-in out of the clear, as it can copy its cookies.
-    - The port rule has a gap of one reading after a flush of the nftables ruleset by hand (at most five minutes),
-      and an agent can start a Chrome of its own outside its unit, its memory cap and its port, as any program of its
-      own. A page of a loopback address (an agent's own development server) reaches the vault's swap proxy port, which
-      answers each request that is not a CONNECT line with 405 (`SWAP_ONLY_CONNECT`), and a page cannot send CONNECT.
-      The blocked providers' sites come from the owner's app, so a new provider's site is blocked on a server only
-      after that app has the new list.
-    - During a take-over the agent can see what the owner types.
+26. **The Linux browser.** The agent runs as `fleet-<agent>`. Xvfb, Chrome and x11vnc run as
+    `fleet-browser-<agent>` (`fbr-<agent>` when the long name would exceed 32 characters). The browser
+    account has its own private home and subordinate UID range. Its outbound traffic counts toward the agent.
+    Only root and `fleet-vault` can connect to the assigned loopback DevTools and VNC ports. The browser
+    account can listen there. The broker also rejects navigation to the local DevTools endpoint.
+
+    The agent reaches Chrome through `/run/fleet-browser/<agent>/cdp.sock`. The directory uses the agent's
+    private group, and the broker checks the caller's UID. Playwright 1.61 can connect with
+    `chromium.connectOverCDP("ws+unix:///run/fleet-browser/<agent>/cdp.sock:/devtools/browser/fleet", {noDefaults: true})`.
+    Its protected-page locators accept accessible roles, names and visible text. The agent, Vault sign-in and Take-over all use
+    the browser account's persistent profile. Vault fills an existing login tab. After sign-in, the agent
+    can click, fill fields, wait for content, inspect an accessibility snapshot and take a screenshot
+    on the authenticated page. The owner's live view also works there. While Vault fills credentials, the
+    broker blocks agent commands and withholds screen images from the client.
+
+    The broker blocks the cookie and storage reads of DevTools, network headers that can carry credentials, and
+    response bodies from protected origins and authentication endpoints. On a protected page, the broker
+    permits the pinned client's element operations and blocks arbitrary scripts. A protected origin is a signed
+    origin, or a host in the domain of a cookie that a sign-in or a take-over made or changed without HttpOnly:
+    `document.cookie` gives a cookie of `Domain=example.com` to each host of that domain, on any port and scheme.
+    An HttpOnly cookie stays readable by no script, so its domain stays open to the agent's scripts, except where
+    Chrome started again before the broker read the end of a take-over (Take-over, below). A session that a site
+    keeps only in its own web storage (`localStorage`, IndexedDB) makes no cookie, so only the origins and sites
+    that a sign-in or a take-over marks protect it. Page
+    addresses of protected origins reach the agent as their origin alone, with no path, query or `#` fragment,
+    and so does every page address while Vault fills credentials, because a redirect of the sign-in can carry a
+    token. If an agent ran its own script on a site before the first sign-in, Vault reloads its affected documents
+    in the same tabs and clears the site's service workers and script caches before it fills a password. Chrome's
+    site isolation runs a frame of another site in a target of its own, which its tab's frame tree does not show:
+    a tab that holds a frame of that site is reloaded too, and each web tab where Chrome does not name the frame's
+    tab, so that no frame keeps a `window.open` handle to the login's tab. It removes
+    password values from DOM and accessibility results or rejects the read, and on a protected page it refuses a
+    DOM query whose selector has `[` or `\`: an attribute selector could test a password field's value attribute
+    one character at a time. Downloads go to the agent's staging directory.
+    An upload takes a private copy of a file from that agent's workspace or staging directory. Vault keeps
+    the protected origins and cookie descriptors in its own files for grant cleanup. The site can read the
+    fields that it receives.
+
+    Take-over pauses agent access and keeps the selected tab, including unsaved edits. A script of the agent
+    can leave a listener in a page that runs on after its connection closed, so Take-over first reloads each tab
+    that shows a site where the agent ran its own script, also in a frame of another site, as before a sign-in.
+    Such a tab loses its unsaved edits; a tab that no agent script reached keeps them. Take-over protects the
+    origin of the selected tab and of each frame in it, of any site (an embedded sign-in or card field), at
+    its start and at its end; at its end also each tab that the owner opened or took to another site, with its
+    frames. A frame whose tab Chrome does not name is protected too. Another tab and its frames stay open to the
+    agent's scripts, also if the owner typed there. Chrome reads a frame tree on the renderer's main thread, so a
+    crashed tab or a page whose script loops gives none: the broker waits 3 seconds for each. At the start of a
+    take-over, such a tab or frame is protected by the origin of its address, and the owner can take over a crashed
+    tab and reload it. At its end, the broker protects the whole site of such a tab or frame, by the last two labels
+    of its host name (under a suffix of two labels, such as `co.uk`, that is the whole suffix), because a frame of
+    that site but of another origin can be in it and the site's cookies stay; then it closes the tab or frame through
+    the browser process. If Chrome keeps open one that has no web address, the broker keeps each origin that it read,
+    and the agent's browser stays closed while that page stays. The broker reads the end of a take-over before an
+    agent's connection gets the browser, before a close saves the browser's tabs, and before the clear of an ended
+    login. That read runs outside the broker's lock for all agents, so a page that does not answer stops only its own
+    agent's browser; a new take-over waits up to 5 seconds for it and refuses while it still runs. The take-over
+    keeps the id of the Chrome that it took, in its record in the broker's own state folder (`/var/lib/fleet-vault`,
+    mode 700, the vault user's alone), which a restart of the server keeps, as Chrome's profile keeps the owner's
+    cookies and web storage. The record names the boot of the server, so after a restart no process counts as the
+    take-over's viewer; while the broker cannot read the id of the boot, the take-over counts as running and no other
+    one begins. If Chrome started again before the broker read the end (Chrome crashed, the agent's user
+    stopped and started its unit, or the server restarted), the pages that the owner left are gone, or Chrome's own
+    restore opens them again. The broker then protects the whole site of each cookie that was added or changed since
+    the take-over began, HttpOnly cookies included, the whole site of each page and frame that Chrome showed when the
+    take-over began, and the origin and the whole site of each page and frame that the new Chrome shows and of each
+    tab that the broker opens again, before it opens one. A tab that Chrome's own restore opens after that read is
+    protected only through those sites. So an origin that keeps the owner's session only in its own web storage
+    (`localStorage`, IndexedDB), and whose site got no new or changed cookie, gets a mark only where its site is that
+    of a page or frame that Chrome showed when the take-over began, or of a page, frame or reopened tab of the new
+    Chrome; otherwise it stays open to the agent's scripts, unless an earlier mark holds it. If the owner takes over
+    again before the broker read the end of the last take-over, the new take-over keeps that end, also if it fails,
+    and the broker's next read takes each end that it keeps, each against the cookies, tabs and Chrome of its own
+    start. After the agent ran its own script on a site, and in a browser of more than one tab, a take-over still
+    refuses while a tab does not answer, as a sign-in does. A cookie of `Domain=` with no HttpOnly that a page's
+    script writes after the fill's quiet period, or after the broker read the end of the take-over (a single-page app
+    that stores its token later), adds no protected domain: its domain stays open to the agent's scripts. The server
+    checks both assigned ports against listeners owned by the browser account. The hub and Mac require a current
+    server reading that verifies this agent's screen port. At VNC startup, the unit also checks that its own
+    process holds the listener. While the owner's viewer is connected, x11vnc listens no more and its unit
+    holds the screen port's lock: the reading keeps the screen verified while that unit runs, the DevTools port
+    holds in the same reading, and the previous reading of the same port table verified it.
+    When Take-over ends, the agent can reconnect and continue in the same tab.
+
+    On an existing server, the owner's computer uses its root setup step to install the helper, guard and
+    sudoers permissions from the release that the local Vault updater verified. It provisions the account
+    and units for each assigned agent. Removal stops the units and removes the browser accounts, their
+    permissions, the guard and its pinned BPF links. The new browser account starts with a private profile.
+    Cookies in a former agent-owned profile can remain valid until the site expires or revokes them.
 
 27. **What a session writes on its own machine.** Each session of an agent runs as the agent's OS user, and that user
     owns the agent's whole home folder: the helper's code and its service, the agent's hub key, the programs that each

@@ -5371,7 +5371,7 @@ def browser_connect(port, timeout=2.0, connect=socket.create_connection):
     try:
         connect(("127.0.0.1", port), timeout=timeout).close()
         return "connected"
-    except ConnectionRefusedError:
+    except (ConnectionRefusedError, PermissionError):  # nft reset or the local kernel connect guard
         return "refused"
     except OSError:
         return "silent"
@@ -5425,6 +5425,9 @@ def browser_clear_valid(extra):
     if not (isinstance(origins, list) and 0 < len(origins) <= 50 and isinstance(cookies, list) and len(cookies) <= 200):
         return None
     clear = {"origins": [], "cookies": []}
+    login = extra.get("login")
+    if isinstance(login, str) and re.fullmatch(r"(?:bws://[0-9a-fA-F-]{36}|sealed:[0-9]{1,9})", login):
+        clear["login"] = login
     for origin in origins:
         try:
             parts = urllib.parse.urlsplit(origin) if isinstance(origin, str) and len(origin) <= 4096 else None

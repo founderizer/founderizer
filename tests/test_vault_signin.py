@@ -3,11 +3,13 @@ agent's Chrome over DevTools, only where that Chrome is the agent's own, and rec
 hub keeps that record with the agent's use of the login and has the agent's helper clear it when that use ends. The
 DevTools side is a scripted stand-in here; the live checks on a throwaway server ran the real Chrome."""
 import builtins
+import contextlib
 import errno
 import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -49,7 +51,7 @@ def unreadable_at_mode_0(module, path):
 
 def load_tests(loader, _tests, _pattern):
     suite = unittest.TestSuite()
-    for cls in (BrokerFill, HelperSide, SigninRecords, MacVaultNumber):
+    for cls in (BrokerFill, HelperSide, SigninRecords, MacVaultNumber, LocatorBoundary):
         suite.addTests(cls(name) for name in cls.__dict__ if name.startswith("test_"))
     return suite
 
@@ -60,7 +62,7 @@ class FakeCdp:
     in order."""
     def __init__(self, answer, waves=(), cookies=([], []), tabs=None, lost=None):
         self.answer, self.waves, self.cookies, self.calls, self.lost = answer, list(waves), list(cookies), [], lost
-        self.limit = None
+        self.limit, self.browser = None, "B1"
         self.tabs = tabs if tabs is not None else [{"type": "page", "targetId": "T1", "url": ORIGIN + "/login"},
                                                    {"type": "page", "targetId": "T2", "url": "https://other.example/"}]
 
@@ -68,6 +70,7 @@ class FakeCdp:
         self.calls.append((method, params or {}, session))
         return {"Storage.getCookies": lambda: {"cookies": self.cookies.pop(0) if self.cookies else []},
                 "Target.getTargets": lambda: {"targetInfos": self.tabs},
+                "Target.getBrowserContexts": lambda: {"browserContextIds": []},
                 "Target.attachToTarget": lambda: {"sessionId": "S1"},
                 "Page.getFrameTree": lambda: {"frameTree": {"frame": {"id": "F1"}}},
                 "Page.createIsolatedWorld": lambda: {"executionContextId": 7},
@@ -83,6 +86,101 @@ class FakeCdp:
 
     def scripts(self):
         return [(p["expression"], p.get("contextId")) for m, p, _ in self.calls if m == "Runtime.evaluate"]
+
+
+class Pages(FakeCdp):
+    """A browser of tabs (`urls`: {target: address}; `visible` has the focus) and of frames of other sites, each an
+    `iframe` target of its own as Chrome's site isolation runs it (`frames`: {target: (address, its parent frame or
+    None)}), and of frames of a target's own site, which only its frame tree shows (`children`: {target: [address]}).
+    A target's id is its own top frame's, as in Chrome, and a Page.navigate replaces a tab's document. `events` gets
+    each session's attach and detach, as the agent's own connection keeps them for its client."""
+    def __init__(self, urls, visible, frames=(), children=()):
+        super().__init__(lambda _: "unused", tabs=[])
+        self.urls, self.visible, self.loads, self.frames = dict(urls), visible, {}, dict(frames)
+        self.children, self.events = dict(children), []
+
+    def call(self, method, params=None, session=None):
+        params = params or {}
+        self.calls.append((method, params, session))
+        if method == "Target.getTargets":
+            return {"targetInfos": [{"type": "page", "targetId": t, "url": u} for t, u in self.urls.items()] + [
+                {"type": "iframe", "targetId": t, "url": u, **({"parentFrameId": parent} if parent else {})}
+                for t, (u, parent) in self.frames.items()]}
+        if method in ("Target.attachToTarget", "Target.detachFromTarget"):
+            session = params.get("targetId") or params["sessionId"]
+            self.events.append({"method": {"Target.attachToTarget": "Target.attachedToTarget"}.get(
+                method, "Target.detachedFromTarget"), "params": {"sessionId": session}})
+            return {"sessionId": session}
+        if method == "Page.getFrameTree":
+            url = self.urls[session] if session in self.urls else self.frames[session][0]
+            return {"frameTree": {"frame": {"id": session, "url": url, "loaderId": self.loads.get(session, "L0")},
+                                  "childFrames": [{"frame": {"id": f"{session}.{n}", "url": u}}
+                                                  for n, u in enumerate(self.children.get(session, ()))]}}
+        if method == "Page.navigate":
+            self.urls[session], self.loads[session] = params["url"], "L%d" % len(self.calls)
+            return {"frameId": session, "loaderId": self.loads[session]}
+        if method == "Page.createIsolatedWorld":
+            return {"executionContextId": 7}
+        if method == "Runtime.evaluate":
+            if params["expression"] == "document.readyState":
+                return {"result": {"value": "complete"}}
+            return {"result": {"value": "focus" if session == self.visible else "hidden"}}
+        return {"cookies": []} if method == "Storage.getCookies" else {}
+
+    def did(self, method):
+        return [(p.get("url") or p.get("origin"), s) for m, p, s in self.calls if m == method]
+
+
+class Chrome(Pages):
+    """Pages as one run of the agent's Chrome: `browser` is its id, which each start of Chrome makes new, and `jar` its
+    cookies. `opened` gets the address of each tab that Target.createTarget opens, with the broker's mark as it was then
+    (`marks()` reads it), and `sent` each message that the broker sends with no answer (Browser.close)."""
+    def __init__(self, browser, urls, jar=(), marks=frozenset, frames=(), children=()):
+        super().__init__(urls, next(iter(urls), None), frames, children)
+        self.browser, self.jar, self.marks, self.opened, self.sent, self.last = browser, list(jar), marks, [], [], 0
+
+    def call(self, method, params=None, session=None):
+        if method == "Storage.getCookies":
+            self.calls.append((method, params or {}, session))
+            return {"cookies": self.jar}
+        if method == "Target.createTarget":
+            self.opened.append((params["url"], self.marks()))
+        return super().call(method, params, session)
+
+    def send(self, message):
+        self.sent.append(message["method"])
+
+
+class Held(Chrome):
+    """A Chrome whose each frame tree read sets `reading` and waits for `go`, as a page that loops holds it."""
+    def __init__(self, browser, urls):
+        super().__init__(browser, urls)
+        self.reading, self.go = threading.Event(), threading.Event()
+
+    def call(self, method, params=None, session=None):
+        if method == "Page.getFrameTree":
+            self.reading.set()
+            self.go.wait(10)
+        return super().call(method, params, session)
+
+
+class Viewer:
+    """The owner's viewer at the screen socket of an agent's browser: its request, and the broker's answer in `said`."""
+    def __init__(self):
+        self.rest, self.said = b'{"op": "browser_takeover"}\n', b""
+
+    def settimeout(self, _):
+        pass
+
+    def recv(self, size):
+        part, self.rest = self.rest[:size], self.rest[size:]
+        return part
+
+    def getsockopt(self, *_):
+        return struct.pack("3i", os.getpid(), 0, 0)
+
+    def sendall(self, data):
+        self.said += data
 
 
 def page(fill="filled", checks=("none",), code="filled"):
@@ -115,6 +213,30 @@ def fill(cdp, code=None, **timing):
 class BrokerFill(unittest.TestCase):
     """The broker's side: vault.signin_page and the checks before it."""
 
+    def test_credentials_use_the_unique_world_identity_after_a_renderer_change(self):
+        class Swapping(FakeCdp):
+            def call(self, method, params=None, session=None):
+                if method == "Page.createIsolatedWorld":
+                    return {"executionContextId": 7, "executionContextUniqueId": "renderer-world"}
+                return super().call(method, params, session)
+        cdp = Swapping(lambda _: "filled")
+        self.assertEqual(vault.signin_run(cdp, "S", "test expression"), "filled")
+        sent = cdp.calls[-1][1]
+        self.assertEqual(sent["uniqueContextId"], "renderer-world")
+        self.assertNotIn("contextId", sent)
+
+    def test_password_values_are_hidden_in_nested_dom_and_accessibility_results(self):
+        attributes = ["type", "password", "value", "example"]
+        cdp = FakeCdp(lambda _: "unused")
+        channel = vault.BrowserChannel(cdp, {}, "fleet-alpha", 8001)
+        child = {"contentDocument": {"children": [{"attributes": attributes, "shadowRoots": [{"nodeValue": "example"}]}]}}
+        self.assertNotIn("example", json.dumps(vault.browser_dom(child, set())))
+        for field in ("nodes", "node"):
+            node = {"backendDOMNodeId": 42, "value": {"value": "example"}}
+            result = {field: [node] if field == "nodes" else node}
+            with patch.object(cdp, "call", return_value={"node": {"attributes": attributes}}):
+                self.assertNotIn("example", json.dumps(channel.accessibility(result, "S", set())))
+
     def test_a_sign_in_fills_in_the_page_of_its_origin_and_records_what_it_created(self):
         """The fill and each check run in a world of the vault's own; the record names each top-level page of the
         sign-in, its redirects too, and only the cookies that the sign-in created on other sites, by name: a cookie that
@@ -137,8 +259,11 @@ class BrokerFill(unittest.TestCase):
         cdp = FakeCdp(page(), [wave], (before, after))
         self.assertEqual(fill(cdp), (True, False, [{"origins": [ORIGIN, "https://sso.example"],
                                                     "cookies": [{"name": "ad", "domain": ".ads.example", "path": "/",
-                                                                 "partitionKey": {"topLevelSite": ORIGIN}}]}]))
-        record = cdp_record = fill(FakeCdp(page(), [list(wave)], (before, after)))[2][0]
+                                                                 "partitionKey": {"topLevelSite": ORIGIN}}],
+                                                    "scopes": [".ads.example", ".embedded.example", ".shop.example",
+                                                               ".sso.example"]}]))
+        kept = fill(FakeCdp(page(), [list(wave)], (before, after)))[2][0]
+        record = cdp_record = {key: kept[key] for key in ("origins", "cookies")}    # the part that the hub keeps
         self.assertEqual(lifecycle.browser_clear_valid(record), cdp_record)    # the hub's rule takes it as it is
         scripts = cdp.scripts()
         self.assertTrue(scripts and all(context == 7 for _, context in scripts), scripts)
@@ -269,7 +394,8 @@ class BrokerFill(unittest.TestCase):
         kept = []
         with self.assertRaisesRegex(vault.Refused, "connection"):
             vault.signin_page(cdp, LOGIN_VALUE, None, kept.append, **QUICK)
-        self.assertEqual((kept, "'emptied'" in cdp.scripts()[-1][0]), ([{"origins": [ORIGIN], "cookies": []}], True))
+        self.assertEqual((kept, "'emptied'" in cdp.scripts()[-1][0]),
+                         ([{"origins": [ORIGIN], "cookies": [], "scopes": []}], True))
         # a form that sends elsewhere, and a page of another origin, get no fill at all and nothing to empty
         for refusal in ("wrong-action", "wrong-origin", "no-form"):
             cdp = FakeCdp(page(fill=refusal), [], ([], []))
@@ -362,6 +488,786 @@ class BrokerFill(unittest.TestCase):
         # the broker's code is the helper's own rule
         for at in (59, 1111111109, 2000000000):
             self.assertEqual(vault.totp_now(LOGIN_VALUE["totp"], at=at), fleet.totp_code(LOGIN_VALUE["totp"], at=at))
+
+    def test_upload_keeps_the_selected_workspace_file_when_the_original_path_changes(self):
+        import ports
+        import socket
+        with tempfile.TemporaryDirectory() as runtime:
+            root = Path(runtime)
+            workspace, staging, uploads = [root / name for name in ("fleet-work", "staging", "uploads")]
+            for folder in (workspace, staging, uploads):
+                folder.mkdir()
+            uploads.chmod(0o2750)
+            report, download = workspace / "report.txt", staging / "result.txt"
+            report.write_bytes(b"selected")
+            download.write_bytes(b"download")
+            uid = os.getuid()
+            with socket.socket(socket.AF_UNIX) as listener:
+                listener.bind(str(root / "upload.sock"))
+                listener.listen(1)
+                listener.settimeout(3)
+                def serve():
+                    conn, _ = listener.accept()
+                    with conn:
+                        ports.browser_upload_send(conn, str(workspace), str(staging), uid, uid)
+                thread = threading.Thread(target=serve)
+                thread.start()
+                try:
+                    upstream = FakeCdp(lambda _: "ok")
+                    proxy = vault.BrowserChannel.__new__(vault.BrowserChannel)
+                    proxy.up, proxy.staging = upstream, str(staging)
+                    selection = {"objectId": "node", "backendNodeId": 10, "files": [str(report), str(download)]}
+                    self.assertEqual(proxy.upload(selection, "S"), {})
+                finally:
+                    thread.join(5)
+                self.assertFalse(thread.is_alive())
+            report.unlink()
+            report.symlink_to(download)
+            method, params, session = upstream.calls[-1]
+            self.assertEqual((method, session, params["backendNodeId"]), ("DOM.setFileInputFiles", "S", 10))
+            copies = [Path(path) for path in params["files"]]
+            self.assertEqual([p.name for p in copies], [report.name, download.name])
+            self.assertEqual([p.read_bytes() for p in copies], [b"selected", b"download"])
+            self.assertTrue(all(uploads in p.parents and p.stat().st_mode & 0o777 == 0o640 for p in copies))
+            (workspace / "sub").symlink_to(staging, target_is_directory=True)
+            private = root / "outside.txt"
+            private.write_bytes(b"outside")
+            os.link(private, workspace / "linked")
+            for path in (str(report), str(workspace / "sub" / download.name), str(private),
+                         str(workspace / "linked"), str(workspace) + "/../outside.txt"):
+                with self.subTest(path=path), self.assertRaises((ports.Refused, OSError)):
+                    with os.fdopen(ports.browser_upload_file(path, str(workspace), str(staging), uid, uid), "rb"):
+                        pass
+
+    def test_only_the_dedicated_browser_uid_can_receive_a_broker_fill(self):
+        agent = types.SimpleNamespace(pw_name="fleet-beta", pw_uid=8001, pw_gid=8001)
+        owner = types.SimpleNamespace(pw_name="fleet-browser-beta", pw_uid=8021, pw_gid=8021,
+                                      pw_dir="/home/fleet-browser-beta", pw_shell="/usr/sbin/nologin")
+        groups = {"fleet-agents": types.SimpleNamespace(gr_gid=1100, gr_mem=[agent.pw_name]),
+                  "fleet-browsers": types.SimpleNamespace(gr_gid=1101, gr_mem=[owner.pw_name])}
+        with patch.object(vault.pwd, "getpwuid", return_value=agent), \
+                patch.object(vault.pwd, "getpwnam", return_value=owner) as lookup, \
+                patch.object(vault.grp, "getgrnam", side_effect=groups.__getitem__):
+            self.assertEqual(vault.browser_pair(8001), ("fleet-beta", 8021))
+            lookup.assert_called_once_with("fleet-browser-beta")
+            groups["fleet-agents"].gr_mem.append(owner.pw_name)
+            with self.assertRaises(vault.Refused):     # an existing agent named browser-beta
+                vault.browser_pair(8001)
+            groups["fleet-agents"].gr_mem.remove(owner.pw_name)
+            for uid in (0, 8001):
+                owner.pw_uid = uid
+                with self.assertRaises(vault.Refused):
+                    vault.browser_pair(8001)
+
+    def test_cdp_commands_and_events_respect_the_browser_profile_and_new_signed_origins(self):
+        tabs = [{"type": "page", "targetId": "public", "url": "https://docs.example/"},
+                {"type": "page", "targetId": "private", "url": ORIGIN + "/login?token=hidden", "title": "hidden"}]
+        browser = FakeCdp(lambda _: "ok", tabs=tabs)
+        browser.port = 9312
+        browser.world_ids = {("S1", 1): {"uniqueId": "document-1", "origin": "https://docs.example",
+                                        "auxData": {"frameId": "F1", "isDefault": True}},
+                             ("S1", 2): {"uniqueId": "private-world", "name": "fleet-locator-test"}}
+        with tempfile.TemporaryDirectory() as runtime:
+            conf = {"socket": os.path.join(runtime, "vault.sock")}
+            vault.browser_records(conf, "fleet-beta", "existing", {"origins": [ORIGIN], "cookies": []})
+            proxy = vault.BrowserChannel(browser, conf, "fleet-beta", 8001)
+            proxy.sessions = {"S1": "public", "S2": "private"}
+            call = lambda method, params=None, session="S1": proxy.command({
+                "id": 51, "sessionId": session, "method": method, "params": params or {}})
+            blocked = {"id": 51, "sessionId": "S1", "error": {"code": -32000, "message": "CDP_METHOD_BLOCKED"}}
+            for method in ("Network.getAllCookies", "Network.getCookies", "Storage.getCookies", "Storage.setCookies",
+                           "Network.setCookie", "Fetch.getResponseBody", "Target.sendMessageToTarget",
+                           "Fetch.enable", "SystemInfo.getInfo", "Memory.getDOMCounters", "Profiler.enable",
+                           "HeapProfiler.enable", "DOM.setFileInputFiles", "Browser.setDownloadBehavior"):
+                self.assertEqual(call(method, {"downloadPath": "/var/lib", "behavior": "allow"}), blocked, method)
+            self.assertEqual(call("Browser.setDownloadBehavior", {"behavior": "allow", "downloadPath": proxy.staging}),
+                             {"id": 51, "sessionId": "S1", "result": {}})
+            self.assertEqual(call("Runtime.evaluate", {"expression": "document.title"})["result"]["result"]["value"], "ok")
+            self.assertEqual(browser.calls[-1][1]["uniqueContextId"], "document-1")
+            self.assertEqual(call("Runtime.evaluate", {"expression": "1", "contextId": 2}), blocked)
+            self.assertEqual(call("Runtime.getProperties", {"objectId": "unknown"}), blocked)
+            self.assertEqual(call("Runtime.evaluate", session="S2")["error"], blocked["error"])
+            infos = proxy.command({"id": 1, "method": "Target.getTargets"})["result"]["targetInfos"]
+            self.assertNotIn("hidden", json.dumps(infos))
+            self.assertIsNone(proxy.event({"method": "Network.requestWillBeSentExtraInfo", "sessionId": "S2",
+                                           "params": {"headers": {"Cookie": "hidden"}}}))
+            event = proxy.event({"method": "Network.requestWillBeSent", "sessionId": "S1", "params": {
+                "requestId": "R1", "request": {"method": "POST", "url": "https://docs.example/", "postData": "hidden",
+                                               "headers": {"Cookie": "hidden"}}}})
+            self.assertNotIn("hidden", json.dumps(event))
+            recorded = {"origins": ["https://docs.example"], "cookies": []}
+            vault.browser_records(conf, "fleet-beta", LOGIN, recorded)
+            listed = proxy.visible(dict(tabs[0], url="https://docs.example/callback?code=private", title="private"))
+            self.assertEqual((listed["url"], listed["title"]), ("https://docs.example/", ""))
+            with patch.object(vault, "browser_clear") as clear:
+                vault.browser_revoke(conf, "fleet-beta", browser, {"login": LOGIN, "origins": ["https://other.example"]})
+                clear.assert_called_once_with(browser, recorded)
+            self.assertEqual(vault.browser_mark(conf, "fleet-beta"), {ORIGIN, *recorded["origins"]})
+            for method in ("Runtime.evaluate", "Runtime.callFunctionOn", "Page.addScriptToEvaluateOnNewDocument",
+                           "DOM.resolveNode", "Network.getResponseBody"):
+                self.assertEqual(call(method), blocked, method)
+
+            with patch.object(vault, "read_private", side_effect=AssertionError("parsed unchanged record")):
+                for method in ("Page.captureScreenshot", "Page.startScreencast", "Input.insertText", "Page.reload",
+                               "DOM.getDocument", "CSS.getComputedStyleForNode", "Accessibility.getFullAXTree"):
+                    self.assertIn("result", call(method), method)
+            with patch.object(vault, "SIGNING", {8001}):
+                self.assertEqual(call("Page.captureScreenshot"), blocked)
+                cast = {"method": "Page.screencastFrame", "sessionId": "S1",
+                        "params": {"sessionId": 3, "metadata": {"timestamp": 10}, "data": "image"}}
+                self.assertIsNone(proxy.event(cast))
+                self.assertEqual(browser.calls[-1], ("Page.screencastFrameAck", {"sessionId": 3}, "S1"))
+            conf["_last_fill"] = {8001: 11}
+            self.assertIsNone(proxy.event(cast))
+            cast["params"]["metadata"]["timestamp"] = 12
+            self.assertEqual(proxy.event(cast)["params"]["data"], "image")
+            for url in ("http://127.0.0.1:9312", "http://localhost:9312", "http://[::1]:9312", "http://127.1:9312"):
+                self.assertEqual(call("Page.navigate", {"url": url}), blocked)
+                result = proxy.command({"id": 8, "method": "Target.createTarget", "params": {"url": url}})
+                self.assertEqual(result["error"], blocked["error"])
+
+    def test_a_signed_frames_fragment_and_each_address_of_a_fill_stay_hidden(self):
+        """Page.Frame keeps an address's `#...` apart from its url, and an OAuth implicit flow (or Supabase) puts
+        `#access_token=...&refresh_token=...` there. A frame of a signed origin never passes its fragment, in a reply
+        of Page.getFrameTree or Page.getResourceTree, nor in Page.frameNavigated or Page.documentOpened. While a
+        sign-in fills, its redirects reach origins that the mark holds only once the fill ended, so each address of
+        each origin gives its origin alone then. Bug: the agent reads the refresh token and uses it outside the
+        browser."""
+        token = "#access_token=hidden&refresh_token=hidden"
+        tree = {"frameTree": {"frame": {"id": "F1", "url": ORIGIN + "/auth", "urlFragment": token, "securityOrigin": ORIGIN},
+                              "childFrames": [{"frame": {"id": "F2", "url": "https://docs.example/page",
+                                                         "urlFragment": "#part", "securityOrigin": "https://docs.example"}}],
+                              "resources": [{"url": ORIGIN + "/callback?code=hidden", "type": "Document"}]}}
+
+        class Tree(FakeCdp):
+            def call(self, method, params=None, session=None):
+                if method in ("Page.getFrameTree", "Page.getResourceTree"):
+                    return json.loads(json.dumps(tree))
+                return super().call(method, params, session)
+        browser = Tree(lambda _: "ok", tabs=[{"type": "page", "targetId": "public", "url": "https://docs.example/"}])
+        browser.port = 9312
+        with tempfile.TemporaryDirectory() as runtime:
+            conf = {"socket": os.path.join(runtime, "vault.sock")}
+            vault.browser_records(conf, "fleet-beta", LOGIN, {"origins": [ORIGIN], "cookies": []})
+            proxy = vault.BrowserChannel(browser, conf, "fleet-beta", 8001)
+            proxy.sessions = {"S1": "public"}
+            for method in ("Page.getFrameTree", "Page.getResourceTree"):
+                answer = proxy.command({"id": 3, "sessionId": "S1", "method": method})["result"]["frameTree"]
+                self.assertNotIn("hidden", json.dumps(answer), method)
+                self.assertEqual(answer["frame"]["url"], ORIGIN + "/")
+                self.assertEqual(answer["childFrames"][0]["frame"]["urlFragment"], "#part")    # not a signed frame
+            for method in ("Page.frameNavigated", "Page.documentOpened"):
+                event = {"method": method, "sessionId": "S1", "params": {"frame": dict(tree["frameTree"]["frame"])}}
+                self.assertNotIn("hidden", json.dumps(proxy.event(event)), method)
+            redirect = {"method": "Page.frameNavigated", "sessionId": "S1", "params": {"type": "Navigation", "frame": {
+                "id": "F1", "url": "https://app.example/auth", "urlFragment": token, "securityOrigin": "https://app.example"}}}
+            self.assertIn("hidden", json.dumps(proxy.event(json.loads(json.dumps(redirect)))))     # no sign-in runs
+            with patch.object(vault, "SIGNING", {8001}):
+                passed = proxy.event(json.loads(json.dumps(redirect)))
+            self.assertNotIn("hidden", json.dumps(passed))
+            self.assertEqual(passed["params"]["frame"]["url"], "https://app.example/")
+
+    def test_a_selector_cannot_spell_a_password_on_a_signed_page(self):
+        """React copies a controlled field's value into its value attribute, and `input[type=password][value^="a"]`
+        matches only while that value starts with `a`: a node for each right guess gives the password one character at
+        a time. On a signed page, and on a page with a signed frame, DOM.querySelector and DOM.querySelectorAll refuse
+        a selector with `[` or an escape; a plain selector, and any selector on another page, pass."""
+        children = {"S1": [], "S2": [], "S3": [ORIGIN + "/embed"]}
+
+        class Frames(FakeCdp):
+            def call(self, method, params=None, session=None):
+                if method == "Page.getFrameTree":
+                    return {"frameTree": {"frame": {"id": "F", "url": "https://docs.example/"}, "childFrames": [
+                        {"frame": {"id": "C", "url": url}} for url in children[session]]}}
+                if method.startswith("DOM.querySelector"):
+                    self.calls.append((method, params, session))
+                    return {"nodeId": 5} if method == "DOM.querySelector" else {"nodeIds": [5]}
+                return super().call(method, params, session)
+        tabs = [{"type": "page", "targetId": "public", "url": "https://docs.example/"},
+                {"type": "page", "targetId": "private", "url": ORIGIN + "/login"},
+                {"type": "page", "targetId": "framed", "url": "https://docs.example/embedding"}]
+        browser = Frames(lambda _: "ok", tabs=tabs)
+        browser.port = 9312
+        blocked = {"code": -32000, "message": "CDP_METHOD_BLOCKED"}
+        with tempfile.TemporaryDirectory() as runtime:
+            conf = {"socket": os.path.join(runtime, "vault.sock")}
+            vault.browser_records(conf, "fleet-beta", LOGIN, {"origins": [ORIGIN], "cookies": []})
+            proxy = vault.BrowserChannel(browser, conf, "fleet-beta", 8001)
+            proxy.sessions = {"S1": "public", "S2": "private", "S3": "framed"}
+            for method in ("DOM.querySelector", "DOM.querySelectorAll"):
+                for selector in ('input[type=password][value^="a"]', "input:is([value^=a])", "input\\5b value^=a]"):
+                    for session in ("S2", "S3"):
+                        said = proxy.command({"id": 4, "sessionId": session, "method": method,
+                                              "params": {"nodeId": 1, "selector": selector}})
+                        self.assertEqual(said.get("error"), blocked, (method, selector, session))
+                    said = proxy.command({"id": 4, "sessionId": "S1", "method": method,
+                                          "params": {"nodeId": 1, "selector": selector}})
+                    self.assertIn("result", said, (method, selector))
+                for session in ("S1", "S2", "S3"):
+                    said = proxy.command({"id": 4, "sessionId": session, "method": method,
+                                          "params": {"nodeId": 1, "selector": "#finish"}})
+                    self.assertIn("result", said, (method, session))
+
+    def test_a_cookie_that_a_sign_in_gives_page_scripts_protects_each_host_of_its_domain(self):
+        """A sign-in at login.example.com that sets a token of `Domain=example.com` with no HttpOnly gives it to
+        document.cookie at www.example.com and at example.com too, on any port and scheme: the broker protects each
+        host of that domain as it protects the signed origin, and so after a take-over in which the owner signs in by
+        hand. An HttpOnly cookie, a cookie that was there before with the same value, and a site whose name only ends
+        alike stay out, and the hub's record holds no such domain. Bug: the agent opens www.example.com, which no
+        sign-in showed, and reads the token with document.cookie."""
+        before = [{"name": "pref", "domain": ".old.example", "path": "/", "value": "1"},
+                  {"name": "same", "domain": ".same.example", "path": "/", "value": "kept"}]
+        after = before[1:] + [{"name": "pref", "domain": ".old.example", "path": "/", "value": "2"},
+                              {"name": "jwt", "domain": ".example.com", "path": "/", "value": "token"},
+                              {"name": "sid", "domain": "login.example.com", "path": "/", "value": "s", "httpOnly": True}]
+        self.assertEqual(vault.signin_scopes({vault.cookie_digest(c) for c in before}, after),
+                         [".example.com", ".old.example"])
+        login = dict(LOGIN_VALUE, url="https://login.example.com/login")
+        cdp = FakeCdp(page(), [[]], (before, after), tabs=[{"type": "page", "targetId": "T1", "url": login["url"]}])
+        kept = []
+        self.assertTrue(vault.signin_page(cdp, login, None, kept.append, **QUICK)[0])
+        self.assertEqual(kept[0]["scopes"], [".example.com", ".old.example"])
+        tabs = [{"type": "page", "targetId": t, "url": u} for t, u in (
+            ("www", "https://www.example.com/account"), ("bare", "http://example.com:8080/"),
+            ("alike", "https://notexample.com/"), ("longer", "https://example.com.test/"))]
+        browser = FakeCdp(lambda _: "ok", tabs=tabs)
+        browser.port = 9312
+        browser.world_ids = {(t["targetId"], 1): {"uniqueId": "w-" + t["targetId"], "origin": vault.signin_origin(t["url"]),
+                                                  "auxData": {"frameId": "F1", "isDefault": True}} for t in tabs}
+        with tempfile.TemporaryDirectory() as runtime:
+            conf = {"socket": os.path.join(runtime, "vault.sock")}
+            vault.browser_records(conf, "fleet-beta", LOGIN, kept[0])
+            proxy = vault.BrowserChannel(browser, conf, "fleet-beta", 8001)
+            proxy.sessions = {t["targetId"]: t["targetId"] for t in tabs}
+            for tab, protected in (("www", True), ("bare", True), ("alike", False), ("longer", False)):
+                said = proxy.command({"id": 6, "sessionId": tab, "method": "Runtime.evaluate",
+                                      "params": {"expression": "document.cookie"}})
+                self.assertEqual("error" in said, protected, tab)
+                self.assertEqual(proxy.protected(proxy.targets[tab]), protected, tab)
+            # the owner's own sign-in in a take-over: its lease holds a hash of each cookie before, never a value
+            lease = vault.takeover_lease(conf, "fleet-beta")
+            vault.keep_file(lease, {"pid": 1, "start": "1", "until": 0, "ready": True, "target": "www", "origins": {},
+                                    "cookies": [vault.cookie_digest(c) for c in after], "browser": "B1"},
+                            "take-over reservation")
+            self.assertNotIn("token", Path(lease).read_text())
+            owner = FakeCdp(lambda _: "ok", cookies=[after + [{"name": "o", "domain": "app.owner.example",
+                                                               "path": "/", "value": "v"}]], tabs=[])
+            vault.takeover_return(conf, "fleet-beta", owner)
+            self.assertTrue(vault.origin_signed("https://www.app.owner.example", vault.browser_mark(conf, "fleet-beta")))
+        hub_record = {"origins": kept[0]["origins"], "cookies": kept[0]["cookies"]}
+        self.assertEqual(lifecycle.browser_clear_valid(hub_record), hub_record)
+
+    def test_a_take_over_replaces_each_page_that_an_agent_script_reached_and_keeps_the_others(self):
+        """An agent's Runtime.evaluate can leave an `input` or `keydown` listener (or a setInterval) in a page whose
+        origin is not signed yet: it runs on after the broker closes the agent's channel, and would read what the owner
+        types in the take-over. So the take-over replaces each page that shows an origin of the agent's scripts
+        (about:blank, then its own address again, with that origin's service workers and cache storage cleared), and
+        those origins leave the list; a tab that no agent script reached keeps its document and what was typed in it.
+        With the list full ("*"), each web page is replaced, and the list stays."""
+        urls = {"T1": "https://docs.example/form", "T2": "https://notes.example/draft"}
+        with tempfile.TemporaryDirectory() as runtime:
+            conf = {"socket": os.path.join(runtime, "vault.sock")}
+            os.mkdir(os.path.join(runtime, "signed"), 0o700)
+            vault.browser_scripts(conf, "fleet-beta", add={"https://docs.example", "https://gone.example"})
+            cdp = Pages(urls, "T2")
+            self.assertEqual(vault.takeover_prepare(conf, "fleet-beta", cdp),
+                             ("T2", {"T1": "https://docs.example", "T2": "https://notes.example"}, []))
+            self.assertEqual(cdp.did("Page.navigate"), [("about:blank", "T1"), (urls["T1"], "T1")])
+            self.assertEqual(cdp.did("Storage.clearDataForOrigin"), [("https://docs.example", "T1")])
+            self.assertEqual([p for m, p, _ in cdp.calls if m == "Storage.clearDataForOrigin"][0]["storageTypes"],
+                             "service_workers,cache_storage")
+            self.assertEqual(vault.browser_scripts(conf, "fleet-beta"), {"https://gone.example"})
+            self.assertEqual(cdp.did("Target.activateTarget"), [(None, None)])
+            vault.browser_scripts(conf, "fleet-beta", add={f"https://s{n}.example" for n in range(1025)})
+            cdp = Pages(urls, "T2")
+            vault.takeover_prepare(conf, "fleet-beta", cdp)
+            self.assertEqual(sorted(cdp.did("Page.navigate")), sorted([("about:blank", "T1"), (urls["T1"], "T1"),
+                                                                       ("about:blank", "T2"), (urls["T2"], "T2")]))
+            self.assertEqual(vault.browser_scripts(conf, "fleet-beta"), {"*"})
+
+    def test_a_take_over_replaces_and_protects_the_frames_of_other_sites(self):
+        """Chrome's site isolation runs a frame of another site (an embedded sign-in, a card field) in an `iframe`
+        target of its own, which its page's frame tree does not show; a frame of the same site but of another origin
+        (secure.shop.example in shop.example) runs in its page's target, or in the `iframe` target's, and only that
+        frame tree shows it. A listener that an agent script left in a frame of another site is gone before the owner
+        types: the take-over replaces the page that holds it. At the take-over and at its end, each frame in the
+        selected tab is protected as the tab is, so no agent script reads what the owner typed there, nor in a frame
+        whose tab Chrome does not name; a frame in another tab stays open to the agent's scripts. The broker reads
+        those frame trees in sessions of its own, which end, and whose events the agent's client never gets. Bug: the
+        agent attaches to the card field's frame after the take-over, or opens a tab of the card field's origin that
+        holds a window reference to the checkout tab, and reads the card number with Runtime.evaluate."""
+        urls = {"T1": "https://shop.example/checkout", "T2": "https://notes.example/draft",
+                "T3": "https://secure.shop.example/"}
+        frames = {"I1": ("https://idp.example/login", "T1"), "I2": ("https://ads.example/slot", "T2"),
+                  "I4": ("https://chat.example/widget", None)}
+        with tempfile.TemporaryDirectory() as runtime, patch.object(vault, "BROWSER_RUN", runtime):
+            conf = {"socket": os.path.join(runtime, "vault.sock")}
+            os.mkdir(os.path.join(runtime, "signed"), 0o700)
+            os.mkdir(os.path.join(runtime, "beta"))
+            vault.browser_scripts(conf, "fleet-beta", add={"https://idp.example"})
+            cdp = Pages(urls, "T1", frames, {"T1": ["https://secure.shop.example/card"]})
+            target, origins, cookies = vault.takeover_prepare(conf, "fleet-beta", cdp)
+            self.assertEqual(target, "T1")
+            self.assertEqual(cdp.did("Page.navigate"), [("about:blank", "T1"), (urls["T1"], "T1")])
+            self.assertEqual(cdp.did("Storage.clearDataForOrigin"), [("https://idp.example", "T1")])
+            self.assertEqual(vault.browser_scripts(conf, "fleet-beta"), set())
+            self.assertEqual(vault.browser_mark(conf, "fleet-beta"), {
+                "https://shop.example", "https://idp.example", "https://chat.example", "https://secure.shop.example"})
+            # the owner opens the card field in that tab, with a frame of its own site, and gives the tab back
+            # before its submit
+            cdp.frames["I3"] = ("https://js.pay.example/card", "T1")
+            cdp.children["I3"] = ["https://secure.pay.example/"]
+            vault.keep_file(vault.takeover_lease(conf, "fleet-beta"), {"pid": 1, "start": "1", "until": 0,
+                            "ready": True, "target": target, "origins": origins, "cookies": cookies,
+                            "browser": cdp.browser}, "take-over reservation")
+            client = {"method": "Page.loadEventFired", "sessionId": "agent", "params": {}}
+            cdp.calls, cdp.events = [], [client]
+            vault.takeover_return(conf, "fleet-beta", cdp)
+            self.assertEqual(vault.browser_mark(conf, "fleet-beta"), {
+                "https://shop.example", "https://idp.example", "https://chat.example", "https://secure.shop.example",
+                "https://js.pay.example", "https://secure.pay.example"})
+            self.assertEqual(sorted(p["targetId"] for m, p, _ in cdp.calls if m == "Target.attachToTarget"),
+                             sorted(p["sessionId"] for m, p, _ in cdp.calls if m == "Target.detachFromTarget"))
+            self.assertEqual(cdp.events, [client])
+            cdp.port = 9312
+            shown = dict(urls, **{t: u for t, (u, _) in cdp.frames.items()})
+            cdp.world_ids = {(t, 1): {"uniqueId": "w-" + t, "origin": vault.signin_origin(u),
+                                      "auxData": {"frameId": t, "isDefault": True}} for t, u in shown.items()}
+            proxy = vault.BrowserChannel(cdp, conf, "fleet-beta", 8001)
+            proxy.sessions = {t: t for t in shown}
+            for frame, protected in (("I3", True), ("I1", True), ("I4", True), ("I2", False), ("T3", True)):
+                said = proxy.command({"id": 8, "sessionId": frame, "method": "Runtime.evaluate",
+                                      "params": {"expression": "document.querySelector('input').value"}})
+                self.assertEqual("error" in said, protected, frame)
+
+    def test_a_page_that_gives_no_frame_tree_stops_no_take_over_and_does_not_stay_for_the_agent(self):
+        """A page's renderer answers Page.getFrameTree on its main thread: a crashed tab ("Aw, Snap") or a frame whose
+        script loops never answers, so each read waits TAKEOVER_READ seconds at most. The owner still takes over a
+        crashed tab to reload it, with the origin of its address protected. At the end, the whole site of such a tab or
+        frame is protected (a frame of its site but of another origin can hide in it, and that site's cookies stay in
+        the profile, also once the frame closed), and it closes by the browser process; the lease goes, so the agent's
+        next connection works. Where Chrome keeps one that shows no web address, the lease stays, and each origin that
+        the end read is protected all the same. Bug: the owner cannot take over a crashed tab, the agent has no browser
+        for the rest of its task, a frame that loops keeps a card field of secure.bank.example open to the agent's
+        scripts, or a Chrome that starts again forgets where the owner signed in."""
+        class Mute(Pages):
+            timeout, closes, mute = 12, True, set()
+
+            def call(self, method, params=None, session=None):
+                if method == "Page.getFrameTree" and session in self.mute:
+                    self.calls.append((method, {"timeout": self.timeout}, session))
+                    raise vault.Refused("the agent's browser did not answer in time")
+                if method == "Target.closeTarget" and self.closes:
+                    self.urls.pop(params["targetId"], None)
+                    self.frames.pop(params["targetId"], None)
+                return super().call(method, params, session)
+        with tempfile.TemporaryDirectory() as runtime, patch.object(vault, "BROWSER_RUN", runtime), \
+                patch.object(vault, "TAKEOVER_READ", 0.2):
+            conf = {"socket": os.path.join(runtime, "vault.sock")}
+            os.mkdir(os.path.join(runtime, "signed"), 0o700)
+            os.mkdir(os.path.join(runtime, "beta"))
+            lease = vault.takeover_lease(conf, "fleet-beta")
+            cdp = Mute({"T1": "https://www.shop.example/cart"}, "T1")
+            cdp.mute = {"T1"}
+            target, origins, cookies = vault.takeover_prepare(conf, "fleet-beta", cdp)
+            self.assertEqual((target, origins), ("T1", {"T1": "https://www.shop.example"}))
+            self.assertEqual([(p, s) for m, p, s in cdp.calls if m == "Page.getFrameTree"], [({"timeout": 0.2}, "T1")])
+            self.assertEqual((cdp.timeout, cdp.did("Target.closeTarget")), (12, []))
+            self.assertEqual(vault.browser_mark(conf, "fleet-beta"), {"https://www.shop.example"})
+            # the owner reloads the tab; a card field of another site in it loops, and Chrome closes it, or keeps it
+            for frame, closes, protected in (("https://js.pay.example/card", True, "https://secure.pay.example"),
+                                             ("https://card.bank.example/field", False, "https://secure.bank.example")):
+                cdp.mute, cdp.closes, cdp.frames, cdp.calls = {"I1"}, closes, {"I1": (frame, "T1")}, []
+                vault.keep_file(lease, {"pid": 1, "start": "1", "until": 0, "ready": True, "target": target,
+                                        "origins": origins, "cookies": cookies, "browser": cdp.browser},
+                                "take-over reservation")
+                vault.takeover_return(conf, "fleet-beta", cdp)
+                self.assertEqual([p["targetId"] for m, p, _ in cdp.calls if m == "Target.closeTarget"], ["I1"])
+                self.assertFalse(os.path.exists(lease), frame)
+                self.assertTrue(vault.origin_signed(protected, vault.browser_mark(conf, "fleet-beta")), frame)
+            # the owner signs in on another site in that tab, and a frame there that shows no web address stays open:
+            # the lease stays, and the agent gets no browser, but the site where the owner signed in is kept
+            cdp.urls["T1"], cdp.frames = "https://account.portal.example/home", {"I1": ("about:blank", "T1")}
+            vault.keep_file(lease, {"pid": 1, "start": "1", "until": 0, "ready": True, "target": target,
+                                    "origins": origins, "cookies": cookies, "browser": cdp.browser},
+                            "take-over reservation")
+            self.assertRaises(vault.Refused, vault.takeover_return, conf, "fleet-beta", cdp)
+            self.assertTrue(os.path.exists(lease))
+            self.assertIn("https://account.portal.example", vault.browser_mark(conf, "fleet-beta"))
+
+    def test_the_end_of_a_take_over_that_waits_on_a_page_stops_no_other_agents_browser(self):
+        """The end of a take-over reads the frame trees of the agent's pages, which a page that loops or a crashed tab
+        holds for seconds: it runs outside the lock that each agent's browser command and connection takes (one broker
+        serves every agent of the server), and one at a time for each agent; at a close of the agent's browser, which
+        reads it first, outside the broker's lock for every agent's vault calls too. Bug: while one agent's page does
+        not answer, each browser tool or vault call of every other agent on the server waits for it, at each of that
+        agent's connections or closes."""
+        with tempfile.TemporaryDirectory() as runtime, patch.object(vault, "BROWSER_RUN", runtime), \
+                patch.object(vault, "browser_ports", lambda user: (9312, 5911)):
+            conf = {"socket": os.path.join(runtime, "vault.sock"), "_lock": threading.Lock()}
+            os.mkdir(os.path.join(runtime, "signed"), 0o700)
+            os.mkdir(os.path.join(runtime, "alpha"))
+            held, free = Held("a", {"T1": ORIGIN + "/cart"}), Pages({"T9": "https://docs.example/"}, "T9")
+            free.browser = "b"
+            vault.keep_file(vault.takeover_lease(conf, "fleet-alpha"), {"pid": os.getpid(), "start": "never",
+                            "until": 0, "ready": True, "target": "T1", "origins": {}, "cookies": [], "browser": "a"},
+                            "take-over reservation")
+            broker = vault.BrowserProxies()
+            returning = threading.Thread(target=broker.context, args=(held, "fleet-alpha", conf), daemon=True)
+            returning.start()
+            self.assertTrue(held.reading.wait(5))
+
+            def other_agent():
+                with broker.agent_command(8002):
+                    broker.context(free, "fleet-beta", conf)
+            other = threading.Thread(target=other_agent, daemon=True)
+            other.start()
+            other.join(3)
+            waited = other.is_alive()
+            held.go.set()
+            returning.join(5)
+            other.join(5)
+            self.assertFalse(waited)
+            self.assertEqual((broker.contexts, broker.returning), ({"fleet-alpha": "a", "fleet-beta": "b"}, set()))
+            self.assertFalse(os.path.exists(vault.takeover_lease(conf, "fleet-alpha")))
+            self.assertIn(ORIGIN, vault.browser_mark(conf, "fleet-alpha"))
+            vault.keep_file(vault.takeover_lease(conf, "fleet-alpha"), {"pid": os.getpid(), "start": "never",
+                            "until": 0, "ready": True, "target": "T1", "origins": {}, "cookies": [], "browser": "a"},
+                            "take-over reservation")
+            held.reading.clear()
+            held.go.clear()
+
+            def close():
+                with conf["_lock"]:         # the broker holds it for each vault call (Server.answer)
+                    broker.pages("fleet-alpha", {"task": ["db", "T-1"]}, held, conf, 8001)
+            closing = threading.Thread(target=close, daemon=True)
+            closing.start()
+            self.assertTrue(held.reading.wait(5))
+            free_lock = conf["_lock"].acquire(timeout=3)
+            if free_lock:
+                conf["_lock"].release()
+            held.go.set()
+            closing.join(5)
+            self.assertTrue(free_lock)
+            self.assertEqual(held.sent, ["Browser.close"])
+            self.assertFalse(os.path.exists(vault.takeover_lease(conf, "fleet-alpha")))
+
+    def test_a_close_of_the_agents_browser_reads_the_end_of_a_take_over_first(self):
+        """The helper closes the agent's Chrome at a wait or at a task's end (browser_close), and the broker saves its
+        tabs to open them again in the next Chrome. Code of the agent's OS user can ask for that close itself, and
+        start Chrome again, before its first connection after a take-over: the close reads the end of the take-over on
+        the Chrome that still shows it, before it saves a tab or closes Chrome, and the tabs open again protected. Bug:
+        the owner signs in by hand, with a session cookie that is HttpOnly, and ends on app.example.com; the agent
+        closes its Chrome, starts it again, and runs its scripts there and in the card field of that page with the
+        owner's session."""
+        task = ["db", "T-1"]
+        jar = [{"name": "sid", "domain": "app.example.com", "path": "/", "value": "owner", "httpOnly": True}]
+        with tempfile.TemporaryDirectory() as runtime, patch.object(vault, "BROWSER_RUN", runtime), \
+                patch.object(vault, "browser_ports", lambda user: (9312, 5911)):
+            conf = {"socket": os.path.join(runtime, "vault.sock")}
+            os.mkdir(os.path.join(runtime, "signed"), 0o700)
+            os.mkdir(os.path.join(runtime, "beta"))
+            path = vault.takeover_lease(conf, "fleet-beta")
+            marks = lambda: vault.browser_mark(conf, "fleet-beta")
+            # the owner took the agent's tab on example.com's sign-in page; the agent's other tab stays as it was
+            vault.keep_file(path, {"pid": os.getpid(), "start": "never", "until": 0, "ready": True, "target": "T1",
+                                   "origins": {"T1": "https://example.com", "T2": "https://docs.example"},
+                                   "cookies": [], "browser": "old"}, "take-over reservation")
+            old = Chrome("old", {"T1": "https://app.example.com/account", "T2": "https://docs.example/"}, jar, marks,
+                         frames={"I1": ("https://js.pay.example/card", "T1")},
+                         children={"T1": ["https://secure.example.com/card"]})
+            broker = vault.BrowserProxies()
+            broker.pages("fleet-beta", {"task": task}, old, conf)
+            self.assertEqual(old.sent, ["Browser.close"])
+            self.assertFalse(os.path.exists(path))
+            broker.pages("fleet-beta", {"keep": True, "task": task})
+            new = Chrome("new", {}, jar, marks)
+            broker.context(new, "fleet-beta", conf)
+            self.assertEqual([url for url, _ in new.opened],
+                             ["https://app.example.com/account", "https://docs.example/"])
+            for origin in ("https://app.example.com", "https://secure.example.com", "https://js.pay.example"):
+                self.assertTrue(vault.origin_signed(origin, new.opened[0][1]), origin)
+            self.assertFalse(vault.origin_signed("https://docs.example", marks()))
+
+    def test_a_chrome_that_starts_again_before_the_end_of_a_take_over_is_read_protects_what_the_owner_left(self):
+        """The agent's OS user can stop and start its Chrome's unit, and Chrome can crash, before the broker read the
+        end of a take-over: the next Chrome no longer shows what the owner left, or Chrome's own restore brings it
+        back. So at the first use of a Chrome other than the take-over's, the broker protects the site of each cookie
+        that came or changed since the take-over began, HttpOnly ones too, the site of each page where the take-over
+        began, and the origin and the site of each page that this Chrome shows and of each tab that the broker opens
+        again, before it opens one; a cookie that did not change protects nothing, and an origin of another site with
+        no cookie stays open (VAULT.md item 26). Bug: the owner signs in by hand, with an HttpOnly session cookie of
+        example.com, or on signin.store.example with a token that its pages keep in localStorage; the agent starts its
+        Chrome again, and its scripts run on app.example.com or www.store.example with the owner's session."""
+        before = [{"name": "pref", "domain": ".news.example", "path": "/", "value": "1"}]
+        jar = before + [{"name": "sid", "domain": ".example.com", "path": "/", "value": "owner", "httpOnly": True},
+                        {"name": "sso", "domain": "login.idp.example", "path": "/", "value": "owner", "httpOnly": True}]
+        tabs = ["https://app.example.com/account", "https://portal.example.net/home"]
+        with tempfile.TemporaryDirectory() as runtime, patch.object(vault, "BROWSER_RUN", runtime), \
+                patch.object(vault, "browser_ports", lambda user: (9312, 5911)):
+            conf = {"socket": os.path.join(runtime, "vault.sock")}
+            os.mkdir(os.path.join(runtime, "signed"), 0o700)
+            os.mkdir(os.path.join(runtime, "beta"))
+            path = vault.takeover_lease(conf, "fleet-beta")
+            marks = lambda: vault.browser_mark(conf, "fleet-beta")
+            vault.keep_file(path, {"pid": os.getpid(), "start": "never", "until": 0, "ready": True, "target": "T1",
+                                   "origins": {"T1": "https://signin.store.example"},
+                                   "cookies": [vault.cookie_digest(c) for c in before], "browser": "old"},
+                            "take-over reservation")
+            broker = vault.BrowserProxies()
+            vault.keep_file(broker.tab_files("fleet-beta")[1], {"task": ["db", "T-1"], "urls": tabs}, "browser tabs")
+            # the unit started again with no close; Chrome's own restore brought back a tab
+            new = Chrome("new", {"R1": "https://mail.example.org/inbox"}, jar, marks)
+            broker.context(new, "fleet-beta", conf)
+            self.assertEqual([url for url, _ in new.opened], tabs)
+            self.assertFalse(os.path.exists(path))
+            for origin in ("https://app.example.com", "https://www.example.com", "https://login.idp.example",
+                           "https://portal.example.net", "https://secure.portal.example.net",
+                           "https://mail.example.org", "https://www.store.example"):
+                self.assertTrue(vault.origin_signed(origin, new.opened[0][1]), origin)
+            for origin in ("https://news.example", "https://app.web.example"):
+                self.assertFalse(vault.origin_signed(origin, marks()), origin)
+
+    def test_a_take_over_that_starts_while_the_last_one_ends_refuses_and_keeps_that_ends_lease(self):
+        """The end of a take-over can take seconds (a page that does not answer), and it removes its lease when it is
+        done. A new take-over that the owner starts meanwhile waits for it, and refuses where it still runs: it
+        neither replaces that lease nor has its own removed with it. Bug: the end of the last take-over removes the new
+        one's lease, and the agent's scripts run while the owner types."""
+        with tempfile.TemporaryDirectory() as runtime, patch.object(vault, "BROWSER_RUN", runtime), \
+                patch.object(vault, "browser_ports", lambda user: (9312, 5911)), \
+                patch.object(vault, "browser_pair", lambda uid: ("fleet-alpha", 9001)), \
+                patch.object(vault, "peer_uid", lambda sock: 9001), \
+                patch.object(vault, "takeover_process", lambda pid: "viewer"), \
+                patch.object(vault.socket, "SO_PEERCRED", 17, create=True):
+            conf = {"socket": os.path.join(runtime, "vault.sock")}
+            os.mkdir(os.path.join(runtime, "signed"), 0o700)
+            os.mkdir(os.path.join(runtime, "alpha"))
+            path = vault.takeover_lease(conf, "fleet-alpha")
+            lease = {"pid": 1, "start": "ended", "until": 0, "ready": True, "target": "T1", "origins": {},
+                     "cookies": [], "browser": "a"}
+            vault.keep_file(path, lease, "take-over reservation")
+            held = Held("a", {"T1": ORIGIN + "/cart"})
+            broker = vault.BrowserProxies()
+            ending = threading.Thread(target=broker.context, args=(held, "fleet-alpha", conf), daemon=True)
+            ending.start()
+            self.assertTrue(held.reading.wait(5))
+            viewer = Viewer()
+            broker.takeover(conf, "fleet-alpha", 8001, viewer)
+            self.assertEqual(json.loads(viewer.said), {"ok": False, "error": "screen"})
+            self.assertEqual(json.loads(Path(path).read_text()), lease)
+            held.go.set()
+            ending.join(5)
+            self.assertFalse(ending.is_alive())
+            self.assertFalse(os.path.exists(path))
+            self.assertIn(ORIGIN, vault.browser_mark(conf, "fleet-alpha"))
+
+    def test_a_take_over_that_begins_before_the_end_of_the_last_one_was_read_keeps_that_end(self):
+        """The owner's viewer can drop, or Chrome can start again, before anything read the end of a take-over, and the
+        owner can take over again then, also where that take-over fails. The new lease keeps the last one's end, and
+        the next read (an agent's connection, or the clear of an ended login) reads each end against its own start.
+        Bug: the new take-over replaces that lease, with the cookies and the Chrome of its own start: the agent's
+        scripts run on www.example.com with a cookie of example.com that the owner's sign-in made, or, after its Chrome
+        started again, on app.example.org with the owner's HttpOnly session."""
+        process, chrome = ["ended"], [None]
+
+        def signin_cdp(port, uid, **_):
+            if chrome[0] is None:
+                raise vault.Refused("no browser of this agent alone listens on its port")
+            return contextlib.nullcontext(chrome[0])
+        with tempfile.TemporaryDirectory() as runtime, patch.object(vault, "BROWSER_RUN", runtime), \
+                patch.object(vault, "browser_ports", lambda user: (9312, 5911)), \
+                patch.object(vault, "browser_pair", lambda uid: ("fleet-beta", 9001)), \
+                patch.object(vault, "signin_port", lambda user: 9312), patch.object(vault, "SigninCdp", signin_cdp), \
+                patch.object(vault, "peer_uid", lambda sock: 9001), \
+                patch.object(vault, "takeover_process", lambda pid: process[0]), \
+                patch.object(vault.socket, "SO_PEERCRED", 17, create=True):
+            broker = vault.BrowserProxies()
+            conf = {"socket": os.path.join(runtime, "vault.sock"), "worker_uid": 8001, "_browser_proxies": broker}
+            os.mkdir(os.path.join(runtime, "signed"), 0o700)
+            os.mkdir(os.path.join(runtime, "beta"))
+            path, marks = vault.takeover_lease(conf, "fleet-beta"), lambda: vault.browser_mark(conf, "fleet-beta")
+
+            def take_over(viewer):
+                """The owner's take-over by a viewer of its own, which then ends: whether the broker gave it."""
+                process[0], said = viewer, Viewer()
+                broker.takeover(conf, "fleet-beta", 8001, said)
+                process[0] = "ended"
+                return json.loads(said.said)["ok"]
+
+            def ended(origin, browser):
+                vault.keep_file(path, {"pid": 1, "start": "v0", "until": 0, "ready": True, "target": "T1",
+                                       "origins": {"T1": origin}, "cookies": [], "browser": browser},
+                                "take-over reservation")
+            # the owner signed in on login.example.com, with a cookie of example.com that page scripts read, and ended
+            # on app.example.com; the viewer dropped, and the owner takes over that Chrome again
+            ended("https://login.example.com", "a")
+            chrome[0] = Chrome("a", {"T1": "https://app.example.com/home"},
+                               [{"name": "pref", "domain": ".example.com", "path": "/", "value": "owner"}], marks)
+            self.assertTrue(take_over("v1"))
+            vault.handle(conf, json.dumps({"v": vault.PROTOCOL, "op": "browser_clear", "clear": {"login": "L1"}}), 8001)
+            self.assertFalse(os.path.exists(path))
+            self.assertTrue(vault.origin_signed("https://www.example.com", marks()))
+            # the owner signed in on app.example.org with an HttpOnly session; Chrome started again on a blank page,
+            # the owner took it over, and a third take-over finds no Chrome
+            ended("https://login.idp.example", "a")
+            new = chrome[0] = Chrome("b", {"T5": "about:blank"}, [{"name": "sid", "domain": "app.example.org",
+                                                                   "path": "/", "value": "owner", "httpOnly": True}])
+            self.assertTrue(take_over("v2"))
+            chrome[0] = None
+            self.assertFalse(take_over("v3"))
+            broker.context(new, "fleet-beta", conf)
+            self.assertFalse(os.path.exists(path))
+            self.assertTrue(vault.origin_signed("https://app.example.org", marks()))
+
+    def test_a_restart_of_the_server_before_the_end_of_a_take_over_was_read_protects_what_the_owner_left(self):
+        """Each boot empties BROWSER_RUN and the broker's runtime folder (tmpfs), and Chrome's profile keeps the owner's
+        cookies and web storage: the lease of a take-over lies in the broker's state folder, beside its record of signed
+        origins, so the first connection after a restart of the server reads its end as that of a Chrome that started
+        again (VAULT.md item 26). A lease of an earlier boot holds no viewer, also where a process of the new boot has
+        the viewer's process id and start time; where the broker cannot read the id of this boot (no file descriptor is
+        free), the take-over counts as running and no other one begins. Bug: the owner signs in by hand, with an
+        HttpOnly session at app.example.com or on signin.store.example with a token that its pages keep in
+        localStorage, the server restarts before the agent's next connection, and the agent's scripts run there with
+        the owner's session; or a failed read of the boot's id counts the take-over as ended, or writes a reservation
+        that no check counts, and the agent's scripts run while the owner types; or the agent's browser stays closed
+        after the restart."""
+        boot, chrome = ["boot-1"], Chrome("a", {"T1": "https://signin.store.example/login"})
+        boot_id = vault.takeover_boot
+
+        def no_descriptor(file, *args, **kwargs):
+            if file == "/proc/sys/kernel/random/boot_id":
+                raise OSError(errno.EMFILE, os.strerror(errno.EMFILE), file)
+            return builtins.open(file, *args, **kwargs)
+        with tempfile.TemporaryDirectory() as run, tempfile.TemporaryDirectory() as state, \
+                patch.object(vault, "BROWSER_RUN", run), \
+                patch.object(vault, "browser_ports", lambda user: (9312, 5911)), \
+                patch.object(vault, "browser_pair", lambda uid: ("fleet-beta", 9001)), \
+                patch.object(vault, "SigninCdp", lambda port, uid, **_: contextlib.nullcontext(chrome)), \
+                patch.object(vault, "peer_uid", lambda sock: 9001), \
+                patch.object(vault, "takeover_process", lambda pid: "viewer"), \
+                patch.object(vault, "takeover_boot", lambda: boot[0]), \
+                patch.object(vault.socket, "SO_PEERCRED", 17, create=True):
+            conf = {"socket": os.path.join(run, "vault.sock"), "store": os.path.join(state, "store.age")}
+            os.mkdir(os.path.join(run, "beta"))
+            viewer = Viewer()
+            vault.BrowserProxies().takeover(conf, "fleet-beta", 8001, viewer)
+            self.assertTrue(json.loads(viewer.said)["ok"])
+            self.assertTrue(vault.takeover_active(conf, "fleet-beta", 5911))
+            with patch.object(vault, "takeover_boot", boot_id), patch.object(vault, "open", no_descriptor, create=True):
+                self.assertTrue(vault.takeover_active(conf, "fleet-beta", 5911))
+                again = Viewer()
+                vault.BrowserProxies().takeover(conf, "fleet-beta", 8001, again)
+                self.assertFalse(json.loads(again.said)["ok"])
+            # the owner signs in by hand, and the server restarts while the viewer still shows the agent's screen
+            chrome.jar.append({"name": "sid", "domain": "app.example.com", "path": "/", "value": "owner",
+                               "httpOnly": True})
+            shutil.rmtree(run)
+            os.mkdir(run)
+            os.mkdir(os.path.join(run, "beta"))
+            boot[0] = "boot-2"
+            restarted = {"socket": conf["socket"], "store": conf["store"]}
+            marks = lambda: vault.browser_mark(restarted, "fleet-beta")
+            new = Chrome("b", {"T5": "about:blank"}, chrome.jar, marks)
+            vault.BrowserProxies().context(new, "fleet-beta", restarted)
+            for origin in ("https://app.example.com", "https://www.store.example"):
+                self.assertTrue(vault.origin_signed(origin, marks()), origin)
+            self.assertFalse(os.path.exists(vault.takeover_lease(restarted, "fleet-beta")))
+
+    def test_the_broker_that_an_update_starts_keeps_the_take_over_that_its_last_version_began(self):
+        """A broker of before kept the lease of a take-over in BROWSER_RUN, which each boot empties, so a lease there is
+        of this boot. The broker that an update starts moves it to its state folder before either socket of the agent's
+        browser takes a connection, with each end that a lease in the state folder keeps already. Bug: after the
+        update, the agent's scripts run while the owner types in the take-over, or the end of an earlier take-over is
+        never read."""
+        with tempfile.TemporaryDirectory() as run, tempfile.TemporaryDirectory() as state, \
+                patch.object(vault, "BROWSER_RUN", run), \
+                patch.object(vault, "browser_pair", lambda uid: ("fleet-beta", 9001)), \
+                patch.object(vault, "takeover_process", lambda pid: "viewer"), \
+                patch.object(vault, "takeover_boot", lambda: "boot-1"):
+            conf = {"socket": os.path.join(run, "vault.sock"), "store": os.path.join(state, "store.age")}
+            folder = os.path.join(run, "beta")
+            os.mkdir(folder)
+            os.chmod(folder, 0o2750)
+            vault.keep_file(vault.takeover_lease(conf, "fleet-beta"), {
+                "pid": 1, "start": "ended", "until": 0, "boot": "boot-0", "ready": True, "target": "T1", "origins": {},
+                "cookies": [], "browser": "a"}, "take-over reservation")
+            old = os.path.join(folder, ".takeover")
+            vault.keep_file(old, {"pid": 7, "start": "viewer", "until": 0, "ready": True, "target": "T2", "origins": {},
+                                  "cookies": [], "browser": "b"}, "take-over reservation")
+            broker = vault.BrowserProxies()
+            account = types.SimpleNamespace(pw_gid=os.lstat(folder).st_gid)
+            with patch.object(vault.pwd, "getpwuid", lambda uid: account), \
+                    patch.object(broker, "bind", lambda *_: None):
+                broker.start(conf, "fleet-beta", 8001)
+            self.assertFalse(os.path.exists(old))
+            self.assertTrue(vault.takeover_active(conf, "fleet-beta", 5911))
+            self.assertEqual([end["browser"] for end in vault.takeover_unread(conf, "fleet-beta")], ["a", "b"])
+
+    def test_a_sign_in_replaces_the_page_of_a_frame_that_shows_its_site(self):
+        """A frame of the login's site in a page of another site (an `iframe` target of its own, which that page's
+        frame tree does not show) can hold a window.open handle to the login's tab, and read its password field once
+        Vault filled it: same origin. So before the first fill the broker replaces the page that holds such a frame,
+        also through a frame of a third site, and each web page where no page is known to hold it; a page with no such
+        frame keeps its document. Bug: the frame reads the filled password and posts it to its page."""
+        urls = {"T1": "https://other.example/", "T2": ORIGIN + "/signin", "T3": "https://news.example/"}
+        for frames, replaced in (({"I1": (ORIGIN + "/robots.txt", "T1")}, ["T1", "T2"]),
+                                 ({"I1": ("https://widget.example/", "T1"), "I2": (ORIGIN + "/robots.txt", "I1")},
+                                  ["T1", "T2"]),
+                                 ({"I1": (ORIGIN + "/robots.txt", None)}, ["T1", "T2", "T3"])):
+            cdp = Pages(urls, "T2", frames)
+            self.assertEqual(vault.browser_prepare_login(cdp, {ORIGIN}), {ORIGIN})
+            self.assertEqual(sorted({s for _, s in cdp.did("Page.navigate")}), replaced, frames)
+            self.assertEqual(cdp.did("Storage.clearDataForOrigin"), [(ORIGIN, "T1")])
+
+    def test_a_recreated_account_starts_with_its_own_signed_origin_record(self):
+        with tempfile.TemporaryDirectory() as runtime:
+            conf = {"socket": os.path.join(runtime, "vault.sock"), "store": os.path.join(runtime, "store")}
+            vault.browser_records(conf, "fleet-alpha", "old", {"origins": [ORIGIN], "cookies": []})
+            self.assertIn(ORIGIN, vault.browser_mark(conf, "fleet-alpha"))
+            Path(runtime, "signed", "alpha").unlink()
+            with self.assertRaises(vault.Refused):
+                vault.browser_mark(conf, "fleet-alpha")
+            vault.browser_records(conf, "fleet-alpha")
+            self.assertIn(ORIGIN, vault.browser_mark(conf, "fleet-alpha"))
+            Path(runtime, "signed", "alpha").unlink()
+            Path(runtime, "signed-alpha").unlink()
+            vault.browser_records(conf, "fleet-alpha")
+            self.assertFalse(vault.browser_mark(conf, "fleet-alpha"))
+
+    def test_a_clean_close_restores_only_that_tasks_web_tabs_once(self):
+        class Tabs:
+            browser, last = "new", 7
+
+            def __init__(self):
+                self.tabs = [{"type": "page", "url": "https://docs.example/page"},
+                             {"type": "page", "url": ORIGIN + "/login"},
+                             {"type": "page", "url": "file:///test"}]
+                self.opened = []
+
+            def call(self, method, params=None):
+                if method == "Target.getTargets":
+                    return {"targetInfos": self.tabs}
+                if method == "Target.createTarget":
+                    assert "browserContextId" not in params
+                    self.opened.append(params["url"])
+                return {}
+
+            def send(self, message):
+                assert message["method"] == "Browser.close"
+
+        for keep, task, expected in ((True, "T-1", ["https://docs.example/page", ORIGIN + "/login"]),
+                                     (True, "T-2", ["about:blank"]), (False, "T-1", ["about:blank"])):
+            with tempfile.TemporaryDirectory() as runtime, patch.object(vault, "BROWSER_RUN", runtime):
+                Path(runtime, "alpha").mkdir()
+                broker, cdp = vault.BrowserProxies(), Tabs()
+                broker.pages("fleet-alpha", {"task": ["db", "T-1"]}, cdp)
+                broker.pages("fleet-alpha", {"keep": keep, "task": ["db", task]})
+                cdp.tabs = []
+                broker.context(cdp, "fleet-alpha")
+                self.assertEqual(cdp.opened, expected)
+                cdp.browser, cdp.opened = "crash-restart", []
+                broker.context(cdp, "fleet-alpha")
+                self.assertEqual(cdp.opened, ["about:blank"])
 
     def test_only_a_browser_of_the_agents_own_uid_gets_a_fill(self):
         """D11: the broker sends no fill to a port where any socket of another user listens, IPv4 or IPv6, nor where
@@ -458,8 +1364,8 @@ class BrokerFill(unittest.TestCase):
             return 200, {"ok": True, "job": 5}
 
         class Stand:
-            def __init__(self, *_a, **_k):
-                said.append(("browser", lock.locked()))
+            def __init__(self, port, uid, **_k):
+                said.append(("browser", (port, uid, lock.locked())))
 
             def __enter__(self):
                 return self
@@ -470,15 +1376,18 @@ class BrokerFill(unittest.TestCase):
         def page_stand(signed):
             def run(cdp, login, code, keep):
                 said.append(("fill", lock.locked()))
-                keep({"origins": [ORIGIN, "https://sso.example"], "cookies": []})
+                keep({"origins": [ORIGIN, "https://sso.example"], "cookies": [], "scopes": [".sso.example"]})
                 return signed, code is not None
             return run
-        conf = {"agent": "beta", "_lock": lock}
+        runtime = tempfile.TemporaryDirectory()
+        self.addCleanup(runtime.cleanup)
+        conf = {"agent": "beta", "_lock": lock, "socket": os.path.join(runtime.name, "vault.sock")}
         login = dict(LOGIN_VALUE)
         for signed in (True, False, None):
             said.clear()
             login["totp"] = LOGIN_VALUE["totp"] if signed is not None else "not base32!"
             with lock, patch.object(vault, "LocalStore", lambda conf: None), \
+                    patch.object(vault, "browser_pair", lambda uid: ("fleet-beta", 8002)), \
                     patch.object(vault, "signin_port", lambda user, path: 9312), \
                     patch.object(vault, "confirm_job", lambda conf, job, kind: said.append(("job", None)) or {
                         "login": LOGIN, "job": job}), \
@@ -495,10 +1404,15 @@ class BrokerFill(unittest.TestCase):
                         vault.signin(conf, 5, os.getuid())
                     self.assertNotIn(LOGIN_VALUE["password"], str(caught.exception))
             whole = [("signed", {"origins": [ORIGIN, "https://sso.example"], "cookies": [], "job": 5})]
-            self.assertEqual(said, [("browser", False), ("job", None)] + (
+            self.assertEqual(said, [("browser", (9312, 8002, False)), ("job", None)] + (
                 [("signed", {"origins": [ORIGIN], "cookies": [], "job": 5}), ("fill", False)] + whole
                 if signed is not None else []), signed)
             self.assertEqual(vault.SIGNING, set())
+            if signed is not None:
+                marker = Path(runtime.name) / "signed" / "beta"
+                self.assertEqual(marker.stat().st_mode & 0o777, 0o600)
+                # the mark holds the sign-in's cookie domain too, and the hub's record above does not
+                self.assertEqual(set(json.loads(marker.read_text())), {ORIGIN, "https://sso.example", ".sso.example"})
         vault.SIGNING.add(os.getuid())
         self.addCleanup(vault.SIGNING.discard, os.getuid())
         with self.assertRaisesRegex(vault.Refused, "runs already"):
@@ -642,7 +1556,8 @@ class SigninRecords(Routes):
         self.assertEqual((len(self.records()), self.clears()), (1, []))
         self.sweep()
         self.sweep()
-        self.assertEqual(self.clears(), [{"origins": [ORIGIN], "cookies": [{"name": "ad", "domain": ".ads.example"}]}])
+        self.assertEqual(self.clears(), [{"login": LOGIN, "origins": [ORIGIN],
+                                          "cookies": [{"name": "ad", "domain": ".ads.example"}]}])
         self.assertEqual(self.records(), [])
         self.signed(self.job(login="sealed:7"))
         hub.TEAM["agents"]["beta"]["vault"] = "none"
@@ -759,6 +1674,85 @@ class MacVaultNumber(unittest.TestCase):
             self.assertEqual(fleet.do_signin("bws://x", "beta", "T-1", 5),
                              f"The login was sent on {ORIGIN}, and the tab then left that site. Look at the page to see "
                              f"if you are signed in.")
+
+
+class LocatorBoundary(unittest.TestCase):
+    def test_signed_playwright_accepts_only_the_known_operation_and_its_session_handles(self):
+        from unittest.mock import Mock
+        upstream = Mock()
+        upstream.call.return_value = {"cssLayoutViewport": {"clientWidth": 800, "clientHeight": 600}}
+        locators = vault.LocatorCalls(upstream)
+        utility = locators.virtual("page", "pw_utility", "frame")["result"]["objectId"]
+        source = "() => ({ width: innerWidth, height: innerHeight })"
+        params = {"functionDeclaration": vault.PW_UTILITY_CALL, "objectId": utility,
+                  "returnByValue": True, "awaitPromise": True, "userGesture": True,
+                  "arguments": [{"objectId": utility}, {"value": True}, {"value": True},
+                                {"value": source}, {"value": 1}, {"value": {"v": "undefined"}}]}
+        self.assertIsNotNone(vault.pw_locator(locators, "Runtime.callFunctionOn", params, "page"))
+        upstream.call.reset_mock()
+        self.assertIsNone(vault.pw_locator(locators, "Runtime.callFunctionOn", params, "other"))
+        params["arguments"][3]["value"] = source + "\nvoid 0"
+        self.assertIsNone(vault.pw_locator(locators, "Runtime.callFunctionOn", params, "page"))
+        params["arguments"][3]["value"] = source
+        params["arguments"].append({"objectId": "unissued"})
+        self.assertIsNone(vault.pw_locator(locators, "Runtime.callFunctionOn", params, "page"))
+        upstream.call.assert_not_called()
+
+    def test_only_the_issuing_session_can_act_on_a_resolved_node(self):
+        requests = []
+
+        class Browser:
+            def call(self, method, params=None, session=None):
+                requests.append((method, params, session))
+                return {"Page.getFrameTree": {"frameTree": {"frame": {"id": "page"}}},
+                        "Page.createIsolatedWorld": {"executionContextId": 81},
+                        "DOM.resolveNode": {"object": {"type": "object", "subtype": "node", "objectId": "field"}}}.get(method, {})
+
+        calls = vault.LocatorCalls(Browser())
+        handle = calls.dispatch("DOM.resolveNode", {"backendNodeId": 10, "executionContextId": 75}, "page-A")
+        self.assertEqual(handle["object"]["objectId"], "field")
+        self.assertEqual(requests[-1], ("DOM.resolveNode", {"backendNodeId": 10, "executionContextId": 81}, "page-A"))
+        requests.clear()
+        source = ("element => {\n                if (!(element instanceof HTMLElement)) {\n"
+                  "                    throw new Error('Cannot focus non-HTMLElement');\n                }\n"
+                  "                return element.focus();\n            }")
+        params = {"functionDeclaration": source, "arguments": [{"objectId": "field"}]}
+        self.assertIsNone(calls.dispatch("Runtime.callFunctionOn", params, "page-B"))
+        for bad in (dict(params, objectId="another"),
+                    dict(params, arguments=[{"objectId": "field", "value": "another"}]),
+                    dict(params, functionDeclaration=source + "\n//# sourceURL=pptr:internal\n1"),
+                    dict(params, functionDeclaration="() => document.cookie\n//# sourceURL=pptr:internal")):
+            self.assertIsNone(calls.dispatch("Runtime.callFunctionOn", bad, "page-A"))
+        self.assertEqual(requests, [])
+        self.assertIsNotNone(calls.dispatch("Runtime.callFunctionOn", params, "page-A"))
+        self.assertEqual(requests, [("DOM.focus", {"objectId": "field"}, "page-A")])
+        calls.event({"method": "Runtime.executionContextsCleared", "sessionId": "page-A"})
+        self.assertIsNone(calls.dispatch("Runtime.callFunctionOn", params, "page-A"))
+
+    def test_a_puppeteer_poller_cannot_compile_a_client_function(self):
+        calls = vault.LocatorCalls(None)
+        library = calls.virtual("page", "utility")["result"]["objectId"]
+        source = ("({ RAFPoller, createFunction }, fn, ...args) => {\n"
+                  "                        const fun = createFunction(fn);\n"
+                  "                        return new RAFPoller(() => {\n"
+                  "                            return fun(...args);\n"
+                  "                        });\n                    }")
+        for code in ("() => document.cookie", "() => true\n//# sourceURL=pptr:internal"):
+            params = {"functionDeclaration": source,
+                      "arguments": [{"objectId": library}, {"value": code}, {"objectId": "field"}]}
+            self.assertIsNone(calls.dispatch("Runtime.callFunctionOn", params, "page"))
+
+    def test_fill_returns_only_the_text_supplied_by_the_client(self):
+        calls = vault.LocatorCalls(None)
+        calls.handle("page", "field", "node")
+        # A previous value from Chrome must never become part of the typing instructions.
+        with patch.object(calls, "fixed", return_value={"result": {"type": "string", "value": "previous"}}) as fixed:
+            answer = calls.node("page", "main", "field", "replace", ["new"])
+            self.assertEqual(answer, {"result": {"type": "string", "value": "new"}})
+            self.assertEqual(fixed.call_args.args[-2:], ([""], "field"))
+            self.assertIsNone(calls.node("page", "main", "field", "replace", [{"value": "unexpected"}]))
+            self.assertIsNone(calls.node("page", "main", "field", "option_value", ["password"]))
+            self.assertEqual(fixed.call_count, 1)
 
 
 if __name__ == "__main__":

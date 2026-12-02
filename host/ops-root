@@ -709,16 +709,42 @@ def do_tailscale(req, data):
                                                 "-o", "DPkg::Lock::Timeout=600", "tailscale"])
 
 
+def upgrade_browser_helper():
+    """Install from the commit already checked by the vault's root updater. No service checkout is an input."""
+    lock_dir = P("/run/fleet-vault-program")
+    os.makedirs(lock_dir, mode=0o700, exist_ok=True)
+    with open(os.path.join(lock_dir, "lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH)
+        return install_verified_browser_helper()
+
+
+def install_verified_browser_helper():
+    lib = "/usr/local/lib/fleet-vault"
+    revision = read(lib + "/release-floor").strip()
+    if not re.fullmatch(r"[0-9a-f]{40,64}", revision):
+        raise Refused("this machine has no verified vault release")
+    source = P(lib + "/source.git")
+    git = ["/usr/bin/git", "--no-replace-objects", "-C", source]
+    with tempfile.TemporaryDirectory(prefix="fleet-browser-upgrade-") as folder:
+        archive = os.path.join(folder, "release.tar")
+        checked(run([*git, "archive", "--format=tar", "--output=" + archive, revision,
+                     ":(top,glob)*.py", ":(top,glob)*.json", ":(top,glob)*.pub"],
+                    env={"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}), None)
+        with tarfile.open(archive, "r:") as bundle:
+            for item in bundle:
+                if item.isfile() and re.fullmatch(r"[A-Za-z0-9_.-]+\.(py|json|pub)", item.name):
+                    with bundle.extractfile(item) as src, open(os.path.join(folder, item.name), "xb") as dst:
+                        shutil.copyfileobj(src, dst)
+        setup = "import sys; sys.path.insert(0,sys.argv[1]); import hubsetup; hubsetup.upgrade_browser_helper()"
+        return checked(run(["/usr/bin/python3", "-IS", "-c", setup, folder]), "Fleet's browser helper is current")
+
+
 @form("fleet-helper", help="Fleet's root helper, from this machine's signed checkout")
 def do_fleet_helper(req, data):
-    """Runs only where an install named a checkout (--fleet-kit), and the owner's app names none: a machine of the
-    fleet gets the mark of --fleet. `agent-helper` with no argument writes its files for the service user `fleet` and
-    with no repository, so where the machine's installer gave other values this form would replace a working vault
-    helper and sudoers line (read on 17 November 2026). Give the form those values before an install names a kit."""
-    kit = read(KIT_FILE).strip()
-    if not kit.startswith("/") or not os.path.isfile(P(os.path.join(kit, "hubsetup.py"))):
-        raise Refused("this host names no Fleet checkout")
-    return checked(run(["python3", "-I", os.path.join(kit, "hubsetup.py"), "agent-helper"]), "Fleet's helper ran")
+    """Keep the original service user and vault source when a fleet machine updates its browser helper."""
+    if not fleet_machine() or not os.path.isfile(P("/usr/local/lib/fleet-vault/release-floor")):
+        raise Refused("this host names no Fleet checkout at a verified vault release")
+    return upgrade_browser_helper()
 
 
 @form("journal-vacuum", help=f"journalctl --vacuum-size={VACUUM}")
@@ -5256,6 +5282,11 @@ def main(argv):
             at_boot()
         return 0
     try:
+        if argv[1:] == ["--browser-upgrade"] and os.geteuid() == 0 and os.path.realpath(argv[0]) != SELF:
+            # The owner's root sweep runs the copy it read from the verified release.
+            # The installed door command uses the fleet-helper form and its request lock.
+            print(upgrade_browser_helper())
+            return 0
         if len(argv) != 2:
             raise Refused("ops-root takes one argument: the request")
         keep_drop_ins()         # each call: the door's two drop-ins are in place and read (install.sh writes them too)

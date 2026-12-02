@@ -17,9 +17,11 @@ import stat
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import hub
 import hubsetup
+import ports
 import vault
 import server
 import verify
@@ -117,7 +119,7 @@ class Helper(unittest.TestCase):
         subuid.write_text("")
         python = "/usr/bin/python3 -I -c " + shlex.quote(hubsetup._SUBID_REPAIR_PY)
         text = hubsetup.helper_script()
-        self.assertEqual(text.count(python), 1)
+        self.assertEqual(text.count(python), 2)         # the agent user's, and its browser user's (the next test)
         self.script.write_text(text.replace(python, str(repair)).replace("[ -w /etc/subuid ]", f"[ -w {subuid} ]"))
         for _ in range(2):
             code, said = self.run_helper("fleet-writer")
@@ -126,6 +128,49 @@ class Helper(unittest.TestCase):
                          ["useradd --create-home --shell /bin/bash --user-group fleet-writer",
                           f"repair fleet-writer {hubsetup.AGENT_GROUP} made",
                           f"repair fleet-writer {hubsetup.AGENT_GROUP}"])
+
+    def test_the_browser_user_that_browser_setup_made_gets_the_sub_id_repair_of_an_agent_user(self):
+        """R05 with R06: browser-setup's useradd makes the agent's browser user (ports.browser_account:
+        `fleet-browser-<agent>`, `fbr-<agent>` past 32 bytes) with useradd's own pick of sub-ids, the lowest free gap,
+        which can be a range that root's record holds for another agent this boot. So after browser-setup the helper
+        runs the repair of an agent user for it, with `made` in the run that made it. Believable bugs: no repair, and
+        the browser user shares host UIDs with a moved agent's user namespace; a repair of the agent's user or of the
+        short name of a long agent's browser user; or `made` on each run, which checks a kept range again."""
+        long = "fleet-" + "a" * 26                      # the longest agent user that the helper takes
+        browsers = {agent: ports.browser_account(agent) for agent in ("fleet-writer", long)}
+        self.assertEqual(browsers[long], "fbr-" + "a" * 26)
+        repair, setup, subuid, rows, floor = (self.tmp / name for name in ("repair", "setup", "subuid", "rows", "floor"))
+        repair.write_text(f'#!/bin/sh\nprintf "%s\\n" "repair $*" >> {self.log}\n')
+        cases = "".join(f'  {agent}) printf "%s\\n" {browser} >> {self.there};;\n' for agent, browser in browsers.items())
+        setup.write_text(f'#!/bin/sh\nprintf "%s\\n" "setup $*" >> {self.log}\ncase "$1" in\n{cases}esac\n')  # useradd
+        for name in ("git", "flock", "install", "systemctl"):
+            (self.stubs / name).write_text('#!/bin/sh\n[ "$1" != -d ] || mkdir -p "$4"\n'
+                                           '[ "$1" != -o ] || cp "$7" "$8"\n[ "$1" != -C ] || echo blob\n')
+        for one in (repair, setup, *(self.stubs / name for name in ("git", "flock", "install", "systemctl"))):
+            one.chmod(0o755)
+        subuid.write_text("")
+        rows.write_text("".join(f"{agent} 93{n:02d} 59{n + 10}\n" for n, agent in enumerate(browsers)))
+        floor.write_text("0" * 40 + "\n")
+        text = hubsetup.helper_script()
+        for old, new in (("PATH=/usr/sbin:", f"PATH={self.stubs}:/usr/sbin:"),     # the branch's own PATH
+                         ("/usr/bin/python3 -I -c " + shlex.quote(hubsetup._SUBID_REPAIR_PY), repair),
+                         ("/usr/bin/python3 -I /usr/local/lib/fleet-vault/browser-ports.py browser-setup", setup),
+                         ("[ -w /etc/subuid ]", f"[ -w {subuid} ]"), ("/etc/fleet-browser/ports", rows),
+                         ("/usr/local/lib/fleet-vault/release-floor", floor),
+                         ("/run/fleet-browser-install.lock", self.tmp / "lock"),
+                         ("/usr/local/lib/fleet-browser-releases", self.tmp / "releases"),
+                         ("/usr/local/lib/fleet-browser", self.tmp / "lib"),
+                         ("/usr/local/lib/fleet-vault/browser-ports.py", self.tmp / "admin.py")):
+            self.assertIn(old, text)
+            text = text.replace(old, str(new))
+        self.script.write_text(text)
+        for agent in ("fleet-writer", "fleet-writer", long):
+            code, said = self.run_helper("--browser=" + agent)
+            self.assertEqual(code, 0, said)
+        self.assertEqual([line for line in self.lines() if line.startswith(("setup", "repair", "useradd"))],
+                         ["setup fleet-writer", "repair fleet-browser-writer fleet-browsers made",
+                          "setup fleet-writer", "repair fleet-browser-writer fleet-browsers",
+                          f"setup {long}", f"repair fbr-{'a' * 26} fleet-browsers made"])
 
     def test_it_needs_root_and_does_nothing_without_it(self):
         code, said = self.run_helper("fleet-writer", root=False)
@@ -199,10 +244,13 @@ class Sudoers(unittest.TestCase):
     def rules(self, user="fleet"):
         return [line for line in self.text(user).splitlines() if line and not line.startswith("#")]
 
-    def test_it_gives_three_rights_and_no_more(self):
+    def test_it_gives_the_service_account_only_its_root_helpers_and_runas_groups(self):
         self.assertEqual(self.rules(), [f"fleet ALL=(root) NOPASSWD: {hubsetup.HELPER}",
                                         f'fleet ALL=(root) NOPASSWD: {hubsetup.VAULT_UPDATE} ""',
-                                        f"fleet ALL=(%{hubsetup.AGENT_GROUP}) NOPASSWD: ALL"])
+                                        f"fleet ALL=(%{hubsetup.AGENT_GROUP}) NOPASSWD: ALL",
+                                        "fleet ALL=(%fleet-browsers) NOSETENV: NOPASSWD: /usr/bin/python3 -I "
+                                        "/usr/local/lib/fleet-vault/browser-ports.py browser-proof, /usr/bin/python3 -I "
+                                        "/usr/local/lib/fleet-vault/browser-ports.py browser-proof screen"])
 
     def test_the_vault_right_is_written_for_no_arguments_at_all(self):
         """sudoers(5): a command written with no argument list may be run with any arguments the caller chooses,
@@ -232,7 +280,7 @@ class Sudoers(unittest.TestCase):
         self.assertNotIn("(ALL", line)
 
     def test_it_names_the_service_user_it_was_written_for(self):
-        self.assertEqual([r.split()[0] for r in self.rules("claude")], ["claude", "claude", "claude"])
+        self.assertEqual([r.split()[0] for r in self.rules("claude")], ["claude"] * 4)
 
     def test_it_says_in_the_file_what_the_three_rights_are_for(self):
         """The owner reads this file on their own server, so it carries its own reason -- including why a second
@@ -265,6 +313,7 @@ class InPlace(unittest.TestCase):
                       hubsetup.SUDOERS: hubsetup.sudoers_text(user),
                       hubsetup.RELEASE_CHECK: (KIT / "releases.py").read_text(),
                       hubsetup.RELEASE_KEYS: (KIT / "release-key.pub").read_text(),
+                      hubsetup.VAULT_LIB + "/browser-ports.py": (KIT / "ports.py").read_text(),
                       hubsetup.EARLY_KEYS: (KIT / "early-key.pub").read_text()}
 
     def test_it_writes_all_three_files_and_makes_the_group(self):
@@ -308,6 +357,7 @@ class InPlace(unittest.TestCase):
                                    hubsetup.RELEASE_KEYS: (KIT / "release-key.pub").read_text(),
                                    # PRODUCT.md 4.3 "Two tracks": and the early keys, which a fleet that takes
                                    # releases early took a release by
+                                   hubsetup.VAULT_LIB + "/browser-ports.py": (KIT / "ports.py").read_text(),
                                    hubsetup.EARLY_KEYS: (KIT / "early-key.pub").read_text()})
 
     def test_an_install_over_a_keyed_or_local_vault_program_keeps_it(self):
@@ -342,6 +392,31 @@ class InPlace(unittest.TestCase):
         self.there()
         self.assertEqual(hubsetup.agent_helper("fleet", repo=REPO, run=self.shell, read=self.read), "there")
         self.assertEqual(self.ran, [])
+
+    def test_upgrade_refreshes_the_installed_service_account_without_replacing_its_vault_source_or_keys(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            helper, rights = base / "fleet-agent-user", base / "fleet-agents"
+            helper.write_text("old helper")
+            rights.write_text(f"worker ALL=(root) NOPASSWD: {helper}\n")
+            real_open = open
+
+            def locked(path, *args, **kwargs):
+                return real_open(base / "lock" if path == "/run/fleet-browser-install.lock" else path, *args, **kwargs)
+
+            def put(path, data, mode):
+                Path(path).write_bytes(data)
+                Path(path).chmod(mode)
+            with patch.object(hubsetup, "HELPER", str(helper)), patch.object(hubsetup, "SUDOERS", str(rights)), \
+                    patch.object(hubsetup, "VAULT_LIB", str(base)), patch("builtins.open", locked), \
+                    patch.object(hubsetup.subprocess, "run") as run, patch.object(ports, "put", side_effect=put):
+                hubsetup.upgrade_browser_helper()
+            self.assertIn("--browser=", helper.read_text())
+            self.assertIn("worker ALL=(%fleet-browsers)", rights.read_text())
+            self.assertEqual((base / "browser-ports.py").read_bytes(), (KIT / "ports.py").read_bytes())
+            self.assertEqual(sorted(p.name for p in base.iterdir()), ["browser-ports.py", "fleet-agent-user",
+                                                                       "fleet-agents", "lock"])
+            self.assertEqual(run.call_args_list[0].args[0], ["/usr/sbin/visudo", "-cqf", "-"])
 
     def test_a_file_from_another_version_is_written_again(self):
         self.there()

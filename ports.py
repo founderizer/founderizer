@@ -1034,6 +1034,570 @@ def cmd_holder():
     return 1 if held else 0
 
 
+BROWSER_LIB = "/usr/local/lib/fleet-browser"
+BROWSER_ADMIN = "/usr/local/lib/fleet-vault/browser-ports.py"
+BROWSER_ROWS = "/etc/fleet-browser/ports"
+BROWSER_GROUP = "fleet-browsers"
+BROWSER_PINS = "/sys/fs/bpf/founderizer-browser"
+BROWSER_DROPIN = UNITS + "/fleet-browser-ports.service.d/uid.conf"
+BROWSER_ACTIONS = ("keep", "fresh", "mark", "vnc-password", "vnc-cancel", "purge")
+
+
+def browser_account(agent):
+    if not re.fullmatch(r"fleet-[a-z][a-z0-9-]{1,25}", agent) or agent == "fleet-vault":
+        raise Refused("invalid browser agent")
+    suffix = agent[6:]
+    # Linux account names have at most 32 bytes. Keep the whole agent name in both forms.
+    name = "fleet-browser-" + suffix
+    return name if len(name) <= 32 else "fbr-" + suffix
+
+
+def member(name, group):
+    import grp
+    try:
+        g, p = grp.getgrnam(group), pwd.getpwnam(name)
+    except KeyError:
+        return False
+    return p.pw_gid == g.gr_gid or name in g.gr_mem
+
+
+def browser_uid(agent):
+    browser = browser_account(agent)
+    try:
+        account = pwd.getpwnam(browser)
+    except KeyError:
+        raise Refused(f"missing dedicated browser account for {agent}") from None
+    uid = account.pw_uid
+    if (uid in (0, uid_of(agent), uid_of("fleet-vault")) or not member(browser, BROWSER_GROUP)
+            or member(browser, AGENT_GROUP) or account.pw_dir != "/home/" + browser
+            or account.pw_shell != "/usr/sbin/nologin" or sum(p.pw_uid == uid for p in pwd.getpwall()) != 1):
+        raise Refused(f"no dedicated browser account for {agent}")
+    return uid
+
+
+def browser_assignments(path):
+    """Read root's assignments once. Each valid step line keeps its ordinary agent UID."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    kept = set(ports_of(config() if os.path.lexists(CONF) else {}))
+    with os.fdopen(fd, encoding="ascii") as f:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise Refused("the browser port list must belong to root")
+        rows, used, steps, step_users = [], set(), {}, set()
+        for line in f:
+            if not line.endswith("\n"):
+                raise Refused("incomplete browser port row")
+            words = line.rstrip("\n").split(" ")
+            if len(words) >= 2 and words[1] == "step":
+                # A malformed or repeated step line affects only itself (lifecycle.browser_step_ports).
+                if (len(words) == 3 and re.fullmatch(r"fleet-[a-z][a-z0-9-]{1,25}", words[0])
+                        and words[0] != "fleet-vault" and re.fullmatch(r"95[0-9]{2}", words[2])):
+                    port = int(words[2])
+                    if words[0] not in step_users and port not in steps and port not in kept:
+                        step_users.add(words[0])
+                        steps[port] = uid_of(words[0]) if member(words[0], AGENT_GROUP) else None
+                continue
+            match = re.fullmatch(r"(fleet-[a-z][a-z0-9-]{1,25}) (93[0-9]{2}) (59[1-9][0-9])\n", line)
+            if not match:
+                raise Refused("invalid browser port row")
+            agent, devtools, screen = match.groups()
+            if agent == "fleet-vault" or {agent, devtools, screen} & used or len(rows) >= 99:
+                raise Refused("invalid or duplicate browser port or user")
+            if int(devtools) in kept or int(screen) in kept:
+                raise Refused("a browser port belongs to another service")
+            used.update((agent, devtools, screen))
+            try:
+                owner = browser_uid(agent)
+            except Refused:
+                owner = None  # reserve the port while provisioning or removing the user
+            rows.append((owner, int(devtools), int(screen)))
+    return rows, steps, kept
+
+
+def browser_rows(path=BROWSER_ROWS):
+    return browser_assignments(path)[0]
+
+
+def browser_filter(rows, broker, steps=None, kept=()):
+    """Reject before outgoing NAT. Reject socketless SYN-ACKs (SYN cookies) from a guarded port."""
+    rules = ["table inet fleet_browser", "delete table inet fleet_browser",
+             "table inet fleet_browser {", "chain clients {"]
+    protected = [(owner, f"{{ {cdp}, {vnc} }}", broker) for owner, cdp, vnc in rows]
+    protected += [(owner, str(port), owner) for port, owner in (steps or {}).items()]
+    for owner, ports, client in protected:
+        if owner is None:
+            rules.append(f'tcp dport {ports} reject with tcp reset')
+            continue
+        users = "{ 0, " + str(client) + " }" if client else "0"
+        rules.append(f'tcp dport {ports} meta skuid {users} return')
+        rules.append(f'tcp flags & (syn | ack) == syn tcp dport {ports} reject with tcp reset')
+        rules.append(f'tcp dport {ports} return')
+    for port in sorted(kept):
+        rules.append(f'tcp dport {port} return')
+    rules.append('tcp flags & (syn | ack) == syn tcp dport { 5910-5999, 9300-9399, 9500-9599 } reject with tcp reset')
+    rules += ["}", "chain out {", "type filter hook output priority -110; policy accept;", 'oifname "lo" jump clients']
+    for owner, ports, _ in protected:
+        if owner is not None:
+            rules.append(f'oifname "lo" tcp sport {ports} meta skuid {owner} accept')
+        rules.append(f'oifname "lo" tcp sport {ports} tcp flags & (syn | ack) == syn | ack drop')
+        if owner is not None:
+            rules.append(f'oifname "lo" tcp sport {ports} meta skuid != {owner} drop')
+    return "\n".join(rules + ["}", "}", ""])
+
+
+def browser_instructions(rows, attach, broker):
+    """Linux cgroup/sock_addr. Guard assigned TCP binds and connects to loopback during nft reloads."""
+    import socket
+    import struct
+    if not rows:
+        return struct.pack("=BBhiBBhi", 0xb7, 0, 0, 1, 0x95, 0, 0, 0)  # return allow
+    insns, labels = [], {}
+
+    def emit(code, dst=0, src=0, target=None, imm=0):
+        insns.append((code, dst | src << 4, target, imm))
+
+    def label(name):
+        labels[name] = len(insns)
+
+    # Offsets are those of struct bpf_sock_addr (linux/bpf.h). Addresses and ports are network-order.
+    def load(dst, offset):
+        insns.append((0x61, dst | 1 << 4, offset, 0))
+
+    load(6, 24)  # user_port
+    load(2, 36)  # protocol
+    emit(0x56, 2, target="allow", imm=socket.IPPROTO_TCP)
+    if attach == 10:  # CONNECT4
+        load(2, 4)
+    elif attach == 11:  # CONNECT6: ::, ::1 or IPv4-mapped loopback
+        for offset in (8, 12):
+            load(2, offset)
+            emit(0x56, 2, target="allow")
+        load(2, 16)
+        emit(0x16, 2, target="mapped", imm=socket.htonl(0xffff))
+        emit(0x56, 2, target="allow")
+        load(2, 20)
+        emit(0x16, 2, target="local")
+        emit(0x16, 2, target="local", imm=socket.htonl(1))
+        emit(0x05, target="allow")
+        label("mapped")
+        load(2, 20)
+    if attach in (10, 11):
+        emit(0x16, 2, target="local")
+        emit(0x54, 2, imm=socket.htonl(0xff000000))  # first address byte
+        emit(0x56, 2, target="allow", imm=socket.htonl(0x7f000000))
+    label("local")
+    emit(0x85, imm=15)  # bpf_get_current_uid_gid (UID in the low word)
+    emit(0x16, 0, target="allow")
+    if attach in (10, 11) and broker is not None:
+        emit(0x16, 0, target="allow", imm=broker)
+    for owner, cdp, vnc in rows:
+        emit(0x16, 6, target=f"port{cdp}", imm=socket.htons(cdp))
+        emit(0x56, 6, target=f"next{cdp}", imm=socket.htons(vnc))
+        label(f"port{cdp}")
+        if attach in (8, 9) and owner is not None:
+            emit(0x16, 0, target="allow", imm=owner)
+        emit(0x05, target="deny")
+        label(f"next{cdp}")
+    label("allow")
+    emit(0xb7, 0, imm=1)
+    emit(0x95)
+    label("deny")
+    emit(0xb7, 0, imm=0)
+    emit(0x95)
+    code = []
+    for pos, (op, regs, target, imm) in enumerate(insns):
+        offset = labels[target] - pos - 1 if isinstance(target, str) else (target or 0)
+        code.append(struct.pack("=BBhi", op, regs, offset, struct.unpack("=i", struct.pack("=I", imm))[0]))
+    return b"".join(code)
+
+
+def kernel_browser_filter(rows, scope, pins, broker):
+    """Pin cgroup v2 bind/connect links. Replace each program on its existing link at reload."""
+    import ctypes
+    import errno
+    import struct
+    # The Linux bpf(2) ABI on the two 64-bit server architectures.
+    number = {"x86_64": 321, "aarch64": 280}.get(platform.machine())
+    if not number or sys.byteorder != "little":
+        raise Refused("unsupported browser bind guard architecture")
+    syscall = ctypes.CDLL(None, use_errno=True).syscall
+    def bpf(command, attr):
+        result = syscall(number, command, ctypes.c_char_p(attr), len(attr))
+        if result < 0:
+            error = ctypes.get_errno()
+            raise OSError(error, f"browser bind guard: {os.strerror(error)}")
+        return result
+
+    license_text = ctypes.create_string_buffer(b"GPL")
+    os.makedirs(pins, mode=0o700, exist_ok=True)
+    with contextlib.ExitStack() as stack:
+        scope_fd = os.open(scope, os.O_DIRECTORY | os.O_RDONLY)
+        stack.callback(os.close, scope_fd)
+        for attach, name in ((8, "bind4"), (9, "bind6"), (10, "connect4"), (11, "connect6")):
+            code = browser_instructions(rows, attach, broker)
+            storage = ctypes.create_string_buffer(code)
+            # BPF_PROG_LOAD for BPF_PROG_TYPE_CGROUP_SOCK_ADDR, expected_attach_type bind4 or bind6.
+            attr = struct.pack("=IIQQIIQII16sII", 18, len(code) // 8, ctypes.addressof(storage),
+                               ctypes.addressof(license_text), 0, 0, 0, 0, 0, b"fleet_bind", 0, attach)
+            program = bpf(5, attr)
+            stack.callback(os.close, program)
+            path = ctypes.create_string_buffer(os.fsencode(os.path.join(pins, name)))
+            try:
+                link = bpf(7, struct.pack("=QII", ctypes.addressof(path), 0, 0))  # BPF_OBJ_GET
+            except OSError as e:
+                if e.errno != errno.ENOENT:
+                    raise
+                link = bpf(28, struct.pack("=IIII", program, scope_fd, attach, 0))  # BPF_LINK_CREATE
+                stack.callback(os.close, link)
+                bpf(6, struct.pack("=QII", ctypes.addressof(path), link, 0))       # BPF_OBJ_PIN
+            else:
+                stack.callback(os.close, link)
+                bpf(29, struct.pack("=IIII", link, program, 0, 0))                  # BPF_LINK_UPDATE
+
+
+def browser_guard(rows, scope="/sys/fs/cgroup", pins=BROWSER_PINS, steps=None, kept=()):
+    broker = uid_of("fleet-vault")
+    kernel_browser_filter(rows, scope, pins, broker)
+    code, _, err = run_argv([NFT, "-f", "-"], input=browser_filter(rows, broker, steps, kept))
+    if code:
+        raise Refused(f"could not install browser connection rules: {err.strip()}")
+
+
+def browser_downloads(agent):
+    """Give this agent read access to completed downloads, including Chrome files created mode 0600."""
+    import errno
+    import struct
+    uid = os.getuid()
+    if uid != browser_uid(agent):
+        raise Refused("downloads must be shared by the dedicated browser user")
+    agent_uid = pwd.getpwnam(agent).pw_uid
+    directory = "/run/fleet-browser/" + agent[6:] + "/staging"
+    # Linux POSIX ACL xattr. A named user entry also covers a download moved from another directory.
+    nobody = 0xffffffff
+    acl = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *entry) for entry in
+            ((1, 6, nobody), (2, 4, agent_uid), (4, 0, nobody), (16, 4, nobody), (32, 0, nobody)))
+    key = "system.posix_acl_access"
+    with contextlib.ExitStack() as stack:
+        folder = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW)
+        stack.callback(os.close, folder)
+        for name in os.listdir(folder):
+            if name.startswith(".") or name.endswith(".crdownload"):
+                continue
+            try:
+                fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=folder)
+            except OSError as e:
+                if e.errno in (errno.ENOENT, errno.ELOOP):
+                    continue
+                raise
+            try:
+                info = os.fstat(fd)
+                if info.st_uid != uid or info.st_nlink != 1 or not stat.S_ISREG(info.st_mode):
+                    continue
+                try:
+                    current = os.getxattr(fd, key)
+                except OSError as e:
+                    if e.errno != errno.ENODATA:
+                        raise
+                    current = b""
+                if current != acl:
+                    os.setxattr(fd, key, acl)
+            finally:
+                os.close(fd)
+
+
+def browser_upload_file(path, workspace, staging, agent_uid, browser_owner):
+    """Open under the agent UID. Hold each directory while opening its child. A link cannot redirect the read."""
+    if not isinstance(path, str) or not path.startswith("/") or os.path.normpath(path) != path:
+        raise Refused("invalid upload path")
+    if path.startswith(workspace + "/"):
+        root, owner = workspace, agent_uid
+    elif os.path.dirname(path) == staging:
+        root, owner = staging, browser_owner
+    else:
+        raise Refused("upload is outside this agent's workspace and staging")
+    parts = path[len(root) + 1:].split("/")
+    directory = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
+    fd = os.open(root, directory)
+    try:
+        for part in parts[:-1]:
+            child = os.open(part, directory, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        source = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    finally:
+        os.close(fd)
+    info = os.fstat(source)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != owner or info.st_nlink != 1:
+        os.close(source)
+        raise Refused("upload needs this account's regular file")
+    return source
+
+
+def browser_upload_send(conn, workspace, staging, agent_uid, browser_owner):
+    """Send each file length and its bytes on the broker's socket. A short file ends the batch."""
+    with conn.makefile("rb") as request:
+        data = request.readline(65537)
+    if len(data) > 65536 or not data.endswith(b"\n"):
+        return
+    paths = json.loads(data)
+    if not isinstance(paths, list) or not 1 <= len(paths) <= 100:
+        return
+    with contextlib.ExitStack() as opened:
+        sources = []
+        for path in paths:
+            fd = browser_upload_file(path, workspace, staging, agent_uid, browser_owner)
+            sources.append(opened.enter_context(os.fdopen(fd, "rb")))
+        for source in sources:
+            size = os.fstat(source.fileno()).st_size
+            conn.sendall(size.to_bytes(8, "big"))
+            if size and conn.sendfile(source, count=size) != size:
+                return
+
+
+def browser_upload_reader(agent):
+    """systemd supplies the listening socket. Only the vault connects. This user reads the files and sends their bytes."""
+    import socket
+    import struct
+    account = pwd.getpwnam(agent)
+    if account.pw_uid != os.getuid() or os.getuid() == 0:
+        raise Refused("upload reader needs the agent account")
+    workspace = os.path.join(account.pw_dir, "fleet-work")
+    staging = f"/run/fleet-browser/{agent[6:]}/staging"
+    owner, broker = browser_uid(agent), pwd.getpwnam("fleet-vault").pw_uid
+    with socket.socket(fileno=3) as listener:
+        listener.settimeout(10)
+        while True:
+            try:
+                conn, _ = listener.accept()
+            except socket.timeout:
+                return
+            with conn:
+                conn.settimeout(3)
+                try:
+                    if struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1] == broker:
+                        browser_upload_send(conn, workspace, staging, account.pw_uid, owner)
+                except (Refused, OSError, ValueError, RecursionError):
+                    continue
+
+
+def browser_unit_files(agent, numeric_user=None, agent_uid=None):
+    browser = browser_account(agent)
+    name = agent[6:]
+    browser_unit, vnc_unit = f"fleet-browser@{name}.service", f"fleet-vnc@{name}.service"
+    directory = f"/run/fleet-browser/{name}"
+    download = f"fleet-browser-downloads@{name}"
+    upload = f"fleet-browser-uploads@{name}"
+    # Older systemd versions limit names to 31 bytes. Numeric UID and GID have the same kernel identity.
+    unit_user, unit_group = (str(n) for n in numeric_user) if numeric_user else (browser, browser)
+    base = f"""[Unit]
+Requires=fleet-browser-ports.service
+After=fleet-browser-ports.service systemd-tmpfiles-setup.service
+StartLimitIntervalSec=infinity
+StartLimitBurst=3
+
+[Service]
+Slice=user.slice
+User={unit_user}
+Group={unit_group}
+Environment=HOME=/home/{browser} FLEET_BROWSER_AGENT={agent} PATH=/usr/bin:/bin
+WorkingDirectory=/home/{browser}
+UMask=0077
+ExecStartPre=+/usr/bin/python3 -I {BROWSER_ADMIN} browser-check {agent}
+MemorySwapMax=0
+"""
+    python = f"/usr/bin/python3 -Es {BROWSER_LIB}/fleet.py"
+    sudoers = [f"{agent} ALL=(root) NOSETENV: NOPASSWD: /usr/bin/systemctl {action} {unit}"
+               for unit in (browser_unit, vnc_unit) for action in ("start", "stop", "reset-failed")]
+    sudoers += [f"{agent} ALL=({browser}) NOSETENV: NOPASSWD: {python} browser-control {action}"
+                for action in BROWSER_ACTIONS]
+    return {
+        f"{UNITS}/{browser_unit}": (base.replace("[Unit]\n", f"[Unit]\nWants={download}.path {upload}.socket\n")
+                                    + f"ExecStart={python} browser-run\nExecStartPost={python} browser-ready\n"
+                                    + f"ExecStopPost=+/usr/sbin/runuser -u fleet-vault -- /usr/bin/find {directory}/uploads -mindepth 1 -delete\n"
+                                    + "Restart=on-failure\nRestartSec=2\nTimeoutStopSec=10\nMemoryMax=1G\n"
+                                    + "OOMScoreAdjust=900\n", 0o644),
+        f"{UNITS}/{vnc_unit}": (base.replace("StartLimitBurst=3", "StartLimitBurst=0\n" + f"BindsTo={browser_unit}\nAfter={browser_unit}")
+                               + f"ExecStart={python} vnc-run\nExecStartPost={python} browser-ready --screen\n"
+                               + f"ExecStopPost=/usr/bin/rm -f /home/{browser}/.fleet/run/vnc-password\nTimeoutStopSec=5\nMemoryMax=256M\n", 0o644),
+        f"{UNITS}/{download}.path": (f"[Unit]\nBindsTo={browser_unit}\nAfter={browser_unit}\n[Path]\n"
+                                     f"PathChanged={directory}/staging\nTriggerLimitIntervalSec=0\n", 0o644),
+        f"{UNITS}/{download}.service": (f"[Unit]\nStartLimitIntervalSec=0\n[Service]\nType=oneshot\n"
+                        f"User={unit_user}\nGroup={unit_group}\nNoNewPrivileges=yes\n"
+                        f"ExecStart=/usr/bin/python3 -I {BROWSER_ADMIN} browser-downloads {agent}\n", 0o644),
+        f"{UNITS}/{upload}.socket": (f"[Unit]\nBindsTo={browser_unit}\nPartOf={browser_unit}\n[Socket]\n"
+                                     f"ListenStream={directory}/upload.sock\nSocketUser=fleet-vault\n"
+                                     "SocketMode=0600\nRemoveOnStop=yes\n", 0o644),
+        f"{UNITS}/{upload}.service": (f"[Unit]\nBindsTo={upload}.socket\n[Service]\nUser={agent_uid or agent}\n"
+                                      f"ExecStart=/usr/bin/python3 -I {BROWSER_ADMIN} browser-upload-reader {agent}\n"
+                                      "NoNewPrivileges=yes\nProtectSystem=strict\nProtectHome=read-only\n"
+                                      "PrivateTmp=yes\nRestrictAddressFamilies=AF_UNIX\n", 0o644),
+        f"/etc/tmpfiles.d/fleet-browser-{name}.conf": (f"d {directory} 2750 fleet-vault {agent} -\na+ {directory} - - - - u:{unit_user}:--x\n"
+                f"d {directory}/staging 2750 {unit_user} {agent} -\n"
+                f"d {directory}/uploads 2750 fleet-vault {unit_group} -\n", 0o644),
+        f"/etc/sudoers.d/fleet-browser-{name}": ("\n".join(sudoers) + "\n", 0o440),
+    }
+
+
+def browser_setup(agent):
+    import grp
+    browser = browser_account(agent)
+    account = pwd.getpwnam(agent)
+    group = grp.getgrgid(account.pw_gid)
+    if (not member(agent, AGENT_GROUP) or group.gr_name != agent or set(group.gr_mem) - {agent}
+            or any(p.pw_gid == group.gr_gid and p.pw_name != agent for p in pwd.getpwall())):
+        raise Refused(f"{agent} must have its own primary group")
+    def run(*args):
+        subprocess.run(args, check=True, stdin=subprocess.DEVNULL)
+    if uid_of(browser) is None:
+        run("groupadd", "-f", BROWSER_GROUP)
+        run("useradd", "--create-home", "--user-group", "--groups", BROWSER_GROUP,
+            "--shell", "/usr/sbin/nologin", "--comment", "Founderizer browser", browser)
+    uid = browser_uid(agent)
+    account = pwd.getpwnam(browser)
+    fd = os.open(account.pw_dir, os.O_NOFOLLOW | os.O_DIRECTORY)
+    try:
+        if os.fstat(fd).st_uid != uid:
+            raise Refused("the browser user does not own its home")
+        os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
+    changed = False
+    files = browser_unit_files(agent, (uid, account.pw_gid) if len(browser) > 31 else None,
+                               uid_of(agent) if len(agent) > 31 else None)
+    # Both owner apps install this service. A later write by an older app still uses the UID rules here.
+    files[BROWSER_DROPIN] = (f"[Service]\nExecStart=\nExecStart=/usr/bin/python3 -I {BROWSER_ADMIN} browser-guard\n"
+                             f"ExecReload=\nExecReload=/usr/bin/python3 -I {BROWSER_ADMIN} browser-guard\n", 0o644)
+    # The owner's installer also reloads its table directly at each nftables.service change.
+    # This later hook puts back the live kernel UIDs. The pinned connect links guard through a flush.
+    guard = f"/usr/bin/python3 -I {BROWSER_ADMIN} browser-guard"
+    files[UNITS + "/nftables.service.d/zz-fleet-browser-uid.conf"] = (
+        "[Service]\n" + "".join(f"{key}=-{guard}\n" for key in ("ExecStartPost", "ExecReload", "ExecStopPost")), 0o644)
+    shared_runtime = "/etc/tmpfiles.d/fleet-browser.conf"
+    files[shared_runtime] = ("d /run/fleet-browser 0755 root root -\n", 0o644)
+    for path, (data, mode) in files.items():
+        if same(path, data.encode(), mode):
+            continue
+        if path.startswith("/etc/sudoers.d/"):
+            result = subprocess.run(["visudo", "-cqf", "-"], input=data, text=True)
+            if result.returncode:
+                raise Refused("invalid browser service permissions")
+        put(path, data.encode(), mode)
+        changed = True
+    run("systemd-tmpfiles", "--create", shared_runtime, f"/etc/tmpfiles.d/fleet-browser-{agent[6:]}.conf")
+    # systemd resolves ReadWritePaths when it builds the broker's private mount namespace.
+    # Older brokers, or one started before the first runtime directory existed, need one restart.
+    vault_dropin = UNITS + "/fleet-vault.service.d/browser-runtime.conf"
+    vault_rule = b"[Unit]\nAfter=systemd-tmpfiles-setup.service\n[Service]\nReadWritePaths=/run/fleet-browser\n"
+    if not same(vault_dropin, vault_rule, 0o644):
+        put(vault_dropin, vault_rule, 0o644)
+        try:
+            run("systemctl", "daemon-reload")
+            run("systemctl", "try-restart", "fleet-vault.service")
+        except (OSError, subprocess.SubprocessError):
+            os.unlink(vault_dropin)
+            raise
+        changed = True
+    if changed:
+        # End Chrome and VNC of the previous release before the new units start.
+        subprocess.run(["systemctl", "--user", f"--machine={agent}@.host", "stop",
+                        "fleet_browser.service", "fleet_vnc.service"], stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
+        run("systemctl", "daemon-reload")
+        # daemon-reload does not start a newly added Wants= for a browser already serving a task.
+        if subprocess.run(["systemctl", "is-active", "--quiet", f"fleet-browser@{agent[6:]}.service"]).returncode == 0:
+            run("systemctl", "start", f"fleet-browser-uploads@{agent[6:]}.socket")
+        if os.path.isfile(BROWSER_ROWS):
+            run("systemctl", "reload-or-restart", "fleet-browser-ports.service")
+
+
+def load_browser_guard():
+    with open("/run/fleet-browser-guard.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not os.path.ismount("/sys/fs/bpf"):
+            subprocess.run(["mount", "-t", "bpf", "-o", "nosuid,nodev,noexec", "bpf", "/sys/fs/bpf"], check=True)
+        rows, steps, kept = browser_assignments(BROWSER_ROWS)
+        browser_guard(rows, steps=steps, kept=kept)
+
+
+def browser_proof(screen=False):
+    """Open only the caller's assigned port. Serve no data and stop after 15 seconds."""
+    import select
+    import socket
+    uid = os.getuid()
+    ports = [vnc if screen else cdp for owner, cdp, vnc in browser_rows() if owner == uid]
+    if len(ports) != 1:
+        raise Refused("no single port for this browser account")
+    folder = os.path.join(pwd.getpwuid(uid).pw_dir, ".fleet", "run")
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    with open(os.path.join(folder, "screen-port.lock" if screen else "port.lock"), "a") as lock, socket.socket() as sock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("locked", flush=True)
+            return
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind(("127.0.0.1", ports[0]))
+            sock.listen(8)
+        except OSError:
+            print("taken", flush=True)
+            return
+        print("ready", flush=True)
+        end = time.monotonic() + 15
+        while time.monotonic() < end:
+            ready = select.select([sock, sys.stdin], [], [], max(0, end - time.monotonic()))[0]
+            if sys.stdin in ready:
+                break
+            if sock in ready:
+                sock.accept()[0].close()
+
+
+def browser_check(agent):
+    uid = browser_uid(agent)
+    if not any(row[0] == uid for row in browser_rows()):
+        raise Refused("the browser has no assigned ports")
+    load_browser_guard()
+    # A previous root installer may have an older gate. Never start a browser outside its egress filter.
+    if os.path.isfile("/etc/founderizer-egress/egress.json"):
+        code, out, _ = run_argv([NFT, "-j", "list", "set", "inet", "founderizer_egress", "agents"])
+        if code or not any(uid in x.get("set", {}).get("elem", []) for x in json.loads(out)["nftables"]):
+            raise Refused("the outgoing gate does not cover this browser user")
+
+
+def browser_remove(agent):
+    import shutil
+    browser = browser_account(agent)
+    files = browser_unit_files(agent)
+    # A legitimate ordinary agent named browser-X may exist. Its UID and home are never ours to remove.
+    own_account = member(browser, BROWSER_GROUP) and not member(browser, AGENT_GROUP)
+    records = ("/run/fleet-vault/signed/" + agent[6:], "/var/lib/fleet-vault/signed-" + agent[6:],
+               "/var/lib/fleet-vault/scripted-" + agent[6:], "/var/lib/fleet-vault/takeover-" + agent[6:])
+    directory = "/run/fleet-browser/" + agent[6:]
+    if not own_account and not any(os.path.lexists(path) for path in (*files, *records, directory)):
+        return
+    uid = browser_uid(agent) if own_account else None
+    for path in files:
+        if path.startswith(UNITS + "/") and os.path.exists(path):
+            subprocess.run(["systemctl", "stop", os.path.basename(path)], check=True)
+    if uid is not None:
+        with open("/run/fleet-browser-guard.lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if os.path.isfile(BROWSER_ROWS):
+                rows, steps, kept = browser_assignments(BROWSER_ROWS)
+                browser_guard([(None if owner == uid else owner, cdp, vnc) for owner, cdp, vnc in rows],
+                              steps=steps, kept=kept)
+            subprocess.run(["userdel", "-r", browser], check=True)
+    for path in files:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(path)
+    with contextlib.suppress(FileNotFoundError):
+        shutil.rmtree(directory)
+    for record in records:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(record)
+    subprocess.run(["systemctl", "daemon-reload"], check=True)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="The hub's ports answer only as their own users")
     sub = ap.add_subparsers(dest="what", required=True)
@@ -1044,7 +1608,21 @@ def main(argv=None):
     ins.add_argument("--check", action="store_true", help="change nothing; say whether the rule holds")
     sub.add_parser("rules", help="the units' step: the rule with the UIDs of now, then the holder")
     sub.add_parser("holder", help="the fixed root command: end another user's listener on the three ports")
+    proof = sub.add_parser("browser-proof", help="open only this browser account’s port for the server’s reading")
+    proof.add_argument("port", choices=("screen",), nargs="?")
+    sub.add_parser("browser-guard", help="load the browser port bind and connection rules")
+    for command in ("browser-setup", "browser-remove", "browser-check", "browser-downloads", "browser-upload-reader"):
+        sub.add_parser(command).add_argument("user")
     args = ap.parse_args(argv)
+    if args.what == "browser-upload-reader":
+        browser_upload_reader(args.user)
+        return 0
+    if args.what == "browser-downloads":
+        browser_downloads(args.user)
+        return 0
+    if args.what == "browser-proof":
+        browser_proof(screen=args.port == "screen")
+        return 0
     if args.what == "rules":
         return cmd_rules()
     if args.what == "holder":
@@ -1054,6 +1632,12 @@ def main(argv=None):
             raise Refused("the hub's ports have a kernel rule on a Linux server, and this machine is not one")
         if os.geteuid() != 0:
             raise Refused(f"run it as root on the hub's server: python3 -I {os.path.realpath(__file__)} install")
+        if args.what == "browser-guard":
+            load_browser_guard()
+            return 0
+        if args.what.startswith("browser-"):
+            {"browser-setup": browser_setup, "browser-remove": browser_remove, "browser-check": browser_check}[args.what](args.user)
+            return 0
         answer = install(args.hub_user, args.gate_user, check=args.check, hub_port=args.hub_port)
     except (Refused, OSError) as e:
         print(json.dumps({"ok": False, "reason": str(e), **({"part": "ssh"} if isinstance(e, SSHRefused) else {})}),

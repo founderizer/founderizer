@@ -1203,6 +1203,10 @@ class RemoveService(ServerService):
 
         def run(argv, cwd=None, timeout=120, env=None):
             words = [str(a) for a in argv]
+            if words[:3] == ["sudo", "-n", self.mod.AGENT_HELPER] and words[3].startswith("--remove-browser="):
+                self.commands.append((words[2:], cwd, None))
+                self.made.pop("fleet-browser-" + words[3].removeprefix("--remove-browser=fleet-"))
+                return 0, "", ""
             if words[:3] == ["sudo", "-n", self.mod.AGENT_HELPER] and words[3].startswith("--remove="):
                 self.commands.append((words[2:], cwd, None))
                 if self.no_helper:      # an older helper, whose pattern has no --remove=
@@ -1230,9 +1234,11 @@ class RemoveService(ServerService):
         svc = self.service()
         self.installed_agent(svc, "codex")
         home = Path(self.made["fleet-scout"])
+        self.made["fleet-browser-scout"] = str(home.parent / "fleet-browser-scout")
         self.assertTrue((home / "fleet-scout").is_dir())
         self.delete()
-        svc.loop(rounds=1)
+        with patch.object(self.mod.ports, "member", side_effect=lambda name, group: name == "fleet-browser-scout"):
+            svc.loop(rounds=1)
         job = self.servers()[1]["mini"]["job"]
         self.assertEqual((job["kind"], job["state"], job["detail"]), ("remove", "done", "Scout is removed from mini."))
         ran = self.ran()
@@ -1241,6 +1247,8 @@ class RemoveService(ServerService):
         self.assertLess(ran.index("tmux kill-session -t =fleet-scout:"), next(i for i, r in enumerate(ran)
                                                                                if r.startswith("find ")))
         self.assertEqual(ran[-1], f"{self.mod.AGENT_HELPER} --remove=fleet-scout")
+        self.assertLess(ran.index(f"{self.mod.AGENT_HELPER} --remove-browser=fleet-scout"), len(ran) - 1)
+        self.assertNotIn("fleet-browser-scout", self.made)
         self.assertEqual(list(home.iterdir()), [])              # emptied as scout, before its user went
         self.assertNotIn("fleet-scout", self.made)
         self.assertIsNone(hub.q1("SELECT 1 FROM agents WHERE name='scout'"))

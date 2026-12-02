@@ -2711,6 +2711,24 @@ class InstallRetries(unittest.TestCase):
                                          f"join line again on vps-2.")
         self.assertIn(fault, err.getvalue())
 
+    def test_a_browser_user_whose_sub_uids_hold_another_uid_is_not_ready(self):
+        """R05 with R06: the browser user that the helper made (ports.browser_account, `fbr-<agent>` past 32 bytes)
+        has its sub-uids checked as an agent user's are, by its own name, and a range that holds a UID of the server or
+        another user's stops its step with that detail, which the reading tries again later. Believable bugs: no check
+        after the helper, or a check of the agent's user, and a browser user shares host UIDs with no word of it."""
+        import server
+        svc, asked = self.service([(0, "", "")]), []
+        fault = "EgressSubuidOverlap: fleet-browser-echo subuid 165536-231071 overlaps fleet-bo (150000-215535)"
+        long = "fleet-" + "a" * 26
+        with patch.object(server, "check_agent_subuid", lambda user: asked.append(user) or fault):
+            for agent in ("fleet-echo", long):
+                with self.assertRaises(server.StepFailed) as said:
+                    svc.prepare_browser_user(agent)
+                self.assertIn(fault, str(said.exception))
+        self.assertEqual(asked, ["fleet-browser-echo", "fbr-" + "a" * 26])
+        with patch.object(server, "check_agent_subuid", lambda user: None):
+            svc.prepare_browser_user("fleet-echo")
+
     def test_any_other_failure_is_not_tried_again(self):
         log, last = self.install([(1, "", "error: this system is not supported: linux armv6l")])
         self.assertEqual((self.tries, self.sleeps), ([1], []))
