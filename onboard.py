@@ -321,7 +321,8 @@ def owner_computer_call(url, home=None, lookup=host_address):
         port = parts.port or (443 if parts.scheme == "https" else 80)
     except ValueError:
         return None, url
-    folder = os.path.join(home or os.path.expanduser("~"), ".founderizer", "owner-keys")
+    client = ".founderizer-dev" if os.environ.get("FOUNDERIZER_DEV_CLIENT") == "1" else ".founderizer"
+    folder = os.path.join(home or os.path.expanduser("~"), client, "owner-keys")
     if not host:
         return None, url
     address = canonical_address(host)

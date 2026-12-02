@@ -29495,11 +29495,17 @@ def central_sweep(t0=None):
 
 def central_timer():
     """The central vault's own thread beside the timers: a slow answer of its socket (CENTRAL_WAIT) holds up no other
-    timer, and nothing here runs under LOCK."""
+    timer, and no call of the vault runs under LOCK. Only owner_work_vault takes LOCK, once after each try to read the
+    vault's status (at most once a minute), for vault_view, which asks the vault nothing; it holds no CENTRAL_LOCK while
+    it waits for LOCK."""
     while True:
         time.sleep(CFG["tick"])
         try:
             central_sweep()
+        except Exception:
+            print_fault()
+        try:
+            owner_work_vault()          # the mark of the Mac's owed vault work in GET /ui/state (owner_work)
         except Exception:
             print_fault()
         try:
@@ -93942,8 +93948,7 @@ def door_view():
     when its operator box itself shows that one OS user at that address, so the box still decides who operates and the
     hub only gives the name. Called with LOCK held."""
     door, addresses, holders = TEAM.get("door") or {}, TEAM.get("addresses") or {}, set(door_holders())
-    users = {r["agent"]: ((json.loads(r["data"]) or {}).get("access") or {}).get("user")
-             for r in q("SELECT agent, data FROM machine_status")}
+    users = door_users()
     app = None
     with contextlib.suppress(GitHubError):
         app = github_app()
@@ -93992,6 +93997,12 @@ def door_view():
             # own Tailscale and the server itself say the same, and an agent only when its server says that it runs
             # alone there: the hub proposes, and names no host and no caller to the door.
             "fleet": fleet_view(TEAM)}
+
+
+def door_users():
+    """{agent: OS user} as each agent's own helper reports it (machine_status), for GET /ui/door and owner_work."""
+    return {r["agent"]: ((json.loads(r["data"]) or {}).get("access") or {}).get("user")
+            for r in q("SELECT agent, data FROM machine_status")}
 
 
 def fleet_view(team):
@@ -94539,6 +94550,71 @@ def door_grant_waits():
     The owner's Mac starts a door round once for each new such time (DoorAccess.roundDue)."""
     times = [repos[repo] for agent, repos in door_grant_times().items() for repo in door_lacks(agent, sorted(repos))]
     return max(times) if times else None
+
+
+OWNER_WORK = {"vault": None, "tried": None}     # owner_work's mark of the central vault, after each try to read it
+
+
+def work_mark(facts):
+    """A short mark of `facts`, a value of JSON: the same for the same facts, and it names none of them."""
+    return hashlib.sha256(json.dumps(facts, sort_keys=True, default=str).encode()).hexdigest()[:16]
+
+
+def owner_work(team):
+    """GET /ui/state's owner_work (R22): one mark for each set of facts that the owner's Mac acts on with its owner key,
+    which never leaves the Mac. The Mac's app starts that work when a mark changes, at its start, on Connect and once
+    an hour (OwnerSigningCoordinator), and never on its window's poll. servers: the fleet's servers with their
+    addresses and kinds (the owner's recovery access key on a new server, and its vault pin). door, while the fleet has
+    a door: what the Mac's door round reads in GET /ui/door and compares (DoorAccess.HubDoor.digest): the door's policy
+    (door_policy_facts), each agent's machine and OS user, each card's secret reference, the door's GitHub Apps, its
+    rollout and GitOps targets, the agent named for the fleet's own servers (the servers themselves are the servers
+    mark's), and the door's pin in the central vault. The hub's own GitHub App key and the door's link change only by an
+    owner's step on the Mac, which writes the door itself. The door mark comes once the hub has read its vault since it
+    started (a status or an error), so that a start of the hub does not change it for a pin that it has not read yet.
+    vault: the central vault's owed work as the timers read it last (owner_work_vault), once there is a reading. Called
+    with LOCK held, with the team of the state's moment, which alone it reads (a helper that names TEAM would read the
+    team of now: test_state_read OwnMoment)."""
+    addresses, kinds = team.get("addresses") or {}, team.get("servers") or {}
+    servers = [n for n in addresses if n != "owner"]        # server_names, of this team
+    out = {"servers": work_mark([[n, addresses.get(n), (kinds.get(n) or {}).get("kind")] for n in servers])}
+    door = team.get("door") or {}
+    with CENTRAL_LOCK:      # LOCK, then CENTRAL_LOCK, as vault_view takes them
+        status, read = CENTRAL["status"], CENTRAL["status"] is not None or CENTRAL["error"] is not None
+    if door.get("address") and read:
+        out["door"] = work_mark(dict(
+            door_policy_facts(team), door=door["address"],
+            machines={n: a.get("machine") for n, a in (team.get("agents") or {}).items()},
+            secrets={n: c.get("secret") for n, c in (door.get("credentials") or {}).items()},
+            github_apps=door.get("github_apps") or {}, rollout=door.get("rollout") is True,
+            gitops=door.get("gitops") or {}, fleet=door.get("fleet"), users=door_users(),
+            pin=central_pins(status).get(DOOR_PIN) if status is not None else None))
+    if OWNER_WORK["vault"]:
+        out["vault"] = OWNER_WORK["vault"]
+    return out
+
+
+def owner_vault_mark(view):
+    """owner_work's vault mark of vault_view: what the Mac's vault plan acts on (VaultPlan: the vault's keys, its
+    recovery key and its program, each machine's key and pin, and the pool statements that the owner's key owes), and
+    no time, so that a read that finds the same work gives the same mark. Called with LOCK held."""
+    central = view.get("central") if isinstance(view.get("central"), dict) else None
+    pins = central.get("pins") if central and isinstance(central.get("pins"), dict) else {}
+    return work_mark({
+        "central": central and {k: central.get(k) for k in ("ok", "recipient", "store_recipient", "recovery",
+                                                            "owner_keys", "source")},
+        "pins": {m: p.get("recipient") if isinstance(p, dict) else p for m, p in pins.items()},
+        "program": view.get("program"), "due": central_pool_due(central) if central else None,
+        "machines": [[m["machine"], m["broker_recipient"], m["pinned"]] for m in view.get("machines") or []]})
+
+
+def owner_work_vault():
+    """central_timer: owner_work's vault mark again after each try to read the central vault's status."""
+    with CENTRAL_LOCK:
+        tried = CENTRAL["tried_at"]
+    if tried == OWNER_WORK["tried"]:
+        return
+    with LOCK:
+        OWNER_WORK.update(vault=owner_vault_mark(vault_view()), tried=tried)
 
 
 def door_round_pause():
@@ -95763,6 +95839,60 @@ def door_modes_untaken(modes, t0):
                 told_mark(key, fault, t0, t0, start=DOOR_TOLD_START)
                 event_rows([(manager_name(), "say", None, line, None)], t0)
         told_say(writes, again, t0)
+
+
+def door_policy_facts(team):
+    """The owner's facts of the door's policy, from team.json alone: the door's holds of each server, each agent's
+    servers and repositories with their levels, and the agents that may use each credential card of the door. GET
+    /door/peer-policy gives them (door_peer_policy), and GET /ui/state marks them (owner_work)."""
+    door = team.get("door") or {}
+    members = team.get("agents") or {}
+    return {"holds": door.get("holds") or {},
+            "servers": {name: dict(a.get("servers") or {}) for name, a in members.items()},
+            "repos": {name: a.get("repos") or {} for name, a in members.items()},
+            "credentials": {name: c.get("agents") or [] for name, c in (door.get("credentials") or {}).items()}}
+
+
+def door_renames(members):
+    """{old name: name now} for each agent that the owner renamed (the server job of rename_agent) and whose old name
+    names no agent now, also over several renames in a row, each after the one before. The door's file names such an
+    agent by its old name until the owner's Mac writes the file again, and door.peer_access gives that entry the limits
+    of the name now: a rename is no removal, so it ends none of the agent's access. A rename whose old name a later job
+    gave an agent again (an agent added or renamed with that name after it) is over: an entry of that name is the
+    later agent's, which may be gone, and never takes the limits of the agent that left the name."""
+    rows = q("SELECT id, kind, agent, was FROM server_jobs WHERE kind IN ('rename', 'install') ORDER BY id")
+    given = {r["agent"]: r["id"] for r in rows}         # the newest job that gave each name to an agent
+    last = {r["was"]: r for r in rows if r["kind"] == "rename" and r["was"] is not None}
+    renamed = {}
+    for old, step in last.items():
+        if old in members or given.get(old, -1) > step["id"]:
+            continue
+        name, since = step["agent"], step["id"]
+        while name not in members:
+            step = next((r for r in rows if r["kind"] == "rename" and r["was"] == name and r["id"] > since), None)
+            if step is None:
+                break
+            name, since = step["agent"], step["id"]
+        if name in members:
+            renamed[old] = name
+    return renamed
+
+
+def door_peer_policy(src):
+    """GET /door/peer-policy: the limits on access for the configured door (door_policy_facts), with each server grant
+    that resource_grants records and team.json does not give any more as ended (null), and the agents' renames
+    (door_renames). This route supplies no caller identity, host address or key."""
+    door = TEAM.get("door") or {}
+    if not door.get("address") or src != door["address"]:
+        raise Refusal(403, "this is the door's route")
+    policy = door_policy_facts(TEAM)
+    servers = policy["servers"]
+    # A recorded grant that is absent from the current configuration was revoked. Its absence
+    # must not look like a business host whose grant the Door is seeing for the first time.
+    for row in q("SELECT DISTINCT agent, resource FROM resource_grants WHERE resource LIKE 'server:%'"):
+        if row["agent"] in servers:
+            servers[row["agent"]].setdefault(row["resource"][7:], None)
+    return dict(policy, renamed=door_renames(servers))
 
 
 def door_approvals(src):
@@ -106200,6 +106330,7 @@ class Handler(BaseHTTPRequestHandler):
             about_named = message_about_reads(messages)
             grant_records = q("SELECT ts, resource, agent, level, by FROM resource_grants")      # owner API 1.236
             grant_team = team_read()            # the team of this moment, for the titles of those records' resources
+            work = owner_work(grant_team)       # R22: the marks of the owner's Mac's own work, of this moment's team
             result["messages"] = result["reports"] = None      # their places: they are made after the lock
             owner_asks = owner_asks_rows(at)        # owner feature ask_follow_ups: "Asked by me", last in the answer
             result["chat_apps"] = {"paused": chat_paused(), "problems": chat_problems()}
@@ -106290,6 +106421,8 @@ class Handler(BaseHTTPRequestHandler):
         result["door_grant_waits"] = door_grant_waits()
         # owner feature ask_follow_ups: his list, after every key of before; its answers cut after the mask
         result["owner_asks"] = owner_asks
+        # R22: last, the marks on which the owner's Mac starts its work with the owner key (owner_work)
+        result["owner_work"] = work
         # Owner API 1.370 (feature state_changes): the changes since the reader's window, or the whole window with the
         # id of this one, after scrub and with no LOCK held (state_answer). Only for a read of the Mac's shape, both
         # windows, which keeps no history; and a HEAD, which gets no body, keeps no window.
@@ -111742,6 +111875,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.door_route(lambda: door_sealed(self.client_address[0]))
         if parts == ["door", "release"]:             # DevOps plan 13.2: the door takes the hub's release by itself
             return self.door_route(lambda: door_release(self.client_address[0]))
+        if parts == ["door", "peer-policy"]:
+            return self.door_route(lambda: door_peer_policy(self.client_address[0]))
         if parts == ["door", "approvals"]:           # DevOps plan 5.4: the owner's signed yeses to door calls
             return self.door_route(lambda: door_approvals(self.client_address[0]))
         if parts == ["ui", "profiles"]:

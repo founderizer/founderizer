@@ -72,6 +72,63 @@ class ServerKind(Access):
     def test_the_feature_is_offered(self):
         self.assertIn("server_access", self.request(source=OWNER)[1]["ui_features"])
 
+    def test_the_owner_s_mac_gets_a_new_mark_for_each_change_of_its_work_and_none_for_a_read(self):
+        """GET /ui/state's owner_work (R22): the Mac starts its door round, its access key and its vault's work when a
+        mark changes, and never on its three-second read. A bug here: a grant, a rename, a key card, a new server or a
+        pool statement that the owner's key owes gives the same mark, and that work waits for the next hour; or a mark
+        changes with nothing to do, and the Mac runs SSH on each read."""
+        first = self.request(source=OWNER)[1]["owner_work"]
+        self.assertEqual(self.request(source=OWNER)[1]["owner_work"], first)
+        self.assertEqual(set(first), {"servers"}, "no door, and no reading of a central vault yet")
+        team = json.loads(json.dumps(hub.TEAM))
+        team["door"] = {"address": DOOR, "credentials": {"hetzner:main": {"agents": ["vps"], "secret": "bws://one"}}}
+        # A hub that started has not read its vault yet, so it does not know the door's pin: no door mark, which the
+        # Mac keeps as it was (OwnerSigningFacts.kept), so that a start of the hub starts no door round for nothing.
+        with patch.dict(hub.CENTRAL, status=None, error=None):
+            self.assertNotIn("door", hub.owner_work(team))
+        with patch.dict(hub.CENTRAL, status=None, error="no central vault answers on this hub"):
+            door = hub.owner_work(team)["door"]
+            self.assertEqual(hub.owner_work(json.loads(json.dumps(team)))["door"], door)
+            changes = {"a grant": lambda t: t["agents"]["vps"].update(servers={"web-1": "fix"}),
+                       "a repository": lambda t: t["agents"]["vps"].update(repos={"acme/web": "write"}),
+                       "a rename": lambda t: t["agents"].update(renamed=t["agents"].pop("vps")),
+                       "a key card": lambda t: t["door"]["credentials"]["hetzner:main"].update(agents=["vps", "lead"]),
+                       "a key card's new key": lambda t: t["door"]["credentials"]["hetzner:main"].update(
+                           secret="bws://two"),
+                       "the rollout": lambda t: t["door"].update(rollout=True),
+                       "a GitOps target": lambda t: t["door"].update(gitops={"acme/ops": {"sync": "pull",
+                                                                                         "agents": ["vps"]}}),
+                       "a hold": lambda t: t["door"].update(holds={"web-1": "parts"})}
+            for what, change in changes.items():
+                changed = json.loads(json.dumps(team))
+                change(changed)
+                self.assertNotEqual(hub.owner_work(changed)["door"], door, what)
+            quiet = json.loads(json.dumps(team))
+            quiet["agents"]["vps"]["title"] = "Another title"
+            self.assertEqual(hub.owner_work(quiet), hub.owner_work(team), "a change that no owner-key work reads")
+            pinned = {"pins": {hub.DOOR_PIN: {"recipient": "age1" + "q" * 58}}}
+            with patch.dict(hub.CENTRAL, status=pinned, error=None):
+                self.assertNotEqual(hub.owner_work(team)["door"], door, "the door's pin in the central vault")
+        bigger = json.loads(json.dumps(team))
+        bigger["addresses"]["web-9"] = "127.0.0.99"
+        self.assertNotEqual(hub.owner_work(bigger)["servers"], hub.owner_work(team)["servers"], "a new server")
+        view = {"central": {"ok": True, "recipient": "age1sample", "recovery": "age1recovery", "source": "a" * 64,
+                            "pins": {"web-1": {"recipient": "age1web", "at": 1.0}}, "pool": [], "grants": []},
+                "program": "a" * 64, "read_at": 10.0,
+                "machines": [{"machine": "web-1", "broker_recipient": "age1web", "pinned": "age1web",
+                              "kept_pin_at": 5.0}]}
+        with hub.LOCK, patch.object(hub, "central_pool_due", return_value=[]) as due:
+            mark = hub.owner_vault_mark(view)
+            later = dict(view, read_at=99.0, machines=[dict(view["machines"][0], kept_pin_at=6.0)])
+            self.assertEqual(hub.owner_vault_mark(later), mark, "only time changed")
+            due.return_value = [{"login": "bws://sample", "in": True}]
+            self.assertNotEqual(hub.owner_vault_mark(view), mark, "the owner's key owes a pool statement")
+            due.return_value = []
+            joined = dict(view, machines=view["machines"] + [{"machine": "web-2", "broker_recipient": "age1two",
+                                                              "pinned": None, "kept_pin_at": None}])
+            self.assertNotEqual(hub.owner_vault_mark(joined), mark, "a new server's vault key waits for its pin")
+            self.assertNotEqual(hub.owner_vault_mark(dict(view, program="b" * 64)), mark, "a release's new vault.py")
+
     def test_the_owner_gives_read_and_fix_and_takes_it_back(self):
         status, receipt = self.grant(level="read")
         self.assertEqual(status, 200, receipt)
@@ -88,6 +145,21 @@ class ServerKind(Access):
         self.assertEqual((status, receipt["changed"]), (200, True))
         self.assertEqual(self.origin_team()["agents"]["vps"]["servers"], {"mac-studio": "read"})
         self.assertEqual(hub.resource_recorded("server:web-1", "vps"), None)
+        # The Door gets both the current cap and the recorded end while every owner client is closed, and each old
+        # name of an agent that the owner renamed, also over two renames, but not one whose agent is gone.
+        # A name that a later job gave another agent is that agent's again: "reused" became vps, and then a new
+        # agent named "reused" came, which the owner removed since.
+        jobs = (("rename", "mid", "first"), ("rename", "vps", "mid"), ("rename", "nobody-now", "older"),
+                ("rename", "vps", "reused"), ("install", "reused", None))
+        for kind, agent, was in jobs:
+            hub.q("INSERT INTO server_jobs(server,kind,agent,runtime,state,created,updated,was) VALUES(?,?,?,?,?,?,?,?)",
+                  ("web-1", kind, agent, "claude", "done", 1.0, 1.0, was))
+        with patch.dict(hub.TEAM, door={"address": DOOR}):
+            self.assertEqual(self.request("/door/peer-policy", source=OTHER)[0], 403)
+            status, policy = self.request("/door/peer-policy", source=DOOR)
+            self.assertEqual(status, 200)
+            self.assertEqual(policy["servers"]["vps"], {"mac-studio": "read", "web-1": None})
+            self.assertEqual(policy["renamed"], {"first": "vps", "mid": "vps"})
         # The Access page shows nothing new: the app gives a server by its business tag (plan C5, "Yes, by business")
         view = self.request("/ui/resources?db=test-generation", source=OWNER)[1]
         self.assertNotIn("server", [k["kind"] for k in view["kinds"]])

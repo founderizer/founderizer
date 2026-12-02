@@ -249,6 +249,8 @@ RECORD_TEXT = 300           # characters of one field of a record line: a caller
 # no form needs more, and a host that writes more is stopped.
 HOST_OUT_MAX = 2 * 1024 * 1024
 HELP_WAIT = 60              # seconds for a host's help, which the host sweep asks of each host in turn
+PEER_READ_WAIT = 20         # seconds for one operator box's read of its OS user (peer_sweep), its connection included
+PEER_SWEEP_BUDGET = 120     # seconds of those reads in one round: the round's view lasts 300, and a slow box waits
 GITHUB_REACH_PAGES = 30     # pages of 100 repositories that the door reads of one installation, at most
 # POST /github/repo-reach (github_repo_reach): pages of 100 that the read by repository id reads at most, of one
 # installation's repositories and of one App's installations; the Apps that one ask names, and the ids of known
@@ -1459,6 +1461,9 @@ class Door:
         self.host_locks, self.business_locks, self.repo_locks, self.tunnel_locks = {}, {}, {}, {}
         self.key_locks, self.key_failures = {}, {}      # one call of an account makes its work key; what failed last
         self.access_cache = (None, None)
+        self.manage_peers = False         # the service enables this before it accepts a call
+        self.peer_view = (None, None, 0)
+        self.peer_policy = read_json(STATE + "/peer-policy.json", {})
         self.yes_read_next = 0.0        # the time.monotonic() from which a call may ask the hub again (yes_read)
         self.asked, self.asked_kept = 0, 0      # the askings of the hub's signed statements (fetch_approvals)
         self.aws_sessions = {}          # each AWS role's session of an hour, in memory only (door_providers.aws_session)
@@ -1466,6 +1471,16 @@ class Door:
 
     # ---- the files
     def access(self):
+        base = self.configured_access()
+        if not self.manage_peers:
+            return base
+        source, view, until = self.peer_view
+        if source is base and view is not None and time.monotonic() < until:
+            return view
+        # First start, stale reading, or a new access file. Protect business grants until its own round.
+        return peer_access(base, [], {}, self.peer_policy)
+
+    def configured_access(self):
         try:
             st = os.stat(P(ACCESS_FILE))
         except OSError:
@@ -2344,7 +2359,8 @@ class Door:
                 "-o", "BatchMode=yes", "-o", f"UserKnownHostsFile={known}", "-o", "StrictHostKeyChecking=yes",
                 "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=30", f"ops-agent@{host['address']}",
                 base64.b64encode(json.dumps(req).encode()).decode()]
-        return run_program(argv, stdin, {}, timeout=HELP_WAIT if req.get("op") == "help" else 3600, limit=HOST_OUT_MAX)
+        wait = {"help": HELP_WAIT, "operator-user": PEER_READ_WAIT}.get(req.get("op"), 3600)
+        return run_program(argv, stdin, {}, timeout=wait, limit=HOST_OUT_MAX)
 
     # ---- the hub's two rights
     def hub_allowed(self, address, token, which):
@@ -4071,10 +4087,12 @@ class DoorServer(ThreadingHTTPServer):
 
 def serve(door=None, address=None, port=None):
     door = door or Door()
+    door.manage_peers = True
     Handler.door = door
     httpd = DoorServer((address or door.conf.get("address"), port or door.conf.get("port", DOOR_PORT)), Handler)
     threading.Thread(target=vault_sweep, args=(door,), daemon=True).start()
     threading.Thread(target=host_sweep, args=(door,), daemon=True).start()
+    threading.Thread(target=peer_sweep, args=(door,), daemon=True).start()
     httpd.serve_forever()
 
 
@@ -4143,6 +4161,150 @@ def update_hosts(door):
             write_json(HOSTS_FILE, dict(read_json(HOSTS_FILE, {}), **{name: {
                 "revision": revision, "outcome": outcome, "at": round(now())}}))
     return done
+
+
+def policy_peers(status):
+    """The names, addresses and tags that the local Tailscale daemon can authenticate now."""
+    if not isinstance(status, dict) or status.get("BackendState") != "Running" or not isinstance(status.get("Peer"), dict):
+        return []
+    peers = []
+    for node in [status.get("Self"), *status["Peer"].values()]:
+        if not isinstance(node, dict):
+            continue
+        name = str(node.get("DNSName") or "").rstrip(".").lower().split(".")[0]
+        ips, tags = node.get("TailscaleIPs"), node.get("Tags") or []
+        if not HOST.fullmatch(name) or not isinstance(ips, list) or not isinstance(tags, list):
+            continue
+        addr = next((ip for ip in ips if isinstance(ip, str) and ":" not in ip and tailnet_address(ip)), None)
+        if addr:
+            peers.append((name, addr, {tag for tag in tags if isinstance(tag, str)}))
+    return peers
+
+
+def peer_access(base, peers, users, policy):
+    """Apply the owner's tailnet policy to enrolled hosts and callers. Root's file alone supplies the host
+    key, address, mode, business and caller identity. A tag alone never installs a host or moves a caller.
+    An entry of root's file under an agent's old name (the hub's `renamed`) takes the limits of its name now
+    until the owner's Mac writes the file again: a rename is no removal, so it ends none of its access."""
+    policy = policy if isinstance(policy, dict) and policy.get("hub") == base.get("hub") else {}
+    renamed = policy.get("renamed") if isinstance(policy.get("renamed"), dict) else {}
+    holds = policy.get("holds") or {}
+    hosts = {}
+    never = (base.get("never") or {}).get("hosts") or []
+    businesses = {}
+    for name, host in (base.get("hosts") or {}).items():
+        if name in never or holds.get(name) == "parts":
+            continue
+        kind = host.get("business")
+        matches = [tags for peer, addr, tags in peers if peer == name and addr == host["address"]]
+        if kind != "fleet":
+            if len(matches) != 1 or "tag:door" in matches[0]:
+                continue
+            tags = {tag[13:] for tag in matches[0] if tag.startswith("tag:business-") and tag != "tag:business-fleet"}
+            if kind not in tags:
+                continue
+            businesses[name] = tags
+        if holds.get(name) in ("judged", "rule-only") or len(businesses.get(name, ())) > 1:
+            host = dict(host, mode="rule-only")
+        hosts[name] = host
+    agents = {}
+    for name, entry in (base.get("agents") or {}).items():
+        entry = dict(entry)
+        agents[name] = entry
+        # The name whose limits count: the entry's own, or the name now of an agent that the owner renamed.
+        who = renamed.get(name) if name not in policy.get("servers", {}) and isinstance(renamed.get(name), str) else name
+        own = {"fleet-" + name, "fleet-" + who}
+        old = entry.get("servers") or {}
+        allowed = {n: level for n, level in old.items() if n in hosts}
+        business, address = entry.get("business"), entry.get("address")
+        if business and business != "fleet" and address:
+            tag = "tag:operator-" + business
+            boxes = [(addr, tags) for _, addr, tags in peers if tag in tags and "tag:door" not in tags]
+            if (len(boxes) != 1 or boxes[0][0] != address or
+                    {key for key in boxes[0][1] if key.startswith("tag:operator-")} != {tag}
+                    or address in users and users[address] not in own):
+                # No caller at an address whose operator identity changed or is ambiguous.
+                entry.pop("address", None)
+                allowed = {}
+            else:
+                allowed = {n: level for n, level in allowed.items() if n not in businesses or business in businesses[n]}
+                if users.get(address) in own and who in policy.get("servers", {}):
+                    # Only the OS user of a pinned operator box can gain a previously unheld business host.
+                    for n, tags in businesses.items():
+                        if business in tags:
+                            allowed.setdefault(n, "fix")
+        if "servers" in policy:
+            cap = policy["servers"].get(who, {})
+            for server in list(allowed):
+                if who not in policy["servers"] or server in cap and cap[server] not in ("read", "fix", "patch"):
+                    del allowed[server]
+                elif cap.get(server) == "read":
+                    allowed[server] = "read"
+                elif cap.get(server) == "patch" and hosts[server].get("kind") != "fleet":
+                    del allowed[server]
+            if "github" in entry:
+                limits = policy["repos"].get(who, {})
+                levels = list(GITHUB_ACCESS)
+                entry["github"] = {repo: levels[min(levels.index(level), levels.index(limits[repo]))]
+                                   for repo, level in entry["github"].items() if limits.get(repo) in levels}
+            if "providers" in entry:
+                cards = ("backblaze:", "cloudflare:", "hetzner:", "azure:", "tailscale:", "app:")
+                entry["providers"] = [c for c in entry["providers"] if not c.startswith(cards)
+                                      or who in policy["credentials"].get(c, [])]
+        if old or allowed:
+            entry["servers"] = allowed
+    return dict(base, hosts=hosts, agents=agents)
+
+
+def reconcile_peers(door):
+    base = door.configured_access()
+    hub = base.get("hub") or {}
+    if hub.get("address"):
+        code, policy = door.http("GET", hub_url(hub) + "/door/peer-policy", {"X-Fleet-Client": "door"}, None)
+        if code == 200 and isinstance(policy, dict) and all(isinstance(policy.get(k), dict)
+                for k in ("holds", "servers", "repos", "credentials")) and all(isinstance(v, dict)
+                for k in ("servers", "repos") for v in policy[k].values()) and all(isinstance(v, list)
+                for v in policy["credentials"].values()):
+            policy = dict(policy, hub=hub)
+            if policy != door.peer_policy:
+                write_json(STATE + "/peer-policy.json", policy, sync=True)
+                door.peer_policy = policy
+                door.peer_view = (None, None, 0)
+    code, out = run_program(["tailscale", "status", "--json"], None, {}, timeout=8)
+    peers = policy_peers(json.loads(out)) if code == 0 else []
+    users = {}
+    hosts = base.get("hosts") or {}
+    candidates = {entry.get("address") for entry in (base.get("agents") or {}).values()
+                  if entry.get("business") not in (None, "fleet")}
+    end = time.monotonic() + PEER_SWEEP_BUDGET
+    for name, address, tags in peers:
+        if time.monotonic() >= end:
+            break       # a box not read this round gains no business host, and keeps what root's file gives it
+        host = hosts.get(name) or {}
+        if address not in candidates or host.get("address") != address or "tag:door" in tags or not any(
+                tag.startswith("tag:operator-") for tag in tags):
+            continue
+        code, out = door.ssh(host, {"v": 1, "op": "operator-user", "args": []}, None)
+        if code == 0:
+            try:
+                user = json.loads(out)
+            except (ValueError, RecursionError):
+                continue        # a box that answers with no JSON is unread, as one that does not answer
+            if user is None or isinstance(user, str):
+                users[address] = user
+    view = peer_access(base, peers, users, door.peer_policy)
+    door.peer_view = (base, view, time.monotonic() + 300)
+
+
+def peer_sweep(door):
+    """reconcile_peers each minute, in a thread of its own that no error ends: a round that fails leaves the last view,
+    which expires on its own, and says why on the door's standard error (its journal)."""
+    while True:
+        try:
+            reconcile_peers(door)
+        except Exception as error:
+            print(f"door: the peer policy round stopped: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
+        time.sleep(60)
 
 
 def host_sweep(door, once=False):

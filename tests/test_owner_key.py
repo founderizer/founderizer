@@ -909,6 +909,12 @@ class Clients(WithKeyFolder):
             self.assertEqual(owner_mcp.owner_key_sent(self.base)[3], self.base)
         self.assertEqual(onboard.owner_computer_call(self.base + "/ui/state", lookup=self.fail),
                          (KEY, self.base + "/ui/state"))
+        with patch.dict(os.environ, {"FOUNDERIZER_DEV_CLIENT": "1"}):
+            self.assertEqual(onboard.owner_computer_call(self.base, lookup=self.fail), (None, self.base))
+            dev = self.home / ".founderizer-dev" / "owner-keys" / self.file.name
+            dev.parent.mkdir(parents=True)
+            dev.write_text(OTHER_KEY + "\n")
+            self.assertEqual(onboard.owner_computer_call(self.base, lookup=self.fail), (OTHER_KEY, self.base))
         self.assertEqual(owner_mcp.owner_key_place("http://[fd7a:115c:a1e0::1]:8765")[1], "http://[fd7a:115c:a1e0::1]:8765")
 
     def test_the_kit_and_the_owner_commands_call_the_hub_s_number_with_the_key(self):

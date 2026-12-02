@@ -231,6 +231,10 @@ ROOT_KIT = "/usr/local/lib/founderizer-kit"
 # in /run, a folder that only root writes (as CENTRAL_LOCK and the vault's configure_lock): never /run/lock or /tmp,
 # where another user of the server could make the file first and block the step
 ONE_SERVER_LOCK = "/run/founderizer-one-server.lock"
+# kit-clone's own lock (R22): root's maintenance timer (maintain_central_vault) and a Mac's root step each move root's
+# own clone, and MACHINE_REPAIR says never to move it under a run that uses it; a second run stops at once, and changes
+# nothing
+KIT_CLONE_LOCK = "/run/founderizer-kit-clone.lock"
 RELEASE_FILE = "release.json"                       # the signed manifest of the release a checkout runs (plan 0.1)
 # The gate of the remote MCP address (connected apps, `connect on|off`): its own user, which cannot read the hub's or
 # the vault's folders, its root-owned program, the folder of the hub's socket, and its service. Not a fleet-* name,
@@ -1959,6 +1963,92 @@ def harden(service_user="fleet", check=False, run=None, root="", account=None):
     for line in said:
         say(line)
     return said
+
+
+def maintain_machine(hub=False):
+    """Run the system settings from root's signed kit. Root never reads or writes a service user's
+    .npmrc during a maintenance pass. Install still sets that file when it makes the account. On the
+    hub's machine (`hub`: root's own clone is there), the central vault takes the hub's signed release
+    too (maintain_central_vault)."""
+    steps = (("npm", harden_npm, ("fleet", False, "", False)),
+             ("Tailscale", harden_tailscale, (False, _shell)),
+             ("swap", harden_swap, (False, _shell)),
+             ("memory", harden_memory, (False, _shell)),
+             ("restart", harden_panic, (False, _shell)),
+             ("watchdog", harden_watchdog, (False, _shell)))
+    for name, part, arguments in steps:
+        say(harden_part(name, part, *arguments))
+    # The Linux installers and ServerLibraries require libatomic1.
+    if shutil.which("apt-get"):
+        missing = [package for package in ("libatomic1",)
+                   if _shell("dpkg-query -W -f='${Status}' " + package)[1].strip() != "install ok installed"]
+        if missing:
+            code, out, err = _shell("DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=30"
+                                    " install -y --no-install-recommends --no-remove " + " ".join(missing), timeout=300)
+            if code:
+                say("a required package is still missing: " + one_line(err or out))
+    if hub:
+        said = harden_part("the central vault", maintain_central_vault)
+        if said:
+            say(said)
+
+
+def root_program(argv, timeout=900):
+    """(exit status, output) of one program as root, with root's own PATH, no input and nothing else of the caller's
+    environment: the step of maintain_central_vault."""
+    try:
+        r = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout,
+                           env={"PATH": ROOT_PATH, "LANG": "C.UTF-8"})
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 1, str(e)
+    return r.returncode, (r.stdout + r.stderr).strip()
+
+
+def maintain_central_vault(run=None, kit=ROOT_KIT, conf=CENTRAL_CONF, installed=CENTRAL_LIB + "/vault.py",
+                           owned=None, python="/usr/bin/python3"):
+    """**The central vault takes each signed release by itself** (R22; the owner, 6 November 2026: "Nothing needs to
+    be done by hand!"), from root's maintenance timer, with no Mac of the owner's open. Root's own clone (ROOT_KIT)
+    takes the hub's signed release with kit-clone, which takes only a release that a release key signed and never an
+    older one. When the vault then runs another program than the clone's vault.py, the install's root step runs again
+    from the clone, with the first owner key that the vault's own configuration names and --keep-owner: the step keeps
+    the vault's owner keys, its store and its keys as they are (central_install). They are the two commands that the
+    owner's app runs over SSH for the same update (CentralVaultRemote.install), each as a python3 -I of its own from
+    the clone, so the new release's own code installs it. A machine with no central vault, or whose clone root does
+    not hold alone, gets nothing.
+
+    Returns the line to say, or None when there is no central vault here. run, owned and python are for the tests:
+    root_program, root_owned and the system's Python."""
+    run, owned = run or root_program, owned or root_owned
+    if not os.path.isfile(conf):
+        return None
+    if not os.path.isdir(os.path.join(kit, ".git")) or not owned(kit):
+        return f"the central vault keeps its program: root's own clone {kit} is not root's alone"
+    try:
+        with open(conf, encoding="utf-8") as f:
+            current = json.load(f)
+        keys, uid = current.get("owner_keys"), current.get("hub_uid")
+        user = pwd.getpwuid(uid).pw_name if isinstance(uid, int) and not isinstance(uid, bool) else "fleet"
+    except (OSError, ValueError, AttributeError, KeyError):
+        return f"the central vault keeps its program: its configuration {conf} cannot be read"
+    if not (isinstance(keys, list) and keys and isinstance(keys[0], str)):
+        return "the central vault keeps its program: its configuration names no owner key"
+    program = [python, "-I", os.path.join(kit, "hubsetup.py")]
+    code, out = run(program + ["kit-clone", "--hub-user", user])
+    if code:
+        return "the central vault keeps its program: root's own clone did not take the hub's release: " + \
+            one_line(out)[-300:]
+    try:
+        same = pathlib.Path(kit, "vault.py").read_bytes() == pathlib.Path(installed).read_bytes()
+    except OSError:
+        same = False
+    if same:
+        return None
+    code, out = run(program + ["central-vault", "--owner-key", keys[0], "--keep-owner", "--hub-user", user])
+    if code:
+        return "the central vault keeps its program: its update stopped: " + one_line(out)[-300:]
+    return "the central vault runs the program of the hub's release"
+
+
 # ---------------------------------------------------------------- the hub's TCP window (hub.sh)
 
 SYSCTL_DIR = "/etc/sysctl.d"
@@ -5021,6 +5111,10 @@ def cmd_firewall(args):
 
 def cmd_harden(args):
     harden(service_user=args.user, check=args.check)
+    if not args.check:
+        import door_targets
+        missing = not os.path.lexists(SSHD_HARDENING)
+        door_targets.OPS_ROOT.install_ssh_timer(root_key_login=missing and ssh_login(_shell) == ("publickey", "root"))
 
 
 def cmd_tcp(args):
@@ -5106,11 +5200,14 @@ def cmd_connect(args):
     print(json.dumps(dict({"ok": True}, **done)), flush=True)
 
 
+ONE_RUN_BUSY = "this step runs on this server already, from another Mac: try again when it has ended. Nothing changed."
+
+
 @contextlib.contextmanager
-def one_run(path):
-    """One run of a step at a time on this machine: an exclusive lock of `path`, which a second run does not wait for.
-    The lock ends with the process, so a run that was killed leaves none. A symbolic link at `path` is refused
-    (O_NOFOLLOW): root opens no file that another user chose."""
+def one_run(path, busy=ONE_RUN_BUSY):
+    """One run of a step at a time on this machine: an exclusive lock of `path`, which a second run does not wait for:
+    it stops with `busy`. The lock ends with the process, so a run that was killed leaves none. A symbolic link at
+    `path` is refused (O_NOFOLLOW): root opens no file that another user chose."""
     try:
         descriptor = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     except OSError as e:
@@ -5120,8 +5217,7 @@ def one_run(path):
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise Stop("this step runs on this server already, from another Mac: try again when it has ended. Nothing "
-                       "changed.") from None
+            raise Stop(busy) from None
         yield
     finally:
         os.close(descriptor)
@@ -5152,12 +5248,15 @@ def cmd_one_server(args):
 
 
 def cmd_kit_clone(args):
-    """kit-clone, as root on the hub's machine (kit_clone)."""
+    """kit-clone, as root on the hub's machine (kit_clone), one run at a time (KIT_CLONE_LOCK): root's timer
+    (maintain_central_vault) and a Mac's root step never move the clone at once."""
     if platform.system() != "Linux":
         raise Stop("root's own clone is for the hub's Linux server, and this machine is not one.")
     if os.geteuid() != 0:
         raise Stop("run it as root on the hub's machine: sudo python3 hubsetup.py kit-clone")
-    kit_clone(hub_user=args.hub_user, source=args.source, first=args.first)
+    with one_run(KIT_CLONE_LOCK, busy="root's own clone takes a release now, from this server's timer or another Mac: "
+                                      "try again when it has ended. Nothing changed."):
+        kit_clone(hub_user=args.hub_user, source=args.source, first=args.first)
 
 
 def cmd_check(args):

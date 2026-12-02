@@ -11,6 +11,7 @@ goes to `sudo -n /usr/local/sbin/ops-root` with the same request and this sessio
 door reads only there is no sudoers line, and sudo refuses. No shell, no pager, no option of the caller's own.
 """
 import base64
+import grp
 import http.client
 import json
 import os
@@ -291,6 +292,14 @@ def check_read(op, args):
 
 def answer(req, stdin):
     op, args = req["op"], req.get("args", [])
+    if op == "operator-user" and args == []:
+        # The door's own read over the pinned second sshd. No public call form accepts it.
+        try:
+            users = grp.getgrnam("fleet-agents").gr_mem
+        except KeyError:
+            users = []
+        print(json.dumps(users[0] if len(users) == 1 else None))
+        return 0
     if op in READS:
         argv = check_read(op, args)
         if argv is None:
