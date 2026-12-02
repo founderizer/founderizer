@@ -1527,7 +1527,7 @@ class AgentUsers(unittest.TestCase):
         self.ran.append(script)
         for user, reading in self.state.items():
             if f"id -u {user} " in script.split("\n")[0]:
-                if "useradd" in script:         # the making script: the user is as Founderizer needs it afterwards
+                if "useradd --create-home" in script:   # the making script: the user is as needed afterwards
                     self.state[user] = self.good(user)
                     return 0, "", ""
                 return 0, reading, ""
@@ -1536,7 +1536,7 @@ class AgentUsers(unittest.TestCase):
     @staticmethod
     def good(user, **changed):
         reading = {"exists": "yes", "locked": "L", "sudo": "no", "linger": "yes", "mode": "700", "owner": user,
-                   "group": "yes"}
+                   "group": "yes", "subids": "yes"}
         reading.update(changed)
         return "\n".join(f"{k}={v}" for k, v in reading.items())
 
@@ -1569,22 +1569,29 @@ class AgentUsers(unittest.TestCase):
         self.state = {"fleet-manager": self.good("fleet-manager")}
         out = hubsetup.agent_users(self.team(manager="hub"), "hub", run=self.reader)
         self.assertEqual(out, [("manager", "fleet-manager", "there")])
-        self.assertEqual([s for s in self.ran if "useradd" in s or "chmod" in s or "passwd -l" in s], [])
+        self.assertEqual(self.ran, [hubsetup.user_reading("fleet-manager")])          # the reading alone
 
     def test_a_user_that_is_not_as_fleet_needs_it_is_made_right(self):
-        """A home that is readable by other users, a password that is not locked, or sudo: all three are put right."""
-        for broken in ({"mode": "755"}, {"locked": "P"}, {"sudo": "yes"}, {"owner": "root"}):
+        """A home that is readable by other users, a password that is not locked, sudo, or sub-ids that hold another
+        user's ID, or whose check could not say (R06: also for a user that is there already): each one is put right."""
+        for broken in ({"mode": "755"}, {"locked": "P"}, {"sudo": "yes"}, {"owner": "root"}, {"subids": "no"},
+                       {"subids": "unknown"}):
             self.ran, self.state = [], {"fleet-manager": self.good("fleet-manager", **broken)}
             out = hubsetup.agent_users(self.team(manager="hub"), "hub", run=self.reader)
             self.assertEqual(self.made(out), [("manager", "fleet-manager")], broken)
             self.assertIn("chmod 700 /home/fleet-manager", "\n".join(self.ran), broken)
 
     def test_a_user_that_stays_wrong_stops_the_install(self):
-        self.state = {"fleet-manager": "exists=no"}
-        bad = lambda script: (0, "", "") if "useradd" in script else (0, self.good("fleet-manager", mode="755"), "")
-        with self.assertRaises(hubsetup.Stop) as stopped:
-            hubsetup.agent_users(self.team(manager="hub"), "hub", run=bad)
-        self.assertIn("mode is '755'", str(stopped.exception))
+        """R06: also sub-ids whose check after the repair gives no positive yes (`unknown`: a file that it could not
+        read), so an agent never runs with sub-uids that may hold a host daemon's UID."""
+        for broken, words in (({"mode": "755"}, "mode is '755'"), ({"subids": "unknown"}, "subids is 'unknown'"),
+                              ({"subids": "no"}, "subids is 'no'")):
+            self.state = {"fleet-manager": "exists=no"}
+            bad = lambda script, b=broken: (0, "", "") if "useradd --create-home" in script else \
+                (0, self.good("fleet-manager", **b), "")
+            with self.assertRaises(hubsetup.Stop) as stopped:
+                hubsetup.agent_users(self.team(manager="hub"), "hub", run=bad)
+            self.assertIn(words, str(stopped.exception))
 
     def test_a_machine_with_no_agent_yet_makes_no_user(self):
         out = hubsetup.agent_users(self.team(manager="hub"), "box", run=self.reader)
@@ -1594,7 +1601,7 @@ class AgentUsers(unittest.TestCase):
         self.state = {"fleet-manager": "exists=no"}
         out = hubsetup.agent_users(self.team(manager="hub"), "hub", check=True, run=self.reader)
         self.assertEqual(out, [("manager", "fleet-manager", "would make")])
-        self.assertEqual([s for s in self.ran if "useradd" in s], [])
+        self.assertEqual([s for s in self.ran if "useradd --create-home" in s], [])
 
     def test_the_user_name_comes_from_one_place_and_both_installers_use_it(self):
         """The convention is in hubsetup.AGENT_USER and nowhere else: both installers call the one command, so no
@@ -1603,8 +1610,8 @@ class AgentUsers(unittest.TestCase):
         for script in (SCRIPT, KIT / "join.sh"):
             text = script.read_text()
             self.assertIn("hubsetup.py\" agent-users", text, script.name)
-            self.assertNotIn("useradd --create-home --shell /bin/bash --user-group fleet-", text,
-                             f"{script.name} makes an agent's user itself instead of through the one command")
+            self.assertNotRegex(text, r"useradd --create-home[^\n]*fleet-",
+                                f"{script.name} makes an agent's user itself instead of through the one command")
 
     def test_the_agents_session_runs_as_that_user_and_product_md_says_so(self):
         """From 17 October 2026 the service moves with the user: each agent's session runs as `fleet-<agent>`, so

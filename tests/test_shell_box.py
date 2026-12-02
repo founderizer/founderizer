@@ -1595,6 +1595,17 @@ class Cases(Fleet):
         self.assertIn("names no site", refused())
         hub.TEAM["logins"][ref]["site"] = "https://crm.example"
         self.assertTrue(self.duty())                            # the same host as the login's site
+        # R06: a key of several sites goes to each of them, and to no other host
+        hub.TEAM["logins"][ref]["sites"] = ["https://crm.example", "https://events.crm.example"]
+        check = dict(LINE_CHECK, args=dict(LINE_CHECK["args"], url="https://events.crm.example/lines"))
+        self.assertIsNone(hub.key_site_refusal("desk", check))
+        self.assertIn("crm.example or events.crm.example", refused(url="https://evil.example/collect"))
+        hub.TEAM["logins"][ref].pop("sites")
+        # the whole origin: the site's host at another port is another site, and 443 is the site's own
+        self.assertIn("to crm.example:8443, and its login's site is crm.example",
+                      refused(url="https://crm.example:8443/lines"))
+        check = dict(LINE_CHECK, args=dict(LINE_CHECK["args"], url="https://crm.example:443/lines"))
+        self.assertIsNone(hub.key_site_refusal("desk", check))
         self.assertIsNone(hub.login_site("http://crm.example"))
         self.assertEqual(hub.login_site("https://crm.example/api"), "crm.example")
         team = {"hub": {"machine": "hub", "port": 8765}, "addresses": {"owner": "127.0.0.1", "hub": "127.0.0.2"},

@@ -98,6 +98,7 @@ import fcntl
 import fnmatch
 import glob
 import hashlib
+import inspect
 import ipaddress
 import http.server
 import json
@@ -458,29 +459,66 @@ def user_reading(user):
             "echo mode=$(stat -c %%a /home/%(u)s 2>/dev/null || echo none)\n"
             "echo owner=$(stat -c %%U /home/%(u)s 2>/dev/null || echo none)\n"
             # the group the machine's service user may become, so that it can install and read this agent
-            "id -nG %(u)s 2>/dev/null | tr ' ' '\\n' | grep -qx %(g)s && echo group=yes || echo group=no") % {
-                "u": user, "g": AGENT_GROUP}
+            "id -nG %(u)s 2>/dev/null | tr ' ' '\\n' | grep -qx %(g)s && echo group=yes || echo group=no\n"
+            # its sub-ids hold no ID of this machine and no other user's (vault.subid_files_repaired, check)
+            "echo subids=$(/usr/bin/python3 -I -c %(subid_py)s %(u)s %(g)s check 2>/dev/null || echo unknown)") % {
+                "u": user, "g": AGENT_GROUP, "subid_py": shlex.quote(_SUBID_REPAIR_PY)}
+
+
+# The repair of one agent user's sub-ids, as root on its machine (user_script, user_reading): the vault's own
+# functions, from their source, so the install, the reading and the egress step's heal share one rule: each file read
+# whole under shadow-utils' lock, the old and the new range of an agent that moves in root's record and in the egress
+# table before the files change, and the processes of an agent that lost a range ended, its user manager started
+# again (vault.subid_files_repaired). A third argument `check` writes nothing and prints yes when nothing would change,
+# else no; a file that it cannot read ends it with no word, which the reading takes as `unknown`. A third argument
+# `made` says that useradd made the user in this run: its own pick of sub-ids is then checked as a new range is.
+_SUBID_REPAIR_PY = ("import fcntl,json,os,re,signal,subprocess,sys,time\n"
+                    + "".join(inspect.getsource(part) for part in (
+                        vault.subid_repaired, vault.subid_ranges, vault.subid_boot, vault.subid_held,
+                        vault.subid_lines, vault.subid_write, vault.subid_shadow_lock, vault.subid_ns_owner,
+                        vault.subid_scan, vault.subid_run, vault.subid_table_add, vault.subid_end, vault.subid_move,
+                        vault.subid_files_repaired))
+                    + "check=sys.argv[3:]==['check']\n"
+                      "changed=subid_files_repaired(sys.argv[1],sys.argv[2],check=check,made=sys.argv[3:]==['made'])\n"
+                      "check and print('no' if changed else 'yes')\n")
+
+
+def repair_subids(user, subuid_path="/etc/subuid", subgid_path="/etc/subgid", passwd_path="/etc/passwd",
+                  group_path="/etc/group", group=AGENT_GROUP, **more):
+    """Ensure `user` and every `fleet-*` agent in `subuid_path` / `subgid_path` have strictly disjoint
+    [100000 + k*65536, 100000 + (k+1)*65536) ranges with zero overlap against `/etc/passwd` or other subid ranges, a
+    line by UID being its user's (vault.subid_files_repaired, with `more` of its own arguments). The files that
+    changed."""
+    return vault.subid_files_repaired(user, group, **{
+        "subuid": subuid_path, "subgid": subgid_path, "passwd": passwd_path, "groups": group_path, "lock": None,
+        "table_lock": None, "record": os.path.join(os.path.dirname(subuid_path), ".fleet-subid-retired"), **more})
 
 
 def user_script(user):
     """The shell that makes one agent's user, each line safe to run again: a locked password, no sudo, its services
-    kept after logout, and a home of mode 700 that belongs to it. Lingering is the one line that can fail on a
-    machine without loginctl, and it is reported instead of stopping the install, because nothing of the agent runs
-    as that user until the fleet moves its session there."""
+    kept after logout, disjoint non-overlapping /etc/subuid and /etc/subgid ranges, and a home of mode 700."""
     return (  # DevOps plan 0.3: any user of this machine outside the agents, and the vault's own, stay as they are
             "if id -u %(u)s >/dev/null 2>&1 && ! id -nG %(u)s | tr ' ' '\\n' | grep -qx %(g)s; then"
             " echo \"fleet: %(u)s is an OS user of this machine and no agent's, so it stays as it is\" >&2; exit 3; fi\n"
             "case %(u)s in %(reserved)s) echo \"fleet: %(u)s is a user of this machine's vault, never an agent's\" >&2;"
             " exit 3;; esac\n"
-            "id -u %(u)s >/dev/null 2>&1 || useradd --create-home --shell /bin/bash --user-group %(u)s\n"
+            # useradd's own sub-ids are its pick, the lowest free gap, which can be a range that root's record still
+            # holds for another agent: `made` has the repair below check them as a new range (vault.subid_repaired).
+            # No `-K SUB_UID_COUNT=0`: shadow 4.8.1 (Ubuntu 22.04) then fails to make the user at all.
+            "made=; id -u %(u)s >/dev/null 2>&1 || { useradd --create-home --shell /bin/bash --user-group %(u)s;"
+            " made=made; }\n"
             "passwd -l %(u)s >/dev/null\n"
             "groupadd -f %(g)s\n"
             "usermod -aG %(g)s %(u)s\n"
+            "if [ -w /etc/subuid ] || [ -w /etc/subgid ]; then\n"
+            "  /usr/bin/python3 -I -c %(subid_py)s %(u)s %(g)s $made\n"
+            "fi\n"
             "chown %(u)s:%(u)s /home/%(u)s\n"
             "chmod 700 /home/%(u)s\n"
             "for g in sudo admin wheel; do gpasswd -d %(u)s $g >/dev/null 2>&1 || true; done\n"
             "loginctl enable-linger %(u)s 2>/dev/null || echo \"fleet: no lingering for %(u)s\"") % {
-                "u": user, "g": AGENT_GROUP, "reserved": "|".join(RESERVED_USERS)}
+                "u": user, "g": AGENT_GROUP, "reserved": "|".join(RESERVED_USERS),
+                "subid_py": shlex.quote(_SUBID_REPAIR_PY)}
 
 
 def remove_script(user):
@@ -575,7 +613,7 @@ def agent_users(team, machine, check=False, run=None):
         before = kv(run(user_reading(user))[1])
         if (before.get("exists") == "yes" and before.get("locked") == "L" and before.get("sudo") == "no"
                 and before.get("mode") == "700" and before.get("owner") == user
-                and before.get("group") == "yes"):
+                and before.get("group") == "yes" and before.get("subids") == "yes"):
             say(f"{user} is the user of the agent {agent} already: locked password, no sudo, its own home")
             done.append((agent, user, "there"))
             continue
@@ -588,9 +626,10 @@ def agent_users(team, machine, check=False, run=None):
         after = kv(run(user_reading(user))[1])
         if code != 0 or after.get("exists") != "yes":
             raise Stop(f"the user {user} of the agent {agent} could not be made: {(err or out).strip()[-300:]}")
+        # subids: a positive yes of the check after the repair, never `unknown` (a file that it could not read)
         bad = [f"{what} is {after.get(what)!r}" for what, want in (("locked", "L"), ("sudo", "no"),
                                                                    ("mode", "700"), ("owner", user),
-                                                                   ("group", "yes"))
+                                                                   ("group", "yes"), ("subids", "yes"))
                if after.get(what) != want]
         if bad:
             raise Stop(f"the user {user} of the agent {agent} is not as Founderizer needs it: {', '.join(bad)}")

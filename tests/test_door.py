@@ -5723,9 +5723,9 @@ class AppSettingsPath(HostPath):
         self.write_access(data)
 
     def hold(self, reference, value):
-        with open(self.root + door.SECRETS_DIR + "/" + hashlib.sha256(reference.lower().encode()).hexdigest(),
-                  "w") as f:
-            f.write(value)
+        """The door holds this value under this reference, as a copy that the central vault classified for an app
+        (a plaintext file from before R06 has no kind, and goes into no app: test_a_value_from_before_r06_...)."""
+        door.write_secret_file(door.value_file(reference), value)
 
     def sweep(self, *copies, keep=None):
         """One pass of the vault sweep: the hub's copies, each (reference, value), and its keep list."""
@@ -5919,19 +5919,24 @@ class AppSettingsPath(HostPath):
                 self.refused(f"first names of its keys, {door.NAMES_FILE}, cannot be read")
                 self.assertEqual(self.provider_sends(), [f"Bearer hz-{n}"])
                 self.assertEqual(slurp(path, "r"), text)
-        for part in ("names", "marks"):
-            with self.subTest(full=part), patch.object(door, "NAMES_MOST", len(good["names"]) + len(good["marks"])):
-                full = dict(good, **{part: dict(good[part])})
-                while len(full[part]) < door.NAMES_MOST:
-                    n = len(full[part])
-                    full[part][ref(100 + n) if part == "names" else f"{n:064x}"] = "hetzner:one"
-                door.write_json(door.NAMES_FILE, full)
-                self.names({self.NAME: ref(80)})
-                self.sweep((ref(80), "sk_new"), (ref(4), "hz-" + part))
-                self.refused(f"first names of its keys, {door.NAMES_FILE}, is full")
-                self.assertEqual(self.provider_sends(), ["Bearer hz-" + part])
-                self.assertEqual(len(door.read_json(door.NAMES_FILE, {})[part]), door.NAMES_MOST)
+        many = {"v": 1,
+                "names": dict(good["names"], **{f"bws://10000000-0000-4000-8000-{n:012x}": "hetzner:one"
+                                                for n in range(4200)}),
+                "marks": dict(good["marks"], **{f"{n:064x}": "hetzner:one" for n in range(4200)})}
+        door.write_json(door.NAMES_FILE, many)              # >4096 entries no longer DoS-brick app settings
+        self.names({self.NAME: ref(80)})
+        self.sweep((ref(80), "sk_after_many"), keep=[ref(11), ref(80)])
+        self.assertEqual(self.door.setting(self.door.access(), ("key", self.NAME)), b"sk_after_many")
+        # a record at its cap of marks takes no new one, so a provider's value that came after it has none: no app key
+        with patch.object(door, "NAMES_ENTRIES_CAP", len(door.read_json(door.NAMES_FILE, {})["marks"])):
+            with self.assertRaisesRegex(door.Refused, "takes no more"):
+                self.door.setting(self.door.access(), ("key", self.NAME))
+            # ... and a grant that ended still takes its value off the door: a full record holds no take-back back
+            self.assertTrue(os.path.exists(door.value_file(ref(80))))
+            self.sweep(keep=[ref(11)])
+            self.assertFalse(os.path.exists(door.value_file(ref(80))))
         door.write_json(door.NAMES_FILE, good)              # root put an earlier copy back
+        self.names({self.NAME: ref(11)})
         self.assertTrue(self.key()["ok"])
         held = self.door.keep_names({"credentials": {"hetzner:" + "x" * 500: {"secret": ref(90)}}})
         self.assertEqual(len(held["names"][ref(90)]), door.NAME_KEPT)
@@ -6473,7 +6478,11 @@ class WorkKeys(DoorCase):
         self.assertEqual(work["groups"], {g["name"]: g["id"] for g in Cloud.GROUPS[:7]})
         self.assertNotIn("value", work)
         path = self.door.work_path("cloudflare:one")
-        self.assertEqual((slurp(path, "r"), os.stat(path).st_mode & 0o777), (value, 0o600))
+        raw_work = slurp(path)
+        self.assertTrue(raw_work.startswith(door.SEALED_MAGIC))
+        self.assertNotIn(value.encode(), raw_work)
+        self.assertEqual((self.door.work_key("cloudflare:one")["value"], os.stat(path).st_mode & 0o777), (value, 0o600))
+        self.assertEqual(os.stat(self.root + door.SECRETS_KEY).st_mode & 0o777, 0o400)
         self.assertEqual(os.listdir(os.path.dirname(path)).count(os.path.basename(path) + ".new"), 0)
         self.assertEqual(door.read_json(door.ACCOUNTS_FILE, {}),
                          {"cloudflare:one": {"secret": ref(1), "account_id": self.account}})
@@ -7083,7 +7092,11 @@ class Vault(DoorCase):
         # the successor of an App key, which no credential of the file names until the door holds it (DoorSync)
         self.assertEqual(self.door.secret(ref(30)), "the-new-value")
         path = os.path.join(self.root + door.SECRETS_DIR, hashlib.sha256(ref(6).encode()).hexdigest())
-        self.assertEqual((slurp(path, "r"), oct(os.stat(path).st_mode & 0o777)), ("the-new-value", "0o600"))
+        raw_secret = slurp(path)
+        self.assertTrue(raw_secret.startswith(door.SEALED_MAGIC))
+        self.assertNotIn(b"the-new-value", raw_secret)
+        self.assertEqual(oct(os.stat(path).st_mode & 0o777), "0o600")
+        self.assertEqual(oct(os.stat(self.root + door.SECRETS_KEY).st_mode & 0o777), "0o400")
         self.assertEqual(self.door.secret(ref(6)), "the-new-value")
         self.assertEqual(calls[0][1], f"http://{HUB}:8765/door/sealed")
         self.assertEqual(calls[1][1], f"http://{HUB}:8765/door/sealed/5")
@@ -7178,6 +7191,209 @@ class Vault(DoorCase):
     def test_a_secret_the_door_does_not_hold_names_the_owner_s_step(self):
         with self.assertRaisesRegex(door.Refused, "the owner grants it to the door"):
             self.door.secret(ref(99))
+
+    def test_door_envelope_provenance_atrest_sealing_and_db_mark_stop_replay(self):
+        """R06: central-vault `door_envelope` binds `(login, target, sha256, central_sig, owner grant)` so a `db:<name>`
+        copy cannot be replayed as `app:<app>:<NAME>`, anonymous `age` downgrades are rejected once `central_sign_public`
+        is pinned, pre-R06 plaintext secret files migrate on `vault_sweep`, and `SECRETS_DIR` files are AEAD-sealed."""
+        from test_vault_central import FLEET, OWNER_C, STRANGER, grant, owner_sign
+        sign_scalar = 0x112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF01
+        sign_pub = vault.p256_public_b64(sign_scalar)
+        for incomplete in ({}, {"owner_keys": [OWNER_C]}, {"fleet": FLEET}):
+            self.assertFalse(door.door_grant_statement(incomplete, {"statement": "x", "signature": "y"}, ref(70)))
+        data = json.loads(json.dumps(ACCESS))
+        data.update(owner_keys=[OWNER_C], fleet=FLEET)
+        data["databases"] = {"shop-db": {"engine": "postgresql", "business": "acme"}}
+        data["credentials"]["db:shop-db"] = {"secret": ref(70)}
+        data["credentials"]["app:shop:STRIPE_SECRET_KEY"] = {"secret": ref(11)}
+        data["agents"]["ops-one"]["providers"].append("app:shop:STRIPE_SECRET_KEY")
+        self.write_access(door.validate_access(data))
+        now_at = int(door.now())
+        stmt = grant(ref(70), "door", "door", now_at, fleet=FLEET)
+        sig = owner_sign(stmt)
+        db_pw = "chosen-db-pass-99"
+        digest = hashlib.sha256(db_pw.encode()).hexdigest()
+        def signed(login, password, title, target=None, shaped=False):
+            """A copy as the central vault seals it for the door (vault.door_copy_text), with no owner's grant."""
+            said = {"v": 1, "kind": "door-envelope", "fleet": FLEET, "machine": "door", "login": login,
+                    "sha256": hashlib.sha256(password.encode()).hexdigest(), "item_sha256": item_sha, "at": now_at,
+                    "title": title, "login_shaped": shaped, **({"target": target} if target else {})}
+            text = vault.canonical(said)
+            return dict({k: v for k, v in said.items() if k not in ("kind", "login_shaped")},
+                        central_pub=sign_pub, central_statement=text, central_sig=vault.p256_sign_der_b64(sign_scalar,
+                                                                                                         text))
+        item_sha = hashlib.sha256(vault.canonical({"password": db_pw}).encode()).hexdigest()
+        db_env = dict(signed(ref(70), db_pw, "DOOR_DB_SHOP_DB_KEY", "db:shop-db"),
+                      grant={"statement": stmt, "signature": sig})
+        db_copy = json.dumps({"password": db_pw, vault.DOOR_ENVELOPE: db_env}, sort_keys=True)
+        for bad_ref, bad_payload in (
+                (ref(11), db_copy),  # db:shop-db copy replayed under app:shop:STRIPE_SECRET_KEY's login
+                (ref(70), json.dumps({"password": db_pw, vault.DOOR_ENVELOPE: dict(db_env, sha256="0" * 64)})),
+                (ref(70), json.dumps({"password": db_pw, vault.DOOR_ENVELOPE: dict(
+                    db_env, central_sig="MEUCIQD" + "A" * 60 + "=")})),
+                (ref(70), json.dumps({"password": db_pw, vault.DOOR_ENVELOPE: dict(
+                    db_env, grant={"statement": stmt, "signature": "MEUCIQD" + "A" * 60 + "="})})),
+                (ref(70), json.dumps({"password": db_pw, vault.DOOR_ENVELOPE: dict(db_env, target="app:shop:OTHER")})),
+                (ref(70), json.dumps({"password": db_pw, vault.DOOR_ENVELOPE: dict(db_env, title="SHOP_KEY")}))):
+            self.door.http = lambda m, u, h, b, **k: (200, {"copies": [{"id": 1, "login": bad_ref, "sealed": "age"}]}) \
+                if u.endswith("/door/sealed") else (200, {})
+            with patch.object(door, "run_program", lambda argv, stdin, env, timeout=600: (0, bad_payload)), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(door.fetch_sealed(self.door), 0)
+        # Valid signed db:shop-db envelope opens, TOFU-pins CENTRAL_SIGN_FILE under secrets.key HMAC, and seals at rest
+        self.door.http = lambda m, u, h, b, **k: (200, {"copies": [{"id": 2, "login": ref(70), "sealed": "age"}]}) \
+            if u.endswith("/door/sealed") else (200, {})
+        with patch.object(door, "run_program", lambda argv, stdin, env, timeout=600: (0, db_copy)):
+            self.assertEqual(door.fetch_sealed(self.door), 1)
+        self.assertEqual(door.trusted_central_sign_key(self.door.access()), sign_pub)
+        # Once central_sign_public is pinned, an anonymous age copy lacking door_envelope or central_sig is rejected!
+        for unsigned in ('{"password":"leaked"}', "raw-plain-secret",
+                         json.dumps({"password": db_pw, vault.DOOR_ENVELOPE: {k: v for k, v in db_env.items()
+                                                                              if not k.startswith("central_")}})):
+            self.door.http = lambda m, u, h, b, **k: (200, {"copies": [{"id": 3, "login": ref(11), "sealed": "age"}]}) \
+                if u.endswith("/door/sealed") else (200, {})
+            with patch.object(door, "run_program", lambda argv, stdin, env, timeout=600: (0, unsigned)), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(door.fetch_sealed(self.door), 0)
+        self.assertEqual(self.door.secret(ref(70), target="db:shop-db"), db_pw)
+        # The kind of key is signed: a login, or a database's key that the hub sealed before the door named it, goes
+        # into no app, also under an app's name and with no target
+        access_now = self.door.access()
+        self.assertEqual(door.open_door_copy(access_now, ref(74), json.dumps(
+            {"password": "sk-login", vault.DOOR_ENVELOPE: signed(ref(74), "sk-login", "SHOP_KEY", "app:shop:LOGIN",
+                                                                 shaped=True)}))[0], None)
+        self.assertEqual(door.open_door_copy(access_now, ref(74), json.dumps(
+            {"password": "sk-plain", vault.DOOR_ENVELOPE: signed(ref(74), "sk-plain", "SHOP_KEY")})),
+            ("sk-plain", None, True))
+        data["credentials"]["app:shop:STRIPE_SECRET_KEY"] = {"secret": ref(74)}
+        self.write_access(door.validate_access(data))
+        db_untargeted = json.dumps({"password": "db-untargeted", vault.DOOR_ENVELOPE: signed(
+            ref(74), "db-untargeted", "DOOR_DB_SHOP_DB_KEY")})
+        self.door.http = lambda m, u, h, b, **k: (200, {"copies": [{"id": 4, "login": ref(74), "sealed": "age"}]}) \
+            if u.endswith("/door/sealed") else (200, {})
+        with patch.object(door, "run_program", lambda argv, stdin, env, timeout=600: (0, db_untargeted)):
+            self.assertEqual(door.fetch_sealed(self.door), 1)
+        with self.assertRaisesRegex(door.Refused, "a key that the central vault keeps as a database's"):
+            self.door.setting(self.door.access(), ("key", "app:shop:STRIPE_SECRET_KEY"))
+        with self.assertRaisesRegex(door.Refused, "sealed .* for db:shop-db"):
+            self.door.secret(ref(70), target="app:shop:STRIPE_SECRET_KEY")
+        held_names = door.read_json(door.NAMES_FILE, {})
+        self.assertNotIn(door_providers.key_mark(db_pw), held_names["marks"])
+        self.assertEqual(held_names["marks"].get(door.keyed_mark(db_pw)), "db:shop-db")
+        # Even if a new ref carries the same password as an app setting, the keyed db mark refuses it
+        # The pinned key is the one for good: an access file that names another key opens no copy, and the pin stays
+        pinned = slurp(self.root + door.CENTRAL_SIGN_FILE)
+        other_pub = vault.p256_public_b64(sign_scalar + 1)
+        self.assertIs(door.trusted_central_sign_key(dict(self.door.access(), central_sign_public=other_pub)), False)
+        self.assertEqual(slurp(self.root + door.CENTRAL_SIGN_FILE), pinned)
+        data["credentials"]["app:shop:STRIPE_SECRET_KEY"] = {"secret": ref(71)}
+        data["central_sign_public"] = sign_pub
+        self.write_access(door.validate_access(data))
+        door.write_secret_file(door.value_file(ref(71)), db_pw)
+        with self.assertRaisesRegex(door.Refused, "knows as db:shop-db"):
+            self.door.setting(self.door.access(), ("key", "app:shop:STRIPE_SECRET_KEY"))
+        # Pre-R06 plaintext file in SECRETS_DIR is migrated to SEALED_MAGIC on vault_sweep
+        legacy_path = door.value_file(ref(73))
+        with open(legacy_path, "wb") as f:
+            f.write(b"legacy-pre-r06-value")
+        self.door.http = lambda m, u, h, b, **k: (200, {"copies": [], "keep": None})
+        door.vault_sweep(self.door, once=True)
+        self.assertTrue(slurp(legacy_path).startswith(door.SEALED_MAGIC))
+        self.assertEqual(self.door.secret(ref(73)), "legacy-pre-r06-value")
+        # Swapping two files in SECRETS_DIR fails ChaCha20-Poly1305 filename AAD check closed
+        shutil.copyfile(door.value_file(ref(70)), door.value_file(ref(72)))
+        with self.assertRaises(door.Refused):
+            self.door.secret(ref(72))
+        # Fallback STATE_SECRETS_KEY promotes atomically to SECRETS_KEY under SECRETS_KEY_LOCK
+        os.unlink(self.root + door.SECRETS_KEY)
+        fb_raw = door.atrest.new_key()
+        door._link_secrets_key(self.root + door.STATE_SECRETS_KEY, fb_raw)
+        self.assertEqual(door.ensure_secrets_key(), fb_raw)
+        self.assertFalse(os.path.lexists(self.root + door.STATE_SECRETS_KEY))
+        self.assertEqual(door.door_secrets_key(), fb_raw)
+        self.assertNotIn(STRANGER, json.dumps(data))
+
+    def test_the_signing_key_is_pinned_once_and_counts_only_when_its_pin_is_on_the_disk(self):
+        """R06: the door trusts the central vault's signing key that its access file names first only once its pin is
+        on the disk and holds that key. A believable bug: a pin that could not be written trusted the key for that
+        pass, and a later key took the empty place. A pin is never written over, and of two first writers the one
+        that the disk holds is the pin for both."""
+        first, second = vault.p256_public_b64(0x51), vault.p256_public_b64(0x52)
+        access = dict(self.door.access(), central_sign_public=first)
+        with patch.object(door.os, "link", side_effect=OSError("no space left")):
+            self.assertIs(door.trusted_central_sign_key(access), False)
+        self.assertFalse(os.path.lexists(self.root + door.CENTRAL_SIGN_FILE))
+        self.assertEqual(door.pin_central_sign_key(second), second)         # another writer pinned first
+        pinned = slurp(self.root + door.CENTRAL_SIGN_FILE)
+        self.assertEqual(door.pin_central_sign_key(first), second)          # the pin that the disk holds
+        self.assertIs(door.trusted_central_sign_key(access), False)
+        self.assertEqual(slurp(self.root + door.CENTRAL_SIGN_FILE), pinned)
+        self.assertEqual(door.trusted_central_sign_key(dict(access, central_sign_public=second)), second)
+        self.assertEqual([n for n in os.listdir(os.path.dirname(self.root + door.CENTRAL_SIGN_FILE)) if ".new." in n],
+                         [])
+
+    def test_the_secrets_key_lock_is_a_file_in_root_s_folder_that_no_link_can_stand_for(self):
+        """R06: root and the door's service take one lock before they make or promote the door's secrets key. It is a
+        file in root's folder, opened with no link followed. A link that the door's user put in its place, to a file
+        whose owner and mode root would then change, stops the key's making, and so does a lock that is no regular
+        file: a believable bug was a lock that failed and was skipped, and two keys were made."""
+        self.assertTrue(door.SECRETS_KEY_LOCK.startswith(door.ETC + "/"))
+        for key in (door.SECRETS_KEY, door.STATE_SECRETS_KEY):
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(self.root + key)
+        lock, target = self.root + door.SECRETS_KEY_LOCK, self.root + "/precious"
+        pathlib.Path(target).write_text("root's own")
+        os.chmod(target, 0o600)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(lock)
+        os.symlink(target, lock)
+        with self.assertRaises(OSError):
+            door.door_secrets_key()
+        self.assertEqual(oct(os.stat(target).st_mode & 0o777), "0o600")
+        os.unlink(lock)
+        os.mkfifo(lock)
+        with self.assertRaises(OSError):
+            door.door_secrets_key()
+        self.assertFalse(any(os.path.lexists(self.root + key) for key in (door.SECRETS_KEY, door.STATE_SECRETS_KEY)))
+        os.unlink(lock)
+        self.assertEqual(len(door.door_secrets_key()), door.atrest.KEY_BYTES)    # a plain file: the key is made
+        self.assertTrue(os.path.isfile(lock) and not os.path.islink(lock))
+
+    def test_a_value_from_before_r06_goes_into_no_app_until_a_new_copy_classifies_it(self):
+        """R06: a value that the door kept as plain text before R06 is sealed at rest with no kind, since nothing that
+        the central vault signed says what kind of key it is. The door asks the hub for a new copy of it, refuses it
+        for an app's setting meanwhile, and a provider's call still uses it; the new copy's kind then counts, and the
+        door asks no more. A believable bug: the migration sealed it as an app's key, so a login that the hub named as
+        an app's setting went into that app."""
+        data = json.loads(json.dumps(ACCESS))
+        data["credentials"]["app:shop:STRIPE_SECRET_KEY"] = {"secret": ref(75)}
+        data["agents"]["ops-one"]["providers"].append("app:shop:STRIPE_SECRET_KEY")
+        self.write_access(door.validate_access(data))
+        path = door.value_file(ref(75))
+        pathlib.Path(path).write_text("sk-legacy-value")
+        calls, copies = [], []
+
+        def http(method, url, headers, body, **more):
+            calls.append((method, url.rsplit("/door/", 1)[-1], json.loads(body) if body else None))
+            if url.endswith("/door/sealed"):
+                return 200, {"copies": list(copies), "keep": [ref(11), ref(75)]}
+            return 200, {}
+        self.door.http = http
+        door.vault_sweep(self.door, once=True)
+        self.assertTrue(slurp(path).startswith(door.SEALED_MAGIC))
+        self.assertEqual(door.read_secret_record(path), ("sk-legacy-value", None, None))
+        self.assertIn(("POST", "sealed/fresh", {"logins": [ref(75)]}), calls)
+        with self.assertRaisesRegex(door.Refused, "asked the hub for a new copy"):
+            self.door.setting(self.door.access(), ("key", "app:shop:STRIPE_SECRET_KEY"))
+        self.assertEqual(self.door.secret(ref(75)), "sk-legacy-value")
+        copies.append({"id": 9, "login": ref(75), "sealed": "age"})          # the hub's new copy
+        calls.clear()
+        with patch.object(door, "run_program", lambda argv, stdin, env, timeout=600: (0, "sk-legacy-value")):
+            self.assertEqual(door.fetch_sealed(self.door), 1)
+        self.assertEqual(door.read_secret_record(path), ("sk-legacy-value", None, True))
+        self.assertEqual(self.door.setting(self.door.access(), ("key", "app:shop:STRIPE_SECRET_KEY")),
+                         b"sk-legacy-value")
+        self.assertNotIn("sealed/fresh", [what for _m, what, _b in calls])
 
     def test_a_hub_at_an_ipv6_address_is_asked_with_the_address_in_brackets(self):
         """The access file takes the hub's IPv6 address of the private network. Before, only `follow` put it in

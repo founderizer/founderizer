@@ -43,6 +43,7 @@ ADDRESSES = [
     ("https://api.replicate.com/v1/predictions", "replicate"), ("https://replicate.com/account/api-tokens", "replicate"),
     ("https://replicate.com/account", None),
     ("https://api.cloudflare.com/client/v4", "cloudflare"),
+    ("https://fal.run/fal-ai/flux", "fal"), ("https://queue.fal.run/fal-ai/flux", "fal"),
     ("https://dash.cloudflare.com/profile/api-tokens", None),   # its page also shows the Global API Key
     ("https://dashboard.stripe.com/apikeys", None), ("https://api.stripe.com/v1", None),
     ("not an address", None), ("", None), (None, None), (7, None), ("https://[::1]/", None), ("https://10.0.0.1/", None),
@@ -75,7 +76,8 @@ class Rule(unittest.TestCase):
                 self.assertRegex(name, r"^[a-z][a-z0-9-]{0,39}$")
                 self.assertEqual(lifecycle.key_site(row["site"]), row["site"])
                 self.assertTrue(lifecycle.key_form(row["form"], full=True), row["form"])
-                self.assertEqual(row["hosts"], (row["site"].split("://", 1)[1],))      # its one API host
+                expected_hosts = tuple(s.split("://", 1)[1] for s in lifecycle.key_sites(row))
+                self.assertEqual(row["hosts"], expected_hosts)
                 places += list(row["hosts"]) + list(row["pages"])
         self.assertEqual(len(places), len(set(places)))
         self.assertEqual(lifecycle.KEY_TABLE["cloudflare"]["pages"], ())
@@ -281,6 +283,17 @@ class Catalog(test_grants.Grants):
         b = self.born(2, "OPENAI_B_KEY", "https://api.openai.com")         # a site taken away by the owner: no mark
         self.assertEqual(self.label(b, "OPENAI_B_KEY", site="")[0], 200)
         self.assertEqual(self.entry(b), {"title": "OPENAI_B_KEY", "kind": "api_key", "env": "OPENAI_B_KEY", "form": "bearer"})
+        # R06: a key of a row with several sites; the owner's editor has one site. The owner's own first site keeps
+        # the list; the owner's site taken away, or another site, takes the whole list away, so the key swaps at no
+        # site that the owner no longer names
+        sites = ["https://fal.run", "https://queue.fal.run"]
+        for n, site, kept in ((3, "", None), (4, "https://api.example.com", None), (5, "https://fal.run", sites)):
+            with self.subTest(site=site):
+                c = self.born(n, f"FAL_{n}_KEY", "https://fal.run/fal-ai/flux")
+                self.assertEqual(self.entry(c)["sites"], sites)
+                self.assertEqual(self.label(c, f"FAL_{n}_KEY", site=site)[0], 200)
+                self.assertEqual(self.entry(c).get("sites"), kept)
+                self.assertEqual(self.entry(c).get("site"), site or None)
 
     def test_the_managers_switch_takes_the_site_off_and_on_with_its_why(self):
         a = self.born(1, "OPENAI_A_KEY", "https://api.openai.com")
@@ -290,16 +303,28 @@ class Catalog(test_grants.Grants):
         token = next(s["swap"] for s in self.vault_call("alpha", "read", {})[1]["secrets"] if s["login"] == a)
         use = dict(login=a, site=OPENAI, form="bearer", swap=token)     # a session that runs with the placeholder
         self.assertEqual(self.asks(**use)[0], 200)
+        refused_off, err_held = self.switch("OPENAI_A_KEY", "off", why="downgrade while alpha still reads it")
+        self.assertTrue(err_held, refused_off)
+        self.assertIn("alpha holds it", refused_off)
+        self.assertEqual(self.grant(a, "alpha", None)[0], 200)
+        # nor while it uses it through a tool: use, then off, then read would hand a session the plaintext
+        self.assertEqual(self.grant(a, "alpha", "use")[0], 200)
+        refused_use, err_use = self.switch("OPENAI_A_KEY", "off", why="use first, read after the switch")
+        self.assertTrue(err_use, refused_use)
+        self.assertIn("alpha holds it", refused_use)
+        self.assertEqual(self.grant(a, "alpha", None)[0], 200)
         before = self.commits()
         text, error = self.switch("OPENAI_A_KEY", "off", why="its program sends the key to eu.api.openai.com")
         self.assertFalse(error, text)
         self.assertIn("is off", text)
         self.assertEqual(self.entry(a), {"title": "OPENAI_A_KEY", "kind": "api_key", "env": "OPENAI_A_KEY",
                                          "table": {"row": "openai", "on": False}})
+        self.assertEqual(self.grant(a, "alpha", "read")[0], 200)
+        before = self.commits() - 1
         self.assertIsNone(site())                                          # the vault gives the value now
         self.assertEqual(self.asks(**use)[0], 409)          # and a session that runs with the placeholder gets no key
-        message = subprocess.run(["git", "log", "-1", "--format=%s"], cwd=self.root / "kit", capture_output=True,
-                                 text=True).stdout.strip()
+        message = subprocess.run(["git", "log", "-2", "--format=%s"], cwd=self.root / "kit", capture_output=True,
+                                 text=True).stdout.splitlines()[1]
         self.assertEqual(message, "Manager switched the table's site of OPENAI_A_KEY off: its program sends the key to "
                                   "eu.api.openai.com")
         self.assertEqual(len(self.log_lines("switched the table's site of OPENAI_A_KEY")), 1)
@@ -322,6 +347,7 @@ class Catalog(test_grants.Grants):
         self.assertTrue(error, text)
         self.assertEqual(self.entry(a)["site"], OPENAI)
         # a later release takes the row out of the table: the list loads as it is, and "on" is refused
+        self.assertEqual(self.grant(a, "alpha", None)[0], 200)
         self.assertFalse(self.switch("OPENAI_A_KEY", "off")[1])
         with patch.dict(lifecycle.KEY_TABLE, clear=True):
             hub.validate_team(self.committed())
@@ -426,7 +452,9 @@ class Catalog(test_grants.Grants):
                 "work needs it, raise a Needs-you item)"), short)
         # a manager with an owner's key alone: the item only under its condition, never as an order at each start (the
         # switch writes team.json and reads it again, so the manager's role is given after it)
+        self.assertEqual(self.grant(a, "alpha", None)[0], 200)
         self.assertFalse(self.switch("OPENAI_A_KEY", "off")[1])
+        self.assertEqual(self.grant(a, "alpha", "read")[0], 200)
         with patch.dict(hub.agents()["alpha"], {"role": "manager"}):
             self.assertEqual(hub.key_words("alpha", short=True),
                              " (a placeholder, which begins with vaultswap_, and not the key: OPENAI_API_KEY for "
@@ -444,7 +472,9 @@ class Catalog(test_grants.Grants):
                 self.assertIn(f"OPENAI_API_KEY is for api.example.com only, {said}, OPENAI_A_KEY is for",
                               hub.key_words("alpha"))
         # the table's key switched off: a value, with no words of a placeholder, and the owner's key alone is named
+        self.assertEqual(self.grant(a, "alpha", None)[0], 200)
         self.assertFalse(self.switch("OPENAI_A_KEY", "off")[1])
+        self.assertEqual(self.grant(a, "alpha", "read")[0], 200)
         words = hub.key_words("alpha")
         self.assertNotIn("OPENAI_A_KEY", words)
         self.assertNotIn("table of well-known services", words)
@@ -464,8 +494,8 @@ class Catalog(test_grants.Grants):
 
     def test_the_settings_check_says_why_a_key_that_the_manager_switched_off_is_a_value(self):
         a = self.born(1, "OPENAI_A_KEY", "https://api.openai.com")
-        self.assertEqual(self.grant(a, "alpha", "read")[0], 200)
         self.assertFalse(self.switch("OPENAI_A_KEY", "off")[1])
+        self.assertEqual(self.grant(a, "alpha", "read")[0], 200)
         keys, boxes = hub.settings_junction("alpha")
         self.assertEqual(keys, ["OPENAI_A_KEY"])
         words = hub.settings_words("alpha", keys, boxes)
@@ -497,13 +527,13 @@ class Catalog(test_grants.Grants):
             hub.key_table_count()                                          # a second run: the record holds it
         lines = self.log_lines("the table of well-known services counted")
         self.assertEqual(lines, ["the table of well-known services counted the list of 3 API keys and wrote nothing: it "
-                                 "would give 1 a site (openai 1, replicate 0, cloudflare 0); left out: 0 with no "
+                                 "would give 1 a site (openai 1, replicate 0, cloudflare 0, fal 0); left out: 0 with no "
                                  "address of a row, 1 with a site, 0 with a mark, 1 held, 0 of a row that is gone"])
         for word in ("OPENAI_A_KEY", "REPLICATE_B_TOKEN", "OPENAI_API_KEY", "bws://", "https://"):
             self.assertNotIn(word, lines[0])
         record = json.loads(hub.kv_get(hub.KEY_TABLE_PASS))
         self.assertEqual((record["step"], record["would"], record["keys"]), ("counted", {"openai": 1, "replicate": 0,
-                                                                                         "cloudflare": 0}, 3))
+                                                                                         "cloudflare": 0, "fal": 0}, 3))
         self.assertEqual((self.team()["sha256"], self.commits()), (sha, commits))   # nothing written
         self.assertNotIn("site", self.entry(a))
         # a central vault that does not know the operation yet: no record and no line, so a later tick counts
@@ -519,10 +549,11 @@ class Catalog(test_grants.Grants):
         odd = {a: ["openai"], b: {"row": "openai"}, test_grants.KEY: 7}
         with patch.object(hub, "central_call", lambda op, fields=None: {"ok": True, "rows": odd}):
             hub.key_table_count()
-        self.assertEqual(json.loads(hub.kv_get(hub.KEY_TABLE_PASS))["would"], {"openai": 0, "replicate": 0, "cloudflare": 0})
+        self.assertEqual(json.loads(hub.kv_get(hub.KEY_TABLE_PASS))["would"],
+                         {"openai": 0, "replicate": 0, "cloudflare": 0, "fal": 0})
         self.assertEqual(self.log_lines("the table of well-known services counted")[-1],
                          "the table of well-known services counted the list of 3 API keys and wrote nothing: it would "
-                         "give 0 a site (openai 0, replicate 0, cloudflare 0); left out: 3 with no address of a row, "
+                         "give 0 a site (openai 0, replicate 0, cloudflare 0, fal 0); left out: 3 with no address of a row, "
                          "0 with a site, 0 with a mark, 0 held, 0 of a row that is gone")
 
 

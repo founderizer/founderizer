@@ -79,6 +79,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))     # python3 -I leaves the code's own folder out
+import atrest               # noqa: E402  ChaCha20-Poly1305 sealing of SECRETS_DIR on disk
 import door_providers       # noqa: E402
 import door_render          # noqa: E402  the helper of the render box, and the pins of its two programs
 import door_targets         # noqa: E402
@@ -93,6 +94,12 @@ ACCESS_FILE = ETC + "/access.json"          # root writes it; the door's user re
 ACCESS_LOCK = ETC + "/access.lock"          # root's lock of a write of the access file (door.py access --was)
 CONF_FILE = ETC + "/door.json"              # door.sh writes it: the address and the port
 HUB_FILE = ETC + "/hub.json"                # the SHA-256 of the hub's two secrets
+SECRETS_KEY = ETC + "/secrets.key"          # 32 random bytes, mode 400, for sealing SECRETS_DIR at rest
+STATE_SECRETS_KEY = STATE + "/secrets.key"  # fallback key when the service starts before root wrote SECRETS_KEY
+SECRETS_KEY_LOCK = ETC + "/secrets.key.lock"    # root's (root:door, 640) in root's folder: flock of root and the door
+                                            # around the key's creation and promotion (door.sh makes it)
+CENTRAL_SIGN_FILE = STATE + "/central-sign.json"  # TOFU-pinned central_vault door_sign public key + secrets.key HMAC
+SEALED_MAGIC = b"founderizer-door-atrest\x00\x01\x00"
 KEY_FILE = ETC + "/release-key.pub"         # the release keys, pinned at install
 EARLY_FILE = ETC + "/early-key.pub"         # and the early ones (releases.every_key), when the install had them
 FLOOR_FILE = ETC + "/floor"                 # the revision the door runs; update never moves below it
@@ -112,11 +119,10 @@ REPO_APPS_DIR = STATE + "/repo-apps"         # their keys, one file each, mode 4
 ACCOUNTS_FILE = STATE + "/accounts.json"    # the Cloudflare account of a token whose credential names none (plan N1)
 KEYS_FILE = STATE + "/keys.json"            # what each saved Cloudflare key is, and the work keys that the door made
 KEY_SAID_AGAIN = 600                        # seconds before the same failure of a work key gets a second record line
-NAMES_FILE = STATE + "/names.json"          # the first name of each reference, and the marks of the providers' keys
-NAMES_MOST = 4096                           # entries of each of those two parts: the hub's catalog holds 256 secrets
-                                            # at a time, so only a hub that is broken into comes near it
+NAMES_FILE = STATE + "/names.json"          # the first name of each reference, and the marks of provider and db keys
+NAMES_ENTRIES_CAP = 65536                   # generous overflow guard on new entries; existing entries keep working
 NAME_KEPT = 120                             # characters of a name in it: an app's setting has at most 93, and is whole
-SECRETS_DIR = STATE + "/secrets"            # opened values, one file each, mode 600, this user only
+SECRETS_DIR = STATE + "/secrets"            # sealed values, one file each, mode 600, this user only
 VAULT_KEY = STATE + "/vault.key"            # the door's own age identity (its recipient is pinned in the vault)
 SSH_KEY = STATE + "/ssh/id_ed25519"         # the door's SSH key to the second sshd of each host
 AWS_TOKEN_FILE = "/opt/machine-id/jwt_svid"  # the door's own Teleport bot writes its JWT-SVID here (plan 5.4)
@@ -386,6 +392,192 @@ def value_file(ref):
     return os.path.join(P(SECRETS_DIR), hashlib.sha256(ref.lower().encode()).hexdigest())
 
 
+DOOR_TARGET = vault.DOOR_TARGET
+DOOR_DIAG_AT = {}
+DOOR_DIAG_LOCK = threading.Lock()
+
+
+def door_diag(topic, words, every=300):
+    """Rate-limited diagnostic line to the journal with zero secret or key material."""
+    at = time.monotonic()
+    with DOOR_DIAG_LOCK:
+        if at - DOOR_DIAG_AT.get(topic, -every - 1) < every:
+            return
+        DOOR_DIAG_AT[topic] = at
+    print(f"door [{topic}]: {words}", flush=True)
+
+
+@contextlib.contextmanager
+def _secrets_key_lock():
+    """Serialize secrets.key creation and promotion across root and the door service: a flock of SECRETS_KEY_LOCK,
+    root's file in root's folder ETC, which the door's user can open to read and can neither make nor replace there.
+    It is opened with no link followed, and taken only when it is a regular file with one name, of root's (or, for a
+    test, of this user's): so root never changes the owner or the mode of a file that the door's user put in its
+    place. Root makes it (door.sh, and ensure_secrets_key), of group door and mode 640. Any fault raises (OSError): no
+    key is made or promoted without the lock."""
+    lock_path = P(SECRETS_KEY_LOCK)
+    root = os.geteuid() == 0
+    with contextlib.suppress(OSError):
+        os.makedirs(os.path.dirname(lock_path), mode=0o750, exist_ok=True)
+    fd = os.open(lock_path, os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0),
+                 0o640)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != (0 if root else info.st_uid) \
+                or info.st_uid not in (0, os.geteuid()):
+            raise OSError(f"{SECRETS_KEY_LOCK} must be a regular file of root's")
+        if root:
+            import grp
+            try:
+                group = grp.getgrnam("door").gr_gid
+            except KeyError:
+                group = 0
+            os.fchown(fd, 0, group)
+            os.fchmod(fd, 0o640)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _read_secrets_key(path):
+    info = os.lstat(path)
+    if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o400:
+        raise OSError(f"{path} must be a regular file of mode 0400")
+    with open(path, "rb") as f:
+        raw = f.read(atrest.KEY_BYTES + 1)
+    if len(raw) != atrest.KEY_BYTES:
+        raise OSError(f"{path} must hold {atrest.KEY_BYTES} bytes")
+    return raw
+
+
+def _link_secrets_key(path, key_bytes, owner=None):
+    os.makedirs(os.path.dirname(path), mode=0o750, exist_ok=True)
+    tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+    try:
+        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o400), "wb") as f:
+            os.fchmod(f.fileno(), 0o400)
+            if owner is not None:
+                os.fchown(f.fileno(), owner[0], owner[1])
+            f.write(key_bytes)
+            f.flush()
+            os.fsync(f.fileno())
+        with contextlib.suppress(FileExistsError):
+            os.link(tmp, path)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+    return _read_secrets_key(path)
+
+
+def door_secrets_key():
+    """The 32-byte local key that seals SECRETS_DIR on disk (/etc/fleet-door/secrets.key, mode 0400, with a locked
+    fallback in STATE before root runs follow, update or access)."""
+    primary, fallback = P(SECRETS_KEY), P(STATE_SECRETS_KEY)
+    if os.path.lexists(primary):
+        return _read_secrets_key(primary)
+    with _secrets_key_lock():
+        if os.path.lexists(primary):
+            return _read_secrets_key(primary)
+        if os.path.lexists(fallback):
+            try:
+                return _read_secrets_key(fallback)
+            except FileNotFoundError:
+                return _read_secrets_key(primary)
+        raw = atrest.new_key()
+        try:
+            return _link_secrets_key(primary, raw)
+        except OSError:
+            if os.path.lexists(primary):
+                return _read_secrets_key(primary)
+            return _link_secrets_key(fallback, raw)
+
+
+def ensure_secrets_key():
+    """root: ensure /etc/fleet-door/secrets.key (mode 0400, owned by door when that OS user exists), promoting any
+    fallback key from STATE under flock before unlinking STATE_SECRETS_KEY so keys never diverge."""
+    primary, fallback = P(SECRETS_KEY), P(STATE_SECRETS_KEY)
+    owner = None
+    if os.geteuid() == 0:
+        with contextlib.suppress(KeyError, ImportError):
+            import pwd
+            pw = pwd.getpwnam("door")
+            owner = (pw.pw_uid, pw.pw_gid)
+    with _secrets_key_lock():
+        if os.path.lexists(primary):
+            key = _read_secrets_key(primary)
+            if owner is not None:
+                os.chown(primary, owner[0], owner[1], follow_symlinks=False)
+            if os.path.lexists(fallback) and _read_secrets_key(fallback) == key:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(fallback)
+            return key
+        raw = _read_secrets_key(fallback) if os.path.lexists(fallback) else atrest.new_key()
+        key = _link_secrets_key(primary, raw, owner=owner)
+        if os.path.lexists(fallback) and _read_secrets_key(fallback) == key:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(fallback)
+        return key
+
+
+def _secret_aad(path):
+    return b"door-secret\x00" + os.path.basename(path).encode("utf-8")
+
+
+def write_secret_file(path, value, target=None, app=True):
+    """Seal `value` (and optional central-vault `target`) with SECRETS_KEY and replace `path` whole at mode 0600.
+    app=False: the value goes into no app's setting (open_door_copy). app=None: a value from before R06, whose kind
+    nothing classified (migrate_plaintext_secrets): it goes into no app's setting until a new copy classifies it."""
+    key = door_secrets_key()
+    body = {"v": 1, "value": value}
+    if target is not None:
+        body["target"] = target
+    if app is not True:
+        body["app"] = None if app is None else False
+    plain = json.dumps(body, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    sealed = SEALED_MAGIC + atrest.encrypt(key, plain, aad=_secret_aad(path))
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    tmp = f"{path}.new.{os.getpid()}.{threading.get_ident()}"
+    try:
+        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f:
+            os.fchmod(f.fileno(), 0o600)
+            f.write(sealed)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(tmp)
+
+
+def read_secret_record(path):
+    """(value, target, app) from a sealed secret file, or (plain_text, None, None) for a pre-upgrade plaintext file in
+    SECRETS_DIR. app: False when the value goes into no app's setting, None when nothing classified its kind yet
+    (write_secret_file). A file with SEALED_MAGIC that fails AEAD authentication or schema validation raises
+    ValueError (fail-closed)."""
+    with open(path, "rb") as f:
+        raw = f.read(1024 * 1024 + 1)
+    if len(raw) > 1024 * 1024:
+        raise ValueError("secret file exceeds 1 MiB")
+    if not raw.startswith(SEALED_MAGIC):
+        return raw.decode("utf-8"), None, None
+    plain = atrest.decrypt(door_secrets_key(), raw[len(SEALED_MAGIC):], aad=_secret_aad(path))
+    rec = json.loads(plain.decode("utf-8"))
+    if not isinstance(rec, dict) or rec.get("v") != 1 or not isinstance(rec.get("value"), str):
+        raise ValueError("invalid sealed secret record")
+    target = rec.get("target")
+    if target is not None and (not isinstance(target, str) or not DOOR_TARGET.fullmatch(target)):
+        raise ValueError("invalid sealed secret target")
+    if rec.get("app", True) not in (True, False, None) or type(rec.get("app", True)) not in (bool, type(None)):
+        raise ValueError("invalid sealed secret kind")
+    return rec["value"], target, rec.get("app", True)
+
+
+def keyed_mark(text):
+    """HMAC-SHA256 of `text` keyed with SECRETS_KEY, so a database password's mark in NAMES_FILE cannot be guessed."""
+    return hmac.new(door_secrets_key(), b"door-mark\x00" + text.strip().encode("utf-8"), hashlib.sha256).hexdigest()
+
+
 # new-projects plan N4: a key that the owner saved for one setting of one app, app:<app>:<NAME>
 APP_KEY = re.compile(r"app:" + door_targets.OPS_ROOT.APP_NAME.pattern + ":" + door_targets.OPS_ROOT.ENV_NAME.pattern)
 ROLE = re.compile(r"arn:aws:iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_/-]{1,128}")
@@ -542,9 +734,14 @@ def validate_access(data):
     if not isinstance(data, dict) or data.get("v") != 1:
         raise ValueError("the access file is {v: 1, ...}")
     known = {"v", "hub", "agents", "hosts", "credentials", "windows", "never", "workflows", "exposure", "pools",
-             "images", "owner_keys", "fleet", "databases"}
+             "images", "owner_keys", "fleet", "databases", "central_sign_public"}
     if set(data) - known:
         raise ValueError(f"unknown field {sorted(set(data) - known)[0]}")
+    if data.get("central_sign_public") is not None:
+        try:
+            vault.owner_key(data["central_sign_public"])
+        except ValueError:
+            raise ValueError("central_sign_public is the base64 of an uncompressed P-256 public key") from None
     hub = data.get("hub") or {}
     if not tailnet_address(hub.get("address", "")) or not isinstance(hub.get("port", 8765), int):
         raise ValueError("hub is {address, port}: the hub's address on the private network")
@@ -748,6 +945,31 @@ def approval(access, statement, signature, devices=None):
             not (devices and owner_signed(sorted(devices.values()), statement, signature)):
         return None
     return said["call"], said["need"]
+
+
+def door_grant_statement(access, grant, ref, devices=None):
+    """True when `grant` in a sealed door envelope is a valid owner grant statement for `ref` on `door`."""
+    keys, fleet = access.get("owner_keys"), access.get("fleet")
+    if not keys or not fleet or not isinstance(grant, dict) or set(grant) != {"statement", "signature"}:
+        return False
+    statement, signature = grant.get("statement"), grant.get("signature")
+    if not isinstance(statement, str) or not isinstance(signature, str):
+        return False
+    try:
+        said = json.loads(statement)
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(said, dict) or set(said) != {"v", "kind", "fleet", "login", "agent", "machine", "at"} \
+            or vault.canonical(said) != statement:
+        return False
+    if type(said["v"]) is not int or said["v"] != 1 or said["kind"] != "grant" or said["machine"] != "door" \
+            or said["fleet"] != fleet or said["login"] != ref.lower() or not NAME.fullmatch(str(said["agent"])) \
+            or type(said["at"]) is not int or not 0 <= said["at"] <= now() + 86400:
+        return False
+    if not owner_signed(keys, statement, signature) \
+            and not (devices and owner_signed(sorted(devices.values()), statement, signature)):
+        return False
+    return True
 
 
 class RunFailed(door_providers.Stop):
@@ -1273,7 +1495,7 @@ class Door:
                 self.access_cache = (mark, {"v": 1, "agents": {}, "hosts": {}})     # a broken file names nobody
             else:
                 self.keep_modes(data)       # the first read of a new file: a mode of a host that left it ends
-                with contextlib.suppress(OSError):      # and its new references get their first names
+                with contextlib.suppress(OSError, ValueError):  # and its new references get their first names
                     self.keep_names(data)
         return self.access_cache[1]
 
@@ -1284,44 +1506,37 @@ class Door:
             if isinstance(modes, dict) and settle_modes(access, modes):
                 write_json(MODES_FILE, modes)
 
-    def keep_names(self, access, ref=None, value=None):
+    def keep_names(self, access, ref=None, value=None, target=None, entries=None):
         """The door's record of the names of its keys (kept_names), with this access file in it, as it is on the disk
-        now; or None for a record that the door cannot read. An OSError says that it could not be written.
-
-        A hub that is broken into chooses the names of the door's keys and the references behind them (VAULT.md, limit
-        15): it could drop a provider's credential from the file and then name its key as an app's setting, which goes
-        to a host where an agent reads it. So the record keeps what a later file cannot change, also after the
-        credential and its value are gone: for each reference, the name under which a file first named it
-        (first_names), and for each value that the door holds under a provider's first name, its mark, because the
-        same value can come again under a new reference. setting gives a key to an app only by this record.
-
-        It runs at the first read of each file that changed (access), so a key that nothing used since has its entry
-        too; with each copy, before its value (ref, value) can be used (fetch_sealed); each minute before a value
-        leaves the door, which also does a write again that failed; and in setting, before the value leaves for a
-        host. The mark is door_providers.key_mark, a fast hash with no salt, as in KEYS_FILE: it stands only for the
-        key of a provider, which the provider makes at random. A database's login (db:) has no mark, because a person
-        can choose its password, and a mark that stays after the value could then be guessed.
-
-        Only the service writes the record, and its threads write it one at a time (names_lock). Root's commands
-        (access, update, follow) make no Door, and systemd stops the service before it starts the one of a new
-        release, so no second process writes it."""
+        now; or None for a record that the door cannot read. An OSError or AEAD ValueError propagates so unmarked
+        secrets are never deleted on a broken secrets.key."""
         with self.names_lock:
             held = kept_names()
             if held is None:
                 return None
             names, marks = held["names"], held["marks"]
             before = len(names), len(marks)
+            batch = list(entries or ())
+            if ref is not None:
+                batch.append((ref, value, target))
+            for b_ref, _b_val, b_target in batch:
+                if b_ref is not None and b_target is not None and b_ref.lower() not in names \
+                        and len(names) < NAMES_ENTRIES_CAP:
+                    names[b_ref.lower()] = b_target[:NAME_KEPT]
             for key, name in sorted(first_names(access).items()):
-                if key not in names and len(names) < NAMES_MOST:
+                if key not in names and len(names) < NAMES_ENTRIES_CAP:
                     names[key] = name
-            found = [(names[ref.lower()], value)] if ref is not None and of_provider(names.get(ref.lower())) else []
+            found = []
+            for b_ref, b_val, _b_target in batch:
+                if b_ref is not None and b_val is not None and of_marked(names.get(b_ref.lower())):
+                    found.append((names[b_ref.lower()], b_val))
             for key, name in names.items():
-                if of_provider(name) and os.path.exists(value_file(key)):
-                    with contextlib.suppress(OSError, ValueError):      # it left meanwhile, or it is no text
+                if of_marked(name) and os.path.exists(value_file(key)):
+                    with contextlib.suppress(FileNotFoundError, UnicodeDecodeError):
                         found.append((name, held_value(key)))
             for name, text in found:
-                mark = door_providers.key_mark(text.strip())
-                if mark not in marks and len(marks) < NAMES_MOST:
+                mark = mark_for(name, text)
+                if mark not in marks and len(marks) < NAMES_ENTRIES_CAP:
                     marks[mark] = name
             if (len(names), len(marks)) != before:
                 write_json(NAMES_FILE, held, sync=True)
@@ -1360,25 +1575,31 @@ class Door:
                 return name
         return None
 
-    def secret(self, ref):
-        """A value that the vault sealed to the door, opened by the vault sweep; never passed on."""
+    def secret_with_target(self, ref):
+        """(value, target, app) of a value that the vault sealed to the door (read_secret_record)."""
         if not isinstance(ref, str) or not REF.fullmatch(ref):
             raise Refused("this account names no secret of the door")
         try:
-            with open(value_file(ref), encoding="utf-8") as f:
-                return f.read().strip()
-        except OSError:
+            value, bound, app = read_secret_record(value_file(ref))
+        except (OSError, ValueError):
             raise Refused(f"the door does not hold {ref} yet: the owner grants it to the door") from None
+        return value.strip(), bound, app
+
+    def secret(self, ref, target=None):
+        """A value that the vault sealed to the door, opened by the vault sweep; never passed on."""
+        value, bound, _app = self.secret_with_target(ref)
+        if target is not None and bound is not None and bound != target:
+            raise Refused(f"the central vault sealed {ref} for {bound}, not {target}")
+        return value
 
     def setting(self, access, value):
         """The value of an app's new setting (new-projects plan N4), as bytes for the host's stdin: 32 random bytes in
-        base64, or the key that the owner saved for the door as app:<app>:<NAME>, and never a provider's key.
+        base64, or the key that the owner saved for the door as app:<app>:<NAME>, and never a provider's or database's
+        key.
 
-        The name in the door's file is the hub's word, so it is not enough: the key goes to the host only under the
-        first name of its reference, and never when its value is a key that the door held for a provider (keep_names).
-        Both are on the disk before the value leaves. A record that the door cannot read, cannot write or has no more
-        room in gives no key to an app; no call to a provider asks it. A GitHub App's key comes to the door before the
-        file names it, so its form alone refuses it (door_providers.app_pem)."""
+        The name in the door's file is the hub's word, so it is not enough: the key goes to the host only when any
+        central-vault target bound into its sealed envelope matches, under the first name of its reference, and never
+        when its value is a key that the door held for a provider or a database (keep_names)."""
         source, name = value
         if source == "random":
             return base64.b64encode(secrets.token_bytes(32))
@@ -1388,30 +1609,48 @@ class Door:
             raise Refused(f"the door holds no key as {name}")
         if any(isinstance(c, dict) and same_ref(c.get("secret"), ref) for k, c in credentials.items() if k != name):
             raise Refused(f"{name} names a key that the door uses for something else: it goes in no app")
-        given = self.secret(ref)        # before the record: a mark that came since is then in what is read
+        given, bound_target, app = self.secret_with_target(ref)
+        if bound_target is not None and bound_target != name:
+            raise Refused(f"{name} holds a key that the central vault sealed for {bound_target}: it goes in no app")
+        if app is None:
+            raise Refused(f"{name} holds a key that the door kept from before the central vault signed what kind of "
+                          f"key each one is, and the door asked the hub for a new copy of it: send the same call "
+                          f"again in a few minutes")
+        if not app:
+            raise Refused(f"{name} holds a login, or a key that the central vault keeps as a database's or a "
+                          f"provider's: it goes in no app")
         if given.startswith("pem:"):
             raise Refused(f"{name} names the key of a GitHub App: it goes in no app")
         try:
             held = self.keep_names(access)
-        except OSError as e:
+        except (OSError, ValueError) as e:
             raise Refused(f"the door could not write its record of the first names of its keys "
                           f"({e.__class__.__name__}), so it gives no saved key to an app now: send the same call "
                           f"again") from None
-        if held is None or max(len(held["names"]), len(held["marks"])) >= NAMES_MOST:
-            raise Refused(f"the door's record of the first names of its keys, {NAMES_FILE}, "
-                          f"{'cannot be read' if held is None else 'is full'}, so it gives no saved key to an app: the "
-                          f"owner puts an earlier copy of that file back on the door's server, or removes it, after the "
-                          f"owner checked the hub and replaced at its provider each provider key that the door held, because "
-                          f"the record then forgets what came after")
+        if held is None:
+            raise Refused(f"the door's record of the first names of its keys, {NAMES_FILE}, cannot be read, so it "
+                          f"gives no saved key to an app: the owner puts an earlier copy of that file back on the "
+                          f"door's server, or removes it, after the owner checked the hub and replaced at its provider "
+                          f"each provider key that the door held, because the record then forgets what came after")
+        if max(len(held["names"]), len(held["marks"])) >= NAMES_ENTRIES_CAP:
+            # a full record takes no new name and no new mark, so a provider's key that came after it has none
+            raise Refused(f"the door's record of the first names of its keys, {NAMES_FILE}, holds "
+                          f"{NAMES_ENTRIES_CAP} entries and takes no more, so it gives no saved key to an app: tell "
+                          f"the owner")
         first = held["names"].get(ref.lower())
         if first != name:
             raise Refused(f"{name} names a key that the door knew first as {first or 'several settings'}, and a key "
                           f"goes to an app only under its first name: tell the owner, who ends the door's hold of that "
                           f"key (grant_access with agent door and no level), removes it in Secrets, and saves it again "
                           f"on the next key card of {name}")
-        known = held["marks"].get(door_providers.key_mark(given))
+        try:
+            known = held["marks"].get(door_providers.key_mark(given)) or held["marks"].get(keyed_mark(given))
+        except OSError as e:
+            raise Refused(f"the door could not read its secrets key ({e.__class__.__name__}), so it gives no saved "
+                          f"key to an app now") from None
         if known:
-            raise Refused(f"{name} holds the value of a key that the door knows as {known}: a provider's key goes in "
+            whose = "database's" if str(known).startswith("db:") else "provider's"
+            raise Refused(f"{name} holds the value of a key that the door knows as {known}: a {whose} key goes in "
                           f"no app, so tell the owner, who makes another key for {name}")
         return given.encode()
 
@@ -1585,9 +1824,7 @@ class Door:
             minted[key_id] = {"at": round(now()), "name": answer.get("keyName")}
             write_json(MINTED_FILE, minted)
         path = os.path.join(P(SECRETS_DIR), "minted-" + hashlib.sha256(key_id.encode()).hexdigest())
-        os.makedirs(P(SECRETS_DIR), mode=0o700, exist_ok=True)
-        with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
-            f.write(f"{key_id}:{value}")
+        write_secret_file(path, f"{key_id}:{value}")
 
     def forget_minted(self, key_id):
         """A key that the door revoked: its id leaves the minted list, and its secret leaves the door's secrets."""
@@ -1601,9 +1838,8 @@ class Door:
     def minted_secret(self, key_id):
         path = os.path.join(P(SECRETS_DIR), "minted-" + hashlib.sha256(key_id.encode()).hexdigest())
         try:
-            with open(path) as f:
-                return f.read().strip()
-        except OSError:
+            return read_secret_record(path)[0].strip()
+        except (OSError, ValueError):
             raise door_providers.Stop(f"the door holds no value of {key_id}") from None
 
     # ---- one call
@@ -2042,9 +2278,8 @@ class Door:
         if not isinstance(entry, dict):
             return None
         try:
-            with open(self.work_path(target), encoding="utf-8") as f:
-                value = f.read().strip()
-        except (OSError, ValueError):       # not there, or no text
+            value = read_secret_record(self.work_path(target))[0].strip()
+        except (OSError, ValueError):       # not there, unsealed with another key, or no text
             value = ""
         return dict(entry, value=value) if value and door_providers.key_mark(value) == entry.get("value_mark") \
             else dict(entry)
@@ -2057,17 +2292,7 @@ class Door:
             with contextlib.suppress(FileNotFoundError):
                 os.remove(path)
         else:           # whole or not at all: a file that a stop of the door cut would be a key that signs in nowhere
-            os.makedirs(P(SECRETS_DIR), mode=0o700, exist_ok=True)
-            try:
-                with open(os.open(path + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
-                    os.fchmod(f.fileno(), 0o600)
-                    f.write(made["value"])
-                    f.flush()
-                    os.fsync(f.fileno())
-                os.replace(path + ".new", path)
-            finally:
-                with contextlib.suppress(FileNotFoundError):
-                    os.remove(path + ".new")
+            write_secret_file(path, made["value"], target=target)
         with self.lock:
             held = kept_keys()
             if made is None:
@@ -2090,7 +2315,7 @@ class Door:
 
     def provider_ctx(self, access, target):
         return {"credentials": dict(self.credential(access, target), owner=target.partition(":")[2]),
-                "http": self.http, "secret": self.secret,
+                "http": self.http, "secret": lambda ref: self.secret(ref, target=target),
                 "key_kind": lambda mark: self.key_kind(target, mark),
                 "keep_key_kind": lambda mark, key: self.keep_key_kind(target, mark, key),
                 "work_key": lambda: self.work_key(target),
@@ -3948,17 +4173,231 @@ def item_secret(text):
     return secret if isinstance(secret, str) and secret.strip() else text
 
 
+def _central_sign_mac(pub_b64):
+    return hmac.new(door_secrets_key(), b"door-central-sign\x00" + pub_b64.encode("ascii"), hashlib.sha256).hexdigest()
+
+
+def pinned_central_sign_key():
+    """The key that CENTRAL_SIGN_FILE pins (str), None when no pin is there, or False when the file is there and is no
+    good pin (not this door's secrets key's HMAC, broken, or not readable): fail-closed."""
+    if not os.path.lexists(P(CENTRAL_SIGN_FILE)):
+        return None
+    try:
+        held = read_json(CENTRAL_SIGN_FILE, None)
+        if not isinstance(held, dict) or held.get("v") != 1 or not isinstance(held.get("public"), str) \
+                or not isinstance(held.get("mac"), str):
+            return False
+        vault.owner_key(held["public"])
+        if not hmac.compare_digest(held["mac"], _central_sign_mac(held["public"])):
+            return False
+    except (OSError, ValueError):
+        return False
+    return held["public"]
+
+
+def pin_central_sign_key(pub_b64):
+    """Pin `pub_b64` in CENTRAL_SIGN_FILE under SECRETS_KEY's HMAC, once: the record is written and synced in a file of
+    its own, which then takes the pin's name with a link, which never replaces a file that is there; the folder is
+    synced after. Returns the key that the pin holds now: this one, or the one that another writer pinned first, or
+    False for a pin that is there and is no good one. Raises OSError or ValueError when the pin could not be made, so
+    nothing trusts a key that is not on the disk."""
+    vault.owner_key(pub_b64)
+    held = pinned_central_sign_key()
+    if held is not None:
+        return held
+    path = P(CENTRAL_SIGN_FILE)
+    folder = os.path.dirname(path)
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    temp = f"{path}.new.{os.getpid()}.{threading.get_ident()}"
+    try:
+        with open(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), "w",
+                  encoding="utf-8") as f:
+            json.dump({"v": 1, "public": pub_b64, "mac": _central_sign_mac(pub_b64)}, f, sort_keys=True)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.link(temp, path)
+        except FileExistsError:
+            pass                        # another writer pinned first: its key is the pin
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temp)
+    held = os.open(folder, os.O_RDONLY)
+    try:
+        os.fsync(held)
+    finally:
+        os.close(held)
+    return pinned_central_sign_key()
+
+
+def trusted_central_sign_key(access):
+    """Trusted P-256 `central_sign_public` (str), None before any R06 envelope or access pin arrived, or False when
+    CENTRAL_SIGN_FILE or SECRETS_KEY is tampered/unreadable, or the key could not be pinned (fail-closed).
+
+    The first key is pinned for good: once CENTRAL_SIGN_FILE holds one under the secrets key's HMAC, an access file
+    that names another key gets False, and the pin is never written again from an access file. Only a key that no
+    pin holds yet is pinned from the access file, and it counts only once the pin is on the disk and holds it (VAULT.md
+    says how root replaces a pin after a new central vault)."""
+    explicit = access.get("central_sign_public") if isinstance(access, dict) else None
+    if explicit is not None:
+        try:
+            vault.owner_key(explicit)
+        except ValueError:
+            return False
+    held = pinned_central_sign_key()
+    if held is False:
+        return False
+    if held is not None:
+        if explicit is not None and explicit != held:
+            door_diag("central-sign", "the access file names another signing key of the central vault than the one "
+                                      "that the door pinned: no sealed copy opens until root replaces the pin")
+            return False
+        return held
+    if explicit is None:
+        return None
+    try:
+        held = pin_central_sign_key(explicit)
+    except (OSError, ValueError):
+        return False                    # a key that is not pinned on the disk is trusted for nothing
+    return held if held == explicit else False
+
+
+def app_kind(title, login):
+    """True when a value with this stored title and this login shape may go into an app's setting: no login (a user
+    name or a seed), and a title that names no other kind of key than an app's (vault.door_title_prefix)."""
+    kind = vault.door_title_prefix(title)
+    return not login and (kind is None or kind.startswith("app:"))
+
+
+def open_door_copy(access, ref, text, devices=None):
+    """(secret, target, app) from one copy opened with the door's age key, or (None, None, False) when the copy is a
+    made key, cannot be parsed, or fails its central-vault `door_envelope` provenance check. app: whether the value may
+    go into an app's setting (app_kind of the title and the login's shape that the central vault signed). Once
+    `central_sign_public` is known from `access.json` or TOFU-pinned in `CENTRAL_SIGN_FILE`, anonymous `age` copies
+    lacking `door_envelope` or `central_sig` are rejected fail-closed."""
+    none = None, None, False
+    trusted_pub = trusted_central_sign_key(access)
+    if trusted_pub is False:
+        return none
+    try:
+        item = json.loads(text.lstrip("\ufeff"))
+    except ValueError:
+        return none if trusted_pub is not None else (text, None, True)
+    except RecursionError:
+        return none
+    if not isinstance(item, dict):
+        return none if trusted_pub is not None else (text, None, True)
+    if "made" in item:
+        return none
+    if vault.DOOR_ENVELOPE not in item:
+        if trusted_pub is not None:
+            return none
+        return item_secret(text), None, not vault.login_shaped(text)
+    env = item.get(vault.DOOR_ENVELOPE)
+    if not isinstance(env, dict) or type(env.get("v")) is not int or env["v"] != 1:
+        return none
+    if env.get("machine") != "door" or not isinstance(env.get("login"), str) or env["login"].lower() != ref.lower():
+        return none
+    fleet = access.get("fleet")
+    if fleet and env.get("fleet") != fleet:
+        return none
+    secret = item.get("password")
+    if not isinstance(secret, str) or not secret.strip():
+        return none
+    digest = hashlib.sha256(secret.strip().encode("utf-8")).hexdigest()
+    if not isinstance(env.get("sha256"), str) or not hmac.compare_digest(env["sha256"], digest):
+        return none
+    target = env.get("target")
+    if target is not None:
+        if not isinstance(target, str) or not DOOR_TARGET.fullmatch(target):
+            return none
+        named = [name for name, c in (access.get("credentials") or {}).items()
+                 if isinstance(c, dict) and same_ref(c.get("secret"), ref)]
+        if named and any(name != target for name in named):
+            return none
+    # unsigned (a central vault from before R06, and no key pinned): the copy's own words, which the hub could change
+    app = app_kind(env.get("title"), vault.login_shaped(text))
+    has_csig = any(k in env for k in ("central_pub", "central_statement", "central_sig"))
+    if trusted_pub is not None or has_csig:
+        c_pub = trusted_pub or env.get("central_pub")
+        c_stmt, c_sig = env.get("central_statement"), env.get("central_sig")
+        if not isinstance(c_pub, str) or (env.get("central_pub") not in (None, c_pub)) \
+                or not isinstance(c_stmt, str) or not isinstance(c_sig, str):
+            return none
+        try:
+            vault.owner_key(c_pub)
+            c_said = json.loads(c_stmt)
+        except (ValueError, RecursionError):
+            return none
+        if not isinstance(c_said, dict) or vault.canonical(c_said) != c_stmt \
+                or type(c_said.get("v")) is not int or c_said["v"] != 1 or c_said.get("kind") != "door-envelope" \
+                or c_said.get("machine") != "door" or c_said.get("login") != ref.lower() \
+                or c_said.get("sha256") != digest or c_said.get("target") != target \
+                or not isinstance(c_said.get("title"), str) or c_said["title"] != env.get("title") \
+                or not isinstance(c_said.get("login_shaped"), bool) \
+                or (fleet and c_said.get("fleet") != fleet):
+            return none
+        if not owner_signed([c_pub], c_stmt, c_sig):
+            return none
+        # signed: the central vault's own reading of the stored item, whatever the copy's other words say
+        app = app_kind(c_said["title"], c_said["login_shaped"] or vault.login_shaped(text))
+        if trusted_pub is None:
+            try:
+                if pin_central_sign_key(c_pub) != c_pub:
+                    return none         # another writer pinned another key first: that one is the pin
+            except (OSError, ValueError):
+                return none
+    if target is not None and target.startswith("app:") and not app:
+        return none                         # a login, or a database's or provider's key, under an app's name
+    if "grant" in env and not door_grant_statement(access, env["grant"], ref, devices=devices):
+        return none
+    return secret, target, app
+
+
+def migrate_plaintext_secrets():
+    """One-time upgrade pass sealing any pre-R06 plaintext regular file in SECRETS_DIR once SECRETS_KEY is readable."""
+    folder = P(SECRETS_DIR)
+    if not os.path.isdir(folder):
+        return True
+    door_secrets_key()
+    done = True
+    for name in sorted(os.listdir(folder)):
+        if ".new" in name:
+            continue
+        path = os.path.join(folder, name)
+        try:
+            info = os.lstat(path)
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            with open(path, "rb") as f:
+                raw = f.read(1024 * 1024 + 1)
+            if len(raw) > 1024 * 1024 or raw.startswith(SEALED_MAGIC):
+                continue
+            # nothing that the central vault signed says what kind of key it is: no app gets it until a new copy
+            # (fetch_sealed asks the hub for one) classifies it
+            write_secret_file(path, raw.decode("utf-8"), app=None)
+        except (OSError, ValueError) as e:
+            done = False
+            door_diag("secrets-migrate", f"{name}: {e.__class__.__name__}")
+    return done
+
+
 def vault_sweep(door, once=False):
     """The door's sealed copies, from the hub, each minute: the hub carries a copy that the central vault sealed to
     the door's pinned key, and only this OS user opens it, with `age` and the door's own identity. The owner's signed
     yeses come the same way."""
     while True:
-        with contextlib.suppress(Exception):
-            fetch_sealed(door)
-        with contextlib.suppress(Exception):
-            fetch_approvals(door)
-        with contextlib.suppress(Exception):
-            end_keys(door)
+        if not getattr(door, "_plaintext_migrated", False):
+            try:
+                door._plaintext_migrated = migrate_plaintext_secrets()
+            except Exception as e:      # noqa: BLE001
+                door_diag("secrets-migrate", e.__class__.__name__)
+        for topic, step in (("fetch-sealed", fetch_sealed), ("fetch-approvals", fetch_approvals),
+                            ("end-keys", end_keys)):
+            try:
+                step(door)
+            except Exception as e:      # noqa: BLE001
+                door_diag(topic, e.__class__.__name__)
         if once:
             return
         time.sleep(60)
@@ -3979,11 +4418,24 @@ def of_provider(name):
     return bool(name) and name.partition(":")[0] in door_providers.PROVIDERS
 
 
+def of_marked(name):
+    """True for a credential name whose value must never be replayed into an app setting under a new reference."""
+    return of_provider(name) or (isinstance(name, str) and name.startswith("db:"))
+
+
+def mark_for(name, text):
+    """The mark kept in NAMES_FILE for `name`: unsalted key_mark for a random provider key, keyed HMAC under the
+    door's local secrets.key for a database login whose password a person may have chosen."""
+    clean = text.strip()
+    if of_provider(name):
+        return door_providers.key_mark(clean)
+    return keyed_mark(clean)
+
+
 def held_value(ref):
     """The value that the door holds under a reference, read for its mark only (Door.keep_names): no call uses it, so
     it is no use of a key, and Door.secret, which a call's use goes through, does not read it."""
-    with open(value_file(ref), encoding="utf-8") as f:
-        return f.read().strip()
+    return read_secret_record(value_file(ref))[0].strip()
 
 
 def first_names(access):
@@ -4064,8 +4516,8 @@ def end_key(door, target, ref):
             door.keep_work_key(target, None)
             return False
         try:
-            status = door_providers.cloudflare_end(door.secret(ref or entry.get("secret")), entry.get("account_id"),
-                                                   entry.get("id"), {"http": door.http})
+            status = door_providers.cloudflare_end(door.secret(ref or entry.get("secret"), target=target),
+                                                   entry.get("account_id"), entry.get("id"), {"http": door.http})
         except Refused:
             status = None           # the door no longer holds the key that made it
         alive = isinstance(entry.get("until"), (int, float)) and entry["until"] > now()
@@ -4093,7 +4545,8 @@ def fetch_sealed(door):
         return 0
     try:                                # a value that leaves the door below has its mark first (Door.keep_names)
         recorded = door.keep_names(access)
-    except OSError:
+    except (OSError, ValueError) as e:
+        door_diag("keep-names", e.__class__.__name__)
         recorded = None
     base = hub_url(hub)
     status, answer = door.http("GET", f"{base}/door/sealed", {"X-Fleet-Client": "door"}, None)
@@ -4102,44 +4555,61 @@ def fetch_sealed(door):
     opened = 0
     keep = answer.get("keep")
     # a grant that ended: its value leaves the door too (never a minted key's), but not in a pass whose record the door
-    # could not read or write, or which is full: a hub that fills the disk or the record would else make a provider's
-    # value leave with no mark, and send it again later under an app's new reference
-    if isinstance(keep, list) and recorded is not None and \
-            max(len(recorded["names"]), len(recorded["marks"])) < NAMES_MOST:
+    # could not read or write. A full record (NAMES_ENTRIES_CAP) holds no take-back: it gives no saved key to an app
+    # (Door.setting), so a value that leaves with no mark is never replayed into one
+    if isinstance(keep, list) and recorded is not None:
         kept = {hashlib.sha256(str(ref).lower().encode()).hexdigest() for ref in keep}
         for name in os.listdir(P(SECRETS_DIR)) if os.path.isdir(P(SECRETS_DIR)) else []:
             if re.fullmatch(r"[0-9a-f]{64}", name) and name not in kept:
                 os.remove(os.path.join(P(SECRETS_DIR), name))
-    for item in answer.get("copies") or []:
+    devices = read_json(DEVICES_FILE, {})
+    devices = devices if isinstance(devices, dict) else None
+    ready = []
+    for item in (answer.get("copies") or [])[:256]:
         ref, sealed = item.get("login"), item.get("sealed")
         if not REF.fullmatch(str(ref or "")) or not isinstance(sealed, str):
             continue
         status, value = run_program(["age", "--decrypt", "-i", P(VAULT_KEY)], sealed.encode(), {})
         if status != 0 or not value.strip():
             continue
-        opened_value = item_secret(value.strip())
+        opened_value, target, app = open_door_copy(access, ref, value.strip(), devices=devices)
         if opened_value is None:
-            # a made key (or no key at all): not kept and not confirmed, so the hub sends it again until its copy's
-            # wait ends; the journal says it once each pass, since only a fault sends one
+            # a made key, an unreadable copy, or an envelope whose provenance failed: not kept and not confirmed
             print(f"the door keeps no made key and no copy that it cannot read: the copy of {ref} stays out", flush=True)
             continue
-        os.makedirs(P(SECRETS_DIR), mode=0o700, exist_ok=True)
-        path = value_file(ref)
-        # The mark of a provider's key is on the disk before its value is (Door.keep_names): the next copy under the
-        # same reference, in this pass too, takes the value's place. A write that fails ends the pass, as one of the
-        # value does: the copy stays at the hub. A record that cannot be read or is full keeps no copy back.
-        door.keep_names(access, ref, opened_value)
-        # A whole new file takes the place of the old one: since the owner can replace a value, a copy can come for
-        # a secret that the door holds and uses, and a call must read the old value or the new one, never a part.
-        with open(os.open(path + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
-            os.fchmod(f.fileno(), 0o600)
-            f.write(opened_value)
-        os.replace(path + ".new", path)
+        ready.append((item, ref, value, opened_value, target, app))
+    if ready:
+        # Batch all marks into a single NAMES_FILE write before replacing any secret file on disk.
+        door.keep_names(access, entries=[(ref, opened, target) for _i, ref, _v, opened, target, _a in ready])
+    for item, ref, value, opened_value, target, app in ready:
+        write_secret_file(value_file(ref), opened_value, target=target, app=app)
         door.http("POST", f"{base}/door/sealed/{item.get('id')}", {"Content-Type": "application/json",
                                                                     "X-Fleet-Client": "door"},
                   json.dumps({"sha256": hashlib.sha256(value.strip().encode()).hexdigest()}).encode())
         opened += 1
+    ask_fresh(door, base, access, keep)
     return opened
+
+
+def ask_fresh(door, base, access, keep):
+    """Ask the hub for a new copy of each value that the door kept from before R06 (app None: nothing that the
+    central vault signed says its kind), so that the central vault's signed words classify it (POST
+    /door/sealed/fresh). The hub then seals it again at its next minute; a hub from before that answers 404, and the
+    value goes into no app meanwhile. The references that were asked for."""
+    named = keep if isinstance(keep, list) else [c.get("secret") for c in (access.get("credentials") or {}).values()
+                                                 if isinstance(c, dict)]
+    refs = sorted({str(r).lower() for r in named if REF.fullmatch(str(r or ""))})
+    legacy = []
+    for ref in refs:
+        try:
+            if read_secret_record(value_file(ref))[2] is None:
+                legacy.append(ref)
+        except (OSError, ValueError):
+            continue
+    if legacy:
+        door.http("POST", f"{base}/door/sealed/fresh", {"Content-Type": "application/json", "X-Fleet-Client": "door"},
+                  json.dumps({"logins": legacy[:256]}).encode())
+    return legacy[:256]
 
 
 def fetch_approvals(door):
@@ -4273,6 +4743,10 @@ def cmd_access(args):
         write_json(ACCESS_FILE, data, mode=0o640, group=group)
     finally:
         os.close(lock)
+    try:
+        ensure_secrets_key()
+    except OSError as e:
+        door_diag("secrets-key", e.__class__.__name__)
     print(f"access file saved: {len(data.get('agents') or {})} agents, {len(data.get('hosts') or {})} hosts")
 
 
@@ -4496,6 +4970,10 @@ def take(raw):
     if fresh:
         os.rename(repo, target)
     if running == revision:
+        try:
+            ensure_secrets_key()
+        except OSError as e:
+            door_diag("secrets-key", e.__class__.__name__)
         ensure_follow_units()
         render_ready()
         keep_release(manifest)
@@ -4507,6 +4985,10 @@ def take(raw):
     os.replace(link + ".new", link)
     with open(P(FLOOR_FILE), "w") as f:
         f.write(revision + "\n")
+    try:
+        ensure_secrets_key()
+    except OSError as e:
+        door_diag("secrets-key", e.__class__.__name__)
     run_program(["systemctl", "restart", "fleet-door.service"], None, {})
     for name in os.listdir(P(CODE)):    # the clones of older releases: a full history each, so the disk keeps two
         if re.fullmatch(r"[0-9a-f]{40}", name) and name not in (revision, running):
@@ -4545,6 +5027,10 @@ def cmd_follow(args):
         sys.exit("door.py follow runs as root")
     # The render box and its programs, in every run: the code before this one took the release that brought them, a
     # download that failed is tried again, and neither waits for the hub.
+    try:
+        ensure_secrets_key()
+    except OSError as e:
+        door_diag("secrets-key", e.__class__.__name__)
     render_ready()
     hub = read_json(ACCESS_FILE, {}).get("hub") or {}
     if not hub.get("address"):

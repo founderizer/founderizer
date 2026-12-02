@@ -3785,6 +3785,103 @@ class FleetMachine(HostCase):
         os.remove(self.tmp + "/etc/ops-root/fleet")     # a business's host can keep its firewall in nftables.conf
         self.assertEqual(ROOT.check_args("restart", ["nftables"]), ["nftables.service"])
 
+    def test_fleet_agent_subids_repair_disjoint_and_check_agent_subuid_catches_overlaps(self):
+        """R06: provisioning repairs overlapping `/etc/subuid` and `/etc/subgid` ranges to strictly disjoint
+        `[100000 + i*65536, 100000 + (i+1)*65536)` spans, and `server.check_agent_subuid` catches any overlap. The
+        moved ranges are in root's record and in the egress table before a file changes, and a table that does not
+        take them changes no file. Only an agent that lost a sub-uid range has its processes ended, and its user
+        manager starts again, so its helper runs again: an agent that gets its first range, or whose sub-gids alone
+        move, keeps its processes (believable bugs: each moved agent of the machine stays offline until a reboot, and
+        an agent with nothing to end loses its task)."""
+        import hubsetup
+        import server
+        import vault
+        passwd = self.tmp + "/etc/passwd"
+        group = self.tmp + "/etc/group"
+        subuid = self.tmp + "/etc/subuid"
+        subgid = self.tmp + "/etc/subgid"
+        with open(passwd, "w") as f:
+            f.write("root:x:0:0:root:/root:/bin/sh\ndaemon:x:1050:1050:d:/:/bin/false\n"
+                    "fleet-ana:x:2001:2001::/home/fleet-ana:/bin/bash\n"
+                    "fleet-bo:x:2002:2002::/home/fleet-bo:/bin/bash\n"
+                    "fleet-dee:x:2004:2004::/home/fleet-dee:/bin/bash\n")
+        with open(group, "w") as f:
+            f.write("fleet-agents:x:1999:fleet-ana,fleet-bo,fleet-dee\n")
+        before = "lxd:500000:65536\nfleet-ana:1000:100\nfleet-bo:100000:65536\nfleet-cy:130000:65536\n"
+        with open(subuid, "w") as f:
+            f.write(before)
+        with open(subgid, "w") as f:
+            f.write("fleet-ana:1000:100\n")
+        self.assertIn("overlaps /etc/passwd UID 1050",
+                      server.check_agent_subuid("fleet-ana", subuid_path=subuid, passwd_path=passwd))
+        self.assertIn("overlaps fleet-cy",
+                      server.check_agent_subuid("fleet-bo", subuid_path=subuid, passwd_path=passwd))
+        proc, linger = self.tmp + "/proc", self.tmp + "/var/lib/systemd/linger"
+        os.makedirs(proc + "/sys/kernel/random")
+        os.makedirs(linger)
+        boot = "0b4f3c6e-1d2a-4f5b-8c7d-9e0f1a2b3c4d"
+        self.put("/proc/sys/kernel/random/boot_id", boot + "\n")
+        for name in ("fleet-ana", "fleet-bo", "fleet-dee"):
+            self.put("/var/lib/systemd/linger/" + name, "")
+        ran, loads = [], []
+
+        def load(spans, answer=True):
+            with open(subuid) as f:
+                loads.append((f.read(), spans))
+            return answer
+        more = {"proc": proc, "linger": linger, "run": ran.append, "kill": lambda pid, sig: None}
+        with self.assertRaises(OSError):            # the table does not take the ranges: no file changes
+            hubsetup.repair_subids("fleet-bo", subuid_path=subuid, subgid_path=subgid, passwd_path=passwd,
+                                   group_path=group, load=lambda spans: load(spans, False), **more)
+        with open(subuid) as f, open(subgid) as g:
+            self.assertEqual((f.read(), g.read(), ran), (before, "fleet-ana:1000:100\n", []))
+        changed = hubsetup.repair_subids("fleet-bo", subuid_path=subuid, subgid_path=subgid,
+                                         passwd_path=passwd, group_path=group, load=load, **more)
+        self.assertEqual(changed, [subuid, subgid])
+        self.assertEqual(loads[-1], (before, [(1000, 1099), (130000, 195535), (165536, 231071), (231072, 296607),
+                                              (296608, 362143)]))
+        # fleet-ana lost its range: it ends and starts again; fleet-bo's sub-gids alone moved, fleet-dee got its first
+        # range, and fleet-cy is no user of this machine
+        self.assertEqual(ran, [["loginctl", "terminate-user", "fleet-ana"], ["pkill", "-KILL", "-u", "fleet-ana"],
+                               ["loginctl", "enable-linger", "fleet-ana"],
+                               ["systemctl", "--no-block", "start", "user@2001.service"]])
+        import types
+        for user in ("fleet-ana", "fleet-bo", "fleet-cy", "fleet-dee"):
+            self.assertIsNone(server.check_agent_subuid(user, subuid_path=subuid, passwd_path=passwd))
+        with patch.object(vault.pwd, "getpwuid",
+                          lambda uid: types.SimpleNamespace(pw_name={2001: "fleet-ana", 2002: "fleet-bo"}[uid])):
+            spans = vault.egress_subids([2001, 2002], path=subuid, users={0, 1050, 2001, 2002}, strict=True)
+        self.assertEqual(spans, ["100000-165535", "231072-296607"])
+        with open(subuid) as f:
+            self.assertIn("lxd:500000:65536\n", f.read())
+        # the sub-uids that left fleet-ana, fleet-cy's block that starts at no 100000 + k*65536, and each new range
+        # stay in root's record until the next boot (the egress table keeps them in sub_out); a new range holds none
+        # of another agent's old ones (fleet-ana's new range is not fleet-cy's old 130000-195535)
+        with open(self.tmp + "/etc/.fleet-subid-retired") as f:
+            self.assertEqual(f.read(), "".join(f"{line}:{boot}\n" for line in (
+                "fleet-ana:1000:100", "fleet-cy:130000:65536", "fleet-ana:231072:65536", "fleet-cy:165536:65536",
+                "fleet-dee:296608:65536")))
+        # the program that user_script and user_reading run as root, on this test's files and processes: a line by
+        # UID is its user's, `check` writes nothing and says whether a repair is due, and a user with no line gets one
+        script = hubsetup._SUBID_REPAIR_PY
+        for root in ('"/etc/', '"/proc"', '"/run/', '"/var/'):
+            script = script.replace(root, '"' + self.tmp + root[1:])
+            self.assertNotIn(root, script)
+        with open(subgid, "w") as f:
+            f.write("2001:1000:100\n")
+
+        def ran_script(*more):
+            return subprocess.run([sys.executable, "-I", "-c", script, "fleet-bo", "fleet-agents", *more],
+                                  capture_output=True, text=True, check=True).stdout
+        self.assertEqual(ran_script("check"), "no\n")
+        with open(subgid) as f:
+            self.assertEqual(f.read(), "2001:1000:100\n")
+        self.assertEqual(ran_script(), "")
+        with open(subgid) as f:
+            self.assertEqual(f.read(), "fleet-ana:100000:65536\nfleet-bo:165536:65536\nfleet-dee:231072:65536\n")
+        self.assertEqual(ran_script("check"), "yes\n")
+        self.assertTrue(os.path.exists(self.tmp + "/run/founderizer-egress-rules.lock"))    # the rules step's lock
+
 
 class Health(HostCase):
     """The form health (the owner, 17 November 2026): why a host failed or is slow, read as root, with nothing in the

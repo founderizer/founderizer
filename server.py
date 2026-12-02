@@ -500,6 +500,52 @@ def egress_loaded(path=None):
     return int(text) if re.fullmatch(r"[0-9]{1,6}\n", text) else None
 
 
+def check_agent_subuid(user, subuid_path="/etc/subuid", passwd_path="/etc/passwd"):
+    """Return an error string if `user`'s /etc/subuid entries overlap any /etc/passwd UID or another user's subuid
+    range, or if /etc/subuid cannot be read whole; None when disjoint or when /etc/subuid has no entries for `user`."""
+    if not subuid_path or not os.path.exists(subuid_path):
+        return None
+    sys_uids = {0}
+    if passwd_path and os.path.exists(passwd_path):
+        try:
+            with open(passwd_path, encoding="utf-8", errors="ignore") as f:
+                for ln in f:
+                    parts = ln.strip().split(":")
+                    if len(parts) > 2 and parts[2].isdigit():
+                        sys_uids.add(int(parts[2]))
+        except OSError:
+            pass
+    try:
+        with open(subuid_path, encoding="utf-8", errors="surrogateescape") as f:
+            lines = f.read().splitlines()           # the whole file: a range after a cut would go unread
+    except OSError as e:
+        return f"EgressSubuidUnread: {subuid_path} could not be read ({e.__class__.__name__})"
+    mine, others = [], []
+    uid_str = None
+    with contextlib.suppress(KeyError):
+        uid_str = str(pwd.getpwnam(user).pw_uid)
+    for ln in lines:
+        m = re.fullmatch(r"([^:\s]+):([0-9]{1,10}):([0-9]{1,10})", ln.strip())
+        if not m:
+            continue
+        owner, start, count = m.group(1), int(m.group(2)), int(m.group(3))
+        if count < 1:
+            continue
+        end = start + count - 1
+        if owner == user or (uid_str is not None and owner == uid_str):
+            mine.append((start, end))
+        else:
+            others.append((owner, start, end))
+    for start, end in mine:
+        over_sys = sorted(u for u in sys_uids if start <= u <= end)
+        if over_sys:
+            return f"EgressSubuidOverlap: {user} subuid {start}-{end} overlaps /etc/passwd UID {over_sys[0]}"
+        for other_owner, o_start, o_end in others:
+            if start <= o_end and o_start <= end:
+                return f"EgressSubuidOverlap: {user} subuid {start}-{end} overlaps {other_owner} ({o_start}-{o_end})"
+    return None
+
+
 class Service:
     """The loop of one server's service. run(argv, cwd, timeout, env) -> (code, out, err) runs a command; tests replace
     it, popen, the clock and the sleep."""
@@ -639,6 +685,11 @@ class Service:
         if code != 0 or not self.users(user):
             raise failed("user", f"{shown_name(agent)}'s account on {self.name} could not be made. Run the join line "
                                  f"again on {self.name}.", f"OS user {user}: {err or out}")
+        subuid_fault = check_agent_subuid(user)
+        if subuid_fault:
+            # the same words as an account that could not be made; the sub-uid detail goes to this service's log only
+            raise failed("user", f"{shown_name(agent)}'s account on {self.name} could not be made. Run the join line "
+                                 f"again on {self.name}.", f"OS user {user}: {subuid_fault}")
         return user
 
     def revision(self):

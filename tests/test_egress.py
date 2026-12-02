@@ -16,6 +16,8 @@ import shutil
 import socket
 import ssl
 import struct
+import subprocess
+import sys
 import tempfile
 import textwrap
 import threading
@@ -748,18 +750,35 @@ class Texts(unittest.TestCase):
                 patch.object(vault.pwd, "getpwall", lambda: [types.SimpleNamespace(pw_uid=u) for u in (0, 1050, 2001,
                                                                                                      2002)]):
             elements = vault.egress_elements(dict(self.CONF), agents=[2001, 2002])
-            # by name and by UID; next to each other in one interval; a user's own UID (1050) is cut out of the
-            # range that holds it, so that no user's packets are refused, and the rest of the range stays
-            # a range that starts at root's UID or ends past the last UID that a socket can have is cut, not left
-            # with no rule
-            self.assertEqual(elements["subagents"], ["1-2", "1000-1049", "1051-1099", "100000-231071", "300000-300009",
-                                                     "4294967000-4294967294"])
-            held = []                           # ... and the step names each range that holds a user's UID
+            # each agent's range goes whole into @subagents, root's UID 0 alone left out: a range that holds a host
+            # daemon's UID (1050) holds the daemon too, so no `newuidmap <pid> 0 1050 1` of the agent gets out; and the
+            # offending agent UIDs (2001, 2002) move out of @agents and into @subagents (sub_out blocks them too)
+            self.assertEqual(elements["agents"], [])
+            self.assertEqual(elements["subagents"], ["1-2", "1000-1099", "2001-2002", "100000-231071",
+                                                     "300000-300009", "4294967000-4294967294"])
+            held = []                           # ... and the step flags EgressSubuidOverlap fail-closed
             vault.egress_subids([2001, 2002], held=held)
-            self.assertEqual(held, ["the sub-uids 1000-1099 of fleet-bo hold the UID of a user of this machine (1050), "
-                                    "which a process of that agent can take",
-                                    "the sub-uids 0-2 of fleet-ana hold the UID of a user of this machine (0), which a "
-                                    "process of that agent can take"])
+            self.assertEqual(held, ["EgressSubuidOverlap: the sub-uids 1000-1099 of fleet-bo hold the UID of a user "
+                                    "of this machine (1050), holding fleet-bo (2002) in sub_out fail-closed",
+                                    "EgressSubuidOverlap: the sub-uids 0-2 of fleet-ana hold the UID of a user "
+                                    "of this machine (0), holding fleet-ana (2001) in sub_out fail-closed"])
+            with self.assertRaises(vault.EgressSubuidOverlap):
+                vault.egress_subids([2001, 2002], strict=True)
+            # when only fleet-bo (2002) overlaps a host UID, healthy 2001 stays in @agents while 2002 is held in sub_out
+            subuid_clash = os.path.join(folder, "subuid-clash")
+            Path(subuid_clash).write_text("fleet-ana:100000:65536\nfleet-bo:1000:100\n")
+            with patch.object(vault, "EGRESS_SUBUID", subuid_clash):
+                clashed = vault.egress_elements(dict(self.CONF), agents=[2001, 2002])
+                self.assertEqual(clashed["agents"], ["2001"])               # overlapped 2002 moves into sub_out
+                self.assertEqual(clashed["subagents"], ["1000-1099", "2002", "100000-165535"])
+            # cross-agent subuid overlap fails closed for both colliding agents
+            subuid_sibling = os.path.join(folder, "subuid-sibling")
+            Path(subuid_sibling).write_text("fleet-ana:100000:65536\nfleet-bo:150000:65536\n")
+            with self.assertRaisesRegex(vault.EgressSubuidOverlap, "overlap 100000-165535 of fleet-ana"):
+                vault.egress_subids([2001, 2002], path=subuid_sibling, strict=True)
+            Path(subuid).write_text("fleet-ana:100000:65536\n2002:165536:65536\nfleet-cy:231072:65536\n")
+            elements = vault.egress_elements(dict(self.CONF), agents=[2001, 2002])
+            self.assertEqual(elements["agents"], ["2001", "2002"])
             self.assertEqual(elements["browser"], ["2001 . 9301", "2002 . 9304"])
             # the port of an agent's browser step goes into the set step, and a user that is no agent user gets none
             # (egress_step_ports holds the rule of the step lines); each row gives its DevTools port to the set
@@ -827,6 +846,270 @@ class Texts(unittest.TestCase):
         self.assertNotIn("flush set", text)         # the whole table each time: no refresh of an interval set
         self.assertIn("add element inet founderizer_egress agents { 2001, 2002 }\n", text)
         self.assertNotIn(" relays ", text)          # a set with no element gets no line
+
+    def test_root_s_step_gives_an_agent_whose_sub_uids_hold_a_host_uid_a_range_of_its_own(self):
+        """R06: an agent user's sub-uids that hold a host daemon's UID (1050) put that daemon into sub_out with the
+        agent (each range goes whole into @subagents). Root's step repairs /etc/subuid and /etc/subgid before its
+        table, so the daemon keeps its reach and the agent its own range; a line by UID is its user's, and the lines
+        of other users stay, also those after the first MiB of a large file. Where the step cannot (no lock), nothing
+        changes and the range stays whole. Believable bugs: a repair from a part of the file cuts every line after
+        it, and a file that cannot be read is an empty table."""
+        folder = tempfile.mkdtemp(prefix="egress-heal-")
+        self.addCleanup(shutil.rmtree, folder, True)
+        subuid, subgid, lock, record = (os.path.join(folder, name) for name in ("subuid", "subgid", "lock", "retired"))
+        many = "".join(f"other{n}:{5000000 + n * 10}:10\n" for n in range(70000))      # more than 1 MiB of lines
+        self.assertGreater(len(many), 1 << 20)
+        Path(subuid).write_text("lxd:100000:65536\nfleet-ana:165536:65536\n2002:1000:100\n" + many)
+        Path(subgid).write_text("2002:1000:100\nfleet-ana:165536:65536\n")
+        people = {u: types.SimpleNamespace(pw_uid=u, pw_gid=u, pw_name=name)
+                  for u, name in ((0, "root"), (1050, "daemon"), (2001, "fleet-ana"), (2002, "fleet-bo"))}
+        logged = []
+        with patch.object(vault.pwd, "getpwuid", lambda uid: people[uid]), \
+                patch.object(vault.pwd, "getpwall", lambda: list(people.values())), \
+                patch.object(vault, "log", logged.append), \
+                patch.object(vault.grp, "getgrall", lambda: [types.SimpleNamespace(gr_gid=1999)]):
+            held = []
+            self.assertEqual(vault.egress_subids([2001, 2002], path=subuid, held=held),
+                             ["1000-1099", "2002", "165536-231071"])
+            self.assertEqual(len(held), 1)
+            self.assertEqual(vault.egress_subids_heal([2001, 2002], subuid=subuid, subgid=subgid, record=record,
+                                                      lock=os.path.join(folder, "none", "lock")), [])
+            self.assertIn("2002:1000:100\n", Path(subuid).read_text())
+            self.assertEqual(vault.egress_subids_heal([2001, 2002], subuid=subuid, subgid=subgid, lock=lock,
+                                                      record=record, proc=os.path.join(folder, "no-proc"),
+                                                      run=lambda argv: None, kill=lambda pid, sig: None),
+                             [subuid, subgid])
+            self.assertEqual(Path(subuid).read_text(),
+                             "lxd:100000:65536\nfleet-ana:165536:65536\nfleet-bo:231072:65536\n" + many)
+            self.assertEqual(Path(subgid).read_text(), "fleet-bo:100000:65536\nfleet-ana:165536:65536\n")
+            self.assertFalse([name for name in os.listdir(folder) if name.endswith((".lock", ".fleet-new"))])
+            held = []
+            self.assertEqual(vault.egress_subids([2001, 2002], path=subuid, held=held), ["165536-296607"])
+            self.assertEqual(held, [])
+            self.assertEqual(vault.egress_subids_heal([2001, 2002], subuid=subuid, subgid=subgid, lock=lock,
+                                                      record=record, proc=os.path.join(folder, "no-proc")), [])
+            # a file that cannot be read whole is never an empty table: the table step keeps the kernel's
+            with self.assertRaises(OSError):
+                vault._egress_subid_facts([2001, 2002], path=folder)
+            held = []
+            self.assertEqual(vault.egress_subids([2001, 2002], path=folder, held=held), [])
+            self.assertTrue(held and held[0].startswith("EgressSubuidUnread"), held)
+        self.assertEqual(len(logged), 1)
+        self.assertIn("the sub-uids of fleet-bo held a UID of this machine", logged[0])
+        # hubsetup.py's repair runs the same functions from their source, with the record's path written out there
+        self.assertEqual(inspect.signature(vault.subid_files_repaired).parameters["record"].default,
+                         vault.EGRESS_SUBID_RETIRED)
+
+    def test_a_move_loads_both_ranges_before_the_files_ends_only_agents_that_lost_one_and_starts_them_again(self):
+        """R06: a uid_map cannot change once written, so a user namespace that an agent made before root's step moved
+        its sub-uids keeps the UIDs of the old range (1001 here), and one that a file descriptor holds has no process
+        that /proc shows. Root's step writes the old and the new range into its record, with the boot's id, and loads
+        the table with both before /etc/subuid changes (a load that says no changes no file). It ends the processes
+        of each agent that lost a range, and of each namespace of it that maps the old or the new range, and starts
+        its user manager again when it lingers, so its helper runs again; an agent whose sub-gids alone moved keeps
+        its processes. The table keeps both ranges until the next boot, and the step's log line names each user of
+        the server that is no agent and whose UID is in a range that left, which stays refused until then. A start of
+        the user manager does not wait (at boot it would wait for the rules unit itself). Believable bugs: the new
+        range is in /etc/subuid before the table holds it (filter_out's policy is accept, so a namespace made in
+        between sends with no rule), the old range leaves the table when no process shows it, a moved agent stays
+        offline, and a host service loses its connections until a reboot with no word of why."""
+        folder = tempfile.mkdtemp(prefix="egress-retired-")
+        self.addCleanup(shutil.rmtree, folder, True)
+        subuid, subgid, lock, record, proc, linger = (os.path.join(folder, name) for name in (
+            "subuid", "subgid", "lock", "retired", "proc", "linger"))
+        old_subuid = "fleet-ana:100000:65536\nfleet-bo:1000:100\nfleet-cy:130000:65536\n"
+        Path(subuid).write_text(old_subuid)
+        Path(subgid).write_text("fleet-ana:5000:100\n")
+        os.makedirs(os.path.join(proc, "self", "ns"))
+        os.symlink("user:[4026531837]", os.path.join(proc, "self", "ns", "user"))
+        os.makedirs(os.path.join(proc, "sys", "kernel", "random"))
+        boot = os.path.join(proc, "sys", "kernel", "random", "boot_id")
+        first_boot = "0b4f3c6e-1d2a-4f5b-8c7d-9e0f1a2b3c4d"
+        Path(boot).write_text(first_boot + "\n")
+        os.makedirs(linger)
+        Path(linger, "fleet-ana").write_text("")
+        Path(linger, "fleet-bo").write_text("")         # fleet-cy does not linger
+
+        def process(pid, uid, space, uid_map):
+            os.makedirs(os.path.join(proc, str(pid), "ns"))
+            Path(proc, str(pid), "status").write_text(f"Name:\tsh\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
+            Path(proc, str(pid), "uid_map").write_text(uid_map)
+            os.symlink(space, os.path.join(proc, str(pid), "ns", "user"))
+        process(41, 1001, "user:[4026532001]", "         1       1001         98\n")     # bo's old namespace
+        process(42, 1050, "user:[4026531837]", "         0          0 4294967295\n")    # the daemon, at home
+        process(43, 2002, "user:[4026531837]", "         0          0 4294967295\n")    # bo's own shell
+        process(44, 231072, "user:[4026532002]", "         0     231072      65536\n")  # bo's, of its new range
+        process(45, 100000, "user:[4026532003]", "         0     100000      65536\n")  # ana's, which stays
+        owners = {"41": 2002, "44": 2002, "45": 2001}
+        people = {u: types.SimpleNamespace(pw_uid=u, pw_gid=u, pw_name=name)
+                  for u, name in ((0, "root"), (1050, "daemon"), (2001, "fleet-ana"), (2002, "fleet-bo"),
+                                  (2003, "fleet-cy"))}
+        ran, killed, logged, loads = [], [], [], []
+
+        def load(spans, answer=True):
+            loads.append((Path(subuid).read_text(), Path(subgid).read_text(), Path(record).read_text(), spans))
+            return answer
+        moved = ["fleet-bo:1000:100", "fleet-cy:130000:65536", "fleet-bo:231072:65536", "fleet-cy:165536:65536"]
+        with patch.object(vault.pwd, "getpwuid", lambda uid: people[uid]), \
+                patch.object(vault.pwd, "getpwall", lambda: list(people.values())), \
+                patch.object(vault, "log", logged.append), patch.object(vault, "EGRESS_SUBUID", subuid), \
+                patch.object(vault, "EGRESS_SUBID_RETIRED", record), patch.object(vault, "EGRESS_PROC", proc), \
+                patch.object(vault, "EGRESS_BROWSER", os.path.join(folder, "ports")), \
+                patch.object(vault, "EGRESS_KEPT_CONF", os.path.join(folder, "ports.json")), \
+                patch.object(vault, "egress_uid_of", lambda name: None), \
+                patch.object(vault.grp, "getgrall", lambda: [types.SimpleNamespace(gr_gid=1999)]):
+            def heal(answer=True):
+                return vault.egress_subids_heal(
+                    [2001, 2002, 2003], subuid=subuid, subgid=subgid, lock=lock, linger=linger, run=ran.append,
+                    kill=lambda pid, sig: killed.append((pid, sig)), owner=lambda path: owners.get(path.split("/")[-3]),
+                    load=lambda spans: load(spans, answer))
+            # a table that does not take the ranges: no file changes, and no process ends
+            self.assertEqual(heal(answer=False), [])
+            self.assertEqual((Path(subuid).read_text(), Path(subgid).read_text(), ran, killed),
+                             (old_subuid, "fleet-ana:5000:100\n", [], []))
+            self.assertIn("stay as they are until the next step", logged[-1])
+            # the table loads with the old and the new ranges, from the record, before /etc/subuid has the new ones
+            self.assertEqual(heal(), [subuid, subgid])
+            self.assertEqual(loads[-1], (old_subuid, "fleet-ana:5000:100\n",
+                                         "".join(f"{line}:{first_boot}\n" for line in moved),
+                                         [(1000, 1099), (130000, 195535), (165536, 231071), (231072, 296607)]))
+            self.assertEqual(Path(subuid).read_text(),
+                             "fleet-ana:100000:65536\nfleet-bo:231072:65536\nfleet-cy:165536:65536\n")
+            self.assertEqual(Path(subgid).read_text(), "fleet-ana:100000:65536\n")
+            self.assertEqual(Path(record).read_text(), "".join(f"{line}:{first_boot}\n" for line in moved))
+            # bo and cy lost a range: their processes end, and those of bo's namespaces of its old and new range; ana
+            # moved in /etc/subgid alone and keeps hers; bo's manager starts again (cy does not linger)
+            self.assertEqual(ran, [["loginctl", "terminate-user", "fleet-bo"], ["pkill", "-KILL", "-u", "fleet-bo"],
+                                   ["loginctl", "terminate-user", "fleet-cy"], ["pkill", "-KILL", "-u", "fleet-cy"],
+                                   ["loginctl", "enable-linger", "fleet-bo"],
+                                   ["systemctl", "--no-block", "start", "user@2002.service"]])
+            self.assertEqual(killed, [(41, vault.signal.SIGKILL), (44, vault.signal.SIGKILL)])
+            self.assertIn("the user manager of fleet-bo started again", logged[-1])
+            # the daemon's UID is in bo's old range, which the table keeps in sub_out: the journal names it
+            self.assertIn("; daemon (1050), no agent but a user of this machine in a range that left, can open no new "
+                          "connection until the next boot", logged[-1])
+            elements = vault.egress_elements(dict(self.CONF), agents=[2001, 2002, 2003])
+            self.assertEqual((elements["agents"], elements["subagents"]),
+                             (["2001", "2002", "2003"], ["1000-1099", "100000-296607"]))
+            # no process shows the old range any more (a descriptor can still hold its namespace): it stays until the
+            # next boot
+            shutil.rmtree(os.path.join(proc, "41"))
+            self.assertEqual(heal(), [])
+            self.assertEqual(vault.egress_subids_retired(),
+                             [(1000, 1099), (130000, 195535), (231072, 296607), (165536, 231071)])
+            Path(boot).write_text("5c1d2e3f-4a5b-4c6d-8e7f-0a1b2c3d4e5f\n")
+            self.assertEqual(heal(), [])
+            self.assertEqual((Path(record).read_text(), vault.egress_subids_retired()), ("", []))
+            self.assertEqual(vault.egress_elements(dict(self.CONF), agents=[2001, 2002, 2003])["subagents"],
+                             ["100000-296607"])
+            # a boot whose id cannot be read drops no line
+            Path(record).write_text(f"fleet-bo:1000:100:{first_boot}\n")
+            with patch.object(vault, "EGRESS_PROC", os.path.join(folder, "no-proc")):
+                heal()
+                self.assertEqual(vault.egress_subids_retired(), [(1000, 1099)])
+            # and a record that cannot be read is no table: the step keeps the kernel's
+            os.unlink(record)
+            os.mkdir(record)
+            with self.assertRaises(OSError):
+                vault.egress_elements(dict(self.CONF), agents=[2001, 2002, 2003])
+            # a range that left with root's UID, the agents' own and the daemon's in it: the line names the daemon
+            # alone (root's UID is never in sub_out, and an agent's own UID is in @agents)
+            os.rmdir(record)
+            Path(subuid).write_text("fleet-ana:100000:65536\nfleet-bo:231072:65536\nfleet-cy:0:65536\n")
+            self.assertEqual(heal(), [subuid])
+            self.assertIn("; daemon (1050), no agent but a user of this machine in a range that left", logged[-1])
+            for name in ("root (0)", "fleet-ana (2001)", "fleet-bo (2002)", "fleet-cy (2003)"):
+                self.assertNotIn(name, logged[-1])
+
+    def test_a_new_range_is_none_that_the_record_holds_for_another_agent(self):
+        """R06: a namespace of an agent that moved can still map its old range until the next boot, so a new agent's
+        range holds none of the record's ranges of another agent, nor of another agent's line that leaves the file;
+        a kept range stays where it is (the record moves no agent a second time), and an agent may get its own old
+        range again. useradd's own pick for a user that it made in this run (the lowest free gap) is checked as a new
+        range is, and moves; an agent that was there before keeps the same line. Believable bugs: the allocator reads
+        the file's lines only, or keeps useradd's pick on a range of the record, and two agents share host UIDs; or
+        it checks a kept range too, and an agent with running processes moves a second time."""
+        self.assertEqual(vault.subid_repaired(["fleet-ana:100000:65536"], {"fleet-ana", "fleet-new"}, {0},
+                                              held=[("fleet-old", 165536, 231071)]),
+                         ["fleet-ana:100000:65536", "fleet-new:231072:65536"])
+        self.assertEqual(vault.subid_repaired(["fleet-ana:100000:65536"], {"fleet-ana", "fleet-new"}, {0},
+                                              held=[("fleet-new", 165536, 231071), ("fleet-old", 100000, 100099)]),
+                         ["fleet-ana:100000:65536", "fleet-new:165536:65536"])
+        self.assertEqual(vault.subid_repaired(["fleet-old:130000:65536"], {"fleet-old", "fleet-new"}, {0}),
+                         ["fleet-old:100000:65536", "fleet-new:231072:65536"])
+        # the install: useradd picks the lowest free gap, here fleet-x's old 165536, which the record holds for this
+        # boot. The line of a user that this run made moves past that span, with no process to end (a stale lingering
+        # of the name starts nothing); the same line of an agent that was there before stays; and a record line of an
+        # earlier boot holds nothing
+        root = os.path.realpath(tempfile.mkdtemp(prefix="egress-new-user-"))     # macOS: /private/var, not /var
+        self.addCleanup(shutil.rmtree, root, True)
+        etc, proc, linger = (os.path.join(root, *part) for part in (["etc"], ["proc"],
+                                                                    ["var", "lib", "systemd", "linger"]))
+        for path in (os.path.join(proc, "sys", "kernel", "random"), os.path.join(root, "run"), etc, linger):
+            os.makedirs(path)
+        subuid, passwd, group = (os.path.join(etc, name) for name in ("subuid", "passwd", "group"))
+        Path(passwd).write_text("root:x:0:0::/root:/bin/sh\nfleet-ana:x:2001:2001::/home/fleet-ana:/bin/bash\n"
+                                "fleet-x:x:2002:2002::/home/fleet-x:/bin/bash\n"
+                                "fleet-new:x:2003:2003::/home/fleet-new:/bin/bash\n")
+        Path(group).write_text("fleet-agents:x:1999:fleet-ana,fleet-x,fleet-new\n")
+        boot, earlier = "0b4f3c6e-1d2a-4f5b-8c7d-9e0f1a2b3c4d", "5c1d2e3f-4a5b-4c6d-8e7f-0a1b2c3d4e5f"
+        Path(proc, "sys", "kernel", "random", "boot_id").write_text(boot + "\n")
+        Path(linger, "fleet-new").write_text("")
+        useradd = "fleet-ana:100000:65536\nfleet-x:231072:65536\nfleet-new:165536:65536\n"
+        ran = []
+        for written, made, first in ((boot, True, 296608), (boot, False, 165536), (earlier, True, 165536)):
+            Path(subuid).write_text(useradd)
+            Path(etc, ".fleet-subid-retired").write_text(f"fleet-x:165536:65536:{written}\n")
+            changed = hubsetup.repair_subids("fleet-new", subuid_path=subuid, subgid_path=None, passwd_path=passwd,
+                                             group_path=group, proc=proc, linger=linger, run=ran.append,
+                                             kill=lambda pid, sig: None, load=lambda spans: True, made=made)
+            self.assertEqual((changed, Path(subuid).read_text()),
+                             ([subuid] if first == 296608 else [], useradd.replace(":165536:", f":{first}:")),
+                             (written, made))
+        self.assertEqual(ran, [])
+        # the program that user_script runs as root hears it from its third argument, which the script gives only
+        # when useradd ran (test_agent_users)
+        script = hubsetup._SUBID_REPAIR_PY
+        for part in ('"/etc/', '"/proc"', '"/run/', '"/var/'):
+            script = script.replace(part, '"' + root + part[1:])
+            self.assertNotIn(part, script)
+        for more, first in ((["made"], 296608), ([], 165536)):
+            Path(subuid).write_text(useradd)
+            Path(etc, ".fleet-subid-retired").write_text(f"fleet-x:165536:65536:{boot}\n")
+            subprocess.run([sys.executable, "-I", "-c", script, "fleet-new", "fleet-agents", *more], check=True,
+                           capture_output=True)
+            self.assertEqual(Path(subuid).read_text(), useradd.replace(":165536:", f":{first}:"), more)
+
+    def test_the_installs_repair_puts_the_moved_ranges_into_the_table_before_a_file_changes(self):
+        """R06: hubsetup.py's repair runs as root under the rules step's lock, outside vault.py's table step, so it
+        adds the moved ranges to @subagents itself: only the parts that no element holds (an interval set takes no
+        element that overlaps one of its own), and it says yes only when the set then holds each range. With no
+        table, a yes only while the gate does not run. Believable bugs: a new range that the set does not hold yet,
+        an add of an overlapping element that nft refuses, and a gate with no table taken as a machine with no
+        egress."""
+        sets = {"elem": [{"range": [1000, 1099]}, 2002, {"elem": {"val": {"range": ["100000", "231071"]}}}]}
+        calls = []
+
+        def run(argv, table=True, gate=3, takes=True):
+            calls.append(argv)
+            if argv[1:3] == ["-j", "list"]:
+                return (0, json.dumps({"nftables": [{"metainfo": {}}, {"set": sets}]})) if table else (1, "")
+            if argv[1] == "add" and takes:
+                sets["elem"].append({"range": [int(x) for x in argv[-1].strip("{ }").split("-")]})
+                return 0, ""
+            return (gate, "") if argv[0] == "systemctl" else (1, "")
+        spans = [(1000, 1099), (165536, 231071), (231072, 296607)]
+        self.assertTrue(vault.subid_table_add(spans, run))
+        self.assertEqual([argv for argv in calls if argv[1] == "add"],
+                         [["/usr/sbin/nft", "add", "element", "inet", "founderizer_egress", "subagents",
+                           "{ 231072-296607 }"]])
+        calls.clear()
+        self.assertTrue(vault.subid_table_add(spans, run))
+        self.assertFalse([argv for argv in calls if argv[1] == "add"])
+        self.assertFalse(vault.subid_table_add([(296608, 362143)], lambda argv: run(argv, takes=False)))
+        self.assertTrue(vault.subid_table_add(spans, lambda argv: run(argv, table=False)))
+        self.assertFalse(vault.subid_table_add(spans, lambda argv: run(argv, table=False, gate=0)))
+        self.assertFalse(vault.subid_table_add(spans, lambda argv: run(argv, table=False, gate=None)))
 
     def test_the_gate_passes_direct_the_step_ports_that_the_steps_proxy_listens_on(self):
         """The gate's set step and the step's proxy (lifecycle.browser_step_ports) take the same step lines of
@@ -1083,13 +1366,18 @@ class Texts(unittest.TestCase):
                 kernel["table"] = None
             return 0, "", ""
 
+        healed = []                         # the agents' sub-ids are repaired before each table (R06)
+
         def step():
             with patch.object(vault, "EGRESS_RULES", rules), patch.object(vault, "EGRESS_LOADED", loaded), \
                     patch.object(vault, "EGRESS_LOCK", os.path.join(folder, "lock")), \
                     patch.object(vault, "EGRESS_FEATURES", features), \
+                    patch.object(vault, "egress_subids_heal",
+                                 lambda agents, load: healed.append((list(agents), len(loads), callable(load)))), \
                     patch.object(vault, "egress_uid_of", lambda name: None):
                 return vault.egress_rules(self.CONF, run=run, agents=[2001], table_only=True)
         self.assertEqual(step(), {"ok": True, "table": "loaded"})
+        self.assertEqual(healed, [([2001], 0, True)])
         self.assertIn("table inet founderizer_egress {", loads[-1])
         self.assertEqual((Path(loaded).read_text(), Path(features).read_text()), ("1\n", "step_guard\n"))
         Path(rules).write_text(vault.egress_table(None).replace(vault.EGRESS_STEP_GUARD, ""))  # an older text

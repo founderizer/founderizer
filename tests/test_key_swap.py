@@ -37,6 +37,7 @@ import fleet
 import hub
 import hubsetup
 import leftovers
+from leftovers import scratch_home
 import lifecycle
 import owner_mcp
 import test_central_e2e
@@ -48,6 +49,10 @@ HOST, OTHER_HOST = "api.example.com", "files.example.com"
 KEY = "sk-example-only-key-0123456789abcdef"                # made up: the "real" key of these tests
 PLACE = "vaultswap_" + "a1" * 20
 OPENSSL = shutil.which("openssl") or "/usr/bin/openssl"
+
+
+def setUpModule():
+    scratch_home()      # no test of this file reads or writes the real home folder (leftovers.scratch_home)
 
 
 def load_tests(loader, _tests, _pattern):
@@ -217,7 +222,9 @@ class Reading(unittest.TestCase):
         self.assertEqual((lifecycle.KEY_HEADER_WORDS, lifecycle.KEY_HEADER_NEVER, lifecycle.KEY_HEADER_NEVER_PARTS),
                          (vault.SWAP_HEADER_WORDS, vault.SWAP_HEADER_NEVER, vault.SWAP_HEADER_NEVER_PARTS))
         self.assertEqual(lifecycle.KEY_HEADER_NAME.pattern, vault.SWAP_HEADER_NAME.pattern)
-        self.assertTrue(set(lifecycle.KEY_HEADER_NEVER) >= {n.decode() for n in vault.SWAP_NOT_PASSED})
+        for name in vault.SWAP_NOT_PASSED:      # a key's header is never one that the proxy does not pass
+            self.assertFalse(lifecycle.key_form("header:" + name.decode(), full=True), name)
+            self.assertFalse(vault.swap_form("header:" + name.decode(), full=True), name)
 
     def test_the_user_of_a_connection_is_the_row_with_exactly_its_addresses_and_ports(self):
         """The kernel's table of sockets: only the row of this connection's other end names its user."""
@@ -487,7 +494,7 @@ class Site(threading.Thread):
     Event that a test sets, and the site then answers a request that it got only after it."""
     def __init__(self, contexts, only=None):
         super().__init__(daemon=True)
-        self.contexts, self.only, self.got, self.hold = contexts, only, [], None
+        self.contexts, self.only, self.got, self.hold, self.reply = contexts, only, [], None, None
         self.sock = socket.socket()
         self.sock.bind(("127.0.0.1", 0))
         self.sock.listen(16)
@@ -525,8 +532,14 @@ class Site(threading.Thread):
                 hold = self.hold
                 if hold is not None:
                     hold.wait(20)
-                body = b"it works\n"
-                tls.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % len(body) + body)
+                reply = self.reply
+                if callable(reply):
+                    reply(tls, self.got[-1])
+                elif reply is not None:
+                    tls.sendall(reply)
+                else:
+                    body = b"it works\n"
+                    tls.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % len(body) + body)
         except (OSError, ssl.SSLError, KeyError):
             pass
         finally:
@@ -555,10 +568,14 @@ class Proxy(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.site.close()
+        for authority in (cls.world, cls.authority):
+            if authority.held is not None:          # its lock between processes, which a proxy holds to its end
+                authority.held.close()
         shutil.rmtree(cls.dir, ignore_errors=True)
 
     def setUp(self):
         self.site.got.clear()
+        self.site.reply = None
         self.asked, self.sites, self.answer = [], {(HOST, 443)}, {"ok": True, "value": KEY}
         upstream = ssl.create_default_context(cafile=str(self.dir / "world-public" / (HOST + ".pem")))
         upstream.load_verify_locations(str(self.dir / "world-public" / (OTHER_HOST + ".pem")))
@@ -624,6 +641,25 @@ class Proxy(unittest.TestCase):
         lines = top.decode("latin-1").split("\r\n")
         return lines[0], dict(line.split(": ", 1) for line in lines[1:] if ": " in line), body.decode("latin-1")
 
+    def wire(self, raw, host=HOST):
+        """The answer's bytes as the client reads them from the proxy, whole, for one raw request."""
+        s, first = self.connect(host)
+        self.assertTrue(first.startswith(b"HTTP/1.1 200"), first)
+        context = ssl.create_default_context(cafile=str(self.dir / "public" / (host + ".pem")))
+        context.verify_flags |= ssl.VERIFY_X509_STRICT
+        data = b""
+        with context.wrap_socket(s, server_hostname=host) as tls:
+            tls.sendall(raw)
+            while True:
+                try:
+                    chunk = tls.recv(65536)
+                except (ssl.SSLError, OSError):
+                    break
+                if not chunk:
+                    break
+                data += chunk
+        return data
+
     def get(self, *headers, target="/v1/charges", host=HOST, method="GET", body=""):
         lines = [f"{method} {target} HTTP/1.1", "Host: " + host, *headers]
         if body:
@@ -647,6 +683,299 @@ class Proxy(unittest.TestCase):
         self.assertNotIn(KEY, " ".join(self.logged))                       # no value in the proxy's log
         self.assertNotIn(PLACE, " ".join(self.logged))
         self.assertTrue(any("the key of one placeholder" in line for line in self.logged))
+
+    def test_echoed_secret_in_an_upstream_answer_is_scrubbed_and_an_answer_that_cannot_be_is_not_passed(self):
+        """R06: an answer of the key's site has any echoed secret (>= 8 bytes, including JSON `\\/`-escaped forms)
+        replaced back with its vaultswap_<hex> placeholder in its status line, its headers and its body of any type,
+        across Content-Length, chunked boundaries, 1xx hints and gzip, preserving premature-EOF truncation. The proxy
+        asks for no coding (`identity`, which it scrubs as it streams) unless the client refuses that, and passes none
+        of an answer that it cannot read whole: another coding, or a compressed body that does not decode."""
+        import gzip
+
+        def decode_chunked(wire_text):
+            buf = wire_text.encode("latin-1")
+            out = bytearray()
+            while True:
+                line, sep, buf = buf.partition(b"\r\n")
+                self.assertEqual(sep, b"\r\n")
+                size = int(line.split(b";", 1)[0].strip(), 16)
+                if size == 0:
+                    self.assertEqual(buf, b"\r\n")
+                    return out.decode("utf-8")
+                self.assertGreaterEqual(len(buf), size + 2)
+                out.extend(buf[:size])
+                self.assertEqual(buf[size:size + 2], b"\r\n")
+                buf = buf[size + 2:]
+
+        for ctype in ("application/json; charset=utf-8", "application/problem+json", "text/plain", "application/xml"):
+            raw = f'{{"error":"invalid_api_key: {KEY}"}}'.encode()
+            self.site.reply = (f"HTTP/1.1 401 Unauthorized\r\nContent-Type: {ctype}\r\n"
+                               f"Content-Length: {len(raw)}\r\nConnection: close\r\n\r\n").encode() + raw
+            status, headers, body = self.get("Authorization: Bearer " + PLACE, "Accept-Encoding: br, zstd, gzip, deflate")
+            want = f'{{"error":"invalid_api_key: {PLACE}"}}'
+            self.assertEqual((status, body, int(headers["Content-Length"])),
+                             ("HTTP/1.1 401 Unauthorized", want, len(want)), ctype)
+            self.assertEqual(self.site.got[-1]["headers"].get("Accept-Encoding"), "identity")
+            self.assertNotIn(KEY, body)
+        # Chunked response splitting the secret right across two HTTP chunks (+ 103 Early Hints before 400)
+        mid = len(KEY) // 2
+        c1, c2 = (f'{{"detail":"bad {KEY[:mid]}').encode(), (f'{KEY[mid:]}"}}').encode()
+
+        def send_split_chunks(tls, _got):
+            tls.sendall(b"HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n")
+            tls.sendall(b"HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n"
+                        b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+            tls.sendall(f"{len(c1):x}\r\n".encode() + c1 + b"\r\n")
+            tls.sendall(f"{len(c2):x}\r\n".encode() + c2 + b"\r\n0\r\n\r\n")
+        self.site.reply = send_split_chunks
+        s, first = self.connect(HOST)
+        self.assertTrue(first.startswith(b"HTTP/1.1 200"))
+        ctx = ssl.create_default_context(cafile=str(self.dir / "public" / (HOST + ".pem")))
+        ctx.verify_flags |= ssl.VERIFY_X509_STRICT
+        with ctx.wrap_socket(s, server_hostname=HOST) as tls:
+            tls.sendall(f"GET /v1/charges HTTP/1.1\r\nHost: {HOST}\r\nAuthorization: Bearer {PLACE}\r\n\r\n".encode())
+            full_wire = b""
+            while True:
+                try:
+                    part = tls.recv(65536)
+                except (ssl.SSLError, OSError):
+                    break
+                if not part:
+                    break
+                full_wire += part
+        self.assertNotIn(KEY.encode(), full_wire)
+        self.assertTrue(full_wire.startswith(b"HTTP/1.1 103 Early Hints\r\n"))
+        _, _, after_103 = full_wire.partition(b"\r\n\r\n")
+        head_400, _, raw_chunked_b = after_103.partition(b"\r\n\r\n")
+        self.assertTrue(head_400.startswith(b"HTTP/1.1 400 Bad Request\r\n"))
+        self.assertEqual(decode_chunked(raw_chunked_b.decode("latin-1")), f'{{"detail":"bad {PLACE}"}}')
+        # JSON \/-escaped secret variant & premature EOF Content-Length truncation preservation
+        slash_key = "sk-live-slash/part/0123456789"
+        self.answer = {"ok": True, "value": slash_key}
+        slash_raw = b'{"echo":"sk-live-slash\\/part\\/0123456789"}'
+        self.site.reply = (b"HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n"
+                           + f"Content-Length: {len(slash_raw)}\r\nConnection: close\r\n\r\n".encode() + slash_raw)
+        status, _hdrs, slash_body = self.get("Authorization: Bearer " + PLACE)
+        self.assertEqual(slash_body, f'{{"echo":"{PLACE}"}}')
+        trunc_raw = f'{{"echo":"{KEY}'.encode()
+        self.answer = {"ok": True, "value": KEY}
+        self.site.reply = (b"HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\n"
+                           b"Content-Length: 200\r\nConnection: close\r\n\r\n" + trunc_raw)
+        status, trunc_hdrs, trunc_body = self.get("Authorization: Bearer " + PLACE)
+        self.assertEqual(int(trunc_hdrs["Content-Length"]), 200)
+        self.assertLess(len(trunc_body), 200)
+        self.assertNotIn(KEY, trunc_body)
+        # A coding that the proxy cannot read (br): none of the answer goes on, only the proxy's own 502
+        br_blob = b"\x8b\x0f\x80" + KEY.encode() + b"\x03"
+        self.site.reply = (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: br\r\n"
+                           + f"Content-Length: {len(br_blob)}\r\nConnection: close\r\n\r\n".encode() + br_blob)
+        status, br_headers, br_body = self.get("Authorization: Bearer " + PLACE)
+        self.assertEqual((status, json.loads(br_body)), ("HTTP/1.1 502 Bad Gateway", {"error": vault.SWAP_UNSCRUBBED}))
+        self.assertIn("X-Founderizer-Vault", br_headers)
+        # Gzip-compressed JSON error body
+        gz = gzip.compress(f'{{"echo":"{KEY}"}}'.encode())
+        self.site.reply = (b"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\n"
+                           + f"Content-Length: {len(gz)}\r\nConnection: close\r\n\r\n".encode() + gz)
+        status, headers, gz_body = self.get("Authorization: Bearer " + PLACE)
+        unpacked = gzip.decompress(gz_body.encode("latin-1")).decode("utf-8")
+        self.assertEqual(unpacked, f'{{"echo":"{PLACE}"}}')
+        # A gzip body that ends before its length cannot be scrubbed: none of its bytes go on
+        self.site.reply = (b"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\n"
+                           + f"Content-Length: {len(gz) + 50}\r\nConnection: close\r\n\r\n".encode() + gz)
+        self.assertEqual(self.get("Authorization: Bearer " + PLACE)[2], "")
+        # ... nor one that does not decode whole, nor a second member that a reader of the first one alone would miss,
+        # nor one that is larger than the proxy reads (its length, or its decoded bytes)
+        second = gzip.compress(b'{"ok":true}') + gzip.compress(f'{{"echo":"{KEY}"}}'.encode())
+        for blob, length in ((gz[:-9] + b"\x00" * 9, None), (second, None), (gz, vault.SWAP_SCRUB_MAX + 1),
+                             (gzip.compress(b" " * (vault.SWAP_SCRUB_MAX + 1) + KEY.encode()), None)):
+            self.site.reply = (b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: gzip\r\n"
+                               + f"Content-Length: {length or len(blob)}\r\nConnection: close\r\n\r\n".encode() + blob)
+            status, _hdrs, got = self.get("Authorization: Bearer " + PLACE)
+            if blob is second:
+                self.assertEqual(gzip.decompress(got.encode("latin-1")), f'{{"ok":true}}{{"echo":"{PLACE}"}}'.encode())
+            else:
+                self.assertEqual((status, json.loads(got)),
+                                 ("HTTP/1.1 502 Bad Gateway", {"error": vault.SWAP_UNSCRUBBED}))
+        # The proxy asks for no coding unless the client refuses that (RFC 9110 12.5.3), and then only for the codings
+        # that it reads and the client takes; a client that takes none of those gets no request sent
+        for given, asked in ((None, "identity"), ("br, zstd, gzip, deflate", "identity"),
+                             ("gzip;q=0, deflate, br", "identity"), ("identity;q=0, gzip;q=0.5, br", "gzip"),
+                             ("*;q=0, deflate", "deflate"), ("identity; Q=0.000, gzip;q=0, deflate", "deflate")):
+            self.get("Authorization: Bearer " + PLACE, *([f"Accept-Encoding: {given}"] if given else []))
+            self.assertEqual(self.site.got[-1]["headers"].get("Accept-Encoding"), asked, given)
+        sent = len(self.site.got)
+        status, _hdrs, refused = self.get("Authorization: Bearer " + PLACE, "Accept-Encoding: identity;q=0, br")
+        self.assertEqual((status, len(self.site.got)), ("HTTP/1.1 406 Not Acceptable", sent))
+        # The client's TE does not reach the site (a field of one hop), and an answer in a transfer coding other than
+        # chunked alone gets the proxy's own 502, none of its bytes: unchunked and passed as it is, a gzip transfer
+        # coding would carry the key past the scrub
+        self.site.reply = None
+        self.get("Authorization: Bearer " + PLACE, "TE: gzip, trailers")
+        self.assertNotIn("TE", self.site.got[-1]["headers"])
+        packed = gzip.compress(f'{{"echo":"{KEY}"}}'.encode())
+        for coding, sent_body in (("gzip, chunked", f"{len(packed):x}\r\n".encode() + packed + b"\r\n0\r\n\r\n"),
+                                  ("gzip", packed)):
+            self.site.reply = (f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: {coding}\r\n"
+                               f"Connection: close\r\n\r\n").encode() + sent_body
+            status, _hdrs, got = self.get("Authorization: Bearer " + PLACE)
+            self.assertEqual((status, json.loads(got)), ("HTTP/1.1 502 Bad Gateway", {"error": vault.SWAP_UNSCRUBBED}),
+                             coding)
+        # A head with a bare LF or CR, or a folded line, gets the proxy's own 502 too: a lenient client reads the
+        # Content-Encoding there that the proxy's split does not, and would get a gzip body that was never scrubbed
+        for hidden in (b"X-Note: a\nContent-Encoding: gzip", b"X-Note: a\rContent-Encoding: gzip",
+                       b"X-Note: a\r\n Content-Encoding: gzip", b"X-Note: a\r\n\tContent-Encoding: gzip"):
+            self.site.reply = (b"HTTP/1.1 200 OK\r\n" + hidden + b"\r\nContent-Type: application/json\r\n"
+                               + f"Content-Length: {len(packed)}\r\nConnection: close\r\n\r\n".encode() + packed)
+            status, _hdrs, got = self.get("Authorization: Bearer " + PLACE)
+            self.assertEqual((status, json.loads(got)), ("HTTP/1.1 502 Bad Gateway", {"error": vault.SWAP_UNSCRUBBED}),
+                             hidden)
+        # the values of Transfer-Encoding, Content-Length and Content-Encoding are scrubbed too (a HEAD answer's
+        # head passes whole)
+        self.site.reply = (f"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, {KEY}\r\nContent-Length: {KEY}\r\n"
+                           f"Content-Encoding: {KEY}\r\nConnection: close\r\n\r\n").encode()
+        wire = self.wire(head("HEAD /v1/charges HTTP/1.1", "Host: " + HOST, "Authorization: Bearer " + PLACE)
+                         + b"\r\n\r\n")
+        self.assertIn(f"\r\nTransfer-Encoding: chunked, {PLACE}\r\nContent-Length: {PLACE}\r\n"
+                      f"Content-Encoding: {PLACE}\r\n".encode(), wire)
+        self.assertNotIn(KEY.encode(), wire)
+        # the status line, a header's name and a header line with no colon are scrubbed too
+        self.site.reply = (f"HTTP/1.1 401 bad key {KEY}\r\nContent-Type: text/plain\r\nX-Echo {KEY}\r\n"
+                           f"X-{KEY}: 1\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno").encode()
+        wire = self.wire(head("GET /v1/charges HTTP/1.1", "Host: " + HOST, "Authorization: Bearer " + PLACE)
+                         + b"\r\n\r\n")
+        self.assertTrue(wire.startswith(f"HTTP/1.1 401 bad key {PLACE}\r\n".encode()), wire)
+        self.assertIn(f"\r\nX-Echo {PLACE}\r\nX-{PLACE}: 1\r\n".encode(), wire)
+        self.assertNotIn(KEY.encode(), wire)
+        # A Basic credential whose base64 has "/", echoed with JSON's "\/", comes back as the client's own
+        self.answer = {"ok": True, "value": "sk-example-basic-key-???"}
+        self.site.reply = lambda tls, got: tls.sendall(
+            b"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n"
+            + json.dumps({"auth": got["headers"]["Authorization"]}).replace("/", "\\/").encode())
+        status, _hdrs, basic_body = self.get("Authorization: " + basic("AC123:" + PLACE))
+        self.assertIn("/", basic("AC123:sk-example-basic-key-???"))
+        self.assertEqual(json.loads(basic_body), {"auth": basic("AC123:" + PLACE)})
+        self.answer = {"ok": True, "value": KEY}
+        # A body of any type holds no echoed key, also a binary one or one with no type; <8-byte values are not
+        # scrubbed
+        blob = b"\x89PNG\r\n\x1a\n" + KEY.encode() + b"\x00\xff"
+        for ctype in ("Content-Type: application/octet-stream\r\n", ""):
+            self.site.reply = (f"HTTP/1.1 200 OK\r\n{ctype}".encode()
+                               + f"Content-Length: {len(blob)}\r\nConnection: close\r\n\r\n".encode() + blob)
+            status, _headers, got_blob = self.get("Authorization: Bearer " + PLACE)
+            self.assertEqual(got_blob.encode("latin-1"), blob.replace(KEY.encode(), PLACE.encode()), ctype)
+        self.answer = {"ok": True, "value": "short77"}
+        short_raw = b'{"echo":"short77"}'
+        self.site.reply = (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                           + f"Content-Length: {len(short_raw)}\r\nConnection: close\r\n\r\n".encode() + short_raw)
+        self.assertEqual(self.get("Authorization: Bearer " + PLACE)[2], '{"echo":"short77"}')
+
+    def test_a_scrubbed_request_whose_site_never_answers_ends_after_its_idle_time(self):
+        """A key's site that takes a request with the key, body and all, and then sends nothing holds no connection of
+        the agent for ever: after SWAP_SCRUB_IDLE seconds in which no byte moved, the proxy ends it. The site holds
+        its answer for 20 seconds here and then sends it, so a proxy with no such limit passes that answer."""
+        hold = self.site.hold = threading.Event()
+        self.addCleanup(setattr, self.site, "hold", None)
+        self.addCleanup(hold.set)
+        with patch.object(vault, "SWAP_SCRUB_IDLE", 1):
+            s, first = self.connect(HOST)
+            self.assertTrue(first.startswith(b"HTTP/1.1 200"), first)
+            s.settimeout(60)
+            context = ssl.create_default_context(cafile=str(self.dir / "public" / (HOST + ".pem")))
+            with context.wrap_socket(s, server_hostname=HOST) as tls:
+                tls.sendall(head("POST /v1/charges HTTP/1.1", "Host: " + HOST, "Authorization: Bearer " + PLACE,
+                                 "Content-Length: 13") + b"\r\n\r\n" + b'{"amount": 5}')
+                try:
+                    data = tls.recv(65536)
+                except (ssl.SSLError, OSError):
+                    data = b""
+        self.assertEqual(data, b"")
+        self.assertEqual((self.site.got[-1]["headers"]["Authorization"], self.site.got[-1]["body"]),
+                         ("Bearer " + KEY, '{"amount": 5}'))
+        # and the reader of the answer ends with it: no thread of the request stays
+        deadline = time.monotonic() + 10
+        while any(t.name == "swap-scrub" for t in threading.enumerate()) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual([t for t in threading.enumerate() if t.name == "swap-scrub"], [])
+
+    def test_a_fault_in_the_answers_reader_ends_both_connections_and_its_thread(self):
+        """R06: whatever ends a scrubbed request, a fault of the answer's reader too, both connections are shut down
+        and the reader's thread is joined before swap_scrub_both returns (a believable bug: a fault skipped the
+        shutdown and the join of a thread, and left a thread and two connections open). The reader reads and writes
+        no socket itself: the one thread that owns both connections' I/O does, so no TLS state has two threads."""
+        client, client_peer = socket.socketpair()
+        site, site_peer = socket.socketpair()
+        for sock in (client, client_peer, site, site_peer):
+            self.addCleanup(sock.close)
+        seen = []
+
+        def broken(site_side, client_side, method, pairs):
+            seen.append((type(site_side), type(client_side)))
+            raise RuntimeError("a fault of the reader")
+        with patch.object(vault, "swap_relay_down", broken), patch.object(vault, "log", lambda text: None):
+            done = threading.Thread(target=vault.swap_scrub_both,
+                                    args=(client, site, b"POST", [(KEY.encode(), PLACE.encode())], b"body"))
+            done.start()
+            done.join(10)
+        self.assertFalse(done.is_alive())
+        self.assertEqual(seen, [(vault.SwapPipe, vault.SwapPipe)])
+        self.assertEqual([t for t in threading.enumerate() if t.name == "swap-scrub"], [])
+        got = b""
+        for peer in (client_peer, site_peer):
+            peer.settimeout(5)
+            while True:
+                part = peer.recv(65536)
+                if not part:
+                    break
+                got += part
+        self.assertEqual(got, b"body")          # the body that came with the head went up, and both ends were shut
+
+    def test_a_scrubbed_answer_reaches_its_client_on_descriptors_from_1024_on(self):
+        """R06: the proxy is every agent's HTTPS_PROXY and can hold more than 1024 open files (LimitNOFILE=65536), so
+        the one thread of a scrubbed request waits on connections whose descriptors are 1024 or more, and the answer
+        reaches the client, scrubbed. Believable bug: select.select, which raises for such a descriptor after the
+        request with the key went to the site, so the client gets no answer and sends the request again."""
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if hard != resource.RLIM_INFINITY and hard < 1600:
+            self.skipTest(f"this process can open no descriptor from 1024 to 1600 (its limit is {hard})")
+        if soft != resource.RLIM_INFINITY and soft < 1600:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (1600, hard))
+            self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, (soft, hard))
+        free = []
+        for number in range(1100, 1600):            # descriptors that this process does not use
+            try:
+                os.fstat(number)
+            except OSError:
+                free.append(number)
+                if len(free) == 2:
+                    break
+        ends = []
+        for number in free:
+            low, peer = socket.socketpair()
+            high = socket.socket(fileno=os.dup2(low.fileno(), number))
+            low.close()
+            ends.append((high, peer))
+            self.addCleanup(peer.close)
+            self.addCleanup(high.close)
+        (client, client_peer), (site, site_peer) = ends
+        self.assertGreaterEqual(min(client.fileno(), site.fileno()), 1024)
+        echoed = f'{{"echo":"{KEY}"}}'.encode()
+        site_peer.sendall(b"HTTP/1.1 400 Bad Request\r\nContent-Length: %d\r\n\r\n" % len(echoed) + echoed)
+        site_peer.shutdown(socket.SHUT_WR)
+        done = threading.Thread(target=vault.swap_scrub_both,
+                                args=(client, site, b"GET", [(KEY.encode(), PLACE.encode())], b""))
+        done.start()
+        done.join(10)
+        self.assertFalse(done.is_alive())
+        client_peer.settimeout(5)
+        got = b""
+        while True:
+            part = client_peer.recv(65536)
+            if not part:
+                break
+            got += part
+        want = f'{{"echo":"{PLACE}"}}'.encode()
+        self.assertEqual(got, b"HTTP/1.1 400 Bad Request\r\nContent-Length: %d\r\n\r\n" % len(want) + want)
 
     def test_each_form_of_a_key_is_named_to_the_broker_and_put_back_in_that_form(self):
         for value, form, wanted in (("token " + PLACE, "token", "token " + KEY), ("Key " + PLACE, "key", "Key " + KEY),
@@ -682,7 +1011,9 @@ class Proxy(unittest.TestCase):
                                 "Keep-Alive: timeout=5", "Proxy-Authorization: Basic eDp5", "Proxy-Connection: keep-alive")
         self.assertEqual(status, "HTTP/1.1 200 OK")
         got = self.site.got[-1]
-        self.assertEqual(sorted(got["lines"]), ["Authorization: Bearer " + KEY, "Connection: close", "Host: " + HOST])
+        # and the one header of the proxy's own: no coding of the answer, which it scrubs as it streams
+        self.assertEqual(sorted(got["lines"]), ["Accept-Encoding: identity", "Authorization: Bearer " + KEY,
+                                                "Connection: close", "Host: " + HOST])
 
     def test_the_proxy_reads_its_own_user_from_a_connection_on_this_machine(self):
         for peer, good in ((lambda conn: os.getuid(), True), (lambda conn: os.getuid() + 1, False), (lambda conn: None, False)):
@@ -1861,7 +2192,8 @@ class BrokerPart(test_vault.VaultBroker):
         """The hub does not answer: what hub() raises for a refused connection, a reset or a timeout."""
         return patch.object(vault, "hub", side_effect=vault.HubSilent("the vault broker could not reach the hub"))
 
-    def test_a_yes_of_the_hub_counts_for_sixty_seconds_while_the_hub_is_silent_and_a_use_does_not_renew_it(self):
+    def test_a_yes_of_the_hub_counts_for_five_seconds_while_the_hub_is_silent_and_a_use_does_not_renew_it(self):
+        self.assertEqual(vault.SWAP_KEPT, 5)
         clock, said = self.clock(), []
         self.started()
         name = fleet.vault_call({"op": "read"})["env"]["SHOP_API_KEY"]
@@ -1869,16 +2201,16 @@ class BrokerPart(test_vault.VaultBroker):
             self.assertEqual(self.swap(name), {"ok": False, "code": "hub"})     # no yes before it: a refusal
         self.assertEqual(self.swap(name), {"ok": True, "value": self.VALUE})    # the hub's yes, asked at 1000
         with self.silent(), patch.object(vault, "log", said.append):
-            for at in (1000, 1001.5, 1030, 1059.9):             # each use counts from that yes: none renews it
+            for at in (1000, 1001.5, 1003, 1004.9):             # each use counts from that yes: none renews it
                 clock.now = at
                 self.assertEqual(self.swap(name), {"ok": True, "value": self.VALUE})
-            for at in (1060, 1061, 5000):
+            for at in (1005, 1006, 5000):
                 clock.now = at
                 self.assertEqual(self.swap(name), {"ok": False, "code": "hub"})
         self.assertEqual(self.off(), set())                                     # silence switches nothing off
         lines = [line for line in said if line.startswith("swap: the hub did not answer")]
         self.assertEqual(lines, [f"swap: the hub did not answer, so its yes of {age} seconds ago counts for the agent "
-                                 f"vps and the key {test_vault.REF}" for age in ("0.0", "1.5", "30.0", "59.9")])
+                                 f"vps and the key {test_vault.REF}" for age in ("0.0", "1.5", "3.0", "4.9")])
         entry = self.broker.conf["_swaps"].get(name)
         for line in said:                                                       # no value, no token, no placeholder
             for hidden in (self.VALUE, entry["token"], name[10:], "vaultswap_"):
@@ -1886,28 +2218,109 @@ class BrokerPart(test_vault.VaultBroker):
         clock.now = 6000                                                        # the hub answers again: a new yes,
         self.assertEqual(self.swap(name)["value"], self.VALUE)                  # which counts from its own question
         with self.silent():
-            clock.now = 6059
+            clock.now = 6004
             self.assertEqual(self.swap(name)["value"], self.VALUE)
-            clock.now = 6060
+            clock.now = 6005
             self.assertEqual(self.swap(name), {"ok": False, "code": "hub"})
 
     def test_the_age_of_a_yes_counts_from_the_moment_that_its_question_left(self):
-        """A slow answer makes no yes last longer than 60 seconds after the hub decided."""
+        """A slow answer makes no yes last longer than SWAP_KEPT (5) seconds after the hub decided."""
         clock = self.clock()
         self.started()
         name = fleet.vault_call({"op": "read"})["env"]["SHOP_API_KEY"]
         real = vault.hub
 
         def slow(conf, method, path, body=None):
-            clock.now += 8                                                      # the answer comes 8 seconds later
+            clock.now += 2                                                      # the answer comes 2 seconds later
             return real(conf, method, path, body)
         with patch.object(vault, "hub", slow):
-            self.assertEqual(self.swap(name)["value"], self.VALUE)              # asked at 1000, answered at 1008
+            self.assertEqual(self.swap(name)["value"], self.VALUE)              # asked at 1000, answered at 1002
         with self.silent():
-            clock.now = 1059.5
+            clock.now = 1004.5
             self.assertEqual(self.swap(name)["value"], self.VALUE)
-            clock.now = 1060                                                    # 52 seconds after the answer came
+            clock.now = 1005                                                    # 3 seconds after the answer came
             self.assertEqual(self.swap(name), {"ok": False, "code": "hub"})
+
+    def test_multi_host_swap_sites_allow_each_bound_host_and_refuse_others(self):
+        """R06: broker swap entries accept comma-separated `site` or a list `sites` so multi-host APIs swap cleanly
+        without falling back to plaintext env vars."""
+        self.started()
+        real_hub = vault.hub
+        for raw_field in ({"site": f"https://{HOST}, https://{OTHER_HOST}:8443"},
+                          {"sites": [f"https://{HOST}", f"https://{OTHER_HOST}:8443"]}):
+            def read_hub(conf, method, path, body=None, _raw=raw_field, **more):
+                code, data = real_hub(conf, method, path, body, **more)
+                if path.endswith("/read") and isinstance(data, dict) and data.get("secrets"):
+                    sec = dict(data["secrets"][0])
+                    sec.pop("site", None)
+                    sec.update(_raw)
+                    data = dict(data, secrets=[sec])
+                return code, data
+            with patch.object(vault, "hub", read_hub):
+                read_ans = fleet.vault_call({"op": "read"})
+            name = read_ans["env"]["SHOP_API_KEY"]
+            self.assertTrue(name.startswith("vaultswap_"))
+            self.assertEqual(read_ans["swap"]["names"]["SHOP_API_KEY"], HOST)
+            self.assertEqual(read_ans["swap"]["sites"]["SHOP_API_KEY"], [HOST, f"{OTHER_HOST}:8443"])
+            swaps = self.broker.conf["_swaps"]
+            self.assertTrue(swaps.site(os.getuid(), HOST, 443))
+            self.assertTrue(swaps.site(os.getuid(), OTHER_HOST, 8443))
+            self.assertFalse(swaps.site(os.getuid(), "third.example.org", 443))
+            asked_sites = []
+
+            def hub_yes(conf, method, path, body=None, **more):
+                asked_sites.append(body["site"])
+                return 200, {"ok": True, "login": test_vault.REF, "user": "fleet-vps"}
+            with patch.object(vault, "hub", hub_yes):
+                self.assertEqual(self.swap(name, host=HOST, port=443), {"ok": True, "value": self.VALUE})
+                self.assertEqual(self.swap(name, host=OTHER_HOST, port=8443), {"ok": True, "value": self.VALUE})
+                self.assertEqual(self.swap(name, host="third.example.org", port=443), {"ok": False, "code": "refused"})
+            self.assertEqual(asked_sites, [f"https://{HOST}", f"https://{OTHER_HOST}:8443"])
+        for kept in json.loads((self.dir / "state" / vault.SWAPS).read_text()).values():
+            self.assertLessEqual(set(kept), vault.Swaps.FIELDS | {"off"})       # rollback-safe primary swaps.json
+        self.assertTrue((self.dir / "state" / (vault.SWAPS + ".sites")).is_file())
+        self.started()                                                          # survives reload from swaps.json.sites
+        self.assertTrue(self.broker.conf["_swaps"].site(os.getuid(), OTHER_HOST, 8443))
+        # A yes of the hub for one origin counts while the hub is silent for that origin only: the hub checks each site
+        # of the key, so one site's yes is no yes for another
+        clock = self.clock()
+        with patch.object(vault, "hub", hub_yes):
+            self.assertEqual(self.swap(name, host=HOST, port=443), {"ok": True, "value": self.VALUE})
+        with self.silent():
+            clock.now += 1
+            self.assertEqual(self.swap(name, host=OTHER_HOST, port=8443), {"ok": False, "code": "hub"})
+            self.assertEqual(self.swap(name, host=HOST, port=443), {"ok": True, "value": self.VALUE})
+        # A delivery switches an entry that is off on again only with the hub's yes for each site that it binds
+        swaps = self.broker.conf["_swaps"]
+        swaps.taken(test_vault.REF)
+        for answers, on in (({HOST: 200, OTHER_HOST: 409}, False), ({HOST: 200, OTHER_HOST: 200}, True)):
+            asked_sites.clear()
+
+            def hub_per_site(conf, method, path, body=None, _answers=answers, **more):
+                asked_sites.append(body["site"])
+                code = _answers[vault.origin(body["site"])[1]]
+                return code, {"ok": True, "login": test_vault.REF, "user": "fleet-vps"} if code == 200 else {}
+            with patch.object(vault, "hub", hub_per_site):
+                vault.swap_given(self.broker.conf, test_vault.REF)
+            self.assertEqual(asked_sites, [f"https://{HOST}", f"https://{OTHER_HOST}:8443"])
+            self.assertEqual(swaps.site(os.getuid(), OTHER_HOST, 8443), on)
+        # A sites file whose list names another first site than its entry (a stop between the two writes, a release
+        # back and forth): that list binds nothing, and the broker still starts with each placeholder
+        sites_file = self.dir / "state" / (vault.SWAPS + ".sites")
+        sites_file.write_text(json.dumps({name: [[OTHER_HOST, 8443], [HOST, 443]]}))
+        self.started()
+        self.assertTrue(self.broker.conf["_swaps"].site(os.getuid(), HOST, 443))
+        self.assertFalse(self.broker.conf["_swaps"].site(os.getuid(), OTHER_HOST, 8443))
+        # Local Unix-socket op="ungrant" immediately clears cached SWAP_KEPT yes even during HubSilent (<5s)
+        clock = self.clock()
+        self.assertEqual(self.swap(name, host=HOST, port=443), {"ok": True, "value": self.VALUE})
+        with self.silent():
+            clock.now += 1
+            self.assertEqual(self.swap(name, host=HOST, port=443), {"ok": True, "value": self.VALUE})
+            cleared = fleet.vault_call({"op": "ungrant", "login": test_vault.REF})
+            self.assertEqual((cleared["ok"], cleared["cleared"]), (True, 1))
+            self.assertEqual(self.swap(name, host=HOST, port=443), {"ok": False, "code": "refused"})
+            self.assertFalse(self.broker.conf["_swaps"].site(os.getuid(), HOST, 443))
 
     def test_each_answer_of_the_hub_that_is_not_a_yes_ends_the_kept_yes(self):
         clock = self.clock()
@@ -3163,14 +3576,15 @@ class Delivery(test_central_e2e.EndToEnd):
         for said in ((409, False), (409, True), (404, False), (403, False), (500, False), (0, False), (None, False),
                      (200, False)):                     # the last one: a hub from before it named the agent's OS user
             with self.subTest(said=said):
-                with patch.object(vault, "swap_asks", lambda conf, entry, use=True: said):
+                with patch.object(vault, "swap_asks", lambda conf, entry, use=True, **site: said):
                     vault.swap_given(self.brokers["vps"].conf, test_central_e2e.KEY_REF)
                 self.assertEqual(self.off(), {self.name})
         # a hub that does not answer is asked one time, whatever the number of entries: the broker holds its lock
         more = self.swaps.place(0, "studio", test_central_e2e.KEY_REF, HOST, 443, "bearer", "2" * 64)
         self.swaps.taken(test_central_e2e.KEY_REF)
         silent = []
-        with patch.object(vault, "swap_asks", lambda conf, entry, use=True: silent.append(entry["agent"]) or (None, False)):
+        with patch.object(vault, "swap_asks",
+                          lambda conf, entry, use=True, **site: silent.append(entry["agent"]) or (None, False)):
             vault.swap_given(self.brokers["vps"].conf, test_central_e2e.KEY_REF)
         self.assertEqual((len(silent), self.off()), (1, {self.name, more}))
         # a fault of this part is no fault of the delivery
@@ -3180,11 +3594,11 @@ class Delivery(test_central_e2e.EndToEnd):
         self.swaps.keep({name: e for name, e in self.swaps.entries.items() if name != more})
         asked = []
 
-        def asks(conf, entry, use=True):
+        def asks(conf, entry, use=True, **site):
             asked.append((entry["agent"], use))
-            return real(conf, entry, use)
+            return real(conf, entry, use, **site)
         # the entry changed while the hub was asked (the agent's read gave it another token): not switched on here
-        def changed(conf, entry, use=True):
+        def changed(conf, entry, use=True, **site):
             self.token("1" * 64)
             return 200, True
         with patch.object(vault, "swap_asks", changed):
@@ -3250,6 +3664,87 @@ class Delivery(test_central_e2e.EndToEnd):
         self.assertEqual(self.off(), {self.name})                           # still off: the agent's next read
         self.assertEqual(self.read()["env"]["SHOP_API_KEY"], self.name)
         self.assertEqual((self.off(), self.use().get("value")), (set(), test_central_e2e.VALUE["password"]))
+
+    def test_end_to_end_multi_host_swap_switch_block_and_ungrant_push(self):
+        """R06: real end-to-end multi-host HTTPS swap (`sites: list[str]`, without mocking `vault.hub`), `switch_key_site`
+        refusal while an agent holds `read`, and `save_grant` -> `swap_ungrant` push invalidation during `HubSilent`."""
+        tmp = Path(tempfile.mkdtemp(prefix="fleet-e2e-multihost-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        for sub in ("state", "public", "world", "world-public", "home"):
+            (tmp / sub).mkdir(mode=0o700)
+        world = vault.SwapAuthority(str(tmp / "world"), str(tmp / "world-public"), OPENSSL)
+        site_srv = Site({h: world.context(h) for h in (HOST, OTHER_HOST)})
+        site_srv.start()
+        self.addCleanup(site_srv.close)
+        (tmp / "system.pem").write_text((tmp / "world-public" / (HOST + ".pem")).read_text())
+        authority = vault.SwapAuthority(str(tmp / "state"), str(tmp / "public"), OPENSSL)
+        self.addCleanup(lambda: [made.held.close() for made in (world, authority) if made.held is not None])
+        upstream = ssl.create_default_context(cafile=str(tmp / "world-public" / (HOST + ".pem")))
+        upstream.load_verify_locations(str(tmp / "world-public" / (OTHER_HOST + ".pem")))
+        upstream.verify_flags |= ssl.VERIFY_X509_STRICT
+        swap_part = self.brokers["vps"].conf["_swap"]
+        with patch.object(vault.SwapProxy, "agent_user", lambda _p, uid: uid == os.getuid()):
+            proxy = vault.SwapProxy(
+                {"port": 0, "group": "fleet-agents"}, authority,
+                ask=lambda req: {k: v for k, v in (vault.swap_ask(swap_part, req) or {}).items() if k != "program"} or None,
+                site=upstream, peer=lambda _c: os.getuid(),
+                reach=lambda h, _p, uid=None: socket.create_connection(("127.0.0.1", site_srv.port), timeout=10)
+                if h in (HOST, OTHER_HOST) else None,
+                port=0)
+            threading.Thread(target=proxy.serve, daemon=True).start()
+            self.addCleanup(proxy.close)
+            # Configure multi-host sites + table mark on the real hub catalog
+            rev = hub.kit_revision(fresh=True)
+            team, _sha, _ = hub.team_view(rev)
+            team["logins"][test_central_e2e.KEY_REF].update(
+                site="https://" + HOST, sites=["https://" + HOST, "https://" + OTHER_HOST],
+                form="key", table={"row": "fal", "on": True})
+            hub.validate_team(team)
+            hub.commit_kit_file("team.json", (json.dumps(team, indent=2) + "\n").encode(), "Set multi-host swap sites")
+            hub.apply_team(team)
+            # Manager cannot switch_key_site("off") while vps holds a read grant
+            with self.assertRaisesRegex(hub.Refusal, "holds it"):
+                hub.switch_key_site("manager", "SHOP_API_KEY", "off", "attempt silent plaintext downgrade")
+            # Real broker read against real hub (vault.hub unmocked!) returns both sites
+            read_ans = self.read()
+            place = read_ans["env"]["SHOP_API_KEY"]
+            self.assertEqual(read_ans["swap"]["sites"]["SHOP_API_KEY"], [HOST, OTHER_HOST])
+            swap_info = dict(read_ans["swap"], proxy=f"http://127.0.0.1:{proxy.port}", ca=str(tmp / "public"))
+            with patch.object(fleet, "HOME", str(tmp / "home")), \
+                    patch.object(fleet, "SWAP_CA_LIST", str(tmp / "system.pem")), \
+                    patch.object(fleet, "HUB", self.brokers["vps"].conf["hub"]):
+                env = fleet.swap_variables({"runtime": "claude"}, swap_info, ["SHOP_API_KEY"])
+            # Real HTTPS requests to BOTH primary and secondary hosts succeed using the bundled SSL_CERT_FILE
+            bundle_ctx = ssl.create_default_context(cafile=env["SSL_CERT_FILE"])
+            bundle_ctx.verify_flags |= ssl.VERIFY_X509_STRICT
+            for target_host in (HOST, OTHER_HOST):
+                with socket.create_connection(("127.0.0.1", proxy.port), timeout=10) as raw_sock:
+                    raw_sock.sendall(f"CONNECT {target_host}:443 HTTP/1.1\r\nHost: {target_host}:443\r\n\r\n".encode())
+                    est = b""
+                    while b"\r\n\r\n" not in est:
+                        est += raw_sock.recv(4096)
+                    self.assertTrue(est.startswith(b"HTTP/1.1 200"), est)
+                    with bundle_ctx.wrap_socket(raw_sock, server_hostname=target_host) as tls_sock:
+                        tls_sock.sendall(f"GET /run HTTP/1.1\r\nHost: {target_host}\r\n"
+                                         f"Authorization: Key {place}\r\n\r\n".encode())
+                        resp = tls_sock.recv(65536)
+                self.assertTrue(resp.startswith(b"HTTP/1.1 200 OK"), resp)
+                self.assertEqual(site_srv.got[-1]["headers"]["Authorization"],
+                                 "Key " + test_central_e2e.VALUE["password"])
+            # Revoking vps's read grant while studio on the same machine still reads keeps the value on disk (no withdraw),
+            # yet emits swap_ungrant which immediately invalidates vps's cached SWAP_KEPT window during HubSilent!
+            self.give("studio", "read")
+            self.give("vps", None)
+            ev = hub.q1("SELECT extra FROM events WHERE agent='vps' AND kind='swap_ungrant' ORDER BY id DESC LIMIT 1")
+            self.assertIsNotNone(ev)
+            import types
+            helper_obj = types.SimpleNamespace(agent="vps", say=lambda _m: None)
+            with patch.object(fleet, "vault_socket", lambda: self.brokers["vps"].conf["socket"]), \
+                    patch.object(fleet, "vault_mode", lambda _a: "broker"):
+                fleet.Helper.swap_ungrant(helper_obj, json.loads(ev["extra"]))
+            with patch.object(vault, "hub", side_effect=vault.HubSilent("hub silent")):
+                self.assertEqual(self.asks(op="swap", uid=os.getuid(), host=HOST, port=443, name=place, form="key"),
+                                 {"ok": False, "code": "refused"})
 
 
 class Machine:
@@ -4059,6 +4554,14 @@ class Helper(unittest.TestCase):
         self.assertNotIn("openai.com", env["NO_PROXY"])
         self.assertEqual(fleet.swap_variables(None, self.swap, ["SHOP_API_KEY"])["HTTPS_PROXY"], self.swap["proxy"])   # a check
         self.assertEqual(sorted(p.name for p in (self.dir / "home").iterdir()), sorted(fleet.SWAP_CA_FILES))     # no file left over
+        # Multi-host key (`sites`): warms and bundles CAs for every secondary host too
+        (self.dir / "ca" / (OTHER_HOST + ".pem")).write_text("-----BEGIN CERTIFICATE-----\nother\n-----END CERTIFICATE-----\n")
+        self.connects.clear()
+        multi_swap = dict(self.swap, sites={"SHOP_API_KEY": [HOST, OTHER_HOST]})
+        fleet.swap_variables({"runtime": "claude"}, multi_swap, ["SHOP_API_KEY"])
+        self.assertEqual(self.connects, sorted([f"CONNECT {HOST}:443 HTTP/1.1", f"CONNECT {OTHER_HOST}:443 HTTP/1.1"]))
+        self.assertIn("other", Path(sites).read_text())
+        self.assertIn("other", Path(bundle).read_text())
 
     def test_a_proxy_or_an_answer_that_is_not_ready_is_refused(self):
         held = ["SHOP_API_KEY"]

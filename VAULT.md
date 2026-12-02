@@ -348,8 +348,56 @@ The vault protects the value of each secret. The design gives these results:
   writes no value of it and confirms no such copy (`door.py` `item_secret`, since 26 November 2026). So three walls
   keep a made key from the door: the hub's two filters, the central vault, which seals no made key for the door, also
   with the word (`vault.py` `seal`; the hub's request for the door says no `made_keys`), and the door's own refusal.
-- The door opens the copy and keeps the value in a file of mode 600 of its own OS user, `door`. The hub keeps an
+- The door opens the copy and keeps the value in a file of mode 600 of its own OS user, `door`, sealed at rest
+  with ChaCha20-Poly1305 under a key of its own (`/etc/fleet-door/secrets.key`, mode 400), with the file's name in
+  the seal: a file that is moved to another name does not open (`door.py` `write_secret_file`). The hub keeps an
   SHA-256 of the value, with no salt (`door.py`, `hub.py`).
+- **Signed copies (R06).** The central vault signs each copy for the door with a P-256 key of its own
+  (`door_sign.key`): the statement names the fleet, the reference, the SHA-256 of the value, the target that the
+  hub bound it to (`db:<name>`, `<provider>:<account>`, `app:<app>:<NAME>`), the item's title and whether the item
+  is a login (`vault.py` `door_copy_text`). The door checks the signature and each of those words, and refuses a
+  copy whose words or target differ (`door.py` `open_door_copy`). The signed title and login shape give the key's
+  kind: a login, or a key whose title names a database's or a provider's key, goes into no app's setting, under any
+  name (`door.py` `app_kind`, `Door.setting`).
+- **The door's pin of that key.** The door trusts the first signing key that it meets, from its access file
+  (`central_sign_public`, which the owner's Mac writes from the hub's `GET /ui/door`) or from the first signed copy,
+  and pins it for good in `/var/lib/fleet-door/central-sign.json` under an HMAC of its secrets key. The pin is
+  written whole and synced before the key counts, and it is never written over: a pin that cannot be written
+  trusts nothing (`door.py` `pin_central_sign_key`). Once a key is pinned, the door refuses every copy with no
+  signature or another key's, and an access file that names another key (a hub that someone broke into) opens no
+  copy. The owner's Mac keeps the pinned key in the door's file, and gives the hub no word that the file holds its
+  view while the hub names another key (`DoorAccess.swift`). Limit: the door and the Mac learn the first key from
+  the hub, so a hub that someone broke into before that first contact pins its own key (trust on first use).
+- **A new central vault after the pin.** A central vault that is made again (a lost hub server, a new hub) makes
+  a new signing key, and the door then opens no new copy: the hub seals each copy again every few minutes, and the
+  door's journal says why. The owner replaces the pin at the door server's console, as root, in this order (the
+  access file first, or the door pins the old key from it again):
+
+  ```
+  python3 -c 'import json; d = json.load(open("/etc/fleet-door/access.json")); d.pop("central_sign_public", None); print(json.dumps(d))' | door-access
+  rm /var/lib/fleet-door/central-sign.json
+  ```
+
+  On a door that two or more of the owner's Macs write (the access file names two or more owner keys), `door-access`
+  refuses a write with no compare. The first line is then this one, with the SHA-256 of the file as it is now
+  (`door.py access --was`):
+
+  ```
+  was=$(python3 -c 'import hashlib; print(hashlib.sha256(open("/etc/fleet-door/access.json", "rb").read().strip(b" \t\r\n")).hexdigest())')
+  python3 -c 'import json; d = json.load(open("/etc/fleet-door/access.json")); d.pop("central_sign_public", None); print(json.dumps(d))' | python3 -I /opt/fleet-door/current/door.py access --was "$was"
+  ```
+
+  The door then pins the key of the next signed copy, and the owner's Mac writes the same key into the access file
+  at its next round.
+- **A value from before R06.** A value that the door kept as plain text before R06 is sealed at rest at the door's
+  first start, with no kind: nothing that the central vault signed says what kind of key it is. It goes into no
+  app's setting until a new copy classifies it, and the door asks the hub for that copy at each pass
+  (`POST /door/sealed/fresh`; `door.py` `ask_fresh`, `hub.py` `door_fresh`). A provider's or a database's call
+  still uses it meanwhile.
+- **The record of first names.** The door keeps the first name of each reference and a mark of each provider's and
+  database's key (`names.json`, `door.py` `keep_names`). The record takes at most 65,536 entries of each part. A
+  full record gives no saved key to an app (the door says so to the agent), and holds no take-back: a value whose
+  grant ended still leaves the door.
 - For a Cloudflare account, the owner can save a key that only makes tokens. The door uses that key only to ask
   Cloudflare what the key is, and to make and delete a work key of its own. Each call for an agent goes out with the
   work key, which has only the rights that the door's code names, for that one account. Cloudflare ends a work key
@@ -761,7 +809,19 @@ server that joined before, it is off until root switches it on.
   one with `_` for `-`, which some sites read as the same header and can join to the first), two placeholders that
   each could be a key, and a `TRACE` request with a placeholder, because a server sends such a request back. It sends the request on a TLS connection of its own, which checks
   the site's certificate against the system's list of CAs (`vault.py`). It reads no byte of a request after its
-  head, and no byte of an answer.
+  head.
+- **The answer of a request with a key.** The proxy reads the answer of each request into which it put a key, and
+  puts each byte of the key that the site sends back (as the key, in JSON's escaped forms, URL-encoded, or as the
+  base64 of a `Basic` credential) back as the placeholder: in the status line, in every header line and in the body,
+  of any type (`vault.py` `swap_relay_down`). It asks the site for an answer with no coding (`Accept-Encoding:
+  identity`), which it reads as it streams, at any size; only a client that refuses such an answer gets one in gzip
+  or deflate, which the proxy reads whole, up to 4 MiB decoded (`swap_accept_encoding`). It passes no `TE` header of
+  the client, so the site uses no transfer coding but `chunked`. It passes none of an answer that it cannot read
+  whole: another content coding, a transfer coding other than `chunked` alone, a compressed body that does not decode
+  or is larger, a head that is cut; the client then gets the proxy's own `502`, or an answer that ends early. One
+  thread reads and writes both TLS connections of such a request, so no TLS state has two threads in it; it waits
+  with epoll, which takes any file descriptor (select takes none from 1024 on). An answer whose bytes do not move for
+  300 seconds ends (`swap_pump`, `SWAP_SCRUB_IDLE`).
 - **One CA for each site.** The proxy makes one CA for each site. X.509 name constraints limit it to that one host
   name: a program that checks the constraints refuses a certificate that this CA signs for a name under it, for
   another name or for an IP address (`vault.py`). The helper writes two CA files for an agent: the system's list of
@@ -770,9 +830,10 @@ server that joined before, it is off until root switches it on.
   read this key at this site and in this form? Each answer that is not an exact yes is a refusal (`vault.py`,
   `hub.py`). So the end of a grant stops the next request of a session that runs. When no answer comes (a refused
   connection, a reset or a timeout: the hub does not answer for 2 to 3.4 seconds when it starts again for a
-  release), the hub's yes to an earlier use of the same placeholder counts for 60 seconds from the moment that the
-  question of that yes left. It counts only for the same entry (OS user, agent, key, site, form and token) while
-  the entry stays on. A use does not renew it, each answer of the hub that is not a yes ends it, a yes counts only
+  release), the hub's yes to an earlier use of the same placeholder counts for 5 seconds from the moment that the
+  question of that yes left (`SWAP_KEPT`). It counts only for the same entry (OS user, agent, key, site, form and
+  token) while the entry stays on, and only for the same site, host and port: for a key of several sites, the yes
+  for one site counts for no other. A use does not renew it, each answer of the hub that is not a yes ends it, a yes counts only
   when its question left after the question of each no, and the broker keeps it in its memory only, so a new broker
   process has none. The broker writes one line for each use of such a yes, with the agent, the key's reference and
   the age in seconds (`vault.py`). With no such yes, a hub that does not answer is a refusal. The hub's answer does
@@ -898,15 +959,38 @@ host.
   and the kernel then sends that group's address (16 bytes) in an MLD report to the server's own link, where each
   host of that link can read it; it reaches no host past the link. Each packet of a sub-uid of an agent user
   (`/etc/subuid`) is refused: `newuidmap` can give a process of the agent such a UID in a user namespace of its own,
-  in the server's network, where none of the agent's rules would match it. The UID of each user of the server is cut
-  out of a range that holds it. A connection that was open before the rules loaded goes on to its end. Root's unit
+  in the server's network, where none of the agent's rules would match it. Each range goes into the table whole, UID 0
+  alone left out, so a range that holds the UID of a user of the server holds that user's packets too. Root's step
+  gives such an agent a range of its own first, `100000 + k * 65536` with 65,536 IDs, in `/etc/subuid` and
+  `/etc/subgid`: each file read whole and written whole under shadow-utils' own lock (`<file>.lock`), synced before
+  it takes the file's name (`vault.py` `egress_subids_heal`, `subid_move`; `hubsetup.py` does the same at each agent
+  user's install). A user namespace keeps the map that it has, and one that a file descriptor or a mount holds has
+  no process that `/proc` shows. So before the files change, the agent's old range and its new one go into root's
+  record `/etc/.fleet-subid-retired`, with the id of this boot, and the table loads with both in `@subagents`; they
+  stay there until the next boot. So no `newuidmap` of the new range runs before the table holds it. A user of the
+  server that is no agent and whose UID lies in a moved range stays refused in `@subagents` until the next boot (no
+  new connection, also none to `127.0.0.1`), because a user namespace that an open file descriptor or a mount holds
+  can still map that UID; the heal's journal line names each such user with "until the next boot". When the table
+  does not take the two ranges, no file changes (`hubsetup.py` adds them to the set itself, under the rules step's lock, when
+  the table is there or `fleet-egress.service` runs). A new range is never one that the record holds for another
+  agent, or that another agent's line leaves. The range that `useradd` picks for an agent user that the install makes
+  (the lowest free gap) gets the same check in that run, and moves when it holds such an ID; a range that an agent had
+  before is not moved for it. Then the step ends the processes of each agent that lost a range, and those of each user
+  namespace that it made or that maps its old or new range (`loginctl terminate-user`, `pkill -KILL -u`, SIGKILL), and
+  starts the agent's user manager again when the agent lingers (`loginctl enable-linger`, `systemctl --no-block start
+  user@<UID>.service`, which does not wait for the user sessions at boot), so its helper runs again at once. An agent
+  that gets its first range, or whose sub-gids alone move, keeps its processes, and a user that the install made in
+  that run has none yet. A file that the step cannot read whole loads no new table: the
+  kernel keeps the one that it has. A connection that was open before the rules loaded goes on to its end. Root's
+  unit
   `fleet-egress-rules.service` loads the whole table with its sets at boot, before the users' services and cron, and
   again at each change of `/etc/group`, `/etc/subuid`, `/etc/fleet-browser/ports` or `ports.py`'s
   `/etc/founderizer-ports/ports.json` (a path unit for each, and once
   more when one changed while the step ran) and every 5 minutes, with the agents of the group `fleet-agents`; it also
   takes each agent's OS user out of the groups `docker`, `lxd`, `incus` and `libvirt`, whose daemons would run a
-  container for it outside the rules. A sub-uid range of an agent that holds the UID of a user of the server is named
-  in the step's answer: a process of that agent can take that UID.
+  container for it outside the rules. A sub-uid range of an agent that holds the UID of a user of the server, or
+  another agent's range, is named in the step's answer while the step cannot repair it; the agent is then in no rule
+  of its own but sub_out's, which refuses each of its packets.
   Each agent user makes at most 200 new connections and 200 DNS questions a second (2,000 at once), in the kernel. The
   socket families whose transport is a socket of the kernel itself (RxRPC, SMC, RDS, TIPC) carry no agent's UID, so
   their modules cannot load (`/etc/modprobe.d/founderizer-egress.conf`): the step takes a loaded one out, and names a
@@ -1026,9 +1110,10 @@ host.
    **A key that swaps is not in the sessions, with these limits:**
    - The agent can use the key for each thing that the key can do at its site, also to make a second key there if
      the service has such a call.
-   - A site that sends the request's headers back in its answer (as some test and echo services do) shows the key to
-     the session: the proxy reads no byte of an answer (`vault.py`).
-   - A grant that ended still puts the key into requests for up to 60 seconds after the hub's last yes to a use of
+   - A site that sends the key back in its answer in another form than those that the proxy knows (for example the
+     base64 of the bare key, or the key cut in two by the site's own words) shows it to the session; the proxy puts
+     back the key, its JSON and URL forms and a `Basic` credential (`vault.py` `swap_scrub_pairs`).
+   - A grant that ended still puts the key into requests for up to 5 seconds after the hub's last yes to a use of
      its placeholder, counted from the question of that yes, while the hub does not answer the vault. An agent of
      the server can make the hub slow or silent for its vault, for example with requests that keep the hub busy or
      when it takes each free local port, but no yes counts for longer: a use does not renew it, and each answer of
@@ -1488,8 +1573,8 @@ host.
     socket that waits only in a UNIX socket's queue has no process to end: both keep the program's port taken, also a
     denial only; a flush of the kernel's rules by hand (`nft flush ruleset`) takes the rule away until the next change
     of `/etc/passwd`, the next start of the gate, the next start of the server or the hub's next release (the owner's
-    Mac app's run below); a sub-uid range of an agent that holds the hub user's UID lets a process of that agent take
-    that UID (the outgoing gate's step names such a range); and a hub's server that no root step reached since this
+    Mac app's run below); a sub-uid range of an agent that holds the hub user's UID puts the hub user's packets into
+    sub_out until the outgoing gate's step gives the agent a range of its own; and a hub's server that no root step reached since this
     release has no rule until its next one (`hubsetup.py one-server`, `hub.sh` again, or the owner's Mac app's own root
     run on the hub's machine, `hubsetup.py ports --keep`, which the app makes once for each release of the hub over the
     owner's SSH connection, from root's own clone, one run at a time on that machine: it reads the rule, installs it
@@ -1733,8 +1818,8 @@ host.
       checker), its checker takes only reads, and no other program on that host takes the key.
     - With "Uses it", `call_api` sends the key to its own site. A site that sends the key back in another form than
       the key itself (for example as base64 of the bare key) shows it in the answer to the agent. With "Reads it", the
-      swap proxy reads no byte of an answer, so a site that sends the request's header back shows the key to the session
-      (limit 1). The core's checker of a route clears the header with the key before the request goes on, and sends
+      swap proxy puts the key back as the placeholder in the answer, but a site that sends it back in another form
+      shows the key to the session (limit 1). The core's checker of a route clears the header with the key before the request goes on, and sends
       nothing of it back.
 
 36. **Give on a card signs what the hub's card names.** Since owner API 1.368 a card's Give can give a key that stays

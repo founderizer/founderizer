@@ -645,13 +645,15 @@ class CentralVault(CentralFixture, unittest.TestCase):
 
     def test_the_status_says_what_the_hub_needs_and_no_value(self):
         self.intake()
-        self.assertEqual(self.ask("status"), {"ok": True, "v": 2, "central": True, "recipient": CENTRAL_KEY,
-                                              "store_recipient": STORE_KEY, "fleet": FLEET, "owner_keys": 3,
-                                              "pins": {}, "recovery": None, "grants": [], "pool": [], "items": 1,
-                                              "money": [], "stored": [REF], "unpooled": [], "default_pools": True,
-                                              "removes": True, "replaces": True, "key_addresses": True,
-                                              "hub_keys": True, "hub_key_ids": {}, "values": {}, "makes": True,
-                                              "made": {}, "lists": True, "clients": None, "source": None})
+        initial_status = self.ask("status")
+        vault.owner_key(initial_status.pop("door_sign_public"))
+        self.assertEqual(initial_status, {"ok": True, "v": 2, "central": True, "recipient": CENTRAL_KEY,
+                                          "store_recipient": STORE_KEY, "fleet": FLEET, "owner_keys": 3,
+                                          "pins": {}, "recovery": None, "grants": [], "pool": [], "items": 1,
+                                          "money": [], "stored": [REF], "unpooled": [], "default_pools": True,
+                                          "removes": True, "replaces": True, "key_addresses": True,
+                                          "hub_keys": True, "hub_key_ids": {}, "values": {}, "makes": True,
+                                          "made": {}, "lists": True, "clients": None, "source": None})
         self.signed("pin", PIN_1, SIG_PIN_1)
         self.signed("recovery", RECOVERY_1, SIG_RECOVERY_1)
         status = self.ask("status")
@@ -941,6 +943,45 @@ class CentralVault(CentralFixture, unittest.TestCase):
         self.assertEqual(self.ask("seal", login=REF, machine="vps")["recipient"], R2)
         self.signed("unpin", UNPIN_3, SIG_UNPIN_3)
         self.assertIn("has not pinned", self.refused("seal", login=REF, machine="vps"))
+
+    def test_seal_for_the_door_binds_login_target_digest_and_owner_grant_inside_the_ciphertext(self):
+        """R06: a copy sealed for `door` embeds `door_envelope` signed by `central_vault`'s P-256 `door_sign` key and
+        pins the first-seen `target` in `door_targets.json` so a compromised hub cannot later re-seal a `db:` secret as
+        an `app:` setting."""
+        self.intake(value={"password": "db-pass-123"}, ref=REF, title="DOOR_DB_SHOP_DB_KEY", item="api_key")
+        status_pub = self.ask("status")["door_sign_public"]
+        vault.owner_key(status_pub)
+        door_pin = canon({"v": 1, "kind": "pin", "fleet": FLEET, "machine": "door", "recipient": R1, "at": T1})
+        self.signed("pin", door_pin, owner_sign(door_pin))
+        door_grant = grant(REF, "door", "door", T1)
+        self.granted(door_grant)
+        sealed = self.ask("seal", login=REF, machine="door", target="db:shop-db")
+        opened = json.loads(self.opened(sealed["ciphertext"], R1))
+        self.assertEqual(opened["password"], "db-pass-123")     # backward-compatible top-level password
+        env = opened[vault.DOOR_ENVELOPE]
+        self.assertEqual((env["v"], env["fleet"], env["machine"], env["login"], env["target"], env["central_pub"]),
+                         (1, FLEET, "door", REF, "db:shop-db", status_pub))
+        self.assertEqual(env["sha256"], hashlib.sha256(b"db-pass-123").hexdigest())
+        self.assertTrue(vault.owner_signed({"owner_keys": [status_pub]}, env["central_statement"], env["central_sig"]))
+        said = json.loads(env["central_statement"])     # the kind of key is signed: the door keeps it out of an app
+        self.assertEqual((said["title"], said["login_shaped"], env["title"]), ("DOOR_DB_SHOP_DB_KEY", False,
+                                                                              "DOOR_DB_SHOP_DB_KEY"))
+        self.assertEqual(env["grant"]["statement"], door_grant)
+        self.assertTrue(vault.owner_signed_twice(self.conf, env["grant"]["statement"], env["grant"]["signature"]))
+        # First-seen target stays pinned in central_vault: omitting target keeps db:shop-db; changing target is refused
+        again = json.loads(self.opened(self.ask("seal", login=REF, machine="door")["ciphertext"], R1))
+        self.assertEqual(again[vault.DOOR_ENVELOPE]["target"], "db:shop-db")
+        self.assertIn("already bound to another door target",
+                      self.refused("seal", login=REF, machine="door", target="app:shop:LEAK"))
+        self.assertIn("door seal target", self.refused("seal", login=REF, machine="door", target="bad target"))
+        self.intake(value=dict(LOGIN, password="db-pass-456"), ref=OTHER_REF, title="DOOR_DB_TWO_KEY")     # a login
+        self.granted(grant(OTHER_REF, "door", "door", T1))
+        self.assertIn("does not match the secret's kind",
+                      self.refused("seal", login=OTHER_REF, machine="door", target="app:shop:LEAK"))
+        login_env = json.loads(self.opened(self.ask("seal", login=OTHER_REF, machine="door")["ciphertext"],
+                                           R1))[vault.DOOR_ENVELOPE]
+        self.assertNotIn("target", login_env)
+        self.assertTrue(json.loads(login_env["central_statement"])["login_shaped"])
 
     def test_seal_needs_the_owners_signed_grant_to_an_agent_of_that_machine_or_the_pool(self):
         """DevOps plan V1: a hub that is broken into can no longer have any value sealed to any pinned machine. The

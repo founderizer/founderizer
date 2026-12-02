@@ -2312,6 +2312,21 @@ def login_site(value):
     return parts.hostname if parts.scheme == "https" and parts.hostname and not parts.username else None
 
 
+def login_origin(value):
+    """The origin of a login's site, or of an address that a check sends a key to: `https://host`, or
+    `https://host:port` for a port other than 443 (login_site with its port); None for any other value."""
+    host = login_site(value)
+    try:
+        port = urllib.parse.urlsplit(value).port if host else None
+    except ValueError:
+        return None
+    if not host:
+        return None
+    host = host[:-1] if host.endswith(".") else host
+    host = f"[{host}]" if ":" in host else host
+    return f"https://{host}" + (f":{port}" if port not in (None, 443) else "")
+
+
 URL_LINES = "checks/url_lines.py"       # the check that sends one of its agent's keys to an address (support plan F5)
 
 
@@ -2330,16 +2345,22 @@ def key_site_refusal(agent, check):
             (catalog.get(ref) or {}).get("kind") == "api_key" and catalog[ref].get("env") == args["key"]]
     if not refs:
         return f"{agent} reads no key {args['key']}, which the check sends"
-    site = login_site(catalog[refs[0]].get("site"))
-    try:
-        host = urllib.parse.urlsplit(str(args.get("url") or "")).hostname
-    except ValueError:
-        host = None
-    if not site:
+    entry = catalog[refs[0]]
+    # each origin of the key, host and port (its `sites` too, as the swap reads them), else that of its one `site`
+    sites = [o for o in dict.fromkeys(login_origin(s) for s in lifecycle.key_sites(entry) or ()) if o] \
+        or [o for o in (login_origin(entry.get("site")),) if o]
+    url = str(args.get("url") or "")
+    where = login_origin(url)
+    if not sites:
         return (f"the login of {args['key']} names no site, so nothing says where its key may go: name it on the "
                 f"login first")
-    if host != site:
-        return f"the check would send {args['key']} to {host or 'no host'}, and its login's site is {site}"
+    if where not in sites:
+        try:
+            shown = where or urllib.parse.urlsplit(url).hostname
+        except ValueError:
+            shown = None
+        return (f"the check would send {args['key']} to {(shown or 'no host').split('://')[-1]}, and its login's site "
+                f"is {' or '.join(o.split('://')[-1] for o in sites)}")
     return None
 
 
@@ -2392,9 +2413,14 @@ def read_twice(team, agent, ref):
 # the owner's command writes after root's step there (key_swaps, server_key_swap).
 
 def key_swap(agent, ref):
-    """(the site, the form) of an API key that a session of this agent holds as a placeholder on a machine whose vault
-    swaps keys, or None: the rule is lifecycle.key_swap, and each part of it is the owner's setting in team.json."""
+    """(the primary site, the form) of an API key that a session of this agent holds as a placeholder on a machine whose
+    vault swaps keys, or None: the rule is lifecycle.key_swap, and each part of it is the owner's setting in team.json."""
     return lifecycle.key_swap(TEAM, agent, ref)
+
+
+def key_swap_sites(agent, ref):
+    """((site, ...), form) of an API key that a session of this agent holds as a placeholder, or None."""
+    return lifecycle.key_swap_sites(TEAM, agent, ref)
 
 
 def key_swaps(agent, ref):
@@ -2436,8 +2462,8 @@ def key_table_mark_ok(entry):
             or not isinstance(mark["on"], bool):
         return False
     if mark["on"]:
-        return bool(lifecycle.key_site(entry.get("site"))) and lifecycle.key_form(entry.get("form"))
-    return "site" not in entry and "form" not in entry
+        return bool(lifecycle.key_sites(entry)) and lifecycle.key_form(entry.get("form"))
+    return "site" not in entry and "sites" not in entry and "form" not in entry
 
 
 def key_hold_index(team):
@@ -2473,13 +2499,16 @@ def key_table_site(team, ref, env, row, index):
     entry = (team.get("logins") or {}).get(ref) or {}
     found = lifecycle.KEY_TABLE.get(row) if isinstance(row, str) else None
     refs, envs = index
-    if not found or entry.get("site") or entry.get("table") or ref in refs or env in envs:
+    if not found or entry.get("site") or entry.get("sites") or entry.get("table") or ref in refs or env in envs:
         return {}
-    return {"site": found["site"], "form": found["form"], "table": {"row": row, "on": True}}
+    out = {"site": found["site"], "form": found["form"], "table": {"row": row, "on": True}}
+    if "sites" in found:
+        out["sites"] = list(found["sites"])
+    return out
 
 
 def key_kept_fields(before, entry):
-    """The fields that an entry which is saved again keeps of the one before it (save_secret, save_secrets): its site,
+    """The fields that an entry which is saved again keeps of the one before it (save_secret, save_secrets): its site(s),
     and an API key's form and mark. A site that the table made goes with its mark: an entry that is saved again as
     another kind keeps neither, so no table-made site stays without its mark, which would make it the owner's lock
     that the owner never set."""
@@ -2487,15 +2516,14 @@ def key_kept_fields(before, entry):
     if before.get("table") and not api_key:
         return ()
     # its note too, with its writer: the same secret under the same reference is the same account or key
-    return ("site", "note", "note_by") + (("form", "table") if api_key else ())
+    return ("site", "sites", "note", "note_by") + (("form", "table") if api_key else ())
 
 
 def switch_key_site(by, key, to, why):
     """The fleet manager's switch of a table-made site (switch_key_site): "off" takes the site and the form out of an
-    entry with the mark, and the mark says off; "on" writes the site and the form of the mark's row as the table has
-    them now. The manager names no site and no row. An entry with no mark is refused: its site is the owner's, or it
-    has none. One commit of team.json, whose message and the hub's log line name the manager, the key, the direction
-    and the manager's own why. Gives (the entry's variable, whether it changed, the commit or None)."""
+    entry with the mark when no agent holds a grant of it, and the mark says off; "on" writes the site(s) and the
+    form of the mark's row as the table has them now. Refuses "off" while any agent holds the key, to read or to use,
+    so a session cannot be silently downgraded from swap placeholder to plaintext environment variable."""
     rev = kit_revision(fresh=True)
     team, current, _ = team_view(rev)
     catalog = dict(team.get("logins") or {})
@@ -2511,14 +2539,24 @@ def switch_key_site(by, key, to, why):
     if mark["on"] == (to == "on"):
         return entry["env"], False, None
     if to == "off":
-        new = {k: v for k, v in entry.items() if k not in ("site", "form")}
+        # any level: a grant to use it could become a read once the site is off, which hands a session the plaintext
+        holders = sorted(n for n, a in (team.get("agents") or {}).items()
+                         if isinstance(a, dict) and secret_grants(n, team).get(ref))
+        if holders:
+            raise Refusal(409, f"Cannot switch the site of {entry['env']} off while {key_names(holders)} "
+                               f"{'holds' if len(holders) == 1 else 'hold'} it: taking the site off would expose the "
+                               f"plaintext key to a session. Take the grant back first, or raise a Needs-you item.")
+        new = {k: v for k, v in entry.items() if k not in ("site", "sites", "form")}
         new["table"] = {"row": mark["row"], "on": False}
     else:
         found = lifecycle.KEY_TABLE.get(mark["row"])
         if not found:
             raise Refusal(409, f"The table of well-known services has no row {mark['row']} any more, so "
                                f"{entry['env']} gets no site from it.")
-        new = dict(entry, site=found["site"], form=found["form"], table={"row": mark["row"], "on": True})
+        new = {k: v for k, v in entry.items() if k != "sites"}
+        new.update(site=found["site"], form=found["form"], table={"row": mark["row"], "on": True})
+        if "sites" in found:
+            new["sites"] = list(found["sites"])
     team["logins"] = dict(catalog, **{ref: new})
     try:
         validate_team(team)
@@ -2578,11 +2616,12 @@ def key_words(agent, short=False):
     catalog = (TEAM.get("logins") if isinstance(TEAM, dict) else None) or {}
     held = []
     for ref, name in read_secrets(agent):
-        found = key_swap(agent, ref) if name not in gone else None
+        found = key_swap_sites(agent, ref) if name not in gone else None
         if found:
             entry = catalog.get(ref) if isinstance(catalog.get(ref), dict) else {}
             mark = entry.get("table")
-            held.append((name, found[0].split("://", 1)[1], found[1], isinstance(mark, dict) and mark.get("on") is True))
+            hosts_label = key_names([s.split("://", 1)[1] for s in found[0]])
+            held.append((name, hosts_label, found[1], isinstance(mark, dict) and mark.get("on") is True))
     if not held:
         return ""
     said = key_form_said
@@ -29667,6 +29706,14 @@ def central_statement(body):
             GRANTS_HEARD.pop(heard, None)
             if kind == "grant":
                 GRANTS_HEARD[heard] = (machine, now())
+    if kind == "ungrant" and answer.get("saved") != "same":
+        # the owner took a grant back in the app: the agent's placeholder ends at once on its machine, as at a take-back
+        # by grant_access, and not only at the hub's next delivery of its view
+        agent, login = str(answer.get("agent")), str(answer.get("login")).lower()
+        if agent != "door" and agent in (TEAM.get("agents") or {}) and BWS_REF.fullmatch(login):
+            entry = logins().get(login) or {}
+            emit(agent, "swap_ungrant", f"end swap placeholder of {entry.get('env') or entry.get('title') or login}",
+                 extra={"login": login})
     if kind in ("pin", "unpin") and isinstance(machine, str) and re.fullmatch(r"[a-z][a-z0-9-]{0,62}", machine):
         with LOCK:
             kv_set(f"owner_pin:{machine}", json.dumps({"statement": body["statement"], "signature": body["signature"]})
@@ -83074,13 +83121,18 @@ def validate_team(team, kept=None, shared_ok=None, browser_ok=None):
     for ref, entry in catalog.items():
         if not (isinstance(ref, str) and BWS_REF.fullmatch(ref) and ref == ref.lower()) or not isinstance(entry, dict) \
                 or "title" not in entry \
-                or set(entry) - {"title", "kind", "env", "site", "form", "table", "note", "note_by"} \
+                or set(entry) - {"title", "kind", "env", "site", "sites", "form", "table", "note", "note_by"} \
                 or not (isinstance(entry["title"], str) and "\n" not in entry["title"]
                         and 1 <= len(entry["title"].strip()) <= 60):
             raise ValueError(f"login {ref!r} needs a bws://<uuid> reference in lower case and a title of one line of "
                              f"1 to 60 characters")
-        if "site" in entry and not login_site(entry["site"]):
+        if "site" in entry and not (login_site(entry["site"])
+                                    or (entry.get("kind") == "api_key" and lifecycle.key_sites(entry["site"]))):
             raise ValueError(f"login {ref!r}: site is the https address where it is used, with a host")
+        if "sites" in entry and (entry.get("kind") != "api_key" or not isinstance(entry["sites"], list)
+                                 or not lifecycle.key_sites(entry)):
+            raise ValueError(f"login {ref!r}: sites is a list of 1 to {lifecycle.KEY_SITES_MOST} https origins for an "
+                             f"API key")
         if ("note" in entry) != ("note_by" in entry) or ("note" in entry and (
                 not note_stored(entry["note"]) or entry["note_by"] not in SECRET_NOTE_BY)):
             raise ValueError(f"login {ref!r}: note is one plain line of 1 to {SECRET_NOTE_MAX} characters, as the hub "
@@ -90480,6 +90532,12 @@ def save_login(body):
     for k in ("site", "form"):
         if entry is not None and body.get(k) == "":
             entry.pop(k, None)
+    if entry is not None and body.get("site") is not None and "sites" in entry:
+        # the owner's one site, or none, in the editor that has one site: the key's list of sites (a table row's)
+        # stays only while its first site is the owner's, so a key whose site the owner took away swaps at none
+        listed = lifecycle.key_sites(entry["sites"])
+        if not entry.get("site") or not listed or lifecycle.key_site(entry["site"]) != listed[0]:
+            entry.pop("sites", None)
     if entry is not None and body.get("note") is not None:
         # the owner's own words for the note, or "" to take it away; a save that sends the note as it stands leaves
         # its writer as it is
@@ -90684,6 +90742,9 @@ def save_grant(body, by="owner", card=None):
     commit = commit_kit_file("team.json", data, by.capitalize() + " " + done + (f" with Give on N-{card}" if card else
                                                                                    ""))
     apply_team(team)
+    if old == "read" and grant != "read":
+        emit(agent, "swap_ungrant", f"end swap placeholder of {entry.get('env') or entry['title']}",
+             extra={"login": ref.lower()})
     # A worker's or lead's helper starts sessions with the variables of its read grants, and needs its new broker access.
     updates = [agent] if a.get("role") in ("worker", "lead") and (
         (receipt["vault"] or {}).get("after") == "broker" or "read" in (old, grant)) else []
@@ -93911,6 +93972,8 @@ def door_view():
             # the hub seals the door's keys, or null; the app pins the door's own when it is another or none
             "vault_pin": central_pins(status).get(DOOR_PIN) if status is not None else None,
             "vault_read": status is not None,
+            "central_sign_public": status.get("door_sign_public")
+            if isinstance(status, dict) and isinstance(status.get("door_sign_public"), str) else None,
             # new-projects plan N8 (b): the manager's door_rollout, after which the app puts the door's parts on the
             # servers after the first one
             "rollout": door.get("rollout") is True,
@@ -95132,6 +95195,20 @@ def door_told_before(key, fault, reading, prefix, t0, start):
 DOOR_PIN = "door"               # the name under which the owner pins the door's vault key in the central vault
 
 
+def door_seal_target(team, ref):
+    """The Door target (`db:<name>`, `<provider>:<account>`, `app:<app>:<NAME>`) bound to `ref` in `team`, prioritizing
+    provider and `db:` credentials over `app:` settings as `door.first_names` does; None when unbound or shared across
+    several `app:` settings."""
+    credentials = ((team or {}).get("door") or {}).get("credentials") or {}
+    found = [n for n, c in sorted(credentials.items())
+             if isinstance(c, dict) and str(c.get("secret") or "").lower() == ref.lower()
+             and vault.DOOR_TARGET.fullmatch(str(n))]
+    if not found:
+        return None
+    others = sorted((n for n in found if not n.startswith("app:")), key=lambda n: n.startswith("db:"))
+    return others[0] if others else found[0] if len(found) == 1 else None
+
+
 def door_reconcile():
     """Each secret that the door holds, that the owner signed for the door (a grant to the machine "door", as for an
     agent's machine: central_signatures) and that the door has no copy of yet, sealed by the central vault to the key
@@ -95153,6 +95230,7 @@ def door_reconcile():
         known = central_granted(CENTRAL["status"]) is not None
     signed = [ref for ref in ((TEAM.get("door") or {}).get("secrets")) or [] if (ref.lower(), DOOR_PIN) in granted]
     held = [ref for ref in signed if not_made(ref.lower(), unmade)]
+    targets = {ref: door_seal_target(TEAM, ref) for ref in held}
     keep = None if not known else signed if named is None else [ref for ref in signed if ref.lower() not in named]
     with transaction():         # a copy that waited too long, and every copy of a grant that ended, go
         DB.execute("DELETE FROM door_copies WHERE fetched IS NULL AND created<?", (now() - DOOR_COPY_WAIT,))
@@ -95163,8 +95241,11 @@ def door_reconcile():
         if q1("SELECT 1 FROM door_copies WHERE login=?", (ref,)):
             continue
         t0 = now()              # before the seal: a copy that is sealed now holds the value of now, or a later one
+        seal_req = {"login": ref, "machine": DOOR_PIN}
+        if targets.get(ref):
+            seal_req["target"] = targets[ref]
         try:
-            text = central_sealed(central_call("seal", {"login": ref, "machine": DOOR_PIN}), ref, DOOR_PIN, pin)
+            text = central_sealed(central_call("seal", seal_req), ref, DOOR_PIN, pin)
         except Refusal as e:
             central_said(f"the central vault did not seal {ref} for the door: {e}")
             continue
@@ -95741,6 +95822,25 @@ def door_fetched(src, copy, digest):
         raise Refusal(404, "no such copy")
     q("UPDATE door_copies SET fetched=?, sha256=?, sealed='' WHERE id=?", (now(), digest, copy))
     return {"id": copy, "fetched": True}
+
+
+def door_fresh(src, logins):
+    """POST /door/sealed/fresh: the door holds these values from before R06, whose kind no copy that the central vault
+    signed has classified (door.ask_fresh), and it gives none of them to an app until one does. The door's fetched
+    copy of each one that the door holds by the owner's grant goes, so that door_reconcile seals it again at its next
+    pass; a copy that waits stays. Answered only to the door's address."""
+    door = TEAM.get("door") or {}
+    if not door.get("address") or src != door["address"]:
+        raise Refusal(403, "this is the door's route")
+    if not (isinstance(logins, list) and len(logins) <= 256
+            and all(isinstance(login, str) and BWS_REF.fullmatch(login.lower()) for login in logins)):
+        raise Refusal(400, "logins is a list of at most 256 references")
+    held = {ref.lower(): ref for ref in door.get("secrets") or [] if isinstance(ref, str)}
+    fresh = sorted({held[login.lower()] for login in logins if login.lower() in held})
+    with transaction():
+        for ref in fresh:
+            DB.execute("DELETE FROM door_copies WHERE login=? AND fetched IS NOT NULL", (ref,))
+    return {"fresh": len(fresh)}
 
 
 def door_deliver(login, sealed, t0=None):
@@ -112552,6 +112652,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.ui_door_host()
         if parts == ["ui", "door", "mode"]:          # owner feature door_mode_set: his signed mode of one server
             return self.ui_door_mode()
+        if parts == ["door", "sealed", "fresh"]:   # R06: a new copy of each value that the door kept from before
+            return self.door_route(lambda: door_fresh(self.client_address[0], self.form().get("logins")))
         if len(parts) == 3 and parts[:2] == ["door", "sealed"] and re.fullmatch(r"[1-9][0-9]{0,17}", parts[2]):
             return self.door_route(lambda: door_fetched(self.client_address[0], int(parts[2]),
                                                         self.form().get("sha256")))
@@ -113899,9 +114001,11 @@ class Handler(BaseHTTPRequestHandler):
                                                                       for k in ("password", "totp")}}
                      for ref, env in held if env not in twice]
             for x in found:         # the key swap: a vault that swaps keys gives such a key as a placeholder
-                swap = key_swap(agent, x["login"])
+                swap = key_swap_sites(agent, x["login"])
                 if swap:
-                    x.update(site=swap[0], form=swap[1], swap=swap_token(agent, x["login"]))
+                    x.update(site=swap[0][0], form=swap[1], swap=swap_token(agent, x["login"]))
+                    if len(swap[0]) > 1:
+                        x["sites"] = list(swap[0])
         if found:
             log(agent, f"vault reads {', '.join(x['env'] for x in found)} for a session")
         return self.json(200, {"ok": True, "secrets": found})
@@ -113935,8 +114039,10 @@ class Handler(BaseHTTPRequestHandler):
         ref = ref.lower()
         with LOCK:
             a = agents().get(agent) or {}
+            swap_allowed = key_swap_sites(agent, ref)
             good = hmac.compare_digest(token, swap_token(agent, ref)) and agent in agents() \
-                and a.get("vault") != "none" and key_swap(agent, ref) == (site, form)
+                and a.get("vault") != "none" and swap_allowed is not None \
+                and site in swap_allowed[0] and swap_allowed[1] == form
         if not good:
             if f.get("use") is not False:   # false: the vault asks after a delivery, and no request of a session waits
                 log(agent, f"REFUSED a key swap: {agent} does not read {ref} at that site and in that form now")
@@ -114075,9 +114181,11 @@ class Handler(BaseHTTPRequestHandler):
                 # the real key, no proxy and no redirect, so it names no site and no form: else a reader's mint of a key
                 # whose form is not bearer, or whose saved address is not at its site, is refused, and its session
                 # does not start (the coordinator's reader, round 2 of the piece "the Manager saves an MCP server").
-                swap = None if minted else key_swap(agent, row["login"].lower())
+                swap = None if minted else key_swap_sites(agent, row["login"].lower())
                 if swap:
-                    answer.update(site=swap[0], form=swap[1])
+                    answer.update(site=swap[0][0], form=swap[1])
+                    if len(swap[0]) > 1:
+                        answer["sites"] = list(swap[0])
                 server = (TEAM.get("mcp") or {}).get(row["target"][5:]) if minted else None
                 if isinstance(server, dict) and server.get("by") == lifecycle.MCP_MARK:
                     # a server of the fleet manager's: its token is made only at its key's site, which its url is at

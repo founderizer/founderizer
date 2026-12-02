@@ -782,13 +782,21 @@ def swap_variables(conf, swap, held):
     through these files for the sites of its own keys only: each CA is limited to its one host name. Refused when a
     step fails; the caller then leaves the placeholders out."""
     names = swap.get("names") if isinstance(swap, dict) else None
+    extra_sites = swap.get("sites") if isinstance(swap, dict) else None
     proxy = SWAP_PROXY.fullmatch(swap["proxy"]) if isinstance(names, dict) and isinstance(swap.get("proxy"), str) else None
     folder = swap.get("ca") if proxy else None
     if not (proxy and isinstance(folder, str) and os.path.isabs(folder) and sorted(names) == held
-            and all(isinstance(v, str) and SWAP_SITE.fullmatch(v) for v in names.values())):
+            and all(isinstance(v, str) and SWAP_SITE.fullmatch(v) for v in names.values())
+            and (extra_sites is None or (isinstance(extra_sites, dict) and set(extra_sites) <= set(names)
+                                         and all(isinstance(vs, list) and vs
+                                                 and all(isinstance(s, str) and SWAP_SITE.fullmatch(s) for s in vs)
+                                                 for vs in extra_sites.values())))):
         raise Refused("the vault named no proxy for its placeholders")
+    all_places = set(names.values())
+    for vs in (extra_sites or {}).values():
+        all_places.update(vs)
     certificates = {}
-    for where in sorted(set(names.values())):
+    for where in sorted(all_places):
         host, port = SWAP_SITE.fullmatch(where).groups()
         target = f"{host}:{port or 443}"
         try:
@@ -8128,6 +8136,8 @@ class Helper:
             self.deposit(extra)
         elif kind == "withdraw":
             self.withdraw(extra)
+        elif kind == "swap_ungrant":
+            self.swap_ungrant(extra)
         elif kind == "control":
             self.control(task, extra)
         elif kind == "chat_stop":       # owner feature chat_stop: the owner pressed Stop in the chat box
@@ -10347,6 +10357,18 @@ class Helper:
         if code != 200:
             raise Refused(f"the hub did not take the outcome of withdrawal {number}")
         self.say(f"withdrawal {number}: {'removed' if ok else 'refused: ' + text[:120]}")
+
+    def swap_ungrant(self, extra):
+        """Immediately invalidate a revoked read grant's swap placeholder and cached SWAP_KEPT window on this machine's
+        broker, even when another agent on the same machine still holds the secret so no withdrawal runs."""
+        login = extra.get("login")
+        if not isinstance(login, str) or not login.lower().startswith("bws://") or vault_mode(self.agent) != "broker":
+            return
+        try:
+            broker_job_request(self.agent, {"op": "ungrant", "login": login.lower()}, timeout=20)
+            self.say(f"swap_ungrant: cleared placeholder cache for {login.lower()}")
+        except Exception as e:          # noqa: BLE001  an older broker without op=ungrant must not stall helper events
+            self.say(f"swap_ungrant: {type(e).__name__}")
 
     def signin_job(self, task, extra):
         """A sign-in on a Linux server (plan 04, S5), in a thread of its own, as a request runs: the vault's fill in the

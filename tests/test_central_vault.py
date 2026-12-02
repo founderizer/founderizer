@@ -651,6 +651,9 @@ class Central(WithCentral, OwnerAPI):
             fields = {"login": LOGIN_B} if kind != "ungrant" else {"login": LOGIN_B, "agent": "studio"}
             code, receipt = self.signed("/ui/vault/grant", statement(kind=kind, fleet=fleet, **fields))
             self.assertEqual((code, receipt["kind"]), (200, kind), receipt)
+        # R06: the ungrant ends the agent's placeholder on its machine at once, as a take-back by grant_access does
+        ended = hub.q("SELECT agent, extra FROM events WHERE kind='swap_ungrant'")
+        self.assertEqual([(e["agent"], json.loads(e["extra"])) for e in ended], [("studio", {"login": LOGIN_B})])
         for other in (statement(kind="pin", fleet=fleet, machine="vps", recipient=STORE_A),
                       statement(kind="recovery", fleet=fleet, recipient=RECOVERY), "not json"):
             self.assertEqual(self.signed("/ui/vault/grant", other)[0], 400)            # each route takes its own kinds

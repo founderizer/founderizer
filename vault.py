@@ -110,6 +110,7 @@ import codecs
 import contextlib
 import errno
 import fcntl
+import gzip
 import hashlib
 import hmac
 import ipaddress
@@ -121,6 +122,7 @@ import pwd
 import re
 import secrets
 import select
+import selectors
 import shlex
 import shutil
 import signal
@@ -137,6 +139,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import zlib
 
 PROTOCOL = 2
 PROVENANCE = 1          # a locked copy says which handover job and source login made it
@@ -182,6 +185,7 @@ KEY_TABLE_PLACES = {
                "pages": (("platform.openai.com", "/api-keys"), ("platform.openai.com", "/settings/organization/api-keys"))},
     "replicate": {"hosts": ("api.replicate.com",), "pages": (("replicate.com", "/account/api-tokens"),)},
     "cloudflare": {"hosts": ("api.cloudflare.com",), "pages": ()},
+    "fal": {"hosts": ("fal.run", "queue.fal.run"), "pages": ()},
 }
 OPERATIONS = ("status", "signin", "handover", "probe", "create", "request", "cancel", "read", "deposit",
               "withdraw") + CENTRAL_OPERATIONS
@@ -312,6 +316,13 @@ END_KEYS = 16                                       # the most keys that one cli
 # of another provider joins this list with its own shape.
 MONEY_KEYS = re.compile(r"sk_(?:live|test)_[0-9A-Za-z]{16,}")
 DOOR_MACHINE = "door"       # the name under which the owner pins the door's key and signs its grants (hub.py DOOR_PIN)
+DOOR_GRANTS = "door_grants.json"
+DOOR_TARGETS_FILE = "door_targets.json"
+DOOR_SIGN_KEY = "door_sign.key"
+DOOR_ENVELOPE = "door_envelope"
+DOOR_PROVIDERS = ("backblaze", "cloudflare", "github", "hetzner", "aws", "azure", "tailscale")
+DOOR_TARGET = re.compile(r"(?:db:[a-z0-9][a-z0-9-]{0,39}|app:[a-z][a-z0-9-]{0,23}:[A-Z][A-Z0-9_]{0,63}|(?:"
+                         + "|".join(DOOR_PROVIDERS) + r"):[A-Za-z0-9][A-Za-z0-9._-]{0,63})")
 COPY_MAX = 16384            # characters of one sealed copy that the owner gives, as the hub's DEPOSIT_COPY_MAX
 CENTRAL_LINE = 65536        # bytes of one request line to the central vault: an intake carries a sealed copy
 # The central vault's own user. Not a fleet-* name: the hub's user may put any fleet-* user into the agents' group
@@ -330,6 +341,10 @@ NO_PROXY = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedire
 
 class Refused(Exception):
     """A request that the broker does not serve. The text goes back to the helper; it never holds a secret."""
+
+
+class EgressSubuidOverlap(Refused):
+    """An agent's /etc/subuid range overlaps a local /etc/passwd UID or another agent's subuid range."""
 
 
 class HubSilent(Refused):
@@ -861,7 +876,7 @@ def read(conf, purpose=None, uid=None):
     if code != 200 or not isinstance(found, list) or data.get("ok") is not True or len(found) > READS:
         reason = data.get("error") if isinstance(data, dict) else None
         raise Refused("the hub did not name the secrets to read" + (f": {reason}" if isinstance(reason, str) else ""))
-    env, missing, swapped, named = {}, [], {}, set()
+    env, missing, swapped, multi, named = {}, [], {}, {}, set()
     logins = []             # C11: (variable, reference) of each value that has the shape of a login: none is given
     made = []               # (variable, reference) of each key that the fleet made and that gets no placeholder here
     placed = set()          # the references that got a placeholder: one that another name left out stays on
@@ -872,12 +887,13 @@ def read(conf, purpose=None, uid=None):
                 and SECRET_REF.fullmatch(ref) and isinstance(salts, dict)
                 and all(re.fullmatch(r"[0-9a-f]{32}", str(salts.get(k))) for k in ("password", "totp"))):
             raise Refused("the hub named no valid secrets to read")
-        site = None
-        if "_swap" in conf and (x.get("site") is not None or x.get("swap") is not None):
-            # this machine swaps keys, and the hub names this key's site: a placeholder, or nothing
+        sites = None
+        if "_swap" in conf and (x.get("site") is not None or x.get("sites") is not None or x.get("swap") is not None):
+            # this machine swaps keys, and the hub names this key's site(s): a placeholder, or nothing
             named.add(ref.lower())
-            site, token, form = swap_site(x.get("site")), x.get("swap"), x.get("form", SWAP_FORMS[0])
-            if conf.get("_swaps") is None or type(uid) is not int or not site or not swap_form(form, full=True) \
+            sites = swap_sites(x.get("site"), x.get("sites"))
+            token, form = x.get("swap"), x.get("form", SWAP_FORMS[0])
+            if conf.get("_swaps") is None or type(uid) is not int or not sites or not swap_form(form, full=True) \
                     or not (isinstance(token, str) and SWAP_TOKEN.fullmatch(token)):
                 missing.append(name)
                 continue
@@ -893,7 +909,7 @@ def read(conf, purpose=None, uid=None):
                 missing.append(name)
                 continue
             fleet_key = made_login(stored)
-            if fleet_key is not None and not (site and swap_site(fleet_key["url"]) == site):
+            if fleet_key is not None and not (sites and sites == [swap_site(fleet_key["url"])]):
                 # A key that the fleet made: a placeholder for its own site, or nothing. Its reference leaves `named`,
                 # so `Swaps.only` switches off a placeholder of it that an earlier read made for another site.
                 named.discard(ref.lower())
@@ -902,9 +918,12 @@ def read(conf, purpose=None, uid=None):
                 continue
             value = {"password": fleet_key["password"]} if fleet_key is not None else check_value(stored)
             protect(conf, {"fingerprint_salts": salts}, value, read=ref.lower())
-            if site:
-                value = {"password": conf["_swaps"].place(uid, conf["agent"], ref.lower(), site[0], site[1], form, token)}
-                swapped[name] = swap_origin(*site)
+            if sites:
+                value = {"password": conf["_swaps"].place(uid, conf["agent"], ref.lower(), sites[0][0], sites[0][1],
+                                                          form, token, sites=sites)}
+                swapped[name] = swap_origin(*sites[0])
+                if len(sites) > 1:
+                    multi[name] = [swap_origin(*s) for s in sites]
                 placed.add(ref.lower())
         except Refused:
             missing.append(name)
@@ -933,6 +952,8 @@ def read(conf, purpose=None, uid=None):
         reply["made"] = [name for name, _ in made]
     if swapped:
         reply["swap"] = {"proxy": f"http://127.0.0.1:{conf['_swap']['port']}", "ca": SWAP_RUN, "names": swapped}
+        if multi:
+            reply["swap"]["sites"] = multi
     return reply
 
 
@@ -2671,6 +2692,42 @@ def owner_key(text):
     return point
 
 
+def p256_public_b64(scalar):
+    """Uncompressed P-256 public point (base64 of 04 || X || Y) for a private scalar in 1..P256_N-1."""
+    if not (isinstance(scalar, int) and 1 <= scalar < P256_N):
+        raise ValueError("invalid P-256 scalar")
+    x, y = point_times(scalar, P256_G)
+    return base64.b64encode(b"\x04" + x.to_bytes(32, "big") + y.to_bytes(32, "big")).decode("ascii")
+
+
+def p256_sign_der_b64(scalar, text):
+    """RFC 6979 deterministic ECDSA P-256 signature (DER base64) over UTF-8 `text`, verifiable by owner_signed_twice."""
+    h1 = hashlib.sha256(text.encode("utf-8")).digest()
+    e = int.from_bytes(h1, "big")
+    x_bytes = scalar.to_bytes(32, "big")
+    h1_mod = (e % P256_N).to_bytes(32, "big")
+    v = b"\x01" * 32
+    k_mac = b"\x00" * 32
+    k_mac = hmac.new(k_mac, v + b"\x00" + x_bytes + h1_mod, hashlib.sha256).digest()
+    v = hmac.new(k_mac, v, hashlib.sha256).digest()
+    k_mac = hmac.new(k_mac, v + b"\x01" + x_bytes + h1_mod, hashlib.sha256).digest()
+    v = hmac.new(k_mac, v, hashlib.sha256).digest()
+    while True:
+        v = hmac.new(k_mac, v, hashlib.sha256).digest()
+        cand = int.from_bytes(v, "big")
+        if 1 <= cand < P256_N:
+            r = point_times(cand, P256_G)[0] % P256_N
+            s = (pow(cand, -1, P256_N) * (e + r * scalar)) % P256_N
+            if r and s:
+                def _der_int(n):
+                    body = n.to_bytes(max(1, (n.bit_length() + 8) // 8), "big")
+                    return b"\x02" + bytes([len(body)]) + body
+                seq = _der_int(r) + _der_int(s)
+                return base64.b64encode(b"\x30" + bytes([len(seq)]) + seq).decode("ascii")
+        k_mac = hmac.new(k_mac, v + b"\x00", hashlib.sha256).digest()
+        v = hmac.new(k_mac, v, hashlib.sha256).digest()
+
+
 # A second opinion on the owner's signature (the owner's "OpenSSL as a second check" of 20 November 2026, for "each
 # release and the vault's owner signatures"): a statement that the central vault or a machine broker takes
 # (signed_statement: the central vault's pin, unpin, recovery, grant, ungrant, pool, unpool and replace, its list's
@@ -3383,6 +3440,25 @@ def pins(state):
     return {m: dict(x) for m, x in sorted(state["pins"].items()) if x["recipient"]}
 
 
+def central_door_sign_key(conf):
+    """(private_scalar, public_base64) of this central vault's P-256 key that signs Door envelopes, kept beside the
+    central state at mode 600 and never exported or handed to the hub."""
+    path = beside(conf, DOOR_SIGN_KEY)
+    if not os.path.lexists(path):
+        scalar = secrets.randbelow(P256_N - 1) + 1
+        try:
+            new_file(path, f"{scalar:064x}\n")
+        except OSError:
+            raise Refused("the central vault's door signing key could not be made") from None
+    text = read_private(path, "door signing key").strip()
+    if not re.fullmatch(r"[0-9a-f]{64}", text):
+        raise Refused("the central vault's door signing key is damaged")
+    scalar = int(text, 16)
+    if not 1 <= scalar < P256_N:
+        raise Refused("the central vault's door signing key is out of range")
+    return scalar, p256_public_b64(scalar)
+
+
 def central_status(conf):
     """What the hub reads of the central vault: its keys, the owner's records and how many items it holds. Never a
     value and never a title."""
@@ -3390,6 +3466,7 @@ def central_status(conf):
     items = store.opened()
     return {"ok": True, "v": PROTOCOL, "central": True, "recipient": public_key(conf["age_key"], "key"),
             "store_recipient": store.recipient, "fleet": conf["fleet"], "owner_keys": len(decision_keys(conf)),
+            "door_sign_public": central_door_sign_key(conf)[1],
             "pins": pins(state), "recovery": state["recovery"]["recipient"] if state["recovery"] else None,
             "grants": granted(state), "pool": pooled(state), "items": len(items),
             # each secret whose value moves money (MONEY_KEYS): the hub keeps it with the owner, and no default_pool
@@ -3494,6 +3571,12 @@ def intake(conf, req):
             state["values"][ref.lower()] = record   # first: from here no older statement of this login is taken
             keep_state(conf, state)
     saved = store.put(m.group(1).lower(), title, canonical(value), TAKEN, replace=said is not None)
+    if said is not None and saved == "replaced":
+        old_pin = held_door_targets(conf)["targets"].get(ref.lower())
+        new_pref = door_title_prefix(title)
+        if old_pin is not None and new_pref is not None and not (
+                old_pin == new_pref or (new_pref.endswith(":") and old_pin.startswith(new_pref))):
+            clear_door_target(conf, ref.lower())
     pool = state["pool"].get(ref.lower())
     if pool and pool["in"] and moves_money({"value": canonical(value)}):
         # a key that moves money came into a secret of the pool (a replace): out of the pool, which only the owner's own
@@ -3708,12 +3791,18 @@ def central_signed(conf, req, kind):
         if kind == "recovery":
             state["recovery"] = new
         elif kind in ("grant", "ungrant"):
+            if kind == "grant":
+                keep_door_grant(conf, said, req)
             state["grants"][said["login"]][said["agent"]] = new
         elif kind in ("pool", "unpool", "default_pool"):
             state["pool"][said["login"]] = new
         else:
             state["pins"][said["machine"]] = new
         keep_state(conf, state)
+        if kind == "ungrant":
+            keep_door_grant(conf, said, req)
+    if saved == "same" and ((kind == "grant" and said.get("machine") == DOOR_MACHINE) or kind == "ungrant"):
+        keep_door_grant(conf, said, req)
     log(f"{kind} statement of the owner: {saved}")
     answer = {"ok": True, "kind": kind, "saved": saved}
     answer.update({k: said[k] for k in ("machine", "recipient", "login", "agent") if k in said})
@@ -3752,6 +3841,51 @@ def sealable(state, ref, machine):
     return any(g["login"] == ref and g["machine"] == machine for g in grants) or ref in pooled(state)
 
 
+def held_door_grants(conf):
+    """The owner's signed grant statements for the door, kept beside the state so that each copy sealed for the door
+    carries the owner's own signature and cannot be forged or replayed by the hub."""
+    none = {"v": 1, "grants": {}}
+    path = beside(conf, DOOR_GRANTS)
+    if not os.path.lexists(path):
+        return none
+    try:
+        data = json.loads(read_private(path, "door grants"))
+        good = isinstance(data, dict) and set(data) == {"v", "grants"} and data["v"] == 1 \
+            and isinstance(data["grants"], dict) and all(
+                SECRET_REF.fullmatch(ref) and isinstance(held, dict) and all(
+                    AGENT_NAME.match(agent) and isinstance(x, dict)
+                    and set(x) == {"at", "statement", "signature"} and type(x["at"]) is int
+                    and isinstance(x["statement"], str) and isinstance(x["signature"], str)
+                    for agent, x in held.items())
+                for ref, held in data["grants"].items())
+    except (ValueError, Refused):
+        good = False
+    return data if good else none
+
+
+def keep_door_grant(conf, said, req):
+    """Record or clear the owner's signed grant statement when a grant touches DOOR_MACHINE."""
+    path = beside(conf, DOOR_GRANTS)
+    is_door = said.get("machine") == DOOR_MACHINE
+    if not is_door and not os.path.lexists(path):
+        return
+    held = held_door_grants(conf)
+    login, agent = said["login"], said["agent"]
+    if is_door:
+        entry = {"at": said["at"], "statement": req["statement"], "signature": req["signature"]}
+        if held["grants"].get(login, {}).get(agent) == entry:
+            return
+        held["grants"].setdefault(login, {})[agent] = entry
+    else:
+        agents = held["grants"].get(login)
+        if not agents or agent not in agents:
+            return
+        del agents[agent]
+        if not agents:
+            del held["grants"][login]
+    keep_file(path, held, "door grants")
+
+
 def copy_text(item):
     """What a sealed copy of this item of the store holds: its value, byte for byte. A key that this vault made goes
     with no record of its requests, as one member and nothing beside it: {"made": {"password": ..., "url": ...}}. So
@@ -3762,6 +3896,122 @@ def copy_text(item):
     if value is None:
         return item["value"]
     return canonical({MADE: {"password": value["password"], "url": value["url"]}})
+
+
+def held_door_targets(conf):
+    """The first-seen Door target (`db:<name>`, `app:<app>:<NAME>`, `<provider>:<account>`) pinned per login beside the
+    central state, so a compromised hub cannot later re-seal a `db:` or provider secret as an `app:` setting."""
+    none = {"v": 1, "targets": {}}
+    path = beside(conf, DOOR_TARGETS_FILE)
+    if not os.path.lexists(path):
+        return none
+    try:
+        data = json.loads(read_private(path, "door targets"))
+        good = isinstance(data, dict) and set(data) == {"v", "targets"} and data["v"] == 1 \
+            and isinstance(data["targets"], dict) and all(
+                SECRET_REF.fullmatch(ref) and ref == ref.lower() and isinstance(t, str) and DOOR_TARGET.fullmatch(t)
+                for ref, t in data["targets"].items())
+    except (ValueError, Refused):
+        good = False
+    return data if good else none
+
+
+def pin_door_target(conf, ref, target):
+    held = held_door_targets(conf)
+    if held["targets"].get(ref) == target:
+        return
+    held["targets"][ref] = target
+    keep_file(beside(conf, DOOR_TARGETS_FILE), held, "door targets")
+
+
+def clear_door_target(conf, ref):
+    path = beside(conf, DOOR_TARGETS_FILE)
+    if not os.path.lexists(path):
+        return
+    held = held_door_targets(conf)
+    if held["targets"].pop(ref, None) is not None:
+        keep_file(path, held, "door targets")
+
+
+def door_title_prefix(title):
+    """Expected target prefix inferred from a stored item's title (`DOOR_DB_...`, `DOOR_APP_...`, `DOOR_CLOUDFLARE_...`),
+    or exact target when the title itself matches DOOR_TARGET; None when the title is a free-text human label."""
+    if not isinstance(title, str):
+        return None
+    if DOOR_TARGET.fullmatch(title):
+        return title
+    if title.startswith("DOOR_DB_"):
+        return "db:"
+    if title.startswith("DOOR_APP_"):
+        return "app:"
+    for prov in DOOR_PROVIDERS:
+        if title.startswith("DOOR_" + prov.upper() + "_"):
+            return prov + ":"
+    return None
+
+
+def door_copy_text(conf, state, ref, found, req):
+    """What a copy sealed for DOOR_MACHINE holds: the stored item with `door_envelope` binding (fleet, machine, login,
+    pinned target, value sha256, central_vault's P-256 signature over those fields, and the owner's signed grant
+    statement when held). Keeping `password` at the top level lets a pre-R06 door open the copy during initial rollout
+    while an R06 door verifies `central_sig` and rejects unsigned or replayed copies."""
+    req_target = req.get("target")
+    if req_target is not None and not (isinstance(req_target, str) and DOOR_TARGET.fullmatch(req_target)):
+        raise Refused("a door seal target must be db:<name>, app:<app>:<NAME> or <provider>:<account>")
+    title = found["key"] if isinstance(found["key"], str) else ""
+    pinned = held_door_targets(conf)["targets"].get(ref)
+    if pinned is not None:
+        if req_target is not None and req_target != pinned:
+            raise Refused("this secret is already bound to another door target")
+        target = pinned
+    else:
+        target = req_target if req_target is not None else (title if DOOR_TARGET.fullmatch(title) else None)
+    expected = door_title_prefix(title)
+    if expected is not None and target is not None:
+        if (":" in expected and not expected.endswith(":") and target != expected) \
+                or (expected.endswith(":") and not target.startswith(expected)):
+            raise Refused("the door seal target does not match the secret's kind")
+    if target is not None and pinned != target:
+        pin_door_target(conf, ref, target)
+    raw = copy_text(found)
+    try:
+        item = json.loads(raw)
+    except ValueError:
+        item = None
+    has_password = isinstance(item, dict) and "made" not in item and isinstance(item.get("password"), str) \
+        and bool(item["password"].strip())
+    secret = item["password"] if has_password else raw
+    value_sha256 = hashlib.sha256(secret.strip().encode("utf-8")).hexdigest()
+    item_sha256 = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    grant_rec = None
+    live_grants = state["grants"].get(ref) or {}
+    saved_grants = held_door_grants(conf)["grants"].get(ref) or {}
+    for agent, live in sorted(live_grants.items()):
+        cand = saved_grants.get(agent)
+        if live.get("machine") == DOOR_MACHINE and cand and cand["at"] == live.get("at"):
+            grant_rec = {"statement": cand["statement"], "signature": cand["signature"]}
+            break
+    now_ts = int(time.time())
+    # The title and the login's shape are signed too: a copy with no target (a database's or a GitHub App's key, which
+    # the hub seals before the door names it) can then go into no app's setting (door.py, open_door_copy, setting).
+    signed_obj = {"v": 1, "kind": "door-envelope", "fleet": conf["fleet"], "machine": DOOR_MACHINE, "login": ref,
+                  "sha256": value_sha256, "item_sha256": item_sha256, "at": now_ts, "title": title,
+                  "login_shaped": login_shaped(raw)}
+    if target is not None:
+        signed_obj["target"] = target
+    sign_stmt = canonical(signed_obj)
+    scalar, pub_b64 = central_door_sign_key(conf)
+    sig_b64 = p256_sign_der_b64(scalar, sign_stmt)
+    envelope = {"v": 1, "fleet": conf["fleet"], "machine": DOOR_MACHINE, "login": ref, "title": title,
+                "sha256": value_sha256, "item_sha256": item_sha256, "at": now_ts,
+                "central_pub": pub_b64, "central_statement": sign_stmt, "central_sig": sig_b64}
+    if target is not None:
+        envelope["target"] = target
+    if grant_rec is not None:
+        envelope["grant"] = grant_rec
+    if has_password:
+        return canonical(dict(item, **{DOOR_ENVELOPE: envelope}))
+    return canonical({"password": raw, DOOR_ENVELOPE: envelope})
 
 
 def seal(conf, req):
@@ -3796,7 +4046,8 @@ def seal(conf, req):
     if found["note"] == MADE and req.get("made_keys") is not True:
         raise Refused("this vault made this key, and the request does not say that the vault which takes the copy "
                       "keeps such a key out of sessions, so it is not sealed")
-    r = run([conf["age"], "-a", "-r", pin["recipient"]], copy_text(found))
+    plain = door_copy_text(conf, state, ref.lower(), found, req) if machine == DOOR_MACHINE else copy_text(found)
+    r = run([conf["age"], "-a", "-r", pin["recipient"]], plain)
     if r is None or r.returncode != 0 or ARMOR not in r.stdout:
         raise Refused("the login could not be sealed for this machine")
     if any(value in r.stdout for value in plain_values(found["value"])):
@@ -3867,6 +4118,7 @@ def remove(conf, req):
         state["removed"][ref] = int(time.time())
         keep_state(conf, state)
     removed = store.remove(m.group(1).lower(), note)
+    clear_door_target(conf, ref)
     log(f"remove: {ref} {removed}")
     return {"ok": True, "login": ref, "removed": removed}
 
@@ -4030,7 +4282,8 @@ def handle(conf, line, uid):
     op = req.get("op")
     if conf.get("central") is True:     # the central vault serves its own operations and nothing of a machine's broker,
         return central(conf, req)
-    if op in CENTRAL_OPERATIONS:        # and a machine's broker none of the central vault's
+    if op in CENTRAL_OPERATIONS and not (op == "ungrant" and "machine" not in req and "statement" not in req
+                                         and "signature" not in req):
         raise Refused("unknown operation")
     if op == "status":
         # backend: the store that this broker opens, which is always the fleet's own now. fleet.py's doctor and the
@@ -4096,6 +4349,13 @@ def handle(conf, line, uid):
         return signin(conf, req.get("job"), uid)
     if op == "read":
         return read(conf, req.get("for"), uid)
+    if op == "ungrant":
+        ref = req.get("login")
+        if not (isinstance(ref, str) and SECRET_REF.fullmatch(ref)):
+            raise Refused("an ungrant needs a login")
+        swaps = conf.get("_swaps")
+        cleared = swaps.ungrant(uid, conf["agent"], ref.lower()) if swaps is not None else 0
+        return {"ok": True, "v": PROTOCOL, "login": ref.lower(), "agent": conf["agent"], "cleared": cleared}
     if op == "probe":
         job = req.get("job")
         if not isinstance(job, int) or isinstance(job, bool) or job < 1:
@@ -4348,8 +4608,9 @@ class Broker:
 # serving (hubsetup.vault_program_script).
 #
 # The proxy reads hostile bytes, so it is small and it reads strictly. It reads the CONNECT line, and for a key's
-# site one request head: no byte of an answer, and no byte of a request after its head. A fault in it does not open
-# the store: what it can get is the keys that swap on this machine, and the traffic to their sites.
+# site one request head, and the answer of a request into which it put a key, to put each echoed byte of the key back
+# as its placeholder (swap_relay_down): no byte of a request after its head, and no byte of another answer. A fault in
+# it does not open the store: what it can get is the keys that swap on this machine, and the traffic to their sites.
 SWAP_KEY = "swap"                           # optional, in the broker's configuration: this machine swaps keys
 SWAP_USER = "founderizer-swap"              # the proxy's own user. Not a fleet-* name: the service user can change
                                             # each fleet-* user (fleet-agent-user)
@@ -4390,8 +4651,9 @@ SWAP_REQUEST = re.compile(rb"([A-Z]{1,16}) (/[!-~]{0,8000}|\*) HTTP/1\.1")
 SWAP_HEADER = re.compile(rb"([!#$%&'*+.^_`|~0-9A-Za-z-]{1,256}):[ \t]*"
                          rb"((?:[!-~\x80-\xff](?:[ \t!-~\x80-\xff]*[!-~\x80-\xff])?)?)[ \t]*")
 # One request for each connection to a key's site, so these headers of the client are not passed: the proxy says
-# `Connection: close` itself, and no upgrade to another protocol goes through it.
-SWAP_NOT_PASSED = (b"connection", b"proxy-connection", b"proxy-authorization", b"keep-alive", b"upgrade")
+# `Connection: close` itself, and no upgrade to another protocol goes through it. Nor TE, a field of one hop (RFC 9110
+# 10.1.4): a site that it asks for a transfer coding other than chunked sends an answer that the proxy cannot read.
+SWAP_NOT_PASSED = (b"connection", b"proxy-connection", b"proxy-authorization", b"keep-alive", b"upgrade", b"te")
 # No key goes into a request with one of these methods: a server answers TRACE (and the older TRACK) with the request
 # that it got, headers and all, and many servers have it on.
 SWAP_NO_KEY_METHODS = (b"TRACE", b"TRACK", b"CONNECT")
@@ -4423,13 +4685,20 @@ SWAP_NO_HUB = ("The vault did not put the key into this request: the hub did not
                "sent. Try again.")
 SWAP_NO_VAULT = "The vault's proxy got no answer from this machine's vault. Nothing was sent. Try again."
 SWAP_BUSY = "The vault's proxy has too many connections of this user. Close some, and try again."
+SWAP_UNSCRUBBED = ("The vault's proxy could not check this answer of the key's site for the key, so it passed "
+                   "none of it.")
 SWAP_CALL = ("On this machine the vault sends this key only to the key's own site, in the key's own form, as its proxy "
              "does. Nothing was sent.")
 MINT_SITE = ("This saved item's address is not at the site of its key, where the hub makes this token only. Nothing was "
              "sent.")         # the helper finds lifecycle.MINT_OFF_SITE in it, and leaves only that server out
 SWAP_ROOM = 256                             # questions of the proxy that the broker answers at one time
-SWAP_KEPT = 60                              # seconds: the hub's yes to a use of a placeholder counts while the hub
+SWAP_KEPT = 5                               # seconds: the hub's yes to a use of a placeholder counts while the hub
                                             # does not answer, from the moment that its question left (Swaps.said)
+SWAP_SITES_MAX = 16                         # hosts that one placeholder may bind at most
+SWAP_SCRUB_MIN = 8                          # minimum byte length of a real key scrubbed from echoed response bodies
+SWAP_SCRUB_MAX = 4 * 1024 * 1024            # bytes of an answer's body that the proxy reads whole to scrub it: one
+                                            # with a length up to it, and a gzip or deflate one (no larger one goes)
+SWAP_SCRUB_IDLE = 300                       # seconds in which a scrubbed request and its answer move no byte: it ends
 
 
 def swap_shape(part):
@@ -4477,6 +4746,64 @@ def swap_site(value):
         return None
     host = host[:-1] if host.endswith(".") else host
     return (host, port or 443) if SWAP_HOST.fullmatch(host) else None
+
+
+def _swap_site_item(item, allow_host=False):
+    if isinstance(item, (list, tuple)) and len(item) == 2 and isinstance(item[0], str) \
+            and SWAP_HOST.fullmatch(item[0]) and type(item[1]) is int and 0 < item[1] < 65536:
+        return (item[0], item[1])
+    if not isinstance(item, str):
+        return None
+    text = item.strip()
+    if not text:
+        return None
+    if allow_host and "://" not in text:
+        text = "https://" + text
+    return swap_site(text)
+
+
+def swap_sites(site=None, sites=None):
+    """[(host, port), ...] of one or more swap sites (1..SWAP_SITES_MAX, deduplicated in order), or None when invalid.
+    `site` accepts a single https URL, a comma-separated list of sites/hosts, or a list of sites/hosts; `sites`
+    accepts a list or comma-separated string of https URLs or host[:port] names."""
+    parsed = []
+    if site is not None:
+        if isinstance(site, (list, tuple)):
+            if not site:
+                return None
+            raw = [_swap_site_item(x, allow_host=True) for x in site]
+        elif isinstance(site, str) and "," in site:
+            parts = [p.strip() for p in site.split(",")]
+            if not parts or any(not p for p in parts):
+                return None
+            raw = [_swap_site_item(p, allow_host=True) for p in parts]
+        else:
+            raw = [swap_site(site)]
+        if any(x is None for x in raw):
+            return None
+        parsed.extend(raw)
+    if sites is not None:
+        if isinstance(sites, str):
+            parts = [p.strip() for p in sites.split(",")] if sites.strip() else []
+            if not parts or any(not p for p in parts):
+                return None
+            raw = [_swap_site_item(p, allow_host=True) for p in parts]
+        elif isinstance(sites, (list, tuple)) and sites:
+            raw = [_swap_site_item(x, allow_host=True) for x in sites]
+        else:
+            return None
+        if any(x is None for x in raw):
+            return None
+        parsed.extend(raw)
+    out = list(dict.fromkeys(parsed))
+    return out if 1 <= len(out) <= SWAP_SITES_MAX else None
+
+
+def entry_sites(entry):
+    """[(host, port), ...] bound to one placeholder entry."""
+    if "sites" in entry:
+        return [(h, p) for h, p in entry["sites"]]
+    return [(entry["host"], entry["port"])]
 
 
 def swap_form(form, full=False):
@@ -4534,8 +4861,8 @@ class Swaps:
 
     def __init__(self, path):
         self.path, self.lock = path, threading.Lock()
-        self.answers = {}       # {placeholder: ((the entry of the kept yes, when its question left) or None,
-                                #                when the question of the newest no left, or None)}
+        self.answers = {}       # {placeholder: ({(host, port): (the entry of the kept yes, when its question
+                                #                left)} or None, when the question of the newest no left, or None)}
         info = os.stat(os.path.dirname(os.path.abspath(path)))
         if info.st_uid != os.getuid() or info.st_mode & 0o077:
             raise Refused("the vault's state folder must belong to the vault user and have mode 700")
@@ -4543,6 +4870,15 @@ class Swaps:
             self.entries = self.load()
         except (OSError, ValueError):
             raise Refused("the vault's list of placeholders cannot be read") from None
+
+    @staticmethod
+    def _valid_sites_field(sites, host, port):
+        return (isinstance(sites, list) and 2 <= len(sites) <= SWAP_SITES_MAX
+                and all(isinstance(s, list) and len(s) == 2 and isinstance(s[0], str)
+                        and SWAP_HOST.fullmatch(s[0]) and type(s[1]) is int
+                        and 0 < s[1] < 65536 for s in sites)
+                and len({(s[0], s[1]) for s in sites}) == len(sites)
+                and sites[0] == [host, port])
 
     def load(self):
         try:
@@ -4557,33 +4893,64 @@ class Swaps:
             entries = json.loads(f.read().decode())
         if not isinstance(entries, dict) or not all(
                 isinstance(p, str) and PLACEHOLDER.fullmatch(p) and isinstance(e, dict)
-                and set(e) - {"off"} == self.FIELDS and e.get("off", True) is True
+                and set(e) - {"off", "sites"} == self.FIELDS and e.get("off", True) is True
                 and type(e["uid"]) is int and isinstance(e["user"], str) and 0 < len(e["user"]) <= 64
                 and isinstance(e["agent"], str) and AGENT_NAME.fullmatch(e["agent"])
                 and isinstance(e["login"], str) and SECRET_REF.fullmatch(e["login"]) and isinstance(e["host"], str)
                 and SWAP_HOST.fullmatch(e["host"]) and type(e["port"]) is int and 0 < e["port"] < 65536
                 and swap_form(e["form"]) and isinstance(e["token"], str) and SWAP_TOKEN.fullmatch(e["token"])
+                and ("sites" not in e or self._valid_sites_field(e["sites"], e["host"], e["port"]))
                 for p, e in entries.items()):
             raise ValueError()
+        sites_path = self.path + ".sites"
+        if os.path.lexists(sites_path):
+            sfd = os.open(sites_path, os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(sfd, "rb") as sf:
+                sinfo = os.fstat(sf.fileno())
+                if not stat.S_ISREG(sinfo.st_mode) or sinfo.st_uid != os.getuid() or sinfo.st_mode & 0o077 \
+                        or sinfo.st_size > self.LIMIT:
+                    raise ValueError()
+                extra = json.loads(sf.read().decode())
+            if not isinstance(extra, dict) or not all(isinstance(p, str) and PLACEHOLDER.fullmatch(p) for p in extra):
+                raise ValueError()
+            # The sites file is written first: after a stop between the two writes, or a release back and forth, a
+            # list there can name another first site than its entry. Such a list binds nothing (the entry keeps its
+            # one site), and the other placeholders stay.
+            for p, s in extra.items():
+                if p in entries and self._valid_sites_field(s, entries[p]["host"], entries[p]["port"]):
+                    entries[p] = dict(entries[p], sites=s)
         return entries
 
     def keep(self, entries):
-        """Write the list whole: a new file of mode 600, made complete beside the old one and then put in its place.
-        A kept yes ends here when its entry changes or goes off: the hub's no to a use, a take-back of the value, a
-        read that names the key with a site no more and a read that gives a new token are each the hub's own word.
-        It ends before the write, so a list that cannot be written keeps no yes: each change of an entry counts as a
-        no at this moment, so a slow yes to a question from before the change is not kept either (said). A new
-        placeholder gets no such no: no question can be out for it yet."""
+        """Write the list whole: `swaps.json` keeps only `FIELDS | {"off"}` so a one-release rollback loads cleanly,
+        while optional multi-host `sites` lists go in `swaps.json.sites` (mode 600). A kept yes ends here when its
+        entry changes or goes off."""
         now = time.monotonic()
         self.answers = {n: (None, now) if self.entries.get(n) != entries[n] else a
                         for n, a in self.answers.items() if n in entries}
         self.answers.update((n, (None, now)) for n, e in entries.items()
                             if n not in self.answers and n in self.entries and self.entries[n] != e)
+        plain_entries = {p: {k: v for k, v in e.items() if k != "sites"} for p, e in entries.items()}
+        extra_sites = {p: e["sites"] for p, e in entries.items() if "sites" in e}
         temp = self.path + ".new"
+        sites_path = self.path + ".sites"
+        sites_temp = sites_path + ".new"
         try:
+            if extra_sites:
+                sfd = os.open(sites_temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+                with os.fdopen(sfd, "wb") as sf:
+                    sf.write(json.dumps(extra_sites, sort_keys=True).encode())
+                    sf.flush()
+                    os.fsync(sf.fileno())
+                os.replace(sites_temp, sites_path)
+            else:
+                try:
+                    os.unlink(sites_path)
+                except FileNotFoundError:
+                    pass
             fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
             with os.fdopen(fd, "wb") as f:
-                f.write(json.dumps(entries, sort_keys=True).encode())
+                f.write(json.dumps(plain_entries, sort_keys=True).encode())
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(temp, self.path)
@@ -4591,14 +4958,19 @@ class Swaps:
             raise Refused("the vault could not keep its list of placeholders") from None
         self.entries = entries
 
-    def place(self, uid, agent, login, host, port, form, token):
-        """The placeholder of this OS user, agent and key, with the site, the form and the token that the hub names
+    def place(self, uid, agent, login, host, port, form, token, sites=None):
+        """The placeholder of this OS user, agent and key, with the site(s), the form and the token that the hub names
         now. A new one is made only when the list has none for them; one that was switched off is on again."""
         user = swap_user(uid)
         if not user:
             raise Refused("the vault does not know the OS user that asks for this key")
-        entry = {"uid": uid, "user": user, "agent": agent, "login": login, "host": host, "port": port, "form": form,
-                 "token": token}
+        norm = [(host, port)] if sites is None else swap_sites(sites=sites)
+        if not norm:
+            raise Refused("the vault got no valid sites for this key")
+        entry = {"uid": uid, "user": user, "agent": agent, "login": login, "host": norm[0][0], "port": norm[0][1],
+                 "form": form, "token": token}
+        if len(norm) > 1:
+            entry["sites"] = [[h, p] for h, p in norm]
         with self.lock:
             for name, old in self.entries.items():
                 if (old["uid"], old["agent"], old["login"]) == (uid, agent, login):
@@ -4642,6 +5014,21 @@ class Swaps:
             if off:
                 self.keep(dict(self.entries, **off))
 
+    def ungrant(self, uid, agent, login):
+        """Immediately switch off and clear any cached SWAP_KEPT answer for `(agent, login)` of this OS user."""
+        user = swap_user(uid)
+        with self.lock:
+            matched = [name for name, e in self.entries.items()
+                       if e["login"] == login and e["agent"] == agent
+                       and (e["uid"] == uid or (user is not None and e["user"] == user))]
+            off = {name: dict(self.entries[name], off=True) for name in matched if not self.entries[name].get("off")}
+            if off:
+                self.keep(dict(self.entries, **off))
+            stamp = time.monotonic()
+            for name in matched:
+                self.answers[name] = (None, stamp)
+            return len(matched)
+
     def waiting(self, login):
         """The placeholders of this key that are off, as copies: {placeholder: entry}."""
         with self.lock:
@@ -4655,35 +5042,43 @@ class Swaps:
                 self.keep(dict(self.entries, **{name: {k: v for k, v in entry.items() if k != "off"}}))
 
     def site(self, uid, host, port):
-        """True when this host and port are the site of a placeholder of this OS user that is not switched off."""
+        """True when this host and port are a site of a placeholder of this OS user that is not switched off."""
         user = swap_user(uid)
         with self.lock:
-            return any((e["uid"], e["user"], e["host"], e["port"]) == (uid, user, host, port) and not e.get("off")
+            return any((e["uid"], e["user"]) == (uid, user) and not e.get("off") and (host, port) in entry_sites(e)
                        for e in self.entries.values())
 
     def get(self, name):
         with self.lock:
             entry = self.entries.get(name)
-            return dict(entry) if entry else None
+            return dict(entry, **({"sites": [list(s) for s in entry["sites"]]} if "sites" in entry else {})) \
+                if entry else None
 
-    def said(self, name, entry, asked, yes):
-        """The hub's answer to a use of this placeholder, whose question left at `asked` (time.monotonic()). Each
-        answer that is not a yes ends the kept yes, whatever the age of its question. A yes is kept for the entry as
-        it was asked about, when the list still has it so, and only when its question left after the question of each
-        no to this placeholder: so a slow yes does not come back after the hub's no to a newer question."""
+    def said(self, name, entry, asked, yes, host=None, port=None):
+        """The hub's answer to a use of this placeholder at one origin (host, port: the entry's own when None), whose
+        question left at `asked` (time.monotonic()). Each answer that is not a yes ends every kept yes of the
+        placeholder, whatever the age of its question and its origin. A yes is kept for its own origin only, for the
+        entry as it was asked about, when the list still has it so, and only when its question left after the question
+        of each no to this placeholder: so a slow yes does not come back after the hub's no to a newer question, and a
+        yes for one site of a key of several sites counts for no other site."""
+        where = (entry["host"], entry["port"]) if host is None else (host, port)
         with self.lock:
             kept, no = self.answers.get(name, (None, None))
+            kept = kept or {}
             if not yes:
                 self.answers[name] = (None, asked if no is None else max(no, asked))
-            elif (no is None or asked > no) and (kept is None or asked >= kept[1]) and self.entries.get(name) == entry:
-                self.answers[name] = ((dict(entry), asked), no)
+            elif (no is None or asked > no) and (where not in kept or asked >= kept[where][1]) \
+                    and self.entries.get(name) == entry:
+                self.answers[name] = ({**kept, where: (dict(entry), asked)}, no)
 
-    def kept_yes(self, name, entry):
-        """The seconds since the question of the hub's kept yes for this placeholder left, when that yes counts now: it
-        is for this entry as a whole (uid, user, agent, login, host, port, form, token), the list has the entry so and
-        on, and it is less than SWAP_KEPT seconds old. Else None. A use of it does not renew it."""
+    def kept_yes(self, name, entry, host=None, port=None):
+        """The seconds since the question of the hub's kept yes for this placeholder at this origin (host, port: the
+        entry's own when None) left, when that yes counts now: it is for this origin, for this entry as a whole (uid,
+        user, agent, login, host, port, form, token), the list has the entry so and on, and it is less than SWAP_KEPT
+        seconds old. Else None. A use of it does not renew it."""
+        where = (entry["host"], entry["port"]) if host is None else (host, port)
         with self.lock:
-            kept, now = self.answers.get(name, (None, None))[0], time.monotonic()
+            kept, now = (self.answers.get(name, (None, None))[0] or {}).get(where), time.monotonic()
             if kept and kept[0] == entry == self.entries.get(name) and 0 <= now - kept[1] < SWAP_KEPT:
                 return now - kept[1]
             return None
@@ -4706,7 +5101,7 @@ def with_swaps(conf):
         return dict(conf, _swap={})
 
 
-def swap_asks(conf, entry, use=True):
+def swap_asks(conf, entry, use=True, host=None, port=None):
     """Ask the hub now whether the agent of this placeholder reads its key at its site and in its form: (the code,
     whether the hub named the agent's OS user). 200 for the hub's exact yes, the hub's code for each other answer (0
     for a yes that is not exact, a body that is not JSON, and the hub's refusal of an agent key), None only when no
@@ -4718,7 +5113,9 @@ def swap_asks(conf, entry, use=True):
     machine (the owner renames an agent, and then gives its old name to another one), and then the hub's yes for
     the name is a yes for the new holder. So a yes that names another OS user than the entry's is the hub's no for
     this entry (409). A hub from before this answer names none."""
-    asked = {"login": entry["login"], "site": "https://" + swap_origin(entry["host"], entry["port"]),
+    ask_host = entry["host"] if host is None else host
+    ask_port = entry["port"] if port is None else port
+    asked = {"login": entry["login"], "site": "https://" + swap_origin(ask_host, ask_port),
              "form": entry["form"], "swap": entry["token"]}
     if not use:
         asked["use"] = False
@@ -4757,10 +5154,15 @@ def swap_given(conf, login):
         return
     try:
         for name, entry in sorted(swaps.waiting(login).items()):
-            code, named = swap_asks(conf, entry, use=False)
-            if code is None:
+            # each site that the placeholder binds: one on again opens all of them, so the hub's yes is for each one
+            said = []
+            for h, pt in entry_sites(entry):
+                said.append(swap_asks(conf, entry, use=False, host=h, port=pt))
+                if said[-1] != (200, True):
+                    break
+            if (None, False) in said:
                 return                  # the hub does not answer now: the agent's next read switches it on
-            if code == 200 and named:
+            if all(one == (200, True) for one in said):
                 try:
                     swaps.on(name, entry)
                 except Refused:
@@ -4785,20 +5187,21 @@ def swap_value(conf, uid, host, port, name, form):
     """The header value of this placeholder, for the swap proxy: it must be a placeholder of this OS user (by number
     and by name) and of this host that is not switched off, the proxy must have found it in the form of that key, and
     the hub must say now that its agent still reads its key at this site. When no answer of the hub comes (a hub that
-    restarts for a release is silent for 2 to 3.4 seconds), its yes to an earlier use of this placeholder counts for
-    SWAP_KEPT seconds from the moment that the question of that yes left, for this entry as a whole and while the
-    entry stays on and the same (Swaps.said, kept_yes). A use of it does not renew it, and each answer of the hub that
-    is not a yes ends it. With no such yes, a hub that does not answer is a refusal. Then the value is read from the
-    store. No lock of the broker is held here: the hub call must not wait for another operation, and the store is one
-    file that a save puts in place whole. A refusal has one fixed code and no value: "refused" or "hub"."""
+    restarts for a release is silent for 2 to 3.4 seconds), its yes to an earlier use of this placeholder at this same
+    origin (host and port) counts for SWAP_KEPT seconds from the moment that the question of that yes left, for this
+    entry as a whole and while the entry stays on and the same (Swaps.said, kept_yes). A use of it does not renew it,
+    and each answer of the hub that is not a yes ends it. With no such yes, a hub that does not answer is a refusal.
+    Then the value is read from the store. No lock of the broker is held here: the hub call must not wait for another
+    operation, and the store is one file that a save puts in place whole. A refusal has one fixed code and no value:
+    "refused" or "hub"."""
     entry = conf["_swaps"].get(name) if isinstance(name, str) and PLACEHOLDER.fullmatch(name) else None
-    if not entry or entry.get("off") or (entry["uid"], entry["user"], entry["host"], entry["port"], entry["form"]) != (
-            uid, swap_user(uid), host, port, form):
+    if not entry or entry.get("off") or (entry["uid"], entry["user"], entry["form"]) != (
+            uid, swap_user(uid), form) or (host, port) not in entry_sites(entry):
         return {"ok": False, "code": "refused"}
     swaps, asked = conf["_swaps"], time.monotonic()
-    code, _named = swap_asks(conf, entry)   # the entry's host, port and form are the ones of this request (above)
+    code, _named = swap_asks(conf, entry, host=host, port=port)
     if code is None:
-        age = swaps.kept_yes(name, entry)
+        age = swaps.kept_yes(name, entry, host, port)       # a yes for this origin: one for another site counts not
         if age is None:
             return {"ok": False, "code": "hub"}
         # the proof at a release reads this line: the agent, the key's reference and the age, and no value, no token
@@ -4806,7 +5209,8 @@ def swap_value(conf, uid, host, port, name, form):
         log(f"swap: the hub did not answer, so its yes of {age:.1f} seconds ago counts for the agent {entry['agent']} "
             f"and the key {entry['login']}")
     else:
-        swaps.said(name, entry, asked, code == 200)     # in memory, before the list is written: the no always ends it
+        swaps.said(name, entry, asked, code == 200, host, port)     # in memory, before the list is written: a no
+        # ends each kept yes of the placeholder
         if code != 200:
             # Only the hub's 409 switches off: this agent does not read this key so now, or its name is another OS
             # user's agent now. Not a 404: a hub that does not know the route gives one too, and so would switch off
@@ -4824,7 +5228,7 @@ def swap_value(conf, uid, host, port, name, form):
             # a session only; call_api with a login ("Uses it") goes through `send` as before.
             return {"ok": False, "code": "refused"}
         made = made_login(stored)
-        if made is not None and swap_site(made["url"]) != (host, port):
+        if made is not None and (entry_sites(entry) != [(host, port)] or swap_site(made["url"]) != (host, port)):
             # A key that the fleet made, the second wall of `read`: only into a request to its own site. A delivery
             # can put such a value under the reference of a placeholder that a read made for another site.
             return {"ok": False, "code": "refused"}
@@ -4862,15 +5266,16 @@ def swap_call(conf, confirmed, call, login):
     through goes nowhere), and with no header of the agent's that a site reads as the key's own (`_` read as `-`), which
     it could join to the key. A key of another form goes through the proxy only. True on a machine that does not swap,
     and for a key that the hub names no site for: as before."""
-    if "_swap" not in conf or confirmed.get("site") is None:
+    if "_swap" not in conf or (confirmed.get("site") is None and confirmed.get("sites") is None):
         return True
-    site, where = swap_site(confirmed.get("site")), origin(login.get("url") or "")
+    sites = swap_sites(confirmed.get("site"), confirmed.get("sites"))
+    where = origin(login.get("url") or "")
     form, auth = confirmed.get("form"), call["auth"]
     named = form[len(SWAP_HEADER_FORM):] if isinstance(form, str) and form.startswith(SWAP_HEADER_FORM) else None
     fits = ({"bearer": "bearer", "basic-password": "basic"}.get(form) == auth or
             named is not None and swap_form(form, full=True) and isinstance(auth, str) and auth.lower() == form and
             not any(str(n).lower().replace("_", "-") == named for n in (call.get("headers") or {})))
-    return bool(site and where and where[2] == "https://" + swap_origin(*site) and fits)
+    return bool(sites and where and any(where[2] == "https://" + swap_origin(*s) for s in sites) and fits)
 
 
 def swap_handle(conf, line):
@@ -5047,6 +5452,680 @@ def swap_put(headers, name, value, form=None):
             text = new
         out.append((header, text))
     return out
+
+
+def swap_scrub_pairs(name, value, form=None, before=None, after=None):
+    """[(needle_bytes, replacement_bytes), ...] for a real secret of >= SWAP_SCRUB_MIN bytes, longest needle first."""
+    raw = value.encode("utf-8")
+    if len(raw) < SWAP_SCRUB_MIN:
+        return []
+    place = name.encode("ascii")
+    found = {raw: place}
+    escaped = json.dumps(value)[1:-1].encode("utf-8")
+    if len(escaped) >= SWAP_SCRUB_MIN and escaped != raw:
+        found[escaped] = place
+    if "/" in value:
+        for slash_form in (escaped.replace(b"/", b"\\/"), raw.replace(b"/", b"\\/")):
+            if len(slash_form) >= SWAP_SCRUB_MIN and slash_form != raw:
+                found[slash_form] = place
+    quoted = urllib.parse.quote(value, safe="").encode("ascii")
+    if len(quoted) >= SWAP_SCRUB_MIN and quoted != raw:
+        found[quoted] = place
+    if form in ("basic-user", "basic-password") and before and after:
+        orig_auth = next((v[6:].strip() for n, v in before if n.lower() == b"authorization"
+                          and v[:6].lower() == b"basic "), None)
+        sent_auth = next((v[6:].strip() for n, v in after if n.lower() == b"authorization"
+                          and v[:6].lower() == b"basic "), None)
+        if orig_auth and sent_auth and len(sent_auth) >= SWAP_SCRUB_MIN and sent_auth != orig_auth:
+            found[sent_auth] = orig_auth
+            if b"/" in sent_auth:       # base64 has "/", which JSON may write as "\/"
+                found[sent_auth.replace(b"/", b"\\/")] = orig_auth.replace(b"/", b"\\/")
+    return sorted(found.items(), key=lambda kv: -len(kv[0]))
+
+
+def swap_accept_encoding(values):
+    """The Accept-Encoding of a request whose answer the proxy scrubs, from the client's own (`values`, its header
+    lines): `identity` whenever the client takes an answer with no coding (RFC 9110 12.5.3: no field, or no
+    `identity;q=0`, nor `*;q=0` without an entry for identity), which the proxy scrubs as it streams, at any size;
+    else the codings among gzip, x-gzip and deflate that the client takes, which the proxy reads whole up to
+    SWAP_SCRUB_MAX. None when it takes none of those: no answer could be checked, and the request does not go."""
+    weights = {}
+    for value in values:
+        for part in value.decode("latin-1").split(","):
+            token, _, params = part.partition(";")
+            token = token.strip().lower()
+            if not token or token in weights:
+                continue
+            q = 1.0
+            for param in params.split(";"):
+                key, _, number = param.partition("=")
+                if key.strip().lower() == "q":
+                    found = re.fullmatch(r"\s*(0(?:\.[0-9]{0,3})?|1(?:\.0{0,3})?)\s*", number)
+                    q = float(found.group(1)) if found else 1.0
+            weights[token] = q
+    if weights.get("identity", weights.get("*", 1.0)) > 0:
+        return "identity"
+    taken = [coding for coding in ("gzip", "x-gzip", "deflate") if weights.get(coding, weights.get("*", 0.0)) > 0]
+    return ", ".join(taken) or None
+
+
+def swap_scrub_bytes(data, pairs):
+    out = data
+    for needle, repl in pairs:
+        if needle in out:
+            out = out.replace(needle, repl)
+    return out
+
+
+def swap_tail_keep(data, needles):
+    """Longest trailing byte count of `data` that is a proper prefix of any needle in `needles`."""
+    if not data or not needles:
+        return 0
+    most = min(len(data), max(len(n) - 1 for n in needles))
+    for k in range(most, 0, -1):
+        suffix = data[-k:]
+        if any(n.startswith(suffix) for n in needles):
+            return k
+    return 0
+
+
+def swap_inflate(data, encoding):
+    """The whole decoded body of a gzip or deflate answer (each member of a gzip body), or None when it is not whole
+    streams of that coding, or decodes to more than SWAP_SCRUB_MAX bytes: such a body cannot be checked for the key."""
+    if not data:
+        return b""
+    tries = (16 + zlib.MAX_WBITS,) if encoding in ("gzip", "x-gzip") else (zlib.MAX_WBITS, -zlib.MAX_WBITS)
+    for wbits in tries:                 # deflate: zlib's format, or a raw stream as some servers send it
+        plain, rest = bytearray(), data
+        try:
+            while True:
+                dec = zlib.decompressobj(wbits)
+                plain += dec.decompress(rest, SWAP_SCRUB_MAX + 1 - len(plain))
+                if dec.unconsumed_tail or len(plain) > SWAP_SCRUB_MAX:
+                    return None
+                plain += dec.flush()
+                if len(plain) > SWAP_SCRUB_MAX:
+                    return None
+                if not dec.eof:
+                    raise zlib.error("the stream ends early")
+                rest = dec.unused_data
+                if not rest:
+                    return bytes(plain)
+                if wbits != 16 + zlib.MAX_WBITS:
+                    raise zlib.error("bytes after the stream")
+        except zlib.error:
+            continue
+    return None
+
+
+def swap_scrub_compressed(data, encoding, pairs):
+    """A gzip or deflate body (swap_inflate) with each echoed byte of the key put back as its placeholder, coded again;
+    the body as it came when it holds none. None when it cannot be decoded whole: then none of it goes on."""
+    plain = swap_inflate(data, encoding)
+    if plain is None:
+        return None
+    scrubbed = swap_scrub_bytes(plain, pairs)
+    if scrubbed == plain:
+        return data
+    return gzip.compress(scrubbed) if encoding in ("gzip", "x-gzip") else zlib.compress(scrubbed)
+
+
+def swap_stream_chunks(site, client, rest, pairs):
+    """Decode HTTP/1.1 chunked body on the fly, scrub echoed secrets across chunk boundaries, and emit valid chunks.
+    On premature upstream EOF or oversized trailers, return without emitting `0\\r\\n\\r\\n` so the client sees truncation."""
+    buf = bytearray(rest)
+    needles = [n for n, _ in pairs]
+    carry = b""
+
+    def read_line():
+        while b"\r\n" not in buf:
+            if len(buf) > 16384:
+                return None
+            more = site.recv(65536)
+            if not more:
+                return None
+            buf.extend(more)
+        idx = buf.index(b"\r\n")
+        line = bytes(buf[:idx])
+        del buf[:idx + 2]
+        return line
+
+    def read_exact(n):
+        while len(buf) < n:
+            more = site.recv(min(65536, max(4096, n - len(buf))))
+            if not more:
+                out = bytes(buf)
+                buf.clear()
+                return out
+            buf.extend(more)
+        out = bytes(buf[:n])
+        del buf[:n]
+        return out
+
+    while True:
+        line = read_line()
+        if line is None:
+            return
+        try:
+            size = int(line.split(b";", 1)[0].strip(), 16)
+        except ValueError:
+            return
+        if size < 0:
+            return
+        if size == 0:
+            if carry:
+                flushed = swap_scrub_bytes(carry, pairs)
+                if flushed:
+                    client.sendall((b"%x\r\n" % len(flushed)) + flushed + b"\r\n")
+            trailers = []
+            trailer_bytes = 0
+            while True:
+                tline = read_line()
+                if tline is None:
+                    return
+                if tline == b"":
+                    break
+                if len(trailers) >= 64 or trailer_bytes + len(tline) + 2 > 16384:
+                    return
+                trailer_bytes += len(tline) + 2
+                trailers.append(swap_scrub_bytes(tline, pairs) + b"\r\n")
+            client.sendall(b"0\r\n" + b"".join(trailers) + b"\r\n")
+            return
+        remaining = size
+        while remaining > 0:
+            want = min(65536, remaining)
+            piece = read_exact(want)
+            if not piece:
+                return
+            remaining -= len(piece)
+            scrubbed = swap_scrub_bytes(carry + piece, pairs)
+            keep = swap_tail_keep(scrubbed, needles)
+            emit, carry = (scrubbed[:-keep], scrubbed[-keep:]) if keep else (scrubbed, b"")
+            if emit:
+                client.sendall((b"%x\r\n" % len(emit)) + emit + b"\r\n")
+            if len(piece) < want:
+                return
+        if read_exact(2) != b"\r\n":
+            return
+
+
+def swap_decode_chunks_bounded(site, rest, limit):
+    """Read a complete chunked body up to `limit` bytes: (decoded_bytes, trailers_bytes) or (None, raw_seen)."""
+    buf = bytearray(rest)
+    raw_seen = bytearray(rest)
+    decoded = bytearray()
+    wire_cap = limit + 65536
+
+    def more_bytes():
+        if len(raw_seen) > wire_cap:
+            return b""
+        chunk = site.recv(65536)
+        if chunk:
+            buf.extend(chunk)
+            raw_seen.extend(chunk)
+        return chunk
+
+    while True:
+        if len(raw_seen) > wire_cap:
+            return None, bytes(raw_seen)
+        while b"\r\n" not in buf:
+            if len(buf) > 16384 or not more_bytes():
+                return None, bytes(raw_seen)
+        idx = buf.index(b"\r\n")
+        line = bytes(buf[:idx])
+        del buf[:idx + 2]
+        try:
+            size = int(line.split(b";", 1)[0].strip(), 16)
+        except ValueError:
+            return None, bytes(raw_seen)
+        if size < 0 or len(decoded) + size > limit:
+            return None, bytes(raw_seen)
+        if size == 0:
+            trailers = bytearray()
+            trailer_lines = 0
+            while True:
+                while b"\r\n" not in buf:
+                    if len(buf) > 16384 or not more_bytes():
+                        return None, bytes(raw_seen)
+                tidx = buf.index(b"\r\n")
+                tline = bytes(buf[:tidx])
+                del buf[:tidx + 2]
+                if not tline:
+                    return bytes(decoded), bytes(trailers)
+                trailer_lines += 1
+                if trailer_lines > 64 or len(trailers) + len(tline) + 2 > 16384:
+                    return None, bytes(raw_seen)
+                trailers.extend(tline + b"\r\n")
+        while len(buf) < size + 2:
+            if len(raw_seen) > wire_cap or not more_bytes():
+                return None, bytes(raw_seen)
+        if buf[size:size + 2] != b"\r\n":
+            return None, bytes(raw_seen)
+        decoded.extend(buf[:size])
+        del buf[:size + 2]
+
+
+def swap_relay_down(site, client, method, pairs):
+    """Pass one HTTP/1.1 answer from `site` to `client` with each echoed byte of the real key put back as its
+    placeholder: the status line, every header line and the body, of any type. A body that comes with no coding
+    (`identity`, which the proxy asks for: swap_accept_encoding) is scrubbed as it streams, at any size; a gzip or
+    deflate body is read whole, up to SWAP_SCRUB_MAX decoded bytes, and scrubbed. An answer that cannot be scrubbed
+    whole (another content coding, a transfer coding other than `chunked` alone, a compressed body that does not decode
+    or is larger, a head that is cut) passes none of its body: the client gets the proxy's own 502 when no byte of the
+    answer went yet, else an answer that ends early. So does a head with a bare LF or CR, or a folded header line
+    (one that starts with a space or a tab). The values of Transfer-Encoding, Content-Length and Content-Encoding are
+    read as the site sent them and passed on scrubbed, as each other header is."""
+    needles = [n for n, _ in pairs]
+    buf = b""
+    try:
+        while True:
+            while b"\r\n\r\n" not in buf:
+                if len(buf) > HEAD_LIMIT:
+                    return
+                chunk = site.recv(65536)
+                if not chunk:
+                    return              # a head that ends early can end in a part of the key: none of it goes on
+                buf += chunk
+            raw_head, _, rest = buf.partition(b"\r\n\r\n")
+            lines = raw_head.split(b"\r\n")
+            found = re.match(rb"HTTP/1\.[01]\s+([0-9]{3})\b", lines[0])
+            if not found or any(b"\n" in line or b"\r" in line for line in lines) or \
+                    any(line[:1] in (b" ", b"\t") for line in lines[1:]):
+                # a lenient client takes a bare LF or CR as a line end and a folded line as a part of the line
+                # before it, and this split does not: a Content-Encoding there would reach the client unseen, with a
+                # body that was never scrubbed
+                return swap_say(client, "502 Bad Gateway", SWAP_UNSCRUBBED)
+            code = int(found.group(1))
+            if 100 <= code < 200 and code != 101:
+                client.sendall(swap_scrub_bytes(raw_head, pairs) + b"\r\n\r\n")
+                buf = rest
+                continue
+            break
+
+        status = swap_scrub_bytes(lines[0], pairs)
+        headers = []
+        tenc = []
+        cenc_parts = []
+        clen_vals = []
+        for line in lines[1:]:
+            name_b, sep, val_b = line.partition(b":")
+            if not sep:
+                headers.append((swap_scrub_bytes(line, pairs), None))
+                continue
+            low = name_b.strip().lower()
+            raw_val = val_b.lstrip(b" \t")
+            if low == b"transfer-encoding":
+                tenc.append(raw_val.decode("latin-1").lower())
+            elif low == b"content-encoding":
+                for part in raw_val.decode("latin-1").lower().split(","):
+                    tok = part.strip()
+                    if tok and tok != "identity":
+                        cenc_parts.append(tok)
+            elif low == b"content-length":
+                clen_vals.append(raw_val.strip())
+            headers.append((swap_scrub_bytes(name_b, pairs), b" " + swap_scrub_bytes(raw_val, pairs)))
+        cenc = ",".join(cenc_parts)
+
+        def serialize_head(hdrs):
+            out_lines = [status]
+            for n_b, v_b in hdrs:
+                out_lines.append(n_b if v_b is None else n_b + b":" + v_b)
+            return b"\r\n".join(out_lines) + b"\r\n\r\n"
+
+        def close_delimited_head(hdrs):
+            kept_hdrs = [(n_b, v_b) for n_b, v_b in hdrs
+                         if v_b is None or n_b.strip().lower() not in (b"content-length", b"connection")]
+            kept_hdrs.append((b"Connection", b" close"))
+            return kept_hdrs
+
+        if method == b"HEAD" or code in (101, 204, 304) or 100 <= code < 200:
+            client.sendall(serialize_head(headers))
+            return
+        if cenc not in ("", "gzip", "x-gzip", "deflate"):
+            return swap_say(client, "502 Bad Gateway", SWAP_UNSCRUBBED)     # a coding that the proxy cannot read
+        codings = [part.strip() for value in tenc for part in value.split(",")]
+        if tenc and codings != ["chunked"]:
+            return swap_say(client, "502 Bad Gateway", SWAP_UNSCRUBBED)     # a transfer coding that it cannot read
+
+        is_chunked = bool(tenc)
+        clen = None
+        if not is_chunked and len(clen_vals) == 1 and clen_vals[0].isdigit():
+            clen = int(clen_vals[0])
+
+        if is_chunked:
+            if cenc:
+                decoded, extra = swap_decode_chunks_bounded(site, rest, SWAP_SCRUB_MAX)
+                rebuilt = swap_scrub_compressed(decoded, cenc, pairs) if decoded is not None else None
+                if rebuilt is None:
+                    return swap_say(client, "502 Bad Gateway", SWAP_UNSCRUBBED)
+                client.sendall(serialize_head(headers))
+                if rebuilt:
+                    client.sendall((b"%x\r\n" % len(rebuilt)) + rebuilt + b"\r\n")
+                client.sendall(b"0\r\n" + swap_scrub_bytes(extra, pairs) + b"\r\n")
+                return
+            client.sendall(serialize_head(headers))
+            swap_stream_chunks(site, client, rest, pairs)
+            return
+
+        if clen is not None and clen <= SWAP_SCRUB_MAX:
+            data = bytearray(rest)
+            while len(data) < clen:
+                more = site.recv(min(65536, clen - len(data)))
+                if not more:
+                    break
+                data.extend(more)
+            if len(data) < clen:
+                # Premature upstream EOF: never rewrite Content-Length down to len(data); keep < clen bytes & close.
+                partial = b"" if cenc else swap_scrub_bytes(bytes(data), pairs)[:max(0, clen - 1)]
+                client.sendall(serialize_head(headers) + partial)    # a cut compressed body: none of it goes on
+                return
+            body = bytes(data[:clen])
+            body = swap_scrub_compressed(body, cenc, pairs) if cenc else swap_scrub_bytes(body, pairs)
+            if body is None:
+                return swap_say(client, "502 Bad Gateway", SWAP_UNSCRUBBED)
+            updated = [(n_b, (b" " + str(len(body)).encode("ascii"))
+                        if v_b is not None and n_b.strip().lower() == b"content-length" else v_b)
+                       for n_b, v_b in headers]
+            client.sendall(serialize_head(updated) + body)
+            return
+
+        if cenc == "":
+            if clen is not None:
+                updated = [(n_b, v_b) for n_b, v_b in headers
+                           if not (v_b is not None and n_b.strip().lower() == b"content-length")]
+                updated.append((b"Transfer-Encoding", b" chunked"))
+                client.sendall(serialize_head(updated))
+                carry = b""
+                left = clen
+                pending = rest
+                while left > 0:
+                    if pending:
+                        piece, pending = pending[:left], pending[left:]
+                    else:
+                        piece = site.recv(min(65536, left))
+                        if not piece:
+                            break
+                    left -= len(piece)
+                    scrubbed = swap_scrub_bytes(carry + piece, pairs)
+                    keep = swap_tail_keep(scrubbed, needles)
+                    emit, carry = (scrubbed[:-keep], scrubbed[-keep:]) if keep else (scrubbed, b"")
+                    if emit:
+                        client.sendall((b"%x\r\n" % len(emit)) + emit + b"\r\n")
+                if left > 0:
+                    return
+                if carry:
+                    flushed = swap_scrub_bytes(carry, pairs)
+                    if flushed:
+                        client.sendall((b"%x\r\n" % len(flushed)) + flushed + b"\r\n")
+                client.sendall(b"0\r\n\r\n")
+                return
+
+            client.sendall(serialize_head(close_delimited_head(headers)))
+            carry = b""
+            pending = rest
+            while True:
+                if pending:
+                    piece, pending = pending, b""
+                else:
+                    piece = site.recv(65536)
+                    if not piece:
+                        break
+                scrubbed = swap_scrub_bytes(carry + piece, pairs)
+                keep = swap_tail_keep(scrubbed, needles)
+                emit, carry = (scrubbed[:-keep], scrubbed[-keep:]) if keep else (scrubbed, b"")
+                if emit:
+                    client.sendall(emit)
+            if carry:
+                client.sendall(swap_scrub_bytes(carry, pairs))
+            return
+
+        # A compressed body larger than SWAP_SCRUB_MAX by its length: it cannot be read whole, so none of it goes on
+        if clen is not None:
+            return swap_say(client, "502 Bad Gateway", SWAP_UNSCRUBBED)
+        # A compressed close-delimited body: read whole up to SWAP_SCRUB_MAX, else none of it goes on
+        data = bytearray(rest)
+        while len(data) <= SWAP_SCRUB_MAX:
+            more = site.recv(65536)
+            if not more:
+                body = swap_scrub_compressed(bytes(data), cenc, pairs)
+                if body is None:
+                    return swap_say(client, "502 Bad Gateway", SWAP_UNSCRUBBED)
+                client.sendall(serialize_head(close_delimited_head(headers)) + body)
+                return
+            data.extend(more)
+        return swap_say(client, "502 Bad Gateway", SWAP_UNSCRUBBED)
+    except (OSError, ValueError):
+        pass
+    finally:
+        try:
+            client.shutdown(socket.SHUT_WR)
+        except (OSError, ValueError):
+            pass
+
+
+SWAP_PIPE_ROOM = 1 << 20                    # bytes that wait in one direction between the pump and the answer's reader
+
+
+class SwapPipe:
+    """One direction of a scrubbed request between its pump (swap_pump), the one thread that reads and writes both TLS
+    connections, and the reader of its answer (swap_relay_down), which sees it as a socket: recv, sendall and
+    shutdown. `wake` tells the pump that the reader took bytes, gave some, or ended."""
+    def __init__(self, wake):
+        self.cond, self.data, self.wake = threading.Condition(), bytearray(), wake
+        self.ended = self.broken = False
+
+    def recv(self, size):
+        with self.cond:
+            while not self.data and not self.ended and not self.broken:
+                self.cond.wait()
+            if self.broken:
+                return b""
+            out = bytes(self.data[:size])
+            del self.data[:size]
+        self.wake()
+        return out
+
+    def sendall(self, data):
+        with self.cond:
+            while len(self.data) >= SWAP_PIPE_ROOM and not self.broken:
+                self.cond.wait()
+            if self.broken or self.ended:
+                raise BrokenPipeError("the scrubbed connection ended")
+            self.data += data
+        self.wake()
+
+    def shutdown(self, how=None):
+        with self.cond:
+            self.ended = True
+            self.cond.notify_all()
+        self.wake()
+
+    def room(self):
+        with self.cond:
+            return not self.ended and len(self.data) < SWAP_PIPE_ROOM
+
+    def put(self, data):
+        with self.cond:
+            self.data += data
+            self.cond.notify_all()
+
+    def take(self, size):
+        """(the bytes that wait, up to size, without taking them; whether the reader ended)"""
+        with self.cond:
+            return bytes(self.data[:size]), self.ended
+
+    def drop(self, count):
+        with self.cond:
+            del self.data[:count]
+            self.cond.notify_all()
+
+    def close(self):
+        with self.cond:
+            self.broken = True
+            self.cond.notify_all()
+
+
+def swap_io(call, wait, *args):
+    """One read or write of a non-blocking socket, TLS or not: (its result, None), or (None, "r" or "w") when it must
+    wait until the socket can be read or written (`wait`: what a plain socket waits for)."""
+    try:
+        return call(*args), None
+    except ssl.SSLWantReadError:
+        return None, "r"
+    except ssl.SSLWantWriteError:
+        return None, "w"
+    except BlockingIOError:
+        return None, wait
+
+
+def swap_pump(client, site, inbound, outbound, up, wake):
+    """swap_scrub_both's loop, the one owner of both connections' I/O: the client's bytes (`up`, the request's body
+    first) go to the site, the site's to the answer's reader (`inbound`), and the reader's to the client (`outbound`).
+    A TLS socket keeps bytes that it decrypted, which select does not see, so each step reads until the socket says
+    that it waits; a write that waits is tried again with the same bytes, as OpenSSL needs. It ends when the reader's
+    answer went whole (the request's other direction ends with it), when the client is gone, or when no byte moved in
+    SWAP_SCRUB_IDLE seconds. It waits with the system's own selector (epoll on Linux), not select.select: this
+    process can have more than 1024 open files, and select takes no descriptor from 1024 on."""
+    for sock in (client, site):
+        sock.setblocking(False)
+    with selectors.DefaultSelector() as look:
+        swap_pump_steps(client, site, inbound, outbound, up, wake, look)
+
+
+def swap_pump_steps(client, site, inbound, outbound, up, wake, look):
+    """swap_pump's loop, with its selector (`look`)."""
+    moved = time.monotonic()
+    client_open = site_open = True
+    up_ended = False
+    to_site = to_client = None              # the bytes of a write that waits, sent again as they are
+    while True:
+        busy, reads, writes = False, [wake], []
+        if client_open and len(up) < SWAP_PIPE_ROOM:
+            try:
+                data, wait = swap_io(client.recv, "r", 65536)
+            except OSError:
+                data, wait = b"", None      # a client that fails to send ends its direction, as swap_relay does
+            if wait:
+                (reads if wait == "r" else writes).append(client)
+            elif data:
+                up += data
+                busy, moved = True, time.monotonic()
+            else:
+                client_open, busy = False, True
+        if to_site is None and up:
+            to_site = bytes(up[:65536])
+        if to_site is not None:
+            try:
+                sent, wait = swap_io(site.send, "w", to_site)
+            except OSError:
+                up.clear()                  # the site takes no more: this direction ends, the answer goes on
+                to_site, client_open, up_ended, sent, wait = None, False, True, None, None
+            if wait:
+                (reads if wait == "r" else writes).append(site)
+            elif sent:
+                del up[:sent]
+                to_site = None
+                busy, moved = True, time.monotonic()
+        elif not client_open and not up_ended:
+            up_ended = True
+            try:
+                socket.socket.shutdown(site, socket.SHUT_WR)
+            except (OSError, ValueError):
+                pass
+        if site_open and inbound.room():
+            try:
+                data, wait = swap_io(site.recv, "r", 65536)
+            except OSError:
+                data, wait = b"", None      # the reader sees the end, and a body that ends early stays cut
+            if wait:
+                (reads if wait == "r" else writes).append(site)
+            elif data:
+                inbound.put(data)
+                busy, moved = True, time.monotonic()
+            else:
+                site_open, busy = False, True
+                inbound.shutdown()
+        if to_client is None:
+            chunk, ended = outbound.take(65536)
+            if chunk:
+                to_client = chunk
+            elif ended:
+                return                      # the answer went whole: the other direction ends with it
+        if to_client is not None:
+            sent, wait = swap_io(client.send, "w", to_client)      # a client that is gone ends it all (raises)
+            if wait:
+                (reads if wait == "r" else writes).append(client)
+            elif sent:
+                outbound.drop(sent)
+                to_client = None
+                busy, moved = True, time.monotonic()
+        if busy:
+            continue
+        want = {}
+        for sides, event in ((reads, selectors.EVENT_READ), (writes, selectors.EVENT_WRITE)):
+            for side in sides:
+                want[side] = want.get(side, 0) | event
+        for key in list(look.get_map().values()):
+            if key.fileobj not in want:
+                look.unregister(key.fileobj)
+        for side, events in want.items():
+            if side in look.get_map():
+                look.modify(side, events)
+            else:
+                look.register(side, events)
+        ready = look.select(1)
+        if any(key.fd == wake for key, _events in ready):
+            try:
+                while os.read(wake, 4096):
+                    pass
+            except BlockingIOError:
+                pass
+        if not ready and time.monotonic() - moved >= SWAP_SCRUB_IDLE:
+            return
+
+
+def swap_scrub_both(client, site, method, pairs, first=b""):
+    """Pass the request's body up and the answer down, through swap_relay_down, which puts each echoed byte of the
+    key back as its placeholder. This thread alone reads and writes both TLS connections (swap_pump), so no TLS state
+    has two threads in it at one time: OpenSSL's SSL object is not safe for that, nor is Python's SSLSocket, whose
+    shutdown drops the TLS layer under another thread's read. The answer's reader has a thread of its own and sees
+    each direction as a SwapPipe. Both sockets are non-blocking here, and nothing else uses them while it runs. When
+    no byte moved in SWAP_SCRUB_IDLE seconds, both connections end. Whatever ends it, a fault too: both sockets are
+    shut at the socket, below TLS, and the reader's thread is joined before this returns."""
+    wake_r, wake_w = os.pipe()
+    os.set_blocking(wake_r, False)
+    os.set_blocking(wake_w, False)
+
+    def wake():
+        try:
+            os.write(wake_w, b"\0")
+        except OSError:
+            pass                            # the pipe is full: the pump wakes for the bytes in it
+    inbound, outbound = SwapPipe(wake), SwapPipe(wake)
+
+    def down():
+        try:
+            swap_relay_down(inbound, outbound, method, pairs)
+        except Exception as e:      # noqa: BLE001  never a value in the log, and the pump ends with it
+            log(f"swap: the answer of a scrubbed request failed ({type(e).__name__})")
+        finally:
+            outbound.shutdown()
+    reader = threading.Thread(target=down, name="swap-scrub", daemon=True)
+    try:
+        reader.start()
+        swap_pump(client, site, inbound, outbound, bytearray(first), wake_r)
+    finally:
+        inbound.close()
+        outbound.close()
+        for sock in (client, site):
+            try:
+                socket.socket.shutdown(sock, socket.SHUT_RDWR)
+            except (OSError, ValueError):
+                pass
+        if reader.ident is not None:
+            reader.join()
+        os.close(wake_r)
+        os.close(wake_w)
 
 
 def swap_relay(source, target):
@@ -5571,6 +6650,7 @@ class SwapProxy:
                 return swap_say(client, "400 Bad Request", SWAP_BAD_HEAD.format(
                     why="a server sends a " + method.decode() + " request back, so no key goes into one"))
             kept = [(n, v) for n, v in headers if n.lower() not in SWAP_NOT_PASSED] + [(b"Connection", b"close")]
+            scrub_pairs = []
             if name:
                 with self.lock:         # a few questions of one user at one time: the others keep their places
                     room = self.asking.get(uid, 0) < SWAP_ASKS
@@ -5593,8 +6673,19 @@ class SwapProxy:
                     if code == "refused":
                         return swap_say(client, "403 Forbidden", SWAP_REFUSED)
                     return swap_say(client, "503 Service Unavailable", SWAP_NO_HUB if code == "hub" else SWAP_NO_VAULT)
+                before_put = list(kept)
                 kept = swap_put(kept, name, value, form)
-                del value, said
+                scrub_pairs = swap_scrub_pairs(name, value, form, before_put, kept)
+                if scrub_pairs:
+                    coding = swap_accept_encoding([v for n, v in kept if n.lower() == b"accept-encoding"])
+                    if coding is None:
+                        log(f"swap: uid {uid} to {where}: not passed (it takes no answer that the proxy can check)")
+                        return swap_say(client, "406 Not Acceptable", SWAP_BAD_HEAD.format(
+                            why="it takes no answer that the vault can check for the key (one with no coding, gzip "
+                                "or deflate)"))
+                    kept = [(n, v) for n, v in kept if n.lower() != b"accept-encoding"] + [
+                        (b"Accept-Encoding", coding.encode("ascii"))]
+                del value, said, before_put
             out = method + b" " + target + b" HTTP/1.1\r\n" + b"".join(n + b": " + v + b"\r\n" for n, v in kept) + b"\r\n"
             del kept
             if not self.passes(conn):   # closed at a hand-over while it waited: nothing goes to the site
@@ -5614,7 +6705,10 @@ class SwapProxy:
                         log(f"swap: uid {uid} to {where}: the key of one placeholder in a {method.decode()} request")
                     client.settimeout(None)
                     site.settimeout(None)
-                    swap_both(client, site, rest)
+                    if scrub_pairs:
+                        swap_scrub_both(client, site, method, scrub_pairs, rest)
+                    else:
+                        swap_both(client, site, rest)
         finally:
             try:
                 client.close()
@@ -5733,6 +6827,13 @@ def swap_main(config, take=None):
     if info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise SystemExit("The swap proxy's state folder must belong to its user and have mode 700.")
     sock = None
+
+    def stop(text):
+        """A start that ends here: this process's copy of the listener goes too (the process that serves keeps
+        its own)."""
+        if sock is not None:
+            sock.close()
+        return SystemExit(text)
     if take:                    # the listener of the process that serves now: the proxy's own, and no other socket
         try:
             sock = socket.socket(fileno=take[0])
@@ -5744,7 +6845,7 @@ def swap_main(config, take=None):
         except OSError:
             pass
         if not mine:
-            raise SystemExit("The swap proxy cannot take over: it did not get the proxy's listener.")
+            raise stop("The swap proxy cannot take over: it did not get the proxy's listener.")
     proxy = SwapProxy(swap, SwapAuthority(state, public, swap["openssl"]), sock=sock, program=program,
                       spawn=lambda new, listener: swap_candidate(config, new, listener),
                       parent=parent if take else None)
@@ -5753,17 +6854,17 @@ def swap_main(config, take=None):
         log("swap proxy: the kernel's lookup of a socket does not work on this machine: the proxy reads the user of "
             "each connection from /proc/net/tcp, which is slow when the machine has many sockets")
     if not proxy.reads_users():
-        raise SystemExit("The swap proxy does not start: it cannot read the user of a connection on this machine, so "
-                         "it would know no caller.")
+        raise stop("The swap proxy does not start: it cannot read the user of a connection on this machine, so it "
+                   "would know no caller.")
     if take:
         if not swap_notify(f"MAINPID={os.getpid()}\nREADY=1"):
-            raise SystemExit("The swap proxy cannot take over: systemd did not take its word.")
+            raise stop("The swap proxy cannot take over: systemd did not take its word.")
         try:                    # the process that served takes no new connection from this line on
             os.write(take[1], SWAP_SERVES)
             os.close(take[1])
         except OSError:
             if os.getppid() == parent:      # it lives and does not listen for the word: it gave this try up
-                raise SystemExit("The swap proxy does not take over: the process that serves did not take its word.") \
+                raise stop("The swap proxy does not take over: the process that serves did not take its word.") \
                     from None
             # else it has ended: this process serves alone
         log(f"swap proxy for the agents of this machine on 127.0.0.1:{proxy.port}, in the place of the process that "
@@ -5897,6 +6998,12 @@ EGRESS_STEP_SYNACK = 'oifname "lo" tcp sport @guarded tcp flags & (syn | ack) ==
 EGRESS_GUARD_WORD = "step_guard"
 EGRESS_RESERVED = "/proc/sys/net/ipv4/ip_local_reserved_ports"  # the step ports are never a connection's own port
 EGRESS_SUBUID = "/etc/subuid"                   # the sub-uids of each user, which newuidmap maps into a namespace
+EGRESS_SUBGID = "/etc/subgid"
+EGRESS_SUBID_LOCK = "/etc/.fleet-subid.lock"     # hubsetup.py's repair of an agent user's sub-ids takes it too
+EGRESS_SUBID_RETIRED = "/etc/.fleet-subid-retired"  # root's: the sub-uids that left or joined an agent at a move,
+                                                    # which the table keeps until the next boot
+EGRESS_PROC = "/proc"                           # the processes that subid_scan reads, and the boot id (a test's own)
+EGRESS_LINGER = "/var/lib/systemd/linger"       # systemd's record of each user whose user manager runs from boot
 EGRESS_USER = "founderizer-egress"          # not a fleet-* name: the service user can make and change those
 EGRESS_SERVICE = "fleet-egress"
 EGRESS_RULES_SERVICE = "fleet-egress-rules"
@@ -6411,52 +7518,648 @@ def egress_reserve(path=None):
     return "added", None
 
 
-def egress_subids(agents, path=None, users=None, held=None):
-    """The sub-uid ranges of the agent users in /etc/subuid (a line `<user or UID>:<first>:<count>`), as nft
-    intervals with no overlap. The UID of each user of this machine (root, the gate's, an agent's) is cut out of a
-    range that holds it, so that no user's own packets are ever refused for it, and the rest of the range stays; such
-    a range goes into `held`, as words, because a process of that agent can take that user's UID. users: the UIDs of
-    this machine's users (a test's own)."""
+def subid_repaired(lines, agents, ids, numbers=None, add=True, held=(), made=()):
+    """The lines of /etc/subuid or /etc/subgid (`lines`) with a range of its own for each agent user (`agents`, user
+    names): [100000 + k*65536, +65536), with no ID of this machine (`ids`) and no other line's range in it. An agent's
+    line keeps its range when it is such a range already (65536 IDs that start at 100000 + k*65536), and else gets the
+    first free one. A new range also holds no ID of another user's range in `held` ([(user, first, last)]: root's
+    record, subid_held) nor of another agent's line that leaves the file: a user namespace of that agent can still map
+    those IDs, and the two agents would share them. A kept range is not checked against them, so the record moves no
+    agent a second time; but the line of a user that useradd made in this run (`made`, user names) is useradd's pick,
+    the lowest free gap, which can be a range of the record: it is kept only when a new range could have it. Each agent
+    has one line, by its user name: a line by number (`numbers`, {UID as text: user name}) is that user's too.
+    add=False: an agent with no line gets none. An agent for which no range is free keeps its lines as they are. The
+    lines of other users stay. hubsetup.py runs this function's own source on a machine (_SUBID_REPAIR_PY), so it uses
+    only `re`."""
+    agents, numbers = set(agents), numbers or {}
+    taken, mine, order = [], [], []
+    for line in lines:
+        found = re.fullmatch(r"([^:\s]+):([0-9]{1,10}):([0-9]{1,10})", line.strip())
+        user = numbers.get(found.group(1), found.group(1)) if found else None
+        if user in agents:
+            mine.append((user, int(found.group(2)), int(found.group(3))))
+        elif found and int(found.group(3)) > 0:
+            taken.append((int(found.group(2)), int(found.group(2)) + int(found.group(3)) - 1))
+        order.append((user if user in agents else None, line))
+
+    def free(first, last):
+        return not any(first <= x <= last for x in ids) and not any(first <= b and a <= last for a, b in taken)
+
+    def clear(user, first, blocked):
+        return not any(o != user and first <= b and a <= first + 65535 for o, a, b in blocked)
+
+    def leaving():
+        return list(held) + [(u, f, f + c - 1) for u, f, c in mine if c > 0 and (chosen.get(u), c) != (f, 65536)]
+    chosen = {}
+    for fresh in (False, True):     # the lines of the agents that were there first, then useradd's of this run
+        for user, first, count in mine:
+            if user not in chosen and (user in made) == fresh and count == 65536 and first >= 100000 \
+                    and (first - 100000) % 65536 == 0 and first + 65535 <= 0xFFFFFFFE \
+                    and free(first, first + 65535) and (not fresh or clear(user, first, leaving())):
+                chosen[user] = first
+                taken.append((first, first + 65535))
+    lined = {u for u, _, _ in mine}
+    blocked = leaving()
+    for user in sorted(u for u in agents - set(chosen) if add or u in lined):
+        first = 100000
+        while first + 65535 <= 0xFFFFFFFE:
+            if free(first, first + 65535) and clear(user, first, blocked):
+                chosen[user] = first
+                taken.append((first, first + 65535))
+                break
+            first += 65536
+    out, done = [], set()
+    for user, line in order:
+        if user not in chosen:
+            out.append(line)
+        elif user not in done:
+            done.add(user)
+            out.append(f"{user}:{chosen[user]}:65536")
+    return out + [f"{user}:{chosen[user]}:65536" for user in sorted(set(chosen) - done)]
+
+
+def subid_ranges(lines, user, numbers=None):
+    """[(first, last)] of the lines of `user` in the lines of a sub-id file, a line by number (`numbers`, {UID as
+    text: user name}) being its user's. Uses only `re` (_SUBID_REPAIR_PY)."""
+    numbers, out = numbers or {}, []
+    for line in lines:
+        found = re.fullmatch(r"([^:\s]+):([0-9]{1,10}):([0-9]{1,10})", line.strip())
+        if found and numbers.get(found.group(1), found.group(1)) == user and int(found.group(3)) > 0:
+            out.append((int(found.group(2)), int(found.group(2)) + int(found.group(3)) - 1))
+    return out
+
+
+def subid_boot(proc="/proc"):
+    """The id of this boot (the kernel's random boot_id under `proc`), or None when it cannot be read. Uses only `os`
+    and `re` (_SUBID_REPAIR_PY)."""
     try:
-        with open(path or EGRESS_SUBUID, encoding="utf-8") as f:
-            lines = f.read(1 << 20).splitlines()
-    except (OSError, UnicodeDecodeError):
+        with open(os.path.join(proc, "sys", "kernel", "random", "boot_id"), encoding="ascii") as f:
+            boot = f.read(64).strip()
+    except (OSError, ValueError):
+        return None
+    return boot if re.fullmatch(r"[0-9a-f-]{36}", boot) else None
+
+
+def subid_held(lines, boot):
+    """(the lines that stay, [(user, first, last)] of their sub-uids) of root's record of the sub-uids that left or
+    joined an agent at a move (EGRESS_SUBID_RETIRED, lines `<user>:<first>:<count>:<boot id>`). A line of another boot
+    than `boot` leaves: a reboot ended each process and each user namespace of the boot that wrote it. A line with no
+    boot id, or each line when this boot's id is not known, stays. Uses only `re` (_SUBID_REPAIR_PY)."""
+    kept, spans = [], []
+    for line in lines:
+        found = re.fullmatch(r"([^:\s]+):([0-9]{1,10}):([0-9]{1,10})(?::([0-9a-f-]{36}))?", line.strip())
+        if not found or int(found.group(3)) < 1 or (boot and found.group(4) and found.group(4) != boot):
+            continue
+        first = int(found.group(2))
+        kept.append(line)
+        spans.append((found.group(1), first, min(first + int(found.group(3)) - 1, 0xFFFFFFFE)))
+    return kept, spans
+
+
+def subid_lines(path):
+    """All the lines of /etc/subuid, /etc/subgid or root's record of retired sub-uid ranges (EGRESS_SUBID_RETIRED), or
+    None when the file is not there. Any other fault to read it raises (OSError): a repair, a record or a table made
+    from a part of the file would lose the lines after that part. Uses only `os` (_SUBID_REPAIR_PY)."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except FileNotFoundError:
+        return None
+    try:
+        parts = []
+        while True:
+            part = os.read(fd, 1 << 20)
+            if not part:
+                break
+            parts.append(part)
+    finally:
+        os.close(fd)
+    return b"".join(parts).decode("utf-8", "surrogateescape").splitlines()
+
+
+def subid_write(path, lines):
+    """The file at `path` with these lines, put in place whole: a new file beside it, synced before it takes the
+    file's name, and the folder synced after, so that a crash leaves the old file or the new one and never a part.
+    Uses only `os` (_SUBID_REPAIR_PY)."""
+    temp = path + ".fleet-new"
+    data = "".join(line + "\n" for line in lines).encode("utf-8", "surrogateescape")
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+    try:
+        done = 0
+        while done < len(data):
+            done += os.write(fd, data[done:])
+        os.fchmod(fd, 0o644)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(temp, path)
+    try:
+        folder = os.open(os.path.dirname(os.path.abspath(path)), os.O_RDONLY)
+        try:
+            os.fsync(folder)
+        finally:
+            os.close(folder)
+    except OSError:
+        pass
+
+
+def subid_shadow_lock(path, tries=40):
+    """shadow-utils' own lock of /etc/subuid or /etc/subgid, taken as useradd, usermod and newusers take it: a file
+    that holds this process's id, linked to the name `<path>.lock`, which a second link cannot take. So no such program
+    writes the file between this read and this write, and none loses a line that it wrote. A lock whose process ended
+    is taken over. The lock's name, or None when another process still holds it after `tries` quarter-seconds: then
+    nothing is written. Uses only `os` and `time` (_SUBID_REPAIR_PY)."""
+    lock, mine = path + ".lock", f"{path}.{os.getpid()}"
+    for _ in range(tries):
+        fd = os.open(mine, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        try:
+            os.write(fd, str(os.getpid()).encode())
+        finally:
+            os.close(fd)
+        try:
+            os.link(mine, lock)
+            return lock
+        except FileExistsError:
+            pass
+        finally:
+            os.unlink(mine)
+        try:
+            with open(lock, "rb") as f:
+                holder = int(f.read(32).strip())
+            if holder < 1:
+                raise ValueError(holder)
+            os.kill(holder, 0)
+        except ProcessLookupError:
+            try:
+                os.unlink(lock)         # its process ended and left it: the next try takes it
+            except FileNotFoundError:
+                pass
+            continue
+        except (OSError, ValueError):
+            pass                        # a live holder, or one that cannot be read: wait for it
+        time.sleep(0.25)
+    return None
+
+
+def subid_ns_owner(path):
+    """The UID (in this process's namespace) that owns the user namespace at `path` (a process's ns/user), by the
+    kernel's NS_GET_OWNER_UID (Linux 4.11), or None when it cannot say. Uses only `fcntl`, `os` and `sys`
+    (_SUBID_REPAIR_PY)."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return None
+    try:
+        got = bytearray(4)
+        fcntl.ioctl(fd, 0xB704, got, True)
+        return int.from_bytes(got, sys.byteorder)
+    except (OSError, ValueError):
+        return None
+    finally:
+        os.close(fd)
+
+
+def subid_scan(spans, users, proc="/proc", owner=None):
+    """[(pid, in another user namespace, the UID that owns that namespace or None)] of each process that holds a UID of
+    `spans` ([(first, last)]): one whose real, effective, saved or file UID is such a UID and no user's of this machine
+    (`users`), or one in another user namespace than this process's whose uid_map maps such a UID (any but 0). A
+    `uid_map` cannot change once written, so a namespace that an agent made keeps the UIDs that its old range gave it.
+    None when /proc cannot be read whole (a process that is not root cannot read another user's namespace): then each
+    range counts as held. owner(path of a process's ns/user): its owner's UID (subid_ns_owner). Uses only `os`
+    (_SUBID_REPAIR_PY)."""
+    owner = owner or subid_ns_owner
+    if proc == "/proc" and os.geteuid() != 0:
+        return None
+
+    def inside(first, last):
+        return any(first <= b and a <= last for a, b in spans)
+    try:
+        here = os.readlink(os.path.join(proc, "self", "ns", "user"))
+        pids = sorted((p for p in os.listdir(proc) if p.isdigit()), key=int)
+    except OSError:
+        return None
+    found = []
+    for pid in pids:
+        base = os.path.join(proc, pid)
+        try:
+            with open(os.path.join(base, "status"), encoding="ascii", errors="replace") as f:
+                ids = next((line.split()[1:5] for line in f if line.startswith("Uid:")), [])
+            held = any(int(u) not in users and inside(int(u), int(u)) for u in ids)
+            foreign = os.readlink(os.path.join(base, "ns", "user")) != here
+            if foreign:
+                with open(os.path.join(base, "uid_map"), encoding="ascii", errors="replace") as f:
+                    for line in f:
+                        part = line.split()
+                        if len(part) == 3 and int(part[2]) > 0 and \
+                                inside(max(1, int(part[1])), int(part[1]) + int(part[2]) - 1):
+                            held = True
+        except (OSError, ValueError):
+            continue                    # a process that ended while it was read
+        if held:
+            found.append((int(pid), foreign, owner(os.path.join(base, "ns", "user")) if foreign else None))
+    return found
+
+
+def subid_run(argv):
+    """(exit code, output) of one root command of the sub-id repair, which ends within 60 seconds; (None, "") when it
+    did not run or end. Uses only `subprocess` (_SUBID_REPAIR_PY)."""
+    try:
+        done = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              timeout=60, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None, ""
+    return done.returncode, done.stdout.decode("utf-8", "replace")
+
+
+def subid_table_add(spans, run, nft="/usr/sbin/nft", gate="fleet-egress.service"):
+    """hubsetup.py's load of the egress table before /etc/subuid changes (subid_move's `load`), as root and under the
+    rules step's own lock (EGRESS_LOCK), so no step loads the table in between: each span of `spans` ([(first,
+    last)]: an agent's old and new sub-uids) goes into the set @subagents, as the parts that no element there holds
+    yet (an interval set takes no element that overlaps one of its own), UID 0 never. True when the set then holds
+    each span, or when there is no table and the gate does not run (`gate`): no table to load. False else: then no
+    file changes. run(argv): (exit code, output), subid_run. Uses only `json` (_SUBID_REPAIR_PY)."""
+    def number(value):
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+        return int(value) if isinstance(value, str) and value.isdigit() else None
+
+    def elements():
+        code, out = run([nft, "-j", "list", "set", "inet", "founderizer_egress", "subagents"])
+        if code != 0:
+            return None
+        try:
+            items = json.loads(out).get("nftables", [])
+        except (ValueError, AttributeError):
+            return []
+        have = []
+        for item in items if isinstance(items, list) else ():
+            for elem in ((item.get("set") or {}).get("elem") or []) if isinstance(item, dict) else ():
+                if isinstance(elem, dict) and isinstance(elem.get("elem"), dict):
+                    elem = elem["elem"].get("val")      # an element with a comment or a timeout
+                pair = elem.get("range") if isinstance(elem, dict) else [elem, elem]
+                if isinstance(pair, list) and len(pair) == 2 and None not in (number(pair[0]), number(pair[1])):
+                    have.append((number(pair[0]), number(pair[1])))
+        return have
+
+    def left(want, have):
+        for a, b in have:
+            want = [part for x, y in want for part in ((x, min(y, a - 1)), (max(x, b + 1), y)) if part[0] <= part[1]]
+        return want
+    merged = []
+    for first, last in sorted((max(1, a), b) for a, b in spans):
+        if first > last:
+            continue
+        if merged and first <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], last))
+        else:
+            merged.append((first, last))
+    have = elements()
+    if have is None:
+        code = run(["systemctl", "is-active", "--quiet", gate])[0]
+        return code is not None and code != 0
+    missing = left(merged, have)
+    if missing:
+        run([nft, "add", "element", "inet", "founderizer_egress", "subagents",
+             "{ " + ", ".join(f"{a}-{b}" if b > a else str(a) for a, b in missing) + " }"])
+        have = elements()
+    return have is not None and not left(merged, have)
+
+
+def subid_end(users, spans, ids, proc="/proc", run=None, kill=None, owner=None, linger="/var/lib/systemd/linger"):
+    """End the processes of the agent users that lost sub-uids at a move (`users`, {name: UID}), once the table holds
+    their old and new ranges (`spans`, [(first, last)]) and /etc/subuid has the new ones: a user namespace that such a
+    user made keeps the map that it has, so its processes would keep UIDs that the user no longer owns (the table keeps
+    them in @subagents until the next boot: egress_subids_retired). `loginctl terminate-user` and `pkill -KILL -u` end
+    the user's own processes, and SIGKILL each process in a user namespace that maps a UID of those ranges and that
+    the user, or a UID of the ranges, owns, or whose owner the kernel cannot name (subid_scan). Then the user manager of
+    each such user that lingers (`linger`, systemd's record) starts again (`loginctl enable-linger`, `systemctl
+    --no-block start user@<UID>.service`: at boot the rules unit runs before systemd-user-sessions.service, which
+    user@.service waits for, so a start that waited would wait out subid_run's 60 seconds), so the agent's own services
+    run again at once: a new namespace of it can map only its new range, which the table holds. Root on a real
+    machine only: elsewhere `run` (argv: (exit code, output), subid_run) and `kill` are a test's. (the pids that got
+    SIGKILL, the users whose manager started again). Uses only `os`, `signal` and `subprocess` (_SUBID_REPAIR_PY)."""
+    if run is None:
+        if proc != "/proc" or os.geteuid() != 0:
+            return [], []
+        run = subid_run
+    kill = kill or os.kill
+    for name in sorted(users):
+        for argv in (["loginctl", "terminate-user", name], ["pkill", "-KILL", "-u", name]):
+            run(argv)
+    made = set(users.values())
+    ended = []
+    for pid, foreign, by in subid_scan(spans, ids, proc=proc, owner=owner) or ():
+        if foreign and (by is None or by in made or any(a <= by <= b for a, b in spans)):
+            try:
+                kill(pid, signal.SIGKILL)
+                ended.append(pid)
+            except OSError:
+                pass
+    again = []
+    for name in sorted(users):
+        if os.path.exists(os.path.join(linger, name)):
+            run(["loginctl", "enable-linger", name])
+            run(["systemctl", "--no-block", "start", f"user@{users[name]}.service"])
+            again.append(name)
+    return ended, again
+
+
+def subid_move(files, pick, numbers, record, add=True, boot=None, load=None, made=()):
+    """The repair of /etc/subuid and /etc/subgid (`files`, [(path, the IDs of this machine)], /etc/subuid first) under
+    shadow-utils' lock of each one (subid_shadow_lock): each file read whole, subid_repaired with the agents that
+    `pick(lines)` names in it (a new sub-uid range, and the kept line of a user that useradd made in this run,
+    `made`, never one that root's record `record` holds for another agent), and each file put in place whole
+    (subid_write). Before a file changes, the sub-uids that leave an agent and those that it gets go into the record
+    with this boot's id (`boot`), written and synced, and load(spans) loads the egress table with them (each one in
+    @subagents): so no `newuidmap` of a new range runs before the table holds it, and an old range stays there until
+    the next boot. A load that says no writes no file, and raises OSError. Gives (the files that changed, {agent:
+    [(first, last)]} of the sub-uids that left it, {agent: [(first, last)]} of those that it got, the agents whose
+    sub-ids moved in either file), or None when a lock is another process's: then nothing is written. A file that
+    cannot be read raises (OSError), and nothing is written. Uses only `os`, `re` and `time` (_SUBID_REPAIR_PY)."""
+    locks = []
+    try:
+        for path, _ids in files:
+            if path and os.path.exists(path):
+                lock = subid_shadow_lock(path)
+                if lock is None:
+                    return None
+                locks.append(lock)
+        kept, held = subid_held(subid_lines(record) or [], boot)
+        plans, retired, added, moved = [], {}, {}, set()
+        for index, (path, ids) in enumerate(files):
+            lines = subid_lines(path) if path else None
+            if lines is None:
+                continue
+            agents = pick(lines)
+            new = subid_repaired(lines, agents, ids, numbers, add=add, held=held if index == 0 else (),
+                                 made=made)
+            if new == lines:
+                continue
+            plans.append((path, new))
+            for user in agents:
+                before, after = subid_ranges(lines, user, numbers), subid_ranges(new, user, numbers)
+                if before != after:
+                    moved.add(user)
+                    if index == 0:
+                        for found, spans in ((retired, [s for s in before if s not in after]),
+                                             (added, [s for s in after if s not in before])):
+                            if spans:
+                                found[user] = spans
+        if retired or added:
+            more = [f"{user}:{a}:{b - a + 1}" + (f":{boot}" if boot else "")
+                    for found in (retired, added) for user in sorted(found) for a, b in found[user]]
+            subid_write(record, kept + [line for line in more if line not in kept])
+            spans = sorted(span for found in (retired, added) for listed in found.values() for span in listed)
+            if load is not None and not load(spans):
+                raise OSError("the egress table did not take the moved sub-uids, so /etc/subuid stays as it is")
+        for path, new in plans:
+            subid_write(path, new)
+        return [path for path, _ in plans], retired, added, moved
+    finally:
+        for lock in locks:
+            try:
+                os.unlink(lock)
+            except FileNotFoundError:
+                pass
+
+
+def subid_files_repaired(user, group, subuid="/etc/subuid", subgid="/etc/subgid", passwd="/etc/passwd",
+                         groups="/etc/group", lock="/etc/.fleet-subid.lock", check=False,
+                         record="/etc/.fleet-subid-retired", proc="/proc",
+                         table_lock="/run/founderizer-egress-rules.lock", linger="/var/lib/systemd/linger",
+                         run=None, kill=None, owner=None, load=None, made=False):
+    """hubsetup.py's step for one agent user (`user`, of the agents' group `group`): subid_repaired on /etc/subuid and
+    /etc/subgid, for that user, each `fleet-*` member of the group and each `fleet-*` user that has a line there (by
+    name or by number), through subid_move, under the egress rules step's lock (`table_lock`), the fleet's and
+    shadow-utils' own: the files read whole, and before they change, the sub-uids that leave or join an agent in
+    root's record (`record`) and in the egress table's @subagents (subid_table_add, or `load`). Then the processes of
+    each agent that lost sub-uids end, and its user manager starts again (subid_end). An agent that gets its first
+    range, or whose sub-gids alone move, keeps its processes. made: useradd made `user` in this run, so its lines are
+    useradd's pick, which moves as a new range would (subid_repaired); it has no process yet, so none ends, and the
+    span that leaves it stays in the record until the next boot as any other. The files that changed, or with check,
+    that would change (nothing is written then). Raises OSError when a file cannot be read, a lock is another
+    process's or the table does not take the ranges. Its own source runs on a machine as root
+    (hubsetup._SUBID_REPAIR_PY), so it uses only `fcntl`, `json`, `os`, `re`, `signal`, `subprocess`, `sys` and
+    `time`."""
+    def rows(path):
+        try:
+            with open(path, encoding="utf-8", errors="surrogateescape") as f:
+                return [line.split(":") for line in f.read().splitlines()]
+        except OSError:
+            return []
+    people, kinds = rows(passwd), rows(groups)
+    members = {m for p in kinds if len(p) >= 4 and p[0] == group for m in p[3].split(",") if m.startswith("fleet-")}
+    numbers = {p[2]: p[0] for p in people if len(p) > 3 and p[2].isdigit() and
+               (p[0] == user or p[0] in members or p[0].startswith("fleet-"))}
+    uids = {0} | {int(p[2]) for p in people if len(p) > 3 and p[2].isdigit()}
+    gids = {0} | {int(p[2]) for p in kinds if len(p) > 2 and p[2].isdigit()} | \
+        {int(p[3]) for p in people if len(p) > 3 and p[3].isdigit()}
+
+    def pick(lines):
+        owners = {numbers.get(line.split(":")[0], line.split(":")[0]) for line in lines}
+        return {user} | members | {o for o in owners if o.startswith("fleet-")}
+    files = [(path, ids) for path, ids in ((subuid, uids), (subgid, gids))
+             if path and os.path.exists(path) and (check or os.access(path, os.W_OK))]
+    if check:
+        would = []
+        for path, ids in files:
+            lines = subid_lines(path) or []
+            if subid_repaired(lines, pick(lines), ids, numbers) != lines:
+                would.append(path)
+        return would
+    if run is None and proc == "/proc" and os.geteuid() == 0:
+        run = subid_run
+    if load is None and run is not None:
+        def load(spans):
+            return subid_table_add(spans, run)
+    held = []
+    try:
+        for path in (table_lock, lock):     # the order of the rules step's own: its lock, then the fleet's
+            if path:
+                held.append(os.open(path, os.O_RDWR | os.O_CREAT, 0o600))
+                fcntl.flock(held[-1], fcntl.LOCK_EX)
+        done = subid_move(files, pick, numbers, record, boot=subid_boot(proc), load=load, made={user} if made else ())
+        if done is None:
+            raise OSError("another program holds the lock of /etc/subuid or /etc/subgid")
+    finally:
+        for fd in held:
+            os.close(fd)
+    changed, retired, added, _moved = done
+    ended = {name: uid for uid, name in ((int(k), v) for k, v in numbers.items())
+             if name in retired and not (made and name == user)}
+    if ended:
+        subid_end(ended, [span for name in ended for span in retired[name] + added.get(name, [])], uids, proc=proc,
+                  run=run, kill=kill, owner=owner, linger=linger)
+    return changed
+
+
+def egress_subids_retired(record=None, prune=False, proc=None):
+    """[(first, last)] of root's record of the sub-uids that left or joined an agent user at a move
+    (EGRESS_SUBID_RETIRED, lines `<user>:<first>:<count>:<boot id>`, subid_held): a user namespace that the agent made
+    keeps the map that it has, and a namespace that a file descriptor or a mount holds has no process that /proc shows,
+    so the table keeps each range in @subagents (egress_elements) until the next boot, and no such namespace's packet
+    goes out with no rule. A line of an earlier boot is left out; prune (root's step, under EGRESS_SUBID_LOCK): it also
+    leaves the file. A record that cannot be read raises (OSError): the table step then keeps the table that the
+    kernel has."""
+    record = record or EGRESS_SUBID_RETIRED
+    lines = subid_lines(record) or []
+    kept, held = subid_held(lines, subid_boot(proc or EGRESS_PROC))
+    if prune and kept != lines:
+        subid_write(record, kept)
+        log(f"egress: the sub-uids {', '.join(l for l in lines if l not in kept)} are of an earlier boot: they leave "
+            f"sub_out")
+    return [(first, last) for _user, first, last in held]
+
+
+def egress_subids_heal(agents, subuid=None, subgid=None, lock=None, record=None, proc=None, run=None, kill=None,
+                       owner=None, load=None, linger=None):
+    """Root's step before the table (egress_rules_once). First each line of root's record of moved sub-uids that an
+    earlier boot wrote leaves it (egress_subids_retired). Then, when the sub-uids of an agent user hold a UID of this
+    machine or another agent's sub-uids (_egress_subid_facts), each such agent that has a line gets a range of its own
+    in /etc/subuid and /etc/subgid (subid_move: each file read whole, under the fleet's lock and shadow-utils' own), so
+    the table holds its sub-uids and no host daemon's UID, and the agent goes back into @agents. Its old range and its
+    new one go into the record, and load(spans) loads the table with both, before the files change (a load that says
+    no changes no file); the table keeps both in @subagents until the next boot. Then the processes of each agent that
+    lost sub-uids end, and those of each user namespace that it made, and its user manager starts again when it
+    lingers (subid_end). A user of this machine that is no agent and whose UID is in a range that left stays in
+    sub_out until the next boot, as the record keeps that range there, and the step's log line names it. The files
+    that changed, or [] when this process cannot take the lock, read a file, load the table or write a file (no root):
+    the table then holds the ranges as they are, whole, fail-closed."""
+    record = record or EGRESS_SUBID_RETIRED
+    proc = proc or EGRESS_PROC
+    people = pwd.getpwall()
+    uids = {0} | {p.pw_uid for p in people}
+    gids = {0} | {g.gr_gid for g in grp.getgrall()} | {p.pw_gid for p in people}
+    try:
+        held = os.open(lock or EGRESS_SUBID_LOCK, os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError:
         return []
-    owners = {str(uid) for uid in agents}
+    try:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        try:
+            egress_subids_retired(record, prune=True, proc=proc)
+            _intervals, issues, overlapped = _egress_subid_facts(agents, path=subuid)
+        except OSError:
+            return []
+        if not issues:
+            return []
+        names = {}
+        for uid in overlapped:
+            with contextlib.suppress(KeyError):
+                names[str(uid)] = pwd.getpwuid(uid).pw_name
+        try:
+            done = subid_move([(subuid or EGRESS_SUBUID, uids), (subgid or EGRESS_SUBGID, gids)],
+                              lambda lines: set(names.values()), names, record, add=False, boot=subid_boot(proc),
+                              load=load)
+        except OSError as e:
+            log(f"egress: the sub-uids of {', '.join(sorted(names.values()))} stay as they are until the next step "
+                f"({e.__class__.__name__}: {e})")
+            return []
+    finally:
+        os.close(held)
+    if done is None:
+        log("egress: another program holds the lock of /etc/subuid or /etc/subgid: the sub-uids stay as they are "
+            "until the next step")
+        return []
+    changed, retired, added, moved = done
+    ended = {name: int(uid) for uid, name in names.items() if name in retired}
+    said = ""
+    if ended:
+        killed, again = subid_end(ended, [span for name in ended for span in retired[name] + added.get(name, [])],
+                                  uids, proc=proc, run=run, kill=kill, owner=owner, linger=linger or EGRESS_LINGER)
+        said = (f"; the processes of {', '.join(sorted(ended))} ended"
+                + (f", with {len(killed)} in their user namespaces" if killed else "")
+                + (f", and the user manager of {', '.join(again)} started again" if again else ""))
+    stuck = sorted({(p.pw_uid, p.pw_name) for p in people if p.pw_uid not in agents and p.pw_uid > 0 and
+                    any(a <= p.pw_uid <= b for spans in retired.values() for a, b in spans)})
+    if stuck:   # the record keeps each old range in @subagents (sub_out) until the next boot, their UIDs with it
+        said += (f"; {', '.join(f'{name} ({uid})' for uid, name in stuck)}, no agent but a user of this machine in a "
+                 f"range that left, can open no new connection until the next boot: a user namespace that a file "
+                 f"descriptor or a mount holds can still map that range")
+    if moved:
+        log(f"egress: the sub-uids of {', '.join(sorted(moved))} held a UID of this machine or another agent's: "
+            f"each one has a range of its own now ({', '.join(changed)}){said}")
+    return changed
+
+
+def _egress_subid_facts(agents, path=None, users=None, retired=()):
+    """(intervals, issues, overlapped_agent_uids) of the agent users' /etc/subuid ranges, read whole, fail-closed:
+    each agent's range goes whole into @subagents (sub_out), root's UID 0 alone left out, so a range that holds the
+    UID of a host daemon holds that daemon too, and no `newuidmap` of the agent maps into a UID that the table lets
+    out. An agent whose range overlaps a local /etc/passwd UID or another agent's range moves out of @agents and into
+    @subagents too. Root's step repairs such ranges first (egress_subids_heal), so this holds only while it cannot.
+    retired: [(first, last)] of root's record of moved ranges (egress_subids_retired), which go into @subagents too.
+    A file that cannot be read raises (OSError): never an empty set in its place."""
+    lines = subid_lines(path or EGRESS_SUBUID) or []
+    agent_set = set(agents)
+    owner_to_uid = {str(uid): uid for uid in agents}
     for uid in agents:
         try:
-            owners.add(pwd.getpwuid(uid).pw_name)
+            owner_to_uid[pwd.getpwuid(uid).pw_name] = uid
         except KeyError:
             pass
     users = ({p.pw_uid for p in pwd.getpwall()} if users is None else set(users)) | {0}
-    spans = []
+    spans, seen_ranges, issues, overlapped_agents = [], [], [], set()
+    for first, last in retired:
+        if max(1, first) <= last:
+            spans.append([max(1, first), last])
     for line in lines:
         found = re.fullmatch(r"([^:\s]+):([0-9]{1,10}):([0-9]{1,10})", line.strip())
-        if not found or found.group(1) not in owners:
+        if not found or found.group(1) not in owner_to_uid:
             continue
+        raw_owner = found.group(1)
+        owner_uid = owner_to_uid[raw_owner]
         first, count = int(found.group(2)), int(found.group(3))
         if count < 1:
             continue
-        # a range past the UIDs that a socket can have is cut to them, and never left with no rule (a review of 17
-        # November 2026); root's UID 0, as each user's, is cut out below and named
-        first, last = min(first, 0xFFFFFFFE), min(first + count - 1, 0xFFFFFFFE)
-        inside = sorted(u for u in users if first <= u <= last)
-        if inside and held is not None:
-            held.append(f"the sub-uids {first}-{last} of {found.group(1)} hold the UID of a user of this machine "
-                        f"({', '.join(map(str, inside))}), which a process of that agent can take")
-        for user in inside:
-            if user > first:
-                spans.append([first, user - 1])
-            first = user + 1
-        if first <= last:
-            spans.append([first, last])
+        raw_first, last = min(first, 0xFFFFFFFE), min(first + count - 1, 0xFFFFFFFE)
+        inside = sorted(u for u in users if raw_first <= u <= last)
+        if inside:
+            joined = ", ".join(map(str, inside))
+            issues.append(f"EgressSubuidOverlap: the sub-uids {raw_first}-{last} of {raw_owner} hold the UID of a user "
+                          f"of this machine ({joined}), holding {raw_owner} ({owner_uid}) in sub_out fail-closed")
+            overlapped_agents.add(owner_uid)
+            for u in inside:
+                if u in agent_set:
+                    overlapped_agents.add(u)
+        for prev_uid, prev_owner, prev_first, prev_last in seen_ranges:
+            if prev_uid != owner_uid and raw_first <= prev_last and prev_first <= last:
+                issues.append(f"EgressSubuidOverlap: the sub-uids {raw_first}-{last} of {raw_owner} overlap "
+                              f"{prev_first}-{prev_last} of {prev_owner}, holding {raw_owner} ({owner_uid}) and "
+                              f"{prev_owner} ({prev_uid}) in sub_out fail-closed")
+                overlapped_agents.add(owner_uid)
+                overlapped_agents.add(prev_uid)
+        seen_ranges.append((owner_uid, raw_owner, raw_first, last))
+        if max(1, raw_first) <= last:
+            spans.append([max(1, raw_first), last])
+    for held_uid in sorted(overlapped_agents):
+        if held_uid >= 1:
+            spans.append([held_uid, held_uid])
     merged = []
     for first, last in sorted(spans):
         if merged and first <= merged[-1][1] + 1:
             merged[-1][1] = max(merged[-1][1], last)
         else:
             merged.append([first, last])
-    return [f"{first}-{last}" if last > first else str(first) for first, last in merged]
+    intervals = [f"{first}-{last}" if last > first else str(first) for first, last in merged]
+    return intervals, issues, overlapped_agents
+
+
+def egress_subids(agents, path=None, users=None, held=None, strict=False, retired=()):
+    """The sub-uid ranges of the agent users in /etc/subuid (a line `<user or UID>:<first>:<count>`), as nft
+    intervals: each range whole (_egress_subid_facts), and the moved ranges that root's record holds until the next
+    boot (`retired`). An agent UID whose range overlaps a host UID or another agent's range is placed into `subagents`
+    (`sub_out` fail-closed) and recorded in `held`, and raises EgressSubuidOverlap when `strict` is True. A file that
+    cannot be read is a fault in `held` too, with no intervals."""
+    try:
+        intervals, issues, _overlapped = _egress_subid_facts(agents, path=path, users=users, retired=retired)
+    except OSError as e:
+        intervals, issues = [], [f"EgressSubuidUnread: {path or EGRESS_SUBUID} could not be read "
+                                 f"({e.__class__.__name__}), so the table keeps the sub-uids that it has"]
+    if held is not None:
+        held.extend(issues)
+    if strict and issues:
+        raise EgressSubuidOverlap("; ".join(issues))
+    return intervals
 
 
 def egress_elements(conf, agents=None):
@@ -6464,10 +8167,14 @@ def egress_elements(conf, agents=None):
     never = (conf["user"], conf["service_user"], conf["swap_user"])
     agents = egress_agents(conf["group"], never) if agents is None else agents
     swap = egress_uid_of(conf["swap_user"])
-    out = {"agents": [str(u) for u in agents], "relays": [str(swap)] if swap is not None else [],
-           "subagents": egress_subids(agents), "direct4": [], "direct6": []}
+    # each range whole, and each moved range that a namespace may still map (egress_subids_retired): a file that
+    # cannot be read raises, and the table step keeps the table that the kernel has
+    subagents, _issues, overlapped_agents = _egress_subid_facts(agents, retired=egress_subids_retired())
+    active_agents = [u for u in agents if u not in overlapped_agents]
+    out = {"agents": [str(u) for u in active_agents], "relays": [str(swap)] if swap is not None else [],
+           "subagents": subagents, "direct4": [], "direct6": []}
     kept, free = egress_kept_reading()          # root's ports.json, read once for both
-    browser = egress_browser_ports(agents, kept=False if kept is None else kept, free=free)
+    browser = egress_browser_ports(active_agents, kept=False if kept is None else kept, free=free)
     # each port of a pair, and only those: no other local service meets the guard, and no pair is on a kept port
     out.update(browser, guarded=sorted({pair.split(" . ")[1] for pairs in browser.values() for pair in pairs}, key=int))
     if conf.get("hub"):
@@ -6699,6 +8406,13 @@ def egress_table_step(conf, run, agents):
             except FileNotFoundError:
                 pass
         return {"ok": True, "table": "none"}
+    try:
+        elements = egress_elements(conf, agents)
+    except OSError as e:
+        # /etc/subuid, or root's record of retired sub-uids, could not be read whole: the kernel keeps the table that it
+        # has, and never gets one whose @subagents misses a range
+        return {"ok": False, "reason": f"the sub-uids could not be read ({e.__class__.__name__}): the table stays as "
+                                       f"it is"}
     loaded = egress_loaded(run)
     # A file of words that the text to load does not hold goes before the load: a load or a write that fails after it
     # then leaves no file (the gate cannot say), never the yes of a table that the kernel may no longer have. The same
@@ -6717,7 +8431,7 @@ def egress_table_step(conf, run, agents):
         except OSError:
             pass
     code, out, err = run(f"{EGRESS_NFT} -f - <<'FOUNDERIZER_EGRESS'\n"
-                         f"{egress_load_text(rules, egress_elements(conf, agents))}FOUNDERIZER_EGRESS\n")
+                         f"{egress_load_text(rules, elements)}FOUNDERIZER_EGRESS\n")
     if code != 0:
         if loaded is None:              # nft applies a file whole or not at all: still no table
             for path in (EGRESS_LOADED, EGRESS_FEATURES):
@@ -6782,6 +8496,9 @@ def egress_rules_once(conf, run, write, agents, families, table_only, never):
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
         agents = egress_agents(conf["group"], never) if agents is None else agents
+        # before the table reads the ranges; a move loads the table with the old and the new ones before a file
+        # changes (the same lock holds both loads)
+        egress_subids_heal(agents, load=lambda spans: egress_table_step(conf, run, agents)["ok"])
         table = egress_table_step(conf, run, agents)
     finally:
         os.close(lock)
@@ -8213,13 +9930,18 @@ class Egress:
             table = int(text) if re.fullmatch(r"[0-9]{1,6}\n", text) else None
         except (OSError, UnicodeDecodeError):
             table = None
+        overlaps = []
+        if isinstance(self.conf, dict) and self.conf.get("group"):
+            never = tuple(self.conf.get(k) for k in ("user", "service_user", "swap_user") if self.conf.get(k))
+            egress_subids(egress_agents(self.conf["group"], never), held=overlaps)
         with self.lock:
             open_now = sum(self.open.values())
         return {"ok": True, "program": self.program, "table": table, "knows_table": EGRESS_TABLE,
                 "lookup": {"tcp": EGRESS_LOOKUP[socket.IPPROTO_TCP], "udp": EGRESS_LOOKUP[socket.IPPROTO_UDP]},
                 "policy": self.policy, "mode": "records", "since": self.since,
                 "open": open_now, "handover": "trying" if self.trying else None,
-                "failed": {"program": self.failed[0], "tries": self.failed[1]} if self.failed else None}
+                "failed": {"program": self.failed[0], "tries": self.failed[1]} if self.failed else None,
+                "subuid_error": "EgressSubuidOverlap" if overlaps else None, "subuid_overlaps": overlaps}
 
     # ---- a new program: the hand-over with no cut (the swap proxy's, SwapProxy.consider and candidate)
     def consider(self):

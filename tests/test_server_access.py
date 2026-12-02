@@ -2089,6 +2089,17 @@ class DoorCalls(Access):
         self.assertEqual((row["sealed"], row["sha256"]), ("", "a" * 64))
         with self.assertRaises(hub.Refusal):
             hub.door_deliver("bws://00000002-0000-4000-8000-000000000000", sealed)
+        # R06: the door asks for a new copy of a value that it kept from before the central vault signed each key's
+        # kind: its fetched copy goes, so the next pass seals it again; a reference that the door does not hold, or a
+        # list of another shape, changes nothing, and only the door's address asks
+        other = "bws://00000002-0000-4000-8000-000000000000"
+        self.assertEqual(self.request("/door/sealed/fresh", {"logins": [self.ref]}, source=OWNER)[0], 403)
+        self.assertEqual(self.request("/door/sealed/fresh", {"logins": self.ref}, source=DOOR)[0], 400)
+        self.assertEqual(self.request("/door/sealed/fresh", {"logins": [other]}, source=DOOR), (200, {"fresh": 0}))
+        self.assertTrue(hub.q1("SELECT 1 FROM door_copies WHERE id=?", (copy,)))
+        self.assertEqual(self.request("/door/sealed/fresh", {"logins": [self.ref.upper()]}, source=DOOR),
+                         (200, {"fresh": 1}))
+        self.assertIsNone(hub.q1("SELECT 1 FROM door_copies WHERE login=?", (self.ref,)))
 
     def test_the_owners_signed_yes_to_a_door_call_reaches_only_the_door(self):
         """DevOps plan 5.4 (D11, D22): the manager names the call hash that the door refused; the app signs the

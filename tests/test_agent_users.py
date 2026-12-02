@@ -12,6 +12,7 @@ note says what that run proved.
 import os
 from pathlib import Path
 import re
+import shlex
 import stat
 import subprocess
 import tempfile
@@ -103,6 +104,28 @@ class Helper(unittest.TestCase):
             self.assertIn(wanted, ran)
         for group in ("sudo", "admin", "wheel"):
             self.assertIn(f"gpasswd -d fleet-writer {group}", ran)
+
+    def test_the_sub_id_repair_hears_whether_useradd_made_the_user_in_this_run(self):
+        """R06: useradd gives a user that it makes its own pick of sub-ids, the lowest free gap, which can be a range
+        that root's record holds for another agent this boot, so the repair checks the lines of a user that this run
+        made as a new range (vault.subid_repaired) and keeps those of an agent user that was there before. Believable
+        bugs: the script never says that it made the user, and two agents share host UIDs; or it says so on each
+        run, and an agent with running processes moves."""
+        repair, subuid = self.tmp / "repair", self.tmp / "subuid"
+        repair.write_text(f'#!/bin/sh\nprintf "%s\\n" "repair $*" >> {self.log}\n')
+        repair.chmod(0o755)
+        subuid.write_text("")
+        python = "/usr/bin/python3 -I -c " + shlex.quote(hubsetup._SUBID_REPAIR_PY)
+        text = hubsetup.helper_script()
+        self.assertEqual(text.count(python), 1)
+        self.script.write_text(text.replace(python, str(repair)).replace("[ -w /etc/subuid ]", f"[ -w {subuid} ]"))
+        for _ in range(2):
+            code, said = self.run_helper("fleet-writer")
+            self.assertEqual(code, 0, said)
+        self.assertEqual([line for line in self.lines() if line.startswith(("useradd", "repair"))],
+                         ["useradd --create-home --shell /bin/bash --user-group fleet-writer",
+                          f"repair fleet-writer {hubsetup.AGENT_GROUP} made",
+                          f"repair fleet-writer {hubsetup.AGENT_GROUP}"])
 
     def test_it_needs_root_and_does_nothing_without_it(self):
         code, said = self.run_helper("fleet-writer", root=False)
@@ -378,7 +401,7 @@ class OneName(unittest.TestCase):
             self.assertTrue(call, f"{script.name} runs agent-helper without --repo")
             self.assertRegex(call.group(1), r'^(\$REPO|git://\$address/\$repo_name\.git)$')
             self.assertIn('hubsetup.py" agent-users', text, script.name)
-            self.assertNotIn("useradd --create-home --shell /bin/bash --user-group fleet-", text, script.name)
+            self.assertNotRegex(text, r"useradd --create-home[^\n]*fleet-", script.name)
             # the one place that writes the helper and the sudoers file is hubsetup.agent_helper
             self.assertNotIn("install -o root", text, script.name)
 

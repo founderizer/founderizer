@@ -4533,6 +4533,42 @@ def key_site(value):
     return f"https://{host}" + (f":{port}" if port not in (None, 443) else "")
 
 
+KEY_SITES_MOST = 16
+
+
+def key_sites(value):
+    """Tuple of normalized `https://host[:port]` swap sites (1..KEY_SITES_MOST, deduplicated in order), or None.
+    Accepts a catalog entry dict (`site` and/or `sites`), a list/tuple of URLs, a comma-separated URL string, or one URL."""
+    if isinstance(value, dict):
+        has_site, has_sites = "site" in value, "sites" in value
+        if not has_site and not has_sites:
+            return None
+        from_sites = key_sites(value["sites"]) if has_sites else None
+        if has_sites and not from_sites:
+            return None
+        if has_site:
+            from_site = key_sites(value["site"])
+            if not from_site:
+                return None
+            if from_sites and (from_site[0] != from_sites[0] or any(s not in from_sites for s in from_site)):
+                return None
+            return from_sites or from_site
+        return from_sites
+    if isinstance(value, str):
+        parts = [p.strip() for p in value.split(",")] if "," in value else [value]
+        if not parts or any(not p for p in parts):
+            return None
+    elif isinstance(value, (list, tuple)) and value and not isinstance(value, (bytes, bytearray)):
+        parts = list(value)
+    else:
+        return None
+    parsed = [key_site(p) for p in parts]
+    if any(p is None for p in parsed):
+        return None
+    out = tuple(dict.fromkeys(parsed))
+    return out if 1 <= len(out) <= KEY_SITES_MOST else None
+
+
 # The table of well-known services (the changed key swap, Part C; the owner's choices C29 and C30 of 14 November 2026):
 # a key of such a service gets its site with no person who types it. A row has the site (the service's API host),
 # the form in which the service's own SDK and CLI send the key, and the addresses that select the row: an API host by
@@ -4566,6 +4602,10 @@ KEY_TABLE = {
     # endpoint that sends a request's headers back.
     "cloudflare": {"site": "https://api.cloudflare.com", "form": "bearer", "hosts": ("api.cloudflare.com",),
                    "pages": ()},
+    # docs.fal.ai/model-apis/authorization (Authorization: Key $FAL_KEY across fal.run synchronous and queue.fal.run
+    # queue endpoints; multi-host R06 key-swap).
+    "fal": {"site": "https://fal.run", "sites": ("https://fal.run", "https://queue.fal.run"), "form": "key",
+            "hosts": ("fal.run", "queue.fal.run"), "pages": ()},
 }
 
 
@@ -4597,33 +4637,21 @@ def key_table_row(address, table=None):
     return found.pop() if len(found) == 1 else None
 
 
-def key_swap(team, agent, ref):
-    """(the site, the form) of the API key `ref` when a session of `agent` can hold a placeholder for it and not the
-    key, or None. All of these hold, each one from team.json: the owner's own setting, except a site that the table of
-    well-known services made (the entry's "table" mark), which the fleet manager switches off and on with
-    switch_key_site, and an agent that persuades the fleet manager gets the key as a value:
-    the agent reads the key (its grant is "read"); the key's catalog entry has a site (key_site); the agent's program
-    has its own hosts in the table (RUNTIMES "own_hosts": it is proved with the proxy's variables); the key is not
-    the key of a model account, which the program itself sends; no MCP server names the key as its bearer ("key") or
-    gives it to its program (env), whose own program would need the proxy's variables; and the site is not a host of
-    the program's own provider, which a session reaches without the proxy. A mint server's key does not count, the
-    owner's or the fleet manager's: only the vault reads that key, outside the session, for the token (the hub's
-    helper_mint, vault.py curl_config), so a mint server leaves the swap of its key as it is (the piece "the Manager
-    saves an MCP server with a pool key", 29 November 2026). Whether the agent's machine swaps keys is not
-    asked here: its vault decides that by its own root-owned configuration (vault.py), and nothing that an agent's
-    side reports."""
+def key_swap_sites(team, agent, ref):
+    """((site, ...), form) of the API key `ref` when a session of `agent` can hold a placeholder for it, or None."""
     team = team if isinstance(team, dict) else {}
     conf = (team.get("agents") or {}).get(agent) or {}
     entry = (team.get("logins") or {}).get(ref)
     if not isinstance(entry, dict) or entry.get("kind") != "api_key" or (conf.get("secrets") or {}).get(ref) != "read":
         return None
-    site, form = key_site(entry.get("site")), entry.get("form", KEY_FORMS[0])
+    sites, form = key_sites(entry), entry.get("form", KEY_FORMS[0])
     own = runtime_fact(conf.get("runtime"), "own_hosts")
-    if not site or not key_form(form) or not own:      # its shape only: the broker's read keeps the whole rule
+    if not sites or not key_form(form) or not own:      # its shape only: the broker's read keeps the whole rule
         return None
-    host = site.split("://", 1)[1].split(":")[0]
-    if any(host == name or host.endswith("." + name) for name in own):
-        return None             # NO_PROXY keeps this host out of the proxy: the program's own provider
+    for site in sites:
+        host = site.split("://", 1)[1].split(":")[0]
+        if any(host == name or host.endswith("." + name) for name in own):
+            return None         # NO_PROXY keeps this host out of the proxy: the program's own provider
     if any(isinstance(a, dict) and a.get("secret") == ref for a in (team.get("accounts") or {}).values()):
         return None
     name = entry.get("env")
@@ -4631,7 +4659,14 @@ def key_swap(team, agent, ref):
         if isinstance(server, dict) and (server.get("key") == name and server.get("auth") != "mint" or
                                          name in (server.get("env") or {}).values()):
             return None
-    return site, form
+    return sites, form
+
+
+def key_swap(team, agent, ref):
+    """(the primary site, the form) of the API key `ref` when a session of `agent` can hold a placeholder for it and not
+    the key, or None. Multi-host callers read the full tuple of origins through `key_swap_sites`."""
+    found = key_swap_sites(team, agent, ref)
+    return (found[0][0], found[1]) if found else None
 
 
 def key_swap_env(proxy, bundle, sites, own_hosts=(), hub=None):

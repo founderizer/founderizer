@@ -49,6 +49,9 @@ getent group door >/dev/null || groupadd --system door
 id door >/dev/null 2>&1 || useradd --system --gid door --home-dir /var/lib/fleet-door --no-create-home \
     --shell /usr/sbin/nologin door
 install -d -m 0750 -o root -g door /etc/fleet-door
+# root's lock of the door's secrets key, in root's folder: the door's user can take it, and can neither make nor replace it
+[ -f /etc/fleet-door/secrets.key.lock ] && [ ! -L /etc/fleet-door/secrets.key.lock ] || \
+    install -m 0640 -o root -g door /dev/null /etc/fleet-door/secrets.key.lock
 install -d -m 0700 -o door -g door /var/lib/fleet-door /var/lib/fleet-door/ssh /var/lib/fleet-door/secrets
 install -d -m 0755 -o root -g root /opt/fleet-door
 install -m 0644 -o root -g root "$HERE/release-key.pub" /etc/fleet-door/release-key.pub

@@ -2695,6 +2695,22 @@ class InstallRetries(unittest.TestCase):
         self.assertIn(f"Codex {server.onboard.RUNTIME_PINS['codex']} did not install (try 4 of 4, a network error): "
                       "npm ERR! code ETIMEDOUT", log)
 
+    def test_sub_uids_that_hold_a_host_uid_stop_the_account_step_in_its_own_words_and_the_detail_goes_to_the_log(self):
+        """R06: an agent user whose /etc/subuid range holds a UID of the server stops its install at the account step,
+        in the words of an account that could not be made, which the app shows already; the sub-uid detail goes to the
+        service's log only, so no new sentence reaches the owner's screen."""
+        import server
+        svc, err = self.service([(0, "installed", "")]), io.StringIO()
+        fault = "EgressSubuidOverlap: fleet-echo subuid 1000-1099 overlaps /etc/passwd UID 1050"
+        with patch.object(server, "check_agent_subuid", lambda user: fault), contextlib.redirect_stderr(err), \
+                patch.object(svc, "checkout_step", side_effect=AssertionError("the job went on")):
+            svc.work({"id": 7, "kind": "install", "agent": "echo", "runtime": "codex"})
+        last = self.posts[-1]
+        self.assertEqual((last["state"], last["step"]), ("failed", "user"))
+        self.assertEqual(last["detail"], f"{server.shown_name('echo')}'s account on vps-2 could not be made. Run the "
+                                         f"join line again on vps-2.")
+        self.assertIn(fault, err.getvalue())
+
     def test_any_other_failure_is_not_tried_again(self):
         log, last = self.install([(1, "", "error: this system is not supported: linux armv6l")])
         self.assertEqual((self.tries, self.sleeps), ([1], []))
