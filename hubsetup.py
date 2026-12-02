@@ -1191,6 +1191,9 @@ OWNER_ACCESS_NOTE = re.compile(r"[A-Za-z0-9@._+:-]{1,100}")   # a line's own com
 # The first 19 bytes of every Ed25519 public key in SSH's own form: the length and name of its kind, then the length of
 # its 32 bytes (RFC 8709).
 ED25519_START = b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20"
+# In root's key folder: the fingerprints of the keys that the Mac's rotation of the owner access key retired there, and
+# the lock that it holds for its read and its write of root's keys (OwnerAccess.remoteRotateScript in the app's FleetCore).
+RETIRED_KEYS, KEYS_LOCK = ".founderizer-retired-keys", ".founderizer-keys.lock"
 
 
 def owner_access_key(line):
@@ -1210,14 +1213,32 @@ def owner_access_key(line):
     return base64.b64encode(blob).decode()         # its one form: an older Python takes some forms that sshd does not
 
 
+def retired_keys(folder_fd, folder):
+    """The fingerprints in RETIRED_KEYS of root's key folder (opened as `folder_fd`), or none where there is no such
+    file. The file is read as itself, never through a link, and only when it is a plain file."""
+    try:
+        fd = os.open(RETIRED_KEYS, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder_fd)
+    except FileNotFoundError:
+        return set()
+    except OSError as e:
+        raise Stop(f"{folder}/{RETIRED_KEYS} could not be read ({e.strerror}), so root's keys stay as they are") from None
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise Stop(f"{folder}/{RETIRED_KEYS} is not a plain file, so root's keys stay as they are")
+        data = f.read(1 << 20)
+    return {entry.strip().decode("ascii", "replace") for entry in data.split(b"\n")} - {""}
+
+
 def owner_access(line, root=""):
-    """As root: the fleet's owner access key in root's authorized_keys, once (hub.sh's word FLEET_OWNER_ACCESS). Its
-    private half is in the fleet's copy, so a hub that moved to a server that the owner's Mac did not make can be
-    reached as root with it, as each other server of the fleet can (OwnerAccessKey, OwnerAccessSweep). It adds one
+    """As root: the fleet's owner access key in root's authorized_keys, once (hub.sh's word FLEET_OWNER_ACCESS). A hub
+    that moved to a server that the owner's Mac did not make can then be reached as root with it, as each other server
+    of the fleet can (OwnerAccessKey, OwnerAccessSweep); a copy of an older app holds its private half. It adds one
     line with its own plain comment (OWNER_ACCESS_NOTE), or with none, and changes no other line, no mode of a file
     that is there, and no setting of sshd.
     A line that holds the key after its kind, with any options or comment, is the key already. The key then counts
-    for the hardening of step 15 (has_ssh_key), as each key line does."""
+    for the hardening of step 15 (has_ssh_key), as each key line does.
+    As the Mac's rotation of the key does, it holds KEYS_LOCK for its read and its write, and it puts in no key that
+    RETIRED_KEYS names: a rotation took that key out of every server, and a copy of an older app can still hold it."""
     key = owner_access_key(line)
     note = "".join(" " + word for word in str(line).split()[2:3])     # the line's own comment, kept as it is
     if key is None:
@@ -1230,34 +1251,48 @@ def owner_access(line, root=""):
         os.mkdir(folder, 0o700)
         os.chmod(folder, 0o700)
     named = "SHA256:" + base64.b64encode(hashlib.sha256(base64.b64decode(key)).digest()).decode().rstrip("=")
-    # The folder and the file are opened as themselves and never through a link, and the file never waits (a FIFO in
-    # its place): it is read and written through that one descriptor, and only when it is a plain file.
+    # The folder, the lock and the file are opened as themselves and never through a link, and the file never waits (a
+    # FIFO in its place): it is read and written through that one descriptor, and only when it is a plain file.
     try:
         at = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError as e:
         raise Stop(f"{folder} could not be opened as a folder of its own ({e.strerror}), so root's keys stay as they are"
                    ) from None
     try:
-        fd = os.open("authorized_keys", os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600,
-                     dir_fd=at)
-    except OSError as e:
-        raise Stop(f"{path} could not be opened as a file of its own ({e.strerror}), so root's keys stay as they are"
-                   ) from None
+        try:
+            lock = os.open(KEYS_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=at)
+        except OSError as e:
+            raise Stop(f"{folder}/{KEYS_LOCK} could not be opened as a file of its own ({e.strerror}), so root's keys "
+                       "stay as they are") from None
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if named in retired_keys(at, folder):
+                raise Stop(f"the fleet's owner access key {named} is retired on this server ({folder}/{RETIRED_KEYS}): "
+                           "a rotation took it out of every server of the fleet, so root's authorized_keys stays as it "
+                           "is. Give FLEET_OWNER_ACCESS the public line of a key of your own")
+            try:
+                fd = os.open("authorized_keys", os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                             0o600, dir_fd=at)
+            except OSError as e:
+                raise Stop(f"{path} could not be opened as a file of its own ({e.strerror}), so root's keys stay as they "
+                           "are") from None
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                os.close(fd)
+                raise Stop(f"{path} is not a plain file, so root's keys stay as they are")
+            with os.fdopen(fd, "r+b") as f:
+                text = f.read().decode("utf-8", errors="replace")
+                held = [found for found in map(held_line, text.split("\n")) if found and found[0] == key]
+                if held:
+                    limited = any(options for _key, options in held)
+                    say(f"  root's authorized_keys has the fleet's owner access key already ({named})"
+                        + ("; its line keeps its own options, which limit root's login with it" if limited else ""))
+                    return
+                f.write((("\n" if text and not text.endswith("\n") else "") +
+                         f"ssh-ed25519 {key}{note}\n").encode())
+        finally:
+            os.close(lock)          # which ends the lock
     finally:
         os.close(at)
-    if not stat.S_ISREG(os.fstat(fd).st_mode):
-        os.close(fd)
-        raise Stop(f"{path} is not a plain file, so root's keys stay as they are")
-    with os.fdopen(fd, "r+b") as f:
-        text = f.read().decode("utf-8", errors="replace")
-        held = [found for found in map(held_line, text.split("\n")) if found and found[0] == key]
-        if held:
-            limited = any(options for _key, options in held)
-            say(f"  root's authorized_keys has the fleet's owner access key already ({named})"
-                + ("; its line keeps its own options, which limit root's login with it" if limited else ""))
-            return
-        f.write((("\n" if text and not text.endswith("\n") else "") +
-                 f"ssh-ed25519 {key}{note}\n").encode())
     say(f"  root's authorized_keys has the fleet's owner access key now ({named}, which `ssh-keygen -lf` of the copy's "
         f"key file shows too)")
 

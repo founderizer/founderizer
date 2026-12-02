@@ -6,6 +6,7 @@ import base64
 import contextlib
 import errno
 import grp
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -14,10 +15,13 @@ import re
 import shutil
 import secrets
 import select
+import shlex
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -28,6 +32,7 @@ from unittest.mock import patch
 
 import door_targets
 import hub
+import leftovers
 from test_mobile import PHONE, Devices
 from test_servers import OTHER, OWNER, Servers, git
 
@@ -37,7 +42,7 @@ STEPS = "1. Open https://keys.example.com/new. 2. Click Create key, and copy it 
 
 def load_tests(loader, _tests, _pattern):
     return unittest.TestSuite(cls(name) for cls in (ServerKind, DoorTokens, DoorCalls, PhoneYes, PhoneRecoveryCopy,
-                                                    AppServers, BrowserBoundary)
+                                                    AppServers, BrowserBoundary, OwnerAccessRotation)
                               for name in cls.__dict__ if name.startswith("test_"))
 
 
@@ -4449,6 +4454,136 @@ def boundary_inside():
         site.shutdown()
         other_site.shutdown()
         other_site.server_close()
+
+
+class OwnerAccessRotation(unittest.TestCase):
+    """R01b: the program that the Mac sends to each Linux server to rotate the owner access key
+    (OwnerAccess.remoteRotateScript in app/Sources/FleetCore/OwnerAccessKey.swift, read from that file, so this is the
+    program that the app sends), over a real sshd with the app's own SSH rules (one key alone, no configuration file,
+    the strict host key rule): phase 1 appends the new key's line over the old key, phase 2a logs in with the new key
+    alone, phase 2b retires the old key on the server and takes its line out; then the old key is refused and the new
+    one taken, a way back to the old key is refused, and every other line stays. A clone of the published repository
+    has no app/, so there it skips (test_publish)."""
+
+    SWIFT = os.path.join(leftovers.ROOT, "app", "Sources", "FleetCore", "OwnerAccessKey.swift")
+    HEAD = 'static let remoteRotateScript = #"""\n'
+
+    def setUp(self):
+        if not os.path.isfile(self.SWIFT):
+            self.skipTest("the apps' folder app/ is not in this tree (the published repository has none)")
+
+    @classmethod
+    def program(cls):
+        text = Path(cls.SWIFT).read_text(encoding="utf-8")
+        start = text.index(cls.HEAD) + len(cls.HEAD)
+        return text[start:text.index('\n"""#', start)]
+
+    @staticmethod
+    def key(folder, name):
+        """A new Ed25519 key of the comment that the app gives its access key: its file, its public line, its
+        fingerprint as ssh-keygen -l prints it."""
+        path = os.path.join(folder, name)
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "founderizer-owner-access", "-f", path],
+                       check=True)
+        line = Path(path + ".pub").read_text(encoding="utf-8").strip()
+        digest = hashlib.sha256(base64.b64decode(line.split()[1])).digest()
+        return path, line, "SHA256:" + base64.b64encode(digest).decode().rstrip("=")
+
+    def test_the_program_reads_as_the_python_of_ubuntu_22_04(self):
+        """The servers' oldest Python is 3.10 (Ubuntu 22.04), and the program runs there from its standard input. Bug: a
+        newer form in the program (a `match`, an `except*`) stops every rotation on such a server."""
+        import ast
+        ast.parse(self.program(), feature_version=(3, 10))
+
+    def test_a_rotation_over_sshd_retires_the_old_key_and_keeps_every_other_line(self):
+        sshd, ssh = shutil.which("sshd") or "/usr/sbin/sshd", shutil.which("ssh")
+        if sys.platform != "linux" or not os.path.isfile(sshd) or not ssh or not shutil.which("ssh-keygen"):
+            self.skipTest("this machine has no sshd, ssh or ssh-keygen: the rotation over SSH runs on the test server")
+        python = "/usr/bin/python3" if os.path.isfile("/usr/bin/python3") else sys.executable
+        script = self.program().encode()
+        folder = tempfile.mkdtemp(prefix="test-owner-access-")
+        self.addCleanup(shutil.rmtree, folder, True)
+        os.chmod(folder, 0o700)
+        old_file, old_line, old_print = self.key(folder, "old")
+        new_file, new_line, new_print = self.key(folder, "new")
+        _, other_line, _ = self.key(folder, "other")
+        other_line = other_line.replace("founderizer-owner-access", "founderizer@Studio")
+        keys_dir = os.path.join(folder, "root", ".ssh")
+        os.makedirs(keys_dir, mode=0o700)
+        os.chmod(os.path.dirname(keys_dir), 0o700)        # the program refuses a parent that others may write
+        keys = os.path.join(keys_dir, "authorized_keys")
+        Path(keys).write_text(other_line + "\n" + old_line + "\n", encoding="utf-8")
+        host_key = os.path.join(folder, "host")
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", host_key], check=True)
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        known = os.path.join(folder, "known_hosts")
+        Path(known).write_text(f"[127.0.0.1]:{port} {Path(host_key + '.pub').read_text().strip()}\n")
+        me = pwd.getpwuid(os.getuid()).pw_name
+        config = os.path.join(folder, "sshd_config")
+        # StrictModes no: the test's folders are under a /tmp that every user may write, which sshd would refuse
+        Path(config).write_text(
+            f"Port {port}\nListenAddress 127.0.0.1\nHostKey {host_key}\nPidFile {folder}/sshd.pid\n"
+            f"AuthorizedKeysFile {keys}\nPubkeyAuthentication yes\nPasswordAuthentication no\n"
+            f"KbdInteractiveAuthentication no\nUsePAM no\nStrictModes no\nAllowUsers {me}\n")
+        if os.geteuid() == 0 and not os.path.isdir("/run/sshd"):     # sshd as root needs its privilege separation folder
+            os.makedirs("/run/sshd", mode=0o755)
+            self.addCleanup(shutil.rmtree, "/run/sshd", True)
+        daemon = subprocess.Popen([sshd, "-D", "-e", "-f", config], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+        def stop():
+            daemon.terminate()
+            try:
+                daemon.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                daemon.kill()
+                daemon.wait(timeout=5)
+            daemon.stderr.close()
+        self.addCleanup(stop)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and daemon.poll() is None:
+            with socket.socket() as probe:
+                if probe.connect_ex(("127.0.0.1", port)) == 0:
+                    break
+            time.sleep(0.05)
+        else:
+            daemon.kill()
+            daemon.wait(timeout=5)
+            self.skipTest("sshd did not start here: " + daemon.stderr.read().decode(errors="replace")[-400:])
+
+        def login(key_file, command, stdin=b""):
+            """One call in the app's own form (`HubRootRoute.arguments`): this key alone, no configuration file, no
+            question, the strict host key rule."""
+            return subprocess.run([ssh, "-F", "/dev/null", "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
+                                   "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known}",
+                                   "-o", "ConnectTimeout=10", "-i", key_file, "-p", str(port), f"{me}@127.0.0.1",
+                                   command], input=stdin, capture_output=True, timeout=60)
+
+        def step(key_file, mode, line, *retire):
+            command = " ".join([python, "-I", "-"] + [shlex.quote(a) for a in (mode, keys_dir, line) + retire])
+            return login(key_file, command, script)
+
+        appended = step(old_file, "append", new_line)                                       # phase 1
+        self.assertEqual(appended.returncode, 0, appended.stderr)
+        self.assertIn(f"founderizer-rotate-appended:{new_print}", appended.stdout.decode())
+        checked = login(new_file, "echo founderizer-root=$(id -u)")                         # phase 2a
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        self.assertIn(f"founderizer-root={os.getuid()}", checked.stdout.decode().split())
+        pruned = step(new_file, "prune", new_line, old_print)                               # phase 2b
+        self.assertEqual(pruned.returncode, 0, pruned.stderr)
+        self.assertIn(f"founderizer-rotate-pruned:{new_print}", pruned.stdout.decode())
+
+        self.assertEqual(login(old_file, "true").returncode, 255, "the old key still logs in")
+        self.assertEqual(login(new_file, "true").returncode, 0)
+        self.assertEqual(Path(keys).read_text(), other_line + "\n" + new_line + "\n")
+        self.assertEqual(stat.S_IMODE(os.lstat(keys).st_mode), 0o600)
+        self.assertEqual(Path(keys_dir, ".founderizer-retired-keys").read_text(), old_print + "\n")
+        back = step(new_file, "append", old_line)                                           # the way back
+        self.assertEqual(back.returncode, 12)
+        self.assertIn(f"retired_key_refused:{old_print}", back.stdout.decode())
+        self.assertEqual(Path(keys).read_text(), other_line + "\n" + new_line + "\n")
+        self.assertEqual(login(old_file, "true").returncode, 255)
 
 
 if __name__ == "__main__":

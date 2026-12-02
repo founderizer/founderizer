@@ -1129,13 +1129,13 @@ it is kept, as it arrives, read its SHA-256 as they write, and give the file its
 SHA-256 is the hub's, then confirm it; the file goes on every other way out. They wait 600 seconds
 for a part, because the hub makes the copy before its first byte, and 25 minutes for the whole,
 under the 30 minutes of one tool call; a copy that takes longer is refused with words that send the
-owner to Save copy in the app. A known limit: a copy from `take_backup` carries no access key of
-the fleet (`owner-access.key`), which only a copy that the Founderizer app keeps has
-(`OwnerAccess.withKey`), so after a lost Mac only such a copy is the way back into the servers. So both
-programs confirm their copy with `keyed: false, maker: "command"` and say so in the result (`keyed`,
-`note`): the hub keeps it as the newest copy of an owner command, and its copy warnings stay until the
-app keeps a copy with the key (UI-API.md 1.346). A copy from the hub that holds a member of the key's
-name itself would put a key of the hub's own where the way back reads the fleet's. Both programs keep
+owner to Save copy in the app. No copy holds the fleet's access key (`owner-access.key`) since the
+owner's answer to Q-R01 (VAULT.md, limit 33): a copy from `take_backup` holds what a copy that the
+Founderizer app keeps holds, the hub's records and its sealed vault. Both programs confirm their copy
+with `keyed: false, maker: "command"` and say so in the result (`keyed`, `note`): the hub keeps it as
+the newest copy of an owner command, and its copy warnings count only a copy that the Mac app
+confirms (UI-API.md 1.346). A copy from the hub that holds a member of the key's name would put a key
+of the hub's own where an older way back by hand reads the fleet's. Both programs keep
 only a copy in the one form that a hub writes (a zip with its end record at its very end, no comment,
 no ZIP64, no extra field, no link and no folder, nothing before it or between its parts, each local
 member where its directory says and as it says, deflated and inflating to its size and CRC with no

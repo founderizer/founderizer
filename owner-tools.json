@@ -16667,7 +16667,7 @@
     "python",
     "swift"
    ],
-   "description": "Releases: Take one copy of this fleet into a file on this Mac \u2014 the records, the owner's own configuration, a manifest and RESTORE.md \u2014 check its SHA-256 and tell the hub it is saved. No copy stays on the hub machine. This copy carries no access key of the fleet: only a copy that the Founderizer app keeps has it.",
+   "description": "Releases: Take one copy of this fleet into a file on this Mac \u2014 the records, the owner's own configuration, a manifest and RESTORE.md \u2014 check its SHA-256 and tell the hub it is saved. No copy stays on the hub machine. No copy carries the access key of the fleet's servers: not this one, and not one that the Founderizer app keeps.",
    "inputSchema": {
     "additionalProperties": false,
     "properties": {
@@ -16970,5 +16970,5 @@
    "whole": []
   }
  ],
- "version": "d832e8e3a348bf6019cb397c29062e4b8c2676021aab2bd70790a8db9745ee50"
+ "version": "182e92c56255a3b517dcbbe7299439739e59ffa2d6cbe2a725bddee3b975861c"
 }

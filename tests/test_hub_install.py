@@ -13,6 +13,7 @@ and no Founderizer login may be a provider's own site.
 import base64
 import contextlib
 import datetime
+import fcntl
 import hashlib
 import http.server
 import io
@@ -2384,6 +2385,36 @@ class OwnerAccess(unittest.TestCase):
         blob = base64.b64decode(self.KEY)
         self.assertIn("SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("="), said.getvalue())
 
+    def test_a_key_that_a_rotation_retired_never_comes_back_and_the_step_waits_for_its_lock(self):
+        """The Mac's rotation of the owner access key writes the old key's fingerprint into .founderizer-retired-keys
+        and takes its line out of every server, while it holds .founderizer-keys.lock (OwnerAccess.remoteRotateScript).
+        A bug here: a moved hub's install with the line of an older copy's key puts that retired key back as root's,
+        or writes while a rotation writes, and one of the two changes is lost."""
+        named = "SHA256:" + base64.b64encode(hashlib.sha256(base64.b64decode(self.KEY)).digest()).decode().rstrip("=")
+        maker = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIProviderKeyOfTheServer maker\n"
+        self.keys.parent.mkdir(parents=True)
+        self.keys.write_text(maker)
+        retired = self.keys.parent / ".founderizer-retired-keys"
+        retired.write_text("SHA256:another\n" + named + "\n")
+        with self.assertRaisesRegex(hubsetup.Stop, "is retired on this server"):
+            hubsetup.owner_access(self.LINE, root=self.root)
+        self.assertEqual(self.keys.read_text(), maker)
+        # A key that no rotation retired goes in, and only once the rotation's lock is free.
+        retired.write_text("SHA256:another\n")
+        lock = os.open(self.keys.parent / ".founderizer-keys.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, lock)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        step = threading.Thread(target=hubsetup.owner_access, args=(self.LINE,), kwargs={"root": self.root})
+        with contextlib.redirect_stdout(io.StringIO()):
+            step.start()
+            step.join(0.5)
+            self.assertTrue(step.is_alive(), "the step did not wait for the rotation's lock")
+            self.assertEqual(self.keys.read_text(), maker)
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            step.join(10)
+        self.assertFalse(step.is_alive())
+        self.assertEqual(self.keys.read_text(), maker + self.LINE)
+
     def test_the_hardening_counts_it_as_a_key_of_the_server(self):
         """Step 15 takes keys only where a key line is there: with the word, a server that had no key now has one, so
         its password login ends (HUB-INSTALL.md says so). A bug here would let that change go unseen."""
@@ -2405,8 +2436,10 @@ class OwnerAccess(unittest.TestCase):
         os.mkfifo(self.keys)
         with self.assertRaisesRegex(hubsetup.Stop, "is not a plain file"):
             hubsetup.owner_access(self.LINE, root=self.root)
-        # A link in the place of root's folder is not followed either.
+        # A link in the place of root's folder is not followed either. The rotation's lock is the one file that the
+        # step made in the folder (rmdir refuses a folder that holds any other).
         self.keys.unlink()
+        (self.keys.parent / ".founderizer-keys.lock").unlink(missing_ok=True)
         self.keys.parent.rmdir()
         elsewhere = Path(self.root, "folder")
         elsewhere.mkdir()

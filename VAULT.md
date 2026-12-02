@@ -1836,19 +1836,90 @@ host.
     you" from before 1.328, which took the entry out when no entry meant theirs, became `{"owner": true}` at the first
     start of 1.328 (`pool_default_keep_seed`).
 
-33. **A copy that the app saves holds the fleet's owner access key, and nothing replaces that key.** Each copy that the
-    Founderizer app saves, with Save a copy or by itself (at least the 7 newest stay in the folder, iCloud Drive unless
-    the owner chose another one), is a plain zip with the member `owner-access.key`: the private half of the fleet's
-    owner access key, as an OpenSSH key file with no passphrase (`Sources/FleetCore/OwnerAccessKey.swift`,
-    `OwnerAccess.withKey`).
-    Its public half is a line of root's `authorized_keys` on each Linux server of the fleet, the hub's own included
-    (`OwnerAccessSweep`). So whoever holds such a copy and reaches a server's SSH port (over the tailnet, or at a public
-    address that the server's installer did not close yet) logs in there as root, and root on the hub's server can read
-    every secret of the central vault; the recovery code, which the copy does not hold, is not needed for that. The key
-    is in the copy so that a new Mac reaches the fleet's servers after the owner's Mac is lost. No step replaces it after
-    a copy leaked: the app makes one key for each fleet and never a second (`OwnerAccessKeychain`), so the line stays a
-    way in until it is taken out of root's `authorized_keys` on each server by hand. A copy from the owner tool
-    `take_backup` holds no such key.
+33. **No copy holds the fleet's owner access key now, and the key of older copies goes by itself.** The owner's answer
+    to Q-R01 (2 December 2026) is "Remove owner-access.key from backups completely": a copy holds the hub's records and
+    the sealed central vault, and after a lost Mac the way onto a server is the owner's own SSH key or the server
+    provider's console (F17). So:
+    - **A copy that the app saves now** (Save a copy, and the copies that it keeps by itself, in iCloud Drive unless the
+      owner chose another folder) is the hub's own file, byte for byte, once it passed the
+      form check (`OwnerAccess.checkHubForm`, `HubCopy.unchanged`). The app adds no member and no byte of a key to it. A
+      hub's copy with a member named `owner-access.key` or `owner-access.pub`, at any depth and in any case, is refused
+      whole: the app keeps nothing and does not confirm it. The confirm says `keyed: true` with `maker: "mac"`
+      (`HubClient.confirmCopy`): the field keeps its name and its words of UI-API.md 1.346, and the hub's copy warnings
+      count each copy of the Mac. Each automatic copy prunes the folder after it: the newest 7 copies of the fleet
+      stay, and no older copy stays because it holds a key (`CopyKeeper.prune`, `CopyFolder.toDelete`). Save a copy
+      prunes nothing, and with automatic copies off nothing prunes the folder.
+    - **A copy that an older app saved** holds the member `owner-access.key`: the private half of the key, as an
+      OpenSSH key file with no passphrase. Its public half is a line of root's `authorized_keys` on each Linux server of
+      the fleet, the hub's own included (`OwnerAccessSweep`). So whoever holds such a copy and reaches a server's SSH port
+      (over the tailnet, or at a public address that the server's installer did not close yet) logs in there as root, and
+      root on the hub's server can read every secret of the central vault. Such copies leave the app's folder once 7
+      newer copies of the fleet are there and an automatic copy prunes it. A copy can stay elsewhere: in iCloud's
+      Recently Deleted (up to 30 days), in Time Machine, or in another folder of the owner's. So its key goes from the
+      servers instead (the rotation, below).
+    - **A restore** sends no key to a hub, from a copy of any age (`OwnerAccess.withoutKey`), and the Mac takes no key
+      from a copy. HUB-INSTALL.md's way back by hand, with the key file of an older copy, works only while that key is
+      not retired.
+    - **A rotation** (`OwnerAccess.rotateOwnerAccess`, on the Mac only: `Sources/FleetCore/OwnerAccessKey.swift`) makes
+      a new key active in the Mac's keychain and keeps the old one aside (`OwnerAccessKeychain.aside`). On each server it
+      logs in with the old key and puts the new key's line in (phase 1). Then it logs in with the new key alone, which
+      must answer as root (phase 2a). Only then does it write the old key's fingerprint into
+      `/root/.ssh/.founderizer-retired-keys` and take out each line that names the old key: its own line, a
+      `cert-authority` line, a quoted option (phase 2b). The program on the server (Python 3.10, its standard library
+      only) refuses a folder or a file that is a link, not root's, writable by others, or a second name of another file.
+      It holds `flock` on `.founderizer-keys.lock`, and it writes a new file of mode 600, synced, then renamed. It keeps
+      each other line byte for byte. It refuses a new key that the server's list of retired keys names, and a new key
+      that a line with options of its own names already. The old key stays aside until every server finished. A later
+      call ends the same rotation, and it refuses another new key until then. A keychain that cannot say now which key
+      is active, whether a key is aside, or which keys are retired, makes the call throw before anything changes: only
+      "not there" counts as none, and the call reads each once (`OwnerAccessKeychain.activeKey`, `asideKey`,
+      `retiredFingerprints`). Then the Mac lists the old key as retired too
+      (`OwnerAccessKeychain.retired`) and never takes it as a new key again. Each prune names every key that the Mac
+      retired before too, so a line that an earlier rotation missed goes as well.
+    - **The rotation runs by itself** (`OwnerAccessRenewal`, nothing on a page). The access sweep
+      (`OwnerAccessModel.sweep`, the `access` job of `OwnerSigningCoordinator`, which an isolated build never starts)
+      runs one pass of it before its install round: when the hub's list of servers changes, at the app's start, on
+      Connect and once an hour. A pass rotates the active key unless the Mac knows that no copy holds it (the app's
+      defaults, `ownerAccessNoCopy`): a key that this version made, or a rotation's new key. So each key from before this
+      version goes once, and a Mac that lost its defaults rotates once more, never once less. The rotation runs on each
+      server of the hub's list that the sweep serves (the hub's own and each Linux server), at the connection that the
+      sweep checks with the Mac's own Tailscale. A server with no connection now, or that does not answer, keeps the
+      rotation open; the next pass ends it there, ten minutes later, six times in a row at most, then at the next start
+      of the app. A server that never held the old key ends it once the sweep gave it the new key's line. Once every
+      server ended it, the old key is retired, and the next pass does nothing.
+    - **The other writers keep the rotation's rules.** The access sweep's program (`OwnerAccess.installGuarded`), the
+      line of the Mac's own key that the hub's root route puts in (`HubRootRoute`, `OwnerAccess.guarded`) and `hub.sh`
+      step 15 (`hubsetup.py owner-access`) hold `flock` on `.founderizer-keys.lock` while they write, and put in no key
+      that `.founderizer-retired-keys` names: the shell programs print `retired_key_refused:` and end with 12, and step
+      15 stops with words. So a Mac whose keychain holds a retired key, such as an older keychain from Time Machine,
+      puts no line of it back. A server whose system has no `flock` program runs the shell programs with no lock:
+      util-linux has it, and each Linux system that the installers take has util-linux.
+    - **Where it stops.**
+      - **The PC.** The PC's access line (`app/windows/Founderizer.Setup/RootJobs/AccessLine.cs`) still sends
+        `OwnerAccess.install` alone, the program of the vector `app/vectors/remote-root.json`, which the Mac's
+        `RootVectorsTests` makes and the PC's `RootVectorTests` reads byte for byte. So it holds no lock and reads no
+        list of retired keys. The PC has a key of its own and rotates none, so no list names its key; but its line can
+        be lost when a rotation of a Mac writes at the same moment. Its fix is the Windows area's: `guarded` in the
+        PC's program and in the vector, together.
+      - **Servers.** A server that leaves the hub's list during an open rotation is not waited for, and keeps the old
+        key's line. A server where root takes no key login (`PermitRootLogin no`) ends no rotation: the rotation stays
+        open, and there the old line opens nothing while root takes no key. A server that has the old key's line by
+        another hand, and that the sweep does not serve, keeps it. The install of a new server
+        (`OwnerAccessModel.install`) reads the active key again after its wait for the connection, right before its SSH,
+        so a rotation that ended in that wait gives it the new key. A pass that read the hub's list before the server
+        joined, and whose rotation makes its new key active only after the install's second read, still leaves the old
+        key's line on the new server: the sweep puts the new key's line beside it, and only a later rotation takes the
+        old one out. A new server holds no list of retired keys yet, so `hub.sh` step 15 there takes the line that the
+        owner's word `FLEET_OWNER_ACCESS` gives, also a retired key's (HUB-INSTALL.md, "A hub that moves to a new
+        server").
+      - **Words that still name the key.** The hub's warning `backup_missing` says "Your copies hold your records,
+        but none holds the key to your servers", and `backup_old` says "The last copy with the key to your servers".
+        The `RESTORE.md` of each copy says that a copy of the Mac app can hold `owner-access.key`. The refusal of a
+        hub's copy with a key member (`HubCopyForm.withKey`, `CopyShape.withKey` in `OwnerWrites.swift` and
+        `COPY_WITH_KEY` in `owner_mcp.py`) says that "only the Founderizer app puts the fleet's access key into a copy,
+        its own", which an older app did and this one does not. These are the hub's and the owner tools' words, and
+        a change of the last remakes `owner-parity.json`. No copy of the Mac app or of the owner tool `take_backup`
+        holds the key, and the tool's description says so.
 
 34. **A made key and a hub that is broken into.** The central vault makes a key, and a new value of a made key, when the
     hub asks, with no signature of the owner's (`vault.py` `make`). So a hub that is broken into can ask:

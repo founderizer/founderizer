@@ -710,11 +710,20 @@ make that server, so it holds none of the Mac's keys, and the hub's own user `fl
 SSH key at all. Every root step of the Mac (the central vault, one server for all) then has no
 way in.
 
-The fleet's way back is its owner access key: one Ed25519 key for the fleet, whose private half
-is in the owner's keychain and in each copy that the Founderizer app saved (the zip's member
-`owner-access.key`; a copy from the owner tool `take_backup` has none), and whose public half
-is a line of root's `authorized_keys` on each other server of the fleet. That private key opens
-root on every server of the fleet, so it never goes to the new server, also not inside the copy:
+The way in is a key of your own: install the new server with the public line of an Ed25519 key
+that you hold in the word `FLEET_OWNER_ACCESS` (step 2 below, with `ssh-keygen -y -f <your key>`
+in place of step 1), or add that line to root's `authorized_keys` in the server provider's
+console. No copy holds the fleet's owner access key since the owner's answer to Q-R01 (2 December
+2026, [VAULT.md](VAULT.md), limit 33): its private half stays in the owner's keychain.
+
+A copy that an older Founderizer app saved holds that key as the zip's member `owner-access.key`
+(a copy from the owner tool `take_backup` has none), and its public half is a line of root's
+`authorized_keys` on each other server of the fleet. The Mac's rotation retires that key by
+itself, once, on each server that its access sweep serves (VAULT.md, limit 33); until then such a
+copy gives this way back, and after it the servers refuse that key. A new server holds no list of
+retired keys yet, so step 15 there takes the line that you give it: once the key is retired, give
+it a key of your own, not that one. That private key opens root on every server of the fleet, so
+it never goes to the new server, also not inside the copy:
 
 1. On the Mac, take its public line and its fingerprint in a folder that only you can read,
    which goes in every case:
@@ -739,7 +748,7 @@ root on every server of the fleet, so it never goes to the new server, also not 
 
    `zip -d` keeps each other member as it was, so the hub's restore takes the duplicate. When
    it fails, or the key is still in the duplicate, the lines remove the duplicate: then restore
-   nothing, and never the copy itself. This way needs a copy that the app saved from the start.
+   nothing, and never the copy itself. Settings › Backup takes the key out by itself.
    Give that duplicate to Settings › Backup, or to `hub.py --restore` on the server, and
    remove it from the server afterwards.
 
@@ -752,9 +761,9 @@ already is left as it is, also with options of its own, which the step names bec
 root's login with the key; no other line changes. The hardening of step 15 then counts that line
 as a key of the server: SSH takes keys only after it, also on a server where password login
 worked before, unless the install itself runs in an SSH session that logged in with a password.
-The way in is then the copy's key, another key of root's, or the provider's console. No released
-Founderizer app logs in with this key yet: root's way in with it
-is `ssh -i` with the copy's key file, in the same folder as step 1:
+The way in is then the key of that line, another key of root's, or the provider's console. With
+an older copy's key, root's way in is `ssh -i` with the copy's key file, in the same folder as
+step 1:
 
 ```sh
 (umask 077; d=$(mktemp -d) && trap 'rm -rf "$d"' EXIT HUP INT TERM && unzip -p <copy>.zip owner-access.key > "$d/k" && ssh -a -o AddKeysToAgent=no -o IdentitiesOnly=yes -i "$d/k" root@<the new server's Tailscale address>)

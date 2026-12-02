@@ -2228,8 +2228,8 @@ def share_resource(args):
 
 
 # What take_backup's result says of the key, also in the app's own program (OwnerWrites.swift `copyNoKey`).
-COPY_NO_KEY = ("This copy has no access key of the fleet, so it cannot reach the fleet's servers from a new Mac: only a "
-               "copy that the Founderizer app keeps has it.")
+COPY_NO_KEY = ("This copy holds the fleet's records and its sealed vault, as each copy does, and no access key of the "
+               "fleet. The hub's copy warnings count only a copy that the Founderizer app keeps.")
 
 
 def take_backup(args):
@@ -2272,8 +2272,8 @@ def take_backup(args):
     finally:
         with contextlib.suppress(FileNotFoundError):
             os.remove(coming)
-    # This program never adds the fleet's access key (only the app keeps it), so the hub records a copy with no key,
-    # which keeps "Your copy is old" up until the app keeps one with the key (UI-API.md 1.346).
+    # No copy holds the fleet's access key since Q-R01 (VAULT.md, limit 33). The hub counts only a Mac app's confirm
+    # (`keyed: true`) for "Your copy is old" (UI-API.md 1.346), so this program's copy is one of an owner command.
     receipt = wire_command(operation("confirm_backup"), {"sha256": digest, "bytes": into.size, "keyed": False, "maker": "command"},
                       "the confirmation of the copy", args.get("request_id"))
     return dict(receipt, path=str(place), bytes=into.size, sha256=digest, keyed=False, note=COPY_NO_KEY)

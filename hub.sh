@@ -36,10 +36,11 @@
 # goes onto the hub's server, as before. Such a fleet has no door on this server (HUB-INSTALL.md, "One server for
 # all"). Founderizer gives the word since version 0.1.249, when the owner chooses "1 server" for a new fleet.
 #
-# With FLEET_OWNER_ACCESS='ssh-ed25519 <key> [comment]', the public line of the fleet's owner access key (the copy of
-# the fleet holds its private half, owner-access.key), root's authorized_keys gets that line in step 15: a hub that
-# moves to a new server, which the owner's Mac did not make, can then be reached as root with that key, the way back
-# that each other server of the fleet already gives (HUB-INSTALL.md, "A hub that moves to a new server").
+# With FLEET_OWNER_ACCESS='ssh-ed25519 <key> [comment]', the public line of an Ed25519 key that the owner holds (a key
+# of their own, or the fleet's owner access key, whose private half a copy of an older Founderizer holds as
+# owner-access.key; no copy holds it since VAULT.md's limit 33), root's authorized_keys gets that line in step 15: a hub
+# that moves to a new server, which the owner's Mac did not make, can then be reached as root with that key
+# (HUB-INSTALL.md, "A hub that moves to a new server").
 #
 # With FLEET_SHAPE_STEP=one, two or each, the first team.json keeps the step of the fleet's servers that the owner
 # chose on the slider in Founderizer ("shape": {"step"}), so that both apps read one value. FLEET_SHAPE_STEP=one is
@@ -218,13 +219,13 @@ fi
 if [ "$hub_shared" = yes ] && [ "$manager_later" = yes ]; then
     stop "FLEET_HUB_SERVER=shared puts the manager on this server, so it does not go with FLEET_MANAGER_SERVER=later"
 fi
-# The public line of the fleet's owner access key (see the top): one Ed25519 public key, in OpenSSH's own form, and
+# The public line of FLEET_OWNER_ACCESS (see the top): one Ed25519 public key, in OpenSSH's own form, and
 # nothing else. It is checked here, before the first step, so a wrong line stops the install before it changes anything.
 owner_access=${FLEET_OWNER_ACCESS:-}
 if [ -n "$owner_access" ]; then
     access_rule="FLEET_OWNER_ACCESS is not the public line of one Ed25519 key: it is 'ssh-ed25519', then the key's 68 \
 characters, then one plain comment (letters, digits and @ . _ + : -, at most 100) or nothing, as 'ssh-keygen -y \
--f owner-access.key' prints it from the fleet's copy. A \
+-f <key file>' prints it. A \
 private key never goes in this word: if one went in, clear it from this shell's history (history -c) and from the \
 command line that you copied"
     set -f      # the line is split into its words on purpose, and a * in it stays a *
