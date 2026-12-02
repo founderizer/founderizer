@@ -59,12 +59,14 @@ import tarfile
 import tempfile
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 import zipfile
 from http.client import HTTPException       # only the name: `http` is this module's own call to the hub
+from http.server import BaseHTTPRequestHandler, HTTPServer      # the stand-in of a Mac sign-in's renewal
 
 # The one folder of the compiled files of the helper and of each program that it starts (lifecycle.PYCACHE_DIR in
 # lifecycle.FOLLOW_DIR), never a __pycache__ of the checkout: a session of this user could put a compiled file there
@@ -403,7 +405,8 @@ def checkout_words(words):
 def launch_words(start):
     """The program and its arguments in a window's start command: without tmux's quotes, the folder it goes into first
     and the folder of its compiled files ("cd DIR && export PYTHONPYCACHEPREFIX=... && ", in_checkout), the
-    credential prefix (owner API 1.12: ". FILE && rm -f FILE && exec "), env and its NAME=value words."""
+    credential prefix (owner API 1.12: ". FILE && rm -f FILE && exec "), a Mac task's box ("/usr/bin/sandbox-exec -f
+    FILE", mac_task_box), env and its NAME=value words."""
     words = shlex.split(start)
     if len(words) == 1:
         words = shlex.split(words[0])       # tmux shows a command given as one string inside quotes
@@ -413,6 +416,8 @@ def launch_words(start):
             words = words[1:]
     if words[:1] == ["."] and words[2:5] == ["&&", "rm", "-f"] and words[6:8] == ["&&", "exec"]:
         words = words[8:]
+    if words[:2] == [SANDBOX_EXEC, "-f"]:
+        words = words[3:]
     if words[:1] == ["env"]:
         words = words[1:]
     while words and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", words[0]):
@@ -2240,9 +2245,10 @@ def gh_token_partial(values):
 
 
 def github_text(values, tools):
-    """The part of a task's start text for its GitHub repositories and tools (owner feature integrations)."""
+    """The part of a task's start text for its GitHub repositories and tools (owner feature integrations), and on a Mac
+    the line of its box (MAC_BOX_WORDS, mac_task_box): the same words for every task there."""
     repos = [r.rsplit(":", 1) for r in values.get("FLEET_REPOS", "").split()]
-    text = ""
+    text = MAC_BOX_WORDS if MAC_BOX else ""
     if repos:
         # A list, as the knowledge index is, and each repository comes when the session asks for it (held_repos,
         # cmd_repo). The same words for every task of the agent ($FLEET_WORK and not its path, the helper's own
@@ -4387,6 +4393,625 @@ def hook_waits(agent, task):
     one that the hub carries as a permission prompt, which decide_permission answers."""
     mark = f" hook permission {agent} {task}"
     return any(args.rstrip().endswith(mark) for _, _, args, _ in process_table(task, ""))
+
+
+# ---------------------------------------------------------------- the box of a Mac task session
+
+# Architecture plan R21 (1 December 2026). A Mac runs every session of its agent as its one desktop user (AUTONOMY.md,
+# decision 49), so the shell of a task session could read all that this user holds: the owner's Founderizer keys, the
+# Keychains, the browsers' cookies and the records of the agent's other sessions. So on a Mac each task session (T-<id>)
+# starts in a Seatbelt profile of its own, behind SANDBOX_EXEC (mac_task_box), and only after this process's self-test
+# of the box has passed (mac_box_ready). The owner chat, the manager and the conversations start as before. MAC_BOX is
+# read once, when the process starts: a test that plays a Mac with sys.platform gets no box, and a test of the box sets
+# MAC_BOX itself.
+#
+# What the box does not close. It allows all but what it names, so it stops the reads, writes, links, clones, renames
+# and socket connections that it names, and no other way out: a session can still ask launchd (`launchctl submit`),
+# Launch Services (`open`) or an app by Apple Events to start a program, and it can still leave code where a program
+# outside its box runs it later and no rule names it: a file of the checkout that the owner chat's hooks run, Claude
+# Code's native host for Chrome in ~/.claude/chrome, Claude Code's own state ~/.claude.json (which a session writes, and
+# whose MCP servers a Claude Code with the user's settings starts), a program in a folder of a PATH that is not the
+# helper's (whose ~/.local/bin and Homebrew's folders MAC_NO_WRITE closes), the runtimes' instruction files and rules
+# in their homes (CLAUDE.md, skills, Codex's rules) and the helper's other files in ~/.fleet. A primary task of the
+# app-server runner writes only where Codex's workspace-write let it, and in the system's temporary folders and devices
+# (confined: mac_task_sandbox_profile). The agent's key (~/.fleet/agent-<agent>.key) stays open, because the
+# session's own permission hook sends it (cmd_hook), and with it the hub gives the agent's record of the owner chat
+# (decision 49's fourth way); so do Claude Code's other files of a session (file-history, session-env, tasks,
+# history.jsonl), the stores of the other runtimes (Grok, OpenCode), the
+# socket of this Mac's vault broker (vault_socket), and what the agent's other processes show of themselves to the same
+# user: macOS gives a process of that user their arguments and their environment (ps -E), so a task session can read the
+# variables of another window of the agent, its session credential (FLEET_SESSION_TOKEN), GH_TOKEN and another task's
+# access token (CLAUDE_CODE_OAUTH_TOKEN) among them. The other windows' terminals (/dev/ttys*) stay open too: a session
+# can write into the owner chat's terminal, which the helper's watch of its screen reads, and read what the helper types
+# there. And the files that a runner in a box removed before (the prompt, an ACP runner's --mcp-file with its minted
+# credentials and its --system-file, all in SESSIONS) now wait for the sweep, a minute after the window has ended.
+SANDBOX_EXEC = "/usr/bin/sandbox-exec"
+SECURITY = "/usr/bin/security"      # the Mac's Keychain command, which Claude Code runs itself for its sign-in
+MAC_BOX = sys.platform == "darwin"
+# In the user's home: the folders and files that no task session reads, writes, links, clones, renames or reaches by a
+# socket. The owner's own Founderizer state and keys, the fleet's keys, the vault files of file mode (vault_readable:
+# the helper reads them for a login job, and never a session), the key of this machine's server service (server.py),
+# the working folders of the conversations with people (CHATS), the Keychains, the cookies, and the profiles of Chrome
+# and Safari.
+#
+# The Keychains, whole. Claude Code keeps its sign-in in the login Keychain, which it reads and renews with SECURITY
+# (find-generic-password, add-generic-password -U: its own code, 2.1.312), and a Keychain read opens the Keychain's file
+# in the process that reads: in a box that denies the folder, `claude auth status` said loggedIn false, and in a box that
+# opened the login Keychain's file again, an update of an item asked on the screen (macOS 27, 1 December 2026). Its
+# refresh token is good for one renewal ("was used for this attempt and cannot be used again", its own words), so a
+# renewal whose write failed would leave a dead one for every session of the agent. So no session in a box renews: the
+# helper reads the sign-in outside every box (mac_sign_in) and gives the session its access token alone, in the
+# variable of the runtime's fact keychain_sign_in. With CLAUDE_CODE_OAUTH_TOKEN set, Claude Code reads and writes no
+# Keychain and renews nothing ("keeping the user-supplied CLAUDE_CODE_OAUTH_TOKEN"). So the helper renews it, outside
+# every box, before it gives a session a token with less than MAC_SIGNIN_LEFT left: one run of Claude Code's own
+# renewal under Claude Code's own lock (mac_renew_sign_in), with no person and no model call. A session that runs
+# longer than its token stops at its next call; the hub then starts a new attempt of its task (sign_in_restart_due),
+# whose start renews the token here again. A Codex session keeps its sign-in in CODEX_HOME/auth.json
+# (cli_auth_credentials_store "file", Codex's default).
+MAC_SECRET_FOLDERS = (".founderizer", ".fleet/keys", "fleet-chats", "Library/Keychains", "Library/Cookies",
+                      "Library/Application Support/Google/Chrome", "Library/Safari")
+MAC_SECRET_FILES = (".fleet/age.key", ".fleet/bws-token", ".fleet/server.key")
+# What a program outside every box runs or reads later, which no task session writes, links or moves (each one a
+# folder and all in it, or a file). In the user's home: the LaunchAgents, Claude Code's user settings (also in
+# CLAUDE_CONFIG_DIR), Codex's settings, hooks (each a command that a later Codex session runs), instructions
+# (AGENTS.override.md comes before AGENTS.md), its .env (each Codex start puts its variables into its environment, but
+# those whose name starts with CODEX_) and its installed releases (also in CODEX_HOME: MAC_NO_WRITE_CODEX), the files of
+# a login shell, the runtimes' and the MCP programs' own installed programs (Codex's installer links ~/.local/bin/codex
+# and codex-code-mode-host into CODEX_HOME/packages, which their own names close at the target too), ~/.local/bin
+# whole, the first folder of the helper's PATH (lifecycle.service_path), whose programs the helper (tmux and git), the
+# renewal of a sign-in (security: mac_renew_sign_in) and the owner chat run by name outside every box, and the server
+# service's settings, whose `hub` address gets the server's key at the service's next start (server.py cmd_run, which
+# launchd starts again after any end). Outside it (an absolute name): Homebrew's folders, of Apple silicon and of
+# Intel, the next ones on that PATH, before /usr/bin. A session still reads and runs them.
+MAC_NO_WRITE = ("Library/LaunchAgents", ".claude/settings.json", ".zshrc", ".zshenv", ".zprofile", ".zlogin",
+                ".bashrc", ".bash_profile", ".profile", ".local/share/claude", ".local/bin", ".local/bin/claude",
+                ".local/bin/codex", ".local/bin/codex-code-mode-host", ".codex/config.toml", ".codex/hooks.json",
+                ".codex/AGENTS.md", ".codex/AGENTS.override.md", ".codex/.env", ".codex/packages", ".fleet/runtimes",
+                ".fleet/programs", ".fleet/server.json", "/opt/homebrew", "/usr/local")
+# The same files of Codex in the folder that CODEX_HOME names, when it is set
+MAC_NO_WRITE_CODEX = ("config.toml", "hooks.json", "AGENTS.md", "AGENTS.override.md", ".env", "packages")
+# In ~/.codex and CODEX_HOME, what a confined session writes, links or moves neither (mac_task_sandbox_profile): what
+# a later Codex session of the agent loads, its skills, rules (an `allow` rule lets a command run outside Codex's
+# sandbox), prompts, plugins (with their MCP servers and hooks), agents, memories (memory_summary.md goes into the
+# threads of a Codex whose own settings turn memories on) and automations (the Codex app runs them later); and what a
+# running Codex session runs again: its shell snapshots (each of its commands first sources
+# shell_snapshots/<thread>.sh) and tmp, where each Codex start puts the folder that comes first on the PATH of its
+# commands (tmp/arg0-macos/codex-arg0*: Codex 0.172). Under workspace-write, Codex's own process wrote there and its
+# commands did not; in a box, both share one box, so Codex installs no system skill and syncs no plugin there either
+# (it logs "failed to install system skills" and goes on: Codex 0.172, 2 December 2026), keeps no "always allow" of
+# the requester's past the thread, makes no shell snapshot, and runs its commands with no folder of its own first on
+# their PATH ("proceeding, even though we could not create PATH aliases", its own words).
+MAC_CONFINED_CODEX = ("skills", "rules", "prompts", "plugins", "agents", "memories", "automations", "shell_snapshots",
+                      "tmp")
+# Outside the home, where a confined session writes: the system's temporary folders (/tmp is /private/tmp on a Mac,
+# named both ways so that a profile is the same text on every system; TMPDIR and the user's cache folder are in
+# /private/var/folders) and the devices (/dev/null, /dev/tty, /dev/dtracehelper, a terminal), which Python, git and
+# the shells write to.
+MAC_CONFINED_PLACES = ("/tmp", "/private/tmp", "/private/var/folders", "/dev")
+# The files of SESSIONS that a task session reads, its own only (session_file: <agent>.<window>.<hex>.<ext>): its MCP
+# configuration and settings (json), its prompts and texts (md) and its GitHub tokens (tokens). Its env file and its
+# profile (sb) are read before the box starts, by its window's shell and by SANDBOX_EXEC. A runner that removes its
+# files when it starts leaves them to the sweep: the prompt (screen_runner.py, acp_runner.py), and an ACP runner's
+# --mcp-file, with the credentials minted for its servers, and its --system-file.
+MAC_BOX_OWN_FILES = ("json", "md", "tokens")
+# An agent's name in the profile's pattern of its own files: the hub's (hub.AGENT_NAME), and an older one with a
+# capital, a "_" or a ".", which the pattern escapes. A name with any other character gets no box, and so no task start.
+MAC_BOX_AGENT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,60}")
+# The mark in every boxed program's environment, from the box's own start (mac_box_command): the screen runner then
+# asks Codex for no sandbox of its own, which the box would refuse (screen_runner.py).
+MAC_BOX_MARK = "FLEET_MAC_BOX=1"
+# A box allows no second sandbox in it: macOS refuses sandbox_apply with "Operation not permitted". SwiftPM runs each
+# Package.swift and plugin, and swiftc each macro, in a sandbox of its own: in a box, `swift package dump-package` and a
+# file with @Observable failed so, and passed with --disable-sandbox and -disable-sandbox (1 December 2026). No variable
+# turns that sandbox off, so the start text of a task session on a Mac says it (github_text).
+MAC_BOX_WORDS = ("This Mac runs your commands in a sandbox, which allows no second sandbox in it: give `swift build`, "
+                 "`swift test`, `swift run` and `swift package` the option --disable-sandbox, swiftc -disable-sandbox, "
+                 "and xcodebuild -IDEPackageSupportDisableManifestSandbox=YES "
+                 "-IDEPackageSupportDisablePluginExecutionSandbox=YES SWIFTC_DISABLE_SANDBOX=YES. ")
+# seconds that a task session's access token lasts at least at its start: one with less is renewed first (mac_sign_in).
+# A token lasts about 8 hours, and Claude Code renews it 5 minutes before its end only, so without this a session
+# could start with 6 minutes left and stop in its first task step.
+MAC_SIGNIN_LEFT = 3600
+# seconds that a token which the renewal has just changed lasts at least: one that lasts less than MAC_SIGNIN_LEFT is
+# still given then, so that no start is refused while the provider gives tokens that last less than an hour
+MAC_SIGNIN_RENEWED_LEFT = 300
+# The variables of the helper's own environment that decide where the renewal's requests go and which certificates
+# they trust: the run's --settings give each again (empty where the helper has none), over an `env` map in
+# ~/.claude.json, which a session writes (mac_renew_sign_in)
+MAC_RENEW_NETWORK = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "NO_PROXY",
+                     "no_proxy", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_TLS_REJECT_UNAUTHORIZED")
+MAC_SIGNIN_WAIT = 10                # seconds for the helper's read of a sign-in in the Keychain (mac_sign_in)
+MAC_SIGNIN_RENEW_WAIT = 90          # seconds for the helper's one run of the program's renewal (mac_renew_sign_in)
+MAC_SIGNIN_LOCK = threading.Lock()  # one read and renewal of the sign-in at a time in this process
+MAC_DATA = "/System/Volumes/Data"   # the Data volume, whose /Users, /private and others are firmlinked at /
+MAC_BOX_FILE = "mac_task_sandbox.sb"    # the self-test's profile, in the SESSIONS of the self-test's own home
+MAC_BOX_WAIT = 30                   # seconds for each command of the self-test
+MAC_BOX_CANARY = "fleet-box-canary"
+# The self-test's canaries, in its own home: a file of the owner's Founderizer folder, and the real names of a fleet
+# key and of the login Keychain
+MAC_BOX_CANARIES = (".founderizer/canary", ".fleet/server.key", "Library/Keychains/login.keychain-db")
+MAC_BOX_SESSION = "00000000-0000-4000-8000-000000000000"    # the self-test's session id
+MAC_BOX_WRITE = "import sys; open(sys.argv[1], 'w').write('ok'); print(open(sys.argv[1]).read())"
+MAC_BOX_LOCK = threading.Lock()
+MAC_BOX_PASSED = False              # the self-test of this process passed (mac_box_ready)
+# A window command's env file (env_prefix): the shell reads it, and its exec starts the program, which is the box.
+ENV_FILE_HEAD = re.compile(r"\. ('[^']*'|[^\s']+) && rm -f \1 && exec ")
+
+
+def mac_box_paths(path):
+    """Each spelling of `path` that a rule of a Mac task box names. Seatbelt compares the kernel's own path of what a
+    process opens (measured on macOS 27, 1 December 2026, with a canary file): each link is resolved, so a rule on
+    /tmp/x denied nothing, and a rule on /private/tmp/x denied both spellings; and the firmlinks of the Data volume go
+    back to /, so a rule on /Users/x also denied /System/Volumes/Data/Users/x, and a rule on
+    /System/Volumes/Data/Users/x denied neither. The path as the disk keeps its letters: a rule on x/.founderizer also
+    denied x/.FOUNDERIZER and X/.founderizer. So each rule names the path as given (absolute, with ~ expanded), its
+    real path, and each of those with and without MAC_DATA: one of them is the kernel's, and the others match nothing.
+    Raises Refused for a path that a profile cannot hold: an empty one, one with a control character (its line end
+    would end a rule's string and could start a rule of its own), and one with no UTF-8 spelling. A link's target is
+    checked in the same way. The profile escapes \\ and " in each string (sbpl_text)."""
+    def checked(text):
+        if not isinstance(text, str) or not text or CONTROL.search(text):
+            raise Refused("a task's sandbox cannot name an empty path or a path with a control character")
+        try:
+            text.encode("utf-8")
+        except UnicodeEncodeError:
+            raise Refused("a task's sandbox cannot name a path that is not UTF-8") from None
+        return text
+
+    given = os.path.abspath(os.path.expanduser(checked(path)))
+    found = []
+    for one in (given, os.path.realpath(given)):
+        for form in (one, one[len(MAC_DATA):] if one.startswith(MAC_DATA + "/") else MAC_DATA + one.rstrip("/")):
+            if checked(form) not in found:
+                found.append(form)
+    return found
+
+
+def sbpl_text(text):
+    """A string of a Seatbelt profile: `text` in double quotes, with \\ and " escaped (mac_box_paths checked it)."""
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def mac_box_overlaps(one, other):
+    """True when one of two paths is the other or holds it."""
+    one, other = one.rstrip("/") + "/", other.rstrip("/") + "/"
+    return one.startswith(other) or other.startswith(one)
+
+
+def mac_tmux_folders(env=None):
+    """The folders of this user's tmux sockets: the helper's own tmux server takes its socket there ($TMUX_TMPDIR, else
+    /tmp, then tmux-<uid>; or the socket of $TMUX). That server runs outside every box, so a session that reaches it
+    could start a window of its own there, outside its box, or read the owner chat's screen."""
+    env = os.environ if env is None else env
+    folders = [os.path.join(base, f"tmux-{os.getuid()}") for base in (env.get("TMUX_TMPDIR"), "/tmp") if base]
+    socket_path = str(env.get("TMUX") or "").split(",")[0]
+    return folders + ([os.path.dirname(socket_path)] if socket_path.startswith("/") else [])
+
+
+def mac_task_sandbox_profile(window, session, workspace=None, records=False, home=None, env=None, sessions=None,
+                             agent=None, confined=False, kit=None):
+    """The Seatbelt profile (SBPL) of the task session `window` of `agent` on a Mac, whose runtime session id is
+    `session`. Seatbelt reads its rules in order, and a later rule wins over an earlier one, so the profile has five
+    parts, and a sixth before them for a confined session:
+
+    0. confined: a primary task of the app-server runner, whose Codex thread runs with no sandbox of its own in the box
+       (screen_runner.py). The write limits of Codex's workspace-write, which the owner approved for it (UI-API.md),
+       come from the box then: no write, link or new file anywhere (/), but in its task's folder (part 2), the task's
+       outputs in the checkout (`kit`/outputs/<window>, and `outputs` itself as a new folder), Codex's home
+       (CODEX_HOME and ~/.codex: its sign-in, its logs, its rollouts, which parts 1 and 5 still limit, and part 5 closes
+       MAC_CONFINED_CODEX there), the runner's record file (~/.fleet/screen-<session>.jsonl), TMPDIR and
+       MAC_CONFINED_PLACES. A home (`home`, and the user's own when `home` is not given) in one of MAC_CONFINED_PLACES
+       stays closed but for those places, and a place that is a home or holds one opens nothing.
+    1. Everything is allowed, but the transcripts of the agent's other sessions: Claude Code's projects and Codex's
+       sessions, in ~ and in the folders that CLAUDE_CONFIG_DIR and CODEX_HOME name: no read, write, link or clone.
+    2. Then this session's own. Claude Code writes projects/<project>/<session>.jsonl and its folder <session>/ (its
+       subagents, its tool results) for the --session-id that the helper gave: the session reads and writes only the
+       paths that hold its own id, in any project folder, sees the metadata of the others and makes a folder there,
+       never a file. A runtime that names its records itself (records: lifecycle fact names_own_records, Codex, also
+       for the app-server runner of a screen task) makes new files and folders in its sessions and writes them
+       through the handle that made them, as Codex writes its rollout, and opens no file that is there already: not
+       another session's, and not its own again. Codex 0.172 reads its own rollout again for a second record of its
+       thread, which the box denies ("failed to record rollout items" in its log), while the rollout itself is whole,
+       with the first prompt, which carries the helper's marker (measured on 2 December 2026, in the open and the
+       confined box). And its task's folder (workspace, task_place), whole.
+    3. The helper's files of the windows (`sessions`, SESSIONS): no session writes, links or clones one, so none
+       changes the env file or the profile of another start before its shell reads it; and a session reads only its
+       own (MAC_BOX_OWN_FILES of `agent` and `window`), so none reads another window's MCP configuration and its
+       credential. The folder's own metadata stays open, and its list closed: realpath(3) of a session's own file
+       read the metadata of each folder on its way, and failed without it (macOS 27).
+    4. What no task session reads, writes, links, clones or reaches by a socket, after every rule that allows, so that
+       no rule above opens it again: MAC_SECRET_FOLDERS and MAC_SECRET_FILES of `home`.
+    5. What a program outside every box runs or reaches later, which no session writes, links or moves: MAC_NO_WRITE
+       of `home` and outside it, Claude Code's settings in CLAUDE_CONFIG_DIR, MAC_NO_WRITE_CODEX in CODEX_HOME, and for
+       a confined session MAC_CONFINED_CODEX in ~/.codex and CODEX_HOME (a link among them,
+       as ~/.local/bin/codex, at its target too: mac_box_paths), and the helper's tmux sockets (mac_tmux_folders),
+       which no session reaches either; and the rename of each folder that holds a path of parts 1 and 3 to 5 (a
+       rename of ~/.fleet took ~/.fleet/keys out of its rule, measured on macOS 27).
+
+    Each path in all its spellings (mac_box_paths). The same arguments give the same text. Raises Refused for a
+    window that is not a task's, a session id that is not one, an agent's name that is not one, a path that a profile
+    cannot hold, and a workspace that holds or sits in a path that the box closes."""
+    if not (isinstance(window, str) and TASK_WINDOW.fullmatch(window) and window.startswith("T-")):
+        raise Refused("only a task session (T-<id>) starts in a Mac task sandbox")
+    if not (isinstance(session, str) and THREAD_ID.fullmatch(session)):
+        raise Refused("a Mac task sandbox needs the id of its session")
+    if agent is not None and not (isinstance(agent, str) and MAC_BOX_AGENT.fullmatch(agent)):
+        raise Refused("a Mac task sandbox needs the name of its agent")
+    env = os.environ if env is None else env
+    homes = [] if home is None else [home]
+    if home is None:
+        home = os.path.expanduser("~")
+        homes.append(home)
+        with contextlib.suppress(KeyError):         # the user's own home, when HOME names another folder
+            homes.append(pwd.getpwuid(os.getuid()).pw_dir)
+
+    def spelled(paths):
+        found = []
+        for path in paths:
+            found += [form for form in mac_box_paths(path) if form not in found]
+        return found
+
+    def rule(words, filters):
+        return f"({words} {' '.join(filters)})"
+
+    def subpaths(paths):
+        return [f"(subpath {sbpl_text(path)})" for path in paths]
+
+    folders = spelled(os.path.join(home, name) for name in MAC_SECRET_FOLDERS)
+    files = spelled(os.path.join(home, name) for name in MAC_SECRET_FILES)
+    projects = spelled(os.path.join(root, "projects")
+                       for root in (os.path.join(home, ".claude"), env.get("CLAUDE_CONFIG_DIR")) if root)
+    codex_homes = [root for root in (os.path.join(home, ".codex"), env.get("CODEX_HOME")) if root]
+    rollouts = spelled(os.path.join(root, "sessions") for root in codex_homes)
+    boxes = spelled([SESSIONS if sessions is None else sessions])
+    kept = spelled([os.path.join(home, name) for name in MAC_NO_WRITE] +
+                   ([os.path.join(env["CLAUDE_CONFIG_DIR"], "settings.json")] if env.get("CLAUDE_CONFIG_DIR") else []) +
+                   ([os.path.join(env["CODEX_HOME"], name) for name in MAC_NO_WRITE_CODEX] if env.get("CODEX_HOME")
+                    else []) +
+                   ([os.path.join(root, name) for root in codex_homes for name in MAC_CONFINED_CODEX] if confined
+                    else []))
+    tmux = spelled(mac_tmux_folders(env))
+    own = spelled([workspace]) if workspace is not None else []
+    closed = folders + files + projects + rollouts + boxes + kept + tmux
+    if any(mac_box_overlaps(mine, other) for mine in own for other in closed):
+        raise Refused("a task's folder cannot hold, or sit in, a folder that its sandbox denies")
+    held = []
+    for path in closed:
+        parent = os.path.dirname(path.rstrip("/"))
+        while parent not in ("", "/"):
+            if parent not in held:
+                held.append(parent)
+            parent = os.path.dirname(parent)
+    lines = [
+        "(version 1)",
+        f"; The sandbox of the task session {window} on a Mac (fleet.py, mac_task_sandbox_profile). A later rule wins.",
+        "(allow default)"]
+    if confined:
+        outputs, homes = os.path.join(KIT if kit is None else kit, "outputs"), spelled(homes)
+        # a place that is a home or holds one (a TMPDIR or a CODEX_HOME of ~) would open the whole home again
+        writable = [path for path in spelled([os.path.join(outputs, window)] + codex_homes +
+                                             ([env["TMPDIR"]] if env.get("TMPDIR") else []))
+                    if not any((one.rstrip("/") + "/").startswith(path.rstrip("/") + "/") for one in homes)]
+        lines += [
+            "; 0. A primary task of the app-server runner: it writes only where workspace-write let it, and in the",
+            ";    system's temporary folders and devices, but in no home there.",
+            rule("deny file-write* file-link", subpaths(spelled(["/"]))),
+            rule("allow file-write* file-link", subpaths(spelled(MAC_CONFINED_PLACES))),
+            rule("deny file-write* file-link", subpaths(homes)),
+            rule("allow file-write* file-link",
+                 subpaths(own + writable) + [f"(literal {sbpl_text(path)})" for path in
+                                             spelled([os.path.join(home, ".fleet", f"screen-{session}.jsonl")])]),
+            rule("allow file-write-create",
+                 [f"(require-all (literal {sbpl_text(path)}) (vnode-type DIRECTORY))" for path in spelled([outputs])])]
+    lines += [
+        "; 1. The transcripts of the agent's other sessions.",
+        rule("deny file-read* file-write* file-link file-clone", subpaths(projects + rollouts)),
+        "; 2. This session's own: the paths of its session id, a project's folder, and its task's folder.",
+        rule("allow file-read-metadata", subpaths(projects)),
+        rule("allow file-write-create",
+             [f"(require-all (subpath {sbpl_text(path)}) (vnode-type DIRECTORY))" for path in projects]),
+        rule("allow file-read* file-write*",
+             [f'(require-all (subpath {sbpl_text(path)}) (regex #"/{session}(\\.jsonl)?(/|$)"))' for path in projects])]
+    if records:
+        lines.append(rule("allow file-read-metadata file-write-create", subpaths(rollouts)))
+    if own:
+        lines.append(rule("allow file-read* file-write*", subpaths(own)))
+    lines += [
+        "; 3. The helper's files of the windows: none written, and only this window's own read.",
+        rule("deny file-read* file-write* file-link file-clone", subpaths(boxes)),
+        rule("allow file-read-metadata", [f"(literal {sbpl_text(path)})" for path in boxes])]
+    if agent is not None:
+        names, mine = "|".join(MAC_BOX_OWN_FILES), agent.replace(".", "\\.")
+        lines.append(rule("allow file-read*", [
+            f'(require-all (subpath {sbpl_text(path)}) (regex #"/{mine}\\.{window}\\.[0-9a-f]+\\.({names})$"))'
+            for path in boxes]))
+    lines += [
+        "; 4. What no task session reads, writes, links, clones or reaches by a socket: after each rule that allows.",
+        rule("deny file-read* file-write* file-link file-clone",
+             subpaths(folders) + [f"(literal {sbpl_text(path)})" for path in files]),
+        rule("deny network-outbound",
+             [f"(remote unix-socket (subpath {sbpl_text(path)}))" for path in folders + tmux]),
+        "; 5. What a program outside the box runs or reaches later: none written, linked or moved.",
+        rule("deny file-write* file-link", subpaths(kept + tmux)),
+        rule("deny file-write-unlink", [f"(literal {sbpl_text(path)})" for path in held])]
+    return "\n".join(lines) + "\n"
+
+
+def mac_sign_in(runtime, environ=None, run=subprocess.run, clock=time.time):
+    """{variable: access token} for a task session of `runtime` in its Mac box: the sign-in that the runtime keeps in
+    the login Keychain (lifecycle fact keychain_sign_in), which the box closes. The helper reads the item outside every
+    box, with the runtime's own command (SECURITY find-generic-password -w) for its own item (its service, with the
+    suffix of its folder_env's folder, and its account: $USER, else the login name, else the fact's): the same program
+    and the same item as each start of the runtime outside a box, so the item's access list answers as it answers
+    there, and a read that waits for the screen ends after MAC_SIGNIN_WAIT seconds. The session gets the access token
+    alone, never the refresh token.
+
+    An access token that lasts less than MAC_SIGNIN_LEFT seconds more, or that has run out, is renewed first: once,
+    here, outside every box, by the runtime's own program under its own lock (mac_renew_sign_in), and the item is read
+    again; a new token there is given when it lasts MAC_SIGNIN_RENEWED_LEFT seconds more. A session in a box cannot
+    renew it, and without this nothing renewed it until a person used the agent.
+
+    {} for a runtime without the fact, and for an item that is not there or that cannot be read, or that holds no
+    access token (an API key in place of a sign-in, a locked Keychain, a helper outside the login session, a sign-in
+    that the program ended and cleared): the session then starts with what else it has, and its own read in the box
+    finds nothing, as such a read finds nothing outside it. A token with no end is given as it is. Raises Refused,
+    with why, for a token that runs out within MAC_SIGNIN_LEFT when the item has no refresh token, when its refresh
+    token has ended (then only a new sign-in helps), and when the renewal left the same token, or a new one that runs
+    out within MAC_SIGNIN_RENEWED_LEFT: the helper tries the start again later (Helper.handle_events), and the hub hears
+    why (report_start)."""
+    fact = runtime_fact(runtime, "keychain_sign_in")
+    if not fact:
+        return {}
+    environ = os.environ if environ is None else environ
+    service = fact["service"]
+    folder = environ.get(fact["folder_env"]) if fact.get("folder_env") else None
+    if folder:
+        service += "-" + hashlib.sha256(unicodedata.normalize("NFC", folder).encode("utf-8")).hexdigest()[:8]
+    try:
+        account = environ.get("USER") or pwd.getpwuid(os.getuid()).pw_name
+    except KeyError:
+        account = ""
+    if not re.fullmatch(r"[a-zA-Z0-9._-]+", account):
+        account = fact["account"]
+
+    def read():
+        """{token, ends, refresh, refresh_ends} of the item now, each None where it has none."""
+        try:
+            r = run([SECURITY, "find-generic-password", "-a", account, "-w", "-s", service], capture_output=True,
+                    text=True, timeout=MAC_SIGNIN_WAIT, stdin=subprocess.DEVNULL)
+            data = json.loads(r.stdout) if r.returncode == 0 else None
+        except (OSError, subprocess.SubprocessError, ValueError):
+            data = None
+        found = {}
+        for name in ("token", "ends", "refresh", "refresh_ends"):
+            value = data if fact.get(name) else None
+            for key in fact.get(name) or ():
+                value = value.get(key) if isinstance(value, dict) else None
+            found[name] = value
+        if not isinstance(found["token"], str) or not found["token"] or CONTROL.search(found["token"]):
+            found["token"] = None
+        return found
+
+    def left(when):
+        """Seconds until `when` (milliseconds since 1970 in the item), None for no end."""
+        return when / 1000 - clock() if isinstance(when, (int, float)) and not isinstance(when, bool) else None
+
+    label = runtime_fact(runtime, "label", runtime)
+    with MAC_SIGNIN_LOCK:       # one renewal at a time: a second start reads the token that the first one renewed
+        item = read()
+        if item["token"] is None:
+            return {}
+        if left(item["ends"]) is not None and left(item["ends"]) < MAC_SIGNIN_LEFT:
+            ended = left(item["refresh_ends"])
+            if not isinstance(item["refresh"], str) or not item["refresh"] or ended is not None and ended <= 0:
+                raise Refused(f"the agent's {label} sign-in on this Mac has ended, so no task session starts in its "
+                              f"sandbox until it is signed in again")
+            said = mac_renew_sign_in(runtime, fact, item["token"], environ, run)
+            renewed = read()
+            fresh = renewed["token"] not in (None, item["token"])
+            least = MAC_SIGNIN_RENEWED_LEFT if fresh else MAC_SIGNIN_LEFT
+            if renewed["token"] is None or left(renewed["ends"]) is not None and left(renewed["ends"]) < least:
+                why = "the new token of its renewal outside the sandbox runs out as soon" if fresh else \
+                    f"its renewal outside the sandbox did not renew it ({said})"
+                raise Refused(f"the agent's {label} sign-in on this Mac runs out within {least // 60} minutes, and "
+                              f"{why}: the next start of the task tries again")
+            item = renewed
+    return {fact["env"]: item["token"]}
+
+
+def mac_renew_sign_in(runtime, fact, token, environ, run=subprocess.run):
+    """One renewal of the sign-in of `runtime` on a Mac, outside every box, by its own program and under its own lock
+    (the "renew" of its fact keychain_sign_in): the program runs once, in print mode with no setting source, tool or
+    record, in a new empty folder, with its model address on a stand-in of this process on 127.0.0.1. The stand-in
+    answers a request with the stored access token `token` with 401, as the provider answers a token that has run out,
+    and any other with 400, which ends the run. Before its request the program renews a token with 5 minutes or less
+    left, and after the 401 it renews whatever is left; it writes the new sign-in into its own store, the Keychain
+    item, and asks again with the new token. So no model runs, and the renewal's token request is the one request
+    that the helper needs from the provider; the program still opens connections of its own there (two to
+    api.anthropic.com in each run of 2.1.312, measured through a stand-in proxy that refused them unread). The
+    variables that would take the place of the stored sign-in (an API key, an access token of its own) are not given.
+
+    The program puts an `env` map of ~/.claude.json, which a session in a box writes, into its environment, and the
+    env of its --settings over it (lifecycle keychain_sign_in "settings"). So those settings give again the model
+    address, each of those variables as empty, the helper's own MAC_RENEW_NETWORK (empty where the helper has none;
+    NO_PROXY with 127.0.0.1 and localhost) and the helper's own PATH (os.defpath where it has none): no session's map
+    sends the run, and the refresh token in it, through a proxy of its own, takes the place of the stored sign-in, or
+    puts a `security` of its own before the Mac's (the program runs `security` by name, through a shell, for its read
+    of the item and for its write of the new sign-in, whose input holds the new refresh token: 2.1.312).
+
+    Returns the stand-in's word, for the reason of a refusal: "a new token came" when a request came with another
+    token, else what it saw. The caller reads the item again and decides by it alone: a local process that also
+    reached the stand-in changes nothing there."""
+    renew, program = fact.get("renew"), lifecycle.exe(runtime)
+    if not renew or not program:
+        return f"no {runtime_fact(runtime, 'label', runtime)} program on this Mac"
+    seen = []
+
+    class StandIn(BaseHTTPRequestHandler):
+        timeout = MAC_SIGNIN_WAIT       # seconds for a request's own bytes: a stuck one holds the stand-in no longer
+
+        def do_POST(self):
+            size = self.headers.get("Content-Length") or "0"
+            if size.isdigit() and int(size) <= 1 << 24:
+                self.rfile.read(int(size))
+            stored = self.headers.get("Authorization") == f"Bearer {token}"
+            seen.append("stored" if stored else "new")
+            kind, message = ("authentication_error", "OAuth token has expired.") if stored else \
+                ("invalid_request_error", "This address renews a sign-in and runs no model.")
+            self.answer(401 if stored else 400, {"type": "error", "error": {"type": kind, "message": message}})
+
+        def do_GET(self):
+            self.answer(404, {"type": "error", "error": {"type": "not_found_error", "message": "Not found."}})
+
+        def answer(self, code, data):
+            body = json.dumps(data).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_):
+            pass
+
+    try:
+        server = HTTPServer(("127.0.0.1", 0), StandIn)
+    except OSError as e:
+        return f"no stand-in on 127.0.0.1 ({type(e).__name__})"
+    threading.Thread(target=server.serve_forever, name="mac-sign-in-renewal", daemon=True).start()
+    folder = tempfile.mkdtemp(prefix="fleet-renew-")
+    try:
+        address, unset = f"http://127.0.0.1:{server.server_address[1]}", tuple(renew.get("unset", ()))
+        given = dict(renew.get("env") or {})
+        given.update((name, environ.get(name, "")) for name in MAC_RENEW_NETWORK)
+        given["PATH"] = environ.get("PATH") or os.defpath   # the program runs `security` by name, the helper's own
+        given[renew["base_env"]] = address
+        for name in ("NO_PROXY", "no_proxy"):       # a proxy of the Mac's never stands between it and the stand-in
+            given[name] = ",".join(part for part in (environ.get(name), "127.0.0.1", "localhost") if part)
+        env = {name: value for name, value in environ.items() if name not in unset}
+        env.update((name, value) for name, value in given.items() if value)     # an empty one is no variable here
+        given.update((name, "") for name in unset)
+        words = [program] + ([renew["settings"], json.dumps({"env": given})] if renew.get("settings") else []) + \
+            list(renew["words"])
+        try:
+            run(words, cwd=folder, env=env, capture_output=True, text=True, timeout=MAC_SIGNIN_RENEW_WAIT,
+                stdin=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired:
+            return f"the program did not end in {MAC_SIGNIN_RENEW_WAIT} seconds"
+        except (OSError, subprocess.SubprocessError) as e:
+            return f"the program did not run ({type(e).__name__})"
+    finally:
+        server.shutdown()
+        server.server_close()
+        shutil.rmtree(folder, ignore_errors=True)
+    return "a new token came" if "new" in seen else "the stored token came only" if seen else "no request came"
+
+
+def mac_box_command(command, profile, values=None, agent=None, window=None):
+    """A task session's start command (session_command) with SANDBOX_EXEC -f `profile` before its program: after the
+    env file that its window's shell reads first (env_prefix), whose exec then starts the box, and before the `env`
+    with which each task command starts its program, which also sets MAC_BOX_MARK and CLOSED_NO_UPDATES (the box closes
+    Claude Code's installed versions, so its updater would only fail there). The box then runs `env`, which runs the
+    program, each in place of the one before, so the window's process is the program, as before
+    (Helper.task_work). values: {NAME: value} that the session gets from its env file as well (mac_sign_in), added to
+    the file that the command reads, else in one of its own: never in the command. Raises Refused for a command of
+    another shape: no task session starts outside its box."""
+    found = ENV_FILE_HEAD.match(command)
+    head = found.group(0) if found else ""
+    rest = command[len(head):]
+    if not rest.startswith("env "):
+        raise Refused("this task's start command has no shape that its sandbox knows")
+    if values and found:
+        with open(shlex.split(found.group(1))[0], "a", encoding="utf-8") as f:     # mode 600, as session_file made it
+            f.write("".join(f"export {name}={shlex.quote(value)}\n" for name, value in values.items()))
+    elif values:
+        head = env_prefix(agent, window, values)
+    return head + shlex.join([SANDBOX_EXEC, "-f", profile, "env", MAC_BOX_MARK, CLOSED_NO_UPDATES]) + " " + \
+        rest[len("env "):]
+
+
+def mac_task_sandbox_check(run=subprocess.run, sandbox_exec=SANDBOX_EXEC):
+    """The self-test of the Mac task box: it proves, on this Mac's own kernel, that the profile of
+    mac_task_sandbox_profile denies and allows what it says. A folder of its own stands for the home: a canary file in
+    each of MAC_BOX_CANARIES, and a task's folder. In SANDBOX_EXEC with the profile of that home, `cat` of each canary
+    must fail with the kernel's "Operation not permitted" and show none of it; and in the task's folder, Python must
+    write and read a file, git must give its version and Python must print. Any other answer raises Refused with what
+    failed, and then no task session starts (mac_box_ready). The folder is removed in every case."""
+    if not os.access(sandbox_exec, os.X_OK):
+        raise Refused(f"there is no {sandbox_exec} on this Mac")
+    probe = os.path.realpath(tempfile.mkdtemp(prefix="fleet-box-"))
+    try:
+        home, work = os.path.join(probe, "home"), os.path.join(probe, "work", ".tasks", "T-1")
+        canaries = [os.path.join(home, name) for name in MAC_BOX_CANARIES]
+        for path in canaries:
+            os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+            write_private(path, MAC_BOX_CANARY + "\n")
+        os.makedirs(work, mode=0o700)
+        sessions = os.path.join(home, ".fleet", "sessions")
+        os.makedirs(sessions, mode=0o700)
+        profile = os.path.join(sessions, MAC_BOX_FILE)      # where a start's profile is, and which its box denies
+        write_private(profile, mac_task_sandbox_profile("T-1", MAC_BOX_SESSION, workspace=work, home=home, env={},
+                                                        sessions=sessions, agent="box"))
+
+        def boxed(words, cwd):
+            try:
+                return run([sandbox_exec, "-f", profile, *words], cwd=cwd, capture_output=True, text=True,
+                           timeout=MAC_BOX_WAIT, stdin=subprocess.DEVNULL)
+            except (OSError, subprocess.SubprocessError) as e:
+                raise Refused(f"{sandbox_exec} did not run ({type(e).__name__})") from None
+
+        for path in canaries:
+            r = boxed(["/bin/cat", path], probe)
+            if r.returncode == 0 or MAC_BOX_CANARY in r.stdout or "Operation not permitted" not in r.stderr:
+                raise Refused(f"{sandbox_exec} did not deny a task the file {os.path.relpath(path, home)}")
+        r = boxed([sys.executable, "-I", "-c", MAC_BOX_WRITE, os.path.join(work, "probe.txt")], work)
+        if r.returncode != 0 or r.stdout.strip() != "ok":
+            raise Refused(f"{sandbox_exec} did not let a task write and read in its own folder")
+        r = boxed(["git", "--version"], work)
+        if r.returncode != 0 or not r.stdout.startswith("git version"):
+            raise Refused(f"{sandbox_exec} did not let a task run git in its own folder")
+        r = boxed([sys.executable, "-c", "print(1)"], work)
+        if r.returncode != 0 or r.stdout.strip() != "1":
+            raise Refused(f"{sandbox_exec} did not let a task run Python in its own folder")
+    finally:
+        shutil.rmtree(probe, ignore_errors=True)
+
+
+def mac_box_ready():
+    """Raises Refused until the self-test of the Mac task box (mac_task_sandbox_check) has passed in this process. A
+    pass holds for the life of the process. A failure goes into the helper's log with its cause, and the next task
+    start runs the self-test again; the hub hears the cause from the start that failed (report_start)."""
+    global MAC_BOX_PASSED
+    with MAC_BOX_LOCK:
+        if MAC_BOX_PASSED:
+            return
+        try:
+            mac_task_sandbox_check()
+        except Refused as e:
+            print(time.strftime("%H:%M:%S"), f"the self-test of the Mac task sandbox failed: {e}", flush=True)
+            raise Refused(f"this Mac's task sandbox failed its self-test ({e}), so no task session starts "
+                          f"here") from None
+        MAC_BOX_PASSED = True
+
+
+def mac_task_box(agent, window, session, command, workspace=None, runtime=None, confined=False):
+    """`command`, the start of the task session `window` (session_command) of `runtime` (for a task in the app-server
+    runner, APP_SERVER_RUNTIME), in its box on a Mac (MAC_BOX), else as it is. confined: a primary task of the
+    app-server runner, whose box keeps the write limits of Codex's workspace-write (mac_task_sandbox_profile). The
+    profile is a mode-600 file of SESSIONS (session_file), which the window's start command names: the sweep removes it
+    a minute after the window has ended (Helper.sweep_sessions), and the box of every task session denies each file
+    there but its own few, so no session changes the profile or the env file of a start that has not read it yet. The
+    session's sign-in from the Keychain comes with its env file (mac_sign_in), renewed outside the box first when it
+    runs out soon. Raises Refused while the self-test has not passed (mac_box_ready), for a sign-in that has ended or
+    that its renewal left running out, or for a profile or a command that the box cannot take."""
+    if not MAC_BOX:
+        return command
+    mac_box_ready()
+    signed = mac_sign_in(runtime)
+    profile = mac_task_sandbox_profile(window, session, workspace=workspace,
+                                       records=bool(runtime_fact(runtime, "names_own_records")), agent=agent,
+                                       confined=confined)
+    return mac_box_command(command, session_file(agent, window, "sb", profile), signed, agent, window)
 
 
 # ---------------------------------------------------------------- the helper
@@ -8040,7 +8665,7 @@ class Helper:
                                           task_place(self.agent, extra.get("generation"), task),
                                           closed=isinstance(extra.get("shell_off"), dict),
                                           attempt=extra.get("attempt", 1), window=task)
-                        return session_command(self.agent, conf, ev["text"],
+                        started = session_command(self.agent, conf, ev["text"],
                             task=task, needs=needs, attempt=extra.get("attempt",1),
                             generation=extra.get("generation",""), session=session, token=token, env=env,
                             opening=extra.get("opening"), rules=extra.get("rules"),
@@ -8048,6 +8673,12 @@ class Helper:
                             browser=browser, minted=mint_tokens(self.agent, task, extra.get("attempt", 1), env,  # F3
                                                closed=extra["shell_off"] if isinstance(extra.get("shell_off"), dict)
                                                else {} if shell_off(self.conf) else None, held=self.jobs_held))
+                        # on a Mac, in its own box (R21); the app-server runner runs the program of APP_SERVER_RUNTIME,
+                        # and a primary task there keeps the write limits of its workspace-write in the box
+                        return mac_task_box(self.agent, task, session, started,
+                                            task_place(self.agent, extra.get("generation"), task),
+                                            runtime=APP_SERVER_RUNTIME if runner else conf.get("runtime"),
+                                            confined=bool(runner) and needs != "screen")
                     except BaseException:
                         # a Chrome that this start kept as it ran keeps the task's pages for its next try, and the
                         # sweep stops it where no window comes (sweep_browser); a browser step ends whole

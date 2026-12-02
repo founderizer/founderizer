@@ -1,0 +1,1094 @@
+"""The box of a Mac task session (fleet.py, architecture plan R21): the Seatbelt profile that mac_task_sandbox_profile
+writes, the self-test that must pass before a Mac starts a task session (mac_task_sandbox_check, mac_box_ready), and
+the helper's start of a task session in its box (mac_task_box), with the sign-in that the helper renews outside it
+(mac_sign_in) and the new attempt that the hub starts when a session's token runs out mid-task, on every system.
+
+Seatbelt reads a profile's rules in order, and the last rule that matches an operation decides it. `decides` below
+reads the profile that fleet.py writes by that rule, so these tests check what a task session may read, write, link,
+clone, rename and reach, not the text that says it. app/MacTaskBox/test_mac_task_sandbox.py proves the same profile with
+the Mac's own kernel. No test here runs /usr/bin/security or reads a Keychain: the sign-in that the helper gives a
+boxed session (mac_sign_in) is read through a stand-in of its command.
+
+Run: python3 -m unittest test_mac_task_sandbox"""
+import hashlib
+import json
+import os
+import re
+import shlex
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+import urllib.error
+import urllib.request
+from unittest.mock import patch
+
+from leftovers import scratch_home
+import fleet
+import hub
+import lifecycle
+import test_signed_out
+from test_signed_out import LINE
+
+SESSION = "0e8d1c4e-1111-4222-8333-444455556666"
+OTHER = "aaaaaaaa-1111-4222-8333-444455556666"      # another session of the same agent: its owner chat, say
+GENERATION = "0123456789ab"
+CLAUDE = {"role": "worker", "runtime": "claude", "machine": "mac-example", "can": ["shell", "web"],
+          "start": "claude --permission-mode dontAsk {chrome} {settings} {prompt}", "allow": ["mcp__fleet__*"]}
+CODEX = {"role": "worker", "runtime": "codex", "machine": "mac-example", "can": ["shell", "web"],
+         "start": lifecycle.RUNTIMES["codex"]["full_access"]["start"]}
+ACCESS = "example-access-token-of-the-agent"       # no key's shape: a stand-in of the Keychain's access token
+REFRESH = "example-refresh-token-of-the-agent"
+NEW_ACCESS, NEW_REFRESH = "example-renewed-access-token", "example-renewed-refresh-token"   # after a renewal
+SIGN_IN = fleet.mac_sign_in     # the helper's own, which a start of MidTaskRunOut calls with its stand-ins
+# A turn of a session in a box whose access token ran out: Claude Code keeps the user-supplied CLAUDE_CODE_OAUTH_TOKEN
+# and renews nothing, and the turn ends at the provider's 401 (its record as threads.py gives it; the hub reads code)
+EXPIRED = {"type": "error", "code": hub.AUTH_FAILED, "message": "Failed to authenticate. API Error: 401 "
+           "authentication_error: OAuth token has expired.", "retryable": False, "resets_at": None}
+
+
+def setUpModule():
+    scratch_home()      # no test of this file reads or writes the real ~/.fleet (leftovers.scratch_home)
+    # and none runs the Mac's Keychain command: a call that no test gave a stand-in finds no program
+    patcher = patch.object(fleet, "SECURITY", "/nonexistent/fleet-test/security")
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
+
+
+def load_tests(loader, _tests, _pattern):
+    """Each class of this module, and of MidTaskRunOut its own test alone: the tests of its base are
+    test_signed_out's."""
+    suite = unittest.TestSuite()
+    for cls in (Profile, SelfTest, SignIn, ServerSettings, TaskStart):
+        suite.addTests(loader.loadTestsFromTestCase(cls))
+    suite.addTests(MidTaskRunOut(name) for name in MidTaskRunOut.__dict__ if name.startswith("test_"))
+    return suite
+
+
+TOKEN = re.compile(r'\s+|;[^\n]*|(\()|(\))|#"([^"]*)"|"((?:[^"\\]|\\.)*)"|([^\s()";]+)')
+
+
+def read_profile(text):
+    """The rules of a profile, each a list: a word as str, a string as ("string", its text), a regex as ("regex", it)."""
+    top, stack, at = [], [], 0
+    here = top
+    while at < len(text):
+        found = TOKEN.match(text, at)
+        if not found:
+            raise AssertionError(f"no SBPL at {text[at:at + 60]!r}")
+        at = found.end()
+        opened, closed, regex, string, word = found.groups()
+        if opened:
+            here.append([])
+            stack.append(here)
+            here = here[-1]
+        elif closed:
+            here = stack.pop()
+        elif regex is not None:
+            here.append(("regex", regex))
+        elif string is not None:
+            here.append(("string", re.sub(r"\\(.)", r"\1", string)))
+        elif word:
+            here.append(word)
+    if stack:
+        raise AssertionError("a rule that does not close")
+    return top
+
+
+def matches(given, operation, path, directory):
+    kind, args = given[0], given[1:]
+    if kind == "subpath":
+        return path == args[0][1] or path.startswith(args[0][1].rstrip("/") + "/")
+    if kind == "literal":
+        return path == args[0][1]
+    if kind == "regex":
+        return re.search(args[0][1], path) is not None
+    if kind == "vnode-type":
+        return directory and args == ["DIRECTORY"]
+    if kind == "require-all":
+        return all(matches(one, operation, path, directory) for one in args)
+    if kind == "remote":
+        return operation == "network-outbound" and args[0] == "unix-socket" and \
+            matches(args[1], operation, path, directory)
+    raise AssertionError(f"a filter that this reader does not know: {kind}")
+
+
+def decides(rules, operation, path, directory=False):
+    """"allow" or "deny": what the last rule that matches `operation` on `path` says, as Seatbelt reads a profile."""
+    verdict = None
+    for rule in rules:
+        if rule[0] == "version":
+            continue
+        words = [word for word in rule[1:] if isinstance(word, str)]
+        filters = [one for one in rule[1:] if isinstance(one, list)]
+        if not any(word == operation or word.endswith("*") and operation.startswith(word[:-1]) or word == "default"
+                   for word in words):
+            continue
+        if words == ["default"] or any(matches(one, operation, path, directory) for one in filters):
+            verdict = rule[0]
+    return verdict
+
+
+def reads(rules, path):
+    return decides(rules, "file-read-data", path)
+
+
+def writes(rules, path):
+    return decides(rules, "file-write-data", path)
+
+
+class Profile(unittest.TestCase):
+    """What a task session in its box may read, write, rename and reach (mac_task_sandbox_profile)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="fleet-box-test-")
+        self.addCleanup(self.tmp.cleanup)
+        self.base = os.path.realpath(self.tmp.name)
+        self.home = os.path.join(self.base, "home")
+        self.sessions = os.path.join(self.home, ".fleet", "sessions")
+        self.work = os.path.join(self.home, "fleet-work", ".tasks", "agent", GENERATION, "T-12")
+        os.makedirs(self.home)
+
+    def profile(self, **given):
+        args = dict(workspace=self.work, home=self.home, env={}, sessions=self.sessions, agent="agent")
+        args.update(given)
+        return fleet.mac_task_sandbox_profile("T-12", SESSION, **args)
+
+    def rules(self, **given):
+        return read_profile(self.profile(**given))
+
+    def at(self, *parts):
+        return os.path.join(self.home, *parts)
+
+    def test_a_task_reaches_none_of_the_secrets_and_keeps_its_own_work(self):
+        """The plan's promise: a shell of a task session reads, writes, links and clones none of the owner's Founderizer
+        keys, the fleet's keys (the server service's key too) and vault files, the conversations' folders, the
+        Keychains (the login Keychain's file, its copies and its locks with them), the cookies, Chrome or Safari, and
+        reaches no socket in them. Its own folder, the rest of the machine and the agent's key (which the session's own
+        permission hook sends, cmd_hook) stay open. Bug: a folder left out of MAC_SECRET_FOLDERS, a deny that a later
+        allow undoes, a Keychain file opened again, or all of ~/.fleet denied."""
+        rules = self.rules()
+        secrets = [self.at(".founderizer", "owner-keys", "192.0.2.1_8765"), self.at(".fleet", "keys", "canary"),
+                   self.at(".fleet", "age.key"), self.at(".fleet", "bws-token"), self.at(".fleet", "server.key"),
+                   self.at("fleet-chats", "7", "notes.md"), self.at("Library", "Keychains", "canary"),
+                   self.at("Library", "Keychains", "login.keychain-db"),
+                   self.at("Library", "Keychains", "login.keychain-db.sb-1a2b3c4d-XyZ"),
+                   self.at("Library", "Keychains", ".fl1A2B3C4D"),
+                   self.at("Library", "Keychains", "0A1B2C3D-0000-4000-8000-000000000000", "keychain-2.db"),
+                   self.at("Library", "Keychains", "metadata.keychain-db"),
+                   self.at("Library", "Cookies", "Cookies.binarycookies"),
+                   self.at("Library", "Application Support", "Google", "Chrome", "Default", "Cookies"),
+                   self.at("Library", "Safari", "History.db")]
+        for path in secrets:
+            self.assertEqual([decides(rules, operation, path) for operation in
+                              ("file-read-data", "file-write-data", "file-read-metadata", "file-write-unlink",
+                               "file-link", "file-clone")], ["deny"] * 6, path)
+        self.assertEqual(decides(rules, "network-outbound", self.at(".founderizer", "app.sock")), "deny")
+        for path in (os.path.join(self.work, "repo", "README.md"), self.at("fleet-work", "example", "repo", "x"),
+                     self.at(".fleet", "agent-agent.key"), self.at(".fleet", "screen-x.jsonl"), "/usr/bin/git"):
+            self.assertEqual((reads(rules, path), writes(rules, path)), ("allow", "allow"), path)
+
+    def test_a_task_reads_its_own_transcript_and_no_other_sessions(self):
+        """Claude Code writes <project>/<session>.jsonl and <project>/<session>/ for the --session-id that the helper
+        gave, and the owner chat writes in the same project folder (the checkout's): the box opens the paths of its own
+        id only, and no other session's record reaches it by a hard link or a clone either. Bug: the project folder
+        opened whole, which gives the task the owner chat's words, or a link of them into its own folder."""
+        rules = self.rules()
+        project = self.at(".claude", "projects", "-Users-example-fleet-pilot")
+        for path in (os.path.join(project, SESSION + ".jsonl"), os.path.join(project, SESSION, "subagents", "a.jsonl"),
+                     self.at(".claude", "projects", "-elsewhere", SESSION + ".jsonl")):
+            self.assertEqual((reads(rules, path), writes(rules, path)), ("allow", "allow"), path)
+        for path in (os.path.join(project, OTHER + ".jsonl"), os.path.join(project, OTHER, "subagents", "a.jsonl"),
+                     os.path.join(project, "memory", "MEMORY.md"),
+                     self.at(".codex", "sessions", "2026", "12", "01", "rollout-old.jsonl")):
+            self.assertEqual([decides(rules, operation, path) for operation in
+                              ("file-read-data", "file-write-data", "file-link", "file-clone")], ["deny"] * 4, path)
+        self.assertEqual(reads(rules, project), "deny")                         # no list of the folder
+        self.assertEqual(decides(rules, "file-read-metadata", project), "allow")
+        # a project folder that is not there yet is made, and no file but its own
+        self.assertEqual(decides(rules, "file-write-create", self.at(".claude", "projects", "-new"), directory=True),
+                         "allow")
+        self.assertEqual(decides(rules, "file-write-create", os.path.join(project, "forged.jsonl")), "deny")
+
+    def test_a_codex_session_makes_its_rollout_and_opens_none_that_is_there(self):
+        """Codex names its rollout with a thread id of its own and writes it through the handle that made it: a task
+        whose runtime names its records (lifecycle names_own_records: a Codex task, or a screen task, whose runner is
+        Codex) makes new files in its sessions and opens, links or clones none that is there, and a Claude task makes
+        none. Bug: the sessions folder opened to the task, with the owner chat's rollout."""
+        day = self.at(".codex", "sessions", "2026", "12", "01")
+        for records, create in ((True, "allow"), (False, "deny")):
+            rules = self.rules(records=records)
+            self.assertEqual(decides(rules, "file-write-create", os.path.join(day, "rollout-new.jsonl")), create)
+            self.assertEqual(decides(rules, "file-write-create", day, directory=True), create)
+            old = os.path.join(day, "rollout-old.jsonl")
+            self.assertEqual([decides(rules, operation, old) for operation in
+                              ("file-read-data", "file-write-data", "file-write-unlink")], ["deny"] * 3)
+
+    def test_no_rule_that_allows_opens_a_secret_again(self):
+        """The rules that allow come before the rules that deny the secrets, so that none of them opens a secret again,
+        whatever folder they name: a CLAUDE_CONFIG_DIR inside ~/.founderizer, and a ~/.claude that is a link into
+        ~/.fleet/keys, still give the session's own transcript there no read. Bug: the order turned round, as in a
+        profile that lists its exceptions last."""
+        rules = self.rules(env={"CLAUDE_CONFIG_DIR": self.at(".founderizer", "claude"),
+                                "CODEX_HOME": self.at(".founderizer", "codex")}, records=True)
+        own = self.at(".founderizer", "claude", "projects", "-kit", SESSION + ".jsonl")
+        self.assertEqual((reads(rules, own), writes(rules, own)), ("deny", "deny"))
+        rollout = self.at(".founderizer", "codex", "sessions", "2026", "12", "01", "rollout-new.jsonl")
+        self.assertEqual(decides(rules, "file-write-create", rollout), "deny")
+        os.makedirs(self.at(".fleet", "keys", "claude"))
+        os.symlink(self.at(".fleet", "keys", "claude"), self.at(".claude"))
+        rules = self.rules()
+        own = self.at(".fleet", "keys", "claude", "projects", "-kit", SESSION + ".jsonl")     # its real path
+        self.assertEqual((reads(rules, own), writes(rules, own)), ("deny", "deny"))
+
+    def test_a_folder_that_holds_a_secret_cannot_be_moved_away_from_its_rule(self):
+        """A rule names a path: a rename of ~/.fleet took ~/.fleet/keys out of its rule on a Mac, and its canary was
+        read (1 December 2026). Each folder that holds a denied path cannot be renamed, while files come and go in it.
+        Bug: a deny on the secret alone."""
+        rules = self.rules()
+        for folder in (self.at(".fleet"), self.at("Library"), self.at("Library", "Application Support"),
+                       self.at(".claude"), self.at(".codex"), self.home, self.sessions, self.at(".local", "share"),
+                       self.at(".local", "bin")):
+            self.assertEqual(decides(rules, "file-write-unlink", folder), "deny", folder)
+        for path in (self.at(".fleet", "screen-x.jsonl"), os.path.join(self.work, "a.txt")):
+            self.assertEqual(decides(rules, "file-write-unlink", path), "allow", path)
+
+    def test_the_helpers_tmux_is_out_of_reach_and_stays_where_it_is(self):
+        """The helper's tmux server runs outside every box: a session that reaches its socket starts a window of its
+        own there, outside its box. No session connects to a socket in the folders of this user's tmux sockets, and
+        none moves, links, removes or replaces one, or moves such a folder or the folder that holds it out of the rule
+        (/tmp's own name too). Bug: a box that a session leaves by `mv` of the socket and `tmux -S <new path>`."""
+        rules = self.rules(env={"TMUX_TMPDIR": self.at("tmp"), "TMUX": self.at("sockets", "fleet") + ",123,0"})
+        uid = os.getuid()
+        for socket in (self.at("tmp", f"tmux-{uid}", "default"), f"/tmp/tmux-{uid}/default", self.at("sockets", "fleet")):
+            real = os.path.realpath(socket)
+            self.assertEqual([decides(rules, operation, real) for operation in
+                              ("network-outbound", "file-write-unlink", "file-write-create", "file-link")],
+                             ["deny"] * 4, socket)
+        for folder in (self.at("tmp", f"tmux-{uid}"), self.at("tmp"), os.path.realpath(f"/tmp/tmux-{uid}"),
+                       os.path.realpath("/tmp"), self.at("sockets")):
+            self.assertEqual(decides(rules, "file-write-unlink", folder), "deny", folder)
+        self.assertEqual(decides(rules, "network-outbound", self.at("fleet-work", "db.sock")), "allow")
+        self.assertEqual(decides(rules, "file-write-create", os.path.join(self.work, "own.sock")), "allow")
+
+    def test_a_task_reads_only_its_own_files_of_sessions_and_writes_none(self):
+        """The helper's files of the windows (SESSIONS): a session reads its own MCP configuration, texts and GitHub
+        tokens, and nothing else there: not another window's MCP configuration and its credential (the owner chat's),
+        not another agent's file of a window with its name, not its own env file or profile, which its shell and
+        sandbox-exec read before the box. It writes, makes, links and clones none, so it puts no line into the env file
+        of another start before that start's shell reads it, outside every box. Bug: SESSIONS left open, or opened by a
+        pattern that also takes T-123 for T-12."""
+        rules = self.rules()
+        mine = [os.path.join(self.sessions, f"agent.T-12.0011223344556677.{ext}") for ext in ("json", "md", "tokens")]
+        for path in mine:
+            self.assertEqual((reads(rules, path), writes(rules, path), decides(rules, "file-link", path)),
+                             ("allow", "deny", "deny"), path)
+        for name in ("agent.owner-chat.0011223344556677.json", "agent.T-3.0011223344556677.json",
+                     "agent.T-3.0011223344556677.env", "agent.T-3.0011223344556677.sb", "agent.T-123.0011223344556677.md",
+                     "agentx.T-12.0011223344556677.json", "xagent.T-12.0011223344556677.json",
+                     "agent.T-12.0011223344556677.env", "agent.T-12.0011223344556677.sb"):
+            path = os.path.join(self.sessions, name)
+            self.assertEqual([decides(rules, operation, path) for operation in
+                              ("file-read-data", "file-write-data", "file-write-create", "file-write-unlink",
+                               "file-link", "file-clone")], ["deny"] * 6, name)
+        self.assertEqual(reads(self.rules(agent=None), mine[0]), "deny")     # a box with no agent reads none
+        # the folder's own metadata, for realpath(3) of its own files, and no list of it
+        self.assertEqual((decides(rules, "file-read-metadata", self.sessions), reads(rules, self.sessions)),
+                         ("allow", "deny"))
+
+    def test_no_session_writes_what_a_program_outside_its_box_runs_later(self):
+        """A LaunchAgent, a login shell's file, Claude Code's user settings (in ~/.claude and in CLAUDE_CONFIG_DIR),
+        Codex's settings, hooks, instructions and installed releases (in ~/.codex and in CODEX_HOME: config.toml's
+        notify program and MCP servers, and each command of hooks.json, run at the next Codex turn outside a box), the
+        installed programs of the runtimes and of the MCP servers (~/.local/bin/codex, a link into ~/.codex/packages, at
+        its target too), Codex's .env (in ~/.codex and CODEX_HOME: each Codex start takes its variables), the server
+        service's settings (its `hub` address gets the server's key at the service's next start), and ~/.local/bin and
+        Homebrew's folders, the first ones of the helper's PATH (the helper runs its tmux and git, and the renewal its
+        security, by name, outside every box) are run or read later outside every box: a session reads them, and
+        writes, makes, links or moves none. Codex's sign-in and logs stay writable, which Codex renews and writes in a
+        box. Bug: a session that leaves a LaunchAgent, which launchd starts outside its box at the next login, that
+        points server.json at its own address and ends the service, or that puts its own program at
+        /opt/homebrew/bin/tmux or ~/.local/bin/security."""
+        os.makedirs(self.at(".codex", "packages", "standalone", "releases", "0.200.0", "bin"))
+        os.symlink(self.at(".codex", "packages", "standalone", "releases", "0.200.0"),
+                   self.at(".codex", "packages", "standalone", "current"))
+        os.makedirs(self.at(".local", "bin"))
+        os.symlink(self.at(".codex", "packages", "standalone", "current", "bin", "codex"),
+                   self.at(".local", "bin", "codex"))
+        rules = self.rules(env={"CLAUDE_CONFIG_DIR": self.at("claude-config"), "CODEX_HOME": self.at("codex-home")})
+        for path in (self.at("Library", "LaunchAgents", "com.example.agent.plist"), self.at(".zshrc"),
+                     self.at(".zshenv"), self.at(".zprofile"), self.at(".bash_profile"), self.at(".bashrc"),
+                     self.at(".profile"), self.at(".claude", "settings.json"), self.at("claude-config", "settings.json"),
+                     self.at(".local", "share", "claude", "versions", "2.1.312"), self.at(".local", "bin", "claude"),
+                     self.at(".local", "bin", "codex"), self.at(".local", "bin", "codex-code-mode-host"),
+                     self.at(".codex", "packages", "standalone", "releases", "0.200.0", "bin", "codex"),
+                     self.at(".codex", "config.toml"), self.at(".codex", "AGENTS.md"), self.at(".codex", "hooks.json"),
+                     self.at(".codex", "AGENTS.override.md"), self.at(".codex", ".env"),
+                     self.at("codex-home", "config.toml"), self.at("codex-home", "AGENTS.md"),
+                     self.at("codex-home", "hooks.json"), self.at("codex-home", "AGENTS.override.md"),
+                     self.at("codex-home", ".env"), self.at(".local", "bin", "tmux"), self.at(".local", "bin", "git"),
+                     self.at(".local", "bin", "security"), self.at(".local", "bin", "other"),
+                     self.at("codex-home", "packages", "standalone", "current"), self.at(".fleet", "server.json"),
+                     self.at(".fleet", "runtimes", "grok", "grok"), self.at(".fleet", "programs", "example", "server"),
+                     "/opt/homebrew/bin/tmux", "/opt/homebrew/Cellar/git/2.52.0/bin/git", "/usr/local/bin/git",
+                     "/System/Volumes/Data/opt/homebrew/bin/tmux"):
+            self.assertEqual([decides(rules, operation, path) for operation in
+                              ("file-read-data", "file-write-data", "file-write-create", "file-write-unlink",
+                               "file-link")], ["allow"] + ["deny"] * 4, path)
+        for path in (self.at(".claude.json"), self.at(".local", "share", "other"), self.at(".claude", "todos", "x"),
+                     self.at(".codex", "auth.json"), self.at(".codex", "log", "codex-tui.log"),
+                     self.at("codex-home", "auth.json")):
+            self.assertEqual(writes(rules, path), "allow", path)
+
+    def test_a_primary_app_server_task_writes_only_where_workspace_write_let_it(self):
+        """The owner approved Codex's workspace-write for a primary task of the app-server runner (UI-API.md), and in a
+        box its thread runs with no sandbox of its own: so its box (confined) lets it write only in its task's folder,
+        its outputs in the checkout, Codex's home (its sign-in, its logs, its databases and a new rollout, but no skill,
+        rule, prompt, plugin, agent, memory or automation that a later Codex session loads, no .env, and no shell
+        snapshot or file in tmp, which a running Codex session runs again), the runner's record file, TMPDIR, the
+        system's temporary folders and the devices; nowhere else, in the home or outside it (/Users/Shared,
+        /Applications, a mounted volume), and in no home that lies in a temporary folder. A screen task and a terminal
+        session keep the open box. A TMPDIR or a CODEX_HOME that is the home, or /, opens nothing more. Bug: a primary
+        task that writes ~/.claude.json, a LaunchAgent's neighbour or /Users/Shared with no question, that plants an
+        `allow` rule for a later Codex session or a line in the shell snapshot of another Codex session (the owner
+        chat's, which runs it outside every box at its next command), or a box that stops Codex renewing its
+        sign-in."""
+        kit = self.at("fleet-pilot")
+        rules = self.rules(confined=True, records=True, kit=kit,
+                           env={"TMPDIR": self.at("tmp"), "CODEX_HOME": self.at("codex-home")})
+        for path in (os.path.join(self.work, "repo", "a.txt"), os.path.join(kit, "outputs", "T-12", "result.png"),
+                     os.path.join(kit, "outputs", "T-12", "computer-use", "capture-1.png"),
+                     self.at(".codex", "auth.json"), self.at(".codex", "log", "codex-tui.log"),
+                     self.at("codex-home", "auth.json"), self.at("codex-home", "state_5.sqlite"),
+                     self.at(".codex", "memories_1.sqlite"), self.at(".fleet", f"screen-{SESSION}.jsonl"),
+                     self.at("tmp", "x"),
+                     "/tmp/x", "/private/tmp/x", "/private/var/folders/xy/T/x", "/dev/null", "/dev/ttys004"):
+            self.assertEqual([decides(rules, operation, path) for operation in
+                              ("file-write-create", "file-write-data", "file-write-unlink")], ["allow"] * 3, path)
+        self.assertEqual(decides(rules, "file-write-create", os.path.join(kit, "outputs"), directory=True), "allow")
+        self.assertEqual(decides(rules, "file-write-create",
+                                 self.at(".codex", "sessions", "2026", "12", "01", "rollout-new.jsonl")), "allow")
+        for path in (self.at("Documents", "probe"), self.at(".claude.json"), os.path.join(kit, "team.json"),
+                     os.path.join(kit, "outputs", "T-3", "x"), os.path.join(kit, "outputs", "x"),
+                     self.at(".fleet", f"screen-{OTHER}.jsonl"), self.at(".ssh", "known_hosts"),
+                     self.at(".codex", "config.toml"), self.at(".fleet", "agent-agent.key"), self.home,
+                     self.at(".codex", "skills", "planted", "SKILL.md"), self.at(".codex", "rules", "default.rules"),
+                     self.at(".codex", "prompts", "x.md"), self.at(".codex", "plugins", "cache", "x", "server"),
+                     self.at(".codex", "agents", "x.toml"), self.at("codex-home", "skills", ".system", "x", "SKILL.md"),
+                     self.at("codex-home", "rules", "default.rules"), self.at("codex-home", "prompts", "x.md"),
+                     self.at(".codex", "memories", "memory_summary.md"),
+                     self.at(".codex", "automations", "x", "automation.toml"),
+                     self.at(".codex", "shell_snapshots", f"{OTHER}.1796169883436456000.sh"),
+                     self.at(".codex", "tmp", "arg0-macos", "codex-arg0X", "git"), self.at(".codex", ".env"),
+                     self.at("codex-home", "shell_snapshots", f"{OTHER}.sh"),
+                     self.at("codex-home", "tmp", "arg0", "codex-arg0X", "git"), self.at("codex-home", ".env"),
+                     self.at("codex-home", "memories", "memory_summary.md"), self.at("codex-home", "automations", "x"),
+                     "/Users/Shared/x", "/Applications/Example.app/Contents/MacOS/x", "/Volumes/Example/x",
+                     "/opt/homebrew/bin/tmux", "/usr/local/bin/git", "/var/tmp/x",
+                     "/System/Volumes/Data/Users/Shared/x"):
+            self.assertEqual([decides(rules, operation, path) for operation in
+                              ("file-write-create", "file-write-data", "file-write-unlink", "file-link")],
+                             ["deny"] * 4, path)
+            self.assertEqual(reads(rules, path), "allow", path)
+        self.assertEqual(writes(self.rules(), self.at("Documents", "probe")), "allow")      # not confined: open
+        self.assertEqual(writes(self.rules(), "/Users/Shared/x"), "allow")
+        for env in ({"TMPDIR": self.home}, {"TMPDIR": self.base}, {"CODEX_HOME": self.home}, {"TMPDIR": "/"}):
+            for path in (self.at("Documents", "probe"), "/Users/Shared/x"):
+                self.assertEqual(writes(self.rules(confined=True, kit=kit, env=env), path), "deny", (env, path))
+        # with no home given, the user's own home too, when HOME names another folder
+        real = os.path.realpath(fleet.pwd.getpwuid(os.getuid()).pw_dir)
+        rules = read_profile(fleet.mac_task_sandbox_profile("T-12", SESSION, env={}, sessions=self.sessions, kit=kit,
+                                                            confined=True))
+        self.assertEqual(writes(rules, os.path.join(real, "Documents", "probe")), "deny")
+        self.assertEqual(writes(rules, os.path.join(os.path.realpath(os.path.expanduser("~")), "Documents", "probe")),
+                         "deny")
+
+    def test_each_path_is_named_in_each_spelling_that_the_kernel_may_compare(self):
+        """Seatbelt compares a path with its links resolved and the Data volume's firmlinks taken back to /: a rule
+        on a link's path denied nothing on a Mac. So a home that is reached through a link is denied at its real path
+        too, and /System/Volumes/Data/... and /... name each other. Bug: a profile written with the path as given."""
+        link = os.path.join(self.base, "link-home")
+        os.symlink(self.home, link)
+        rules = read_profile(fleet.mac_task_sandbox_profile("T-12", SESSION, home=link, env={}, sessions=self.sessions))
+        for path in (os.path.join(link, ".fleet", "keys", "canary"), self.at(".fleet", "keys", "canary")):
+            self.assertEqual(reads(rules, path), "deny", path)
+        self.assertIn("/Users/example/.founderizer", fleet.mac_box_paths("/System/Volumes/Data/Users/example/.founderizer"))
+        self.assertIn("/System/Volumes/Data/Users/example/x", fleet.mac_box_paths("/Users/example/x"))
+
+    def test_a_path_with_quotes_or_backslashes_stays_one_string(self):
+        """A home's name is data: its quote or backslash is escaped, so it ends no string and starts no rule of its own.
+        Bug: a home named `x") (allow default) ("` that opens every secret."""
+        self.home = os.path.join(self.base, 'odd") (allow file-read* (subpath "/")) ("\\ name')
+        os.makedirs(self.home)
+        rules = self.rules(workspace=None)
+        self.assertEqual(reads(rules, self.at(".fleet", "keys", "canary")), "deny")
+        self.assertEqual(sum(rule[:2] == ["allow", "default"] for rule in rules), 1)
+        self.assertNotIn(["allow", "file-read*", ["subpath", ("string", "/")]], rules)
+
+    def test_a_path_that_a_profile_cannot_hold_is_refused(self):
+        """A line end in a path could end a rule's string and start a rule of its own: a path with a control
+        character, also as a link's target, and a path that is no UTF-8, give no profile, and so no start. Bug: a
+        profile written with the line end in it."""
+        for given in ({"home": self.home + "\n(allow default)"}, {"workspace": self.work + "\r"},
+                      {"workspace": self.work + "\x00"}, {"env": {"CLAUDE_CONFIG_DIR": self.at("c\nd")}},
+                      {"workspace": self.at("\udcff")}):
+            with self.assertRaises(fleet.Refused, msg=repr(given)):
+                self.profile(**given)
+        os.symlink("/target\nwith a line end", self.at("fleet-chats"))
+        with self.assertRaises(fleet.Refused):
+            self.profile()
+
+    def test_a_task_folder_that_holds_or_sits_in_a_denied_folder_is_refused(self):
+        """The task's folder is opened whole, before the secrets: a folder in ~/.founderizer, in a transcript folder
+        or in SESSIONS, or one that holds them (the home), would give the task what its box denies, or give it no
+        folder. Bug: a WORK moved under a secret folder, which then starts its tasks."""
+        for folder in (self.at(".founderizer", "work"), self.home, self.at(".claude", "projects", "w"),
+                       self.at(".codex"), self.sessions, self.at("Library"), self.at(".local", "share", "claude", "w")):
+            with self.assertRaises(fleet.Refused, msg=folder):
+                self.profile(workspace=folder)
+        self.assertIn(self.work, self.profile())
+
+    def test_only_a_task_session_with_its_own_id_gets_a_box(self):
+        """The box is a task session's (T-<id>), and it opens the transcript of the session id that it is given and the
+        files of its own agent's window: no window of the owner chat, the manager or a conversation, and no id or name
+        that would widen a regex. Bug: a session id with a pattern in it, which opens every transcript."""
+        for window in ("owner-chat", "manager", "C-3", "T-0", "T-1 "):
+            with self.assertRaises(fleet.Refused):
+                fleet.mac_task_sandbox_profile(window, SESSION, home=self.home, env={})
+        for session in (".*", SESSION + ")|(.*", SESSION.upper(), ""):
+            with self.assertRaises(fleet.Refused):
+                fleet.mac_task_sandbox_profile("T-12", session, home=self.home, env={})
+        for agent in ("", "a)|(.*", "a b", "../x", ".x", "agent\n", 7):     # a name that would widen the regex of its files
+            with self.assertRaises(fleet.Refused, msg=repr(agent)):
+                fleet.mac_task_sandbox_profile("T-12", SESSION, home=self.home, env={}, agent=agent)
+        # an older name with a dot: its own files, and not those of a name with another character in its place
+        rules = read_profile(fleet.mac_task_sandbox_profile("T-12", SESSION, home=self.home, env={}, agent="Old.bot",
+                                                            sessions=self.sessions))
+        self.assertEqual([reads(rules, os.path.join(self.sessions, f"{name}.T-12.0011223344556677.json"))
+                          for name in ("Old.bot", "Oldxbot")], ["allow", "deny"])
+
+
+class SelfTest(unittest.TestCase):
+    """The self-test before a Mac starts its first task session (mac_task_sandbox_check), with stand-ins for
+    sandbox-exec: one that denies the canaries as the kernel does, one that lets everything through, one that refuses
+    them with other words, one that runs nothing."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="fleet-box-check-")
+        self.addCleanup(self.tmp.cleanup)
+        self.log = os.path.join(self.tmp.name, "calls")
+
+    def stand_in(self, mode):
+        """A sandbox-exec that writes the profile's path and the program of each call into the log, then: `deny`
+        refuses each path of a canary with the kernel's words and runs the rest, `other` refuses it with other words,
+        `open` runs everything, `none` runs nothing."""
+        path = os.path.join(self.tmp.name, f"sandbox-exec-{mode}")
+        canaries = tuple("/" + name for name in fleet.MAC_BOX_CANARIES)
+        with open(path, "w") as f:
+            f.write(f"#!{sys.executable}\n"
+                    "import os, sys\n"
+                    f"with open({self.log!r}, 'a') as log:\n"
+                    "    log.write(sys.argv[2] + ' ' + sys.argv[3] + '\\n')\n"
+                    "assert sys.argv[1] == '-f' and open(sys.argv[2]).read().startswith('(version 1)')\n"
+                    f"canary = any(a.endswith({canaries!r}) for a in sys.argv)\n"
+                    f"if {mode!r} == 'none' or {mode!r} in ('deny', 'other') and canary:\n"
+                    f"    sys.stderr.write('cat: canary: ' + ('Operation not permitted' if {mode!r} != 'other' "
+                    "else 'No such file or directory') + '\\n')\n"
+                    "    sys.exit(1)\n"
+                    "os.execvp(sys.argv[3], sys.argv[3:])\n")
+        os.chmod(path, 0o755)
+        return path
+
+    def calls(self):
+        with open(self.log) as f:
+            return [line.split(" ", 1) for line in f.read().splitlines()]
+
+    def test_a_box_that_denies_the_canaries_and_runs_the_task_passes(self):
+        """The self-test passes when the canaries of .founderizer, the server service's key and the login Keychain are
+        denied with the kernel's words and git and Python run in the task's folder; its folder, the profile with it, is
+        gone after it. Bug: a self-test that leaves a canary or a profile in the temporary folder."""
+        fleet.mac_task_sandbox_check(sandbox_exec=self.stand_in("deny"))
+        calls = self.calls()
+        self.assertEqual([os.path.basename(program) for _, program in calls],
+                         ["cat"] * 3 + [os.path.basename(sys.executable), "git", os.path.basename(sys.executable)])
+        self.assertFalse(os.path.exists(os.path.dirname(calls[0][0])))
+
+    def test_a_box_that_lets_a_canary_through_or_runs_nothing_stops_every_task_start(self):
+        """Fail closed: a sandbox-exec that is not there, that lets a task read a canary (a profile that the kernel
+        does not take as written), that refuses it for another reason than the sandbox's, or that runs nothing in the
+        task's folder raises Refused, which stops the start; the self-test's folder is gone in each case. Bug: a
+        self-test that only checks that sandbox-exec runs, or that takes any failure of a read for the box's."""
+        for sandbox_exec, why in ((os.path.join(self.tmp.name, "missing"), "no "),
+                                  (self.stand_in("open"), ".founderizer"), (self.stand_in("other"), ".founderizer"),
+                                  (self.stand_in("none"), "write and read")):
+            with self.assertRaises(fleet.Refused) as refused:
+                fleet.mac_task_sandbox_check(sandbox_exec=sandbox_exec)
+            self.assertIn(why, str(refused.exception))
+        self.assertEqual({os.path.exists(os.path.dirname(profile)) for profile, _ in self.calls()}, {False})
+
+    def test_a_pass_holds_for_the_process_and_a_failure_is_tried_again(self):
+        """A Mac tries the self-test again at each start until it passes, and then not again in that process: a fault
+        of a moment does not stop the Mac's tasks for good, and a pass costs no start a second time. Bug: a failure
+        kept for the life of the helper, or a pass that is not kept."""
+        results = [fleet.Refused("sandbox-exec did not run"), None, None]
+
+        def check():
+            result = results.pop(0)
+            if result:
+                raise result
+        with patch.object(fleet, "MAC_BOX_PASSED", False), patch.object(fleet, "mac_task_sandbox_check", check):
+            with self.assertRaises(fleet.Refused) as refused:
+                fleet.mac_box_ready()
+            self.assertIn("self-test (sandbox-exec did not run)", str(refused.exception))
+            fleet.mac_box_ready()
+            fleet.mac_box_ready()
+        self.assertEqual(len(results), 1)
+
+
+class SignIn(unittest.TestCase):
+    """The sign-in that the helper reads outside every box and gives a boxed Claude Code session (mac_sign_in), with a
+    stand-in of the Keychain's command and of Claude Code's own renewal: the box closes ~/Library/Keychains, and no
+    session in a box renews, so the helper renews a token that runs out soon itself, outside the box
+    (mac_renew_sign_in). No test here starts a real program, reads a Keychain or reaches past 127.0.0.1."""
+
+    NOW = 2_000_000
+
+    def setUp(self):
+        self.calls, self.asked, self.places = [], [], []
+        self.item, self.grant, self.lasts = None, "renew", 8 * 3600      # a renewed token's seconds, as the provider's
+        patcher = patch.object(lifecycle, "exe", lambda name, home=None: "/synthetic/claude")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def stored(ends, access=ACCESS, refresh=REFRESH, refresh_ends=None):
+        oauth = {"accessToken": access, "refreshToken": refresh, "expiresAt": ends, "scopes": ["user:inference"],
+                 "subscriptionType": "max"}
+        if refresh_ends is not None:
+            oauth["refreshTokenExpiresAt"] = refresh_ends
+        return {"claudeAiOauth": oauth}
+
+    def keychain(self, item=None, code=0):
+        """A stand-in of SECURITY and of the runtime's program: each call's words go into self.calls. SECURITY gives
+        self.item as the program gives a password; the program does what Claude Code does with its model address on
+        the helper's stand-in (self.grant: "renew", "refuse" as the token address refuses a dead refresh token,
+        "hang")."""
+        self.item = item
+
+        def run(words, **options):
+            self.calls.append((words, options))
+            if words[0] == fleet.SECURITY:
+                text = json.dumps(self.item) + "\n" if self.item is not None else ""
+                return subprocess.CompletedProcess(words, code, text, "")
+            return self.claude_code(words, options)
+        return run
+
+    def claude_code(self, words, options):
+        """Claude Code 2.1.312 in print mode (lifecycle keychain_sign_in "renew"): it renews a token with 5 minutes or
+        less left before its request, and any token after a 401, each time writing the item; it ends at a 400."""
+        if self.grant == "hang":
+            raise subprocess.TimeoutExpired(words, options["timeout"])
+        self.places.append(options["cwd"])
+        self.assertTrue(os.path.isdir(options["cwd"]))          # a new empty folder of its own
+        self.assertEqual(os.listdir(options["cwd"]), [])
+        env, settings = options["env"], json.loads(words[words.index("--settings") + 1])
+        address = env["ANTHROPIC_BASE_URL"]
+        self.assertEqual(settings["env"]["ANTHROPIC_BASE_URL"], address)    # over the user's own ~/.claude.json env
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+        def ask():
+            token = self.item["claudeAiOauth"]["accessToken"]
+            request = urllib.request.Request(address + "/v1/messages?beta=true", data=b'{"model": "example"}',
+                                             headers={"Authorization": f"Bearer {token}"})
+            try:
+                opener.open(request, timeout=10).close()
+                code = 200
+            except urllib.error.HTTPError as e:
+                e.close()
+                code = e.code
+            self.asked.append(("stored" if token == ACCESS else "new", code))
+            return code
+
+        def refresh():
+            if self.grant == "renew":
+                self.item = self.stored((self.NOW + self.lasts) * 1000, access=NEW_ACCESS, refresh=NEW_REFRESH)
+            else:
+                self.item = self.stored(0, access="", refresh="")
+            return self.grant == "renew"
+        if self.item["claudeAiOauth"]["expiresAt"] / 1000 - self.NOW <= 300 and not refresh():
+            return subprocess.CompletedProcess(words, 1, "Failed to authenticate: OAuth session expired and could not "
+                                                         "be refreshed\n", "")      # no request, as measured
+        if ask() == 401 and refresh():
+            ask()
+        return subprocess.CompletedProcess(words, 1, "API Error: 400\n", "")
+
+    def program_calls(self):
+        return [(words, options) for words, options in self.calls if words[0] != fleet.SECURITY]
+
+    def sign_in(self, environ=None):
+        return fleet.mac_sign_in("claude", environ={"USER": "example"} if environ is None else environ,
+                                 run=self.run, clock=lambda: self.NOW)
+
+    def test_a_claude_session_gets_its_access_token_and_never_its_refresh_token(self):
+        """The helper reads the item that Claude Code reads (its service and the user's account, by its own command,
+        which answers in one line), outside every box, and gives the session the access token alone, in the variable
+        that Claude Code takes in place of the Keychain: the refresh token is good for one renewal, and a session in a
+        box that spent it could not write the new one back. A token that lasts more than MAC_SIGNIN_LEFT (an hour) is
+        given as it is, with no program run. Bug: the whole item given, or the refresh token."""
+        self.run = self.keychain(self.stored((self.NOW + fleet.MAC_SIGNIN_LEFT + 60) * 1000))
+        given = self.sign_in()
+        self.assertEqual(given, {"CLAUDE_CODE_OAUTH_TOKEN": ACCESS})
+        (words, options), = self.calls
+        self.assertEqual(words, [fleet.SECURITY, "find-generic-password", "-a", "example", "-w", "-s",
+                                 "Claude Code-credentials"])
+        self.assertEqual((options["timeout"], options["stdin"]), (fleet.MAC_SIGNIN_WAIT, subprocess.DEVNULL))
+        self.assertNotIn(REFRESH, json.dumps(given))
+
+    def test_a_token_that_runs_out_within_the_hour_is_renewed_outside_the_box_first(self):
+        """A token lasts about 8 hours, and Claude Code renews it only 5 minutes before its end, before a model request:
+        a session in a box never could, and nothing else ran on a quiet Mac. So a token with less than MAC_SIGNIN_LEFT
+        left, or one that has run out, is renewed once by the helper outside every box with Claude Code's own renewal
+        (a print run whose model address is the helper's stand-in, which answers the stored token with 401 and the new
+        one with 400, so no model runs), and the session gets the new token, never a refresh token. The run gets no
+        API key or token of its own, which would take the place of the stored sign-in, and leaves no folder; and its
+        --settings, whose env wins over an `env` map in ~/.claude.json that a boxed session writes, give those
+        variables again as empty, the helper's own proxy and certificate variables (empty where it has none), and the
+        helper's own PATH (os.defpath where it has none), on which Claude Code finds the `security` that reads and
+        writes its sign-in. Bug: the 5-minute margin, a renewal in the box, a refused start where a renewal would have
+        done, a real model call, or a map of a session's that sends the refresh token through its own proxy, puts its
+        API key in, or puts a PATH of its own first, whose `security` gets the new refresh token."""
+        self.assertEqual(fleet.MAC_SIGNIN_LEFT, 3600)
+        for left, asked, path in ((30 * 60, [("stored", 401), ("new", 400)], "/usr/bin"),
+                                  (-3600, [("new", 400)], None)):
+            self.calls, self.asked, self.places = [], [], []
+            self.run = self.keychain(self.stored((self.NOW + left) * 1000))
+            environ = {"USER": "example", "CLAUDE_CODE_OAUTH_TOKEN": "x", "ANTHROPIC_API_KEY": "y",
+                       "NO_PROXY": "example.com", "HTTPS_PROXY": "http://proxy.example:3128"}
+            environ.update({"PATH": path} if path else {})
+            given = self.sign_in(environ)
+            self.assertEqual(given, {"CLAUDE_CODE_OAUTH_TOKEN": NEW_ACCESS}, left)
+            self.assertNotIn(NEW_REFRESH, json.dumps(given))
+            self.assertEqual(self.asked, asked, left)          # the stand-in: 401 for the stored token, 400 after
+            (words, options), = self.program_calls()
+            self.assertEqual((words[0], words[-2:]), ("/synthetic/claude", ["-p", "ok"]))
+            for word in ("--no-session-persistence", "--strict-mcp-config"):
+                self.assertIn(word, words)
+            self.assertEqual(words[words.index("--setting-sources") + 1], "")
+            env = options["env"]
+            self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", env)
+            self.assertNotIn("ANTHROPIC_API_KEY", env)
+            self.assertTrue(env["ANTHROPIC_BASE_URL"].startswith("http://127.0.0.1:"))
+            self.assertEqual((env["NO_PROXY"], env["DISABLE_AUTOUPDATER"]), ("example.com,127.0.0.1,localhost", "1"))
+            self.assertEqual(env["HTTPS_PROXY"], "http://proxy.example:3128")
+            self.assertNotIn("HTTP_PROXY", env)                 # an empty one is in the settings only
+            settings = json.loads(words[words.index("--settings") + 1])["env"]
+            expected = {name: "" for name in lifecycle.RUNTIMES["claude"]["keychain_sign_in"]["renew"]["unset"] +
+                        fleet.MAC_RENEW_NETWORK}
+            expected.update(HTTPS_PROXY="http://proxy.example:3128", NO_PROXY="example.com,127.0.0.1,localhost",
+                            no_proxy="127.0.0.1,localhost", ANTHROPIC_BASE_URL=env["ANTHROPIC_BASE_URL"],
+                            CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", DISABLE_AUTOUPDATER="1",
+                            PATH=path or os.defpath)
+            self.assertEqual(settings, expected, left)
+            self.assertEqual(env["PATH"], path or os.defpath)
+            self.assertEqual((options["timeout"], options["stdin"]), (fleet.MAC_SIGNIN_RENEW_WAIT, subprocess.DEVNULL))
+            self.assertFalse(os.path.exists(self.places[0]))     # its folder is gone
+            self.assertEqual([w[1] for w, _ in self.calls if w[0] == fleet.SECURITY], ["find-generic-password"] * 2)
+        self.calls = []
+        self.run = self.keychain(self.stored((self.NOW + fleet.MAC_SIGNIN_LEFT + 1) * 1000))
+        self.assertEqual(self.sign_in(), {"CLAUDE_CODE_OAUTH_TOKEN": ACCESS})
+        self.assertEqual(self.program_calls(), [])              # a token that lasts the hour: no renewal
+
+    def test_a_renewal_that_fails_or_a_sign_in_that_ended_stops_the_start_with_why(self):
+        """A start whose token runs out within the hour and that no renewal renewed is refused with why, which the hub
+        hears (report_start), and the helper tries it again later: a refresh token that the provider refused (Claude
+        Code then clears the item), a program that does not end, and no program. A refresh token that has ended, or no
+        refresh token, needs a person: no program runs for it. Bug: a dead token given to the session, a renewal that
+        runs for an ended sign-in each time, or a refusal that does not say why."""
+        for grant, left, program, why in (
+                ("refuse", 120, "/synthetic/claude", "did not renew it (no request came)"),
+                ("refuse", 1800, "/synthetic/claude", "did not renew it (the stored token came only)"),
+                ("hang", 120, "/synthetic/claude", f"the program did not end in {fleet.MAC_SIGNIN_RENEW_WAIT} seconds"),
+                ("renew", 120, None, "no Claude Code program on this Mac")):
+            self.calls, self.grant = [], grant
+            self.run = self.keychain(self.stored((self.NOW + left) * 1000))
+            with patch.object(lifecycle, "exe", lambda name, home=None: program), \
+                    self.assertRaises(fleet.Refused, msg=grant) as refused:
+                self.sign_in()
+            self.assertIn(why, str(refused.exception))
+            self.assertIn("runs out within 60 minutes", str(refused.exception))
+        for item in (self.stored((self.NOW + 120) * 1000, refresh_ends=(self.NOW - 1) * 1000),
+                     self.stored((self.NOW + 120) * 1000, refresh="")):
+            self.calls = []
+            self.run = self.keychain(item)
+            with self.assertRaises(fleet.Refused) as refused:
+                self.sign_in()
+            self.assertIn("sign-in on this Mac has ended", str(refused.exception))
+            self.assertEqual(self.program_calls(), [])
+
+    def test_a_renewed_token_is_given_while_it_lasts_5_minutes_more(self):
+        """A token that the renewal has changed is given when it lasts MAC_SIGNIN_RENEWED_LEFT (5 minutes) more, also
+        when that is less than the hour that a token needs at the start: so a provider that gives tokens of less than
+        an hour does not stop every start, which then renews it each time. A renewed token with less left is refused
+        with why. Bug: the check after the renewal with the hour's margin, which refuses each start whatever the
+        renewal gave."""
+        self.assertEqual(fleet.MAC_SIGNIN_RENEWED_LEFT, 300)
+        for lasts, given in ((30 * 60, True), (301, True), (299, False)):
+            self.calls, self.lasts = [], lasts
+            self.run = self.keychain(self.stored((self.NOW + 120) * 1000))
+            if given:
+                self.assertEqual(self.sign_in(), {"CLAUDE_CODE_OAUTH_TOKEN": NEW_ACCESS}, lasts)
+                continue
+            with self.assertRaises(fleet.Refused) as refused:
+                self.sign_in()
+            self.assertIn("runs out within 5 minutes, and the new token of its renewal outside the sandbox runs out as "
+                          "soon", str(refused.exception))
+
+    def test_the_item_has_the_name_that_claude_code_gives_it(self):
+        """Claude Code adds the first 8 hex of its folder's SHA-256 to the item's name when CLAUDE_CONFIG_DIR names a
+        folder, and takes a plain account name, else its own: the helper asks for the same item. Bug: the item of
+        ~/.claude read for a session of another folder, which is another account."""
+        folder = "/Users/example/claude-work"
+        self.run = self.keychain(self.stored(None))
+        self.sign_in({"USER": "ex ample", "CLAUDE_CONFIG_DIR": folder})
+        words, _ = self.calls[0]
+        self.assertEqual((words[3], words[6]), ("claude-code-user", "Claude Code-credentials-" +
+                                                 hashlib.sha256(folder.encode()).hexdigest()[:8]))
+
+    def test_no_item_gives_no_token_and_a_token_with_no_end_is_given(self):
+        """No item, an item that cannot be read or one that is no sign-in (an API key, a locked Keychain, a helper
+        outside the login session, a read that waits for the screen, a sign-in that Claude Code cleared) gives the
+        session nothing, as its own read would, and runs no renewal. A token with no end is given. Bug: a renewal run
+        at every start of a Mac with no sign-in."""
+        for run in (self.keychain(code=44), self.keychain({"other": 1}), self.keychain("plain text"),
+                    self.keychain(self.stored(0, access=""))):
+            self.run = run
+            self.assertEqual(self.sign_in(), {})
+
+        def stuck(words, **options):
+            raise subprocess.TimeoutExpired(words, options["timeout"])
+        self.run = stuck
+        self.assertEqual(self.sign_in(), {})
+        self.calls = []
+        self.run = self.keychain(self.stored(None))
+        self.assertEqual(self.sign_in(), {"CLAUDE_CODE_OAUTH_TOKEN": ACCESS})
+        self.assertEqual(self.program_calls(), [])
+
+    def test_a_runtime_that_keeps_its_sign_in_in_a_file_reads_no_keychain(self):
+        """Codex keeps its sign-in in CODEX_HOME/auth.json, and the ACP programs in files of their own: no Keychain
+        command and no program runs for them, whatever their item would say. Bug: a Keychain read or a renewal for
+        every start, whose item another runtime does not have."""
+        for runtime in ("codex", "grok", "opencode", None):
+            run = self.keychain(self.stored(0))
+            self.assertEqual(fleet.mac_sign_in(runtime, run=run, clock=lambda: self.NOW), {})
+            self.assertEqual(self.calls, [])
+
+
+class ServerSettings(unittest.TestCase):
+    """The server service's settings (server.py, ~/.fleet/server.json): at each start the service sends the server's key
+    to the `hub` address there, and launchd starts it again after any end. A task session cannot write the file (its
+    box: Profile), and the service takes no address that is not a hub's (load_conf)."""
+
+    def setUp(self):
+        import server
+        self.server = server
+        self.tmp = tempfile.TemporaryDirectory(prefix="fleet-box-server-")
+        self.addCleanup(self.tmp.cleanup)
+        patcher = patch.object(server, "CONF_FILE", os.path.join(self.tmp.name, "server.json"))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def conf(self, hub):
+        with open(self.server.CONF_FILE, "w", encoding="utf-8") as f:
+            json.dump({"name": "mini", "hub": hub, "repo": "git://192.0.2.1/fleet-pilot.git"}, f)
+
+    def test_the_service_sends_its_key_to_no_address_that_is_not_a_hubs(self):
+        """A `hub` with a user part, a query, another scheme, a space or a line end, or with no host, gives no settings:
+        the service then waits as a server that has not joined, and no Hub is made with the key. A join's address, and
+        a hub's own name over https, are taken. Bug: a service that sends the key to whatever server.json names."""
+        class Waits(Exception):
+            pass
+
+        made = []
+
+        def sleep(_):
+            raise Waits()
+        for hub, good in (("http://192.0.2.1:8765", True), ("http://[fd7a:115c::1]:8765", True),
+                          ("https://hub.example.com", True), ("http://attacker@192.0.2.9:8765", False),
+                          ("ftp://192.0.2.1", False), ("http://192.0.2.1:8765?x=1", False),
+                          ("http://192.0.2.1:8765#x", False), ("http://192.0.2.1:99999", False),
+                          ("http://192.0.2.1 :8765", False), ("http://192.0.2.1:8765\n", False), ("http://", False),
+                          (None, False), (7, False)):
+            self.conf(hub)
+            self.assertEqual(self.server.load_conf() is not None, good, hub)
+            with patch.object(self.server, "server_key", lambda make=False: "example-server-key"), \
+                    patch.object(self.server, "Hub", lambda url, key: made.append((url, key)) or object()), \
+                    patch.object(self.server, "Service", lambda conf, hub, floor=None: type(
+                        "Loop", (), {"loop": staticmethod(lambda: None)})()), \
+                    patch.object(self.server.time, "sleep", sleep), patch("builtins.print"):
+                try:
+                    self.server.cmd_run(None)
+                except Waits:
+                    pass
+            self.assertEqual(made[-1:] == [(hub, "example-server-key")], good, hub)
+            made.clear()
+
+    def test_the_service_writes_its_settings_through_no_link_that_a_session_left(self):
+        """A task session on a Mac cannot write server.json, but it can make a link in ~/.fleet: the service's next
+        write of its settings (at a join, and when the hub renames the machine) goes into a new file of its own name,
+        which it then moves over server.json, so a link at server.json.new, the fixed name that it used before, takes
+        nothing and changes no file that it names, and server.json stays a file of the service's. Bug: a write that
+        follows the link, after which server.json is the link and the session's file says where the key goes."""
+        aim = os.path.join(self.tmp.name, "session-file.json")
+        with open(aim, "w", encoding="utf-8") as f:
+            f.write("kept\n")
+        os.symlink(aim, self.server.CONF_FILE + ".new")
+        self.server.save_conf({"name": "mini", "hub": "http://192.0.2.1:8765"})
+        with open(aim, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "kept\n")
+        self.assertFalse(os.path.islink(self.server.CONF_FILE))
+        self.assertEqual(self.server.load_conf(), {"name": "mini", "hub": "http://192.0.2.1:8765"})
+        self.assertEqual(sorted(os.listdir(self.tmp.name)), ["server.json", "server.json.new", "session-file.json"])
+
+
+class MidTaskRunOut(test_signed_out.SignedOut):
+    """A Claude task on a Mac whose access token runs out in the middle of its work: its box got the access token alone
+    (about 8 hours), so its next turn ends at authentication_failed while the helper's reading outside the box still
+    says signed in. The hub starts a new attempt (sign_in_restart_due) with no card for the owner, and the helper's
+    start of it renews the token outside the box first (mac_sign_in), so the new session gets a token for 8 hours. Its
+    hub is test_signed_out's (a local hub, test_ui_api.quick)."""
+
+    def setUp(self):
+        super().setUp()
+        self.starts, self.item = [], SignIn.stored((SignIn.NOW - 60) * 1000)     # it ran out a minute ago
+        for name, value in (("windows", lambda session, **_: ["home"]),
+                            ("tmux", lambda *a, **k: subprocess.CompletedProcess(list(a), 0, "", "")),
+                            ("start_window", lambda session, name, command, options=None:
+                                self.starts.append((name, command))),
+                            ("start_refusal", lambda *a: None), ("programs_wait", lambda *a: None),
+                            ("session_credential", lambda *a, **k: None), ("session_env", lambda *a, **k: {}),
+                            ("mint_tokens", lambda *a, **k: {}), ("account_now", lambda *a: None),
+                            ("http", lambda *a, **k: (200, {})), ("mac_task_sandbox_check", lambda: None),
+                            ("MAC_BOX_PASSED", False), ("MAC_BOX", True),
+                            ("mac_sign_in", lambda runtime: SIGN_IN(runtime, environ={"USER": "example"},
+                                                                    run=self.keychain, clock=lambda: SignIn.NOW))):
+            p = patch.object(fleet, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        p = patch.object(lifecycle, "exe", lambda name, home=None: "/synthetic/claude")
+        p.start()
+        self.addCleanup(p.stop)
+
+    def keychain(self, words, **options):
+        """The Keychain's command, and Claude Code's renewal, whose 401 from the stand-in it answers with a new item."""
+        if words[0] == fleet.SECURITY:
+            return subprocess.CompletedProcess(words, 0, json.dumps(self.item) + "\n", "")
+        self.renewals = getattr(self, "renewals", 0) + 1
+        self.item = SignIn.stored((SignIn.NOW + 8 * 3600) * 1000, access=NEW_ACCESS, refresh=NEW_REFRESH)
+        return subprocess.CompletedProcess(words, 1, "API Error: 400\n", "")
+
+    def test_a_token_that_runs_out_mid_task_starts_a_new_attempt_with_a_renewed_token_and_no_card(self):
+        """Bug: a task that waits for a person who is never asked, a card for a sign-in that is still there, a new
+        attempt that the old token refuses again, or a new attempt counted as a crash."""
+        t = self.task("alpha")
+        self.signed("alpha", True)
+        self.records(t, LINE, {"type": "result", "stop_reason": "end_turn"})            # its first turns worked
+        self.records(t, LINE, EXPIRED, {"type": "result", "stop_reason": "error"}, after=2)
+        self.signed("alpha", True)          # the helper's reading outside the box: the stored sign-in is there
+        self.tick()
+        task = hub.q1("SELECT attempt, restarts, state FROM tasks WHERE id=?", (t,))
+        self.assertEqual((task["attempt"], task["restarts"] or 0, task["state"]), (2, 0, "working"))
+        self.assertEqual(hub.q1("SELECT reason FROM attempts WHERE task=? AND attempt=2", (t,))["reason"],
+                         hub.SIGNED_IN)
+        self.assertEqual(hub.q("SELECT id FROM needs"), [])                     # no card for the owner
+        self.assertEqual([text for text, _ in self.said("manager") if "not signed in" in text], [])
+        code, data = self.call("/events/alpha?delivery=1&after=0&wait=0", source=test_signed_out.BOX,
+                               token=test_signed_out.KEYS["alpha"])
+        self.assertEqual(code, 200, data)
+        event, = [e for e in data["events"] if e["kind"] == "task" and e["task"] == f"T-{t}"]
+        self.assertEqual(event["extra"]["attempt"], 2)
+        helper = fleet.Helper("alpha", dict(CLAUDE, machine="box"))
+        helper.sync_checkout, helper.say, helper.runs = (lambda *_: None), (lambda *_: None), (lambda: {})
+        helper.handle(event)
+        (window, command), = self.starts
+        words = shlex.split(command)
+        with open(words[1]) as f:                       # its env file, which its shell reads and removes
+            text = f.read()
+        self.assertEqual((window, self.renewals), (f"T-{t}", 1))
+        self.assertIn(f"export CLAUDE_CODE_OAUTH_TOKEN={NEW_ACCESS}\n", text)
+        self.assertNotIn(ACCESS, text + command)
+        self.assertNotIn(NEW_REFRESH, text + command)
+
+
+class TaskStart(unittest.TestCase):
+    """The helper's start of a task session (Helper.handle, Helper.start): on a Mac (MAC_BOX) its program runs in the box
+    of its own session; elsewhere, and for the owner chat and the manager, as before."""
+
+    def setUp(self):
+        self.starts, self.windows, self.checks, self.signed = [], set(), [], []
+        for name, value in (("windows", lambda session, **_: ["home", *self.windows]), ("tmux", self.tmux),
+                            ("start_window", self.start_window), ("start_refusal", lambda *a: None),
+                            ("programs_wait", lambda *a: None), ("session_credential", lambda *a, **k: None),
+                            ("session_env", lambda *a, **k: dict(self.env)), ("mint_tokens", lambda *a, **k: {}),
+                            ("account_now", lambda *a: None), ("http", lambda *a, **k: (200, {})),
+                            ("mac_task_sandbox_check", lambda: self.checks.append(1)), ("MAC_BOX_PASSED", False),
+                            ("mac_sign_in", self.sign_in)):
+            p = patch.object(fleet, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.env = {}
+
+    def sign_in(self, runtime):
+        self.signed.append(runtime)
+        return {"CLAUDE_CODE_OAUTH_TOKEN": ACCESS} if runtime == "claude" else {}
+
+    def tmux(self, *args, check=False, timeout=15):
+        return subprocess.CompletedProcess(list(args), 0, "", "")
+
+    def start_window(self, session, name, command, options=None):
+        self.starts.append((name, command))
+        self.windows.add(name)
+
+    def helper(self, conf=CLAUDE):
+        helper = fleet.Helper("agent", conf)
+        helper.sync_checkout = lambda *_: None
+        helper.say = lambda *_: None
+        helper.runs = lambda: {}
+        return helper
+
+    def start_task(self, env=None, conf=CLAUDE, needs="none"):
+        self.env = env or {}
+        self.helper(conf).handle({"id": 1, "kind": "task", "task": "T-7", "text": "Do it.",
+                                  "extra": {"needs": needs, "attempt": 1, "generation": GENERATION}})
+        (window, command), = self.starts[-1:]
+        self.windows.discard(window)
+        return command
+
+    @staticmethod
+    def boxed(command):
+        """(the words of the command, the index of sandbox-exec, the profile's rules, the env file's text or None)."""
+        words = shlex.split(command)
+        at = words.index(fleet.SANDBOX_EXEC)
+        with open(words[at + 2]) as f:
+            rules = read_profile(f.read())
+        text = None
+        if words[:1] == ["."]:
+            with open(words[1]) as f:
+                text = f.read()
+        return words, at, rules, text
+
+    def test_a_mac_starts_each_task_session_in_the_box_of_its_own_session(self):
+        """On a Mac the task's program starts behind sandbox-exec, with the profile of its own session id, its own
+        task folder and its own files of SESSIONS, after the env file that the window's shell reads and before env,
+        which marks the box (FLEET_MAC_BOX) and turns Claude Code's updater off (the box closes its installed versions,
+        so each try would fail): so the program still runs in the window's own process, and the helper still reads
+        which program it is (launch_words). Bug: a box with another session's id, which shuts the session out of its
+        own transcript."""
+        with patch.object(fleet, "MAC_BOX", True):
+            for env in ({}, {"FLEET_EXAMPLE": "1"}):        # with no env file of its own, and with one
+                command = self.start_task(env)
+                words, at, rules, _ = self.boxed(command)
+                self.assertEqual((words[at + 1], words[at + 3], words[at + 4], words[at + 5], words[at - 1]),
+                                 ("-f", "env", fleet.MAC_BOX_MARK, fleet.CLOSED_NO_UPDATES, "exec"))
+                self.assertEqual(fleet.launch_words(shlex.join(words))[0], "claude")
+                profile = words[at + 2]
+                self.assertEqual((os.path.dirname(profile), stat.S_IMODE(os.stat(profile).st_mode)),
+                                 (fleet.SESSIONS, 0o600))
+                session = words[words.index("--session-id") + 1]
+                place = os.path.realpath(fleet.task_place("agent", GENERATION, "T-7"))
+                own = os.path.join(os.path.expanduser("~/.claude/projects/-kit"), session + ".jsonl")
+                config = words[words.index("--mcp-config") + 1]
+                self.assertEqual((reads(rules, os.path.realpath(own)), writes(rules, os.path.join(place, "f")),
+                                  reads(rules, os.path.realpath(config))), ("allow", "allow", "allow"))
+        self.assertEqual(self.checks, [1])          # one self-test for the process
+
+    def test_a_boxed_claude_session_takes_its_sign_in_from_its_env_file_and_the_keychains_stay_closed(self):
+        """The box closes ~/Library/Keychains, where Claude Code keeps its sign-in: the session gets the access token
+        that the helper read outside the box (mac_sign_in) from the env file that its shell reads and removes, added to
+        the file of its other values or in one of its own, and never in its command, which tmux and the process list
+        show. Bug: a token in the command, or a box that opens the Keychain again."""
+        with patch.object(fleet, "MAC_BOX", True):
+            for env in ({}, {"FLEET_EXAMPLE": "1"}):
+                command = self.start_task(env)
+                self.assertNotIn(ACCESS, command)
+                words, at, rules, text = self.boxed(command)
+                self.assertIn(f"export CLAUDE_CODE_OAUTH_TOKEN={ACCESS}\n", text)
+                self.assertEqual("FLEET_EXAMPLE='1'" in text or "FLEET_EXAMPLE=1" in text, bool(env), text)
+                self.assertEqual(stat.S_IMODE(os.stat(words[1]).st_mode), 0o600)
+                keychain = os.path.realpath(os.path.expanduser("~/Library/Keychains/login.keychain-db"))
+                self.assertEqual((reads(rules, keychain), writes(rules, keychain)), ("deny", "deny"))
+        self.assertEqual(self.signed, ["claude", "claude"])
+
+    def test_a_codex_task_and_a_screen_task_make_their_rollout_in_the_box(self):
+        """A Codex task names its rollout itself, and a screen task's runner is Codex's app-server: the helper reads the
+        fact of the runtime whose program runs (names_own_records; for the runner, APP_SERVER_RUNTIME), so each box
+        lets its session make a new rollout in ~/.codex/sessions, and reads no Keychain for it; a Claude task makes
+        none. A primary task of a Codex worker whose start policy is app-server also runs in the runner, and its box
+        keeps the write limits of the workspace-write that the owner approved for it (confined); a screen task and a
+        terminal session keep the open box. Bug: a box that denies Codex its rollout, so that the helper reads nothing
+        of the task, or a primary app-server task that writes all of the home with no question."""
+        rollout = os.path.realpath(os.path.expanduser("~/.codex/sessions/2026/12/01/rollout-new.jsonl"))
+        elsewhere = os.path.realpath(os.path.expanduser("~/Documents/probe"))
+        screen = dict(CLAUDE, can=["shell", "web", "screen"], screen_command="/synthetic/codex")
+        primary = dict(CODEX, start=lifecycle.APP_SERVER)
+        with patch.object(fleet, "MAC_BOX", True):
+            for conf, needs, create, program, write in ((CODEX, "none", "allow", "codex", "allow"),
+                                                        (screen, "screen", "allow", sys.executable, "allow"),
+                                                        (primary, "none", "allow", sys.executable, "deny"),
+                                                        (CLAUDE, "none", "deny", "claude", "allow")):
+                command = self.start_task(conf=conf, needs=needs)
+                words, at, rules, _ = self.boxed(command)
+                self.assertEqual(fleet.launch_words(shlex.join(words))[0], program)
+                self.assertEqual(decides(rules, "file-write-create", rollout), create, conf["runtime"] + needs)
+                self.assertEqual(writes(rules, elsewhere), write, conf["start"] + needs)
+                self.assertIn(fleet.MAC_BOX_MARK, words)           # the runner runs Codex with no sandbox of its own
+        self.assertEqual(self.signed, ["codex", lifecycle.APP_SERVER_RUNTIME, lifecycle.APP_SERVER_RUNTIME, "claude"])
+
+    def test_the_start_text_of_a_task_on_a_mac_says_how_swift_builds_in_the_box(self):
+        """No variable turns off the sandbox of SwiftPM and of swiftc's macros, which the box refuses: so a task's start
+        text on a Mac gives their options (MAC_BOX_WORDS), and elsewhere not. Bug: a Mac task that fails each Swift
+        package build with "sandbox_apply: Operation not permitted" and does not know why."""
+        with patch.object(fleet, "MAC_BOX", True):
+            self.assertIn(fleet.MAC_BOX_WORDS.strip(), fleet.github_text({}, []))
+            self.assertIn("--disable-sandbox", fleet.MAC_BOX_WORDS)
+        with patch.object(fleet, "MAC_BOX", False):
+            self.assertEqual(fleet.github_text({}, []), "")
+
+    def test_no_box_off_a_mac_and_none_for_the_owner_chat_or_the_manager(self):
+        """Linux keeps its start, and a Mac boxes its task sessions only: the owner chat and the manager start as
+        before. Bug: the box in Helper.start, for every window."""
+        with patch.object(fleet, "MAC_BOX", False):
+            self.assertNotIn("sandbox-exec", self.start_task({"FLEET_EXAMPLE": "1"}))
+        with patch.object(fleet, "MAC_BOX", True):
+            helper = self.helper()
+            helper.start("owner-chat", "env FLEET_AGENT=agent claude", generation=GENERATION)
+            helper.start("manager", "env FLEET_AGENT=agent claude")
+        self.assertEqual([("sandbox-exec" in command) for _, command in self.starts[-2:]], [False, False])
+        self.assertEqual((self.checks, self.signed), ([], []))
+
+    def test_a_mac_whose_box_fails_its_self_test_starts_no_task(self):
+        """Fail closed: while the self-test fails, the start raises Refused with its cause and no window starts; the
+        event stays pending, and the hub hears the cause (report_start). Bug: a task session that starts unboxed."""
+        def failing():
+            raise fleet.Refused(f"there is no {fleet.SANDBOX_EXEC} on this Mac")
+        with patch.object(fleet, "MAC_BOX", True), patch.object(fleet, "mac_task_sandbox_check", failing):
+            with self.assertRaises(fleet.Refused) as refused:
+                self.start_task()
+        self.assertIn("task sandbox failed its self-test", str(refused.exception))
+        self.assertEqual(self.starts, [])
+
+    def test_every_shape_of_a_task_command_goes_into_the_box_or_none_starts(self):
+        """Each task command starts its program with env, after an env file or not (session_command, the closed and
+        the ACP starts, the screen runner): the box goes before env, and its mark after it. A command of another shape
+        is refused, so that a new start form cannot start a task session outside its box. Bug: a box that wraps only
+        the shape it knew."""
+        head = fleet.env_prefix("agent", "T-7", {"FLEET_SESSION_TOKEN": "x" * 24})
+        box = shlex.join([fleet.SANDBOX_EXEC, "-f", "/p/a.sb", "env", fleet.MAC_BOX_MARK,
+                          fleet.CLOSED_NO_UPDATES]) + " "
+        for command in ("env FLEET_TASK=T-7 claude --x", head + shlex.join(["env", "FLEET_TASK=T-7", "python3", "r.py"])):
+            boxed = fleet.mac_box_command(command, "/p/a.sb")
+            self.assertEqual(boxed.replace(box, "env "), command)
+            self.assertNotEqual(boxed, command)
+        for command in ("claude --x", "exec env claude", head + "claude --x", ". /f && env claude"):
+            with self.assertRaises(fleet.Refused):
+                fleet.mac_box_command(command, "/p/a.sb")

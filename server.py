@@ -50,6 +50,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 import lifecycle
@@ -297,20 +298,49 @@ def server_key(make=False):
     return key
 
 
+# The hub's address in server.json, as a join writes it: http or https, a host name or an address, a port, and at most
+# a plain path. No user part, query, fragment, space or control character.
+HUB_ADDRESS = re.compile(r"https?://([A-Za-z0-9][A-Za-z0-9.-]*|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?(/[A-Za-z0-9._~-]+)*/?")
+
+
+def hub_address(value):
+    """True when `value` is a hub's address of the form HUB_ADDRESS, with a port that a socket takes."""
+    if not isinstance(value, str) or not HUB_ADDRESS.fullmatch(value):
+        return False
+    try:
+        urllib.parse.urlsplit(value).port       # ValueError for a port over 65535
+    except ValueError:
+        return False
+    return True
+
+
 def load_conf():
+    """This server's settings (server.json), or None when it has none that the service can use: a name that is no
+    server's, or a `hub` that is no hub's address (hub_address). The service sends the server's key to that address
+    at each start (cmd_run), and with None it waits as a server that has not joined, sending nothing. A task session on
+    a Mac cannot write the file (fleet.MAC_NO_WRITE), so this check is for a file that something else broke."""
     try:
         with open(CONF_FILE, encoding="utf-8") as f:
             conf = json.load(f)
-        return conf if isinstance(conf, dict) and NAME.fullmatch(str(conf.get("name"))) else None
+        return conf if isinstance(conf, dict) and NAME.fullmatch(str(conf.get("name"))) and \
+            hub_address(conf.get("hub")) else None
     except (OSError, ValueError):
         return None
 
 
 def save_conf(conf):
+    """Writes server.json through a new file of a name of its own (mkstemp: O_EXCL, so no link that a task session on
+    a Mac left at a fixed name in ~/.fleet is followed), then moves it over the old one."""
     os.makedirs(FLEET, mode=0o700, exist_ok=True)
-    with open(CONF_FILE + ".new", "w", encoding="utf-8") as f:
-        json.dump(conf, f, indent=2)
-    os.replace(CONF_FILE + ".new", CONF_FILE)
+    fd, new = tempfile.mkstemp(prefix="server.json.", suffix=".new", dir=os.path.dirname(CONF_FILE))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(conf, f, indent=2)
+        os.replace(new, CONF_FILE)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.remove(new)
+        raise
 
 
 def own_kind():

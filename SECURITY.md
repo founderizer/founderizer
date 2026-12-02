@@ -315,6 +315,92 @@ not to the agent's screen, and its shared clipboard reaches the agent's Mac too 
 agent's session gets the owner's answer only after the sharing has stopped, which holds for an agent that reads its
 messages with `read_messages`.
 
+## A task session's box on a Mac
+
+On a Mac, every session of an agent runs as the agent's one desktop user. So each task session starts in a Seatbelt
+profile of its own (`/usr/bin/sandbox-exec`, architecture plan R21), and only after a self-test of the box on that
+Mac has passed. In the box, a task session cannot read, write, link, clone or move the owner's Founderizer folder,
+the fleet's keys (`~/.fleet/keys`, `age.key`, `bws-token`, `server.key`), the folders of the conversations,
+`~/Library/Keychains`, the cookies, Chrome, Safari, the records of the agent's other sessions, or the files of
+another window in `~/.fleet/sessions`. It cannot write, link or move these files and folders, which a program outside
+the box runs or reads later:
+
+- the LaunchAgents (`~/Library/LaunchAgents`) and the files of a login shell (`.zshrc`, `.zshenv`, `.zprofile`,
+  `.zlogin`, `.bashrc`, `.bash_profile`, `.profile`);
+- Claude Code's user settings (`~/.claude/settings.json`, and the one in `CLAUDE_CONFIG_DIR`) and its installed
+  versions (`~/.local/share/claude`, `~/.local/bin/claude`);
+- Codex's settings, hooks, instructions and the variables of its starts (`~/.codex/config.toml`,
+  `~/.codex/hooks.json`, `~/.codex/AGENTS.md`, `~/.codex/AGENTS.override.md` and `~/.codex/.env`, and the same in
+  `CODEX_HOME`) and its installed releases (`~/.local/bin/codex`, `~/.local/bin/codex-code-mode-host` and
+  `~/.codex/packages`, also in `CODEX_HOME`; a link is closed at its target too);
+- the programs that the fleet installs (`~/.fleet/runtimes`, `~/.fleet/programs`);
+- `~/.local/bin`, whole, and Homebrew's folders (`/opt/homebrew` and `/usr/local`): they come first on the helper's
+  `PATH`, and the helper runs `tmux` and `git`, and the renewal of a Claude sign-in runs `security`, by name, outside
+  every box. A session still runs the programs there, but installs none there (`brew install`, `uv tool install`,
+  `pipx install`);
+- the server service's settings (`~/.fleet/server.json`): at each start the service sends the server's key to the
+  `hub` address in that file, and it takes no address that is not a hub's (`server.py` `load_conf`). The service
+  writes the file through a new file with a name of its own, so a link that a session leaves in `~/.fleet` takes
+  nothing.
+
+It cannot reach or move the helper's tmux sockets either.
+
+Claude Code keeps its sign-in in the login Keychain. The helper reads it outside the box and gives the session its
+access token only, in the session's mode-600 env file, so no session in a box renews a sign-in or writes the Keychain.
+In the box, Claude Code's own reads of the Keychain fail at once and its turn goes on with that token (a kernel test
+runs the installed Claude Code in a box so). When the token lasts less than an hour more, or has run out, the helper
+renews it first, outside every box and with no person: Claude Code's own renewal, under Claude Code's own lock, in one
+print run whose model requests go to a stand-in of the helper on `127.0.0.1`, so no model runs. That run's own settings
+win over an `env` map that a session wrote into `~/.claude.json`: no such map sends the refresh token through a proxy of
+the session's, puts an API key in place of the sign-in, or puts a `PATH` of its own first (the run gets the helper's own
+`PATH`, on which Claude Code finds the `security` that reads and writes the sign-in). A renewed token is given when it
+lasts 5 more minutes. A renewal that fails stops the start with its reason, and the helper tries again later; a sign-in
+whose refresh token has ended needs a person. A session that runs longer than its token stops at its next call; the hub
+then starts a new attempt of its task, with no card for the owner, and that start renews the token.
+
+A primary task of a Codex agent whose start policy is `app-server` runs Codex's thread with no sandbox of its own in
+the box, because the box allows no second sandbox. Its box denies each write, hard link and new file on the whole
+disk, and then allows these places only: its task's folder, its outputs in the checkout (`outputs/<task>`), Codex's
+home (`~/.codex` and `CODEX_HOME`), the runner's record file (`~/.fleet/screen-<session>.jsonl`), `TMPDIR`, `/tmp`,
+`/private/var/folders`, `/dev`, and, as in every box, the paths of its own session id in Claude Code's `projects`
+(`~/.claude/projects/*/<session id>.jsonl` and `<session id>/`, also in `CLAUDE_CONFIG_DIR`) and a new folder there. In
+Codex's home it writes none of the files closed to every box above, none of the `skills`, `rules`, `prompts`,
+`plugins`, `agents`, `memories` and `automations` folders, which a later Codex session or the Codex app loads, and none
+of the `shell_snapshots` and `tmp` folders, which a running Codex session runs again (each of its commands first
+sources its shell snapshot, and the `tmp/arg0-macos` folder of its start comes first on their `PATH`). Every other file
+there stays writable: its sign-in, its logs, its databases and its new rollouts among them. A home in a temporary
+folder stays closed. So it cannot write `~/.claude.json`, `~/Documents`, the rest of the checkout, `~/.local/bin`,
+Homebrew's folders, `/Users/Shared`, `/Applications`, `/var/tmp` or a mounted volume. This is not the same as Codex's
+`workspace-write`, which the owner approved for it:
+
+- its commands reach the network, because Codex's own process and its commands share one box;
+- commands can start a program outside every box through launchd, Launch Services or Apple Events, and can write the
+  user's preferences. `workspace-write` refused these unless the requester said yes;
+- a write outside its places fails at once with `EPERM`, where `workspace-write` asked the requester;
+- it cannot write the rest of the checkout, which was `workspace-write`'s working folder, and it can write all of
+  `/private/var/folders` (not only `TMPDIR`), all of `/dev` and Codex's home but its closed files and folders;
+- Codex's own process has the same limits as its commands, so it installs no system skill and can sync no plugin
+  there, keeps a requester's "always allow" only for the thread, and runs its commands with no shell snapshot and no
+  folder of its own first on their `PATH`.
+
+A screen task keeps the open box.
+
+What the box does not stop: a session can still ask launchd, Launch Services or an app (by Apple Events) to start a
+program, and, in every box but the confined one, it can still change files that a program outside the box runs or reads
+later where no rule names them (the fleet checkout, `~/.claude.json`, a program in a folder of a `PATH` that is not the
+helper's, the runtimes' instruction files such as `~/.claude/CLAUDE.md`, and in Codex's home the skills, rules, prompts,
+plugins, agents, memories and automations, the shell snapshots of the agent's other Codex sessions, the owner chat's
+among them, and their `tmp` folder, the helper's other files in `~/.fleet`). Of those, the confined box can change only
+its outputs in the checkout; in Codex's home it can still change the files that it does not close, which a later Codex
+session reads (its sign-in, its logs and its databases among them). macOS shows a process of the same user the arguments
+and the environment of the agent's other processes, so a task session can read the variables of another window, its
+session credential and its tokens among them, and it can write into and read the terminals of the other windows
+(`/dev/ttys*`). The files that a runner removed when it started (its prompt, and an ACP runner's MCP file with its
+credentials and its system file) stay in `~/.fleet/sessions` until the sweep, a minute after the window has ended. The
+owner chat, the manager and the conversations do not run in a box. A box allows no second sandbox in it: on a Mac, a
+task's start text gives the options that turn off the sandboxes of SwiftPM, swiftc and xcodebuild, and the screen runner
+asks Codex for none.
+
 ## What an agent's read of a server shows, and what it does not
 
 The agent that holds a server at Fix through the door can read that server's files with `ops <server> look`: a bash

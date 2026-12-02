@@ -164,8 +164,8 @@ def scratch_home():
     removed at the module's end. That is HOME in the environment, for each `~` that the code under test and the
     programs it starts read, and the folders that fleet.py made from it at its import: the helper's own (fleet.HOME,
     fleet.SESSIONS, fleet.KEPT_RUNTIMES), the repositories (fleet.WORK) and the conversation folders (fleet.CHATS).
-    CLAUDE_CONFIG_DIR and CODEX_HOME, which win over HOME, are not set while it holds. A class that gives the helper a
-    folder of its own still does, inside this one. Returns the folder.
+    CLAUDE_CONFIG_DIR and CODEX_HOME, which win over HOME, are not set while it holds, and fleet.MAC_BOX is off. A class
+    that gives the helper a folder of its own still does, inside this one. Returns the folder.
 
     git keeps the name and the settings of the person who runs the test (GIT_CONFIG_GLOBAL), for the commits that
     tests make. fleet.CLAUDE_VERSIONS stays: the helper only reads it, and with an empty one a closed conversation
@@ -191,6 +191,9 @@ def scratch_home():
                        ("KEPT_RUNTIMES", os.path.join(home, "runtimes")),
                        ("WORK", os.path.join(folder, "fleet-work")), ("CHATS", os.path.join(folder, "fleet-chats"))):
         patchers.append(patch.object(fleet, name, path))
+    # A task start makes the same command on every system: no Mac task box (fleet.mac_task_box), which a test of that
+    # box sets itself. A module of the test server also runs on the Mac when the server has no room for it.
+    patchers.append(patch.object(fleet, "MAC_BOX", False))
     for patcher in patchers:
         patcher.start()
         unittest.addModuleCleanup(patcher.stop)

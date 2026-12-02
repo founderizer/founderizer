@@ -381,7 +381,14 @@ class Runner:
                 config["mcp_servers.fleet.bearer_token_env_var"] = "FLEET_SESSION_TOKEN"
             # A primary task's thread is a saved session of the primary Codex, which the primary usage reading counts
             # (usage.transcript_tokens). A screen thread stays ephemeral; its token notifications are its count.
-            params = {"cwd":fleet.KIT,"approvalPolicy":"on-request","sandbox":"workspace-write",
+            # In the box of a Mac task session (fleet.MAC_BOX_MARK), which allows no second sandbox in it, Codex's own
+            # would fail each command ("sandbox_apply: Operation not permitted"): the box is the thread's sandbox there,
+            # as for each terminal Codex session of the fleet (--sandbox danger-full-access). A primary task's box keeps
+            # the write limits of workspace-write (fleet.mac_task_sandbox_profile, confined); a write outside them
+            # fails in the box and asks nobody, where workspace-write asked the requester to escalate
+            boxed = os.environ.get("FLEET_MAC_BOX") == "1"
+            params = {"cwd":fleet.KIT,"approvalPolicy":"on-request",
+                      "sandbox":"danger-full-access" if boxed else "workspace-write",
                       "ephemeral":self.needs == "screen","developerInstructions":instruction,"config":config}
             if self.model:              # the task's own settings (screen or primary), set for the whole thread
                 params["model"] = self.model

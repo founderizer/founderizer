@@ -573,6 +573,22 @@ def web_hosts(value):
 #   account_refusals  the codes of its session records (threads.Translator) by which its provider refuses the
 #                     account that the machine is signed in with, while the machine's own reading says "signed in":
 #                     the hub holds the agent for a sign-in (hub.account_refused); () where none is known
+#   names_own_records its terminal session names its record files itself, with an id of its own and none that the
+#                     fleet gives (Codex's rollouts in CODEX_HOME/sessions): the box of a Mac task session lets such a
+#                     session make new files in that folder and open none that is there (fleet.mac_task_box). A task
+#                     in the app-server runner takes the fact of APP_SERVER_RUNTIME, whose program the runner runs
+#   keychain_sign_in  on a Mac, the item of the login Keychain where its program keeps its sign-in, which the box of a
+#                     Mac task session closes, as the program itself names it: {"service", "account": the account
+#                     when $USER is no plain name, "folder_env": the variable whose folder adds "-" and the first 8
+#                     hex of its SHA-256 to the service, "token" and "ends": the keys of the access token and of its
+#                     end (milliseconds) in the item's JSON, "refresh" and "refresh_ends": the same of the refresh
+#                     token, "env": the variable from which a session takes that token, "renew": the program's own
+#                     renewal, which runs outside every box: its "words" after the program, "base_env" the variable
+#                     of the address of its model requests, which then go to the helper's stand-in, "settings" the
+#                     option whose JSON env wins over the user's own files, "env" its other variables and "unset"
+#                     those that would take the place of the stored sign-in}. The helper reads it outside the box,
+#                     renews it there when it runs out within fleet.MAC_SIGNIN_LEFT, and gives the session the access
+#                     token alone (fleet.mac_sign_in). None where the program keeps its sign-in in a file
 #   cache_seconds     how long the provider keeps a session's prompt cache after its last model call, as far as
 #                     the fleet knows; a session told of a message later than that reads its whole context again at
 #                     the price of writing it (plan P9.10, session_reuse). A session's own records can say less (a
@@ -704,6 +720,8 @@ RUNTIMES = {
         # the task's own line for its plan (hub.plan_line): its update_plan; a closed session has none
         "plan_lines": {"open": " Keep the plan of a task of more than two steps with update_plan.", "closed": None},
         "account_refusals": (),
+        "names_own_records": True,      # its rollout, named with a thread id of its own
+        "keychain_sign_in": None,       # its sign-in is CODEX_HOME/auth.json (cli_auth_credentials_store "file")
         "acp_auth": None, "acp_quiet": None, "acp_models": None, "acp_allowance": None, "key_env": None,
         "own_env": None, "pinned": False, "continues": True, "acp_adapter": None,
     },
@@ -801,6 +819,30 @@ RUNTIMES = {
         # 403 "Your organization has disabled Claude subscription access for Claude Code", read in the transcripts of a
         # Claude Team seat on 23 November 2026 (its row's "error"; apiErrorCode oauth_not_allowed_for_organization)
         "account_refusals": ("oauth_org_not_allowed",),
+        "names_own_records": False,     # its transcript has the --session-id that the helper gives
+        # Claude Code 2.1.312 reads and renews its sign-in with /usr/bin/security (find-generic-password, and
+        # add-generic-password -U), and takes an access token from CLAUDE_CODE_OAUTH_TOKEN in place of it.
+        # Its renewal: before each model request it renews a token with 5 minutes or less left, and after a 401 it
+        # renews whatever is left ("force"), each under its own lock (.oauth_refresh.lock), which another writer's new
+        # token ends ("race resolved"); 2.1.301, 2.1.311 and 2.1.312 alike. A print run whose model requests go to
+        # the helper's stand-in, with no setting source, tool or record, makes one such request and no model call:
+        # measured on 1 December 2026 at 2.1.312 with a stand-in Keychain and token address, in 0.5 to 1.1 s, for a
+        # token with 30 minutes left (the 401) and one that had run out (before the request); a refresh token that the
+        # address refused left the item cleared, as Claude Code clears it at invalid_grant
+        "keychain_sign_in": {"service": "Claude Code-credentials", "account": "claude-code-user",
+                             "folder_env": "CLAUDE_CONFIG_DIR", "token": ("claudeAiOauth", "accessToken"),
+                             "ends": ("claudeAiOauth", "expiresAt"), "refresh": ("claudeAiOauth", "refreshToken"),
+                             "refresh_ends": ("claudeAiOauth", "refreshTokenExpiresAt"),
+                             "env": "CLAUDE_CODE_OAUTH_TOKEN",
+                             "renew": {"words": ("--setting-sources", "", "--tools", "", "--strict-mcp-config",
+                                                 "--no-session-persistence", "--max-turns", "1", "-p", "ok"),
+                                       "base_env": "ANTHROPIC_BASE_URL", "settings": "--settings",
+                                       "env": {"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+                                               "DISABLE_AUTOUPDATER": "1"},
+                                       "unset": ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
+                                                 "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", "ANTHROPIC_UNIX_SOCKET",
+                                                 "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
+                                                 "CLAUDE_CODE_USE_FOUNDRY")}},
         "acp_auth": None, "acp_quiet": None, "acp_models": None, "acp_allowance": None, "key_env": None,
         "own_env": None, "pinned": False, "continues": True, "acp_adapter": None,
     },
@@ -854,6 +896,7 @@ RUNTIMES = {
         "memory_off": {"env": {"GROK_MEMORY": "0"}},
         "plan_lines": None,     # no task list that a task session is told of
         "account_refusals": (),
+        "names_own_records": False, "keychain_sign_in": None,
         # It names "xai.api_key" in its initialize answer only while it has a key, and "cached_token" only while a
         # sign-in is stored.
         "acp_auth": {"plan": "cached_token", "key": "xai.api_key"},
@@ -915,6 +958,7 @@ RUNTIMES = {
         "memory_off": {"env": {}},      # the program has no memory of its own to switch off
         "plan_lines": None,     # no task list that a task session is told of
         "account_refusals": (),
+        "names_own_records": False, "keychain_sign_in": None,
         "acp_auth": None,               # its one method, opencode-login, does nothing: the key is in its configuration
         # The working folder's configuration and its .opencode folder, each AGENTS.md from the working folder to the
         # home folder, Claude Code's skills, its own update, and the address of its model catalog. ~/.agents/skills/
@@ -941,7 +985,8 @@ RUNTIME_FACTS = ("label", "maker", "driver", "acp_command", "can", "full_access"
                  "cache_seconds", "compact_tokens", "routine", "default_model", "task_denied", "task_allowed",
                  "conversation_denied", "manager_denied", "task_opening", "starts_idle", "token_weights", "memory_off",
                  "acp_auth", "acp_quiet", "acp_models", "acp_allowance", "key_env", "own_env", "pinned", "continues",
-                 "acp_adapter", "own_hosts", "tool_pictures", "plan_lines", "account_refusals")
+                 "acp_adapter", "own_hosts", "tool_pictures", "plan_lines", "account_refusals",
+                 "names_own_records", "keychain_sign_in")
 
 
 # The session reuse rule (AUTONOMY.md P9.10) and its setting (section 4), one object in team.json "settings":
