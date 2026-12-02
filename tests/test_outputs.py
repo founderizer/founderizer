@@ -1,16 +1,20 @@
-"""A task's output reaches the configuration ref through the hub (helper feature task_outputs, 25 October 2026): when
-an agent delivers, its helper sends the files of outputs/T-<id>/, and the hub commits only those, signed by the agent,
-before the task closes. A running task sends its folder the same way before it delivers (report_progress outputs,
-helper feature outputs_early, 25 November 2026), and its checkout keeps its newer work over each move. In-process hub,
-temporary Git repositories and a helper thread; no fleet or AI calls."""
+"""A task's output reaches the hub (helper feature task_outputs, 25 October 2026): when an agent delivers, its helper
+sends the files of outputs/T-<id>/, and the hub keeps only those before the task closes: since R15 in its own store
+(sealed blobs and task_output_files), never on the configuration ref, which every checkout holds whole. A running task
+sends its folder the same way before it delivers (report_progress outputs, helper feature outputs_early, 25 November
+2026). In-process hub, temporary Git repositories and a helper thread; no fleet or AI calls."""
+import argparse
 import base64
 import contextlib
 import hashlib
+import http.server
+import io
 import json
 import os
 import random
 import re
 import shutil
+import socket
 import struct
 import subprocess
 import tempfile
@@ -19,6 +23,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+import uuid
 import zlib
 from pathlib import Path
 from unittest.mock import patch
@@ -146,10 +151,95 @@ class HelperFiles(unittest.TestCase):
     def test_no_folder_sends_nothing(self):
         self.assertEqual(fleet.collect_outputs(str(self.kit), "T-7"), ([], []))
 
+    def test_the_helper_sends_each_files_bytes_and_then_their_list_and_base64_to_a_hub_of_before(self):
+        """R15: fleet.Helper.send_outputs sends each file's bytes to the hub's store (send_blob, in pieces) and then
+        the folder's list by SHA-256. To a hub of before R15, which has no such route (404, 405 or 501), it sends the
+        bytes in the list, in base64, as before; when the hub lost the bytes that it sent (409 `missing`, a restart),
+        it sends them again, once; a file that changed between its read and its send leaves the list, with why."""
+        write(self.kit, {"outputs/T-8/a.md": "one", "outputs/T-8/b.md": "bee"})
+        sha = {name: hashlib.sha256(data).hexdigest() for name, data in (("a.md", b"one"), ("b.md", b"bee"))}
+        stub = type("Stub", (), {"agent": "vps", "say": lambda self, text: None,
+                                 "send_blobs": fleet.Helper.send_blobs})()
+
+        def run(blob_answers, list_answers):
+            blobs, lists = [], []
+
+            def send_blob(agent, full, digest, size, timeout=120):
+                with open(full, "rb") as f:
+                    self.assertEqual(hashlib.sha256(f.read()).hexdigest(), digest)
+                blobs.append(os.path.basename(full))
+                return blob_answers(os.path.basename(full))
+
+            def http(method, path, body, timeout=0):
+                lists.append(body)
+                return list_answers(len(lists))
+            with patch.object(fleet, "KIT", str(self.kit)), patch.object(fleet, "send_blob", send_blob), \
+                    patch.object(fleet, "http", http):
+                fleet.Helper.send_outputs(stub, {"task": "T-8", "outputs": "token"})
+            return blobs, lists
+        taken = lambda n: (200, {"taken": True})
+        blobs, lists = run(lambda name: (200, {}), taken)
+        self.assertEqual((blobs, len(lists)), (["a.md", "b.md"], 1))
+        self.assertEqual(lists[0]["files"], [{"path": "outputs/T-8/a.md", "sha256": sha["a.md"]},
+                                             {"path": "outputs/T-8/b.md", "sha256": sha["b.md"]}])
+        self.assertEqual((lists[0]["folder"], lists[0]["skipped"], "left" in lists[0]), (True, [], False))
+        blobs, lists = run(lambda name: (501, {"error": "Unsupported method ('PUT')"}), taken)
+        self.assertEqual(blobs, ["a.md"])                   # the first answer tells a hub of before
+        self.assertEqual([(f["path"], base64.b64decode(f["data"])) for f in lists[0]["files"]],
+                         [("outputs/T-8/a.md", b"one"), ("outputs/T-8/b.md", b"bee")])
+        blobs, lists = run(lambda name: (200, {}),
+                           lambda n: (409, {"missing": sha["a.md"]}) if n == 1 else (200, {"taken": True}))
+        self.assertEqual((blobs, len(lists)), (["a.md", "b.md", "a.md", "b.md"], 2))
+        blobs, lists = run(lambda name: (400, {"error": "another file"}) if name == "b.md" else (200, {}), taken)
+        self.assertEqual(lists[0]["files"], [{"path": "outputs/T-8/a.md", "sha256": sha["a.md"]}])
+        self.assertEqual(lists[0]["skipped"], [{"path": "outputs/T-8/b.md", "why": "it changed while it was sent"}])
+
+    def test_a_hub_of_before_r15_that_ends_the_connection_on_its_501_gets_the_files_in_the_list(self):
+        """A hub of before R15 has no PUT: it answers 501 and ends the connection with the body unread, so the
+        helper's first file of some MiB meets a reset and no answer (the R15 second reader's L3). The bug: the helper
+        refused the whole send, and never sent the files to an old hub. It asks once with no body, which such a hub
+        answers 501 whole, and then sends the bytes in the list; a hub of R15 takes the file at its second send."""
+        big = 8 * 1024 * 1024           # more than the sockets hold: the reset comes while the body is sent
+        write(self.kit, {"outputs/T-8/a-big.bin": random.Random(4).randbytes(big), "outputs/T-8/b.md": "one"})
+        seen = []
+
+        class OldHub(http.server.BaseHTTPRequestHandler):
+            def do_PUT(self):           # http.server's own answer to a method that a handler has not
+                seen.append(int(self.headers.get("Content-Length") or 0))
+                if seen[-1]:            # its body unread: the close resets the connection before the answer
+                    self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                    self.close_connection = True
+                    return
+                self.send_error(501, f"Unsupported method ({self.command!r})")
+
+            def log_message(self, *args):
+                pass
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), OldHub)
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        stub = type("Stub", (), {"agent": "vps"})()
+        with patch.object(fleet, "HUB", f"http://127.0.0.1:{server.server_port}"), \
+                patch.object(fleet, "load_agent_key", lambda agent: None):
+            files, skipped = fleet.Helper.send_blobs(stub, *fleet.collect_outputs(str(self.kit), "T-8", blobs=True))
+        self.assertEqual((files, skipped, seen), (None, [], [big, 0]))     # the question with no body, after the reset
+        # a hub of R15 whose connection broke once: the question gets 200, and the file goes again
+        answers = iter([(None, {"error": "Connection reset by peer"}), (200, {}), (200, {}), (200, {})])
+        calls = []
+
+        def send_blob(agent, full, sha, size, timeout=120):
+            calls.append((full and os.path.basename(full), sha, size))
+            return next(answers)
+        with patch.object(fleet, "send_blob", send_blob):
+            files, skipped = fleet.Helper.send_blobs(stub, *fleet.collect_outputs(str(self.kit), "T-8", blobs=True))
+        self.assertEqual([f["path"] for f in files], ["outputs/T-8/a-big.bin", "outputs/T-8/b.md"])
+        self.assertEqual([c[0] for c in calls], ["a-big.bin", None, "a-big.bin", "b.md"])
+        self.assertEqual(calls[1][1:], (fleet.EMPTY_SHA, 0))
+
 
 class Checkout(unittest.TestCase):
-    """lifecycle.follow_config_ref and a Fleet update (Lifecycle.apply) once the hub took in a task's files: the copies
-    with the same bytes give way, and the agent's newer work stays as it is over the move."""
+    """lifecycle.follow_config_ref and a Fleet update (Lifecycle.apply), with a running task's files in the agent's
+    checkout."""
 
     def setUp(self):
         self.root = Path(tempfile.mkdtemp(prefix="fleet-outputs-checkout-"))
@@ -181,133 +271,22 @@ class Checkout(unittest.TestCase):
         lc.report = lambda **_: True                    # the machine's report is not what this checks
         return lc.apply(desired), lc.state, lc.detail
 
-    def test_an_untracked_copy_with_the_same_bytes_gives_way_and_other_work_stays(self):
+    def test_a_move_and_a_fleet_update_leave_the_agents_outputs_as_they_are(self):
+        """Since R15 no move of a checkout brings a task's file (the hub keeps them), and the agent's files of a
+        running task stay as they are over the move of a task's start (follow_config_ref) and over a Fleet update,
+        with nothing set aside in the git folder. The bugs: a move that stops at them ("the checkout has its own
+        changes"), or that writes over them or removes them."""
         write(self.kit, {"outputs/T-3/report.md": "# Report\n", "outputs/T-4/draft.md": "mine"})
-        self.hub_commits({"outputs/T-3/report.md": "# Report\n"})
-        self.assertIsNone(lifecycle.follow_config_ref(str(self.kit)))
-        self.assertEqual(git("rev-parse", "HEAD", cwd=self.kit),
-                         git("rev-parse", hub.CONFIG_BRANCH, cwd=self.root / "origin.git"))
-        self.assertEqual((self.kit / "outputs/T-3/report.md").read_text(), "# Report\n")
-        self.assertEqual(git("status", "--porcelain", cwd=self.kit), "?? outputs/T-4/")
-
-    def test_a_file_with_other_bytes_is_newer_work_that_stays_over_the_move(self):
-        """The agent writes on after a send of its folder (report_progress outputs): the move that brings the send
-        neither stops at the newer file, as it did, nor writes the sent bytes over it."""
-        write(self.kit, {"outputs/T-3/report.md": "my own"})
-        head = self.hub_commits({"outputs/T-3/report.md": "# Report\n"})
-        self.assertIsNone(lifecycle.follow_config_ref(str(self.kit)))
-        self.assertEqual(git("rev-parse", "HEAD", cwd=self.kit), head)
-        self.assertEqual((self.kit / "outputs/T-3/report.md").read_text(), "my own")
-        self.assertFalse(os.path.exists(self.kit / ".git" / lifecycle.OUTPUTS_ASIDE))
-
-    def test_the_next_fleet_update_after_a_delivery_takes_the_files_back_tracked(self):
-        """26 October 2026, release 2026.11.53: the update merged over the untracked copy of a file that its helper
-        had sent, and refused (machine_failed) until the copy was removed by hand."""
-        write(self.kit, {"outputs/T-1/route-check.md": "# Route\n", "outputs/T-2/draft.md": "mine"})
-        self.hub_commits({"outputs/T-1/route-check.md": "# Route\n"})
-        # an update of data: code comes only with a signed release (lifecycle.may_take, test_signed_code)
-        update = self.hub_commits({"knowledge/services.md": "# Services\n"})
-        self.assertEqual(self.update(update), (True, "updating", "Updating Fleet while idle."))
-        self.assertEqual(git("rev-parse", "HEAD", cwd=self.kit), update)
-        self.assertEqual((self.kit / "outputs/T-1/route-check.md").read_text(), "# Route\n")
-        self.assertEqual(git("status", "--porcelain", cwd=self.kit), "?? outputs/T-2/")
-
-    def test_a_fleet_update_keeps_a_tasks_newer_file_and_moves(self):
-        """Before, an update over a file with other bytes failed (machine_failed) until the file changed: with a send
-        before delivery, that is every update while a task writes on after its send."""
-        write(self.kit, {"outputs/T-1/route-check.md": "my own"})
-        self.hub_commits({"outputs/T-1/route-check.md": "# Route\n"})
-        update = self.hub_commits({"knowledge/services.md": "# Services\n"})
-        self.assertEqual(self.update(update), (True, "updating", "Updating Fleet while idle."))
-        self.assertEqual(git("rev-parse", "HEAD", cwd=self.kit), update)
-        self.assertEqual((self.kit / "outputs/T-1/route-check.md").read_text(), "my own")
-
-    def test_a_sent_folder_that_the_agent_changes_never_stops_the_moves(self):
-        """Each send of a running task's folder comes back to its checkout tracked, and the agent changes and removes
-        its files after a send. The checkout moves on each time (before, a changed tracked file stopped every later
-        move: "the checkout has its own changes"), keeps the agent's newer bytes and its removals (also of a file that
-        the move changes and does not remove), and is clean again once the last send holds what the folder holds."""
-        out = "outputs/T-5/"
-        write(self.kit, {out + "a.md": "one", out + "b.md": "bee", out + "d.md": "dee"})
-        self.hub_commits({out + "a.md": "one", out + "b.md": "bee", out + "d.md": "dee"})     # the first send
-        self.assertIsNone(lifecycle.follow_config_ref(str(self.kit)))
-        self.assertEqual(git("status", "--porcelain", cwd=self.kit), "")
-        write(self.kit, {out + "a.md": "two", out + "b.md": "bee two"})
-        (self.kit / out / "d.md").unlink()
-        self.hub_commits({out + "a.md": "two", out + "b.md": "bee two", out + "d.md": None})   # the second send
-        write(self.kit, {out + "a.md": "three", out + "c.md": "sea"})            # the agent writes on after it
-        (self.kit / out / "b.md").unlink()
         head = self.hub_commits({"knowledge/services.md": "# Services\n"})     # data: code needs a signed release
         self.assertIsNone(lifecycle.follow_config_ref(str(self.kit)))
         self.assertEqual(git("rev-parse", "HEAD", cwd=self.kit), head)
-        self.assertEqual((self.kit / "knowledge/services.md").read_text(), "# Services\n")
-        self.assertEqual((self.kit / out / "a.md").read_text(), "three")
-        self.assertFalse((self.kit / out / "b.md").exists())
-        self.assertFalse((self.kit / out / "d.md").exists())
-        self.assertEqual(git("status", "--porcelain", cwd=self.kit),               # git() strips the first space
-                         f"M {out}a.md\n D {out}b.md\n?? {out}c.md")
-        self.hub_commits({out + "a.md": "three", out + "b.md": None, out + "c.md": "sea"})    # the delivery
-        self.assertIsNone(lifecycle.follow_config_ref(str(self.kit)))
-        self.assertEqual(git("status", "--porcelain", cwd=self.kit), "")
-        self.assertFalse(os.path.exists(self.kit / ".git" / lifecycle.OUTPUTS_ASIDE))
-
-    def test_a_move_that_fails_gives_the_agent_its_files_back(self):
-        """A file with the bytes that the move brings leaves its place for the merge too: when the merge then fails
-        (here an untracked file outside outputs/ that the move would write over), the agent still finds it, and its
-        next send does not take it off the ref."""
-        out = "outputs/T-7/"
-        write(self.kit, {out + "a.md": "sent", "knowledge/notes.md": "mine"})
-        self.hub_commits({out + "a.md": "sent", "knowledge/notes.md": "the hub's"})
-        self.assertIn("git merge failed", lifecycle.follow_config_ref(str(self.kit)))
-        self.assertEqual((self.kit / out / "a.md").read_text(), "sent")
-        self.assertFalse(os.path.exists(self.kit / ".git" / lifecycle.OUTPUTS_ASIDE))
-
-    def test_what_a_stop_left_aside_goes_back_only_where_git_left_the_file(self):
-        """A stop of the helper between give_way_to and put_back left the agent's newer file only in the git folder:
-        the next move puts it back, but not over a file that the agent wrote again since, and that copy is kept."""
-        out = "outputs/T-6/"
-        write(self.kit, {out + "a.md": "sent", out + "b.md": "sent"})
-        self.hub_commits({out + "a.md": "sent", out + "b.md": "sent"})
-        self.assertIsNone(lifecycle.follow_config_ref(str(self.kit)))
-        aside = self.kit / ".git" / lifecycle.OUTPUTS_ASIDE / "kept"
-        write(aside, {out + "a.md": "newer", out + "b.md": "newer"})
-        write(self.kit, {out + "b.md": "written again"})
-        self.hub_commits({"knowledge/services.md": "# Services\n"})
-        self.assertIsNone(lifecycle.follow_config_ref(str(self.kit)))
-        self.assertEqual((self.kit / out / "a.md").read_text(), "newer")
-        self.assertEqual((self.kit / out / "b.md").read_text(), "written again")
-        left = self.kit / ".git" / lifecycle.OUTPUTS_LEFT / out
-        self.assertEqual((left / "b.md.1").read_text(), "newer")
-        self.assertFalse(os.path.exists(self.kit / ".git" / lifecycle.OUTPUTS_ASIDE))
-        write(aside, {out + "b.md": "newest"})                  # a second stop, and the agent writes again
-        write(self.kit, {out + "b.md": "written a third time"})
-        lifecycle.put_back_now(str(self.kit))                   # the helper's start, or its next send
-        self.assertEqual((left / "b.md.1").read_text(), "newer")
-        self.assertEqual((left / "b.md.2").read_text(), "newest")
-        self.assertEqual(lifecycle.left_copies(str(self.kit), "T-6"),
-                         [f".git/{lifecycle.OUTPUTS_LEFT}/{out}b.md.1", f".git/{lifecycle.OUTPUTS_LEFT}/{out}b.md.2"])
-
-    def test_the_helpers_send_puts_back_what_a_stop_left_and_names_the_left_copies(self):
-        """A stop of the helper in the middle of a move left the agent's newer file in the git folder: its next send
-        of the folder takes it from its place, not the old bytes, and names the copies that a move could not put
-        back."""
-        out = "outputs/T-8/"
-        write(self.kit, {out + "a.md": "sent"})
-        self.hub_commits({out + "a.md": "sent"})
-        self.assertIsNone(lifecycle.follow_config_ref(str(self.kit)))
-        write(self.kit / ".git" / lifecycle.OUTPUTS_ASIDE / "kept", {out + "a.md": "newer"})
-        write(self.kit / ".git" / lifecycle.OUTPUTS_LEFT, {out + "b.md.1": "older"})
-        sent = []
-
-        def http(method, path, body, timeout=0):
-            sent.append(body)
-            return 200, {"taken": True}
-        helper = type("Stub", (), {"agent": "vps", "say": lambda self, text: None})()
-        with patch.object(fleet, "KIT", str(self.kit)), patch.object(fleet, "http", http):
-            fleet.Helper.send_outputs(helper, {"task": "T-8", "outputs": "token"})
-        self.assertEqual([(f["path"], base64.b64decode(f["data"])) for f in sent[0]["files"]],
-                         [(out + "a.md", b"newer")])
-        self.assertEqual((sent[0]["folder"], sent[0]["left"]), (True, [f".git/{lifecycle.OUTPUTS_LEFT}/{out}b.md.1"]))
+        update = self.hub_commits({"knowledge/notes.md": "# Notes\n"})
+        self.assertEqual(self.update(update), (True, "updating", "Updating Fleet while idle."))
+        self.assertEqual(git("rev-parse", "HEAD", cwd=self.kit), update)
+        self.assertEqual(((self.kit / "outputs/T-3/report.md").read_text(), (self.kit / "outputs/T-4/draft.md")
+                          .read_text()), ("# Report\n", "mine"))
+        self.assertEqual(git("status", "--porcelain", cwd=self.kit), "?? outputs/")
+        self.assertFalse(os.path.exists(self.kit / ".git" / "fleet-outputs-aside"))
 
 
 class Outputs(OwnerAPI):
@@ -372,40 +351,98 @@ class Outputs(OwnerAPI):
     def origin(self, *args):
         return git(*args, cwd=self.root / "origin.git")
 
+    def head(self):
+        """The configuration ref's commit, which no task's files move since R15."""
+        return self.origin("rev-parse", hub.CONFIG_BRANCH)
+
+    def stored(self, task=None):
+        """{path: bytes} of the task's folder in the hub's store (task_output_files and its blobs)."""
+        return {path: hub.blob_bytes(sha) for path, (sha, _) in hub.outputs_rows(task or self.task).items()}
+
+    def kept(self, files):
+        """The id that a sentence names for the folder that holds `files` ({path: text or bytes}): outputs_digest's."""
+        return hub.outputs_digest({path: data if isinstance(data, bytes) else data.encode()
+                                   for path, data in files.items()})[:12]
+
+    def logged(self):
+        """The log's line of the hub's last keep of a folder of vps (commit_outputs)."""
+        return hub.q1("SELECT what FROM log WHERE agent='vps' AND what LIKE '% of its output kept by the hub%' "
+                      "ORDER BY id DESC LIMIT 1")["what"]
+
 
 class Delivery(Outputs):
-    """deliver_result asks the session's helper for the files, and the hub commits them before the task closes."""
+    """deliver_result asks the session's helper for the files, and the hub keeps them before the task closes."""
 
-    def test_the_files_are_committed_by_the_agent_before_the_task_closes(self):
-        """Also a file that .gitignore names (run.log): before, git refused it, and the whole delivery with it."""
-        write(self.checkout, {f"outputs/{self.ref}/report.md": "# Report\n", f"outputs/{self.ref}/run.log": "ok\n",
-                              f"outputs/{self.ref}/computer-use/capture-1.png": b"x", "RULES.md": "changed"})
+    def test_the_files_are_kept_by_the_hub_before_the_task_closes_and_the_ref_stays(self):
+        """R15: the hub keeps them in its store, and the configuration ref, which every checkout holds, gains none.
+        Also a file that .gitignore names (run.log): before, git refused it, and the whole delivery with it."""
+        out = f"outputs/{self.ref}/"
+        write(self.checkout, {out + "report.md": "# Report\n", out + "run.log": "ok\n",
+                              out + "computer-use/capture-1.png": b"x", "RULES.md": "changed"})
+        before = self.head()
         self.helper()
         text, error = self.deliver()
         self.assertFalse(error, text)
-        commit = self.origin("rev-parse", hub.CONFIG_BRANCH)
-        files = f"outputs/{self.ref}/report.md, outputs/{self.ref}/run.log"
-        self.assertEqual(text, f"Delivered. {self.ref} is completed. Its files are on the configuration ref as "
-                               f"{commit[:12]}: {files}. You are done with it: stop now and end your turn; your session closes when it ends.")
-        self.assertEqual(self.origin("ls-tree", "-r", "--name-only", hub.CONFIG_BRANCH).split(),
-                         [".gitignore", "RULES.md", "hub.py", f"outputs/{self.ref}/report.md",
-                          f"outputs/{self.ref}/run.log", "team.json"])
-        self.assertEqual(self.origin("show", f"{hub.CONFIG_BRANCH}:outputs/{self.ref}/report.md"), "# Report")
-        self.assertEqual(self.origin("log", "-1", "--format=%an", hub.CONFIG_BRANCH), "Fleet agent vps")
-        self.assertEqual(git("rev-parse", "HEAD", cwd=self.kit), commit)        # the hub checkout took it in
+        kept = self.kept({out + "report.md": "# Report\n", out + "run.log": "ok\n"})
+        files = f"{out}report.md, {out}run.log"
+        self.assertEqual(text, f"Delivered. {self.ref} is completed. Its files are on the hub as {kept}: {files}. "
+                               f"You are done with it: stop now and end your turn; your session closes when it ends.")
+        self.assertEqual(self.stored(), {out + "report.md": b"# Report\n", out + "run.log": b"ok\n"})
+        self.assertEqual((self.head(), git("rev-parse", "HEAD", cwd=self.kit)), (before, before))
+        self.assertEqual(self.logged(), f"delivered {self.ref}: 2 files of its output kept by the hub")
         said = hub.q1("SELECT text FROM events WHERE agent='manager' AND kind='say' ORDER BY id DESC LIMIT 1")["text"]
-        self.assertIn(f"Output: outputs/{self.ref}/report.md. Its files are on the configuration ref as "
-                      f"{commit[:12]}: {files}. Checked: Read it back.", said)
+        self.assertIn(f"Output: {out}report.md. Its files are on the hub as {kept}: {files}. Checked: Read it back.",
+                      said)
         self.assertEqual(hub.q1("SELECT state FROM tasks WHERE id=?", (self.task,))["state"], "completed")
         self.assertEqual(self.answers, [(200, {"taken": True})])
 
-    def test_a_delivery_with_no_files_reads_as_before_and_commits_nothing(self):
-        before = self.origin("rev-parse", hub.CONFIG_BRANCH)
+    def test_a_helper_of_r15_sends_each_files_bytes_first_and_then_their_list(self):
+        """R15, the whole way: the agent's helper (fleet.Helper.send_outputs) sends each file's bytes in pieces to
+        PUT /helper/blobs/vps/<sha256>, then the list by SHA-256, and the delivery keeps them. A list that names bytes
+        that this helper never sent (another agent's file, an owner's knowledge file whose SHA-256 it learned) gets
+        409 with `missing` and keeps nothing: a SHA-256 is no proof that the agent holds the file."""
+        out = f"outputs/{self.ref}/"
+        picture = b"\x89PNG\r\n\x1a\n" + random.Random(3).randbytes(3 * 1024 * 1024)      # more than one piece
+        write(self.checkout, {out + "report.md": "# Report\n", out + "shot.png": picture})
+        self.server.machines = True             # a request with no X-Test-Source comes from its agent's machine
+        stub = type("Stub", (), {"agent": "vps", "say": lambda self, text: None,
+                                 "send_blobs": fleet.Helper.send_blobs})()
+        for patcher in (patch.object(fleet, "KIT", str(self.checkout)), patch.object(fleet, "HUB", self.base),
+                        patch.object(fleet, "AGENT", "vps")):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+        def run():
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                row = hub.q1("SELECT extra FROM events WHERE agent='vps' AND kind='outputs' ORDER BY id DESC LIMIT 1")
+                if row:
+                    return fleet.Helper.send_outputs(stub, json.loads(row["extra"]))
+                time.sleep(0.05)
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        text, error = self.deliver()
+        thread.join(15)
+        self.assertFalse(error, text)
+        self.assertEqual(self.stored(), {out + "report.md": b"# Report\n", out + "shot.png": picture})
+        self.assertIn(f"Its files are on the hub as {self.kept(self.stored())}: {out}report.md, {out}shot.png.", text)
+        other = hub.blob_put(b"another agent's file")
+        token = "t" * 22
+        hub.OUTPUTS[token] = {"agent": "vps", "task": self.task, "answer": None, "gave_up": False, "late": False}
+        self.addCleanup(hub.OUTPUTS.pop, token, None)
+        code, data = self.request("/helper/outputs/vps", {"outputs": token, "task": self.ref,
+                                                          "files": [{"path": out + "x.md", "sha256": other}]},
+                                  source=VPS)
+        self.assertEqual((code, data.get("missing")), (409, other))
+        self.assertIsNone(hub.OUTPUTS[token]["answer"])
+
+    def test_a_delivery_with_no_files_reads_as_before_and_keeps_nothing(self):
+        before = self.head()
         self.helper()
         text, error = self.deliver()
         self.assertFalse(error, text)
         self.assertEqual(text, f"Delivered. {self.ref} is completed. You are done with it: stop now and end your turn; your session closes when it ends.")
-        self.assertEqual(self.origin("rev-parse", hub.CONFIG_BRANCH), before)
+        self.assertEqual((self.head(), self.stored()), (before, {}))
 
     def test_an_older_helper_is_not_asked_and_the_result_reads_as_before(self):
         self.features(["mcp_program"])
@@ -414,25 +451,25 @@ class Delivery(Outputs):
         self.assertEqual(text, f"Delivered. {self.ref} is completed. You are done with it: stop now and end your turn; your session closes when it ends.")
         self.assertIsNone(hub.q1("SELECT id FROM events WHERE kind='outputs'"))
 
-    def test_files_that_come_after_the_wait_are_committed_for_the_delivered_task(self):
+    def test_files_that_come_after_the_wait_are_kept_for_the_delivered_task(self):
         """Plan C7: no clock refuses them. The result says that they are on their way, and when they come the hub
-        commits them for the delivered task and names the commit to its requester, once."""
+        keeps them for the delivered task and names them to its requester, once."""
         write(self.checkout, {f"outputs/{self.ref}/report.md": "x"})
-        before = self.origin("rev-parse", hub.CONFIG_BRANCH)
+        before = self.head()
         with patch.object(hub, "OUTPUTS_WAIT", 0.5):
             text, error = self.deliver()
         self.assertFalse(error, text)
-        self.assertIn("Its files are on their way from vps's helper: the hub commits them when they come", text)
+        self.assertIn("Its files are on their way from vps's helper: the hub keeps them when they come", text)
         self.assertEqual(hub.q1("SELECT state FROM tasks WHERE id=?", (self.task,))["state"], "completed")
         token = json.loads(hub.q1("SELECT extra FROM events WHERE kind='outputs'")["extra"])["outputs"]
         self.assertTrue(hub.outputs_waiting(token, "vps"))          # the helper is still handed the request
         files, _ = fleet.collect_outputs(str(self.checkout), self.ref)
         answer = {"outputs": token, "task": self.ref, "files": files}
         self.assertEqual(self.request("/helper/outputs/vps", answer, source=VPS), (200, {"taken": True}))
-        commit = self.origin("rev-parse", hub.CONFIG_BRANCH)
-        self.assertNotEqual(commit, before)
+        self.assertEqual((self.head(), self.stored()), (before, {f"outputs/{self.ref}/report.md": b"x"}))
         said = hub.q1("SELECT text FROM events WHERE agent='manager' AND kind='say' ORDER BY id DESC LIMIT 1")["text"]
-        self.assertIn(f"came after its delivery. Its files are on the configuration ref as {commit[:12]}", said)
+        self.assertIn(f"came after its delivery. Its files are on the hub as "
+                      f"{self.kept({f'outputs/{self.ref}/report.md': 'x'})}", said)
         self.assertEqual(self.request("/helper/outputs/vps", answer, source=VPS), (200, {"taken": False}))
         self.assertFalse(hub.outputs_waiting(token, "vps"))
 
@@ -441,7 +478,9 @@ class Delivery(Outputs):
         file when UPLOAD_MOST of them still come, and the helper read that 503 as a refusal: it said so, acknowledged
         the event, and no poll sent the files again, while the hub had told the delivering agent that they were on
         their way. Now a 5xx leaves the event pending (Helper.handle raises, and its poll keeps the event), and the
-        next poll, once a place is free, sends the files: they land on the configuration ref for the delivered task."""
+        next poll, once a place is free, sends the files: the hub keeps them for the delivered task. R15: the bytes
+        go first (PUT /helper/blobs), and here the list (POST /helper/outputs) finds each place taken; the hub keeps the
+        files in its store, and the configuration ref does not move."""
         self.server.shutdown()          # the hub's own server, with its places of the uploads
         self.server.server_close()
         self.thread.join()
@@ -450,8 +489,9 @@ class Delivery(Outputs):
         self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         self.thread.start()
         self.base = "http://127.0.0.1:" + str(self.server.server_port)
+        self.server.machines = True             # a request with no X-Test-Source comes from its agent's machine
         write(self.checkout, {f"outputs/{self.ref}/report.md": "# Report\n"})
-        before = self.origin("rev-parse", hub.CONFIG_BRANCH)
+        before = self.head()
         with patch.object(hub, "OUTPUTS_WAIT", 0.5):
             text, error = self.deliver()
         self.assertFalse(error, text)
@@ -460,31 +500,36 @@ class Delivery(Outputs):
         event = dict(row, extra=json.loads(row["extra"]))
         said = []
         helper = type("Stub", (), {"agent": "vps", "say": lambda self, line: said.append(line),
-                                   "send_outputs": fleet.Helper.send_outputs})()
+                                   "send_outputs": fleet.Helper.send_outputs,
+                                   "send_blobs": fleet.Helper.send_blobs})()
+
+        places, full = self.server.upload_slots, [True]
 
         def http(method, path, body=None, timeout=0):
-            return self.request(path, body, source=VPS)
+            if not (full[0] and path.startswith("/helper/outputs/")):
+                return self.request(path, body, source=VPS)
+            for _ in range(self.server.upload_limit):
+                places.acquire()        # each place of the uploads is taken when the list comes
+            try:
+                return self.request(path, body, source=VPS)
+            finally:
+                for _ in range(self.server.upload_limit):
+                    places.release()
 
         def acked():
             return hub.q1("SELECT helper_ack FROM events WHERE id=?", (event["id"],))["helper_ack"] is not None
 
-        places = self.server.upload_slots
-        for _ in range(self.server.upload_limit):
-            places.acquire()            # each place of the uploads is taken
-        with patch.object(fleet, "KIT", str(self.checkout)), patch.object(fleet, "http", http):
-            try:
-                with self.assertRaises(fleet.Refused):
-                    fleet.Helper.handle(helper, event)
-            finally:
-                for _ in range(self.server.upload_limit):
-                    places.release()
+        with patch.object(fleet, "KIT", str(self.checkout)), patch.object(fleet, "http", http), \
+                patch.object(fleet, "HUB", self.base), patch.object(fleet, "AGENT", "vps"):
+            with self.assertRaises(fleet.Refused):
+                fleet.Helper.handle(helper, event)
+            full[0] = False
             self.assertFalse(acked(), said)
-            self.assertEqual(self.origin("rev-parse", hub.CONFIG_BRANCH), before)
+            self.assertEqual(self.stored(), {})
             fleet.Helper.handle(helper, event)          # the next poll
         self.assertTrue(acked())
         self.assertEqual(said, [f"{self.ref}: sent 1 output file(s)"])
-        self.assertNotEqual(self.origin("rev-parse", hub.CONFIG_BRANCH), before)
-        self.assertEqual(self.origin("show", f"{hub.CONFIG_BRANCH}:outputs/{self.ref}/report.md"), "# Report")
+        self.assertEqual((self.head(), self.stored()), (before, {f"outputs/{self.ref}/report.md": b"# Report\n"}))
 
     def test_a_send_while_the_first_one_is_checked_keeps_no_body_and_takes_its_answer(self):
         """A helper sends the files again after its own 120 s while the first send is still checked, and again: each
@@ -497,20 +542,18 @@ class Delivery(Outputs):
             self.assertFalse(self.deliver()[1])
         token = json.loads(hub.q1("SELECT extra FROM events WHERE kind='outputs'")["extra"])["outputs"]
         files, _ = fleet.collect_outputs(str(self.checkout), self.ref)
-        answer, real, checks = {"outputs": token, "task": self.ref, "files": files}, hub.searched_ahead, []
+        answer, real, checks = {"outputs": token, "task": self.ref, "files": files}, hub.LoginSearch.file, []
 
         def sends(fail):
             started, release, answers = threading.Event(), threading.Event(), []
 
-            @contextlib.contextmanager
-            def slow(texts):                    # the first send's search for logins takes long
-                checks.append(len(texts))
+            def slow(search, name, pieces, facts):      # the first send's search for logins takes long
+                checks.append(name)
                 started.set()
                 self.assertTrue(release.wait(60))
                 if fail:
                     raise MemoryError("no room")
-                with real(texts):
-                    yield
+                return real(search, name, pieces, facts)
 
             def send():
                 try:
@@ -518,7 +561,7 @@ class Delivery(Outputs):
                 except OSError:                 # no answer: its helper keeps the event, and sends again
                     answers.append("no answer")
 
-            with patch.object(hub, "searched_ahead", slow), patch.object(hub.diagnostics, "record"):
+            with patch.object(hub.LoginSearch, "file", slow), patch.object(hub.diagnostics, "record"):
                 first = threading.Thread(target=send)
                 first.start()
                 self.assertTrue(started.wait(60))
@@ -536,50 +579,48 @@ class Delivery(Outputs):
 
         self.assertEqual(sends(fail=True), [(500, {"error": "hub error"}), "no answer"])
         self.assertEqual(sends(fail=False), [(200, {"taken": True})] * 2)
-        self.assertEqual(checks, [1, 1])        # only the first send of each read its files
+        self.assertEqual(checks, [0, 0])        # only the first send of each read its one file
 
-    def test_a_fault_of_git_keeps_the_delivery_open_once_and_the_next_one_lands_the_files(self):
-        """A short fault of git (KitFault) does not close a delivery without its files: deliver_result tells the agent
-        to call it again, and the next call lands them. Here the push lands and git answers that it failed (a time
-        limit), so the next call finds the files on the ref and makes no second commit."""
+    def test_a_fault_of_the_store_keeps_the_delivery_open_once_and_the_next_one_keeps_the_files(self):
+        """A short fault of the hub's store (a disk that is full for a moment, a key that cannot be read now: a
+        KitFault, as a git that failed was) does not close a delivery without its files: deliver_result tells the
+        agent to call it again, and the next call keeps them."""
         write(self.checkout, {f"outputs/{self.ref}/report.md": "# Report\n"})
-        before, real, failed = self.origin("rev-parse", hub.CONFIG_BRANCH), subprocess.run, []
+        real, failed = hub.blob_put, []
 
-        real_push = hub.kit_push
-
-        def kit_push(argv):             # the push of commit_kit_file (in a process group of its own)
-            done = real_push(argv)
+        def blob_put(data):
             if not failed:
-                failed.append(argv)
-                return 128, "", "fatal: the remote end hung up unexpectedly"
-            return done
+                failed.append(data)
+                raise hub.BlobFault(503, "the disk is full")
+            return real(data)
         self.helper()
-        with patch.object(hub, "kit_push", kit_push):
+        with patch.object(hub, "blob_put", blob_put):
             text, error = self.deliver()
-        self.assertTrue(error, text)
-        self.assertIn(f"{self.ref} is not delivered yet", text)
-        self.assertEqual(hub.q1("SELECT state FROM tasks WHERE id=?", (self.task,))["state"], "working")
-        landed = self.origin("rev-parse", hub.CONFIG_BRANCH)
-        self.assertEqual(self.origin("rev-parse", f"{landed}~1"), before)
-        hub.q("DELETE FROM events WHERE kind='outputs'")     # the next helper takes the next request alone
-        self.helper()
-        text, error = self.deliver()
+            self.assertTrue(error, text)
+            self.assertIn(f"{self.ref} is not delivered yet: the hub could not keep the files of outputs/{self.ref}/ "
+                          f"(the hub could not keep the files: the disk is full). They stay in your folder.", text)
+            self.assertEqual(hub.q1("SELECT state FROM tasks WHERE id=?", (self.task,))["state"], "working")
+            self.assertEqual(self.stored(), {})
+            hub.q("DELETE FROM events WHERE kind='outputs'")     # the next helper takes the next request alone
+            self.helper()
+            text, error = self.deliver()
         self.assertFalse(error, text)
-        self.assertIn(f"Its files are on the configuration ref as {landed[:12]}", text)
-        self.assertEqual(self.origin("rev-parse", hub.CONFIG_BRANCH), landed)
+        self.assertIn(f"Its files are on the hub as {self.kept({f'outputs/{self.ref}/report.md': '# Report' + chr(10)})}",
+                      text)
+        self.assertEqual(self.stored(), {f"outputs/{self.ref}/report.md": b"# Report\n"})
 
-    def test_a_fault_of_git_that_lasts_refuses_a_delivery_once_in_its_attempt(self):
-        """Refused at every call, a git that stays broken would hold the task open for ever."""
+    def test_a_fault_of_the_store_that_lasts_refuses_a_delivery_once_in_its_attempt(self):
+        """Refused at every call, a store that stays broken would hold the task open for ever."""
         write(self.checkout, {f"outputs/{self.ref}/report.md": "# Report\n"})
-        broken = lambda argv: (128, "", "fatal: no space left on device")      # the push of commit_kit_file
-        with patch.object(hub, "kit_push", broken):
+        with patch.object(hub, "blob_put", side_effect=hub.BlobFault(507, "no room")):
             self.helper()
             self.assertTrue(self.deliver()[1])
             hub.q("DELETE FROM events WHERE kind='outputs'")
             self.helper()
             text, error = self.deliver()
         self.assertFalse(error, text)
-        self.assertIn(f"The files of outputs/{self.ref}/ did not reach the configuration ref: the push failed", text)
+        self.assertIn(f"The files of outputs/{self.ref}/ did not reach the hub: the hub could not keep the files: no "
+                      f"room.", text)
         self.assertEqual(hub.q1("SELECT state FROM tasks WHERE id=?", (self.task,))["state"], "completed")
 
     def test_a_refused_delivery_asks_the_helper_for_nothing(self):
@@ -587,18 +628,17 @@ class Delivery(Outputs):
         self.assertTrue(error, text)
         self.assertIsNone(hub.q1("SELECT id FROM events WHERE kind='outputs'"))
 
-    def test_a_cancel_while_the_files_come_commits_nothing_and_ends_the_delivery(self):
+    def test_a_cancel_while_the_files_come_keeps_nothing_and_ends_the_delivery(self):
         write(self.checkout, {f"outputs/{self.ref}/report.md": "x"})
-        before = self.origin("rev-parse", hub.CONFIG_BRANCH)
         self.helper(before=lambda: hub.q("UPDATE tasks SET state='canceled' WHERE id=?", (self.task,)))
         text, error = self.deliver()
         self.assertTrue(error, text)
         self.assertIn("already canceled", text)
-        self.assertEqual(self.origin("rev-parse", hub.CONFIG_BRANCH), before)
+        self.assertEqual(self.stored(), {})
 
     def test_a_file_with_a_registered_secret_stays_out_and_is_named(self):
-        """A file that holds a registered login stays out, named. The files of a delivery are searched together, in
-        one child process (searched_ahead): one by one in the hub, 100 short files were 100 s of its interpreter lock,
+        """A file that holds a registered login stays out, named. The short files of a delivery are searched together,
+        in one child process (LoginSearch): one by one in the hub, 100 short files were 100 s of its interpreter lock,
         and one delivery of 5.7 MB stalled every call of the hub for 4 minutes (20 November 2026)."""
         salt, value = "salt", "Synthetic-Secret-Value-123"
         hub.ins("INSERT INTO secrets(label,salt,hash,len) VALUES(?,?,?,?)",
@@ -621,13 +661,12 @@ class Delivery(Outputs):
             text, error = self.deliver()
         self.assertFalse(error, text)
         self.assertIn(f"Not sent: outputs/{self.ref}/notes.txt (it holds a registered secret).", text)
-        self.assertEqual(self.origin("ls-tree", "-r", "--name-only", hub.CONFIG_BRANCH, f"outputs/{self.ref}").split(),
-                         sorted(parts) + [f"outputs/{self.ref}/report.md"])
+        self.assertEqual(sorted(self.stored()), sorted(parts) + [f"outputs/{self.ref}/report.md"])
         self.assertEqual(len(children), 1)
 
     def test_a_file_that_is_not_utf_8_is_searched_too(self):
-        """A file whose bytes were not UTF-8 was committed with no search (a review of 20 November 2026): a UTF-16 file
-        with a registered login, as PowerShell's > writes one, reached the configuration ref, which every agent reads.
+        """A file whose bytes were not UTF-8 was kept with no search (a review of 20 November 2026): a UTF-16 file
+        with a registered login, as PowerShell's > writes one, reached the configuration ref, which every agent read.
         Now each file is searched in every text of its bytes (bytes_texts: the euro sign is only in the text of UTF-16,
         the last one), and a picture with no login goes in."""
         salt, euro, latin = "salt", "Pass\u20acword-Synthetic-9", "Contrase\u00f1a-Sint\u00e9tica-2026"
@@ -643,8 +682,7 @@ class Delivery(Outputs):
         self.assertFalse(error, text)
         self.assertIn(f"Not sent: outputs/{self.ref}/latin.csv (it holds a registered secret); outputs/{self.ref}/"
                       f"wide.txt (it holds a registered secret).", text)
-        self.assertEqual(self.origin("ls-tree", "-r", "--name-only", hub.CONFIG_BRANCH, f"outputs/{self.ref}"),
-                         f"outputs/{self.ref}/picture.png")
+        self.assertEqual(list(self.stored()), [f"outputs/{self.ref}/picture.png"])
 
     def test_the_route_takes_only_files_of_the_tasks_own_folder_from_the_agents_machine(self):
         token = "t" * 22
@@ -664,7 +702,8 @@ class Delivery(Outputs):
         self.assertEqual((code, data["error"]), (400, f"outputs/{self.ref}/x.md: data must be base64"))
         # a delivery that is refused is not searched for logins, also not its files before the refused one
         good = {"path": f"outputs/{self.ref}/long.md", "data": base64.b64encode(b"w" * 200000).decode()}
-        with patch.object(hub, "searched_ahead", side_effect=AssertionError("searched")), \
+        with patch.object(hub.LoginSearch, "file", side_effect=AssertionError("searched")), \
+                patch.object(hub.LoginSearch, "flush", side_effect=AssertionError("searched")), \
                 patch.object(hub, "secret_hit", side_effect=AssertionError("searched")):
             code, data = self.request("/helper/outputs/vps", {"outputs": token, "task": self.ref,
                                                               "files": [good, {"path": "team.json", "data": "eA=="}]},
@@ -703,18 +742,22 @@ class Delivery(Outputs):
                                                                      "data": "eA=="}]}, source=VPS)
         self.assertEqual(code, 400, data)           # a path outside the folder is refused as before
 
-    def test_the_same_files_twice_make_one_commit(self):
+    def test_the_same_files_twice_change_nothing_the_second_time(self):
         t = hub.q1("SELECT * FROM tasks WHERE id=?", (self.task,))
         files = {f"outputs/{self.ref}/report.md": b"# Report\n"}
+        before, facts = self.head(), {}
         first = hub.commit_outputs("vps", t, files)
-        self.assertEqual(hub.commit_outputs("vps", t, files), first)
-        self.assertEqual(self.origin("rev-parse", hub.CONFIG_BRANCH), first)
+        rows = hub.q("SELECT * FROM task_output_files")
+        self.assertEqual(hub.commit_outputs("vps", t, files, facts=facts), first)
+        self.assertEqual((facts, [dict(r) for r in hub.q("SELECT * FROM task_output_files")]),
+                         ({"gone": [], "same": True}, [dict(r) for r in rows]))
+        self.assertEqual(self.head(), before)
 
 
 class Early(Outputs):
     """A running task sends its outputs folder before it delivers (report_progress outputs; gap G3 of the fleet
-    workspace review): another agent reads the files on the configuration ref while the task runs, each send replaces
-    the folder there, and the delivery sends the last version."""
+    workspace review): another agent reads the files through the hub while the task runs, each send replaces the
+    folder there, and the delivery sends the last version."""
 
     def setUp(self):
         super().setUp()
@@ -724,7 +767,7 @@ class Early(Outputs):
             keep.start()
             self.addCleanup(keep.stop)
         self.out = f"outputs/{self.ref}/"
-        self.copies = []                    # the helper's copies that a move could not put back (lifecycle.left_copies)
+        self.copies = []                    # an older helper's copies that a move could not put back ("left")
 
     def sender(self, before=None):
         """The agent's helper for the next request of the hub: it sends the folder as it is then, and says whether
@@ -764,19 +807,18 @@ class Early(Outputs):
         return text
 
     def held(self):
-        return self.origin("ls-tree", "-r", "--name-only", hub.CONFIG_BRANCH, self.out).split()
+        return sorted(self.stored())
 
     def test_a_running_task_sends_its_folder_and_another_agent_reads_it(self):
         """13 November 2026: an agent needed outputs/T-526/gsc-alert-decision.md while T-526 ran, and the manager had
-        to tell the other agent to deliver early. The same files again make no commit."""
-        out = self.out
+        to tell the other agent to deliver early. The same files again change nothing."""
+        out, before = self.out, self.head()
         write(self.checkout, {out + "decision.md": "# Decision\n"})
         text = self.sent()
-        commit = self.origin("rev-parse", hub.CONFIG_BRANCH)
-        self.assertEqual(text, f"Noted. Your helper sent {out} to the configuration ref as {commit[:12]}: "
-                               f"{out}decision.md. Others read a file with read_output. Each later send, and your "
-                               f"delivery, replaces the folder there.")
-        self.assertEqual(self.origin("show", f"{hub.CONFIG_BRANCH}:{out}decision.md"), "# Decision")
+        kept = self.kept({out + "decision.md": "# Decision\n"})
+        self.assertEqual(text, f"Noted. Your helper sent {out} to the hub as {kept}: {out}decision.md. Others read a "
+                               f"file with read_output. Each later send, and your delivery, replaces the folder there.")
+        self.assertEqual(self.stored(), {out + "decision.md": b"# Decision\n"})
         # the requester and a colleague that asked for it (message_agent's words) read it through the hub, as the
         # answer says: a session holds no key of the ref
         # a machine of its own: two agents of one machine share its OS user, and the hub refuses the helper of each
@@ -789,21 +831,19 @@ class Early(Outputs):
         self.assertEqual(hub.call_tool("manager", "read_output", {"task": self.ref, "path": "decision.md"}), read)
         self.assertEqual(hub.call_tool("studio", "read_output", {"task": self.ref, "path": "decision.md"},
                                        ("test-generation", f"T-{peer}", 1)), read)
-        self.assertEqual(self.origin("log", "-1", "--format=%an%n%s", hub.CONFIG_BRANCH),
-                         f"Fleet agent vps\nvps sent {self.ref}: 1 file of its output")
+        self.assertEqual(self.logged(), f"sent {self.ref}: 1 file of its output kept by the hub")
         self.assertEqual(hub.q1("SELECT state FROM tasks WHERE id=?", (self.task,))["state"], "working")
         self.assertEqual(hub.q1("SELECT text FROM notes WHERE task=?", (self.task,))["text"], "Half of the report.")
-        self.copies = [f".git/{lifecycle.OUTPUTS_LEFT}/{out}decision.md.1"]
-        self.assertEqual(self.sent("Again."), f"Noted. Nothing changed since your last send: the configuration ref "
-                                              f"holds {out} as {commit[:12]}: {out}decision.md. Your machine keeps "
-                                              f"copies that a move of your checkout could not put back, because you "
-                                              f"wrote the file again: {self.copies[0]}.")
-        self.assertEqual(self.origin("rev-parse", hub.CONFIG_BRANCH), commit)
+        self.copies = [f".git/fleet-outputs-left/{out}decision.md.1"]      # an older helper still names them
+        self.assertEqual(self.sent("Again."), f"Noted. Nothing changed since your last send: the hub holds {out} as "
+                                              f"{kept}: {out}decision.md. Your machine keeps copies that a move of "
+                                              f"your checkout could not put back, because you wrote the file again: "
+                                              f"{self.copies[0]}.")
+        self.assertEqual(self.head(), before)
 
     def test_a_later_send_replaces_the_folder_and_the_delivery_sends_the_last_version(self):
-        """A file that left the folder leaves the configuration ref too, so a reader never takes a stale one; an
-        empty folder clears it (a removed draft never reads as delivered output); the delivery's result reads as
-        before."""
+        """A file that left the folder leaves the hub's folder too, so a reader never takes a stale one; an empty
+        folder clears it (a removed draft never reads as delivered output); the delivery's result reads as before."""
         out = self.out
         write(self.checkout, {out + "a.md": "one", out + "b.md": "bee"})
         self.sent()
@@ -812,51 +852,47 @@ class Early(Outputs):
         (self.checkout / out / "b.md").unlink()
         self.assertIn(f": {out}a.md. Removed from it: {out}b.md. Others read", self.sent())
         self.assertEqual(self.held(), [out + "a.md"])
-        self.assertEqual(self.origin("log", "-1", "--format=%s", hub.CONFIG_BRANCH),
-                         f"vps sent {self.ref}: 1 file of its output, 1 removed")
+        self.assertEqual(self.logged(), f"sent {self.ref}: 1 file of its output kept by the hub, 1 removed")
         (self.checkout / out / "a.md").unlink()
         text = self.sent()
-        commit = self.origin("rev-parse", hub.CONFIG_BRANCH)
-        self.assertEqual(text, f"Noted. The configuration ref holds no file of {out} now ({commit[:12]}). Removed "
-                               f"from it: {out}a.md.")
+        self.assertEqual(text, f"Noted. The hub holds no file of {out} now ({self.kept({})}). Removed from it: "
+                               f"{out}a.md.")
         self.assertEqual(self.held(), [])
         write(self.checkout, {out + "a.md": "three"})
         self.sender()
         text, error = self.deliver(where_output_is=out + "a.md")
         self.assertFalse(error, text)
-        commit = self.origin("rev-parse", hub.CONFIG_BRANCH)
-        self.assertEqual(text, f"Delivered. {self.ref} is completed. Its files are on the configuration ref as "
-                               f"{commit[:12]}: {out}a.md. You are done with it: stop now and end your turn; your "
-                               f"session closes when it ends.")
-        self.assertEqual(self.origin("show", f"{hub.CONFIG_BRANCH}:{out}a.md"), "three")
-        self.assertEqual(self.origin("log", "-1", "--format=%s", hub.CONFIG_BRANCH),
-                         f"vps delivered {self.ref}: 1 file of its output")
+        self.assertEqual(text, f"Delivered. {self.ref} is completed. Its files are on the hub as "
+                               f"{self.kept({out + 'a.md': 'three'})}: {out}a.md. You are done with it: stop now and "
+                               f"end your turn; your session closes when it ends.")
+        self.assertEqual(self.stored(), {out + "a.md": b"three"})
+        self.assertEqual(self.logged(), f"delivered {self.ref}: 1 file of its output kept by the hub")
         text, error = self.send()
         self.assertTrue(error, text)
         self.assertIn("already completed", text)                   # a task that ended takes no send
 
     def test_a_machine_without_the_folder_keeps_the_earlier_send_and_names_it(self):
-        """An agent that moved to another machine: its delivery there finds no folder, and the early files stay on
-        the ref, named in the result, instead of leaving it."""
+        """An agent that moved to another machine: its delivery there finds no folder, and the early files stay in
+        the hub's folder, named in the result, instead of leaving it."""
         out = self.out
         write(self.checkout, {out + "a.md": "one"})
         self.sent()
-        commit = self.origin("rev-parse", hub.CONFIG_BRANCH)
         shutil.rmtree(self.checkout / "outputs")
         self.sender()
         text, error = self.deliver(where_output_is=out + "a.md")
         self.assertFalse(error, text)
         self.assertIn(f"Delivered. {self.ref} is completed. The agent's machine holds nothing of its own in {out}, so "
-                      f"the configuration ref keeps the files of an earlier send: {out}a.md.", text)
-        self.assertEqual(self.origin("rev-parse", hub.CONFIG_BRANCH), commit)
+                      f"the hub keeps the files of an earlier send: {out}a.md.", text)
+        self.assertEqual(self.stored(), {out + "a.md": b"one"})
 
-    def test_a_send_with_nothing_to_add_or_remove_runs_no_git(self):
-        """Before sends before delivery, a delivery with no file used no git: a screen task's folder, which holds only
-        the computer-use/ that Fleet makes by itself. A short fault of git must not refuse such a delivery now either."""
+    def test_a_send_with_nothing_to_add_or_remove_writes_nothing(self):
+        """Before sends before delivery, a delivery with no file wrote nothing: a screen task's folder, which holds
+        only the computer-use/ that Fleet makes by itself. A short fault of the store must not refuse such a delivery
+        now either."""
         write(self.checkout, {f"{self.out}computer-use/capture-1.png": b"x"})
         with patch.object(hub, "outputs_held", side_effect=AssertionError("git")), \
                 patch.object(hub, "commit_outputs", side_effect=AssertionError("git")):
-            self.assertEqual(self.sent(), f"Noted. No file of {self.out} was sent, so the configuration ref is as it "
+            self.assertEqual(self.sent(), f"Noted. No file of {self.out} was sent, so the hub keeps the folder as it "
                                           f"was.")
             self.sender()
             text, error = self.deliver(where_output_is="the screen")
@@ -864,9 +900,9 @@ class Early(Outputs):
         self.assertEqual(text, f"Delivered. {self.ref} is completed. You are done with it: stop now and end your turn; "
                                f"your session closes when it ends.")
 
-    def test_a_hub_with_no_mark_of_the_folder_reads_the_ref(self):
-        """The marks of what the ref holds go at each start (a restored database would keep stale ones), and with
-        none an empty folder of the agent's still takes the files of its earlier send off the ref."""
+    def test_a_hub_with_no_mark_of_the_folder_reads_the_store(self):
+        """The marks of what the folder holds go at each start (a restored database would keep stale ones), and with
+        none an empty folder of the agent's still takes the files of its earlier send out of the hub's folder."""
         out = self.out
         write(self.checkout, {out + "a.md": "one"})
         self.sent()
@@ -877,22 +913,22 @@ class Early(Outputs):
         self.assertEqual(self.held(), [])
 
     def test_an_older_helper_is_asked_for_nothing_and_the_answer_says_so(self):
-        """Its checkout would track the sent files and then stop moving at the agent's next change of one."""
+        """A helper that does not say outputs_early is not asked for a folder before delivery."""
         self.features(["mcp_program", "task_outputs"])
         write(self.checkout, {f"{self.out}report.md": "x"})
-        before = self.origin("rev-parse", hub.CONFIG_BRANCH)
+        before = self.head()
         text, error = self.send()
         self.assertFalse(error, text)
         self.assertEqual(text, f"Noted. Not sent: your machine's helper cannot send {self.out} before delivery yet. "
                                f"It takes the release that can by itself; until then, deliver_result sends the "
                                f"folder.")
         self.assertIsNone(hub.q1("SELECT id FROM events WHERE kind='outputs'"))
-        self.assertEqual(self.origin("rev-parse", hub.CONFIG_BRANCH), before)
+        self.assertEqual((self.head(), self.stored()), (before, {}))
         self.assertEqual(hub.q1("SELECT text FROM notes WHERE task=?", (self.task,))["text"], "Half of the report.")
 
     def test_one_attempt_sends_its_folder_a_counted_number_of_times(self):
-        """Each send that commits keeps each changed file in the ref's history for good: a count, no clock, ends them
-        in one attempt. A refused send and one that changes nothing do not count, and a waiting delivery of an earlier
+        """Each send that changes the folder writes the hub's store (it wrote the ref's history for good until R15):
+        a count, no clock, ends them in one attempt. A refused send and one that changes nothing do not count, and a waiting delivery of an earlier
         attempt, or one that went late, refuses none."""
         key = hub.OUTPUTS_EARLY_SENDS + str(self.task)
         hub.kv_set(key, f"1:{hub.OUTPUTS_EARLY_MAX - 2}")
@@ -921,16 +957,15 @@ class Early(Outputs):
         with patch.object(hub, "OUTPUTS_WAIT", 0.3):
             text, error = self.send()
         self.assertFalse(error, text)
-        self.assertEqual(text, f"Noted. Your helper has not sent {out} yet: the hub commits it when it comes, and a "
-                               f"message here names the commit.")
+        self.assertEqual(text, f"Noted. Your helper has not sent {out} yet: the hub keeps it when it comes, and a "
+                               f"message here names it.")
         helper.join(15)
         self.assertEqual(self.answers, [(200, {"taken": True})])
-        commit = self.origin("rev-parse", hub.CONFIG_BRANCH)
         self.assertEqual(self.held(), [out + "a.md"])
         said = hub.q1("SELECT text, task FROM events WHERE agent='vps' AND kind='say' ORDER BY id DESC LIMIT 1")
         self.assertEqual(said["task"], self.task)
         self.assertIn(f"[hub] The files of {out} that you sent with report_progress came after that call. Your helper "
-                      f"sent {out} to the configuration ref as {commit[:12]}: {out}a.md.", said["text"])
+                      f"sent {out} to the hub as {self.kept({out + 'a.md': 'one'})}: {out}a.md.", said["text"])
         self.assertNotIn(self.task, hub.OUTPUTS_NEWEST)
 
     def test_a_late_send_lands_nothing_after_a_later_send_attempt_owner_hold_or_end(self):
@@ -944,7 +979,7 @@ class Early(Outputs):
         old = self.body(first)
         write(self.checkout, {out + "a.md": "new"})
         self.sent()
-        commit = self.origin("rev-parse", hub.CONFIG_BRANCH)
+        commit = self.stored()
         self.assertFalse(hub.outputs_waiting(first["outputs"], "vps"))      # its helper is not asked any more
         self.assertEqual(self.request("/helper/outputs/vps", old, source=VPS), (200, {"taken": False}))
         hub.ins("INSERT INTO holds(task,kind,by,state,created,attempt) VALUES(?,'pause','owner','released',?,1)",
@@ -961,17 +996,16 @@ class Early(Outputs):
             write(self.checkout, {out + "a.md": "after the move"})
             self.assertEqual(self.request("/helper/outputs/vps", self.body(late), source=VPS), (200, {"taken": True}),
                              move)
-            self.assertEqual(self.origin("rev-parse", hub.CONFIG_BRANCH), commit, move)
+            self.assertEqual(self.stored(), commit, move)
             if back:
                 hub.q(back, (self.task,))
-        self.assertEqual(self.origin("show", f"{hub.CONFIG_BRANCH}:{out}a.md"), "new")
+        self.assertEqual(self.stored(), {out + "a.md": b"new"})
         self.assertIsNone(hub.q1("SELECT id FROM events WHERE agent='vps' AND kind='say'"))
 
-    def test_the_commits_of_one_folder_land_one_at_a_time_and_in_the_order_of_their_sends(self):
-        """A send whose files came first but whose commit waits behind another's (OUTPUTS_COMMIT) lands nothing once
-        a newer send of the folder began (OUTPUTS_NEWEST): else the older folder would land over the newer one."""
+    def test_the_keeps_of_one_folder_land_one_at_a_time_and_in_the_order_of_their_sends(self):
+        """A send whose files came first but whose keep waits behind another's (OUTPUTS_COMMIT) lands nothing once a
+        newer send of the folder began (OUTPUTS_NEWEST): else the older folder would land over the newer one."""
         out, t = self.out, hub.get_task(self.task)
-        before = self.origin("rev-parse", hub.CONFIG_BRANCH)
         answer = {"files": {out + "a.md": b"older"}, "skipped": [], "folder": True}
         said = []
         hub.OUTPUTS_NEWEST[self.task] = "older"
@@ -983,7 +1017,7 @@ class Early(Outputs):
             hub.OUTPUTS_NEWEST[self.task] = "newer"                  # a newer send began meanwhile
         commit.join(15)
         self.assertEqual(said, [None])
-        self.assertEqual(self.origin("rev-parse", hub.CONFIG_BRANCH), before)
+        self.assertEqual(self.stored(), {})
         hub.OUTPUTS_NEWEST[self.task] = "older"
         self.assertIn("Your helper sent", hub.outputs_sentence("vps", t, answer, early="older"))
         self.assertEqual(self.held(), [out + "a.md"])
@@ -999,11 +1033,11 @@ def png(width, height):
 
 
 class ReadOutput(Outputs):
-    """read_output: a session reads another task's files through the hub, which holds the configuration ref, because
-    a session holds no key of it (the design config-ref-access-2026-11-28). A session that no person drives reads every
-    task's files, as its checkout does (output_reader_open); a session that a person drives reads only its own work;
-    no session reads a narrowed pair's task or a task of an agent whose Shell box is off; and a path stays inside the
-    task's folder."""
+    """read_output: a session reads another task's files through the hub, which keeps them in its store since R15
+    (and reads a task of before R15 from the configuration ref, which a session holds no key of). A session that no
+    person drives reads every task's files (output_reader_open); a session that a person drives reads only its own
+    work; no session reads a narrowed pair's task or a task of an agent whose Shell box is off; and a path stays
+    inside the task's folder."""
 
     REPORT = "# Report\n" + "All green.\n" * 300          # 3,309 bytes: 3 KB
     SHOT = png(3, 2)
@@ -1023,14 +1057,14 @@ class ReadOutput(Outputs):
                                 "paper.pdf": b"%PDF-1.4\nplain words\n"})
 
     def commit(self, task, files):
-        """The files of a task's folder on the configuration ref, by the hub's own commit of a delivery."""
+        """The files of a task's folder in the hub's store, as a delivery keeps them (commit_outputs)."""
         t = hub.q1("SELECT * FROM tasks WHERE id=?", (task,))
         return hub.commit_outputs(t["owner"], t, {f"outputs/T-{task}/{p}": d if isinstance(d, bytes) else d.encode()
                                                   for p, d in files.items()})
 
     def kit_commit(self, files=(), gitlinks=()):
-        """A commit of the hub's checkout that the hub would never make (a link, a gitlink, another folder), and the
-        hub's revision of it read again."""
+        """A commit of the hub's checkout: a task's folder of before R15, or one that the hub would never make (a
+        link, a gitlink, another folder)."""
         for path, target in files:
             full = self.kit / path
             full.parent.mkdir(parents=True, exist_ok=True)
@@ -1084,7 +1118,7 @@ class ReadOutput(Outputs):
         file comes as its bytes, or with no way to it; the calls record keeps the file's text or a download line."""
         listed = self.read("manager", task=self.ref)
         self.assertFalse(listed["isError"], listed)
-        self.assertEqual(self.words(listed), f"The configuration ref holds 6 files of {self.out}:\n"
+        self.assertEqual(self.words(listed), f"The hub holds 6 files of {self.out}:\n"
                                              f"- data/rows.csv (1 KB)\n- latin.txt (1 KB)\n- notes.bin (1 KB)\n"
                                              f"- paper.pdf (1 KB)\n- report.md (3 KB)\n- shot.png (1 KB)")
         for path in ("report.md", f"{self.out}report.md"):      # a result names it with its folder
@@ -1140,21 +1174,22 @@ class ReadOutput(Outputs):
                                                     f"side.\nDownload it one time"), wide)
         with patch.object(hub, "OUTPUTS_FILES", 2):
             self.assertEqual(self.words(self.read("vps", other, task=f"T-{other}")),
-                             f"The configuration ref holds 3 files of {out}:\n- c.md (1 KB)\n- long.md (39 KB)\n"
-                             f"- and 1 more")
-        with patch.object(hub, "OUTPUTS_FILE_MAX", 30000), patch.object(hub, "kit_blob", None):    # never read
+                             f"The hub holds 3 files of {out}:\n- c.md (1 KB)\n- long.md (39 KB)\n- and 1 more")
+        with patch.object(hub, "OUTPUTS_FILE_MAX", 30000), patch.object(hub, "output_bytes", None):    # never read
             big = self.read("vps", other, task=f"T-{other}", path="long.md")
         self.assertTrue(big["isError"], big)
         self.assertEqual(self.words(big), f"{out}long.md (39 KB) is larger than 29 KB, the most that a delivery sends, "
                                           f"so read_output does not read it.")
 
-    def test_a_path_that_leaves_the_folder_a_link_and_a_file_off_the_ref_are_refused_in_plain_words(self):
-        """Bugs: a path with .. or a / first reads another task's folder, team.json or knowledge/owner/ on the ref; a
-        link or a gitlink in the folder is followed or read as a file; the folder of T-10 is listed with T-1's, by a
-        name without its last slash; a file that is not there reads as an empty text."""
-        self.kit_commit(files=((self.out + "link.md", "link:../../team.json"),
+    def test_a_path_that_leaves_the_folder_a_link_and_a_file_not_sent_are_refused_in_plain_words(self):
+        """Bugs: a path with .. or a / first reads another task's folder, team.json or knowledge/owner/; a link or a
+        gitlink in a folder of before R15 on the ref is followed or read as a file; the folder of T-10 is listed with
+        T-1's, by a name without its last slash; a file that is not there reads as an empty text."""
+        old = self.new_task()
+        self.kit_commit(files=((f"outputs/T-{old}/link.md", "link:../../team.json"),
+                               (f"outputs/T-{old}/kept.md", "kept"),
                                (f"outputs/{self.ref}0/secret.md", "another task's file")),
-                        gitlinks=(self.out + "sub",))
+                        gitlinks=(f"outputs/T-{old}/sub",))
         for path in ("../../team.json", "/team.json", "data/../../../team.json", ".hidden", "AGENTS.md",
                      "data/agents.md", "data//rows.csv", "data/", f"../{self.ref}0/secret.md"):
             with self.subTest(path):
@@ -1162,35 +1197,49 @@ class ReadOutput(Outputs):
                 self.assertTrue(result["isError"], result)
                 self.assertTrue(self.words(result).startswith(f"path is a file inside {self.out}, for example "
                                                               f"report.md or data/a.csv, and "), result)
-        for path, said in (("link.md", f"{self.out}link.md is not a plain file, so read_output does not read it."),
-                           ("sub", f"{self.out}sub is not a plain file, so read_output does not read it."),
-                           ("data", f"{self.out}data is a folder: read_output with no path lists the files of "
+        for task, path, said in (
+                (old, "link.md", f"outputs/T-{old}/link.md is not a plain file, so read_output does not read it."),
+                (old, "sub", f"outputs/T-{old}/sub is not a plain file, so read_output does not read it."),
+                (self.task, "data", f"{self.out}data is a folder: read_output with no path lists the files of "
                                     f"{self.ref}."),
-                           ("missing.md", f"{self.out}missing.md is not on the configuration ref. read_output with no "
-                                          f"path lists the files of {self.ref}.")):
+                (self.task, "missing.md", f"{self.out}missing.md is not a file that {self.ref} sent. read_output with "
+                                          f"no path lists the files of {self.ref}.")):
             with self.subTest(path):
-                result = self.read("vps", self.task, task=self.ref, path=path)
+                result = self.read("vps", self.task, task=f"T-{task}", path=path)
                 self.assertTrue(result["isError"], result)
                 self.assertEqual(self.words(result), said)
         listed = self.words(self.read("vps", self.task, task=self.ref))
-        self.assertTrue(listed.startswith(f"The configuration ref holds 6 files of {self.out}:"), listed)
-        for name in ("link.md", "sub", "secret.md"):
-            self.assertNotIn(name, listed)
+        self.assertTrue(listed.startswith(f"The hub holds 6 files of {self.out}:"), listed)
+        self.assertNotIn("secret.md", listed)
+        self.assertEqual(self.words(self.read("vps", self.task, task=f"T-{old}")),
+                         f"The hub holds 1 file of outputs/T-{old}/:\n- kept.md (1 KB)")
         empty = self.new_task()
         self.assertEqual(self.words(self.read("vps", empty, task=f"T-{empty}")),
-                         f"The configuration ref holds no file of outputs/T-{empty}/: T-{empty} has sent none.")
+                         f"The hub holds no file of outputs/T-{empty}/: T-{empty} has sent none.")
 
-    def test_a_file_committed_a_moment_ago_is_read_at_once(self):
-        """The hub reads its checkout's commit of now, not the one that it kept for 30 seconds. Bug: a requester that
-        checks a result right after the delivery reads the folder as it was before it."""
+    def test_a_task_of_before_r15_is_read_from_the_ref_until_its_next_send_and_the_ref_stays(self):
+        """A task delivered before R15 has its folder on the configuration ref and no row in the store: read_output
+        reads it there, at the hub's commit of now. Its first send after R15 makes the store its folder (the ref's
+        files that it does not hold are its files no more), and the ref keeps its commit as it was. The bugs: an old
+        task's files that no session can read any more, or that come back after a send that removed them."""
         later = self.new_task()
         self.assertIn("holds no file", self.words(self.read("manager", task=f"T-{later}")))
-        self.kit_commit(files=((f"outputs/T-{later}/done.md", "done"),))
+        self.kit_commit(files=((f"outputs/T-{later}/done.md", "done"), (f"outputs/T-{later}/draft.md", "draft")))
+        head = git("rev-parse", "HEAD", cwd=self.kit)
         self.assertEqual(self.words(self.read("manager", task=f"T-{later}")),
-                         f"The configuration ref holds 1 file of outputs/T-{later}/:\n- done.md (1 KB)")
+                         f"The hub holds 2 files of outputs/T-{later}/:\n- done.md (1 KB)\n- draft.md (1 KB)")
+        facts, t = {}, hub.q1("SELECT * FROM tasks WHERE id=?", (later,))
+        hub.commit_outputs("vps", t, {f"outputs/T-{later}/done.md": b"done again"}, facts=facts)
+        self.assertEqual(facts, {"gone": [f"outputs/T-{later}/draft.md"], "same": False})
+        self.assertEqual(self.words(self.read("manager", task=f"T-{later}")),
+                         f"The hub holds 1 file of outputs/T-{later}/:\n- done.md (1 KB)")
+        self.assertIn("done again", self.words(self.read("manager", task=f"T-{later}", path="done.md")))
+        hub.commit_outputs("vps", t, {})                    # an empty folder: none of the ref's files comes back
+        self.assertIn("holds no file", self.words(self.read("manager", task=f"T-{later}")))
+        self.assertEqual(git("rev-parse", "HEAD", cwd=self.kit), head)
 
     def test_a_session_that_no_person_drives_reads_any_task_but_a_narrowed_one_or_a_shell_off_agent_s(self):
-        """Its checkout holds every task's folder already (output_reader_open). Bugs: the manager cannot check a
+        """The open rule of output_reader_open, the hub's own since R15. Bugs: the manager cannot check a
         lead's part, nor a follow-up read the task that it follows, nor a colleague read a file that it asked for; or
         a narrowed pair's task, or a task of an agent whose Shell box is off, reaches a session with a shell, or its
         refusal says that it exists."""
@@ -1268,9 +1317,117 @@ class ReadOutput(Outputs):
         self.assertIn("still taking in older records", said["T-999"])
 
 
+    def fetch_output(self, to, answer=None):
+        """fleet.py fetch-output T-<id> --to <to>, as vps's task session runs it, with its key, against this hub (and
+        with the hub's list `answer` in place of the hub's own, for a list that this hub never gives): (its exit code,
+        what it printed, its errors)."""
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.ExitStack() as stack:
+            for one in (patch.object(fleet, "HUB", self.base), patch.object(fleet, "AGENT", "vps"),
+                        patch.object(fleet, "KIT", str(self.checkout)),
+                        patch.object(fleet, "load_agent_key", lambda agent: self.KEY),
+                        contextlib.redirect_stdout(out), contextlib.redirect_stderr(err)):
+                stack.enter_context(one)
+            if answer is not None:
+                stack.enter_context(patch.object(fleet, "http", lambda method, path, data=None, timeout=40:
+                                                 (200, answer)))
+            try:
+                fleet.cmd_fetch_output(argparse.Namespace(task=self.ref, to=to))
+                code = 0
+            except SystemExit as e:
+                code = e.code
+        return code, out.getvalue(), err.getvalue()
+
+    KEY = "vps-key-" + "d" * 35
+
+    def keyed(self):
+        """vps has its key, which the helper routes of the store's files need (the Door area's M5), from its machine."""
+        code, data = self.request("/ui/team/agents/vps/key", {"request_id": str(uuid.uuid4()), "db": "test-generation",
+                                                             "sha256": hashlib.sha256(self.KEY.encode()).hexdigest()})
+        self.assertEqual(code, 200, data)
+        self.server.machines = True
+
+    def test_fetch_output_writes_each_file_outside_the_checkout_and_only_bytes_that_are_the_file(self):
+        """fleet.py fetch-output (R15): another task's delivered files from the hub's store, into a folder outside the
+        fleet's checkout. The bugs: a file written into the checkout, which its next move would carry or stop at; a
+        name of the list that leaves the target folder; bytes that are not the file that their SHA-256 names, kept
+        under its name, or a part of them left behind."""
+        self.keyed()
+        target = Path(tempfile.mkdtemp(dir=self.root)) / "files"
+        code, said, err = self.fetch_output(str(target))
+        self.assertEqual((code, err), (0, ""))
+        stored = {path[len(self.out):]: data for path, data in self.stored().items()}
+        self.assertEqual({str(p.relative_to(target)): p.read_bytes() for p in target.rglob("*") if p.is_file()},
+                         stored)
+        self.assertEqual(sorted(said.split("\n")[:-1]), sorted(str(target / name) for name in stored))
+        inside = self.checkout / "outputs" / "copy"
+        code, _, err = self.fetch_output(str(inside))
+        self.assertEqual(code, 1)
+        self.assertIn("is inside the fleet's checkout; give a folder outside it", err)
+        self.assertFalse(inside.exists())
+        sha = hub.outputs_rows(self.task)[self.out + "report.md"][0]
+        crafted = {"task": self.ref, "stored": True, "files": [
+            {"path": self.out + "../../escape.md", "sha256": sha}, {"path": self.out + "a/../../../escape.md",
+                                                                    "sha256": sha},
+            {"path": "outputs/T-999/report.md", "sha256": sha}, {"path": self.out + ".hidden", "sha256": sha},
+            {"path": self.out + "x.md", "sha256": "../" * 21 + "x"}]}
+        other = Path(tempfile.mkdtemp(dir=self.root))
+        code, said, err = self.fetch_output(str(other / "files"), crafted)
+        self.assertEqual((code, said, err.count("not a file name that this command writes")), (0, "", 5))
+        self.assertEqual([p for p in Path(self.root).rglob("escape.md")], [])
+        self.assertEqual([p for p in other.rglob("*") if p.is_file()], [])
+        real = hub.blob_pieces
+
+        def changed(name):              # the hub's answer: the length of the file, and other bytes
+            for piece in real(name):
+                yield piece[::-1]
+        third = Path(tempfile.mkdtemp(dir=self.root)) / "files"
+        with patch.object(hub, "blob_pieces", changed):
+            code, said, err = self.fetch_output(str(third))
+        self.assertEqual((code, said, err.count("the bytes that came are not the file's")), (0, "", len(stored)))
+        self.assertEqual([p for p in third.rglob("*") if p.is_file()], [])      # and no part of one left behind
+
+    def test_a_file_that_the_restored_copy_did_not_hold_says_so_for_good(self):
+        """R15: a copy holds the newest tasks' files only (backup_outputs), and the start that takes its records marks
+        each file whose bytes the store does not hold (outputs_not_copied). The bug (the R15 second reader's M2): its
+        row named a blob that no store would ever hold, so read_output said "Try again in a minute" for ever, a later
+        copy refused to be made for it, and fetch-output failed on it."""
+        self.keyed()
+        sha = hub.outputs_rows(self.task)[self.out + "notes.bin"][0]
+        os.remove(hub.blob_path(sha))
+        hub.outputs_not_copied(False)                   # a start that took no restore marks nothing
+        self.assertEqual(hub.outputs_lost(self.task), set())
+        hub.outputs_not_copied(True)
+        self.assertEqual(hub.outputs_lost(self.task), {self.out + "notes.bin"})
+        result = self.read("manager", task=self.ref, path="notes.bin")
+        self.assertTrue(result["isError"], result)
+        self.assertEqual(self.words(result), f"{self.out}notes.bin was not in the copy of the fleet that this hub was "
+                                             f"restored from, so the hub holds none of its bytes. The task that sent "
+                                             f"it can send it again.")
+        self.assertIn("- notes.bin (1 KB, not in the copy that this hub was restored from)",
+                      self.words(self.read("manager", task=self.ref)))
+        kept, left = hub.backup_outputs()
+        self.assertEqual((sorted(path for path, _, _ in kept), left),
+                         (sorted(set(self.stored_paths()) - {self.out + "notes.bin"}), 1))
+        target = Path(tempfile.mkdtemp(dir=self.root)) / "files"
+        code, _, err = self.fetch_output(str(target))
+        self.assertEqual(code, 0)
+        self.assertIn(f"{self.out}notes.bin: the copy of the fleet that the hub was restored from did not hold it", err)
+        self.assertFalse((target / "notes.bin").exists())
+        self.assertTrue((target / "report.md").exists())
+        self.commit(self.task, {"notes.bin": b"\x00\x01\x02", "report.md": self.REPORT})     # sent again: kept again
+        self.assertEqual(hub.outputs_lost(self.task), set())
+        self.assertEqual(hub.blob_bytes(sha), b"\x00\x01\x02")
+
+    def stored_paths(self):
+        return list(hub.outputs_rows(self.task))
+
+
 class BytesSearch(unittest.TestCase):
     """The search for logins in a file's bytes that are not UTF-8 (bytes_texts), with synthetic logins only. Each test
-    names the bytes in which a login was not found before."""
+    names the bytes in which a login was not found before. A delivered file is searched a window of its bytes at a
+    time (R15: LoginSearch, byte_windows), and each of these files is searched so too, with windows of 1,000 bytes:
+    the answer must be the whole file's."""
 
     LOGINS = ("Synthetic-Secret-Value-123", "Contrase\u00f1a-Sint\u00e9tica-2026", "Pass\u20acword-Synthetic-9",
               "\u041f\u0430\u0440\u043e\u043b\u044c-Synthetic-77", "Zq7-Kp2x", "Tok_en.Syn+the=tic/1~{|}",
@@ -1284,7 +1441,36 @@ class BytesSearch(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
     def found(self, data):
-        return hub.secret_hit(*hub.bytes_texts(data))
+        """secret_hit of the whole file's texts, which the search of a delivered file one window at a time gives as
+        well: the facts that it counts as the bytes come, in pieces of 333 bytes (BytesFacts), make bytes_texts' very
+        texts of one window that holds the whole file, and windows of 1,000 bytes find what the whole file holds."""
+        whole = hub.secret_hit(*hub.bytes_texts(data))
+        facts = hub.BytesFacts()
+        for at in range(0, len(data), 333):
+            facts.update(data[at:at + 333])
+        facts = facts.done()
+        self.assertEqual(hub.window_texts(data, 0, facts), hub.bytes_texts(data))
+        with patch.object(hub, "BYTES_WINDOW", 1000), patch.object(hub, "BYTES_OVERLAP", 64):
+            self.assertEqual(hub.bytes_hold_login([data[at:at + 333] for at in range(0, len(data), 333)], facts),
+                             whole)
+        return whole
+
+    def test_a_login_across_the_edge_of_two_windows_is_found_at_every_place(self):
+        """R15: a delivered file is searched a window at a time, never whole (the hub's memory). The bug: a login that
+        lies across the edge of two windows, a letter of several bytes cut by the edge, which makes a window that is
+        no UTF-8, and a window of UTF-16 that starts in the middle of a unit."""
+        # windows of 1,000 new bytes, the first with the 416 of the overlap (16 for each letter of the longest login)
+        # too: from one place to the next the logins below cross every byte from 900 to 2,500 (a letter of 2 bytes)
+        with patch.object(hub, "BYTES_WINDOW", 1000), patch.object(hub, "BYTES_OVERLAP", 64):
+            for shift in range(450, 1250, 9):
+                line = "\u00e9" * shift + " key: \u041f\u0430\u0440\u043e\u043b\u044c-Synthetic-77 end"
+                for data in (line.encode(), b"\xff\xfe" + (line + "\u20ac").encode("utf-16-le"),
+                             b"\xfe\xff" + ("x" * shift + " key: Synthetic-Secret-Value-123 ").encode("utf-16-be")
+                             + b"\x00"):
+                    facts = hub.BytesFacts().update(data).done()
+                    with self.subTest(shift=shift, data=data[:4]):
+                        self.assertTrue(hub.bytes_hold_login([data[at:at + 333] for at in range(0, len(data), 333)],
+                                                             facts))
 
     def test_a_login_in_utf_16_of_either_byte_order_is_found(self):
         """What PowerShell's > writes, and Notepad's and Excel's "Unicode": each character beside a zero byte, after a

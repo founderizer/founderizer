@@ -46,7 +46,8 @@ KIT = ROOT
 
 # hub.py's constant of each of them: the machine's own file, which a hub with no file of its own uses
 HUB_CONSTANTS = {"attachment_dir": "ATTACH_DIR", "google_file": "GOOGLE_FILE", "github_app": "GITHUB_APP",
-                 "mcp_file": "MCP_FILE", "door_secrets": "DOOR_SECRETS_FILE", "google_key": "GOOGLE_KEY_FILE"}
+                 "mcp_file": "MCP_FILE", "door_secrets": "DOOR_SECRETS_FILE", "google_key": "GOOGLE_KEY_FILE",
+                 "blob_dir": "BLOB_DIR"}
 REAL_FILES = {key: os.path.realpath(getattr(hub, constant)) for key, constant in HUB_CONSTANTS.items()}
 # what the check holds: the sweep and its caller, and each function of hub.py that makes, writes or removes one of them,
 # and the reader of the Google file's key, which a test reads only as its own
@@ -55,7 +56,7 @@ OWN_FILE_FIRST = {"tick": "attachment_dir", "attachment_sweep": "attachment_dir"
                   "github_app_seal_plain": "github_app", "mcp_store": "mcp_file", "mcp_set_aside": "mcp_file",
                   "mcp_seal_plain": "mcp_file", "save_door_secrets": "door_secrets", "google_set_aside": "google_file",
                   "google_key_read": "google_key", "google_key_make": "google_key", "google_key_remove": "google_key",
-                  "google_file_sweep": "google_file", "google_key_sweep": "google_key"}
+                  "google_file_sweep": "google_file", "google_key_sweep": "google_key", "blob_dir": "blob_dir"}
 
 
 def own_attachments(test, folder):
@@ -1129,6 +1130,7 @@ class AttachmentFolder(unittest.TestCase):
         """Each writer, with no file of the test's own and with the machine's own. A folder of this test stands for
         ~/.fleet here, so a check that let a write through would not reach the machine's own."""
         calls = {"attachment_dir": lambda: hub.attachment_dir(),
+                 "blob_dir": lambda: hub.blob_dir(),
                  "google_store": lambda: hub.google_store({"accounts": {}}),
                  "google_set_aside": lambda: hub.google_set_aside(),
                  "google_key_read": lambda: hub.google_key_read(),
@@ -1160,8 +1162,9 @@ class AttachmentFolder(unittest.TestCase):
                 hub.google_store({"accounts": {}})
                 hub.mcp_store({"servers": {}})
                 self.assertTrue(os.path.isdir(hub.attachment_dir()))
+                self.assertTrue(os.path.isdir(hub.blob_dir()))
             self.assertEqual(sorted(os.listdir(os.path.join(self.tmp.name, "own"))),
-                             ["attachments", "google-file.key", "google.json", "mcp.json"])
+                             ["attachments", "blobs", "google-file.key", "google.json", "mcp.json"])
             self.assertEqual(os.listdir(os.path.join(self.tmp.name, "machine")), [])
 
     def test_the_check_names_every_file_that_hub_py_keeps_below_the_home_folder(self):

@@ -251,9 +251,9 @@ class ConfigRef(OwnerAPI):
 
         real_push = hub.kit_push
 
-        def run(argv, *args, **kwargs):
+        def run(argv, *args, **kwargs):     # the write's move of the ref: update-ref in the bare origin (R15)
             done = real_run(argv, *args, **kwargs)
-            if how == "answer" and not cut and "push" in argv:
+            if how == "answer" and not cut and ("push" in argv or "update-ref" in argv):
                 cut.append(argv)
                 return subprocess.CompletedProcess(argv, 128, "", "fatal: the remote end hung up unexpectedly")
             return done
@@ -594,10 +594,10 @@ class ConfigRef(OwnerAPI):
         self.assertEqual((mine.exists(), theirs.exists()), (False, True))
 
     def test_a_write_of_the_hub_takes_no_git_setting_of_its_user(self):
-        """Release's NIT of round 14: the temporary clone, its commit and its push run with code_git's environment (no
-        configuration of the machine or of its user, no variable of the hub's), and the commit pins its author and its
-        committer: git takes author.* over user.*. The bugs: a user's author.name on the fleet's commits, and a user's
-        hooksPath or push setting that fails or changes the hub's write."""
+        """Release's NIT of round 14: the write's git (since R15 its objects, its commit and its move of the ref in the
+        bare origin) runs with code_git's environment (no configuration of the machine or of its user, no variable of
+        the hub's), and the commit pins its author and its committer. The bugs: a user's author.name on the fleet's
+        commits, and a user's hooksPath or push setting that fails or changes the hub's write."""
         home, hooks = self.root / "home", self.root / "home" / "hooks"
         hooks.mkdir(parents=True)
         for name in ("pre-commit", "pre-push"):
@@ -687,8 +687,8 @@ class ConfigRef(OwnerAPI):
 
         real_push = hub.kit_push
 
-        def run(argv, *args, **kwargs):
-            if step == "push" and "push" in argv and not holding.is_set():
+        def run(argv, *args, **kwargs):     # the write's move of the ref: update-ref in the bare origin (R15)
+            if step == "push" and ("push" in argv or "update-ref" in argv) and not holding.is_set():
                 holding.set()
                 go.wait(30)
             return real_run(argv, *args, **kwargs)

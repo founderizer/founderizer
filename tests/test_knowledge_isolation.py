@@ -1,0 +1,295 @@
+"""Who reads the owner's knowledge files and the tasks' delivered files (R15 of the Architecture 100x plan, closing
+SECURITY.md's "Who can read the owner's knowledge files"): the configuration ref that every checkout and every fetch of
+the hub's git service (port 9418 and /code/) holds whole has none of them, an agent reads an owner file only when its
+profile lists it, also with the file's SHA-256 in hand, and the hub's disk holds no byte of them in the clear.
+In-process hub with its own routes on 127.0.0.1 and temporary git repositories; no fleet or AI calls."""
+import contextlib
+import hashlib
+import io
+import json
+import os
+import secrets
+import subprocess
+import tempfile
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import hub
+import test_agent_auth
+from leftovers import scratch_home
+from test_agent_auth import KEYS, SOLO
+
+SECRET = "# Pricing floor\n\nSource: pricing.pdf · added 2026-11-30\n\nNever sell below 41 EUR a seat. Margin note 7731.\n"
+OUTPUT = b"# Delivery\n\nThe supplier contract number is 55-ACME-9917.\n"
+LATER = b"# Brand\n\nSource: brand.pdf \xc2\xb7 added 2026-12-01\n\nThe launch code word is Juniper-4471.\n"
+
+
+def setUpModule():
+    scratch_home()      # no test of this file reads or writes the real ~/.fleet (leftovers.scratch_home)
+
+
+def load_tests(loader, _tests, _pattern):
+    suite = unittest.TestSuite()
+    for cls in (Isolation,):
+        suite.addTests(cls(name) for name in cls.__dict__ if name.startswith("test_"))
+    return suite
+
+
+def git(*args, cwd=None):
+    return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main", *args],
+                          cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def profile(agent, files=()):
+    listed = "".join(f"\n- {path}" for path in files) or "\nNone."
+    return (f"# Profile: {agent}\n\nWritten by the owner. Agents cannot change it.\n\n**Character.** Careful.\n\n"
+            f"**Responsible for.** Checks.\n\n**May do without asking.** Read files.\n\n**Must ask first.** "
+            f"Spending.\n\n**Knowledge files.**\n{listed}\n")
+
+
+class Isolation(test_agent_auth.Routes):
+    """A fleet of before R15 whose configuration ref holds the owner's file knowledge/owner/pricing.md, beside the
+    empty knowledge/owner/.gitkeep of each fleet's first commit (publish.SEEDED): alpha's profile lists it, solo's
+    does not, and solo is a worker with a shell and its own key."""
+
+    def setUp(self):
+        super().setUp()
+        root = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        team = json.loads(json.dumps(hub.TEAM))
+        files = {"team.json": json.dumps(team), "knowledge/services.md": "# Services\n\nShared.\n",
+                 "profiles/alpha.md": profile("alpha", ["knowledge/owner/pricing.md"]),
+                 "profiles/solo.md": profile("solo"), "profiles/beta.md": profile("beta")}
+        seed = root / "seed"
+        for path, text in files.items():
+            (seed / path).parent.mkdir(parents=True, exist_ok=True)
+            (seed / path).write_text(text)
+        git("init", "-q", str(seed))
+        git("add", "-A", cwd=seed)
+        git("commit", "-q", "-m", "seed", cwd=seed)      # main: the code, which never held an owner file
+        git("checkout", "-q", "-b", hub.CONFIG_BRANCH, cwd=seed)
+        (seed / "knowledge/owner").mkdir()
+        (seed / "knowledge/owner/.gitkeep").write_text("")
+        (seed / "knowledge/owner/pricing.md").write_text(SECRET)
+        git("add", "-A", cwd=seed)
+        git("commit", "-q", "-m", "Owner added knowledge/owner/pricing.md", cwd=seed)
+        self.origin = root / "origin.git"       # what the git service (9418) and /code/ serve: the checkout's origin
+        git("clone", "-q", "--bare", str(seed), str(self.origin))
+        self.kit = root / "kit"
+        git("clone", "-q", "-b", hub.CONFIG_BRANCH, str(self.origin), str(self.kit))
+        hub.CFG.update(team_path=str(self.kit / "team.json"), artifact_repo=str(self.kit))
+        self.addCleanup(hub.CFG.pop, "team_path", None)
+        self.addCleanup(hub.CFG.pop, "artifact_repo", None)
+        hub._revision_cache.update(at=0.0, value=None)
+        hub.KNOWLEDGE_CACHE = (None, [])
+        self.register("solo", "alpha")
+        self.said = io.StringIO()
+        with contextlib.redirect_stdout(self.said):
+            hub.settle_owner_knowledge()        # the hub's first start of R15
+        self.sha = hashlib.sha256(SECRET.encode()).hexdigest()
+        self.clones = Path(tempfile.mkdtemp(dir=self.tmp.name))
+
+    def clone(self):
+        """A whole clone of what the git service and /code/ serve, as a machine or a session makes one."""
+        place = tempfile.mkdtemp(dir=self.clones)
+        git("clone", "-q", "--mirror", str(self.origin), place)
+        return place
+
+    def blob(self, agent, sha, source, token):
+        req = urllib.request.Request(f"{self.base}/helper/blobs/{agent}/{sha}", headers={
+            "Authorization": "Bearer " + token, "X-Test-Source": source})
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            with opener.open(req, timeout=30) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, e.read()
+
+    def test_a_clone_of_the_served_repository_holds_no_owner_file_and_no_new_task_file(self):
+        """The bug: the owner's files and each task's files on the configuration ref, which every checkout and every
+        fetch of port 9418 and /code/ holds, whatever an agent's profile says."""
+        tid = hub.ins("INSERT INTO tasks(title,owner,requester,state,created) VALUES('Contract','solo','manager',"
+                      "'working',?)", (hub.now(),))
+        hub.commit_outputs("solo", hub.q1("SELECT * FROM tasks WHERE id=?", (tid,)),
+                           {f"outputs/T-{tid}/contract.md": OUTPUT})
+        hub.knowledge_add("knowledge/owner/brand.md", LATER)        # an owner file of after R15
+        hub.knowledge_replace("knowledge/owner/pricing.md", "Never sell below 46 EUR a seat. Floor note 5512.")
+        mirror = self.clone()
+        for ref in git("for-each-ref", "--format=%(refname)", cwd=mirror).split("\n"):
+            tree = git("ls-tree", "-r", "--name-only", ref, cwd=mirror).split("\n")
+            self.assertEqual([p for p in tree if p.startswith("knowledge/owner/") and p != hub.OWNER_SEED], [], ref)
+            self.assertEqual([p for p in tree if p.startswith("outputs/")], [], ref)
+        self.assertEqual(git("log", "-1", "--format=%s", hub.CONFIG_BRANCH, cwd=mirror), hub.OWNER_MOVE_MESSAGE)
+        # every object of the mirror, the history's too (git rev-list --all --objects), read whole: none holds a task
+        # file or the text of an owner file written after R15, new or changed
+        listed = git("rev-list", "--all", "--objects", cwd=mirror).split("\n")
+        objects = subprocess.run(["git", "cat-file", "--batch"], cwd=mirror, capture_output=True, check=True,
+                                 input="".join(line.split(" ")[0] + "\n" for line in listed).encode()).stdout
+        self.assertGreater(len(listed), 8)
+        self.assertIn(b"Margin note 7731", objects)                     # the text of before R15 stays in the history
+        for text in (OUTPUT[-30:], b"Juniper-4471", b"Floor note 5512"):
+            self.assertNotIn(text, objects)
+        # the hub's own checkout follows the ref: no owner file on its disk either
+        self.assertFalse((self.kit / "knowledge/owner/pricing.md").exists())
+        # and the catalog still has it, from the store, for those who may read it
+        self.assertIn("knowledge/owner/pricing.md", [k["path"] for k in hub.knowledge_entries()])
+
+    def test_an_agent_that_its_profile_does_not_grant_reads_the_file_neither_by_a_tool_nor_by_its_sha256(self):
+        """The bug: a worker with a shell reads an owner file that its profile does not list, through the hub's tools
+        or by naming the file's blob to its helper's route, a name that a list or a log could give it."""
+        # each through the hub's MCP dispatch, in a task session of the agent's own (its context)
+        mine, theirs = ("test-generation", f"T-{self.task('solo')}", 1), ("test-generation", f"T-{self.task('alpha')}", 1)
+        text, error = hub.call_tool("solo", "read_knowledge", {"path": "knowledge/owner/pricing.md"}, mine)
+        self.assertTrue(error, text)
+        self.assertIn("is not a knowledge file that you may use", text)
+        self.assertNotIn("41 EUR", text)
+        text, error = hub.call_tool("solo", "search_knowledge", {"query": "sell below seat"}, mine)
+        self.assertNotIn("41 EUR", text)
+        self.assertNotIn("pricing.md", text)
+        self.assertEqual(self.blob("solo", self.sha, SOLO, KEYS["solo"]),
+                         (403, b'{"error": "this is no file that the hub gives this agent"}'))
+        self.assertEqual(self.blob("solo", "0" * 64, SOLO, KEYS["solo"])[0], 403)     # one answer for none and no
+        # the agent that its profile grants reads it both ways; another's key from its machine reads nothing
+        text, error = hub.call_tool("alpha", "read_knowledge", {"path": "knowledge/owner/pricing.md"}, theirs)
+        self.assertFalse(error, text)
+        self.assertIn("41 EUR", text)
+        self.assertEqual(self.blob("alpha", self.sha, test_agent_auth.BOX, KEYS["alpha"]), (200, SECRET.encode()))
+        self.assertEqual(self.blob("alpha", self.sha, SOLO, KEYS["solo"])[0], 403)
+        self.assertEqual(self.blob("solo", self.sha, SOLO, KEYS["alpha"])[0], 403)
+
+    def test_a_send_of_uploaded_bytes_says_nothing_of_whether_an_owner_file_holds_them(self):
+        """The bug (the R15 readers' round 2: A's finding 2, B's B2-1): solo's shell holds its helper's key. It uploads
+        its guesses of the text of an owner file that its profile does not list, each upload with the same answer, and
+        names them in a send of its own task's folder later: once the hourly sweep had taken every blob that no row
+        names, or the owner's change had dropped the old text at once, the one guess that the send did not find
+        "missing" was the file's text. A send names only the uploads of the last BLOB_HELD_LIFE seconds, and no drop
+        takes their blobs before."""
+        self.addCleanup(hub.BLOB_HELD.pop, "solo", None)
+        self.addCleanup(hub.BLOB_SENT.pop, "solo", None)
+        tid = self.task("solo")
+        guess = SECRET.replace("41 EUR", "42 EUR").encode()
+        right, wrong = self.sha, hashlib.sha256(guess).hexdigest()
+
+        def upload(data):
+            req = urllib.request.Request(f"{self.base}/helper/blobs/solo/{hashlib.sha256(data).hexdigest()}", data=data,
+                                         method="PUT", headers={"Authorization": "Bearer " + KEYS["solo"],
+                                                                "X-Test-Source": SOLO,
+                                                                "Content-Type": "application/octet-stream"})
+            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=30) as r:
+                return r.status
+
+        def send(sha):
+            """solo's send of its task's folder that names the blob: its answer, with the blob's name taken out."""
+            token = secrets.token_urlsafe(16)
+            hub.OUTPUTS[token] = {"agent": "solo", "task": tid, "answer": None, "gave_up": False, "late": False}
+            self.addCleanup(hub.OUTPUTS.pop, token, None)
+            code, said = self.call("/helper/outputs/solo", {"outputs": token, "task": f"T-{tid}", "files": [
+                {"path": f"outputs/T-{tid}/guess.md", "sha256": sha}]}, source=SOLO, token=KEYS["solo"])
+            return code, json.loads(json.dumps(said).replace(sha, "<sha256>"))
+
+        def aged():
+            """An hour and a minute on, for the uploads and their blobs; then the sweep."""
+            old = hub.now() - hub.BLOB_SWEEP_AFTER - 60
+            for sha in (right, wrong):
+                hub.blob_held_add("solo", sha, hub.blob_held("solo", sha), old)
+                os.utime(hub.blob_path(sha), (old, old))
+            hub.kv_set("blob_sweep_at", 0)
+            hub.blob_sweep(hub.now())
+        self.assertEqual([upload(SECRET.encode()), upload(guess)], [200, 200])
+        aged()
+        self.assertEqual((hub.blob_there(right), hub.blob_there(wrong)), (True, False))     # the owner's file stays
+        first = f"outputs/T-{tid}/guess.md: send its bytes first, to /helper/blobs/solo/<sha256>"
+        self.assertEqual([send(right), send(wrong)], [(409, {"error": first, "missing": "<sha256>"})] * 2)
+        # new uploads, and the owner changes the file away from the guessed text while a send may name them
+        self.assertEqual([upload(SECRET.encode()), upload(guess)], [200, 200])
+        hub.knowledge_replace("knowledge/owner/pricing.md", "Never sell below 47 EUR a seat.")
+        self.assertEqual([send(right), send(wrong)], [(200, {"taken": True})] * 2)
+        aged()
+        self.assertFalse(hub.blob_there(right))         # the old text leaves the disk once no send can name it
+
+    def test_the_hubs_disk_holds_no_plain_byte_of_an_owner_file_or_a_task_file(self):
+        tid = hub.ins("INSERT INTO tasks(title,owner,requester,state,created) VALUES('Contract','solo','manager',"
+                      "'working',?)", (hub.now(),))
+        hub.commit_outputs("solo", hub.q1("SELECT * FROM tasks WHERE id=?", (tid,)),
+                           {f"outputs/T-{tid}/contract.md": OUTPUT})
+        raw = b"".join(p.read_bytes() for p in Path(hub.blob_dir()).rglob("*") if p.is_file())
+        self.assertGreater(len(raw), len(SECRET) + len(OUTPUT))
+        for part in (b"41 EUR", b"Margin note 7731", b"55-ACME-9917", SECRET.encode()[:20]):
+            self.assertNotIn(part, raw)
+        self.assertEqual(hub.owner_knowledge_bytes("knowledge/owner/pricing.md"), SECRET.encode())
+
+    def test_an_owner_write_never_reaches_the_configuration_ref(self):
+        """Every writer of the owner's files goes through commit_kit_file: a change, a new file and a removal keep the
+        ref as it is, and the catalog and the readers see the store."""
+        head = git("rev-parse", hub.CONFIG_BRANCH, cwd=self.origin)
+        hub.knowledge_add("knowledge/owner/brand.md", b"# Brand\n\nSource: brand.pdf \xc2\xb7 added 2026-12-01\n\nBlue.\n")
+        hub.knowledge_replace("knowledge/owner/pricing.md", "Never sell below 45 EUR a seat.")
+        self.assertEqual(git("rev-parse", hub.CONFIG_BRANCH, cwd=self.origin), head)
+        self.assertIn("45 EUR", hub.knowledge_text(next(k for k in hub.knowledge_entries()
+                                                        if k["path"] == "knowledge/owner/pricing.md")))
+        old = self.sha
+        self.assertFalse(hub.blob_there(old))                           # the old text is gone from the disk at once
+        hub.commit_kit_file("knowledge/owner/brand.md", None, "Owner deleted knowledge/owner/brand.md")
+        self.assertNotIn("knowledge/owner/brand.md", [k["path"] for k in hub.knowledge_entries()])
+        self.assertEqual(git("rev-parse", hub.CONFIG_BRANCH, cwd=self.origin), head)
+
+    def test_a_text_that_the_hub_took_off_the_ref_never_comes_back_over_a_delete(self):
+        """The Door area's MUST M1 of the knowledge store's design: an older hub's write or the revert of an undo
+        puts a text of an owner file back on the configuration ref after the owner deleted the file. The bug: the next
+        look takes it into the store, and a file that the owner deleted, maybe for what it held, is back."""
+        hub.commit_kit_file("knowledge/owner/pricing.md", None, "Owner deleted knowledge/owner/pricing.md")
+        self.assertIsNone(hub.owner_knowledge_bytes("knowledge/owner/pricing.md"))
+        new = "# New plan\n\nSource: plan.pdf \u00b7 added 2026-12-01\n\nA text of an older hub.\n".encode()
+        hub.kit_commit_again({"knowledge/owner/pricing.md": SECRET.encode(), "knowledge/owner/new.md": new},
+                             "An older hub wrote owner files", None, None, None, None)
+        self.assertEqual(set(hub.owner_ref_files(hub.kit_revision(fresh=True))),
+                         {"knowledge/owner/pricing.md", "knowledge/owner/new.md", hub.OWNER_SEED})
+        hub.settle_owner_knowledge(start=False)
+        self.assertEqual(list(hub.owner_ref_files(hub.kit_revision(fresh=True))), [hub.OWNER_SEED])
+        self.assertIsNone(hub.owner_knowledge_bytes("knowledge/owner/pricing.md"))     # the deleted file stays gone
+        self.assertEqual(hub.owner_knowledge_bytes("knowledge/owner/new.md"), new)    # a text never seen moves in
+
+    def test_the_seeded_gitkeep_stays_with_no_warning_and_a_stray_name_is_named(self):
+        """Every fleet's first commit holds the empty knowledge/owner/.gitkeep (publish.SEEDED), which no hub write
+        makes. The bug (the R15 second reader's L1): each start and each look of the knowledge pages, every 15
+        minutes, printed the warning that SECURITY.md keeps for a stray file, for ever; a name that no hub write
+        makes is still named."""
+        self.assertNotIn("WARNING", self.said.getvalue())
+        self.assertIn(hub.OWNER_SEED, hub.owner_ref_files(hub.kit_revision(fresh=True)))
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            hub.settle_owner_knowledge(start=False)
+        self.assertEqual(said.getvalue(), "")
+        clone = tempfile.mkdtemp(dir=self.clones)
+        git("clone", "-q", "-b", hub.CONFIG_BRANCH, str(self.origin), clone)
+        Path(clone, "knowledge/owner/prices.csv").write_text("seat,41\n")
+        git("add", "-A", cwd=clone)
+        git("commit", "-q", "-m", "a file of no hub write", cwd=clone)
+        git("push", "-q", "origin", hub.CONFIG_BRANCH, cwd=clone)
+        git("pull", "-q", "--ff-only", cwd=self.kit)
+        hub._revision_cache.update(at=0.0, value=None)
+        with contextlib.redirect_stdout(said):
+            hub.settle_owner_knowledge(start=False)
+        self.assertIn(f"WARNING: 1 file(s) of {hub.OWNER_KNOWLEDGE} on the configuration ref have a name that no hub "
+                      f"write makes", said.getvalue())
+
+    def test_a_helper_with_no_registered_key_gets_no_stored_file(self):
+        """The Door area's MUST M5: the address rule of a key-less agent alone on its machine gives no stored file,
+        because every OS user, VM or container behind that address has it."""
+        tid = self.task("solo")
+        hub.commit_outputs("solo", hub.q1("SELECT * FROM tasks WHERE id=?", (tid,)),
+                           {f"outputs/T-{tid}/contract.md": OUTPUT})
+        sha = hashlib.sha256(OUTPUT).hexdigest()
+        self.assertEqual(self.blob("solo", sha, SOLO, KEYS["solo"]), (200, OUTPUT))
+        self.assertEqual(self.owner_key("solo", delete=True)[0], 200)
+        req = urllib.request.Request(f"{self.base}/helper/blobs/solo/{sha}", headers={"X-Test-Source": SOLO})
+        with self.assertRaises(urllib.error.HTTPError) as refused:
+            urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=30)
+        with refused.exception as answer:
+            self.assertEqual((answer.code, json.loads(answer.read())["auth"]), (403, "key_required"))
+
+
+if __name__ == "__main__":
+    unittest.main()

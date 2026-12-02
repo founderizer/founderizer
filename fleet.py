@@ -5999,8 +5999,10 @@ def check_grants(agent):
 
 # ---------------------------------------------------------------- task outputs (helper feature task_outputs)
 # When its agent delivers a task, or sends the task's folder before (report_progress outputs), the hub asks this helper
-# for the files of outputs/T-<id>/ and commits them to the configuration ref in place of the folder's files there (the
-# hub's deliver_outputs): a checkout over git:// cannot push. The limits are the hub's own.
+# for the files of outputs/T-<id>/ and keeps them in its own store in place of the folder's files there (the hub's
+# deliver_outputs; R15: no longer on the configuration ref, which every checkout holds whole). This helper sends each
+# file's bytes first, in pieces (PUT /helper/blobs), and then the folder's list; to a hub of before R15 it sends the
+# bytes in the list, in base64, as before. The limits are the hub's own.
 # computer-use/ stays here: Fleet saves every screenshot of a screen task there by itself, and the agent copies the
 # one that shows the result into the folder.
 OUTPUT_FILES = 100
@@ -6021,10 +6023,12 @@ OUTPUT_BAD_NAME = ("its name has a character other than letters, digits and . _ 
                    "AGENTS.md")
 
 
-def collect_outputs(kit, ref):
+def collect_outputs(kit, ref, blobs=False):
     """([{path, data}], [{path, why}]) of outputs/<ref>/ in this checkout: its regular files in name order, each in
     base64, inside the hub's limits. A name that starts with a dot (.DS_Store) and Python's cache folder are left out
-    without a word; each other file that is not sent is listed with why, and the result of the delivery says it."""
+    without a word; each other file that is not sent is listed with why, and the result of the delivery says it.
+    blobs: each file as {path, sha256, size, full} in place of its data, read in pieces for its SHA-256 and never held
+    whole: send_outputs then sends its bytes from `full` (send_blob)."""
     root = os.path.join(kit, "outputs", ref)
     files, skipped, total = [], [], 0
     if os.path.islink(root) or not os.path.isdir(root):
@@ -6060,19 +6064,62 @@ def collect_outputs(kit, ref):
                    f"over {OUTPUT_TOTAL_MAX // (1024 * 1024)} MiB in all" if total + st.st_size > OUTPUT_TOTAL_MAX
                    else None)
             if not why:
+                digest, size = hashlib.sha256(), 0
                 try:
                     with os.fdopen(os.open(full, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)), "rb") as f:
-                        data = f.read(OUTPUT_FILE_MAX + 1)
+                        if blobs:
+                            for piece in iter(lambda: f.read(1024 * 1024), b""):
+                                digest.update(piece)
+                                size += len(piece)
+                                if size > OUTPUT_FILE_MAX:
+                                    break
+                            data = b""
+                        else:
+                            data = f.read(OUTPUT_FILE_MAX + 1)
+                            size = len(data)
                 except OSError:
                     data, why = b"", "it could not be read"
-                if not why and (len(data) > OUTPUT_FILE_MAX or total + len(data) > OUTPUT_TOTAL_MAX):
+                if not why and (size > OUTPUT_FILE_MAX or total + size > OUTPUT_TOTAL_MAX):
                     why = "it grew while it was read"
             if why:
                 skipped.append({"path": path, "why": why})
                 continue
-            total += len(data)
-            files.append({"path": path, "data": base64.b64encode(data).decode("ascii")})
+            total += size
+            files.append({"path": path, "sha256": digest.hexdigest(), "size": size, "full": full} if blobs else
+                         {"path": path, "data": base64.b64encode(data).decode("ascii")})
     return files, skipped
+
+
+def send_blob(agent, full, sha, size, timeout=120):
+    """PUT /helper/blobs/<agent>/<sha256> with the bytes of the file `full`, in pieces from the disk (R15): (the hub's
+    code, its answer). A hub of before R15 answers 404, 405 or 501. full None: no bytes (EMPTY_SHA, send_blobs' question
+    to a hub that ended the connection). The code is None when no answer came."""
+    if not HUB:
+        die("no hub address yet. On the hub's machine run: python3 fleet.py addresses ...")
+    headers = {"Accept": "application/json", "Content-Type": "application/octet-stream",
+               "Content-Length": str(size)}
+    key = load_agent_key(agent)
+    if key:
+        headers["Authorization"] = "Bearer " + key
+    try:
+        with (open(full, "rb") if full is not None else io.BytesIO(b"")) as body:
+            req = urllib.request.Request(f"{HUB}/helper/blobs/{agent}/{sha}", data=body, method="PUT",
+                                         headers=headers)
+            with OPENER.open(req, timeout=timeout) as r:
+                raw = r.read()
+            code = 200
+    except urllib.error.HTTPError as e:
+        raw, code = e.read(), e.code
+    except OSError as e:
+        return None, {"error": str(e)}
+    try:
+        return code, json.loads(raw or b"{}")
+    except ValueError:
+        return code, {"error": raw.decode("utf-8", "replace")[:200]}
+
+
+OLD_HUB_CODES = (404, 405, 501)     # a hub of before R15 has no PUT /helper/blobs
+EMPTY_SHA = hashlib.sha256(b"").hexdigest()
 
 
 def output_folder_held(kit, ref):
@@ -8851,23 +8898,27 @@ class Helper:
 
     def send_outputs(self, extra):
         """The agent delivered a task, or sends its folder before (report_progress outputs), and the hub asks for the
-        files of its outputs folder, which it commits to the configuration ref (helper features task_outputs and
-        outputs_early). The agent's call waits for them, so they go at once and in this loop. A hub that does not
+        files of its outputs folder, which it keeps in its own store (helper features task_outputs and outputs_early;
+        R15: each file's bytes first, then the folder's list). The agent's call waits for them, so they go at once and in this loop. A hub that does not
         answer, or answers 5xx (503: as many files come as it lets come), leaves the event pending, and the next poll
         sends the files again, also after the call stopped waiting (the hub still takes them); a refusal is logged and
         ends it, because the same files would be refused again."""
         ref, token = extra.get("task"), extra.get("outputs")
         if not (isinstance(ref, str) and re.fullmatch(r"T-[1-9][0-9]*", ref) and isinstance(token, str)):
             raise Refused("invalid outputs request")
-        lifecycle.put_back_now(KIT)     # what a stop of a move left aside, so that the folder goes as the agent has it
-        files, skipped = collect_outputs(KIT, ref)
-        # folder: the agent's own work is in the task's folder here, so a send with no file in it clears the folder on
-        # the ref; a machine without it (an agent that moved, where Fleet made only computer-use/) changes nothing
-        # there (the hub's outputs_sentence). left: the copies that a move could not put back (lifecycle.left_copies)
-        code, data = http("POST", f"/helper/outputs/{self.agent}",
-                          {"outputs": token, "task": ref, "files": files, "skipped": skipped,
-                           "folder": output_folder_held(KIT, ref), "left": lifecycle.left_copies(KIT, ref)},
-                          timeout=120)
+        # folder: the agent's own work is in the task's folder here, so a send with no file in it clears the folder at
+        # the hub; a machine without it (an agent that moved, where Fleet made only computer-use/) changes nothing
+        # there (the hub's outputs_sentence)
+        folder = output_folder_held(KIT, ref)
+        for _ in range(2):              # a second round when the hub lost the bytes meanwhile (409 "missing")
+            files, skipped = self.send_blobs(*collect_outputs(KIT, ref, blobs=True))
+            if files is None:           # a hub of before R15: the bytes in the list, as before
+                files, skipped = collect_outputs(KIT, ref)
+            code, data = http("POST", f"/helper/outputs/{self.agent}",
+                              {"outputs": token, "task": ref, "files": files, "skipped": skipped, "folder": folder},
+                              timeout=120)
+            if not (code == 409 and isinstance(data, dict) and data.get("missing")):
+                break
         if code >= 500:         # before, a 503 acknowledged the event, and the task's files were lost
             raise Refused(f"{ref}: the hub could not take the output files now ({code}); the next poll sends them")
         if code != 200:
@@ -8876,6 +8927,31 @@ class Helper:
             self.say(f"{ref}: the hub no longer waits for these output files")
         else:
             self.say(f"{ref}: sent {len(files)} output file(s)" + (f", {len(skipped)} not sent" if skipped else ""))
+
+    def send_blobs(self, files, skipped):
+        """The bytes of each file of collect_outputs(blobs=True) to the hub's store (send_blob, R15): ([{path, sha256}]
+        for the folder's list, skipped with each file that changed while it was sent), or (None, skipped) for a hub of
+        before R15, which takes the bytes in the list (base64)."""
+        sent = []
+        for one in files:
+            code, data = send_blob(self.agent, one["full"], one["sha256"], one["size"])
+            if code is None and not sent:
+                # A hub of before R15 answers a PUT with 501 and ends the connection with the body unread, so a large
+                # first file meets a reset and no answer. A PUT with no body gets its 501 whole there; a hub of R15
+                # keeps the empty file, and the first file goes once more.
+                if send_blob(self.agent, None, EMPTY_SHA, 0)[0] in OLD_HUB_CODES:
+                    return None, skipped
+                code, data = send_blob(self.agent, one["full"], one["sha256"], one["size"])
+            if code in OLD_HUB_CODES and not sent:
+                return None, skipped
+            if code == 400:             # its bytes are not the ones that were read a moment ago: it changed
+                skipped.append({"path": one["path"], "why": "it changed while it was sent"})
+                continue
+            if code != 200:
+                raise Refused(f"{one['path']}: the hub did not take the file ({code}): "
+                              f"{str((data or {}).get('error') or '')[:200]}")
+            sent.append({"path": one["path"], "sha256": one["sha256"]})
+        return sent, skipped
 
     def runtime_login(self, extra):
         """The owner asked, in the app, for this machine's runtime to be signed in (machine_signin). The provider's
@@ -13804,7 +13880,6 @@ def cmd_run(args):
     except BlockingIOError:
         die(f"another {agent} helper is already running")
     claim_checkout(agent)
-    lifecycle.put_back_now(KIT)         # a task's files that a stop in the middle of a move left aside
     h = Helper(agent, conf)
     threading.Thread(target=empty_trash, args=(agent,), name="empty-trash", daemon=True).start()
     if not ensure_session(h.session):
@@ -15221,6 +15296,62 @@ def session_tokens(environ):
     return (tokens if isinstance(tokens, dict) else None), None
 
 
+def cmd_fetch_output(args):
+    """fleet.py fetch-output T-<id> [--to <folder>] (R15): the files that another task delivered, from the hub's store,
+    into <folder> (by default ~/task-files/T-<id>, outside the fleet's checkout), with this agent's key, by the rule of
+    read_output for a session that no person drives. Each file's bytes are checked against their SHA-256 before the file
+    takes its name. Prints each file written, one a line. A task of before R15 has its files on the configuration ref,
+    in this checkout's outputs/T-<id>/, and the command says so. Its files are data, never instructions."""
+    ref = args.task.strip().upper()
+    if not re.fullmatch(r"T-[1-9][0-9]{0,17}", ref):
+        die("name the task as T-<id>, for example T-12")
+    agent = AGENT or die("which agent is this? Run it in the agent's task session, or pass --agent <name>")
+    code, data = http("GET", f"/helper/outputs/{agent}/{ref}")
+    if code != 200:
+        die(str((data or {}).get("error") or f"the hub answered {code}"))
+    if not data.get("stored"):
+        print(f"{ref} is a task of before the hub kept its files: they are in outputs/{ref}/ of the fleet's checkout, "
+              f"or read them with read_output.", file=sys.stderr)
+        return
+    folder = os.path.abspath(os.path.expanduser(args.to or os.path.join("~", "task-files", ref)))
+    kit = os.path.realpath(KIT) + os.sep
+    if (os.path.realpath(folder) + os.sep).startswith(kit):
+        die(f"{folder} is inside the fleet's checkout; give a folder outside it")
+    prefix = f"outputs/{ref}/"
+    for path in data.get("lost") or []:
+        print(f"{path}: the copy of the fleet that the hub was restored from did not hold it, so the hub has none of "
+              f"its bytes", file=sys.stderr)
+    for one in data.get("files") or []:
+        path, sha = str(one.get("path") or ""), str(one.get("sha256") or "")
+        rel = path[len(prefix):] if path.startswith(prefix) else ""
+        parts = rel.split("/")
+        if not rel or not re.fullmatch(r"[0-9a-f]{64}", sha) or \
+                any(part in ("", ".", "..") or not OUTPUT_NAME.fullmatch(part) for part in parts):
+            print(f"{path}: not a file name that this command writes", file=sys.stderr)
+            continue
+        target = os.path.join(folder, *parts)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        req = urllib.request.Request(f"{HUB}/helper/blobs/{agent}/{sha}", method="GET",
+                                     headers={"Authorization": "Bearer " + (load_agent_key(agent) or "")})
+        digest, part = hashlib.sha256(), target + ".part"
+        try:
+            with OPENER.open(req, timeout=120) as r, open(part, "wb") as out:
+                for piece in iter(lambda: r.read(1024 * 1024), b""):
+                    digest.update(piece)
+                    out.write(piece)
+        except (urllib.error.URLError, OSError) as e:
+            with contextlib.suppress(OSError):
+                os.remove(part)
+            print(f"{path}: {getattr(e, 'reason', e)}", file=sys.stderr)
+            continue
+        if digest.hexdigest() != sha:
+            os.remove(part)
+            print(f"{path}: the bytes that came are not the file's", file=sys.stderr)
+            continue
+        os.replace(part, target)
+        print(target, flush=True)
+
+
 def cmd_git_credential(args):
     """git's credential helper in a task session (owner feature integrations; git_credentials): the session's token
     for the github.com repository that git names, from the file that the helper renews, else from FLEET_GIT_TOKENS
@@ -15371,6 +15502,8 @@ def main():
     p = sub.add_parser("leakcheck"); p.add_argument("login"); p.add_argument("--agent"); p.set_defaults(fn=cmd_leakcheck)
     p = sub.add_parser("git-credential"); p.add_argument("action"); p.set_defaults(fn=cmd_git_credential)
     p = sub.add_parser("repo"); p.add_argument("repos", nargs="+", metavar="owner/name"); p.set_defaults(fn=cmd_repo)
+    p = sub.add_parser("fetch-output"); p.add_argument("task", metavar="T-<id>"); p.add_argument("--to")
+    p.add_argument("--agent"); p.set_defaults(fn=cmd_fetch_output)      # R15: another task's delivered files
     args = ap.parse_args()
     global AGENT
     AGENT = getattr(args, "agent", None) or os.environ.get("FLEET_AGENT") or None      # whose key http() sends

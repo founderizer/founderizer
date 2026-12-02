@@ -1904,33 +1904,28 @@ class KnowledgeWrite(Base):
         nothing: the write said that it was done. A hub on Linux keeps both names, or a folder knowledge/Suppliers.md
         beside the file, and every checkout on a Mac holds the two as one, sees its own change in it and takes no
         release after it. The index of that Linux hub is
-        made here with update-index, which a Mac's disk does not change. A file that is there keeps its name, and a
-        restore (no allow) keeps the names of its copy."""
+        checked here from its folders' entries, as the hub's write reads them. A file that is there keeps its name,
+        and a restore (no allow) keeps the names of its copy."""
         said, error = self.write(path="knowledge/Suppliers.md", text="# Suppliers\n\nAcme.\n", why="Acme.")
         self.assertTrue(error, said)
         self.assertIn("knowledge/suppliers.md, so write that name", said)
         self.assertNotIn("again with the same request_id", said)           # the same name is refused at each try
         self.assertEqual(self.file(), "# Suppliers\n\nStripe: through the dashboard.\n")
         self.assertEqual(self.head(), self.seeded)
-        linux = self.root / "linux"
-        git("clone", "-q", str(self.kit), str(linux))
-        blob = git("rev-parse", "HEAD:knowledge/suppliers.md", cwd=linux)
-        git("update-index", "--add", "--cacheinfo", f"100644,{blob},knowledge/Suppliers.md", cwd=linux)
-
-        def tgit(*args):            # as commit_kit_file's own: (exit code, output, errors) in that clone
-            r = subprocess.run(["git", *args], cwd=linux, capture_output=True, text=True)
-            return r.returncode, r.stdout.strip(), r.stderr.strip()
+        # The hub's write of R15 (kit_tree_commit) has no disk: the names that it checks are each folder's entries
+        # before the write and after it, as a Linux hub's index holds them, where both names can stand
+        before = {"": {"knowledge"}, "knowledge": {"suppliers.md"}}
+        after = {"": {"knowledge"}, "knowledge": {"suppliers.md", "Suppliers.md"}}
         with self.assertRaises(hub.Refusal) as refused:
-            hub.kit_names(tgit, ["knowledge/Suppliers.md"], True)
+            hub.kit_names(before, after, ["knowledge/Suppliers.md"], True)
         self.assertEqual(refused.exception.status, 422)
         self.assertIn("knowledge/suppliers.md, so write that name", str(refused.exception))
-        hub.kit_names(tgit, ["knowledge/Suppliers.md"], False)
-        hub.kit_names(tgit, ["knowledge/suppliers.md"], True)
+        hub.kit_names(before, after, ["knowledge/Suppliers.md"], False)
+        hub.kit_names(before, after, ["knowledge/suppliers.md"], True)
         # a folder named as the file: a Mac's checkout holds the two as one too
-        git("update-index", "--force-remove", "knowledge/Suppliers.md", cwd=linux)
-        git("update-index", "--add", "--cacheinfo", f"100644,{blob},knowledge/Suppliers.md/eu.md", cwd=linux)
         with self.assertRaises(hub.Refusal) as refused:
-            hub.kit_names(tgit, ["knowledge/Suppliers.md/eu.md"], True)
+            hub.kit_names(before, {"": {"knowledge"}, "knowledge": {"suppliers.md", "Suppliers.md"},
+                                   "knowledge/Suppliers.md": {"eu.md"}}, ["knowledge/Suppliers.md/eu.md"], True)
         self.assertIn("the folder knowledge/Suppliers.md of knowledge/Suppliers.md/eu.md", str(refused.exception))
 
     def test_no_agent_writes_a_knowledge_file_named_agents_md(self):

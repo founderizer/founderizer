@@ -3237,12 +3237,14 @@ class HubUpdates(Repositories, HubRoutes):
         hub.touch("vps")
         return tid
 
-    def test_a_delivery_while_its_turn_runs_keeps_its_files_on_the_ref_beside_a_landed_push(self):
+    def test_a_delivery_while_its_turn_runs_keeps_its_files_beside_a_landed_push(self):
         """The audit's worst effect, for an agent: a push landed with no answer, and an agent delivers files during its
         own turn. Refused, its delivery would go through without its files the second time, because the release waits
-        for a moment that its own turn prevents. The write takes the release in and its files land on top of it; no
-        new session starts from then on the old process; the look while the turn runs puts nothing in place; the first
-        tick at which no turn runs does, and the session that waited starts then."""
+        for a moment that its own turn prevents. Since R15 its files go to the hub's store and not onto the ref, so the
+        release does not stop them, and read_output reads them after it. An owner's write onto the ref in that turn
+        takes the release in and lands on top of it; no new session starts from then on the old process; the look
+        while the turn runs puts nothing in place; the first tick at which no turn runs does, and the session that
+        waited starts then."""
         restarts = []
         with patch.object(hub, "restart_hub_soon", lambda *args, **kw: restarts.append(args)):
             self.run_update(self.publish(self.code(2)), run=self.cut_push())
@@ -3252,8 +3254,11 @@ class HubUpdates(Repositories, HubRoutes):
             path = f"outputs/{hub.tref(tid)}/report.txt"
             said = hub.outputs_sentence("vps", hub.q1("SELECT * FROM tasks WHERE id=?", (tid,)),
                                         {"files": {path: b"the report\n"}, "skipped": []}, completed=True)
-            self.assertIn("Its files are on the configuration ref", said)
-            self.assertEqual(git("show", f"{hub.CONFIG_BRANCH}:{path}", cwd=self.origin), "the report")
+            self.assertIn("Its files are on the hub as ", said)
+            self.assertEqual(self.ref(hub.CONFIG_BRANCH), landed)
+            profile = PROFILE + "\nMore.\n"
+            hub.commit_kit_file("profiles/vps.md", profile.encode(), "Owner changed vps")
+            self.assertEqual(git("show", f"{hub.CONFIG_BRANCH}:profiles/vps.md", cwd=self.origin), profile.strip())
             self.assertEqual(git("rev-parse", hub.CONFIG_BRANCH + "^", cwd=self.origin), landed)
             later = self.task_for()
             self.assertEqual(self.starts(), [], "a session started on the old process beside the new files")
@@ -3266,6 +3271,8 @@ class HubUpdates(Repositories, HubRoutes):
             self.finish()
         self.assertEqual((self.newest()["state"], restarts), (releases.DONE, [(self.pinned, self.head())]))
         self.assertEqual(self.starts(), [hub.tref(later)])
+        self.assertEqual({e[4]: hub.output_bytes(e[2]) for e in hub.task_output_entries(tid, hub.tref(tid))},
+                         {path: b"the report\n"})
 
     def test_a_failed_follow_that_the_checkout_took_in_holds_new_sessions_until_the_first_idle_tick(self):
         """The row failed at the follow, and then this checkout took the release in by another way than the look: a

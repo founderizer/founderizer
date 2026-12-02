@@ -545,6 +545,8 @@ class Columns(unittest.TestCase):
     NOT_AGENTS = {
         ("agent_keys", "agent"): "the key follows the name only with its server's job (hub.rename_rows)",
         ("server_made", "by"): "the SHA-256 of the client key that signed a server's record (F17 SP1)",
+        ("owner_knowledge", "by"): "who wrote an owner's knowledge file in the hub's store (R15): the owner, also for "
+                                   "a pressed team card and the hub's move of the files off the configuration ref",
         ("server_made_swept", "by"): "the SHA-256 of a client key whose files' records moved (F17 SP1)",
         ("attachments", "name"): "a file", ("calls", "name"): "a tool", ("chat_ignored", "sender"): "a chat handle",
         ("chat_ignored", "name"): "a person", ("chat_in", "sender"): "a chat handle", ("chat_out", "sender"): "a chat handle",
@@ -620,7 +622,8 @@ class Columns(unittest.TestCase):
         "takeover_tries:": "a take-over's stop (an event)", "takeover_told:": "the owner's held answer (an event)",
         "kpi_spell:": "a KPI's standing item (lanes/agent-kpis.md)",
         "kpi_name_who:": "a KPI's standing item (lanes/agent-kpis.md)",
-        "outputs_sent:": "a task: the digest and commit of its folder on the configuration ref (UI-API.md 1.365)",
+        "outputs_sent:": "a task: the digest and id of its folder in the hub's store (UI-API.md 1.365, R15)",
+        "outputs_cleared:": "a task of before R15 whose folder on the configuration ref a send to the store cleared",
         "outputs_early:": "a task: the attempt and count of its sends before delivery (UI-API.md 1.365)",
         "kpi_link_step:": "a KPI's standing item (lanes/agent-kpis.md)",
         "kpi_resetup_step:": "a KPI's standing item (lanes/agent-kpis.md)",

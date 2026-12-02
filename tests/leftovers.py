@@ -145,7 +145,8 @@ def tmux_socket(name):
 # hub.CFG key: hub.py's own name below ~/.fleet, and below ~/.config/founderizer for the key of the Google file, which
 # is not kept beside the file that it seals (UI-API.md 1.202)
 HUB_FILES = {"attachment_dir": "attachments", "google_file": "google.json", "github_app": "github-app.pem",
-             "mcp_file": "mcp.json", "door_secrets": "door.json", "google_key": "google-file.key"}
+             "mcp_file": "mcp.json", "door_secrets": "door.json", "google_key": "google-file.key",
+             "blob_dir": "blobs"}           # R15: the hub's blob store (hub.blob_dir)
 
 
 def hub_files(folder):

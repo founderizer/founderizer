@@ -1,9 +1,10 @@
 """Encryption at rest of the hub's own files (UI-API.md, "The file on the hub machine" of Google, version 1.202).
 
 The cipher is AEAD_CHACHA20_POLY1305 as RFC 8439 defines it, written here with the Python standard library alone:
-the standard library has no cipher, and the hub has no dependency outside it. test_atrest.py holds this code to the
-RFC's own test vectors, and, where the `cryptography` package is installed, to that package's implementation of the
-same cipher.
+the standard library has no cipher, and the hub needs no package outside it. Where the `cryptography` package is
+installed, seal and unseal take its implementation of the same cipher (_fast), which gives and opens the same bytes
+some hundred times faster; without it they run this code, at about 1.4 MB a second. test_atrest.py holds this code to
+the RFC's own test vectors, and test_blob_store.py holds the two implementations to each other.
 
 A text is sealed with a key of 32 random bytes and a nonce of 12 random bytes, which each sealing draws again. The
 caller's file is written seldom (a Connect, a Disconnect, a new secret of Founderizer's Google app), so random nonces
@@ -142,6 +143,58 @@ def decrypt(key, sealed, aad=b""):
     if not hmac.compare_digest(_tag(key, nonce, bytes(aad), ciphertext), tag):
         raise Unopened("this key does not open the sealed text, or the text changed")
     return chacha20(key, 1, nonce, ciphertext)
+
+
+_FAST = []          # [the cryptography package's ChaCha20Poly1305 and InvalidTag, or None]: read once, at the first seal
+
+
+def _fast():
+    """(ChaCha20Poly1305, InvalidTag) of the `cryptography` package where it is installed, else None. It is the same
+    cipher, so its bytes are encrypt's bytes and decrypt opens them, and the other way round (test_blob_store holds the
+    two to each other). The code above runs at about 1.4 MB a second, which is enough for the hub's small files and too
+    slow for a task's delivered files of 24 MiB (seal, the blob store of hub.py)."""
+    if not _FAST:
+        try:
+            from cryptography.exceptions import InvalidTag
+            from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+            _FAST.append((ChaCha20Poly1305, InvalidTag))
+        except Exception:           # noqa: BLE001 (no package, or one that does not load here)
+            _FAST.append(None)
+    return _FAST[0]
+
+
+def seal(key, plain, aad=b"", nonce=None):
+    """encrypt's bytes, from the `cryptography` package where it is installed (_fast), else from encrypt itself."""
+    fast = _fast()
+    if fast is None:
+        return encrypt(key, plain, aad, nonce)
+    nonce = secrets.token_bytes(NONCE_BYTES) if nonce is None else bytes(nonce)
+    _words(key, nonce)
+    if len(plain) > MAX_TEXT:
+        raise ValueError(f"at most {MAX_TEXT} bytes")
+    return nonce + fast[0](bytes(key)).encrypt(nonce, bytes(plain), bytes(aad))
+
+
+def unseal(key, sealed, aad=b"", nonce=None):
+    """decrypt's answer for seal's or encrypt's bytes, from the `cryptography` package where it is installed: the plain
+    bytes, or Unopened when the tag does not match. nonce: given apart, when `sealed` is the rest of seal's bytes, which
+    the package then takes with no copy (a piece of the blob store is 1 MiB: hub.py's blob_pieces)."""
+    fast = _fast()
+    if fast is None:
+        return decrypt(key, sealed if nonce is None else bytes(nonce) + bytes(sealed), aad)
+    # bytes, never a memoryview: the package's releases before 40 (3.4.8 of Ubuntu 22.04, 38.0.4 of Debian 12) refuse
+    # any other type with TypeError("data must be bytes")
+    sealed = bytes(sealed)
+    if nonce is None:
+        nonce, sealed = sealed[:NONCE_BYTES], sealed[NONCE_BYTES:]
+    nonce = bytes(nonce)
+    if len(nonce) != NONCE_BYTES or len(sealed) < TAG_BYTES:
+        raise Unopened("the sealed text is too short")
+    _words(key, nonce)
+    try:
+        return fast[0](bytes(key)).decrypt(nonce, sealed, bytes(aad))
+    except fast[1]:
+        raise Unopened("this key does not open the sealed text, or the text changed") from None
 
 
 def new_key():

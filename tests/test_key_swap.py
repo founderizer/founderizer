@@ -3299,14 +3299,14 @@ class Wish(Fact):
         said, error = self.raise_item()
         self.assertTrue(error)
         self.assertIn("is open already", said)
-        real_push, failed = hub.kit_push, []
+        real_move, failed = hub.kit_ref_move, []
 
-        def push(argv):                 # the first push fails: a short fault (kit_push, commit_kit_file's push)
+        def push(bare, branch, commit, old):    # the first move of the ref fails: a short fault (kit_ref_move, R15)
             if not failed:
-                failed.append(argv)
-                return 128, "", "fatal: unable to access the repository"
-            return real_push(argv)
-        with patch.object(hub, "kit_push", push):
+                failed.append(commit)
+                raise hub.KitFault(502, "the write failed: fatal: unable to access the repository")
+            return real_move(bare, branch, commit, old)
+        with patch.object(hub, "kit_ref_move", push):
             code, receipt = self.press(need["id"], choice=0)               # the owner presses Switch it on
             self.assertEqual(code, 200, receipt)
             self.assertEqual((len(failed), self.committed()["servers"]["box"].get("key_swap_wish")), (1, None))
@@ -3330,7 +3330,7 @@ class Wish(Fact):
                 self.assertEqual(self.committed()["servers"]["box"].get("key_swap_wish"), wish)   # words set none
         hub.kv_set(hub.KEY_SWAP_ANSWERED + "box", json.dumps({"wish": "on", "need": nid, "at": 1}))   # a kept press
         failed.clear()
-        with patch.object(hub, "kit_push", push):                          # his newer word, another way, fails too
+        with patch.object(hub, "kit_ref_move", push):                      # his newer word, another way, fails too
             self.assertEqual(self.wish("box", "rule")[0], 502)
         hub.key_swap_answered()
         self.assertEqual(self.committed()["servers"]["box"].get("key_swap_wish"), "off")   # the older press stays out

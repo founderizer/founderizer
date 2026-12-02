@@ -111,51 +111,73 @@ tool `take_backup`) holds no such key: it opens nothing on the fleet's servers.
 
 ## Who can read the owner's knowledge files
 
-Today the owner's knowledge files (`knowledge/owner/`) are on the configuration ref of the hub's repository, and each
-earlier text of them is in its history. All of these can read every one of them, also a file that an agent's profile
-does not list:
+Since R15 (1 December 2026) the hub keeps the owner's knowledge files (`knowledge/owner/`) in its own store, and not on
+the configuration ref: one row of the table `owner_knowledge` for each file, and its bytes in a blob of `blobs/` beside
+the hub's records, sealed at rest with the store's own key (`atrest.py`, ChaCha20-Poly1305), which is itself sealed as
+the hub's other files are (the central vault's key while the hub holds it, else the hub's own key file). At its first
+start the hub moves each such file of the ref into the store and takes it off the ref in one commit
+(`settle_owner_knowledge`); no checkout and no fetch of the ref gets one after that. These can read a file:
 
-- each agent that has a shell, in its own checkout of the configuration ref, history included;
-- each program on a machine of the fleet's private network that reaches the hub's git service (port 9418) or the
-  hub's own port (8765, at `/code/`): both serve the whole repository, read only, with no sign-in. The access policy
-  of the fleet's private network (Tailscale) decides which devices reach these ports, and that policy is not in this
-  repository;
-- the manager, through its tools;
-- a person whose conversation with an agent runs with that agent's own tools (a role with tools on, and access that is
-  not narrowed), through that agent;
+- an agent whose profile lists the file in its Knowledge files section, and the fleet manager, through the hub's tools
+  (`read_knowledge`, `search_knowledge`), which ask that list first (`knowledge_usable`), or through its machine's
+  helper with the agent's key (`GET /helper/blobs`), which asks the same list for the file's blob: a SHA-256 alone
+  opens nothing;
+- a person whose conversation with such an agent runs with that agent's own tools (a role with tools on, and access
+  that is not narrowed), through that agent;
 - an app that the owner connected with read access (the current text of each file);
-- whoever holds a copy of the fleet: the copy holds the current text of each file, not its earlier texts.
+- whoever holds a copy of the fleet: the copy holds the current text of each file, not its earlier texts;
+- root on the hub's machine, which can read the store's key.
 
-The names of these files are not private: the profiles and the repository's history name them. Do not put into a
-knowledge file anything that a reader on this list must not read. A change that takes these files off the
-configuration ref is designed (23 November 2026), not built.
+Known limits (R15):
+
+- Each earlier text of a file stays in the history of the configuration ref, as it was on the day that the hub moved
+  it, and the commit that took the files off names each one and holds its last text: the move rewrites no history (the
+  owner's question of section 4.2 of the knowledge store's design, a one-time cleanup, is still open). Whoever fetches
+  the ref gets that history: each machine of the fleet with its key (the design "Only the fleet's own machines read the
+  configuration ref"), each agent that has a shell in its own checkout, and, on a hub before that design's step (c), any
+  program that reaches the hub's git service (port 9418), which has no sign-in.
+- A hub of before R15 that runs again (a rollback), or a restore of its copy on such a hub, writes owner files to the
+  ref again, and they stay in its history. The next start of R15 takes them off again, and never takes a text of the
+  ref that it took in or off before over the store's text or over a file that the owner deleted.
+- A file whose name no hub write makes stays on the ref, and the hub's output says how many.
+
+The names of these files are not private: the profiles and the repository's history name them.
 
 ## Who can read a task's delivered files
 
-A task's delivered files are in `outputs/T-<id>/` on the configuration ref, and each agent that has a shell holds
-every task's folder in its own checkout. A session reads a folder that came after its start with the fleet tool
-`read_output`, through the hub, by these rules (`output_reader_open` in hub.py):
+Since R15 (1 December 2026) the hub keeps a task's delivered files in its own store, sealed at rest as the owner's
+knowledge files are (a row of `task_output_files` for each file, and its bytes in a blob), and never on the
+configuration ref: no checkout holds another task's folder. A task delivered before R15 keeps its files on the ref,
+where each agent that has a shell holds them in its own checkout, and the hub reads them there until the task sends its
+folder again. A session reads a task's folder with the fleet tool `read_output`, through the hub, and a session with a
+shell can fetch its files with `fleet.py fetch-output` through its helper, with the agent's key, by these rules
+(`output_reader_open` and `task_files_readable` in hub.py):
 
 - No session reads the files of a task of a person's narrowed conversation, or of a task of an agent whose Shell box
   is off.
-- A session that no person drives reads the files of every other task of its own fleet. This rule equals the
-  checkout: it gives the session nothing that its own disk does not give it.
+- A session that no person drives reads the files of every other task of its own fleet. Until R15 this rule equaled
+  the checkout; since R15 it is the hub's own rule, and its narrowing waits for its own design.
 - A session that a person drives (a task that a conversation opened, or a part of one at any depth; a conversation's
   own window with the agent's tools reads as its open conversation task, and a closed or a narrowed window has no
   `read_output`) reads only the tasks of its own conversation and their parts that its agent took part in: a part that
   another agent took on, and that its agent took no part in, stays closed. It never reads a task that the owner asked
-  for in their own chat. Such a session's shell still reads its checkout, so this rule is defense in depth only.
+  for in their own chat. Such a session's shell can still call its helper's routes with the agent's key, which read
+  by the rule of a session that no person drives, so this rule is defense in depth only.
 
-When the work on the configuration ref keeps other tasks' folders out of the checkouts, the same change narrows the
-rule of a session that no person drives.
+R15 keeps other tasks' folders out of the checkouts, and leaves the rule of a session that no person drives as it was:
+its narrowing is open work of the area Hub core, and needs its own design.
+
+A copy of the fleet (`GET /ui/backup`, the owner's computer only) holds the plain bytes of up to 10,000 of the tasks'
+delivered files of the store, 1 GiB at most, the newest tasks first, beside the owner's knowledge files: also those of a
+narrowed pair's task and of a Shell-off agent's task. So whoever holds a copy reads them all, whatever these rules say,
+as whoever holds a copy reads the records. A copy is the owner's, and the hub keeps none (`copy_folder`).
 
 Known limits, each for the lane that owns its part (28 November 2026):
 
 - Since this release, which brings `read_output`: the Shell box is read at the time of the read, not as it was when
-  the task ran, and the task of an agent that left the fleet reads as one whose Shell box is on. A Shell-off agent's
-  delivered files still go to the configuration ref, and so into every checkout (a gap of H7, which the follow-up
-  piece `contact-reads-2` closes in `deliver_outputs`). The open rule equals the checkout, so the read rule is defense
-  in depth only.
+  the task ran, and the task of an agent that left the fleet reads as one whose Shell box is on. Since R15 a Shell-off
+  agent's delivered files reach no checkout (the gap of H7 that the follow-up piece `contact-reads-2` was to close in
+  `deliver_outputs`); the files of its tasks of before R15 stay on the ref.
 - Since `follows` came to `create_task` (the repository's first commit, 9 October 2026) and to `open_work` (27 October
   2026): a task that follows another one carries the earlier task's title, done-when line, result, check note, notes
   and what it sent outside (`warm_follows`, the start's Follows line, `see_earlier_work`) into a session that a person

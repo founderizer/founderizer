@@ -1264,15 +1264,13 @@ class Restore(Fixture):
         self.assertIsNone(hub.kv_get(hub.CODE_SESSIONS_DUE))
 
     def test_a_restore_decides_by_its_push_whether_its_copy_may_have_landed(self):
-        """Door's MUST 1 of round 11: the restore notes its commit's id before the push. A commit that was refused
-        before any push (another writer moved the ref), or a push that ended with git's clean refusal (here a
-        pre-receive hook that declines), puts the values back; only git's status line of the branch is that refusal,
-        and a refusal of a commit that the ref holds (also under a later commit) is none (Door's SHOULD 3 of round 12),
-        nor one while git gives no answer about the ref (Door's MUST 1 of round 14), so they keep step (c) on; a
-        push whose time ran out keeps step (c) on, and its whole process group ends with it, so no receive-pack updates
-        the ref later; a write that failed after the commit returned keeps step (c) on. The bugs: a late receive-pack
-        that lands the copy's configuration after the values went back, for good, and a refusal line of a tag, or of a
-        push that landed, read as no landing."""
+        """Door's MUST 1 of round 11: the restore notes its commit's id before the ref moves. A commit that was refused
+        before any move (another writer moved the ref), or a move that git refused cleanly (since R15 an update-ref of
+        the served repository that found the ref moved, three times), puts the values back; a move that landed and lost
+        its answer is none, nor a refusal while git gives no answer about the ref (Door's MUST 1 of round 14), so they
+        keep step (c) on; a move whose time ran out keeps step (c) on; a write that failed after the commit returned
+        keeps step (c) on. The bugs: a copy's configuration that landed after the values went back, for good, and a
+        move that landed read as no landing."""
         data, served, fleet = self.copy_from_after_step_c()
 
         def other_then_refused(*args, **kw):        # another writer moved the ref; then the copy's commit is refused
@@ -1285,37 +1283,34 @@ class Restore(Fixture):
             code, answer = self.send(data)
         self.assertEqual(code, 409, answer)
         self.assertEqual(self.keyed_state(served), (False, "", False, None))
-        hook = os.path.join(served, "hooks", "pre-receive")
-        with open(hook, "w") as f:
-            f.write("#!/bin/sh\necho no >&2\nexit 1\n")
-        os.chmod(hook, 0o755)
-        code, answer = self.send(data)              # git's clean refusal: nothing landed
+        # Since R15 the write moves the served repository's ref itself (hub.kit_ref_move, git update-ref <new> <old>):
+        # git's clean refusal is a ref that is not where the write found it, and update-ref moves nothing then
+        tip, real_move = git("rev-parse", hub.CONFIG_BRANCH, cwd=served), hub.kit_ref_move
+
+        def moved_first(bare, branch, commit, old):     # another writer moved the ref, each time
+            other = git("--git-dir", bare, "commit-tree", f"{old}^{{tree}}", "-p", old, "-m", "another")
+            git("--git-dir", bare, "update-ref", f"refs/heads/{branch}", other)
+            return real_move(bare, branch, commit, old)
+        with patch.object(hub, "kit_ref_move", moved_first):
+            code, answer = self.send(data)              # git's clean refusal: nothing landed
         self.assertEqual(code, 409, answer)
         self.assertEqual(self.keyed_state(served), (False, "", False, None))
-        tip, real_push = git("rev-parse", hub.CONFIG_BRANCH, cwd=served), hub.kit_push
-        with open(hook, "w") as f:
-            f.write("#!/bin/sh\nexit 0\n")
-        refused = f"!\tHEAD:refs/heads/{hub.CONFIG_BRANCH}\t[remote failure] (remote failed to report status)"
-        real_git = hub.code_git
+        tip = git("rev-parse", hub.CONFIG_BRANCH, cwd=served)     # the other writer's last commit, which the hub took in
+        hub._revision_cache.update(at=0.0, value=None)
+        real_git, real_run = hub.code_git, subprocess.run
 
-        def no_answer(*args, **kw):             # the pressure that ended receive-pack also ends git's check in time
+        def no_answer(*args, **kw):             # the pressure that ended update-ref also ends git's check in time
             return (hub.CODE_GIT_TIMEOUT, "", "git took longer") if "cat-file" in args else real_git(*args, **kw)
-        for name, said, landed, check in (
-                ("a refusal of another ref", "!\trefs/tags/v1:refs/tags/v1\t[rejected] (already exists)", False,
-                 real_git),
-                ("a refusal of a commit that the ref holds, under a later one", refused, True, real_git),
-                ("a refusal while git gives no answer about the ref", refused, False, no_answer)):
+        for name, landed, check in (("a move that landed and lost its answer", True, real_git),
+                                    ("a refusal while git gives no answer about the ref", False, no_answer)):
             with self.subTest(status=name):
-                def push(argv):
-                    if landed:                  # it lands, another writer goes on top, and then its answer is a
-                        real_push(argv)         # refusal of the branch
-                        later = os.path.join(self.tmp.name, f"later-{len(os.listdir(self.tmp.name))}")
-                        git("clone", "-q", "-b", hub.CONFIG_BRANCH, served, later)
-                        git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m",
-                            "a later writer", cwd=later)
-                        git("push", "-q", "origin", hub.CONFIG_BRANCH, cwd=later)
-                    return 1, f"To {served}\n{said}\nDone", "error: failed to push some refs"
-                with patch.object(hub, "kit_push", push), patch.object(hub, "code_git", check):
+                def run(argv, *a, **k):
+                    if "update-ref" in argv and served in argv:
+                        if landed:
+                            real_run(argv, *a, **k)
+                        return subprocess.CompletedProcess(argv, 128, "", "fatal: the remote end hung up")
+                    return real_run(argv, *a, **k)
+                with patch.object(hub.subprocess, "run", run), patch.object(hub, "code_git", check):
                     code, answer = self.send(data)
                 on, daemon, mark, row = self.keyed_state(served)
                 self.assertEqual((on, daemon, mark[1], row), (True, "false", fleet, None), answer)
@@ -1325,16 +1320,17 @@ class Restore(Fixture):
                 hub.kv_set(hub.KIT_PUSHED, None)
                 git("--git-dir", served, "update-ref", f"refs/heads/{hub.CONFIG_BRANCH}", tip)
                 hub._revision_cache.update(at=0.0, value=None)
-        with open(hook, "w") as f:                  # a receive-pack that is still at work when the push's time ends
-            f.write("#!/bin/sh\nsleep 4\nexit 0\n")
-        with patch.object(hub, "CODE_PUSH_LIMIT", 1):
+
+        def slow(argv, *a, **k):                # an update-ref that does not end in its time
+            if "update-ref" in argv and served in argv:
+                raise subprocess.TimeoutExpired(argv, 60)
+            return real_run(argv, *a, **k)
+        with patch.object(hub.subprocess, "run", slow):
             code, answer = self.send(data)
         self.assertEqual(code, 502, answer)
         on, daemon, mark, row = self.keyed_state(served)
         self.assertEqual((on, daemon, mark[1], row), (True, "false", fleet, None))
-        time.sleep(5)
-        self.assertEqual(git("rev-parse", hub.CONFIG_BRANCH, cwd=served), tip)     # its group ended with it
-        os.remove(hook)
+        self.assertEqual(git("rev-parse", hub.CONFIG_BRANCH, cwd=served), tip)
         hub.kv_set(hub.CODE_KEYED_ONLY, None)       # a hub out of step (c) again, for the last case
         git("--git-dir", served, "config", "--unset", "daemon.uploadpack")
         hub.config_repo_mark_cleared(served, told=False)
@@ -1404,12 +1400,12 @@ class Restore(Fixture):
             self.assertEqual(hub.kit_origin_path("../new-kit.git"), os.path.join(self.tmp.name, "new-kit.git"))
 
     def test_a_push_that_may_have_landed_keeps_step_c_on_on_every_route(self):
-        """Door's MUSTs 1 and 2 and SHOULD 4 of config-ref round 12: a push that ends with no clean refusal of git (here
-        a hook that ends its receive-pack) keeps step (c) on; a restore by hand notes its push as the route does, so
-        a checkout that fails after the push landed keeps step (c) on; a Ctrl-C during the push ends its whole group
-        and keeps step (c) on; and a commit whose id git does not give is pushed never, so the values go back. The
-        bugs: a fault of a push read as no landing, a route that drops the note, an orphan push that lands after the
-        values went back, and an empty id that fails open."""
+        """Door's MUSTs 1 and 2 and SHOULD 4 of config-ref round 12: a move of the ref that ends with no clean refusal of
+        git (since R15 an update-ref of the served repository that lands and loses its answer) keeps step (c) on; a
+        restore by hand notes its move as the route does, so a checkout that fails after the move landed keeps step (c)
+        on; a Ctrl-C at the move keeps step (c) on; and a commit whose id git does not give is never moved to, so the
+        values go back. The bugs: a fault of a move read as no landing, a route that drops the note, and an empty id
+        that fails open."""
         data, served, fleet = self.copy_from_after_step_c()
         copy = os.path.join(self.tmp.name, "copy.zip")
         with open(copy, "wb") as f:
@@ -1421,15 +1417,21 @@ class Restore(Fixture):
                            capture_output=True)
             hub.config_repo_mark_cleared(served, told=False)
             hub.kv_set(hub.KIT_PUSHED, None)
-        hook = os.path.join(served, "hooks", "pre-receive")
-        with open(hook, "w") as f:
-            f.write("#!/bin/sh\nkill -9 $PPID\nsleep 1\n")      # the end of its receive-pack: no status line
-        os.chmod(hook, 0o755)
-        code, answer = self.send(data)
+        real_run = subprocess.run
+
+        def lost(argv, *a, **k):            # the ref moved, and git's answer was lost: no clean refusal
+            done = real_run(argv, *a, **k)
+            if "update-ref" in argv and served in argv:
+                return subprocess.CompletedProcess(argv, 137, "", "Killed")
+            return done
+        before = git("rev-parse", hub.CONFIG_BRANCH, cwd=served)
+        with patch.object(hub.subprocess, "run", lost):
+            code, answer = self.send(data)
         on, daemon, mark, row = self.keyed_state(served)
         self.assertEqual((on, daemon, mark[1], row), (True, "false", fleet, None), answer)
-        os.remove(hook)
         back_out()
+        git("--git-dir", served, "update-ref", f"refs/heads/{hub.CONFIG_BRANCH}", before)     # the ref of before
+        hub._revision_cache.update(at=0.0, value=None)
         db = hub.DB
         try:
             with patch.object(hub, "move_kit", lambda *a, **k: "the checkout did not move"), \
@@ -1442,39 +1444,31 @@ class Restore(Fixture):
             kit = os.path.join(self.tmp.name, "new-kit")        # the checkout takes the commit that landed, and the
             work = os.path.join(self.tmp.name, "drift")         # configuration moves on, so the copy differs again
             git("clone", "-q", "-b", hub.CONFIG_BRANCH, served, work)
-            with open(os.path.join(work, "knowledge", "owner", "brand.md"), "a") as f:
+            with open(os.path.join(work, "profiles", "vps.md"), "a") as f:
                 f.write("A line of after the restore.\n")
             git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-am", "drift", cwd=work)
             git("push", "-q", "origin", hub.CONFIG_BRANCH, cwd=work)
             git("fetch", "-q", "origin", cwd=kit)
             git("merge", "-q", "--ff-only", f"origin/{hub.CONFIG_BRANCH}", cwd=kit)
             hub._revision_cache.update(at=0.0, value=None)
-            with open(hook, "w") as f:
-                f.write("#!/bin/sh\nsleep 4\nexit 0\n")
-            os.chmod(hook, 0o755)       # git runs no hook that is not executable
-            tip, real = git("rev-parse", hub.CONFIG_BRANCH, cwd=served), subprocess.Popen
+            tip = git("rev-parse", hub.CONFIG_BRANCH, cwd=served)
 
-            class Interrupted(real):    # a Ctrl-C while the push runs, in its own session
-                def communicate(self, *args, timeout=None, **kw):
-                    if timeout == hub.CODE_PUSH_LIMIT and "push" in self.args:
-                        time.sleep(1)
-                        raise KeyboardInterrupt
-                    return super().communicate(*args, timeout=timeout, **kw)
-            with patch.object(hub.subprocess, "Popen", Interrupted), self.assertRaises(KeyboardInterrupt), \
+            def interrupted(argv, *a, **k):     # a Ctrl-C at the move of the ref, before git runs
+                if "update-ref" in argv and served in argv:
+                    raise KeyboardInterrupt
+                return real_run(argv, *a, **k)
+            with patch.object(hub.subprocess, "run", interrupted), self.assertRaises(KeyboardInterrupt), \
                     contextlib.redirect_stdout(io.StringIO()):
                 hub.restore_by_hand(copy, self.path)
             on, daemon, mark, row = self.keyed_state(served)
             self.assertEqual((on, daemon, mark[1], row), (True, "false", fleet, None))
-            time.sleep(5)
-            self.assertEqual(git("rev-parse", hub.CONFIG_BRANCH, cwd=served), tip,     # its group ended with it
+            self.assertEqual(git("rev-parse", hub.CONFIG_BRANCH, cwd=served), tip,
                              git("log", "--format=%h %s", "-4", hub.CONFIG_BRANCH, cwd=served))
-            os.remove(hook)
             back_out()
-            real_run = subprocess.run
 
-            def no_id(args, *rest, **kw):
-                if list(args[-2:]) == ["rev-parse", "HEAD"] and any("fleet-profile-" in str(a) for a in args):
-                    return subprocess.CompletedProcess(args, 0, "", "")
+            def no_id(args, *rest, **kw):       # git's commit-tree that gives no id of the commit
+                if "commit-tree" in args:
+                    return subprocess.CompletedProcess(args, 0, b"", b"")
                 return real_run(args, *rest, **kw)
             with patch.object(hub.subprocess, "run", no_id), contextlib.redirect_stdout(io.StringIO()) as said:
                 self.assertEqual(hub.restore_by_hand(copy, self.path), 1)
@@ -1547,7 +1541,13 @@ class Restore(Fixture):
         # The configuration ref carries the saved fleet now, standing on this machine's own address.
         self.assertEqual(read(self.kit, "profiles", "vps.md"), PROFILE)
         self.assertFalse(os.path.exists(os.path.join(self.kit, "profiles", "manager.md")))
-        self.assertEqual(read(self.kit, "knowledge", "owner", "brand.md"), BRAND)
+        # the owner's knowledge file never reaches the ref (R15): its bytes wait in the hub's store for the start
+        # that takes the copy's records (owner_restored)
+        self.assertFalse(os.path.exists(os.path.join(self.kit, "knowledge", "owner", "brand.md")))
+        with open(self.path + hub.OWNER_RESTORED, encoding="utf-8") as f:
+            staged = json.load(f)
+        self.assertEqual(list(staged), ["knowledge/owner/brand.md"])
+        self.assertEqual(hub.blob_bytes(staged["knowledge/owner/brand.md"]["sha256"]).decode(), BRAND)
         team = json.loads(read(self.kit, "team.json"))
         self.assertEqual(sorted(team["agents"]), ["manager", "vps"])
         self.assertEqual(team["addresses"]["hub"], "127.0.0.9")          # this machine, not the dead one
@@ -2108,7 +2108,10 @@ class Restore(Fixture):
             code, answer = self.send(data)
         self.assertEqual(code, 200, answer)
         self.assertEqual(seen, [hub.KIT_BUSY_RESTORE])
-        self.assertNotIn("Changed in between.", read(self.kit, "knowledge", "owner", "brand.md"))
+        with open(self.path + hub.OWNER_RESTORED, encoding="utf-8") as f:     # the store's file of the copy (R15)
+            staged = json.load(f)
+        self.assertEqual(hub.blob_bytes(staged["knowledge/owner/brand.md"]["sha256"]).decode(), BRAND)
+        self.assertNotIn("Changed in between.", hub.owner_knowledge_bytes("knowledge/owner/brand.md").decode())
 
     def test_a_restore_that_moves_holds_the_updates_for_as_long_as_it_moves(self):
         """A copy on its way holds the start of an update for RESTART_COPY_MOST seconds after a piece of it last moved,

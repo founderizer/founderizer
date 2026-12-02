@@ -21,16 +21,17 @@ def load_tests(loader, _tests, _pattern):
 
 @contextlib.contextmanager
 def failed_push():
-    """The next git push of commit_kit_file fails, as a push to the hub's own repository can (a short fault of git,
-    KitFault): it runs through hub.kit_push, in a process group of its own. The list holds the push that failed."""
-    real, failed = hub.kit_push, []
+    """The next move of the configuration ref by commit_kit_file fails, as git can in the hub's own repository (a short
+    fault of git, KitFault): since R15 it is one `git update-ref` in the bare repository (hub.kit_ref_move), where it
+    was a push. The list holds the move that failed."""
+    real, failed = hub.kit_ref_move, []
 
-    def push(argv):
+    def move(bare, branch, commit, old):
         if not failed:
-            failed.append(argv)
-            return 128, "", "fatal: unable to access the repository"
-        return real(argv)
-    with patch.object(hub, "kit_push", push):
+            failed.append((bare, branch, commit, old))
+            raise hub.KitFault(502, "the write failed: fatal: unable to access the repository")
+        return real(bare, branch, commit, old)
+    with patch.object(hub, "kit_ref_move", move):
         yield failed
 
 

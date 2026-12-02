@@ -13458,7 +13458,7 @@
     "python",
     "swift"
    ],
-   "description": "Behaviour: The owner's own knowledge files, which agents read and never write: a policy for a team (who decides what, money, what customers read), or facts that agents must know. Write no secret into one, and nothing that some agent must not read: today every agent's machine holds every knowledge file. Not for how one agent does its work: send_message. Five shapes: {title, text, source} for a file of text, {path, text} for new text in a file that is there (it keeps its path, title and source, its date says changed, and a page is no longer read again), {url} for a page the hub fetches and keeps as Markdown, {attachment} to keep a file the owner attached, or {path, delete: true} to remove one. One commit in knowledge/owner/ for each change.",
+   "description": "Behaviour: The owner's own knowledge files, which agents read and never write: a policy for a team (who decides what, money, what customers read), or facts that agents must know. Write no secret into one: the manager and each agent whose profile lists the file read it. Not for how one agent does its work: send_message. Five shapes: {title, text, source} for a file of text, {path, text} for new text in a file that is there (it keeps its path, title and source, its date says changed, and a page is no longer read again), {url} for a page the hub fetches and keeps as Markdown, {attachment} to keep a file the owner attached, or {path, delete: true} to remove one. Each change is kept by the hub, out of the configuration ref that every machine holds.",
    "feature": "owner_knowledge",
    "fields": [
     "title",
@@ -16970,5 +16970,5 @@
    "whole": []
   }
  ],
- "version": "697bb8eb630ad077d0cc69bc19efadf8a3a3419427907da66d21e859f69d2962"
+ "version": "fd5b2775ea86573a804c01190c4d2676b342b725628963090aad21c5314fdc0e"
 }

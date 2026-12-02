@@ -3404,17 +3404,19 @@ class Admin(WithServer):
         client.call("save_account", account="openai-main", delete=True)
         self.assertNotIn("openai-main", self.team_file().get("accounts") or {})
 
-        # The receipt and the commit are the proof here: this fixture's knowledge catalog is read from the test
-        # process's own checkout and not from the kit, so the file is checked where the hub committed it.
+        # The receipt and the store are the proof here: this fixture's knowledge catalog is read from the test
+        # process's own checkout and not from the kit, so the file is checked where the hub keeps it since R15, its
+        # store, and never on the configuration ref.
         made = client.call("save_knowledge", title="The suppliers", text="Acme ships on Tuesdays.", source="owner")
         self.assertEqual((made["ok"], made["path"], made["scope"]), (True, "knowledge/owner/the-suppliers.md", "owner"))
         self.assertTrue(re.fullmatch(r"[0-9a-f]{40}", made["commit"]))
-        self.assertIn("Acme ships on Tuesdays.", (self.kit / made["path"]).read_text())
+        self.assertIn("Acme ships on Tuesdays.", hub.owner_knowledge_bytes(made["path"]).decode())
+        self.assertFalse((self.kit / made["path"]).exists())
         changed = client.call("save_knowledge", path=made["path"], text="Acme ships on Wednesdays.")
         self.assertEqual((changed["ok"], changed["path"]), (True, made["path"]))
-        self.assertIn("Acme ships on Wednesdays.", (self.kit / made["path"]).read_text())
+        self.assertIn("Acme ships on Wednesdays.", hub.owner_knowledge_bytes(made["path"]).decode())
         client.call("save_knowledge", path=made["path"], delete=True)
-        self.assertFalse((self.kit / made["path"]).exists())
+        self.assertIsNone(hub.owner_knowledge_bytes(made["path"]))
 
     def test_it_adds_a_person_blocks_them_and_removes_them_and_gives_no_handle(self):
         """A chat handle binds a stranger's account to the person, so only the owner gives one (UI-API.md 1.395): the
