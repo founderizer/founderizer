@@ -2325,20 +2325,38 @@ class Restore(Fixture):
             out[at + 30 + sum(struct.unpack_from("<HH", out, at + 26))] = 0xFF    # a block of the reserved type 3
             return bytes(out)
 
+        def one_byte_longer_than_stated(name):
+            """The copy with the member `name` one byte longer than its manifest states, and the digest of that member
+            in the manifest: a read of the stated size and one byte took it whole (the validator of R14)."""
+            def change(members):
+                body = members[name] + b"\n"
+                files = json.loads(members["fleet.json"])["files"]
+                members[name] = body
+                changed(members, files=dict(files, **{name: dict(files[name],
+                                                                 sha256=hashlib.sha256(body).hexdigest())}))
+            return change
+
         def records_that_are_not_a_database(members):
             body = b"not a database" + b"\x00" * 200
             members["fleet.sqlite3"] = body
             changed(members, files=dict(json.loads(members["fleet.json"])["files"],
                                         **{"fleet.sqlite3": {"bytes": len(body),
                                                              "sha256": hashlib.sha256(body).hexdigest()}}))
+        config = next(name for name in zipfile.ZipFile(io.BytesIO(data)).namelist() if name.startswith("config/"))
         return [("not a zip", b"PK\x03\x04 and then nothing"),
                 ("another format", rebuilt(lambda m: changed(m, format=99))),
                 ("records that do not match the manifest", rebuilt(records_not_as_described)),
                 ("a path outside the owner's own files", rebuilt(a_path_a_restore_may_not_write)),
                 ("no records at all", rebuilt(no_records)),
                 ("records that are not a database", rebuilt(records_that_are_not_a_database)),
-                # zipfile unpacks an entry of bzip2 whole at its first read, whatever its size: refused before a read
+                ("records one byte longer than stated", rebuilt(one_byte_longer_than_stated("fleet.sqlite3")),
+                 "fleet.sqlite3 in this copy is not the file its own manifest describes"),
+                ("a file one byte longer than stated", rebuilt(one_byte_longer_than_stated(config)),
+                 f"{config} in this copy is not the file its own manifest describes"),
+                # zipfile unpacks an entry of bzip2 or LZMA whole at its first read, whatever its size: refused before
+                # a read (the area Hub core's item 10a; R14)
                 ("an entry of bzip2", rebuilt(lambda m: None, zipfile.ZIP_BZIP2)),
+                ("an entry of LZMA", rebuilt(lambda m: None, zipfile.ZIP_LZMA)),
                 ("an entry of Zstandard", zstandard(rebuilt(lambda m: None, zipfile.ZIP_STORED))),
                 # the copy's own manifest gave the bound of each read: 65 KB of copy held 128 MiB (a read of 2^63 bytes
                 # raised OverflowError), and a manifest of 64 MiB of spaces held 141 MiB

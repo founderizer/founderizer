@@ -721,6 +721,9 @@ class ChatApps(OwnerAPI):
                                  ("application/octet-stream", "jpeg.env", b"\xff\xd8\xff" + line.encode()),
                                  ("application/octet-stream", "png.env", b"\x89PNG\r\n\x1a\n" + line.encode()),
                                  (hub.DOCX, "notes.docx", office_file(f"KEY={value}")),
+                                 # its middle in a run of another format, which Word shows with nothing between (R14)
+                                 (hub.DOCX, "bold.docx", office_file(f"KEY={value[:9]}</w:t></w:r><w:r><w:rPr><w:b/>"
+                                                                     f"</w:rPr><w:t>{value[9:]}")),
                                  ("application/zip", "notes.zip", office_file(f"KEY={value}")),
                                  (hub.XLSX, "sheet.xlsx", sheet),
                                  ("image/png", "packed.png", png_with((b"zTXt", b"Comment\x00\x00" + packed))),
@@ -2941,6 +2944,71 @@ class AgentFiles(ChatApps):
             with self.assertRaises(hub.Refusal) as found:
                 hub.inbound_bytes_checked(across)
         self.assertEqual((getattr(found.exception, "extra", None) or {}).get("code"), "login_as_file")
+        # a stretch that a reader's cuts split is joined up to CHAT_FILE_STRETCH bytes of memory, a character of a text
+        # that is not ASCII four, as the search bounds one stretch: until round 2 of R14's review 12 Mi characters of
+        # any text, 48 MB and as much again for the join
+        with patch.object(hub, "CHAT_FILE_STRETCH", 4096):
+            with self.assertRaises(hub.TooCostly):
+                list(hub.stretches_joined([(chr(0xE9) * 600, False)] * 4))
+            self.assertEqual(list(hub.stretches_joined([("a" * 600, False)] * 4))[-1], ("a" * 2400, False))
+        # and only the windows of a stretch around its cuts are searched again, which hold a login across a cut in each
+        # form: here one with 40 zero-width spaces after each character before the cut, and with JSON's escapes and 10
+        # escaped zero-width spaces after each character after it, between 60,000 characters on each side that each
+        # text's own search read (until 2 December 2026 the whole stretch was searched again: a photo's thumbnail cost
+        # twice, test_people)
+        value = "-".join(["k3", "y9", "Qa", "Zt", "w8", "Rm", "p2", "Xc", "v5", "Lh"])
+        left = "a+" * 30000 + "".join(c + "​" * 40 for c in value[:15])
+        right = "".join(("-" if c == "-" else f"\\u{ord(c):04x}") + "\\u200b" * 10 for c in value[15:]) + "+b" * 30000
+        texts = list(hub.stretches_joined([(left, False), (right, False)], ()))
+        self.assertEqual(texts[:2], [(left, False), (right, False)])
+        self.assertEqual(len(texts), 3)
+        self.assertIn(value, hub.login_skeleton(hub.json_plain(texts[2][0])))
+        self.assertLess(len(texts[2][0]), 4_000)
+        # and the edges of a stretch of many texts read at most its length, or it is searched whole: until round 7 each
+        # cut's edges read the stretch on their own, and 400 texts of one run of letters, or of escaped zero-width
+        # spaces between two other characters, took 4.5 s and 7.4 s (the review of round 6)
+        plain = hub.json_plain
+        for parts in (["+" + "A" * 9999] + ["A" * 10000] * 398 + ["A" * 9999 + "+"],
+                      ["+" + "\\u200b" * 166 + "+"] * 400):
+            read, began = [], time.process_time()
+            with patch.object(hub, "json_plain", lambda text: read.append(len(text)) or plain(text)):
+                texts = list(hub.stretches_joined([(part, False) for part in parts], ()))
+            self.assertLess(time.process_time() - began, 1.0)
+            self.assertLessEqual(sum(read), len("".join(parts)))
+            self.assertGreaterEqual(sum(len(text) for text, _ in texts[400:]), len("".join(parts)) - 2)
+        # and a run of backslashes after a cut, which the text after it pairs otherwise than the stretch does, counts
+        # for none of the window: until round 7 the canary escaped after 520 of them and one before the cut was outside
+        # it, and neither text alone holds it
+        with self.assertRaises(hub.Refusal) as found:
+            hub.inbound_texts_searched([("a+" * 200 + "\\", False), ("\\" * 520 + "u0053" + CANARY[1:] + "+b" * 200,
+                                                                       False)])
+        self.assertEqual((getattr(found.exception, "extra", None) or {}).get("code"), "login_as_file")
+
+    def test_a_packed_stream_that_breaks_is_read_to_its_break_in_a_few_calls_of_zlib(self):
+        """A packed stream that breaks is read up to its break (inflated_to_break), to its last byte, and the KB of the
+        break was read a byte at a time: a PNG of zTXt chunks, each with 1 KB of empty stored blocks and then a break,
+        made a thousand calls of zlib for each, which no bound counted, as they inflate to nothing (1.4 s for 8 MiB,
+        the validators of R14, round 3). That KB is halved now, in some 10 calls."""
+        class Counted:
+            calls = 0
+
+            def __init__(self, inflate):
+                self.inflate = inflate
+
+            def copy(self):
+                return Counted(self.inflate.copy())
+
+            def decompress(self, data):
+                Counted.calls += 1
+                return self.inflate.decompress(data)
+        pack, text = zlib.compressobj(), b"x" * 5000 + CANARY.encode()
+        empty = b"\x78\x01" + b"\x00\x00\x00\xff\xff" * 200          # stored blocks of nothing
+        for stream, made in ((empty, b""), (pack.compress(text) + pack.flush(zlib.Z_SYNC_FLUSH), text)):
+            broken = stream + b"\x06" + bytes(20)                           # and a block of no type
+            self.assertRaises(zlib.error, zlib.decompress, broken)
+            Counted.calls = 0
+            self.assertEqual(hub.inflated_to_break(Counted(zlib.decompressobj()), broken), made)
+            self.assertLess(Counted.calls, 15)
 
     def test_the_upload_checks_the_bytes_before_the_hub_keeps_them(self):
         self.canary()
@@ -3116,6 +3184,9 @@ class AgentFiles(ChatApps):
         wrong = wrong[:-1] + bytes([wrong[-1] ^ 0xFF])                  # the last byte of the checksum
         pack = zlib.compressobj()
         broken = pack.compress(drawn) + pack.flush(zlib.Z_SYNC_FLUSH) + b"\x07" + bytes(20)     # a block of no type
+        pack = zlib.compressobj()
+        short = pack.compress(b"<x:xmpmeta>the key " + CANARY.encode() + b"</x:xmpmeta>") + \
+            pack.flush(zlib.Z_SYNC_FLUSH) + b"\x07" + bytes(20)
         cases = {
             # an update that the file appended: the later object 7 is the page's content
             "an appended object": old_page + b"7 0 obj\n<< /Filter /FlateDecode /Length %d >>\nstream\n" % len(later) +
@@ -3227,6 +3298,14 @@ class AgentFiles(ChatApps):
             # a page's stream with a break near its end, long after the key: read up to the break, a KB at a time
             "a break after the key": chrome_pdf(b"", more={7: b"<< /Filter /FlateDecode /Length %d >>\nstream\n" %
                                                              len(broken) + broken + b"\nendstream"}),
+            # a short metadata stream with a break after the key, which no page draws: read up to the break too
+            "a short stream that breaks": chrome_pdf(b"", more={9: b"<< /Type /Metadata /Subtype /XML /Filter "
+                                                                   b"/FlateDecode /Length %d >>\nstream\n" %
+                                                                   len(short) + short + b"\nendstream"}),
+            # a metadata stream with no filter whose first bytes are a zlib header (x^): read as the text it is
+            "a plain stream that starts like zlib": chrome_pdf(b"", more={9: b"<< /Type /Metadata /Subtype /XML >>\n"
+                                                                            b"stream\nx^2 + y^2 = r^2; key " +
+                                                                            CANARY.encode() + b"\nendstream"}),
             # a tagged page: 70,000 sequences of marked content, each with a dictionary that closes, before the key
             "a tagged page": chrome_pdf(b"/P <</MCID 0>> BDC EMC " * 70000 + b"BT /F1 12 Tf 72 712 Td " +
                                         glyphs(CANARY) + b" Tj ET"),

@@ -103,7 +103,7 @@ T0 = 1794322671.5                       # the hub's clock stands still, so two r
 LOGIN = "Pr4ct!ce-Login#2026"           # a registered login, found as it stands
 QUOTED = 'Qu0te"Login-77'               # one with a quote, found in the JSON form of a text: Qu0te\"Login-77
 LATER = "L4ter-Login!9090"              # registered while a scrub runs
-LOGINS_READ = "SELECT salt, hash, len FROM secrets"
+LOGINS_READ = "SELECT salt, hash, len, tag FROM secrets"
 STEP_KEYS = ("c-look", "a-fix", "b-check")      # in the order of their ids, which is not the order of the keys
 FIVE = (("tasks", "tasks"), ("notes", "notes"), ("prompts", "permissions"), ("holds", "holds"), ("outcomes", "outcomes"))
 
@@ -1252,14 +1252,19 @@ class KeptSearch(StateCase):
         is not one of them, could change in a release while the version stays: a start would then take a text as
         searched by a search that finds less than its own."""
         modules = {"re", "hashlib", "json", "functools", "collections", "threading", "sys", "subprocess", "inspect",
-                   "dis", "builtins"}
+                   "dis", "builtins", "codecs"}
         # names that change no answer: where and how the search runs (a child gives the same spans; its program is made
         # of LOGIN_SEARCH_PARTS and LOGIN_SEARCH_VALUES and LOGIN_SEARCH_MAIN, which the version holds, and code_text
         # decides only whether there is one), its record of faults, the lock that decides only the child's priority,
-        # the places of the children, and the pipe that ends a child with its hub
+        # the places of the children, and the pipe that ends a child with its hub; and the scan key, the tags and the
+        # index of them (R14), which decide which rows a tag finds and which their hash, each with the same spans, the
+        # count of its hashes, and the runs that one search keeps; and the refusal of a file's search past its bound
+        # (scan_bound), which ends that search with no answer to keep
         passes_on = {"find_secret_spans", "SpanCacheInfo", "write_owner_file", "search_version", "AHEAD",
-                     "searched_once", "SEARCH_CHILD_SECONDS", "SEARCH_UNDONE", "print_fault", "LOGIN_SEARCH_PROGRAM",
-                     "LOGIN_SEARCH_LIFE", "LOCK", "SEARCH_CHILDREN", "SEARCH_CHILD_WORK", "code_text"}
+                     "searched_once", "child_seconds", "SEARCH_UNDONE", "print_fault", "LOGIN_SEARCH_PROGRAM",
+                     "LOGIN_SEARCH_LIFE", "LOCK", "SEARCH_CHILDREN", "SEARCH_CHILD_WORK", "code_text", "SCAN",
+                     "SCAN_INDEXES", "SCAN_INDEXES_LOCK", "SCAN_INDEXES_KEPT", "scan_hashes", "SCAN_WORK",
+                     "SCAN_RUNS_KEPT", "TooCostly", "CHAT_FILE_TOO_MUCH"}
         allowed = set(hub.SEARCH_CODE) | set(hub.SEARCH_VALUES) | set(dir(builtins)) | modules | passes_on
         for name in hub.SEARCH_CODE:
             fn = ast.parse(textwrap.dedent(inspect.getsource(getattr(hub, name)))).body[0]

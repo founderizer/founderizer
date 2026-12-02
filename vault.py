@@ -116,6 +116,7 @@ import hmac
 import ipaddress
 import json
 import grp
+import math
 import queue
 import os
 import pwd
@@ -173,10 +174,11 @@ CALLER_KEY = re.compile(r"[A-Za-z0-9_-]{43}")          # an agent key (owner API
 # The central vault's own operations, beside status: a central vault serves only these, and a machine's broker none.
 CENTRAL_OPERATIONS = ("intake", "pin", "unpin", "recovery", "grant", "ungrant", "pool", "unpool", "default_pool",
                       "seal", "inventory", "export", "remove", "key_addresses", "hub_key", "client-add", "client-end",
-                      "make")
-# The hub's own files whose key the central vault keeps for it (hub_key; UI-API.md 1.202): its Google file, which the
-# hub seals so that a copy of the hub user's files does not open it.
-HUB_KEYS = ("google",)
+                      "make", "scan_tags")
+# The keys that the central vault keeps for the hub (hub_key; UI-API.md 1.202): the key of its Google file, which the
+# hub seals so that a copy of the hub user's files does not open it, and its scan key (SCAN_KEY), with which the hub's
+# search reads the tags of the values (scan_tag), so that a copy of its records with their tags opens nothing.
+HUB_KEYS = ("google", "secret_scan")
 # The addresses that select each row of the hub's table of well-known services (lifecycle.KEY_TABLE: the API hosts,
 # and the pages as (host, path)), for the central vault's key_addresses. A copy, because the central vault runs this
 # file alone and takes no host from the hub: test_key_table holds it equal to the hub's table.
@@ -643,16 +645,166 @@ def eligible(value):
     return len(value) >= 8 and not re.search(r"\s", value)
 
 
-def fingerprints(login, salts):
-    """The salted fingerprints of a login's eligible secret values: its password, and its seed in both forms."""
-    values = [("password", login["password"])]
+def fingerprints(login, salts, scan_key=None):
+    """The salted fingerprints of a login's eligible secret values: its password, and its seed in both forms. With
+    scan_key, the central vault's answer to scan_tags: each one has its tag too (scan_tag), but the seed's form as the
+    login holds it where that is not its canonical form (an otpauth:// URI, a seed in lower case or with dashes), whose
+    tag is None: two tags of one seed would give a holder of the scan key two views of its characters, 80 bits of a
+    seed of some 120 (VAULT.md, limit 39), and the hub finds that form by its hash."""
+    values = [("password", login["password"], True)]
     if "totp" in login:
-        values.append(("totp", login["totp"]))
         seed = canonical_seed(login["totp"])
+        values.append(("totp", login["totp"], seed == login["totp"]))
         if seed != login["totp"]:
-            values.append(("totp", seed))
-    return [{"kind": kind, "hash": hashlib.sha256((salts[kind] + value).encode()).hexdigest(), "len": len(value)}
-            for kind, value in values if eligible(value)]
+            values.append(("totp", seed, True))
+    return [dict({"kind": kind, "hash": hashlib.sha256((salts[kind] + value).encode()).hexdigest(), "len": len(value)},
+                 **({"tag": scan_tag(scan_key, value) if tagged else None} if scan_key else {}))
+            for kind, value, tagged in values if eligible(value)]
+
+
+# The tag of a value for the hub's search for logins (R14). The hub keeps a salted hash of each login and no value, so
+# its search hashed every window of every run of a text for each login: 4 minutes for the 5.7 MB of one delivery with
+# 166 logins (20 November 2026). A tag (scan_tag) is "v1:<the scan key's id>:<5 marks>:<final dots>": the marks of the 5
+# places that start the SCAN_WINDOW characters before a value's final dots, one byte each, a keyed mix of the
+# SCAN_WIDTH characters from its place (scan_mixed), and how many final dots the value has, up to SCAN_DOTS. The hub
+# makes the marks of every place of a text in one pass of C (a keyed table, then shifts and XORs of one large integer),
+# one search of a regex for the places whose marks are a login's, and the hashes of that login only there: so it finds
+# every login, as before, in a time that grows with the text and not with the logins (hub.py scan_spans). The window is
+# the end of a value and not its start: the first characters of many keys are public (sk-ant-api03-, github_pat_11, a
+# Slack token's workspace and bot), and a text of them made the hub check a login at each place (a review of R14, 1
+# December 2026). The marks are under the scan key, a key of the hub's that the central vault keeps for it (hub_key
+# secret_scan): the vault makes the tags of the values that it holds, the hub those of the values that it holds itself,
+# both with these functions, so both make one tag. A tag gives a holder of that key SCAN_TAG_BITS bits of the window's
+# characters and the count of the final dots, and nothing of the other characters; without the key, nothing. So only a
+# value of SCAN_TAGGED_LEAST characters or more before its final dots, which holds SCAN_TAG_BITS + SCAN_KEPT_BITS bits
+# or more by the classes of its characters (scan_bits), has a tag: SCAN_KEPT_BITS stay out of that holder's reach. The
+# hub finds every other value by its hash, as before.
+SCAN_KEY = "secret_scan"        # its name among HUB_KEYS
+SCAN_VERSION = "v1"             # the version of these functions, first in each tag: the hub reads a tag of its own
+#                                 version only, so a hub and a vault of two versions find each login by its hash
+SCAN_WIDTH = 8                  # the characters that the mark of a place reads: the hub's LOGIN_LEAST
+SCAN_MARKS = 5                  # the marks of a tag: the hub reads every other place, and 4 of them, 32 bits, find a
+#                                 login in each of the two ways in which its window lies against those places
+SCAN_WINDOW = SCAN_MARKS + SCAN_WIDTH - 1       # 12: the characters that the marks of a tag read
+SCAN_DOTS = 3                   # the hub's DROPPED_DOTS: a name drops up to 3 final dots of a login, and the hub finds
+#                                 the rest without them too, so the window lies before them
+SCAN_TAGGED_LEAST = 24          # the characters of a value before its final dots, at least, for a tag
+SCAN_TAG_BITS = 8 * SCAN_MARKS  # what a tag gives of its window to a holder of the scan key
+SCAN_KEPT_BITS = 80             # what a value with a tag keeps beyond them, at least
+SCAN_SHIFTS = (7, 15, 30)       # the mix of the bytes: the 8 sums of some of them (0, 7, 15, 22, 30, 37, 45, 52) differ,
+#                                 they reach each of the 8 bytes from a place, and the largest, 52 + 7, stays inside
+#                                 them, so a mark reads its own 8 characters and no other
+SCAN_FIX = bytes(b - 0x80 if 0xD8 <= b <= 0xDF else b for b in range(256))     # no two marks are half a UTF-16 pair
+SCAN_TABLES = {}                # key -> its table (scan_table): one process holds one key or two
+SCAN_TAGS_MOST = 64             # logins of one scan_tags request
+
+
+def scan_key_id(key):
+    """The id of a scan key: 16 hex characters that open nothing, as atrest.key_id and hub_key_ids make them."""
+    return hashlib.sha256(b"founderizer key id\x00" + bytes(key)).hexdigest()[:16]
+
+
+def scan_table(key):
+    """The lane of each byte under a scan key: an order of the 256 bytes that BLAKE2b under the key makes, as the table
+    of bytes.translate, so that two characters of a text never have one lane."""
+    key = bytes(key)
+    table = SCAN_TABLES.get(key)
+    if table is None:
+        table = bytes(sorted(range(256), key=lambda b: hashlib.blake2b(bytes([b]), key=key, person=b"scan lanes v1",
+                                                                      digest_size=16).digest()))
+        if len(SCAN_TABLES) >= 4:
+            SCAN_TABLES.clear()
+        SCAN_TABLES[key] = table
+    return table
+
+
+def scan_low(text):
+    """The low byte of each character of a text, as the marks read it: the text's own bytes for ASCII, else the
+    first byte of each character's UTF-32 (a lone surrogate's too)."""
+    return text.encode("ascii") if text.isascii() else text.encode("utf-32-le", "surrogatepass")[::4]
+
+
+def scan_mixed(low, table):
+    """The mark of each place of a text (low: scan_low of it), one byte for each: the keyed lanes (table) of the
+    SCAN_WIDTH characters from that place, mixed (SCAN_SHIFTS), never 0xD8 to 0xDF (SCAN_FIX). The last SCAN_WIDTH - 1
+    read past the end and stand for no place."""
+    lanes = low.translate(table)
+    mixed = int.from_bytes(lanes, "little")
+    for shift in SCAN_SHIFTS:
+        mixed ^= mixed >> shift
+    return mixed.to_bytes(len(lanes), "little").translate(SCAN_FIX)
+
+
+def scan_marks(low, table):
+    """The marks of a text as the hub's search reads them: one character for every other place, the 16 bits of the
+    marks of the places 2i and 2i + 1 (scan_mixed), never a surrogate."""
+    mixed = scan_mixed(low, table)
+    return mixed[:len(mixed) & ~1].decode("utf-16-le")
+
+
+def scan_bits(text):
+    """The bits of a random text of the classes of these characters, as scan_tag counts them: its length times the log of
+    the size of their alphabet, 10 for digits alone, 16 for the hex digits of one case alone, else 10 for digits, 26
+    for each case of letters, and one for each other character that it holds."""
+    if re.fullmatch(r"[0-9]+", text):
+        size = 10
+    elif re.fullmatch(r"[0-9a-f]+|[0-9A-F]+", text):
+        size = 16
+    else:
+        size = (10 * bool(re.search(r"[0-9]", text)) + 26 * bool(re.search(r"[a-z]", text)) +
+                26 * bool(re.search(r"[A-Z]", text)) + len(set(re.sub(r"[0-9A-Za-z]", "", text))))
+    return len(text) * math.log2(max(size, 2))
+
+
+def scan_tag(key, value):
+    """The tag of one value under a scan key: "v1:<the key's id>:<the marks of the 5 places that start the SCAN_WINDOW
+    characters before its final dots, in hex>:<its final dots, up to SCAN_DOTS>". None for a value that the hub's search
+    cannot find (eligible), and for one that a tag would give too much of (SCAN_TAGGED_LEAST, scan_bits)."""
+    if not eligible(value):
+        return None
+    dots = min(len(value) - len(value.rstrip(".")), SCAN_DOTS)
+    body = len(value) - dots
+    if body < SCAN_TAGGED_LEAST or scan_bits(value[:body]) < SCAN_TAG_BITS + SCAN_KEPT_BITS:
+        return None
+    marks = scan_mixed(scan_low(value[body - SCAN_WINDOW:body]), scan_table(key))[:SCAN_MARKS]
+    return f"{SCAN_VERSION}:{scan_key_id(key)}:{marks.hex()}:{dots}"
+
+
+# The known answer of each version of the tags: fixed key bytes, a value (non-ASCII in its window, two final dots) and
+# its tag, a text of ASCII and the hex of its marks (scan_marks, UTF-16LE), and the SHA-256 of SCAN_FIX and of the key's
+# table (scan_table), whose every byte the marks of two texts do not read: an edit of SCAN_FIX[0] kept the other answers
+# (the validators of R14, round 3), and lost the tags whose marks hold that byte. The hub trusts a tag of its own
+# version for as long as it holds the row, and asks no tag again for a row that has one (hub.py scan_tags_taken): so a
+# change of any bit of these functions (SCAN_SHIFTS, SCAN_FIX, the table's person, the window, scan_low) that kept the
+# version would make every stored tag find nothing, for good, with every test that makes its tags with the same
+# functions passing (the validators of R14, round 2). A change of them is a new SCAN_VERSION with its own answer here.
+SCAN_KNOWN = {
+    "v1": (bytes(range(32)), "Known-answer-of-the-tags-7Qz-\u00e9\u20ac\U0001f600-v1..",
+           "v1:75efafcbe47473a4:5e2e327ded:2", "The quick brown fox, 0123456789; a-test-ABCdef.",
+           "a1ab909c11c58c9a4bb9acf8fd017fa3cb8f72387a1a4c41878fff05ae66ad9bce39258af527c40807f9ea27e43b",
+           "d3e37d1a51053482d11eb12b4e9b63cb41c6334d59a057d0dec524dee459e277"),
+}
+
+
+def scan_sound():
+    """Whether these functions give the known answer of their version (SCAN_KNOWN): if not, this process makes no tag
+    and trusts none (SCAN_SOUND), and every login is found by its hash."""
+    known = SCAN_KNOWN.get(SCAN_VERSION)
+    if known is None:
+        return False
+    key, value, tag, text, marks, tables = known
+    try:
+        return scan_tag(key, value) == tag and \
+            scan_marks(scan_low(text), scan_table(key)).encode("utf-16-le").hex() == marks and \
+            hashlib.sha256(bytes(SCAN_FIX) + scan_table(key)).hexdigest() == tables
+    except Exception:       # noqa: BLE001 -- no answer is no known answer
+        return False
+
+
+SCAN_SOUND = scan_sound()      # at the import: the functions that this process runs
+if not SCAN_SOUND:
+    print(f"WARNING: vault.py's tags of logins do not give the known answer of {SCAN_VERSION}: this process makes and "
+          f"trusts no tag, and the hub finds every login by its hash", file=sys.stderr, flush=True)
 
 
 def protect(conf, confirmed, login, read=None):
@@ -3481,6 +3633,9 @@ def central_status(conf):
             "removes": True, "replaces": True,      # this program serves remove, and replace in intake (the hub asks)
             "key_addresses": True,                  # and key_addresses: the hub asks it only when this says so
             "hub_keys": True,                       # and hub_key, the key of the hub's Google file: the same rule
+            # and scan_tags, with hub_key of the scan key, the same rule: its tags of this version (the hub asks only
+            # one of its own), while its functions give their known answer (scan_sound)
+            "scan_tags": SCAN_VERSION if SCAN_SOUND else None,
             "hub_key_ids": hub_key_ids(conf),       # the id of each key that hub_key gave: the hub asks again on news
             # the checksum of the copy of the newest replace of each login: no secret. A hub that stopped between
             # this vault's write and its own record of a replace reads here that a value changed.
@@ -4204,11 +4359,52 @@ def hub_key(conf, req):
     path = hub_key_path(conf, name)
     if not os.path.lexists(path):
         hub_key_make(path)
+    text = hub_key_text(path, name)
+    log(f"hub_key: the key of the hub's {name} file" if name != SCAN_KEY else "hub_key: the hub's scan key")
+    return {"ok": True, "key": text}
+
+
+def hub_key_text(path, name):
+    """The one key in a key file of hub_key, as 64 hex characters, or a Refused."""
     text = read_private(path, f"{name} key").strip()
     if not re.fullmatch(r"[0-9a-f]{64}", text):
         raise Refused(f"the vault {name} key file does not hold one key")
-    log(f"hub_key: the key of the hub's {name} file")
-    return {"ok": True, "key": text}
+    return text
+
+
+def scan_tags(conf, req):
+    """scan_tags (R14): the tag of each value that the store holds under the logins that the hub names (scan_tag), with
+    the fingerprint that names the hub's row of it, so that the hub's search finds those logins in one pass over a
+    text. The hub gives the salts of each login, as for intake, and gets {login, kind, hash, len, tag} for each
+    eligible value of it: its password, and its seed in both forms (fingerprints). A login that the store does not
+    hold gives none, and a value that scan_tag gives no tag gives none (the hub finds it by its hash). Under the scan
+    key that hub_key gave the hub: none is made here, so before the hub's first hub_key of it this refuses. A tag opens
+    nothing without that key, and no value or title is in the answer."""
+    logins = req.get("logins")
+    if not (isinstance(logins, dict) and 1 <= len(logins) <= SCAN_TAGS_MOST and all(
+            isinstance(ref, str) and SECRET_REF.fullmatch(ref) and isinstance(salts, dict) and
+            all(re.fullmatch(r"[0-9a-f]{32}", str(salts.get(k))) for k in ("password", "totp"))
+            for ref, salts in logins.items())):
+        raise Refused(f"scan_tags names 1 to {SCAN_TAGS_MOST} logins, each with the salts of its password and its "
+                      f"seed")
+    if not SCAN_SOUND:
+        raise Refused(f"this vault's tags do not give the known answer of {SCAN_VERSION}: the hub finds each login by "
+                      f"its hash")
+    path = hub_key_path(conf, SCAN_KEY)
+    if not os.path.lexists(path):
+        raise Refused("the hub has no scan key from this vault yet: hub_key comes first")
+    key = bytes.fromhex(hub_key_text(path, SCAN_KEY))
+    items, tags = LocalStore(conf).opened(), []
+    for ref, salts in sorted(logins.items()):
+        held = items.get(SECRET_REF.fullmatch(ref).group(1).lower())
+        try:
+            value = json.loads(held["value"]) if held is not None else None
+            made = fingerprints(value, salts, key) if isinstance(value, dict) else []
+        except (KeyError, TypeError, ValueError, UnicodeError):      # a value of no login's form: no tag of it
+            made = []
+        tags += [dict(x, login=ref.lower()) for x in made if x["tag"]]
+    log(f"scan_tags: {len(tags)} tag(s) for {len(logins)} login(s)")
+    return {"ok": True, "tags": tags}
 
 
 def hub_key_make(path):
@@ -4240,6 +4436,8 @@ def central(conf, req):
         return key_addresses(conf)
     if op == "hub_key":
         return hub_key(conf, req)
+    if op == "scan_tags":
+        return scan_tags(conf, req)
     if op == "export":
         return export(conf)
     if op == "remove":

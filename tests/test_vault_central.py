@@ -652,7 +652,8 @@ class CentralVault(CentralFixture, unittest.TestCase):
                                           "pins": {}, "recovery": None, "grants": [], "pool": [], "items": 1,
                                           "money": [], "stored": [REF], "unpooled": [], "default_pools": True,
                                           "removes": True, "replaces": True, "key_addresses": True,
-                                          "hub_keys": True, "hub_key_ids": {}, "values": {}, "makes": True,
+                                          "hub_keys": True, "scan_tags": "v1", "hub_key_ids": {}, "values": {},
+                                          "makes": True,
                                           "made": {}, "lists": True, "clients": None, "source": None})
         self.signed("pin", PIN_1, SIG_PIN_1)
         self.signed("recovery", RECOVERY_1, SIG_RECOVERY_1)
@@ -677,7 +678,7 @@ class CentralVault(CentralFixture, unittest.TestCase):
             with self.assertRaises(vault.Refused):
                 self.ask("hub_key", uid=uid, name="google")
         for name in ("mcp", None, "../google", "GOOGLE", ["google"]):
-            self.assertEqual(self.refused("hub_key", name=name), "name must be one of: google")
+            self.assertEqual(self.refused("hub_key", name=name), "name must be one of: google, secret_scan")
         self.assertIs(self.ask("status")["hub_keys"], True)
         # The status names the key's id as the hub's atrest.key_id makes it (no key), so a running hub asks again
         # when the key that it holds is not this one; a key file that cannot be read has no id there.
@@ -697,6 +698,46 @@ class CentralVault(CentralFixture, unittest.TestCase):
         self.assertNotIn(first["key"], json.dumps(self.ask("export")))
         # A machine's broker serves no hub_key (it is one of the central vault's operations).
         self.assertIn("hub_key", vault.CENTRAL_OPERATIONS)
+
+    # ---- the hub's scan key and the tags of its search (R14)
+    def test_scan_tags_gives_the_tags_of_the_held_values_under_the_scan_key_that_hub_key_gave(self):
+        """The hub's search finds a login in one pass over a text by the tag of its value (vault.scan_tag), which only a
+        holder of the value can make: the central vault makes it, under the scan key that hub_key gave the hub, for
+        each eligible value of the logins that the hub names with their salts, with the fingerprint that names the
+        hub's row of it. None before the hub's first hub_key of that key (a tag of another key would find nothing),
+        none for a login that the store does not hold, none for a value that a tag would give too much of (fewer than
+        24 characters), none for a seed's form that is not its canonical one (an otpauth:// URI: a second view of the
+        seed's characters), and no value or title in the answer. Each tag names its version (v1), so that a hub of
+        another version finds that login by its hash; a vault whose functions do not give their known answer serves
+        none (vault.SCAN_SOUND)."""
+        seed = "JBSWY3DPEHPK3PXPGEZDGNBVGY3TQOJQ"
+        value = dict(LOGIN, totp="otpauth://totp/x?secret=JBSW-Y3DP-EHPK-3PXP-GEZD-GNBV-GY3T-QOJQ")    # two forms
+        self.intake(value=value, prints=vault.fingerprints(value, SALTS))
+        logins = {REF: SALTS, OTHER_REF: SALTS}
+        self.assertEqual(self.refused("scan_tags", logins=logins),
+                         "the hub has no scan key from this vault yet: hub_key comes first")
+        key = bytes.fromhex(self.ask("hub_key", name="secret_scan")["key"])
+        self.assertEqual(self.ask("status")["hub_key_ids"], {"secret_scan": atrest.key_id(key)})
+        with patch.object(vault, "SCAN_SOUND", False):
+            self.assertIn("known answer of v1", self.refused("scan_tags", logins=logins))
+            self.assertIsNone(self.ask("status")["scan_tags"])
+        self.assertEqual(self.ask("status")["scan_tags"], "v1")
+        answer = self.ask("scan_tags", logins=logins)
+        secrets_of = {hashlib.sha256((SALTS[kind] + secret).encode()).hexdigest(): (kind, secret)
+                      for kind, secret in (("password", value["password"]), ("totp", value["totp"]), ("totp", seed))}
+        self.assertEqual(sorted(secrets_of[tag["hash"]][1] for tag in answer["tags"]),
+                         sorted((value["password"], seed)))
+        for tag in answer["tags"]:
+            kind, secret = secrets_of[tag["hash"]]
+            self.assertEqual(tag, {"login": REF, "kind": kind, "hash": tag["hash"], "len": len(secret),
+                                   "tag": vault.scan_tag(key, secret)})
+            self.assertTrue(tag["tag"].startswith("v1:" + atrest.key_id(key) + ":"))
+        for secret in (value["password"], seed, "example.org"):
+            self.assertNotIn(secret, json.dumps(answer))
+        for logins in ({}, [REF], {REF: {"password": SALTS["password"]}}, {"bws://x": SALTS},
+                       {f"bws://{n:08x}-5d6e-4f70-8a9b-0c1d2e3f4a5b": SALTS for n in range(vault.SCAN_TAGS_MOST + 1)}):
+            self.assertIn("scan_tags names 1 to", self.refused("scan_tags", logins=logins))
+        self.assertIn("scan_tags", vault.CENTRAL_OPERATIONS)
 
     # ---- intake
     def test_intake_saves_the_owners_value_under_its_reference(self):

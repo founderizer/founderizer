@@ -2,17 +2,22 @@
 import hashlib
 import json
 import os
+import random
+import re
 import signal
 import sqlite3
+import string
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import tracemalloc
 import unittest
 from unittest.mock import patch
 
 import hub
+import vault
 
 
 def register(secret, salt="s1", known_length=True):
@@ -295,7 +300,7 @@ class Secrets(unittest.TestCase):
 
         def late(args, **kwargs):
             calls.append(1)
-            raise subprocess.TimeoutExpired(args, hub.SEARCH_CHILD_SECONDS)
+            raise subprocess.TimeoutExpired(args, hub.child_seconds([(text, rows)]))
 
         with long, patch.object(hub.subprocess, "run", late), patch.object(hub.diagnostics, "record") as recorded:
             self.assertEqual(hub.searched_once([(text, rows), (short, rows)]), [whole, real_here(short, rows)])
@@ -573,6 +578,440 @@ class Secrets(unittest.TestCase):
         os.close(w)
         self.assertEqual(child.returncode, -signal.SIGALRM)     # its alarm, with the hub still there
         self.assertEqual(nice, min(10, 19 - os.getpriority(os.PRIO_PROCESS, 0)))     # behind the hub's own threads
+
+
+class TaggedSearch(unittest.TestCase):
+    """The search by tags (R14): a login whose row has the tag of its value under the scan key (vault.scan_tag) is found
+    in one pass over a text, whatever the number of logins, where the search hashed each window of each run for each
+    login (4 minutes for the 5.7 MB of one delivery with 166 logins, 20 November 2026)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="fleet-scan-")
+        hub.DB = sqlite3.connect(self.tmp.name + "/t.db", check_same_thread=False)
+        hub.DB.row_factory = sqlite3.Row
+        hub.DB.executescript(hub.SCHEMA)
+        hub.migrate()
+        self.key = os.urandom(32)
+        hub.scan_key_set(self.key)
+        hub._secret_spans.cache_clear()
+        self.addCleanup(hub._secret_spans.cache_clear)
+        self.addCleanup(hub.SCAN.update, key=None, kid=None, tags={}, asked_for=None, passed_for=None, asked=set())
+        self.addCleanup(hub.SCAN_INDEXES.clear)
+
+    def tearDown(self):
+        hub.DB.close()
+        self.tmp.cleanup()
+
+    def tagged(self, secret, salt, label="practice", key=None, tag=None):
+        """A row of this login with the tag of its value, as the central vault makes it (or `tag`)."""
+        tag = tag or vault.scan_tag(key or self.key, secret)
+        self.assertTrue(tag, secret)
+        hub.ins("INSERT INTO secrets(label,salt,hash,len,username,tag) VALUES(?,?,?,?,'',?)",
+                (label, salt, hashlib.sha256((salt + secret).encode("utf-8", "surrogatepass")).hexdigest(),
+                 len(secret), tag))
+
+    def test_a_tag_is_made_only_where_it_gives_little_of_its_value(self):
+        """A tag gives a holder of the scan key 40 bits of the 12 characters before a value's final dots, and its count
+        of final dots (VAULT.md, its limits): with the key, the 9 characters after a public prefix of a short key and
+        their 48 bits made a value of 12 hex characters fall to 4,096 tries (a review of R14, 1 December 2026). So a
+        value with fewer than 24 characters before its final dots, or with fewer than 120 bits by the classes of its
+        characters (24 hex digits, 24 digits), has no tag, and its hash finds it; the tag reads only those 12
+        characters and that count, and carries the version of the tags and the key's id. A TOTP seed has one tag, of
+        its canonical form: its form in lower case with dashes, or its otpauth:// URI, gave a second view of the same
+        characters, 80 bits of a seed of some 120 (the validators of R14, round 2)."""
+        for value in ("Short-Pass-1234", "x" * 23 + "...", "0123456789abcdef01234567", "1" * 30,
+                      "QR-Code 1234 5678 9012 3456"):
+            self.assertIsNone(vault.scan_tag(self.key, value), value)
+        value = "sk-ant-api03-" + "Ab9_" * 12 + "AA"
+        tag = vault.scan_tag(self.key, value)
+        self.assertRegex(tag, r"^v1:" + vault.scan_key_id(self.key) + r":[0-9a-f]{10}:0$")
+        self.assertTrue(hub.SCAN_TAG.fullmatch(tag))
+        self.assertEqual(vault.scan_tag(self.key, value + ".."), tag[:-1] + "2")
+        self.assertEqual(vault.scan_tag(self.key, "X" + value[1:]), tag)        # before the window: the same tag
+        self.assertNotEqual(vault.scan_tag(self.key, value[:-1] + "B"), tag)
+        self.assertNotEqual(vault.scan_tag(os.urandom(32), value).split(":")[2], tag.split(":")[2])
+        self.assertGreaterEqual(vault.scan_bits("0123456789abcdef" * 2), vault.SCAN_TAG_BITS + vault.SCAN_KEPT_BITS)
+        self.assertTrue(vault.scan_tag(self.key, "0123456789abcdef" * 2))          # 32 hex: 128 bits
+        self.assertEqual((vault.SCAN_DOTS, vault.SCAN_WIDTH), (hub.DROPPED_DOTS, hub.LOGIN_LEAST))
+        seed = "jbsw-y3dp-ehpk-3pxp-gezd-gnbv-gy3t-qojq"
+        for totp in (seed, "otpauth://totp/x?secret=" + seed + "&issuer=Example"):
+            prints = vault.fingerprints({"password": value, "totp": totp}, {"password": "0" * 32, "totp": "1" * 32},
+                                        self.key)
+            self.assertEqual([(x["len"], x["tag"]) for x in prints],
+                             [(len(value), tag), (len(totp), None),
+                              (32, vault.scan_tag(self.key, seed.replace("-", "").upper()))])
+
+    def test_the_bits_of_the_v1_tags_are_pinned(self):
+        """The hub trusts a stored tag of its own version for as long as it holds the row, and asks no tag again for a
+        row that has one (scan_tags_taken). An edit of the functions of the tags that kept the version (SCAN_SHIFTS,
+        SCAN_FIX, the table, the window, scan_low) passed every test that makes its tags with those same functions, and
+        would make every stored tag find nothing, for good (the validators of R14, round 2). So the bits of v1 are
+        fixed here, and vault.py checks its own known answer at its import (SCAN_SOUND): a process whose functions do
+        not give it makes and trusts no tag, and finds every login by its hash. A change of them is a new
+        SCAN_VERSION. The marks of two texts read 50 of SCAN_FIX's 256 bytes, so the whole table is pinned by its
+        digest too: an edit of SCAN_FIX[0] kept the known answer (round 3), and lost some 2% of the tags."""
+        key = bytes(range(32))
+        self.assertEqual(vault.scan_tag(key, "Known-answer-of-the-tags-7Qz-\u00e9\u20ac\U0001f600-v1.."),
+                         "v1:75efafcbe47473a4:5e2e327ded:2")
+        marks = vault.scan_marks(vault.scan_low("The quick brown fox, 0123456789; a-test-ABCdef."),
+                                 vault.scan_table(key))
+        self.assertEqual(marks.encode("utf-16-le").hex(), "a1ab909c11c58c9a4bb9acf8fd017fa3cb8f72387a1a4c41878fff05ae66"
+                                                          "ad9bce39258af527c40807f9ea27e43b")
+        self.assertEqual(hashlib.sha256(vault.SCAN_FIX + vault.scan_table(key)).hexdigest(),
+                         "d3e37d1a51053482d11eb12b4e9b63cb41c6334d59a057d0dec524dee459e277")
+        self.assertTrue(vault.SCAN_SOUND)
+        for change in (patch.object(vault, "SCAN_SHIFTS", (7, 15, 31)), patch.object(vault, "SCAN_WINDOW", 11),
+                       patch.object(vault, "SCAN_VERSION", "v2"), patch.object(vault, "SCAN_FIX", b"\x01" +
+                                                                               vault.SCAN_FIX[1:])):
+            with change:
+                self.assertFalse(vault.scan_sound())
+        value = "Sound-Check-Login-Value-0042-and-more"
+        self.tagged(value, "s0")
+        with patch.object(hub, "SCAN_SOUND", False):
+            self.assertEqual(hub.scan_parts(hub.secret_key()), ((), hub.secret_key()))
+            self.assertIsNone(hub.scan_tag_here(value))
+            self.assertEqual(hub.scan_turn(), 0)
+            self.assertTrue(hub.secret_hit(f"x {value} y"))
+
+    def test_a_tag_finds_each_span_that_the_hash_finds(self):
+        """What a login's tag finds is what the search by its hash finds, span for span: the login whole in a run and
+        glued to other characters, and the rest of one whose final dots a name dropped (at the end of a run or of a
+        JSON line, before closing characters, in a run of up to DOTS_RUN_MOST characters), beside a lone surrogate,
+        letters outside ASCII and zero-width spaces, and across the edges of the steps of the marks (SCAN_CHUNK, odd
+        and even), where its window starts at a place that the marks read and at the one after it. A wrong mark, lead,
+        rest or edge lets a login through."""
+        rng = random.Random(14)
+        letters = 'abXZ09.-_)(:,"é€\U0001f600​\ud800QRSTkmnp'
+        logins = []
+        for n in range(60):
+            body = "".join(rng.choice(letters) for _ in range(rng.choice((23, 24, 25, 30, 39, 63)))) + "Q"
+            logins.append(body + "." * rng.choice((0, 0, 1, 2, 3, 5)))
+            self.tagged(logins[-1], f"s{n}")
+        key = hub.secret_key()
+        self.assertEqual((len(hub.scan_parts(key)[0]), hub.scan_parts(key)[1]), (len(key), ()))
+        # a rest at the end of a run of DOTS_RUN_MOST characters and of one more, which no name makes
+        for login in [login for login in logins if login.endswith(".")][:6]:
+            rest = login.rstrip(".")
+            for size in range(hub.DOTS_RUN_MOST - 2, hub.DOTS_RUN_MOST + 3):
+                text = "R-1 (" + "x" * (size - len(rest) - 2) + rest + ") is open"
+                hashed = {row: sorted(spans) for row, spans in hub.secret_spans_here(text, key).items()}
+                self.assertEqual(hub.scan_spans(text, hub.scan_parts(key)[0]), (hashed, ()), repr(text))
+        found, places = 0, set()
+        for chunk in (hub.SCAN_CHUNK, 7, 8, 13, 64):
+            with patch.object(hub, "SCAN_CHUNK", chunk):
+                for _ in range(300):
+                    words = [rng.choice(("", "x", "(", "é")) + rng.choice(logins).rstrip(rng.choice(("", "."))) +
+                             rng.choice(("", ")", ").", ",", "x", "\\n", ":")) if rng.random() < 0.35 else
+                             "".join(rng.choice(letters + " \n\t") for _ in range(rng.randrange(30)))
+                             for _ in range(rng.randint(1, 12))]
+                    text, rows = rng.choice((" ", "", "\n")).join(words), tuple(rng.sample(key, rng.randint(1, 60)))
+                    hashed = {row: sorted(spans) for row, spans in hub.secret_spans_here(text, rows).items()}
+                    self.assertEqual(hub.scan_spans(text, hub.scan_parts(rows)[0]), (hashed, ()), repr(text))
+                    found += bool(hashed)
+                    places |= {(start + row[2] - int(hub.SCAN["tags"][row][-1]) - vault.SCAN_WINDOW) % 2
+                               for row, spans in hashed.items() for start, _ in spans}
+        self.assertGreater(found, 600)
+        self.assertEqual(places, {0, 1})        # windows that start at a place that the marks read, and after one
+
+    def test_ten_mib_with_500_logins_is_one_pass_in_this_process(self):
+        """10 MiB of lines of base64 (every place of it in a run that can hold a login) with 500 logins, the found one
+        at its very end: secret_hit takes under 150 ms in each of three searches, with no child and no search by hashes
+        (the plan's bound for R14), and 500 logins take less than twice the time of one, where the search by hashes took
+        500 times. It finds a login in the same text as UTF-16LE bytes (bytes_texts), one that JSON escapes, and one that
+        a zero-width space splits (the skeleton). A delivered file's search, a window of its bytes at a time
+        (bytes_hold_login, R15), is one pass too: until round 8 of R14 it hashed every row in each window."""
+        rng = random.Random(10)
+        letters = string.ascii_letters + string.digits + "+/"
+        values = ["".join(rng.choice(letters) for _ in range(rng.randrange(24, 90))) for _ in range(497)]
+        values += ['Qu0te"and\\slash-77-and-more-letters', "Zero-Width-Split-0042-and-more", "Last-Login-Of-The-Text-9z"]
+        for n, value in enumerate(values):
+            self.tagged(value, "%032x" % n)
+        body = "".join("".join(rng.choice(letters) for _ in range(76)) + "\n" for _ in range(10 * 1024 * 1024 // 77 + 1))
+        text = body + values[-1]
+        self.assertGreaterEqual(len(text.encode()), 10 * 1024 * 1024)
+        key = hub.secret_key()
+        self.assertEqual(len(hub.scan_parts(key)[0]), 500)
+
+        def times(texts, rows=None):
+            spent = []
+            for one in texts:
+                hub._secret_spans.cache_clear()
+                t0 = time.perf_counter()
+                self.assertTrue(hub.secret_hit(one) if rows is None else hub.find_secret_spans(one, rows))
+                spent.append(time.perf_counter() - t0)
+            return spent
+        with patch.object(hub, "login_search_child", lambda asks: self.fail("a child")), \
+                patch.object(hub, "secret_spans_here", lambda text, key: self.fail("searched by hashes")):
+            spent = times([text + str(n) for n in range(3)])
+            self.assertLess(max(spent), 0.150, spent)
+            many, one = min(times([text] * 3, key)), min(times([text] * 3, key[-1:]))
+            self.assertLess(many, 2 * one)
+            self.assertTrue(hub.secret_hit(*hub.bytes_texts(b"\xff\xfe" + text.encode("utf-16-le"))))
+            self.assertTrue(hub.secret_hit(json.dumps({"log": body + values[-3]})))
+            self.assertTrue(hub.secret_hit(body + values[-2][:9] + "​" + values[-2][9:]))
+            self.assertFalse(hub.secret_hit(body + values[-1][:-1]))
+            for data, held in ((text.encode(), True), ((body + values[-1][:-1]).encode(), False)):
+                pieces = [data[at:at + hub.BLOB_PIECE] for at in range(0, len(data), hub.BLOB_PIECE)]
+                self.assertEqual(hub.bytes_hold_login(pieces, hub.BytesFacts().update(data).done()), held)
+
+    def test_decoys_of_a_keys_public_start_cost_no_more_than_any_text(self):
+        """Many keys start with words that anyone knows (sk-ant-api03-, github_pat_11, a Slack token's workspace and
+        bot). A tag of a value's first characters made 10 MiB of "sk-ant-ap " hold the hub's process for 8.8 s and 446
+        MiB, a check of a login at each place (a review of R14, 1 December 2026). A tag reads the end of a value now: 10
+        MiB of such decoys take under 250 ms and 32 MiB, and make no hash. Someone who knows a login's last characters
+        too makes the search check that login at most SCAN_MISSES_MOST times, each check counted (scan_hashes, which
+        bounds a file's search), also one that can make no hash (white space before them), and then search that text for
+        it by its hash; a text that holds the login again and again counts as holding it after SCAN_CHECKS_MOST checks.
+        A text whose marks the index's two classes hold at each place, in no login's pair (a key's periodic text, which
+        timing can find), counts one hash for each SCAN_STRAYS_PER_HASH of those places. Until round 2 of R14's review
+        neither kind counted anything, at up to 773 ms for 10 MiB (the validators of R14)."""
+        rng = random.Random(3)
+        letters = string.ascii_letters + string.digits + "-_"
+        values = ["sk-ant-api03-" + "".join(rng.choice(letters) for _ in range(95)) + "AA" for _ in range(500)]
+        for n, value in enumerate(values):
+            self.tagged(value, "%032x" % n)
+        decoys = ("sk-ant-api03-" + "A" * 10 + " ") * (10 * 1024 * 1024 // 24 + 1)
+        hub.secret_hit("warm " + values[0][:40])
+        parts = hub.scan_parts(hub.secret_key())[0]
+        row = next(row for row, _ in parts if row[0] == "%032x" % 7)
+        with patch.object(hub, "login_search_child", lambda asks: self.fail("a child")), \
+                patch.object(hub, "SCAN_STRAYS_PER_HASH", 1 << 40):     # the places of a periodic text: below
+            for _ in range(3):
+                hub._secret_spans.cache_clear()
+                hashed, t0 = hub.scan_hashes(), time.perf_counter()
+                self.assertFalse(hub.secret_hit(decoys))
+                self.assertLess(time.perf_counter() - t0, 0.250)
+                self.assertLess(hub.scan_hashes() - hashed, 4)
+            hub._secret_spans.cache_clear()
+            tracemalloc.start()
+            try:
+                hub.secret_hit(decoys)
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+            self.assertLess(peak, 32 * 1024 * 1024)
+            near = values[7][:-14] + "QR"[values[7][-14] == "Q"] + values[7][-13:] + " "     # its window, one other
+            spaced = " " + values[7][-12:]          # its window after white space: no hash of the login there
+            for copy in (near, spaced):
+                text = copy * (len(decoys) // len(copy))
+                hashed, t0 = hub.scan_hashes(), time.perf_counter()
+                self.assertEqual(hub.scan_spans(text, parts), ({}, (row,)), repr(copy))
+                self.assertLess(time.perf_counter() - t0, 0.250)
+                self.assertEqual(hub.scan_hashes() - hashed, hub.SCAN_MISSES_MOST + 1)     # and the one past them
+                hub._secret_spans.cache_clear()
+                self.assertFalse(hub.secret_hit(copy * 300))      # its search by its hash finds nothing there
+            many = (values[7] + " ") * (hub.SCAN_CHECKS_MOST + 1)
+            self.assertEqual(hub.scan_spans(many, parts), ({row: [(0, len(many))]}, ()))
+        # "ab" again and again: one mark at each place, which a tag puts first in a pair and another second
+        text, table = "ab" * 50000, hub.SCAN["tables"][hub.SCAN["kid"]]
+        low, high = hub.scan_mixed(hub.scan_low(text[:9]), table)[:2]
+        mark = chr(low | high << 8)
+        tags = ([low, high, low ^ 1, high, low ^ 2], [low ^ 1, high, low, high, low ^ 2])
+        rows = tuple(((f"t{n}", "0" * 64, 40), f"v1:{hub.SCAN['kid']}:{bytes(marks).hex()}:0")
+                     for n, marks in enumerate(tags))
+        regex, pairs = hub.scan_index(rows)
+        self.assertTrue(regex.match(mark * 2))
+        self.assertNotIn(mark * 2, pairs)
+        hashed = hub.scan_hashes()
+        self.assertEqual(hub.scan_spans(text, rows), ({}, ()))
+        self.assertGreaterEqual(hub.scan_hashes() - hashed, (len(text) // 2 - 10) // hub.SCAN_STRAYS_PER_HASH)
+
+    def test_a_login_that_ends_in_public_words_leaves_an_honest_text_alone(self):
+        """Many saved values end in public words: a Postgres URL in "?sslmode=require", an Azure connection string in
+        "EndpointSuffix=core.windows.net". Each copy of those 12 characters in a text is a check of that login that
+        finds nothing, and after SCAN_MISSES_MOST of them the whole text counted as holding it: a minified answer of an
+        API with 257 such addresses was masked whole, and a delivered file of it stayed out (the validators of R14,
+        round 2). Such a login is searched by its hash in that text now, as a login with no tag: no hit in an honest
+        text, in a bounded time, and the login's own span in a text that holds it. The text counts as holding it
+        unsearched only when no child finished that search. Past the bound of a file's search (scan_bound) the file is
+        too costly (TooCostly), as one whose search costs more: a stranger's file is refused, and the owner's own upload
+        is taken. Until round 4 of that review the text counted as holding the login there, and the owner's own large
+        export of such addresses was refused as one that holds a registered login, which it did not."""
+        pg = "postgres://app:Xk9-q2Lm7Rt4Vw8Zp3Hy6@db.example.com:5432/app?sslmode=require"
+        azure = ("DefaultEndpointsProtocol=https;AccountName=example;AccountKey=" + "Ab9+Qz7/" * 11 +
+                 "==;EndpointSuffix=core.windows.net")
+        self.tagged(pg, "s0")
+        self.tagged(azure, "s1")
+        honest = json.dumps([{"db": f"postgres://u{n}@db{n}.example.com/x?sslmode=require",
+                              "blob": f"https://acct{n}.blob.core.windows.net/c"} for n in range(300)],
+                            separators=(",", ":"))
+        key = hub.secret_key()
+        t0 = time.perf_counter()
+        self.assertFalse(hub.secret_hit(honest))
+        self.assertEqual(hub.secret_spans(honest), [])
+        self.assertLess(time.perf_counter() - t0, 1.0)
+        parts = hub.scan_parts(key)[0]
+        self.assertEqual(hub.scan_spans(honest, parts), ({}, tuple(row for row, _ in parts)))
+        held = honest[:5000] + pg + honest[5000:]
+        self.assertEqual(hub.find_secret_spans(held, key), ((5000, 5000 + len(pg)),))
+        # a delivered file's search (R15, a window of its bytes at a time) searches such a login by its hash too: the
+        # honest file goes in, and one that holds it after its tag's checks missed stays out
+        for data, found in ((honest.encode(), False), ((honest + " " + pg).encode(), True)):
+            self.assertEqual(hub.bytes_hold_login([data], hub.BytesFacts().update(data).done()), found)
+        with hub.scan_bound(1000):              # less than their search by their hashes costs
+            self.assertRaises(hub.TooCostly, hub.find_secret_spans, honest, key)
+        with hub.scan_bound(10 ** 6):
+            self.assertEqual(hub.find_secret_spans(honest, key), ())
+        with patch.object(hub, "SEARCH_CHILD_WORK", 1000), patch.object(hub, "SEARCH_LONG_WORK", 1000), \
+                patch.object(hub, "login_search_child", lambda asks: hub.SEARCH_UNDONE):
+            self.assertEqual(hub.find_secret_spans(honest, key), ((0, len(honest)), (0, len(honest))))
+        # a file's search (a chat app's file, a delivered one) never searches past its bound: the file is too costly
+        # (a bound of stretches of 80,000 characters, and of hashes under the 60,000 of the search of these two rows)
+        with patch.object(hub, "CHAT_FILE_HASHES", 10_000), \
+                patch.object(hub, "secret_spans_here", lambda text, rows: self.fail("searched past the bound")):
+            self.assertRaises(hub.TooCostly, hub.inbound_texts_searched, [(honest, False)])
+            self.assertIsNone(hub.owner_file_checked(honest.encode()))     # the owner's own export is taken
+            with self.assertRaises(hub.Refusal) as refused:
+                hub.chat_file_check(honest.encode(), "text/plain")
+        self.assertEqual(refused.exception.status, 413)                     # an agent's: too much text, no login
+        # and a login that the text holds is found there past the bound too: the owner's file that holds it is refused
+        with patch.object(hub, "CHAT_FILE_HASHES", 10_000):
+            with self.assertRaises(hub.Refusal) as refused:
+                hub.owner_file_checked(held.encode())
+        self.assertEqual((getattr(refused.exception, "extra", None) or {}).get("code"), "login_as_file")
+        # so is one in the other kind of text that waits (runs cut at each zero byte, which the logins with no length
+        # read) after the first kind passed the bound: round 3 took the owner's file there with that kind unsearched
+        old = "OldStyleToken2026x"
+        hub.ins("INSERT INTO secrets(label,salt,hash,len,username) VALUES('old','s2',?,NULL,'')",
+                (hashlib.sha256(("s2" + old).encode()).hexdigest(),))
+        search = hub.InboundSearch(hub.secret_key())
+        search.waiting = {False: [honest], True: [f"the {old} one"]}
+        search.hashes = hub.CHAT_FILE_HASHES + 1        # as after the bound in inbound_texts_searched (take_costly)
+        with self.assertRaises(hub.Refusal) as refused:
+            search.flush()
+        self.assertEqual((getattr(refused.exception, "extra", None) or {}).get("code"), "login_as_file")
+
+    def test_a_login_saved_later_is_found_in_a_text_searched_before(self):
+        """A text that the search's cache holds as searched for the logins of then is searched for a login saved later,
+        for it alone: a text kept as clean must not hide it. And a row whose tag is of another key or another version
+        of the tags, or that has none, is found by its hash, as before R14: a tag that this hub does not make the same
+        way never hides a login. The index of 500 logins is made anew in a few milliseconds when one comes."""
+        text = "deploy with Ch@nge-Me-2026!-and-more-of-it now " + "w " * 5000
+        self.tagged("Another-Login-Value-0-and-more-of-it", "s0")
+        self.assertFalse(hub.secret_hit(text))                  # kept as searched for the logins of now
+        self.tagged("Ch@nge-Me-2026!-and-more-of-it", "s1")
+        self.assertTrue(hub.secret_hit(text))
+        self.tagged("deploy-with-Other-Key-1-and-more", "s2", key=os.urandom(32))
+        other = "deploy-with-a-Later-Version-of-tags"
+        self.tagged(other, "s3", tag="v2" + vault.scan_tag(self.key, other)[2:])
+        register("Untagged-Login-Value-2", "s4")
+        with patch.object(hub, "secret_spans_here", side_effect=hub.secret_spans_here) as hashed:
+            self.assertTrue(hub.secret_hit("x deploy-with-Other-Key-1-and-more y"))
+            self.assertTrue(hub.secret_hit(f"x {other} y"))
+            self.assertTrue(hub.secret_hit("x Untagged-Login-Value-2 y"))
+        self.assertEqual({len(call.args[1]) for call in hashed.call_args_list}, {3})    # the rows with no tag of it
+        hub.scan_key_set(None)                                  # no key: every row is found by its hash
+        self.assertTrue(hub.secret_hit("ok Ch@nge-Me-2026!-and-more-of-it."))
+        hub.scan_key_set(self.key)
+        rows = tuple((("%032x" % n, "0" * 64, 40), vault.scan_tag(self.key, f"{n:04d}-A-login-of-forty-characters-xyz"))
+                     for n in range(500))
+        t0 = time.perf_counter()
+        hub.scan_index(rows)
+        self.assertLess(time.perf_counter() - t0, 0.05)
+
+    def test_a_tag_that_changes_searches_the_kept_texts_again(self):
+        """A text that the cache holds as searched for a row is searched for it again when the row's tag changes: a
+        tag of the right form and key that a fault made wrong finds nothing, and the text that it searched must not stay
+        clean once the tag is right (the validator of R14). The row's digest in the cache holds its tag
+        (fingerprint_digest)."""
+        value = "Tag-That-A-Fault-Made-Wrong-0042"
+        right = vault.scan_tag(self.key, value)
+        wrong = right[:-5] + ("0" if right[-5] != "0" else "1") + right[-4:]        # one hex digit of its marks
+        self.tagged(value, "s0", tag=wrong)
+        text = f"the key is {value} now"
+        self.assertFalse(hub.secret_hit(text))                  # the wrong tag finds nothing
+        hub.q("UPDATE secrets SET tag=?", (right,))
+        self.assertTrue(hub.secret_hit(text))
+        self.assertTrue(hub.secret_spans(text))
+
+    def test_the_central_vaults_tags_reach_the_rows_of_its_logins(self):
+        """scan_turn: once the central vault serves the tags of this version, the hub takes its scan key (hub_key
+        secret_scan) and the tags of the rows of its bws:// logins, which the vault makes of the values that it holds. A
+        tag that is not of that key, or not of the row's own fingerprint, is not taken; a login that the vault does not
+        hold is asked about once, and from then on its row is found by its hash. A vault of another version of the tags
+        is asked for none. Nothing of it goes to the board (the activity that the owner reads)."""
+        held, other = "bws://6f1c2a4e-8b3d-4e5f-9a7b-1c2d3e4f5a6b", "bws://7a2b3c4d-5e6f-4a1b-8c2d-3e4f5a6b7c8d"
+        value, vault_key, asked = "Vault-Held-Secret-Value-1-of-the-owner", os.urandom(32), []
+        hub.scan_key_set(None)
+        for ref, secret in ((held, value), (other, "Nobody-Holds-This-Value-2-of-the-owner")):
+            salt = hub.fingerprint_salt(hub.fingerprint_label(ref, "password"))
+            hub.register_fingerprints(ref, [{"kind": "password", "len": len(secret),
+                                             "hash": hashlib.sha256((salt + secret).encode()).hexdigest()}])
+
+        def central(op, fields=None):
+            asked.append((op, sorted((fields or {}).get("logins", ()))))
+            if op == "hub_key":
+                return {"ok": True, "key": vault_key.hex()}
+            prints = vault.fingerprints({"password": value}, fields["logins"][held], vault_key)
+            wrong = dict(prints[0], tag=vault.scan_tag(os.urandom(32), value))
+            return {"ok": True, "tags": [dict(prints[0], login=held), dict(wrong, login=held),
+                                         dict(prints[0], login=other)]}
+        self.addCleanup(hub.CENTRAL.update, hub.CENTRAL_START)
+        with patch.object(hub, "central_call", central):
+            hub.CENTRAL.update(status={"central": True, "scan_tags": "v2", "hub_key_ids": {}}, read_at=hub.now(),
+                               error=None)
+            self.assertEqual(hub.scan_turn(), 0)
+            hub.CENTRAL.update(status={"central": True, "scan_tags": "v1", "hub_key_ids": {}}, read_at=hub.now())
+            self.assertEqual(hub.scan_turn(), 1)
+            self.assertEqual(hub.scan_turn(), 0)
+        self.assertEqual(asked, [("hub_key", []), ("scan_tags", [held, other])])
+        self.assertEqual(hub.SCAN["kid"], vault.scan_key_id(vault_key))
+        tags = {r["label"]: r["tag"] for r in hub.q("SELECT label, tag FROM secrets")}
+        self.assertEqual(tags, {f"{held} password": vault.scan_tag(vault_key, value), f"{other} password": None})
+        self.assertEqual(hub.q("SELECT count(*) n FROM log")[0]["n"], 0)
+        with patch.object(hub, "secret_spans_here", lambda text, key: {}):      # its tag finds it, not its hash
+            self.assertTrue(hub.secret_hit(f"the key: {value}"))
+
+    def test_the_values_that_the_hub_holds_get_their_tags_once_the_key_comes(self):
+        """A value that the hub holds itself (an MCP server's token, the practice site's key, a Google token, a chat
+        app's token) and registered before it held the scan key had no tag, and the search hashed it in each text for
+        as long as the hub ran (the validator of R14). Once the key comes, its row gets the tag of the value that the
+        hub holds; a row of a value that the hub holds no more keeps its hash."""
+        hub.scan_key_set(None)
+        token, secret = "mcp-refresh-" + "Zq3_" * 10, "mcp-client-secret-" + "Wx7-" * 6
+        path = os.path.join(self.tmp.name, "mcp.json")
+        with open(os.open(path, os.O_WRONLY | os.O_CREAT, 0o600), "w") as f:
+            json.dump({"servers": {"crm": {"token_endpoint": "https://crm.example.com/token", "refresh_token": token,
+                                           "client_secret": secret}}}, f)
+        for name, at in (("mcp_file", path), ("google_file", os.path.join(self.tmp.name, "google.json"))):
+            hub.CFG[name] = at
+            self.addCleanup(hub.CFG.pop, name, None)
+        self.addCleanup(hub.PRACTICE_KEY_SHOWN.update, key=None, at=0.0)
+        hub.mcp_fingerprints("crm", token, secret)
+        site = hub.practice_key()
+        hub.mcp_fingerprints("old", "an-old-token-that-the-hub-dropped-1234", "")
+        self.assertEqual({r["tag"] for r in hub.q("SELECT tag FROM secrets")}, {None})
+        vault_key = os.urandom(32)
+        self.addCleanup(hub.CENTRAL.update, hub.CENTRAL_START)
+        hub.CENTRAL.update(status={"central": True, "scan_tags": "v1", "hub_key_ids": {}}, read_at=hub.now(),
+                           error=None)
+        with patch.object(hub, "central_call", lambda op, fields=None: {"ok": True, "key": vault_key.hex()}):
+            self.assertEqual(hub.scan_turn(), 3)
+        tags = sorted((r["len"], r["tag"]) for r in hub.q("SELECT len, tag FROM secrets"))
+        self.assertEqual(tags, sorted([(len(v), vault.scan_tag(vault_key, v)) for v in (token, secret, site)] +
+                                      [(38, None)]))
+        with patch.object(hub, "secret_spans_here", lambda text, key: {}):
+            self.assertTrue(hub.secret_hit(f"the token {token}"))
+
+    def test_a_search_child_has_the_time_of_its_work_up_to_a_bound(self):
+        """The time of a search child followed its work with no bound: 500 rows with no tag and one large text held a
+        place among SEARCH_CHILDREN for hours (the validator of R14). It is SEARCH_CHILD_MOST at most, some 33 minutes,
+        and a long text that a child did not search in it counts as holding each of its logins: never let through. Two
+        minutes, and then 15, refused honest deliveries (rounds 2 and 4): with 20 values too short for a tag, the search
+        of 8 MiB of long runs takes some 3 minutes at 1.1 us a window, and its child has twice that; while the central
+        vault makes no tags yet, with the 166 logins of 20 November or 200, it takes some 26 or 31 minutes, and its
+        child has them. A short search has two minutes, for a hub whose processors are busy."""
+        rows = tuple(("s%d" % n, "0" * 64, 40) for n in range(500))
+        text = "A" * (24 * 1024 * 1024)
+        self.assertEqual(hub.child_seconds([(text, rows)]), hub.SEARCH_CHILD_MOST)
+        self.assertLessEqual(hub.SEARCH_CHILD_MOST, 2000)
+        honest = text[:hub.OUTPUTS_FILE_MAX]
+        self.assertGreaterEqual(hub.child_seconds([(honest, rows[:20])]), 2 * 1.1e-6 * len(honest) * 20)
+        self.assertGreaterEqual(hub.child_seconds([(honest, rows[:200])]), 1.1e-6 * len(honest) * 200)
+        self.assertEqual(hub.child_seconds([(text[:1000], rows[:1])]), hub.SEARCH_CHILD_LEAST)
+        with patch.object(hub, "login_search_child", lambda asks: hub.SEARCH_UNDONE):
+            self.assertEqual(hub.searched_by_child([(text, rows[:2])]), [{rows[0]: [(0, len(text))],
+                                                                         rows[1]: [(0, len(text))]}])
 
 
 if __name__ == "__main__":

@@ -24,6 +24,7 @@ import unittest
 import urllib.error
 import urllib.request
 import uuid
+import zipfile
 import zlib
 from pathlib import Path
 from unittest.mock import patch
@@ -31,7 +32,9 @@ from unittest.mock import patch
 import fleet
 import hub
 import lifecycle
+import vault
 from leftovers import scratch_home
+from test_chat_apps import office_file, pdf_page, png_with
 from test_ui_api import OwnerAPI, SourceHandler
 
 TEAM = {"hub": {"machine": "hub", "port": 8765},
@@ -343,6 +346,28 @@ class Outputs(OwnerAPI):
         thread.start()
         self.addCleanup(thread.join, 15)
 
+    def blob_helper(self):
+        """The agent's helper of R15 (fleet.Helper.send_outputs): it sends each file's bytes in pieces to PUT
+        /helper/blobs/vps/<sha256> first, then their list by SHA-256. Its thread, to join after the delivery."""
+        self.server.machines = True             # a request with no X-Test-Source comes from its agent's machine
+        stub = type("Stub", (), {"agent": "vps", "say": lambda self, text: None,
+                                 "send_blobs": fleet.Helper.send_blobs})()
+        for patcher in (patch.object(fleet, "KIT", str(self.checkout)), patch.object(fleet, "HUB", self.base),
+                        patch.object(fleet, "AGENT", "vps")):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+        def run():
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                row = hub.q1("SELECT extra FROM events WHERE agent='vps' AND kind='outputs' ORDER BY id DESC LIMIT 1")
+                if row:
+                    return fleet.Helper.send_outputs(stub, json.loads(row["extra"]))
+                time.sleep(0.05)
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        return thread
+
     def deliver(self, **args):
         args = dict(dict(task_id=self.ref, outcome="completed", what_was_done="Wrote the report.",
                          where_output_is=f"outputs/{self.ref}/report.md", how_checked="Read it back."), **args)
@@ -404,23 +429,7 @@ class Delivery(Outputs):
         out = f"outputs/{self.ref}/"
         picture = b"\x89PNG\r\n\x1a\n" + random.Random(3).randbytes(3 * 1024 * 1024)      # more than one piece
         write(self.checkout, {out + "report.md": "# Report\n", out + "shot.png": picture})
-        self.server.machines = True             # a request with no X-Test-Source comes from its agent's machine
-        stub = type("Stub", (), {"agent": "vps", "say": lambda self, text: None,
-                                 "send_blobs": fleet.Helper.send_blobs})()
-        for patcher in (patch.object(fleet, "KIT", str(self.checkout)), patch.object(fleet, "HUB", self.base),
-                        patch.object(fleet, "AGENT", "vps")):
-            patcher.start()
-            self.addCleanup(patcher.stop)
-
-        def run():
-            deadline = time.monotonic() + 10
-            while time.monotonic() < deadline:
-                row = hub.q1("SELECT extra FROM events WHERE agent='vps' AND kind='outputs' ORDER BY id DESC LIMIT 1")
-                if row:
-                    return fleet.Helper.send_outputs(stub, json.loads(row["extra"]))
-                time.sleep(0.05)
-        thread = threading.Thread(target=run, daemon=True)
-        thread.start()
+        thread = self.blob_helper()
         text, error = self.deliver()
         thread.join(15)
         self.assertFalse(error, text)
@@ -683,6 +692,112 @@ class Delivery(Outputs):
         self.assertIn(f"Not sent: outputs/{self.ref}/latin.csv (it holds a registered secret); outputs/{self.ref}/"
                       f"wide.txt (it holds a registered secret).", text)
         self.assertEqual(list(self.stored()), [f"outputs/{self.ref}/picture.png"])
+
+    def packed_login(self):
+        """A registered login with the tag of its value under this hub's scan key (R14), so that a file's search finds it
+        in one pass: (its value, the scan key)."""
+        key, salt, value = os.urandom(32), "salt", "Packed-Synthetic-Login-42"
+        hub.scan_key_set(key)
+        self.addCleanup(hub.SCAN.update, key=None, kid=None, tags={})
+        hub.ins("INSERT INTO secrets(label,salt,hash,len,tag) VALUES(?,?,?,?,?)",
+                ("Synthetic label", salt, hashlib.sha256((salt + value).encode()).hexdigest(), len(value),
+                 vault.scan_tag(key, value)))
+        return value
+
+    @staticmethod
+    def zipped(files, method=zipfile.ZIP_DEFLATED, comment=b""):
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, "w", method) as package:
+            for name, text in files.items():
+                package.writestr(name, text)
+            package.comment = comment
+        return out.getvalue()
+
+    def test_a_login_that_a_file_packs_stays_out_and_so_does_a_part_that_the_check_cannot_read(self):
+        """A delivery's search read only the bytes of a file (bytes_texts), so a login in the text that a file packs
+        reached the configuration ref, which every agent reads (the area Hub core's open item 0), and since R15 the
+        hub's store, which other agents read too: a Word file's paragraph, a PDF's compressed page, a PNG's compressed
+        text chunk, a file in a ZIP. Their readers unpack it now (packed_refusal), also where the file splits it: a
+        Word key whose middle is in a run of another format, and a PNG's text that its reader cut inside the key, at a
+        vertical tab that the skeleton takes away (the validator of R14). A file whose packed part they cannot read
+        stays out too: bzip2 or LZMA in a ZIP (zipfile unpacks them whole at their first read), an encrypted PDF, a PDF
+        that its reader fails on. A PNG whose packed text breaks after the key stays out for it: a viewer shows the
+        text before the break, and the reader read nothing of the step that met it (round 2 of R14's review). Each is
+        named as a file with a registered secret: no new words on the owner's screen. A file with no login in what it
+        packs goes in, a PDF with a script too (that rule is a chat's).
+
+        The files come as an R15 helper sends them, each into the hub's store first, which the search reads a piece at a
+        time (LoginSearch): a ZIP after other bytes is found by its end record also where that lies in the store's
+        piece before the last (PackedEnds), and a file that packs no text is never read whole (R15)."""
+        value = self.packed_login()
+        split = "x" * (hub.CHAT_FILE_CHUNK - 20) + value[:12] + "\x0b" + value[12:] + "y" * 100
+        pack = zlib.compressobj()
+        torn = pack.compress(f"key {value} ".encode()) + pack.flush(zlib.Z_SYNC_FLUSH) + b"\xff" * 4   # no block type
+        packed = {"memo.docx": office_file(f"the key is {value}"),
+                  "bold.docx": office_file(f"the key is {value[:9]}</w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>"
+                                          f"{value[9:]}"),
+                  "page.pdf": pdf_page(f"BT /F1 12 Tf 72 712 Td (the key is {value}) Tj ET".encode()),
+                  "shot.png": png_with((b"zTXt", b"Comment\0\0" + zlib.compress(f"key {value}".encode()))),
+                  "split.png": png_with((b"zTXt", b"Comment\0\0" + zlib.compress(split.encode()))),
+                  "torn.png": png_with((b"zTXt", b"Comment\0\0" + torn)),
+                  "bundle.zip": self.zipped({"notes/keys.txt": f"the key is {value}\n"}),
+                  "bzip2.zip": self.zipped({"notes.txt": "nothing here\n"}, zipfile.ZIP_BZIP2),
+                  "lzma.zip": self.zipped({"notes.txt": "nothing here\n"}, zipfile.ZIP_LZMA),
+                  "sealed.pdf": pdf_page(b"BT (nothing here) Tj ET", trailer=b"/Encrypt 5 0 R"),
+                  "broken.pdf": pdf_page(b"BT (nothing here either) Tj ET", trailer=b"/Broken true")}
+        noise = random.Random(5).randbytes(hub.BLOB_PIECE + 10_000)
+        tail = self.zipped({"notes/keys.txt": f"the key is {value}\n"}, comment=b"c" * 60_000)
+        packed["tail.bin"] = noise[:hub.BLOB_PIECE - len(tail) + 20_000] + tail    # its end record in the first piece
+        clean = {"clean.docx": office_file("nothing here"), "clean.pdf": pdf_page(b"BT (nothing here) Tj ET"),
+                 "clean.zip": self.zipped({"notes.txt": "nothing here\n"}), "noise.bin": noise,
+                 "script.pdf": pdf_page(b"BT (a form) Tj ET", trailer=b"/OpenAction <</S/JavaScript/JS(app.alert(1))>>")}
+        self.assertFalse(noise.startswith(hub.OUTPUTS_PACKS) or b"PK\x05\x06" in noise)
+        self.assertEqual(packed["tail.bin"].rfind(b"PK\x05\x06") // hub.BLOB_PIECE, 0)
+        self.assertGreater(len(packed["tail.bin"]), hub.BLOB_PIECE)
+        for data in packed.values():
+            self.assertFalse(any(value in text for text in hub.bytes_texts(data)))   # not in the bytes themselves
+        pieces = [text for text in hub.png_texts(packed["split.png"])]
+        self.assertFalse(any(value in hub.login_skeleton(text) for text in pieces))  # and no piece holds it whole
+        write(self.checkout, {f"outputs/{self.ref}/{name}": data for name, data in {**packed, **clean}.items()})
+        thread = self.blob_helper()
+        words, refusal, whole = hub.PdfFile.words, hub.packed_refusal, set()
+
+        def fails(pdf):
+            if b"/Broken" in pdf.data:
+                raise ValueError("a reader's fault")
+            return words(pdf)
+
+        def read(data, delivery):           # each file that the check reads whole, by its SHA-256
+            whole.add(data.args[0] if callable(data) else hashlib.sha256(data).hexdigest())
+            return refusal(data, delivery)
+        with patch.object(hub.PdfFile, "words", fails), patch.object(hub, "packed_refusal", read):
+            text, error = self.deliver()
+        thread.join(15)
+        self.assertFalse(error, text)
+        named = [name for name in packed if f"outputs/{self.ref}/{name} (it holds a registered secret)" in text]
+        self.assertEqual((len(named), f"and {len(packed) - len(named)} more" in text), (10, True), text)    # 10 named
+        self.assertNotIn("cannot read", text)
+        self.assertEqual(sorted(self.stored()), sorted(f"outputs/{self.ref}/{name}" for name in clean))
+        self.assertEqual(sorted(name for name, data in {**packed, **clean}.items()
+                                if hashlib.sha256(data).hexdigest() in whole), sorted(set(packed) | set(clean) -
+                                                                                      {"noise.bin"}))
+
+    def test_each_packed_file_has_its_own_bounds_inside_the_deliverys(self):
+        """The delivery's packed files shared one budget, so an honest file stayed out for what the files before it
+        unpacked, and which one depended on their order (the validator of R14). Each has the bounds of one chat app's
+        file now, inside a bound of the whole delivery (OUTPUTS_UNPACK), which still keeps 100 small ZIP bombs from
+        holding the hub 100 times as long: here, with bounds of 1 MiB for each file and 3 MiB for the delivery, three
+        files of 0.9 MiB go in, and a fourth stays out."""
+        self.packed_login()
+        part = ("word " * 200 + "\n") * (int(0.9 * 1024 * 1024) // 1001)
+        files = {f"part{n}.zip": self.zipped({f"notes{n}.txt": part}) for n in range(4)}
+        write(self.checkout, {f"outputs/{self.ref}/{name}": data for name, data in files.items()})
+        self.helper()
+        with patch.object(hub, "CHAT_FILE_UNPACK", 1024 * 1024), patch.object(hub, "OUTPUTS_UNPACK", 3 * 1024 * 1024):
+            text, error = self.deliver()
+        self.assertFalse(error, text)
+        self.assertEqual(sorted(self.stored()), [f"outputs/{self.ref}/part{n}.zip" for n in range(3)])
+        self.assertIn(f"outputs/{self.ref}/part3.zip (it holds a registered secret)", text)
 
     def test_the_route_takes_only_files_of_the_tasks_own_folder_from_the_agents_machine(self):
         token = "t" * 22

@@ -40,7 +40,8 @@ The vault protects the value of each secret. The design gives these results:
   agent read (see "What an agent gets"). On a Linux server that swaps keys, such a key can stay out of the agent's
   sessions too (see "The key swap").
 - **The hub does not have the value of a secret that the owner adds.** It carries sealed copies that it cannot open,
-  and it keeps only fingerprints of each value (`hub.py`).
+  and it keeps only fingerprints of each value (`hub.py`), and of a long value the tag that its search reads, which
+  gives a holder of the scan key 40 bits of 12 of its characters (limit 39).
 - **The hub does not have the value of a made key.** The central vault answers with the key's hash and fingerprints,
   which open nothing, and never with the value (`vault.py` `make`).
 - **A hub that is broken into cannot get every secret with one call.** The central vault seals a value only to a
@@ -259,6 +260,17 @@ The vault protects the value of each secret. The design gives these results:
   status names the key's id, a hash that opens nothing, so that a running hub knows when the key changed. The hub
   and `channels.py` keep the key in memory, so a copy of the hub user's files does not open those files (`hub.py`,
   `channels.py`).
+- It keeps a second key for the hub, the scan key (`hub-secret_scan.key`, made and given in the same way), and makes
+  with it the tag of each value that it holds (of a TOTP seed, its canonical form only), when the hub names the login
+  and its salts (`scan_tags`), while its functions give the known answer of their version (`SCAN_KNOWN`): the version
+  of the tags (`v1`), the key's id, the marks of the 5 places that start the 12 characters before the value's final
+  dots, one byte each, a keyed mix of the 8 characters from each place, and the number of those final dots (`vault.py`
+  `scan_tag`). With the tags, the hub's search for logins finds them in one pass over a text, whatever their number
+  (`hub.py` `scan_spans`). Only a value with 24 or more characters before its final dots, and 120 bits or more by the
+  classes of its characters, has a tag, because a tag gives a holder of the scan key 40 bits of those 12 characters
+  (limit 39). Without the scan key, a tag says nothing of its value. The hub keeps the key in memory only, and each tag
+  in the row of its value's fingerprint. The hub finds every value with no tag of its own version and key by its hash,
+  as before: on a hub with no central vault that makes tags of that version, every value.
 
 ### In a broker on a Linux server
 
@@ -417,6 +429,7 @@ The vault protects the value of each secret. The design gives these results:
 | Recovery code | 26 symbols of Crockford's base32 (130 random bits) | The owner's Mac, in its Data Protection Keychain once provisioned (`login.keychain-db` before provisioning, migrated one-way: see limit 13), and a phone that enrolled after the Mac had the code | The central vault seals its backup to an age key that comes from this code with HKDF-SHA-256 (`Sources/FleetCore/RecoveryCode.swift`, `Sources/Founderizer/RecoveryCopy.swift`). It opens nothing new once the vault has the list of the owner's devices (`vault.py`) |
 | Sign key, list key and save key of a device | ECDSA P-256, public halves only | `/var/lib/fleet-vault-central/clients.json`, mode 600, user `founderizer-vault`: the list of the owner's devices, when the vault has one | The central vault, to check who signs the owner's decisions and who changes the list (`vault.py`). No app makes a list key yet |
 | Fingerprint key | 32 random bytes | The hub's database | The hub, to make the salt of each fingerprint (`hub.py`) |
+| Scan key | 32 random bytes | `/var/lib/fleet-vault-central/hub-secret_scan.key`, mode 600, user `founderizer-vault`. The hub holds it in memory only. | The central vault, to make the tag of each long value that it holds, and the hub, to make the tag of each long value that it holds itself and to find the logins by their tags in one pass over a text (`vault.py` `scan_tag`, `scan_tags`; `hub.py` `scan_spans`). Limit 39 says what it gives with a tag |
 | Google file key | 32 random bytes | `/var/lib/fleet-vault-central/hub-google.key`, mode 600, user `founderizer-vault`. On a hub with no central vault of this program yet, and on a Mac: `~/.config/founderizer/google-file.key` of the hub's user, outside `~/.fleet`. | The hub and `channels.py`, to seal `google.json`, `mcp.json`, `github-app.pem`, `chat-apps/*.json`, `chat-apps/bridge.key` and the store key file `blobs/.key` with ChaCha20-Poly1305 (`vault.py` `hub_key`, `hub.py`, `channels.py`, `atrest.py`) |
 | Store key (R15) | 32 random bytes | `~/.fleet/blobs/.key` of the hub's user, mode 600, sealed with the Google file key (`hub.py` `blob_key`, `sealed_write`); it moves with the hub's sealed files when that key moves (`sealed_hub_files_moved`) | The hub, to seal each piece of its store's blobs, the owner's knowledge files and the tasks' delivered files, with ChaCha20-Poly1305 (`hub.py` `BlobWriter`, `blob_pieces`, `atrest.py`). No copy of the fleet carries it: a copy carries the files' plain bytes, and a restore seals them with the store key of the hub that takes it. While the Google file key cannot be read (a central vault that does not answer after a restart), the store answers 503: the owner's knowledge files cannot be read, and a copy is refused |
 
@@ -2009,6 +2022,31 @@ host.
       `binding_team_refusal`: so the fleet manager's marks, the hosts and the servers of that commit all come in. Only
       the hub's user or root can make such a commit, because an agent cannot push to the configuration ref (Door
       passes the fix to the area "Hub core").
+39. **The tags of the hub's search for logins.** The hub holds the scan key in its memory, and each process of the
+    hub's OS user can ask the central vault for that key (`hub_key`) and for the tag of each login that its store holds
+    (`scan_tags`), with no grant and no signature of the owner (`vault.py`). A tag gives a holder of the key 40 bits of
+    the 12 characters before a value's final dots, and the number of those dots (0 to 3), and nothing of the value's
+    other characters (`vault.py` `scan_tag`). So such a holder, with the value's salted hash from the hub's database
+    (limit 2), narrows those 12 characters by 40 bits and then guesses the rest. For that reason the central vault, and
+    the hub for a value that it holds itself, makes a tag only for a value with 24 or more characters before its final
+    dots that holds 120 bits or more, counted as random characters of the classes that it holds (10 for digits alone, 16
+    for the hex digits of one case alone, else 10 for digits, 26 for each case of letters, and 1 for each other
+    character that it holds): 80 bits or more stay to guess, as many as a random value of 14 letters and digits holds
+    with its hash alone. A value whose characters are less random than their classes say keeps less: a prefix that
+    many keys share (`sk-ant-api03-`), a word, a pattern that repeats. A shorter or simpler value gets no tag, and the
+    hub finds it by its hash, as before. Without the scan key, a tag says nothing of its value: a copy of the hub's
+    database holds the tags, and no copy holds the key. A tag that is wrong (a fault of the records or of a vault) hides
+    its value from the search, as a fingerprint that is removed does; once the tag is right, the hub searches again for
+    that value each text that it holds as searched (`hub.py` `fingerprint_digest`). A hub and a central vault of two
+    versions of the tags find each value by its hash (`v1`, `vault.py` `SCAN_VERSION`). A TOTP seed has one tag, of
+    its canonical form: the seed in lower case, with dashes or in an `otpauth://` URI would give a second view of the
+    same characters (`vault.py` `fingerprints`). The bits of each version are fixed by a known answer, each byte of
+    its tables included (`vault.py` `SCAN_KNOWN`): a program whose functions do not give it makes and trusts no tag,
+    so an edit that changes them and keeps the version never leaves a stored tag that finds nothing. A value whose
+    last 12 characters are public words (`?sslmode=require`, `.windows.net`) is checked at each copy of them in a
+    text, and after 256 checks that find nothing the hub searches that text for it by its hash: an honest text with
+    many such copies is no hit, and past the bounds of a file's search the file is too costly, not a hit (`hub.py`
+    `secret_spans_each`).
 
 ## What the owner must do
 

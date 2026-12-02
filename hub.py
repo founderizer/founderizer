@@ -83,6 +83,9 @@ from threads import page_read_record, page_tool_title
 from vault import owner_signed_twice      # owner feature door_calls: a phone's yes, as the door checks it
 from vault import canonical as vault_canonical, owner_key as vault_owner_key, owner_signed     # F17's SP1: the form of
                                           # a server-made's key and text
+# R14: the tags of the logins, as the central vault makes them, and the marks of a text that find them
+from vault import SCAN_DOTS, SCAN_FIX, SCAN_KEY, SCAN_MARKS, SCAN_SHIFTS, SCAN_SOUND, SCAN_TAGGED_LEAST, \
+    SCAN_TAGS_MOST, SCAN_VERSION, SCAN_WINDOW, scan_key_id, scan_low, scan_marks, scan_mixed, scan_table, scan_tag
 import wakeups
 from desktop import Frames
 import atrest       # the cipher that seals the hub's Google file at rest (UI-API.md 1.202)
@@ -290,7 +293,8 @@ CREATE TABLE IF NOT EXISTS reminders(id INTEGER PRIMARY KEY, due REAL, note TEXT
 CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY, key TEXT, text TEXT, ts REAL, ua TEXT);
 CREATE TABLE IF NOT EXISTS sealed(id INTEGER PRIMARY KEY, sender TEXT, recipient TEXT, task TEXT, label TEXT,
   ciphertext TEXT, created REAL, fetched INTEGER DEFAULT 0);
-CREATE TABLE IF NOT EXISTS secrets(id INTEGER PRIMARY KEY, label TEXT, salt TEXT, hash TEXT, len INTEGER, username TEXT);
+CREATE TABLE IF NOT EXISTS secrets(id INTEGER PRIMARY KEY, label TEXT, salt TEXT, hash TEXT, len INTEGER, username TEXT,
+                                   tag TEXT);
 CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY, agent TEXT, task INTEGER, kind TEXT, login TEXT, target TEXT,
   created REAL, ok INTEGER, result TEXT, finished REAL);
 CREATE TABLE IF NOT EXISTS hits(id INTEGER PRIMARY KEY, path TEXT, ua TEXT, ts REAL);
@@ -9993,12 +9997,23 @@ def secret_key():
     admit_task calls inside the transaction that writes a task, its first attempt and its start event together or
     not at all. q commits at once, so a q here committed the half-written task. A read needs no commit.
 
-    While this thread runs scrub(), it gives the logins that scrub read once for its whole value (SCRUB)."""
+    While this thread runs scrub(), it gives the logins that scrub read once for its whole value (SCRUB).
+
+    It keeps each row's tag (R14) in SCAN["tags"] for the search (scan_parts): a row's tag is of its value, so it is
+    never wrong for that row, and the map is made again, of the rows of now, when it holds twice as many."""
     held = getattr(SCRUB, "key", None)
     if held is not None:
         return held
-    return tuple((r["salt"], r["hash"], r["len"])
-                 for r in read_rows("SELECT salt, hash, len FROM secrets ORDER BY id"))
+    rows = read_rows("SELECT salt, hash, len, tag FROM secrets ORDER BY id")
+    key = tuple((r["salt"], r["hash"], r["len"]) for r in rows)
+    tags = SCAN["tags"]
+    if len(tags) > 2 * len(key) + 64:
+        tags = {}
+    fresh = {row: r["tag"] for row, r in zip(key, rows)
+             if r["tag"] and tags.get(row) != r["tag"] and SCAN_TAG.fullmatch(r["tag"])}
+    if fresh or tags is not SCAN["tags"]:
+        SCAN["tags"] = {**tags, **fresh}        # a new map: a search that reads the old one meanwhile reads it whole
+    return key
 
 
 # No login that the hub finds is shorter: fingerprint_items and POST /secrets take a length of 8 or more, a row
@@ -10128,15 +10143,41 @@ def secret_spans_each(text, key):
     Python, and it holds Python's interpreter lock while it runs: on 20 November 2026 the 5.7 MB of one delivery's
     files took about 4 minutes, and every call of the hub ran about 100 times slower meanwhile (16 to 29 s for each MB
     with 166 logins). A thread that waits for a child holds no interpreter lock. A text that a delivery's search ahead
-    has searched already (searched_ahead) gives that answer."""
+    has searched already (searched_ahead) gives that answer.
+
+    Since R14 that is the search of the rows that no tag finds: a row that its tag finds (scan_parts) is searched here,
+    in one pass for all of them whatever the length of the text (scan_spans). A row whose tag's checks found nothing
+    SCAN_MISSES_MOST times in this text (its last characters are public words, as an Azure connection string's
+    ".windows.net" or a Postgres URL's "mode=require", or someone copied them) is searched by its hash too, here or in a
+    child as the rows with no tag are: until round 2 of R14's review the whole text counted as holding it, and an honest
+    log with 257 lines of "sslmode=require" was masked whole. Its hashes count (scan_hashes). Past the bound of a
+    file's search (scan_bound) the text is not searched for it, and the file is too costly (TooCostly), as one whose
+    search costs more, unless the search found a login there (that one's checks before they stopped, or another row):
+    until round 4 of that review the text counted as holding it, and the owner's own large export, which is taken past
+    its bounds (owner_file_checked), was refused as one that holds a registered login."""
+    fast, key = scan_parts(key)
+    found, over = scan_spans(text, fast) if fast else ({}, ())
     ahead = getattr(AHEAD, "found", None)
-    if ahead is not None and (text, tuple(key)) in ahead:
-        return ahead.pop((text, tuple(key)))
-    # (characters times logins first: no more work than that, and most texts are short enough to need no count)
-    if len(text) >= SECRET_TEXT_LEAST and key and len(text) * len(set(key)) >= SEARCH_CHILD_WORK and \
-            search_work(text, key) >= SEARCH_CHILD_WORK:
-        return searched_once([(text, tuple(key))])[0]
-    return secret_spans_here(text, key)
+    if ahead is not None and (text, key) in ahead:
+        found.update(ahead.pop((text, key)))
+        key = ()
+    costly = False
+    if over:
+        work, most = rows_work(text, over), getattr(SCAN_WORK, "most", None)
+        costly = most is not None and scan_hashes() + work > most
+        if not costly:
+            SCAN_WORK.hashes = scan_hashes() + work
+            key += over
+    if key:
+        # (characters times logins first: no more work than that, and most texts are short enough to need no count)
+        if len(text) >= SECRET_TEXT_LEAST and len(text) * len(set(key)) >= SEARCH_CHILD_WORK and \
+                rows_work(text, key) >= SEARCH_CHILD_WORK:
+            found.update(searched_once([(text, key)])[0])
+        else:
+            found.update(secret_spans_here(text, key))
+    if costly and not found:
+        raise TooCostly(422, CHAT_FILE_TOO_MUCH)
+    return found
 
 
 def secret_spans_here(text, key):
@@ -10182,10 +10223,287 @@ def secret_spans_here(text, key):
     return found
 
 
+# ---------------------------------------------------------------- the search by tags (R14)
+#
+# The search above hashes each window of each run for each login, because the hub keeps only a salted hash of each:
+# its time grows with the text times the logins (4 minutes for the 5.7 MB of one delivery with 166 logins, 20
+# November 2026). A login whose row has a tag (vault.scan_tag: the marks of the 5 places that start the 12 characters
+# before the final dots of its value, under the scan key, which the central vault makes from the value that it holds)
+# is found in one pass over the text instead: the marks of every place of the text (vault.scan_marks, in C: a table,
+# shifts and XORs of one large integer, one character for every other place), one search of a regex for the places
+# whose two characters, 32 bits, are 4 marks of a login's (one place in some 4 billion for each login, so about once in
+# 10 MiB with 500 logins), and the hashes of that login only there (scan_check). What a login finds is what the search
+# above finds for it: the whole login in a run, and the rest of one whose last dots a name dropped (each holds the 12
+# characters before the final dots, at the same distance from its start). The hub holds the scan key in memory only,
+# from the central vault (hub_key secret_scan, scan_turn): a copy of the records, with their tags, opens nothing. A row
+# with no tag of this key and of this version of the tags (one that the hub registered before R14 or before the key
+# came, a login that no vault of the hub's holds, a value that scan_tag gives none, a row with no length) is searched as
+# before, so nothing is found less; the time of that search grows with those rows alone.
+#
+# A text that holds copies of a login's window (public words end many values: "?sslmode=require", ".windows.net") makes
+# the hub check that login at each copy: one hash each, and the rest of a value with final dots. A row that
+# SCAN_MISSES_MOST checks in one text found nothing for is checked no more there by its tag: it is searched by its hash
+# in that text, as a row with no tag (secret_spans_each), and past a file's bound that file is too costly (scan_bound).
+# A row that SCAN_CHECKS_MOST checks found in all is checked no more either: the text holds it again and again, and
+# counts as holding it, its whole text one span. The search goes on for the other rows. Each check is counted
+# (scan_hashes) against the bounds of a file's search (InboundSearch), one that makes no hash as one that does, and
+# SCAN_STRAYS_PER_HASH places that the regex finds and no login's pair holds as one more.
+#
+# key and kid: this process's scan key and its id; tables: the table of each key that it held, by the key's id, so
+# that a search reads its rows' tags with their own key while the key changes; tags: {row: tag}, as secret_key read them
+# last; asked_for, passed_for, asked: the central vault's thread's (scan_turn)
+SCAN = {"key": None, "kid": None, "tables": {}, "tags": {}, "asked_for": None, "passed_for": None, "asked": set()}
+SCAN_BATCHES = 4                # scan_tags requests of one pass of scan_turn: one pass for each status read
+SCAN_INDEXES = collections.OrderedDict()   # ((row, tag), ...) -> scan_index of them, the last asked last
+SCAN_INDEXES_KEPT = 16
+SCAN_INDEXES_LOCK = threading.Lock()       # for SCAN_INDEXES only, never for a search
+SCAN_SPACE = re.compile(r"\s")             # what ends a run (SECRET_RUN): no login holds it
+SCAN_LAST_SPACE = re.compile(r"(?s).*\s")  # the last of them before a place: where its run starts
+SCAN_CHUNK = 256 * 1024         # the places of a text whose marks one step makes: memory of some 6 times this
+SCAN_TAG = re.compile(re.escape(SCAN_VERSION) + r":[0-9a-f]{16}:[0-9a-f]{%d}:[0-%d]" % (2 * SCAN_MARKS, SCAN_DOTS))
+SCAN_MISSES_MOST = 256          # checks of one row in one text that find nothing: the chance of one is 1 in 2^32
+SCAN_CHECKS_MOST = 65536        # checks of one row in one text in all: a text that holds its login again and again
+SCAN_STRAYS_PER_HASH = 8        # places of the regex that no pair holds, for the cost of one hash: a key's text of
+#                                 such places, every other one, took 773 ms for 10 MiB, 15 times a random text's
+SCAN_RUNS_KEPT = 4096           # the runs of one text that scan_run keeps, of the values with final dots
+SCAN_WORK = threading.local()   # hashes: what this thread's searches by tags hashed (scan_hashes); most: scan_bound's
+
+
+def scan_key_set(key):
+    """The scan key of this process (the central vault's: scan_turn), and its table; None: none, so every login is
+    searched by its hashes."""
+    if key is None:
+        SCAN.update(key=None, kid=None)
+        return
+    kid = scan_key_id(key)
+    SCAN["tables"][kid] = scan_table(key)       # before the id, which a search reads first
+    SCAN.update(key=bytes(key), kid=kid)
+
+
+def scan_tag_here(value):
+    """The tag of a value that the hub holds itself (a chat app's token, a Google or MCP token, the practice site's
+    key), under this process's scan key, or None without one, for a value with none (vault.scan_tag), and in a process
+    whose tags do not give their known answer (vault.SCAN_SOUND): its row is then searched by its hash."""
+    key = SCAN["key"]
+    return scan_tag(key, value) if key is not None and SCAN_SOUND else None
+
+
+def scan_parts(key):
+    """(the rows of key that their tags find, as (row, its tag), and the rows that their hashes find), each in key's
+    order: a row with a length and a tag of this version and this process's scan key (SCAN["tags"], which secret_key
+    reads) is found by its tag (scan_spans). In a process whose functions of the tags do not give the known answer of
+    their version (vault.SCAN_SOUND: an edit that changed them and kept the version), no tag is trusted: a tag kept
+    from before would find nothing, for good."""
+    kid, tags = SCAN["kid"], SCAN["tags"]
+    if kid is None or not tags or not SCAN_SOUND:
+        return (), tuple(key)
+    mine, fast, slow = f"{SCAN_VERSION}:{kid}:", [], []
+    for row in key:
+        tag = tags.get(row)
+        if tag is not None and tag.startswith(mine) and row[2] and row[2] - int(tag[-1]) >= SCAN_TAGGED_LEAST:
+            fast.append((row, tag))
+        else:
+            slow.append(row)
+    return tuple(fast), tuple(slow)
+
+
+def scan_index(rows):
+    """(regex, pairs) of rows that their tags find, (row, its tag) each: pairs, {two characters of the marks
+    (vault.scan_marks): ((row, lead, final dots), ...)}, the marks of the places of a login's window, read from its
+    first place or from its second, where lead is how far that place lies from the login's start; regex, the places of
+    the marks where one of them may start: a first character of a pair followed by a second one. Kept for the last
+    SCAN_INDEXES_KEPT sets of rows (a new login makes a new set)."""
+    with SCAN_INDEXES_LOCK:
+        got = SCAN_INDEXES.get(rows)
+        if got is not None:
+            SCAN_INDEXES.move_to_end(rows)
+            return got
+    pairs = {}
+    for row, tag in dict.fromkeys(rows):
+        _, _, marks, dots = tag.split(":")
+        marks, dots = bytes.fromhex(marks), int(dots)
+        lead = row[2] - dots - SCAN_WINDOW
+        for at in (0, 1):
+            pair = chr(marks[at] | marks[at + 1] << 8) + chr(marks[at + 2] | marks[at + 3] << 8)
+            pairs[pair] = pairs.get(pair, ()) + ((row, lead + at, dots),)
+    got = (re.compile("[%s](?=[%s])" % (scan_class(pair[0] for pair in pairs), scan_class(pair[1] for pair in pairs))),
+           pairs)
+    with SCAN_INDEXES_LOCK:
+        SCAN_INDEXES[rows] = got
+        while len(SCAN_INDEXES) > SCAN_INDEXES_KEPT:
+            SCAN_INDEXES.popitem(last=False)
+    return got
+
+
+def scan_class(marks):
+    """The inside of a regex's class of these marks."""
+    return "".join(re.escape(mark) for mark in sorted(set(marks)))
+
+
+def scan_hashes():
+    """How many hashes this thread's searches by tags made (scan_check): the work that a file's search counts."""
+    return getattr(SCAN_WORK, "hashes", 0)
+
+
+@contextlib.contextmanager
+def scan_bound(most):
+    """Inside it, this thread's search hashes `most` more at most for the rows that it searches by their hashes after
+    their tags' checks (secret_spans_each): a text that would cost more makes the file too costly (TooCostly), as a
+    file's search past its other bounds does (InboundSearch, chat_file_check)."""
+    SCAN_WORK.most = scan_hashes() + most
+    try:
+        yield
+    finally:
+        SCAN_WORK.most = None
+
+
+def scan_spans(text, rows):
+    """(found, over) of the rows that their tags find ((row, its tag) each: scan_parts), in one pass over the text
+    whatever their number: the marks of the text, SCAN_CHUNK places at a time, the places where the index of the rows
+    finds 4 marks of a login's window, and there the hashes of that login only, of the whole login and of its rests
+    (scan_check). found: the same spans as secret_spans_here, each row's in their order, but for a row that
+    SCAN_CHECKS_MOST checks found: the text counts as holding it, its whole text one span. over: the rows, in their
+    order, that SCAN_MISSES_MOST checks found nothing for, which the caller searches by their hashes
+    (secret_spans_each), with the spans that their checks found before in found. The search goes on without either. The
+    marks are those of the key of the rows' tags (all of one key: scan_parts), which this process keeps."""
+    found, size, asked = {}, len(text), rows
+    if size < SCAN_TAGGED_LEAST or not rows:
+        return found, ()
+    regex, pairs = scan_index(rows)
+    table = SCAN["tables"][rows[0][1][len(SCAN_VERSION) + 1:][:16]]
+    runs, gone, over, checks, misses = {}, set(), set(), collections.Counter(), collections.Counter()
+    hashed = strays = 0
+    places = size - SCAN_WINDOW + 2     # the places whose two characters of marks read whole characters
+    step = max(2, SCAN_CHUNK & ~1)      # even: a window that starts at a chunk's last place is read at the next one's
+    for at in range(0, places, step):
+        # the marks of this chunk's places and of those after it that its last pair reads: the regex reads them all (a
+        # limit of its search would hide that pair's second character), and the places past the chunk end it
+        limit = (min(step, places - at) + 1) // 2
+        marks, start = scan_marks(scan_low(text[at:at + step + SCAN_WINDOW]), table), 0
+        while start is not None:
+            for m in regex.finditer(marks, start):
+                start, i = None, m.start()
+                if i >= limit:
+                    break
+                ones = pairs.get(marks[i:i + 2])
+                if ones is None:
+                    strays += 1             # a mark of each class, and no login's pair: counted, at a hash's part
+                    continue
+                for row, lead, dots in ones:
+                    place = at + 2 * i - lead
+                    if place < 0 or row in gone:
+                        continue
+                    # a check is counted, and a miss, also where no hash can be made (white space before the window)
+                    spans, made = scan_check(text, place, row, dots, runs)
+                    hashed += made or 1
+                    checks[row] += 1
+                    if spans:
+                        found.setdefault(row, []).extend(spans)
+                    else:
+                        misses[row] += 1
+                    if misses[row] > SCAN_MISSES_MOST or checks[row] > SCAN_CHECKS_MOST:
+                        gone.add(row)
+                        if misses[row] > SCAN_MISSES_MOST:
+                            over.add(row)
+                        start = i + 1
+                if start is not None:       # a row that is checked no more: the rest without it
+                    rows = tuple(one for one in rows if one[0] not in gone)
+                    if not rows:
+                        start = None
+                        places = 0
+                    else:
+                        regex, pairs = scan_index(rows)
+                    break
+            else:
+                start = None
+        if not places:
+            break
+    SCAN_WORK.hashes = scan_hashes() + hashed + strays // SCAN_STRAYS_PER_HASH
+    # a row of over keeps what its checks found: its search by its hash finds each of them again, in its place, and
+    # past a file's bound they still make that file a hit (secret_spans_each)
+    for row in gone - over:
+        found[row] = [(0, size)]
+    for spans in found.values():
+        spans.sort()
+    return found, tuple(row for row, _ in dict.fromkeys(asked) if row in over)
+
+
+def scan_check(text, at, row, dots, runs):
+    """(the spans of one login that start at this place of the text, the hashes that made them), as secret_spans_here
+    finds them: the login whole in a run, and for a value with final dots (dots: how many, up to DROPPED_DOTS) the rest of
+    it without the last of them that a name dropped (in a run that a name can make, ending where rest_ends says), each
+    by its salted hash. runs: this search's runs that a name can make, by their start (scan_run)."""
+    salt, digest, n = row
+    spans, made, base = [], 0, hashlib.sha256(salt.encode())
+    if at + n <= len(text) and not SCAN_SPACE.search(text, at, at + n):
+        h = base.copy()
+        h.update(text[at:at + n].encode("utf-8", "surrogatepass"))
+        made += 1
+        if h.hexdigest() == digest:
+            spans.append((at, at + n))
+    run = scan_run(text, at, n, runs) if dots else None
+    if run is None:
+        return spans, made
+    start, part, ends = run
+    for dropped in range(1, dots + 1):
+        size = n - dropped
+        end = at - start + size
+        if end > len(part) or end not in ends or part.startswith("." * dropped, end):
+            continue
+        h = base.copy()
+        h.update(part[end - size:end].encode("utf-8", "surrogatepass"))
+        h.update(b"." * dropped)
+        made += 1
+        if h.hexdigest() == digest:
+            spans.append((start + end - size, start + end))
+    return spans, made
+
+
+def scan_run(text, at, n, runs):
+    """(its start, the run, the places of rest_ends in it) of the run of the text that the place `at` is in, when a
+    rest of a login of n characters can lie in it: a run that a name can make, of max(n - DROPPED_DOTS, LOGIN_LEAST) to
+    DOTS_RUN_MOST characters, as secret_spans_here reads. Its length is told by two searches of DOTS_RUN_MOST characters
+    at most, before the run is cut out or rest_ends reads it; runs keeps, by their start, the ends of SCAN_RUNS_KEPT
+    runs of this text and the rest_ends of those that a rest can lie in."""
+    low = max(0, at - DOTS_RUN_MOST)
+    m = SCAN_LAST_SPACE.match(text, low, at)
+    start = m.end() if m else 0 if low == 0 else None
+    if start is None:
+        return None             # no white space in the DOTS_RUN_MOST characters before: a longer run
+    got = runs.get(start)
+    if got is None:
+        if len(runs) >= SCAN_RUNS_KEPT:
+            runs.clear()
+        m = SCAN_SPACE.search(text, start, start + DOTS_RUN_MOST + 1)
+        got = runs[start] = [m.start() if m else len(text) if start + DOTS_RUN_MOST >= len(text) else None, None]
+    stop = got[0]
+    if stop is None or not max(n - DROPPED_DOTS, LOGIN_LEAST) <= stop - start <= DOTS_RUN_MOST:
+        return None
+    if got[1] is None:
+        part = text[start:stop]
+        got[1] = (part, set(rest_ends(part)))
+    return (start,) + got[1]
+
+
 SEARCH_CHILD_WORK = 100000      # windows that the search hashes: some 0.03 s here, 0.05 s with a child's start
 SEARCH_LONG_WORK = 3000000      # and about 1 s here: a search that waits for a place, or counts as a login undone
-SEARCH_CHILD_SECONDS = 7200     # the most for a child: one run of 24 MiB, the most of a delivery, at 186 us for each
-                                # character is 4,680 s. A long text that a child did not search in it counts as a login
+# A child's time follows its own work, the windows that it hashes (rows_work) of the rows that their hashes find (R14):
+# the rows with no tag of this key, and those whose tags' checks missed too often in that text (secret_spans_each).
+# Until R14 each child had up to two hours, for one run of 24 MiB, the most of a delivery, at 186 us for each character
+# with 166 logins (20 November 2026): 1.1 us a window, here doubled. SEARCH_CHILD_LEAST at least, for a hub whose
+# processors are busy. And SEARCH_CHILD_MOST at most: a child holds one of SEARCH_CHILDREN's places, and its asker the
+# text, meanwhile, so 500 rows with no tag and one large text would hold them for hours (a review of R14, 1 December
+# 2026). Some 33 minutes, not two (round 2 of that review) nor 15 (round 4): until the owner's Mac moves the central
+# vault to tags (VAULT.md), every row is searched by its hash, and so is each value too short for a tag; an honest file
+# of OUTPUTS_FILE_MAX in long runs (a minified JSON or CSV) with the 166 logins of 20 November takes some 26 minutes at
+# 1.1 us a window, and with 200 some 31, where the two hours before R14 searched it. Since R15 a delivered file's search
+# gives each long form of a window of its bytes a child of its own (LoginSearch), far shorter. A long text that a child
+# did not search in its time counts as holding each of its logins (searched_by_child), so nothing passes that the search
+# did not read.
+SEARCH_WINDOW_SECONDS = 2.2e-6
+SEARCH_CHILD_START = 15         # and a child's start, its reads and its answer
+SEARCH_CHILD_LEAST = 120
+SEARCH_CHILD_MOST = 2000
 LOGIN_SEARCH_VALUES = ("SECRET_TEXT_LEAST", "LOGIN_LEAST", "DROPPED_DOTS", "DOTS_RUN_MOST", "DOTS_TAIL", "JSON_BREAK")
 LOGIN_SEARCH_PARTS = ("rest_ends", "long_runs", "run_least", "secret_spans_here")    # the search, as the child runs it
 LOGIN_SEARCH_MAIN = """
@@ -10219,11 +10537,11 @@ main()
 # of the search gets the read end, and its read ends when this process ends or starts its new code (exec_again keeps
 # its children, and systemd's KillMode=process stops only the hub), so no child searches on for a hub that is gone.
 LOGIN_SEARCH_LIFE = os.pipe()
-# login_search_child's answer when no child finished the search: one passed SEARCH_CHILD_SECONDS, or two failed
+# login_search_child's answer when no child finished the search: one passed its time (child_seconds), or two failed
 SEARCH_UNDONE = object()
 # The children of long searches (SEARCH_LONG_WORK) at one time, of the threads that hold no LOCK: at most one for
-# each processor. Each searches for up to SEARCH_CHILD_SECONDS, and its asker holds the text and its bytes meanwhile;
-# a shorter search takes no place, so that it never waits hours behind a delivery's.
+# each processor. Each searches for up to its time (child_seconds), and its asker holds the text and its bytes
+# meanwhile; a shorter search takes no place, so that it never waits hours behind a delivery's.
 SEARCH_CHILDREN = threading.BoundedSemaphore(max(1, os.cpu_count() or 1))
 AHEAD = threading.local()       # found: {(text, rows): spans}, this thread's answers of a search ahead (searched_ahead)
 SEARCHING = {}                  # the digests and rows of a search's texts: [done, answer] of a search that runs now
@@ -10233,8 +10551,16 @@ SEARCHING_LOCK = threading.Lock()
 def search_work(text, key):
     """At most how many windows secret_spans_here hashes for this text: the characters of its runs that are long enough
     for the shortest row, for each row. Characters alone do not tell it: a text of 32,767 characters that is one run
-    (base64, a JSON on one line) took 2.0 s here with 166 logins, and one of words with spaces almost nothing."""
+    (base64, a JSON on one line) took 2.0 s here with 166 logins, and one of words with spaces almost nothing. A row
+    that its tag finds (scan_parts) hashes no window there: it counts nothing."""
+    return rows_work(text, scan_parts(key)[1])
+
+
+def rows_work(text, key):
+    """search_work of these rows, each as secret_spans_here searches it, whatever its tag."""
     rows = set(key)
+    if not rows:
+        return 0
     least = max(1, min(run_least(n) for _, _, n in rows))
     return sum(m.end() - m.start() for m in long_runs(least).finditer(text)) * len(rows)
 
@@ -10281,7 +10607,7 @@ def global_names(code):
 
 def login_search_child(asks):
     """secret_spans_here of each (text, rows) of `asks`, in one child process; SEARCH_UNDONE when no child finished it
-    (one passed SEARCH_CHILD_SECONDS, or two failed), and None when this process has no program for a child
+    (one passed its time, child_seconds, or two failed), and None when this process has no program for a child
     (LOGIN_SEARCH_PROGRAM): the caller then searches here, as every search ran before the child (searched_by_child).
     The child gets the rows, which hold salted hashes only, and each text as its UTF-8 bytes (with
     "surrogatepass", so that each character comes back as it was: JSON would make one character of a pair of
@@ -10290,6 +10616,7 @@ def login_search_child(asks):
     out is not (a second child would take as long); a failure is the hub's own fault, with its place in diagnostics."""
     if LOGIN_SEARCH_PROGRAM is None or not sys.executable:
         return None
+    seconds = child_seconds(asks)
     for _ in range(2):
         try:
             rows, place, texts, parts = [], {}, [], []
@@ -10306,10 +10633,10 @@ def login_search_child(asks):
             # nice 10, unless this thread holds the hub's lock: then every route waits for this child, as for no
             # other. The child's own alarm comes after this process's time for it, which decides
             head = {"rows": rows, "texts": texts, "nice": 0 if LOCK._is_owned() else 10,
-                    "life": LOGIN_SEARCH_LIFE[0], "seconds": SEARCH_CHILD_SECONDS + 60}
+                    "life": LOGIN_SEARCH_LIFE[0], "seconds": seconds + 60}
             asked = json.dumps(head).encode() + b"\n" + b"".join(parts)
             done = subprocess.run([sys.executable, "-I", "-S", "-c", LOGIN_SEARCH_PROGRAM], input=asked, env={},
-                                  capture_output=True, timeout=SEARCH_CHILD_SECONDS, check=True,
+                                  capture_output=True, timeout=seconds, check=True,
                                   pass_fds=(LOGIN_SEARCH_LIFE[0],))
             answers = json.loads(done.stdout)
             return [{rows[place]: [tuple(span) for span in spans] for place, spans in found} for found in answers]
@@ -10321,16 +10648,24 @@ def login_search_child(asks):
     return SEARCH_UNDONE
 
 
+def child_seconds(asks):
+    """The most seconds of a child that searches these (text, rows): its start, and the windows that it hashes at
+    SEARCH_WINDOW_SECONDS each (rows_work), SEARCH_CHILD_LEAST at least and SEARCH_CHILD_MOST at most."""
+    work = sum(rows_work(text, rows) for text, rows in asks)
+    return max(SEARCH_CHILD_LEAST, min(SEARCH_CHILD_MOST, SEARCH_CHILD_START + math.ceil(work * SEARCH_WINDOW_SECONDS)))
+
+
 def searched_by_child(asks):
     """The spans of each (text, rows) of `asks`: a child's (login_search_child), else this process's own search. A text
     whose own search is long (SEARCH_LONG_WORK windows or more, about a second here) and that no child finished (one
-    passed SEARCH_CHILD_SECONDS, or two failed) counts as holding each login of its ask, its whole text one span of each
-    row: so each row that stays registered still marks it in SpanCache, and a row that comes later is searched for. Its
-    search here would hold the interpreter lock for minutes or hours (the stall of 20 November 2026), and a search that
-    did not end must not let a login through. Every other text of that child is searched here, and with no program for
-    a child at all every text is, as before the child. An ask whose search together is long waits for a place among
-    SEARCH_CHILDREN, unless its thread holds LOCK, for which every route waits."""
-    works = [search_work(text, rows) for text, rows in asks]
+    passed its time, child_seconds, or two failed) counts as holding each login of its ask, its whole text one span of
+    each row: so each row that stays registered still marks it in SpanCache, and a row that comes later is searched for.
+    Its search here would hold the interpreter lock for minutes or hours (the stall of 20 November 2026), and a search
+    that did not end must not let a login through. Every other text of that child is searched here, and with no program
+    for a child at all every text is, as before the child. An ask whose search together is long waits for a place among
+    SEARCH_CHILDREN, unless its thread holds LOCK, for which every route waits. Each row of an ask is searched by its
+    hash, also one with a tag (secret_spans_each), so its work counts whatever its tag (rows_work)."""
+    works = [rows_work(text, rows) for text, rows in asks]
     if LOCK._is_owned() or sum(works) < SEARCH_LONG_WORK:
         found = login_search_child(asks)
     else:
@@ -10382,7 +10717,7 @@ def searched_ahead(texts):
         for text in texts:
             forms += hit_forms(str(text or ""))
         for text in dict.fromkeys(forms):
-            missing = _secret_spans.missing(text, key)
+            missing = scan_parts(_secret_spans.missing(text, key))[1]     # a tag's search costs no child (R14)
             if missing:
                 asks.append((text, missing))
     # a text whose own search reaches the bound goes to a child of its own at its ask (secret_spans_each), where the
@@ -10417,10 +10752,13 @@ SPANS_KEEP_EVERY = 300          # seconds between two writes of the file, when t
 SpanCacheInfo = collections.namedtuple("SpanCacheInfo", "hits misses maxsize currsize")
 
 
-def fingerprint_digest(row):
-    """The digest of one login's fingerprint (salt, hash, length): 16 bytes that stand for the row in a cache of the
-    search, the same in every process."""
-    return hashlib.sha256(json.dumps(list(row)).encode()).digest()[:16]
+def fingerprint_digest(row, tag=None):
+    """The digest of one login's fingerprint (salt, hash, length) and of its tag, if it has one (R14): 16 bytes that
+    stand for the row in a cache of the search, the same in every process. A row's tag decides how the search finds it
+    (scan_parts), so a text that the cache holds as searched for a row is searched for it again once its tag changes: a
+    tag that a fault of the vault's or of the records made wrong found nothing, and the right one must read the text
+    again. A row with no tag has the digest that it had before R14."""
+    return hashlib.sha256(json.dumps(list(row) + ([tag] if tag else [])).encode()).digest()[:16]
 
 
 def text_digest(text):
@@ -10469,22 +10807,23 @@ class SpanCache:
 
     def logins_of(self, key):
         """(the digests of the rows of key, {digest: row}): for the key of one scrub, which asks for each text with
-        the same tuple, by its identity."""
-        last = self.last
-        if last is not None and last[0] is key:
+        the same tuple, by its identity. Each with the row's tag (fingerprint_digest), from the map of the tags that
+        secret_key makes anew at each change of a tag (SCAN["tags"]), by its identity too."""
+        tags, last = SCAN["tags"], self.last
+        if last is not None and last[0] is key and last[3] is tags:
             return last[1], last[2]
         got = self.keys.get(key)
-        if got is None:
+        if got is None or got[2] is not tags:
             rows = {}
             for row in key:
-                rows.setdefault(fingerprint_digest(row), row)
-            got = (self.same_set(frozenset(rows)), rows)
+                rows.setdefault(fingerprint_digest(row, tags.get(row)), row)
+            got = (self.same_set(frozenset(rows)), rows, tags)
             with self.lock:
                 if len(self.keys) > 64:
                     self.keys.clear()
                 self.keys[key] = got
-        self.last = (key, got[0], got[1])
-        return got
+        self.last = (key, got[0], got[1], tags)
+        return got[0], got[1]
 
     def unsearched(self, searched, logins, rows):
         """(the rows of logins that a text searched for `searched` was not searched for, as (digest, row) pairs, and
@@ -10622,7 +10961,8 @@ class SpanCache:
 # holds that every name that these read is here, a builtin, a module or one that only passes the answers on.
 SEARCH_CODE = ("secret_spans_each", "secret_spans_here", "login_search_child", "searched_by_child", "search_work",
                "login_search_program", "global_names", "rest_ends", "long_runs", "run_least", "fingerprint_digest",
-               "text_digest", "SpanCache")
+               "text_digest", "SpanCache", "rows_work", "scan_parts", "scan_index", "scan_spans", "scan_check",
+               "scan_run", "scan_marks", "scan_mixed", "scan_low", "scan_class")
 
 
 def code_text(value):
@@ -10646,7 +10986,9 @@ LOGIN_SEARCH_PROGRAM = login_search_program()      # at the import: the search o
 # the parts are in SEARCH_CODE, by their code, and the names that make the child's program here; SEARCH_LONG_WORK
 # decides which text that no child finished counts as a login (searched_by_child)
 SEARCH_VALUES = LOGIN_SEARCH_VALUES + ("LOGIN_SEARCH_MAIN", "LOGIN_SEARCH_VALUES", "LOGIN_SEARCH_PARTS",
-                                       "SEARCH_LONG_WORK")
+                                       "SEARCH_LONG_WORK", "SCAN_SPACE", "SCAN_LAST_SPACE", "SCAN_CHUNK", "SCAN_SHIFTS",
+                                       "SCAN_FIX", "SCAN_VERSION", "SCAN_MARKS", "SCAN_WINDOW", "SCAN_TAGGED_LEAST",
+                                       "SCAN_MISSES_MOST", "SCAN_CHECKS_MOST", "SCAN_STRAYS_PER_HASH", "SCAN_SOUND")
 
 
 @functools.lru_cache(maxsize=1)
@@ -10701,9 +11043,24 @@ def secret_spans(text, key=None):
     return list(spans_of(str(text or ""), key)) if key else []
 
 
+# The ASCII bytes that hidden.skeleton keeps: an ASCII text of these alone is its own skeleton. Asked of
+# hidden.skeleton itself, at the import, so the two cannot differ.
+LOGIN_ASCII_KEPT = bytes(b for b in range(128) if hidden.skeleton(f"a{chr(b)}a") == f"a{chr(b)}a")
+
+
+def ascii_kept(text):
+    """True for an ASCII text with no control character, which is its own skeleton as hidden.skeleton gives it: its
+    bytes tell that in a fifth of the time of that regex (6 ms for 10 MiB, R14), a MiB at a time, so that no copy of a
+    long text is made whole."""
+    return text.isascii() and not any(text[at:at + BYTES_CHUNK].encode("ascii").translate(None, LOGIN_ASCII_KEPT)
+                                      for at in range(0, len(text), BYTES_CHUNK))
+
+
 def login_skeleton(text):
     """hidden.skeleton of a text for the search of a login, or the text itself when the skeleton fails: a new part
-    never stops the work that it helps."""
+    never stops the work that it helps. An ASCII text with no control character is its own skeleton (ascii_kept)."""
+    if ascii_kept(text):
+        return text
     try:
         return hidden.skeleton(text)
     except Exception:       # noqa: BLE001 -- the search goes on with the text as it came
@@ -10770,10 +11127,17 @@ LOGINS_WARMING_LOCK = threading.Lock()
 def logins_unsearched(*texts):
     """The search work that secret_hit of these texts would do now, in characters of a form times the logins that the
     search's cache does not hold for that form (SpanCache.missing): 0 when it costs no search, and 0 with no
-    registered login."""
+    registered login. The logins that their tags find count as one (R14): one pass of the form finds all of them."""
     key = secret_key()
-    return sum(len(form) * len(_secret_spans.missing(form, key)) for text in texts
+    return sum(len(form) * scan_logins(_secret_spans.missing(form, key)) for text in texts
                for form in hit_forms(str(text or ""))) if key else 0
+
+
+def scan_logins(key):
+    """The rows of key as the search's work counts them: each that its hash finds, and one for all that their tags find
+    (scan_parts)."""
+    fast, slow = scan_parts(key)
+    return len(slow) + bool(fast)
 
 
 def logins_searched(*texts):
@@ -10869,9 +11233,11 @@ def bytes_texts(data):
 
     Not found: a login with a letter outside ASCII in bytes that are not text (a picture), and with a letter beyond
     Latin-1 in UTF-16 or UTF-32 with no byte order mark or in another code page (Windows-1251, Shift-JIS, GBK); a login
-    in packed text (a zip, an Office file, a PDF's compressed streams, a PNG's compressed text) or written in another
-    code (base64, hex, UTF-7); a login in bytes that are not text with a character inside it that is not printable ASCII
-    (a hidden character, such as a zero-width space)."""
+    in packed text (a zip, an Office file, a PDF's compressed streams, a PNG's compressed text), which the readers of a
+    chat app's file and of a delivered file unpack (inbound_pieces, packed_refusal), or in text that no reader of the hub
+    unpacks (gzip and a .tar.gz, 7z, xz, a GIF's or a WebP's text), or written in another code (base64, hex, UTF-7); a
+    login in bytes that are not text with a character inside it that is not printable ASCII (a hidden character, such
+    as a zero-width space)."""
     try:
         return [data.decode("utf-8")]
     except UnicodeDecodeError:
@@ -11058,11 +11424,18 @@ class LoginSearch:
     long (searched_once), as searched_ahead did with the texts of whole files: 100 short files searched one by one in
     the hub were 100 s of its interpreter lock (a review of 20 November 2026). At most LOGIN_BATCH of them wait, so the
     hub holds no file and no batch of them whole. No cache of the search keeps a form: a cache keeps each text whole.
-    `hits`: the names of the files that hold a login, whole once flush() has run."""
+    `hits`: the names of the files that hold a login, whole once flush() has run.
+
+    The rows that their tags find (scan_parts, R14) are searched here, in one pass of each form for all of them
+    (scan_spans), and only the others by their hashes, with those whose tags' checks missed too often in that form, as
+    secret_spans_each searches a text. Until round 8 of R14 every row of each form was searched by its hash, and the
+    work of a form counted only the rows with no tag (search_work): with every row tagged, each window of a delivery
+    was hashed for every login in the hub's own process, the stall of 20 November 2026 again."""
 
     def __init__(self, key=None):
         self.key = tuple(secret_key() if key is None else key)
-        self.rows, self.asks, self.size, self.hits = set(self.key), [], 0, set()
+        self.tagged, self.hashed = scan_parts(self.key)
+        self.asks, self.size, self.hits = [], 0, set()
         self.over = bytes_overlap(self.key) if self.key else 0
 
     def file(self, name, pieces, facts):
@@ -11088,26 +11461,35 @@ class LoginSearch:
                 close()
 
     def form(self, name, form):
-        if len(form) * len(self.rows) >= SEARCH_CHILD_WORK and search_work(form, self.key) >= SEARCH_CHILD_WORK:
-            if searched_once([(form, self.key)])[0]:
+        rows = self.hashed
+        if self.tagged:
+            found, over = scan_spans(form, self.tagged)
+            if found:
+                self.hits.add(name)
+                return
+            rows += over
+        if not rows:
+            return
+        if len(form) * len(rows) >= SEARCH_CHILD_WORK and rows_work(form, rows) >= SEARCH_CHILD_WORK:
+            if searched_once([(form, rows)])[0]:
                 self.hits.add(name)
             return
-        self.asks.append((name, form))
+        self.asks.append((name, form, rows))
         self.size += sys.getsizeof(form)
         if self.size >= LOGIN_BATCH:
             self.flush()
 
     def flush(self):
         """Search the short forms that wait: `hits` is whole for the files given so far."""
-        asks = [(name, form) for name, form in self.asks if name not in self.hits]
+        asks = [(name, form, rows) for name, form, rows in self.asks if name not in self.hits]
         self.asks, self.size = [], 0
         if not asks:
             return
-        if sum(search_work(form, self.key) for _, form in asks) >= SEARCH_CHILD_WORK:
-            found = searched_once([(form, self.key) for _, form in asks])
+        if sum(rows_work(form, rows) for _, form, rows in asks) >= SEARCH_CHILD_WORK:
+            found = searched_once([(form, rows) for _, form, rows in asks])
         else:
-            found = [secret_spans_here(form, self.key) for _, form in asks]
-        self.hits.update(name for (name, _), spans in zip(asks, found) if spans)
+            found = [secret_spans_here(form, rows) for _, form, rows in asks]
+        self.hits.update(name for (name, _, _), spans in zip(asks, found) if spans)
 
 
 def bytes_hold_login(pieces, facts, key=None):
@@ -11978,6 +12360,9 @@ def migrate(schema_stepped=False):
         "people": {"bound": "REAL"},
         # R15: a delivered file whose bytes the restored copy did not hold (outputs_not_copied)
         "task_output_files": {"lost": "REAL"},
+        # R14: the tag of the row's value under the scan key (vault.scan_tag), with which the search finds it in one
+        # pass over a text; NULL for a row whose value no vault of the hub's holds, which its hash finds as before
+        "secrets": {"tag": "TEXT"},
     }.items():
         try:
             have = {r["name"] for r in q(f"PRAGMA table_info({table})")}
@@ -21846,17 +22231,25 @@ def register_fingerprints(login, items, newest=False):
     newest: the owner's own save of this value (save_secret). A fingerprint that is there already then gets a new
     row at the end, and its old row goes after that, so the hub never has no row of it. The newest rows of a
     reference are so the ones of its newest save, and central_intake gives the central vault only the newest of
-    each kind: a key that the owner replaces many times, or with a value that it had before, still goes in."""
+    each kind: a key that the owner replaces many times, or with a value that it had before, still goes in.
+
+    An item's "tag" (R14) is the hub's own, of a value that it holds (scan_tag_here): no route takes one from outside
+    (fingerprint_items), since a wrong tag would hide its login from the search. A row that is there gets it too, and
+    a row written again keeps the tag of its old one."""
     stored = known = 0
     for x in items:
         label = fingerprint_label(login, x["kind"])
         salt = fingerprint_salt(label)
-        old = q1("SELECT id FROM secrets WHERE salt=? AND hash=? AND len=? ORDER BY id DESC",
+        tag = x.get("tag")
+        old = q1("SELECT id, tag FROM secrets WHERE salt=? AND hash=? AND len=? ORDER BY id DESC",
                  (salt, x["hash"], x["len"]))
         if old and not newest:
+            if tag and old["tag"] != tag:
+                q("UPDATE secrets SET tag=? WHERE salt=? AND hash=? AND len=?", (tag, salt, x["hash"], x["len"]))
             known += 1
             continue
-        ins("INSERT INTO secrets(label,salt,hash,len,username) VALUES(?,?,?,?,'')", (label, salt, x["hash"], x["len"]))
+        ins("INSERT INTO secrets(label,salt,hash,len,username,tag) VALUES(?,?,?,?,'',?)",
+            (label, salt, x["hash"], x["len"], tag or (old["tag"] if old else None)))
         if old:
             q("DELETE FROM secrets WHERE salt=? AND hash=? AND len=? AND id<=?", (salt, x["hash"], x["len"], old["id"]))
             known += 1
@@ -30242,6 +30635,146 @@ def central_timer():
             google_vault_turn()         # the Google file's key moves to the central vault (UI-API.md 1.202)
         except Exception:
             print_fault()
+        try:
+            scan_turn()                 # R14: the scan key, and the tags of the logins that the central vault holds
+        except Exception:
+            print_fault()
+
+
+def scan_turn():
+    """The search's part of the central vault's thread (R14), never under LOCK: once the vault's status names this
+    version of the tags (scan_tags: a program that makes them as this hub reads them), its scan key (hub_key
+    secret_scan), asked once for each status read while the key that this process holds is not the one that the status
+    names, and kept in memory only (scan_key_set); then the tags of the rows that have none of that key: of the values
+    that the hub holds itself (scan_held_taken), and of bws:// logins, up to SCAN_TAGS_MOST logins a request, which the
+    vault makes of the values that it holds (vault.scan_tags) and which the search reads from then on (scan_parts): one
+    pass for each status read (about once a minute), of SCAN_BATCHES requests at most. A row is asked about once for
+    each key in this process: one whose value no vault holds (an old value of a replaced login, one that an agent's own
+    vault took), or whose value scan_tag gives no tag, keeps its hash's search, and asks nothing again until the hub
+    starts again. The vault names each tag's row by its fingerprint, which the hub's row must have under the login's
+    salt. Returns how many rows got a tag. What it says goes to the hub's output only, never to the board. A process
+    whose functions of the tags do not give their known answer (vault.SCAN_SOUND) asks for none."""
+    with CENTRAL_LOCK:
+        status, read_at = CENTRAL["status"], CENTRAL["read_at"]
+    if not SCAN_SOUND or not central_ok() or (status or {}).get("scan_tags") != SCAN_VERSION:
+        return 0
+    ids = status.get("hub_key_ids")
+    named = ids.get(SCAN_KEY) if isinstance(ids, dict) else None
+    if (SCAN["kid"] is None or SCAN["kid"] != named) and SCAN["asked_for"] != read_at:
+        SCAN["asked_for"] = read_at
+        try:
+            text = central_call("hub_key", {"name": SCAN_KEY}).get("key")
+        except Refusal:
+            return 0
+        if isinstance(text, str) and re.fullmatch(r"[0-9a-f]{64}", text):
+            scan_key_set(bytes.fromhex(text))
+    kid = SCAN["kid"]
+    if kid is None or kid != named and named is not None or SCAN["passed_for"] == read_at:
+        return 0
+    SCAN["passed_for"] = read_at
+    return scan_held_taken(kid) + sum(scan_tags_taken(kid) for _ in range(SCAN_BATCHES))
+
+
+def scan_tags_taken(kid):
+    """One scan_tags request of scan_turn, for the next SCAN_TAGS_MOST logins whose rows have no tag of this version and
+    of the key `kid` and that this process has not asked about: how many rows got a tag."""
+    mine = f"{SCAN_VERSION}:{kid}:"
+    with LOCK:
+        rows = read_rows("SELECT label, salt, hash, len FROM secrets WHERE label LIKE 'bws://%' AND len >= ? AND "
+                         "(tag IS NULL OR substr(tag, 1, ?) != ?) ORDER BY id", (SCAN_TAGGED_LEAST, len(mine), mine))
+        wanted = {}
+        for r in rows:
+            ref, _, kind = r["label"].rpartition(" ")
+            if kind in ("password", "totp") and (kid, r["salt"], r["hash"], r["len"]) not in SCAN["asked"]:
+                wanted.setdefault(ref.lower(), []).append((r["salt"], r["hash"], r["len"]))
+        batch = dict(list(wanted.items())[:SCAN_TAGS_MOST])
+        if not batch:
+            return 0
+        salts = {ref: {kind: fingerprint_salt(fingerprint_label(ref, kind)) for kind in ("password", "totp")}
+                 for ref in batch}          # under LOCK: fingerprint_salt may write its key
+    try:
+        answer = central_call("scan_tags", {"logins": salts})
+    except Refusal as e:
+        print(f"hub: the central vault gave no tags of the logins for the search: {e}", flush=True)
+        return 0
+    SCAN["asked"].update((kid,) + row for rows in batch.values() for row in rows)
+    tags = answer.get("tags") if isinstance(answer.get("tags"), list) else []
+    taken = 0
+    with LOCK, transaction():
+        for t in tags:
+            if not (isinstance(t, dict) and t.get("login") in batch and t.get("kind") in ("password", "totp") and
+                    isinstance(t.get("tag"), str) and SCAN_TAG.fullmatch(t["tag"]) and t["tag"].startswith(mine) and
+                    isinstance(t.get("hash"), str) and type(t.get("len")) is int):
+                continue
+            taken += DB.execute("UPDATE secrets SET tag=? WHERE label=? AND salt=? AND hash=? AND len=?",
+                                (t["tag"], fingerprint_label(t["login"], t["kind"]), salts[t["login"]][t["kind"]],
+                                 t["hash"], t["len"])).rowcount
+    if taken:
+        print(f"hub: the central vault gave the tags of {taken} login row(s), which the search finds in one pass",
+              flush=True)
+    return taken
+
+
+def scan_held_taken(kid):
+    """The tags of the rows of the values that the hub holds itself (a Google or MCP token, a chat app's token, the
+    practice site's key: scan_held_values) that it registered before it held the scan key `kid`: each row with no tag of
+    this version and key, of a value long enough for one, that this process has not tried, gets the tag of the value
+    whose fingerprint it is (scan_tag_here), and a row of no value that the hub holds now (an old token, the key of the
+    practice site before a start) keeps its hash's search. How many rows got a tag."""
+    mine = f"{SCAN_VERSION}:{kid}:"
+    with LOCK:
+        rows = [r for r in read_rows("SELECT id, salt, hash, len FROM secrets WHERE label NOT LIKE 'bws://%' AND "
+                                     "len >= ? AND (tag IS NULL OR substr(tag, 1, ?) != ?)",
+                                     (SCAN_TAGGED_LEAST, len(mine), mine))
+                if (kid, r["salt"], r["hash"], r["len"]) not in SCAN["asked"]]
+    if not rows:
+        return 0
+    values, made = scan_held_values(), []
+    for r in rows:
+        SCAN["asked"].add((kid, r["salt"], r["hash"], r["len"]))
+        for value in values:
+            if len(value) == r["len"] and hashlib.sha256((r["salt"] + value).encode("utf-8", "surrogatepass")) \
+                    .hexdigest() == r["hash"]:
+                tag = scan_tag_here(value)
+                if tag and tag.startswith(mine):
+                    made.append((tag, r["id"], r["salt"], r["hash"]))
+                break
+    taken = 0
+    if made:
+        with LOCK, transaction():
+            for tag, rid, salt, digest in made:
+                taken += DB.execute("UPDATE secrets SET tag=? WHERE id=? AND salt=? AND hash=?",
+                                    (tag, rid, salt, digest)).rowcount
+    if taken:
+        print(f"hub: the tags of {taken} row(s) of logins that the hub holds itself, which the search finds in one pass",
+              flush=True)
+    return taken
+
+
+def scan_held_values():
+    """The values of the logins that the hub holds itself, as texts long enough for a tag: each text of its Google file
+    and of its MCP file (their tokens and their clients' secrets), the Google client's secret that founderizer.com gave,
+    the token of each chat app's file, and the practice site's key of now. Read only to find the rows of their
+    fingerprints (scan_held_taken): a file that cannot be read gives none."""
+    values = set()
+
+    def walk(item, depth=0):
+        if isinstance(item, str):
+            values.add(item)
+        elif isinstance(item, (dict, list)) and depth < 16:
+            for one in item.values() if isinstance(item, dict) else item:
+                walk(one, depth + 1)
+    for read in (google_saved, mcp_saved):
+        try:
+            walk(read()[0])
+        except Exception:       # noqa: BLE001 -- only tags: such a row keeps its hash's search
+            print_fault()
+    with GOOGLE_LOCK:
+        walk(dict(GOOGLE["secrets"]))
+    for aid in chat_apps():
+        values.add(chat_token_now(aid)[1])
+    values.add(PRACTICE_KEY_SHOWN["key"])
+    return {value for value in values if isinstance(value, str) and len(value) >= SCAN_TAGGED_LEAST}
 
 
 KEY_TABLE_PASS = "key_table_pass"       # kv: the one pass of the table over the catalog of today (Part C, point 7)
@@ -32976,6 +33509,102 @@ def chat_file_welcome(account, acc, sender, sender_alt, t0):
     return None
 
 
+OUTPUTS_PACKS = (b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"%PDF-", b"PK\x03\x04")    # the first bytes of what packs text
+# One delivered file's check of what it packs at a time (packed_refusal): its memory is the hub's. A lock of its own,
+# not CHAT_FILE_CHECKS, whose owner's upload gives up after OWNER_FILE_WAIT and a skill's gift after SKILL_GIFT_WAIT.
+OUTPUTS_PACKED_CHECKS = threading.Lock()
+
+
+def packed_refusal(data, delivery):
+    """True when a delivered file that packs text is left out of its delivery (R14; the area Hub core's open item 0):
+    a ZIP (a Word, Excel or PowerPoint file among them), a PDF, a PNG or a JPEG by its first bytes, or bytes with a ZIP
+    after them (zip_tail). The search of a delivery reads the texts of a file's bytes (bytes_texts), and the text that
+    such a file packs is not in them: an Office file's parts, a PDF's compressed streams and drawn words, a PNG's packed
+    text chunks, each file of a ZIP. Their readers unpack it here (packed_pieces), and its search is the one of a chat
+    app's file (inbound_texts_searched): each form of each text, and each stretch that a reader's cut splits whole
+    (stretches_joined), at most what one such file costs. A registered login in any of it leaves the file out, as one in
+    its bytes does, and so does a part that cannot be read whole, since its text is not searched: a file of a ZIP that is
+    encrypted or packed with anything but stored or deflate (bzip2 and LZMA unpack whole at their first read, whatever
+    their size), a ZIP in a ZIP of two files or more, an encrypted PDF, a reader's fault, and what passes the bounds. The
+    result names both as a registered secret, as it names a text that a child did not search in its time
+    (searched_by_child): no new words on the owner's screen.
+
+    Each file has the bounds of one chat app's file, its own FileBudget and InboundSearch, so an honest file never stays
+    out for what the files before it unpacked; delivery: {"unpack", "reads", "hashes"} of all the delivery's files
+    together (OUTPUTS_UNPACK, OUTPUTS_READS, OUTPUTS_HASHES), so that a delivery of 24 MiB of ZIP bombs unpacks and
+    searches at most twice what one chat app's file does. One delivered file's check at a time
+    (OUTPUTS_PACKED_CHECKS): its memory is the hub's.
+
+    data: the file's bytes, or since R15 a function that reads them from the hub's store (blob_bytes), called inside
+    that lock, so that the hub holds one file of the deliveries whole at a time; a BlobFault of it comes through. The
+    delivery's search reads a stored file a piece at a time (LoginSearch), and calls this only for one whose first and
+    last bytes say that it may pack text (PackedEnds)."""
+    with OUTPUTS_PACKED_CHECKS:
+        data = data() if callable(data) else data
+        if not (data.startswith(OUTPUTS_PACKS) or zip_tail(data)):
+            return False
+        budget = FileBudget(shared=delivery["unpack"], strict=True)
+        try:
+            inbound_texts_searched(packed_pieces(data, budget), shared=delivery)
+        except Refusal:         # a login (login_as_file), or a part that the search cannot read (TooCostly)
+            return True
+        except Exception as e:  # noqa: BLE001 -- bytes that their reader cannot read: their text is not searched
+            print(f"hub: a delivered file did not parse as its first bytes say ({type(e).__name__})", flush=True)
+            return True
+    return False
+
+
+class PackedEnds:
+    """The first and the last bytes of a delivered file that its search reads a piece at a time (LoginSearch.file),
+    kept while its pieces pass (watch): whether packed_refusal must read the file whole (packs) needs no whole file. A
+    file of the store is read whole only when it may pack text, and so the hub holds no other file of a delivery whole
+    (R15)."""
+
+    def __init__(self):
+        self.head = self.tail = b""
+
+    def watch(self, pieces):
+        pieces, first, last = iter(pieces), max(len(one) for one in OUTPUTS_PACKS), ZIP_SEARCH + 22    # (zip_tail's)
+        try:
+            for piece in pieces:
+                if len(self.head) < first:
+                    self.head += bytes(piece[:first - len(self.head)])
+                self.tail = bytes(piece[-last:]) if len(piece) >= last else (self.tail + bytes(piece))[-last:]
+                yield piece
+        finally:
+            close = getattr(pieces, "close", None)
+            if close:
+                close()
+
+    def packs(self):
+        """True when the file may pack text: the first bytes of OUTPUTS_PACKS, or the signature of a ZIP's end record
+        where zip_tail looks for one."""
+        return self.head.startswith(OUTPUTS_PACKS) or b"PK\x05\x06" in self.tail
+
+
+def packed_pieces(data, budget):
+    """(text, zero) of the text that a delivered file packs (packed_refusal), never its own bytes, which the delivery
+    searched already: a ZIP's files (zip_pieces, with no read of the ZIP's own bytes); a PNG's text chunks, a JPEG's
+    segments and a PDF's streams, syntax and drawn words as an agent's file of their kind gives them (chat_file_texts),
+    with no refusal of a PDF for what it runs; and the files of a ZIP after other bytes. Each part that cannot be read
+    is costly (taken False, budget strict), never searched in part."""
+    if data.startswith(ZIP_HEAD):
+        yield from zip_pieces(data, False, budget, own=False)
+        return
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        texts = png_texts(data, budget=budget)
+    elif data.startswith(b"\xff\xd8\xff"):
+        texts = jpeg_texts(data)
+    elif data.startswith(b"%PDF-"):
+        texts = pdf_texts(data, budget=budget, risks=False)
+    else:
+        texts = ()
+    for text in texts:
+        yield text, False
+    if zip_tail(data):
+        yield from zip_pieces(data, False, budget, own=False)
+
+
 def chat_file_in_check(data, mime):
     """The checks of a file that a person or the owner sent through a chat app (POST /bridge/files): a type that the
     owner's own uploads take keeps their checks (attachment_check: its first bytes; a text type, UTF-8 with no NUL); any
@@ -33111,7 +33740,7 @@ def inbound_pieces(data, taken=False, budget=None):
     texts, rest = inbound_reader(data, budget)
     unread = None
     try:
-        yield from reader_pieces(data, texts, rest, taken)
+        yield from reader_pieces(data, texts, rest, taken, budget.strict)
     except TooCostly as e:
         if not taken:
             raise
@@ -33127,8 +33756,9 @@ def inbound_pieces(data, taken=False, budget=None):
         raise unread
 
 
-def reader_pieces(data, texts, rest, taken=False):
-    """inbound_pieces of bytes that are no ZIP, from what inbound_reader gave for them."""
+def reader_pieces(data, texts, rest, taken=False, strict=False):
+    """inbound_pieces of bytes that are no ZIP, from what inbound_reader gave for them. strict: a delivered file's
+    (FileBudget.strict), whose reader's fault is costly (TooCostly), never a reason to read the bytes as they stand."""
     unread = None
     if texts is not None:
         try:
@@ -33145,6 +33775,8 @@ def reader_pieces(data, texts, rest, taken=False):
             raise
         except Exception as e:      # noqa: BLE001 -- bytes that do not parse as their first bytes say
             print(f"hub: a chat app's file did not parse as its first bytes say ({type(e).__name__})", flush=True)
+            if strict:
+                raise TooCostly(422, ZIP_UNREAD) from None
             rest = data
     if rest is not None:
         yield from bytes_pieces(rest)
@@ -33173,15 +33805,33 @@ class FileBudget:
     the files of its ZIPs to CHAT_FILE_UNPACK in all (entries), what its readers unpack beside them (a PNG's packed
     text, a PDF's streams and pages) to twice that (unpack), and the steps of the reader of a PDF's pages to
     CHAT_FILE_WORK (work). Each reader keeps its own bound too. Until then each file in a ZIP had a reader with a budget
-    of its own: a ZIP of 25 MiB with 426 PNGs, each with 60 MiB of packed text, held CHAT_FILE_CHECKS some 190 s."""
+    of its own: a ZIP of 25 MiB with 426 PNGs, each with 60 MiB of packed text, held CHAT_FILE_CHECKS some 190 s.
 
-    def __init__(self):
+    A delivered file (packed_refusal, R14) has one of its own too, inside the delivery's: shared, [the bytes that every
+    file of the delivery may still unpack, together] (OUTPUTS_UNPACK), which each byte unpacked counts against as well,
+    so that an honest file never stays out for what the files before it unpacked, and the delivery as a whole stays
+    bounded. strict: a part of the file that its reader cannot read (an encrypted PDF, a reader's fault) is costly, never
+    read as its bytes: those were searched already (bytes_texts), and the text that it packs was not."""
+
+    def __init__(self, shared=None, strict=False):
         self.entries, self.unpack, self.work = [CHAT_FILE_UNPACK], [2 * CHAT_FILE_UNPACK], [CHAT_FILE_WORK]
+        self.shared, self.strict = shared, strict
+
+    def room(self):
+        """What every file of the delivery may still unpack, together (shared); a file of no delivery, its own bounds."""
+        return max(0, self.shared[0]) if self.shared is not None else 2 * CHAT_FILE_UNPACK
+
+    def spent(self, size):
+        """Count `size` bytes that a reader unpacked against the delivery's bytes (shared), without a refusal: a reader
+        that takes no more than room() leaves them at 0 or more."""
+        if self.shared is not None:
+            self.shared[0] -= size
 
     def take(self, size):
-        """Count `size` bytes that a reader unpacked against the file's budget."""
+        """Count `size` bytes that a reader unpacked against the file's budget, and the delivery's."""
         self.unpack[0] -= size
-        if self.unpack[0] < 0:
+        self.spent(size)
+        if self.unpack[0] < 0 or self.shared is not None and self.shared[0] < 0:
             raise ReaderBound(413, f"the file unpacks to more than {2 * CHAT_FILE_UNPACK >> 20} MB, more than the "
                                    f"hub's check for saved keys reads")
 
@@ -33477,7 +34127,7 @@ def zip_pieces(data, taken=False, budget=None, levels=None, own=True):
             continue
         xml = office and info.filename.lower().endswith((".xml", ".rels", ".vml"))
         cap = CHAT_FILE_UNPACK if xml else ATTACH_MAX
-        most = min(cap, left[0])
+        most = min(cap, left[0], budget.room())
         if not most:
             unread = costly(ReaderBound(413, packs))
             break
@@ -33491,10 +34141,11 @@ def zip_pieces(data, taken=False, budget=None, levels=None, own=True):
             unread = costly(ReaderBound(413, large if most == cap and not xml else packs))
             raw = raw[:most]
         left[0] -= max(len(raw), min(info.file_size, most))
+        budget.spent(max(len(raw), min(info.file_size, most)))
         try:
             if xml:
-                for piece in space_pieces(raw.translate(OOXML_SPACES)):
-                    yield html.unescape(piece.decode("utf-8", "replace")), False
+                for piece in ooxml_words(raw):
+                    yield piece, False
             if not xml or not raw.lstrip(b"\xef\xbb\xbf \t\r\n").startswith(b"<"):     # a part that is no XML
                 yield from entry_pieces(raw, taken, budget, (deeper, offices))
         except TooCostly as e:          # a bound of the file's own reader, or of a ZIP in it: the owner's is read on
@@ -33512,7 +34163,7 @@ def entry_pieces(raw, taken, budget, levels):
         yield from zip_pieces(raw, taken, budget, levels)
         return
     texts, rest = inbound_reader(raw, budget)
-    yield from reader_pieces(raw, texts, rest, taken)
+    yield from reader_pieces(raw, texts, rest, taken, budget.strict)
     if zip_tail(raw):
         yield from zip_pieces(raw, taken, budget, levels, own=False)
 
@@ -33640,9 +34291,163 @@ def printable_pieces(data):
 # is no cut: the skeleton takes it away and joins the runs on each side of it.
 INBOUND_CUTS = "".join(c for c in map(chr, range(0x3001)) if c.isspace() and hidden.skeleton(f"a{c}a") == f"a{c}a")
 INBOUND_LAST_CUT = re.compile("(?s).*[%s]" % re.escape(INBOUND_CUTS))
+INBOUND_FIRST_CUT = re.compile("[%s]" % re.escape(INBOUND_CUTS))
+# The characters of a joined stretch's window beyond what a login across a cut can reach (join_reach): where a cut
+# splits a JSON escape, or starts a run of backslashes before one (join_edge), the text on one side of it reads as up
+# to 6 characters where the stretch reads 1 at most
+JOIN_SLACK = 12
+# The characters that a token of a login with no length holds in some form of a text ([A-Za-z0-9]{8,}:
+# secret_spans_here), or that such a form takes away or joins inside one: a letter or a digit, the backslash of
+# \uXXXX, a raw surrogate (json_plain joins two into one character) and the class of characters that the skeleton
+# takes away (hidden.skeleton), as one class, which a long run costs no memory for. A window of a joined stretch
+# starts and ends beside none of them (join_edge)
+JOIN_TOKENS = re.compile(r"[A-Za-z0-9\\\ud800-\udfff%s]*" % hidden._SKELETON.pattern[1:-1])
+# What the skeleton takes away, a run at a time (join_count): one at a time, as hidden.skeleton takes them, 3 M
+# zero-width spaces in runs of 3,000 cost 0.086 s, and as runs 0.005 s
+JOIN_HIDDEN = re.compile(hidden._SKELETON.pattern + "+")
+JOIN_BACKSLASHES = re.compile(r"\\*")
 
 
-def inbound_texts_searched(texts, take_costly=False):
+def join_reach(key):
+    """The characters of each form that a window of a joined stretch holds on each side of a cut (join_windows): the
+    longest login of key, and a run longer than a name can make (DOTS_RUN_MOST), in which no rest of a login is looked
+    for, and JOIN_SLACK."""
+    return max([n for _, _, n in key if n] + [DOTS_RUN_MOST + 1]) + JOIN_SLACK
+
+
+def join_count(piece):
+    """The characters of the smallest form of a piece of a joined stretch, than which no form that the search makes of
+    it is shorter: JSON's escapes undone and two raw surrogates joined (json_plain), also in a piece with no backslash,
+    and then what the skeleton takes away (login_skeleton) taken away, a run at a time (JOIN_HIDDEN)."""
+    plain = json_plain(piece) if "\\" in piece or not piece.isascii() else piece
+    return len(plain) if ascii_kept(plain) else len(JOIN_HIDDEN.sub("", plain))
+
+
+def token_start(text, at):
+    """Where the characters of JOIN_TOKENS that end at `at` start, read backwards a few at a time."""
+    step = 256
+    while True:
+        start = max(0, at - step)
+        tokens = JOIN_TOKENS.match(text[start:at][::-1]).end()
+        if tokens < at - start or not start:
+            return at - tokens
+        at, step = start, 2 * step
+
+
+def join_edge(text, cut, reach, before, work):
+    """Where a window of text around the cut at `cut` ends, before the cut or after it: at the text's end, or where the
+    window's smallest form (join_count) holds `reach` characters on that side, and then beside no character of
+    JOIN_TOKENS. None once the edges of the stretch have read more characters than work[0] held: each step takes from
+    it the characters between the cut and its edge (join_windows).
+
+    After the cut, a run of backslashes that starts at it counts for none: the text after the cut pairs them from its
+    own start, one backslash before the cut pairs them otherwise in the stretch, and the stretch then reads an escape
+    after them that this text read as letters, however long the run (the review of round 6: a login after 506
+    backslashes was outside the window). Each step starts `reach` characters past the edge of the step before it, so a
+    run that an edge jumped is not read again for the same cut (until round 7 a run of 12 Mi zero-width spaces between
+    two other characters was read again some log2 of its length times, 7.9 s for each cut)."""
+    lead = cut if before else JOIN_BACKSLASHES.match(text, cut).end()
+    size = reach
+    while True:
+        if before:
+            edge = token_start(text, max(0, cut - size))
+            piece = text[edge:cut]
+        else:
+            edge = JOIN_TOKENS.match(text, min(len(text), cut + size)).end()
+            piece = text[lead:edge]
+        work[0] -= abs(edge - cut)
+        if work[0] < 0:
+            return None
+        if edge == (0 if before else len(text)) or join_count(piece) >= reach:
+            return edge
+        size = max(2 * size, abs(edge - cut) + reach)
+
+
+def join_windows(parts, reach):
+    """The windows of the stretch that these parts of texts make together (stretches_joined), in order: around each cut
+    between two parts, from where it holds `reach` characters of each form before the cut to where it holds as many
+    after it (join_edge), two windows that meet as one. A login across a cut, in any form of the stretch, lies inside a
+    window: one of a length holds fewer characters than its length on each side, and the run of one whose last dots a
+    name dropped DOTS_RUN_MOST at most, so that run is in the window whole, or more than DOTS_RUN_MOST characters of it
+    are (join_reach). A window starts and ends beside no character of JOIN_TOKENS: so no form of it cuts a token of a
+    login with no length, which is in it whole, and each form of it reads as that form of the stretch reads there, a
+    \\uXXXX, the backslashes before it and two raw surrogates included. Two things differ, and neither hides a login:
+    a \\" or a \\/ that the window's end splits, `reach` characters or more after the cut; and JSON's form of a window
+    with no backslash, which the search does not make (InboundSearch.forms), and which differs from the window only
+    where it joins two raw surrogates, as the search of no text without a backslash does. What lies inside one part
+    away from the cuts, and away from a run of backslashes that starts a part (join_edge), the part's own text gave
+    the search.
+
+    The whole stretch, once, where a window holds it all, or where the edges would read more characters than the
+    stretch holds, less one for each part: its search then reads it within its own bounds (InboundSearch), as round 5
+    did. Until round 7 the edges of each cut were found on their own: the 5,000 texts of 2,400 letters that a ZIP from
+    a chat contact gives held the hub 266 s, and a ZIP of 142 KB more than 275 s, where round 5's join of the whole
+    stretch took 0.03 s (the review of round 6). A bound of 4 times the stretch held that ZIP's 1,000 files of escaped
+    zero-width spaces 0.37 s: four edges each read JSON's form of its 3 M characters."""
+    text, windows, at = "".join(parts), [], 0
+    work = [len(text) - len(parts)]
+    for part in parts[:-1]:
+        at += len(part)
+        start = join_edge(text, at, reach, True, work)
+        end = None if start is None else join_edge(text, at, reach, False, work)
+        if end is None:
+            return [text]
+        while windows and start <= windows[-1][1]:
+            first, last = windows.pop()
+            start, end = min(start, first), max(end, last)
+        if (start, end) == (0, len(text)):
+            return [text]
+        windows.append((start, end))
+    return [text[start:end] for start, end in windows]
+
+
+def stretches_joined(texts, key=None):
+    """(text, zero) of these texts of one file, as they come, and after each text that ends a stretch that began in a
+    text before it (no character of INBOUND_CUTS between them), the windows of that whole stretch around the cuts
+    between its texts (join_windows), each a text of its own, of the same zero. A reader cuts a long text into pieces
+    after a space or a line break, but also after a character that the skeleton takes away (a vertical tab, a form
+    feed, a zero byte) and, in a stream of no space, after its last byte that is no printable ASCII or at
+    CHAT_FILE_STRETCH; and a file of a ZIP ends where the next text begins: a login across such a cut was in neither
+    piece, so a delivered PNG, PDF or ZIP could carry it (the validator of R14, 1 December 2026). No form makes, takes
+    away or joins across a character of INBOUND_CUTS, so each login of a form of the texts together lies inside one
+    stretch, which one text holds, or across a cut of one of these, in a window of it. The windows are what each text's
+    own search did not read: until 2 December 2026 the whole stretch was searched again, and a photo with the base64
+    thumbnail of its XMP right after the zero byte that ends its segment's name cost its thumbnail twice, past the bound
+    that one copy is within (test_people). The windows hold the logins of key, the registered logins if None
+    (join_reach). A stretch is joined across as many texts as it lies in, up to CHAT_FILE_STRETCH bytes of Python's
+    memory, a character of a text that is not ASCII four: a longer one is too costly (TooCostly), as it is in one text
+    (inbound_texts_searched), and is refused before it is joined (until round 2 of R14's review, 12 Mi characters of any
+    text, 48 MB and as much for the join). Where the windows would cost more than the stretch, it is searched whole
+    once (join_windows)."""
+    reach = join_reach(secret_key() if key is None else key)
+    tails = {False: None, True: None}       # [the parts of the stretch that the texts so far end in, its length, wide]
+    for text, zero in texts:
+        yield text, zero
+        tail = tails[zero]
+        cut = INBOUND_FIRST_CUT.search(text)
+        if tail is not None:
+            part = text if cut is None else text[:cut.start()]
+            tail[1] += len(part)
+            tail[2] = tail[2] or not part.isascii()
+            if tail[1] * (4 if tail[2] else 1) > CHAT_FILE_STRETCH and (cut is None or len(tail[0]) > 1 or part):
+                raise TooCostly(422, CHAT_FILE_TOO_MUCH)
+            if cut is None:
+                tail[0].append(text)
+                continue
+            if part or len(tail[0]) > 1:
+                tail[0].append(part)
+                for window in join_windows(tail[0], reach):
+                    yield window, zero
+        last = INBOUND_LAST_CUT.match(text) if cut is not None else None
+        rest = text[last.end():] if last else text
+        tails[zero] = [[rest], len(rest), not rest.isascii()] if rest else None
+    for zero, tail in tails.items():
+        if tail is not None and len(tail[0]) > 1:
+            for window in join_windows(tail[0], reach):
+                yield window, zero
+
+
+def inbound_texts_searched(texts, take_costly=False, shared=None):
     """No registered login in these texts of one file, (text, zero) each, in each form that secret_hit searches, at a
     cost of at most CHAT_FILE_HASHES and CHAT_FILE_READS in all, or a Refusal. Called with CHAT_FILE_CHECKS held.
 
@@ -33659,11 +34464,16 @@ def inbound_texts_searched(texts, take_costly=False):
     away its white space. 25 MiB of words that \x0b joins, with one emoji, held 525 MiB for 6.9 s before the bound
     refused their skeleton (round 2 of that review). So is a stretch longer than CHAT_FILE_STRETCH bytes of Python's
     memory, whatever the logins: a character of a text of ASCII is one byte, of any other text, or of a stretch with
-    a JSON escape \\u, whose form undoes it, four at most."""
+    a JSON escape \\u, whose form undoes it, four at most.
+
+    A stretch that two texts or more share (a reader's cut inside it, or a file of a ZIP that ends where the next text
+    begins) is searched across each cut too (stretches_joined). shared: the counts of a delivery's files together
+    (InboundSearch), for a delivered file (packed_refusal)."""
     key = secret_key()
     if not key:
         return
-    search = InboundSearch(key)
+    search = InboundSearch(key, shared)
+    texts = stretches_joined(texts, key)
     stretches = re.compile("[^%s]{%d,}" % (re.escape(INBOUND_CUTS), search.least))
     batch, zero = [], False
     try:
@@ -33745,13 +34555,19 @@ class InboundSearch:
     CHAT_FILE_HASHES is 15 million (now 10.9 and 10.7 million). A run of the text that ends a run at each zero byte is
     searched for the logins with no length only (bytes_pieces), and so a run kept from it is not one that the search
     for the other logins has read. Each login reads each run, at about the cost of a hash, so each new run counts one
-    for each login too: 25 MiB of distinct runs, each too short for any login, took 53 s before the refusal."""
+    for each login too: 25 MiB of distinct runs, each too short for any login, took 53 s before the refusal.
 
-    def __init__(self, key):
-        self.key, self.whole = key, tuple(row for row in key if not row[2])
-        self.logins = {False: len(set(key)), True: len(set(self.whole))}
+    The logins that their tags find (R14) read each run in one pass for all of them: one login's cost for each run, and
+    each hash that their search makes at the places where their marks are found (scan_hashes) counts as one more. A
+    delivered file's search (packed_refusal) counts its reads and hashes against the delivery's too (shared:
+    {"reads", "hashes"} of all its files, OUTPUTS_READS and OUTPUTS_HASHES at most), so that each file has the bounds of
+    one chat app's file and the delivery a bound of its own."""
+
+    def __init__(self, key, shared=None):
+        self.key, self.whole, self.shared = key, tuple(row for row in key if not row[2]), shared
+        self.logins = {False: scan_logins(set(key)), True: len(set(self.whole))}
         self.least = max(1, min(run_least(n) for _, _, n in key))
-        self.longest = stretch_most(key)
+        self.longest = stretch_most(scan_parts(key)[1])
         self.runs = long_runs(self.least)
         self.hashes = self.reads = self.kept = 0
         self.seen = {False: set(), True: set()}
@@ -33760,7 +34576,17 @@ class InboundSearch:
 
     def count(self, chars):
         self.reads += chars
-        if self.reads > CHAT_FILE_READS:
+        if self.shared is not None:
+            self.shared["reads"] += chars
+        if self.reads > CHAT_FILE_READS or self.shared is not None and self.shared["reads"] > OUTPUTS_READS:
+            raise TooCostly(422, CHAT_FILE_TOO_MUCH)
+
+    def spend(self, hashes):
+        """Count hashes that the search makes, or will make, for this file, and the delivery's (shared)."""
+        self.hashes += hashes
+        if self.shared is not None:
+            self.shared["hashes"] += hashes
+        if self.hashes > CHAT_FILE_HASHES or self.shared is not None and self.shared["hashes"] > OUTPUTS_HASHES:
             raise TooCostly(422, CHAT_FILE_TOO_MUCH)
 
     def forms(self, text):
@@ -33794,25 +34620,37 @@ class InboundSearch:
                 new.append(run)
             if not new:
                 continue
-            self.hashes += len(new) * self.logins[zero]     # each login reads each run
+            self.spend(len(new) * self.logins[zero])        # each login reads each run
             text = "\n".join(new)
-            if self.hashes <= CHAT_FILE_HASHES:
-                self.hashes += secret_cost(text, rows, CHAT_FILE_HASHES - self.hashes)
-            if self.hashes > CHAT_FILE_HASHES:
-                raise TooCostly(422, CHAT_FILE_TOO_MUCH)
+            self.spend(secret_cost(text, rows, CHAT_FILE_HASHES - self.hashes))
             self.waiting[zero].append(text)
             self.size[zero] += len(text)
             if self.size[zero] >= CHAT_FILE_CHUNK:
                 self.flush(zero)
 
     def flush(self, *which):
-        """Search the runs that wait, in one text for each kind: few searches, and few children for long ones."""
+        """Search the runs that wait, in one text for each kind: few searches, and few children for long ones. Each kind
+        is searched before a bound makes the file too costly (TooCostly): the owner's own file is taken past its bounds
+        after the search of what waits (inbound_texts_searched), and a login in the second kind's text is found there
+        too, as before R14."""
+        costly = None
         for zero in which or (False, True):
             if self.waiting[zero]:
                 text = "\n".join(self.waiting[zero])
                 self.waiting[zero], self.size[zero] = [], 0
-                if find_secret_spans(text, self.whole if zero else self.key):
-                    raise Refusal(422, code="login_as_file")
+                hashed, most = scan_hashes(), CHAT_FILE_HASHES - self.hashes
+                if self.shared is not None:
+                    most = min(most, OUTPUTS_HASHES - self.shared["hashes"])
+                try:
+                    with scan_bound(most):  # a row that its tag's checks miss is searched by its hash, within them
+                        found = find_secret_spans(text, self.whole if zero else self.key)
+                    if found:
+                        raise Refusal(422, code="login_as_file")
+                    self.spend(scan_hashes() - hashed)
+                except TooCostly as e:
+                    costly = costly or e
+        if costly:
+            raise costly
 
 
 def inbound_file_name(name, mime):
@@ -48723,7 +49561,8 @@ def google_fingerprints(email, refresh_token, client_secret=None):
         if not value:
             continue
         salt = fingerprint_salt(fingerprint_label("google", kind))
-        items.append({"kind": kind, "len": len(value), "hash": hashlib.sha256((salt + value).encode()).hexdigest()})
+        items.append({"kind": kind, "len": len(value), "hash": hashlib.sha256((salt + value).encode()).hexdigest(),
+                      "tag": scan_tag_here(value)})
     register_fingerprints("google", items)
 
 
@@ -51197,6 +52036,12 @@ CHAT_FILE_SENDING = 150                     # seconds that each file of an item 
 CHAT_FILE_UNPACK = 64 * 1024 * 1024
 CHAT_FILE_CHUNK = 1024 * 1024               # the text that the check reads at a time: a large part, never whole
 CHAT_FILE_HASHES = 15_000_000               # counted as the search makes them (secret_cost): about 5 seconds of one core
+# What all the files of one delivery may unpack and cost the search for logins in the text that they pack, together
+# (packed_refusal, R14): each file has the bounds of one chat app's file (FileBudget, InboundSearch), and the delivery
+# twice them, so that two files at their bounds pass, and 100 small ZIP bombs do not hold the hub for 100 times as long.
+OUTPUTS_UNPACK = 2 * 3 * CHAT_FILE_UNPACK   # bytes: a FileBudget's files of ZIPs and other unpacked text, twice
+OUTPUTS_READS = 2 * CHAT_FILE_READS         # characters of the texts and their forms
+OUTPUTS_HASHES = 2 * CHAT_FILE_HASHES       # the search's hashes, as InboundSearch counts them
 CHAT_FILE_LINES = 4                         # open upload lines of one agent: the files of one message
 CHAT_FILE_LOOSE = 20                        # files of one agent from the last hour that no message took yet
 # The chat apps whose bridge adapter sends files (channels.Account.sends_files). A third app adds its name here once
@@ -51325,21 +52170,25 @@ def space_pieces(data, size=None):
 
 def inflate_pieces(data, size=None, budget=None):
     """What a FlateDecode stream inflates to, in pieces that end after a space or a line break, read a piece at a time:
-    a stream of many megabytes is never held whole. A break in the middle ends it there, and so does the end of its zlib
-    data: a PDF's stream keeps the line break before its endstream, and zlib gives that byte back as an unconsumed tail
-    at every call after the end, so a stream of more than one piece never ended (until 16 November 2026, with
+    a stream of many megabytes is never held whole. A break in the middle (or a wrong checksum at its end) ends it
+    there, and what came before the break is read, as readers of PDFs show it (pdf_inflate, inflated_to_break): until
+    round 2 of R14's review zlib's error took all that the step had inflated, up to CHAT_FILE_CHUNK, which no search
+    read, and a delivered PDF or PNG with a login before a break went out. The end of its zlib data ends it too: a
+    PDF's stream keeps the line break before its endstream, and zlib gives that byte back as an unconsumed tail at
+    every call after the end, so a stream of more than one piece never ended (until 16 November 2026, with
     CHAT_FILE_CHECKS held for every later file). A piece with no space or line break ends past CHAT_FILE_STRETCH
     bytes, a stretch longer than the search reads (it refuses one, or takes the owner's own file), after its last byte
     that is no printable ASCII, as printable_pieces cuts, so that no login of ASCII lies across two pieces (a cut at
-    the block's end split a login after 13 MiB of 0xFF in two runs of 10, the attack reader): until owner API
-    1.399 such a stream was held whole and copied at each step, 32 MiB of "A" in 1.24 s with twice that in memory, and
-    a PNG of 25 MiB unpacked to many GiB. budget: the file's FileBudget, which each step's bytes count against."""
+    the block's end split a login after 13 MiB of 0xFF in two runs of 10, the attack reader): until owner API 1.399
+    such a stream was held whole and copied at each step, 32 MiB of "A" in 1.24 s with twice that in memory, and a PNG
+    of 25 MiB unpacked to many GiB. budget: the file's FileBudget, which each step's bytes count against."""
     size, inflate, rest, tail = size or CHAT_FILE_CHUNK, zlib.decompressobj(), data, b""
     while True:
+        before = inflate.copy()
         try:
             out = inflate.decompress(rest, size)
         except zlib.error:
-            out, rest = b"", b""
+            out, rest = inflated_to_break(before, rest), b""
         else:
             rest = b"" if inflate.eof else inflate.unconsumed_tail
         if budget is not None:
@@ -51361,12 +52210,46 @@ def inflate_pieces(data, size=None, budget=None):
             tail = block[cut + 1:]
 
 
+def inflated_to_break(inflate, rest, step=1024):
+    """What `rest` inflates to up to the break that zlib's error found in it, from the state before (inflate, a copy):
+    a KB at a time, and of the KB of the break its longest start that inflates with no error, found by halves, so that
+    only what follows the break is lost (a wrong checksum loses nothing). zlib reads the same bytes of each start in the
+    same way, so a start that holds the break fails, and every shorter one inflates. Less than the step's output bound
+    (inflate_pieces): zlib met the break before it. Until round 4 of R14's review the KB of the break was read a byte
+    at a time: a PNG of streams of 1 KB of empty stored blocks, each with a break, made a thousand calls of zlib for
+    each, which no bound counted, as they inflate to nothing (1.4 s for 8 MiB, the validators of R14)."""
+    out = []
+    for at in range(0, len(rest), step):
+        state = inflate.copy()
+        try:
+            out.append(inflate.decompress(rest[at:at + step]))
+        except zlib.error:
+            low, high, made = 0, min(step, len(rest) - at) - 1, b""      # the whole KB fails: one byte less at most
+            while low < high:
+                middle = (low + high + 1) // 2
+                try:
+                    low, made = middle, state.copy().decompress(rest[at:at + middle])
+                except zlib.error:
+                    high = middle - 1
+            out.append(made)
+            break
+    return b"".join(out)
+
+
 def inflated_head(data):
-    """The first 64 KB that bytes inflate to, or None when they do not inflate."""
+    """The first 64 KB that bytes inflate to, or None when they do not inflate. Where zlib finds a break before them,
+    what comes before the break when it reads as text (inflated_to_break, text_like), so that a PDF's stream that
+    breaks is read up to the break (inflate_pieces) whatever its length: until round 4 of R14's review only a stream
+    of 64 KB or more, or a page's drawn text, was, and a short metadata stream that broke after a login was passed
+    over (the validators of R14). Bytes before a break that read as no text stay None: a stream of plain text whose
+    first bytes look like zlib's is read as it stands."""
     try:
         return zlib.decompressobj().decompress(data, 65536)
     except zlib.error:
-        return None
+        if text_like(data):
+            return None
+        head = inflated_to_break(zlib.decompressobj(), data)
+        return head if text_like(head) else None
 
 
 def a85_bytes(raw, most=None):
@@ -51434,7 +52317,7 @@ def pdf_stream_spans(data):
         at = end
 
 
-def pdf_texts(data, inbound=False, budget=None):
+def pdf_texts(data, inbound=False, budget=None, risks=True):
     """The texts of a PDF that the search reads: its syntax outside the streams (the dictionaries, the strings and the
     metadata), each stream whose bytes are text, inflated when it inflates and decoded from ASCII85 or hex first
     when it is written so (reportlab writes [/ASCII85Decode /FlateDecode]), where a stream's first 64 KB decide; and
@@ -51448,7 +52331,13 @@ def pdf_texts(data, inbound=False, budget=None):
     strings (pdf_inbound_bytes), for the search to read as bytes (bytes_pieces). An object stream that cannot be read
     as text is passed over, and of an encrypted PDF only the syntax and the streams that read as text are read, not
     the pages. CHAT_FILE_UNPACK and the limits of pdf_drawn_texts stop the reader (ReaderBound): they keep the hub's
-    own time and memory, and refuse a person's file; the owner's own is taken, searched up to them."""
+    own time and memory, and refuse a person's file; the owner's own is taken, searched up to them.
+
+    A delivered file (R14, packed_refusal) is read as an agent's file for a chat, but a PDF that names PDF_RISKS is no
+    refusal there (risks False): the delivery reads text, and sends nothing to a chat. In a delivered ZIP (inbound, its
+    budget strict), an encrypted PDF and an object stream that cannot be read as text are costly (TooCostly), as they
+    are refused in an agent's file: the text that they pack is not searched."""
+    strict = inbound and budget is not None and budget.strict
     shown = pdf_glyph_codes_out if inbound else (lambda piece: piece.decode("latin-1"))
     outside, risky, left, at = [], False, CHAT_FILE_UNPACK, 0
     for start, begin, end in pdf_stream_spans(data):
@@ -51469,6 +52358,8 @@ def pdf_texts(data, inbound=False, budget=None):
             pieces = inflate_pieces(source, budget=budget)
         elif head is None and (objects or text_like(source[:4096])):
             if objects and not text_like(source[:4096]):
+                if strict:
+                    raise TooCostly(422, ZIP_UNREAD)
                 if inbound:
                     continue                        # nothing in it that the search can read
                 raise Refusal(415, "the hub cannot read an object stream of this PDF, so it cannot check it")
@@ -51484,9 +52375,11 @@ def pdf_texts(data, inbound=False, budget=None):
     outside.append(data[at:])
     syntax = b"".join(outside)
     encrypted = bool(PDF_ENCRYPT.search(syntax))
+    if encrypted and strict:
+        raise TooCostly(422, ZIP_UNREAD)
     if encrypted and not inbound:
         raise Refusal(415, "the hub cannot read an encrypted PDF, so it cannot check it: send it without a password")
-    if (risky or PDF_RISKS.search(syntax)) and not inbound:
+    if (risky or PDF_RISKS.search(syntax)) and not inbound and risks:
         raise Refusal(415, "a PDF that runs a script, carries a file or launches a program cannot go to a chat")
     for piece in () if inbound else space_pieces(syntax):     # a person's PDF: its bytes are read (inbound_reader)
         yield shown(piece)
@@ -52535,12 +53428,13 @@ def pdf_drawn_texts(data, budget=None):
     if budget is None:
         yield from PdfFile(data, [CHAT_FILE_UNPACK], [CHAT_FILE_GLYPHS], [CHAT_FILE_WORK]).words()
         return
-    own = [min(CHAT_FILE_UNPACK, budget.unpack[0])]
+    own = [min(CHAT_FILE_UNPACK, budget.unpack[0], budget.room())]
     first = own[0]
     try:
         yield from PdfFile(data, own, [CHAT_FILE_GLYPHS], budget.work).words()
     finally:
         budget.unpack[0] -= first - max(own[0], 0)
+        budget.spent(first - max(own[0], 0))
 
 
 # What an Office file must not hold: code that runs. A macro (its parts and its content types), an ActiveX control,
@@ -52554,10 +53448,58 @@ OOXML_TEMPLATE = re.compile(rb'(?i)Type\s*=\s*"[^"]{0,512}/attachedTemplate"')
 OOXML_REMOTE = re.compile(rb'(?i)Target\s*=\s*"\s*(?:(?:https?|ftp|smb|webdav):|//|\\\\|file://[^/])')
 OOXML_DDE = re.compile(rb"(?i)\bDDE(?:AUTO)?\b")
 OOXML_SPACES = bytes.maketrans(b"<>", b"  ")
+# An Office app writes the words of one paragraph, one cell or one text box in runs, a run for each change of format
+# (Word's <w:r><w:t>, PowerPoint's <a:r><a:t>, an Excel rich text's <r><t>), and shows them with nothing between:
+# OOXML_SPACES gave the search "sk-ant- api03..." for a key whose middle is bold. The joined form reads them as shown:
+# the markup from the end of one run's text to the start of the next goes, when it holds no text and no end of what
+# the app shows apart (a paragraph, a cell, a value, a table's cell or row, a line break, a tab). Linear: a tag that
+# ends the markup, or text, stops it, and a run's text never holds a "<". The text of a deleted run and of a field's
+# instructions, which Word does not show, goes from that form first (ooxml_unshown).
+OOXML_JOIN = re.compile(rb"</(?:\w+:)?t>(?:<(?!/?(?:\w+:)?(?:t|p|si|is|c|v|tc|tr|br|tab|cr)[\s/>])[^<>]*>)*"
+                        rb"<(?:\w+:)?t(?:[\s/][^<>]*)?>")
+OOXML_UNSHOWN = (b"w:delText", b"w:instrText")
 # The flags of a ZIP entry that the hub never reads (an Office part, an entry of a copy of a fleet): encrypted (bit 0),
 # compressed patched data (bit 5) and strong encryption (bit 6). zipfile's open raises an error that is no refusal for
 # each; ooxml_part, which does not call it, would read the bytes as they stand.
 ZIP_FLAGS_UNREAD = 0x61
+
+
+def ooxml_words(raw):
+    """The words of an Office file's XML part, for the search, in pieces: its text with each tag a space (OOXML_SPACES),
+    and where they differ the same with the runs of each paragraph or cell joined as the app shows them (OOXML_JOIN),
+    each with its entities read as the characters that they write (&amp; is &). The joined form is made once the
+    pieces of the first are read: with the part, at most three copies of its size at a time (four until round 2 of
+    R14's review, for 64 MB of XML some 256 MB)."""
+    def spaced(form):
+        for piece in space_pieces(form.translate(OOXML_SPACES)):
+            yield html.unescape(piece.decode("utf-8", "replace"))
+    yield from spaced(raw)
+    joined = OOXML_JOIN.sub(b"", ooxml_unshown(raw))
+    if joined != raw:
+        yield from spaced(joined)
+
+
+def ooxml_unshown(raw):
+    """An XML part without the text of its deleted runs and of its fields' instructions (OOXML_UNSHOWN), which Word
+    does not show, read in one pass for each: an element with no end keeps what follows it, up to the next one. What
+    stays is copied once, into one buffer."""
+    for name in OOXML_UNSHOWN:
+        opening, closing = b"<" + name, b"</" + name + b">"
+        start = raw.find(opening)
+        if start < 0:
+            continue
+        kept, view, at = bytearray(), memoryview(raw), 0
+        while start >= 0:
+            after = raw.find(opening, start + len(opening))
+            stop = raw.find(closing, start + len(opening), len(raw) if after < 0 else after)
+            if stop >= 0:
+                kept += view[at:start]
+                at = stop + len(closing)
+            start = after
+        kept += view[at:]
+        view.release()
+        raw = kept
+    return raw
 
 
 def ooxml_fields(raw):
@@ -52669,8 +53611,7 @@ def ooxml_texts(data, mime, kind):
                 raise code
         if b"<ddeLink" in raw or OOXML_DDE.search(ooxml_fields(raw)):
             raise code
-        for piece in space_pieces(raw.translate(OOXML_SPACES)):
-            yield html.unescape(piece.decode("utf-8", "replace"))
+        yield from ooxml_words(raw)
 
 
 def inbound_office_active(data, mime):
@@ -52778,6 +53719,7 @@ def secret_cost(text, key, most):
     enough for it, and in a run that a name can make, one for each end that rest_ends gives and each dropped dot; for a
     login with no length, one for each token of a run. A run is read once here: the count costs the runs, not the
     hashes."""
+    key = scan_parts(key)[1]        # a login that its tag finds costs no hash for each window (R14)
     if not key:
         return 0
     least = max(1, min(run_least(n) for _, _, n in key))
@@ -52814,18 +53756,27 @@ def chat_file_check(data, mime):
     with CHAT_FILE_CHECKS:
         key, cost = secret_key(), 0
         try:
-            for text in chat_file_texts(data, mime):
+            # a stretch that a reader's cut splits is searched across the cut too (stretches_joined), and each hash of
+            # the search by tags counts (scan_hashes, R14)
+            for text, _zero in stretches_joined(((text, False) for text in chat_file_texts(data, mime)), key):
                 if not key:
                     continue                        # the type's checks still run: no login is saved to look for
                 forms = [text, json_plain(text)] if "\\" in text else [text]
                 forms += [bare for bare in map(login_skeleton, forms) if bare not in forms]
                 for form in forms:
                     cost += secret_cost(form, key, CHAT_FILE_HASHES - cost)
-                    if cost > CHAT_FILE_HASHES:
+                    hashed, held = scan_hashes(), None
+                    if cost <= CHAT_FILE_HASHES:
+                        # a row that its tag's checks missed is searched by its hash within the bound, and past it the
+                        # file costs too much (secret_spans_each)
+                        with contextlib.suppress(TooCostly), scan_bound(CHAT_FILE_HASHES - cost):
+                            held = find_secret_spans(form, key)
+                    if held is None:
                         raise Refusal(413, "the file holds too much text without spaces for the hub's check for saved "
                                            "keys: send a smaller file")
-                    if find_secret_spans(form, key):
+                    if held:
                         raise Refusal(422, "the file holds a registered secret")
+                    cost += scan_hashes() - hashed
         except Refusal:
             raise
         except Exception as e:      # noqa: BLE001 -- bytes that do not parse as their type are the file's, not the hub's
@@ -80371,8 +81322,8 @@ def practice_key():
             return shown["key"]
         key, salt = secrets.token_urlsafe(24), secrets.token_hex(16)
         q("DELETE FROM secrets WHERE label=?", (SITE_KEY,))
-        ins("INSERT INTO secrets(label,salt,hash,len,username) VALUES(?,?,?,?,'')",
-            (SITE_KEY, salt, hashlib.sha256((salt + key).encode()).hexdigest(), len(key)))
+        ins("INSERT INTO secrets(label,salt,hash,len,username,tag) VALUES(?,?,?,?,'',?)",
+            (SITE_KEY, salt, hashlib.sha256((salt + key).encode()).hexdigest(), len(key), scan_tag_here(key)))
         shown.update(key=key, at=t0)
     return key
 
@@ -93799,7 +94750,8 @@ def mcp_fingerprints(name, token, client_secret, rotated=False):
         if not value or len(value) < 8:
             continue
         salt = fingerprint_salt(fingerprint_label("mcp", kind))
-        items.append({"kind": kind, "len": len(value), "hash": hashlib.sha256((salt + value).encode()).hexdigest()})
+        items.append({"kind": kind, "len": len(value), "hash": hashlib.sha256((salt + value).encode()).hexdigest(),
+                      "tag": scan_tag_here(value)})
     if items:
         register_fingerprints("mcp", items)
     if rotated:
@@ -98438,7 +99390,10 @@ def bundle_read(path, records_into):
                         size, digest = len(read[name]), hashlib.sha256(read[name]).hexdigest()
             except (zipfile.BadZipFile, zlib.error, EOFError, ValueError):
                 raise Refusal(422, "this file is not a copy of a fleet") from None
-            if not isinstance(says, dict) or digest != says.get("sha256"):
+            # its size too, exactly: a member one byte longer than both sizes stated, whose digest the manifest gave,
+            # passed the read of the stated size and one byte (the validator of R14, 1 December 2026)
+            if not isinstance(says, dict) or digest != says.get("sha256") or size != stated[name] or \
+                    size != zf.getinfo(name).file_size:
                 raise Refusal(422, f"{name} in this copy is not the file its own manifest describes")
             if name == BACKUP_DB:
                 records_bytes = size
@@ -112255,7 +113210,8 @@ class Handler(BaseHTTPRequestHandler):
             label = fingerprint_label(f"chat-app:{aid}", "token")
             salt = fingerprint_salt(label)
             register_fingerprints(f"chat-app:{aid}", [{"kind": "token", "len": len(token),
-                                                       "hash": hashlib.sha256((salt + token).encode()).hexdigest()}])
+                                                       "hash": hashlib.sha256((salt + token).encode()).hexdigest(),
+                                                       "tag": scan_tag_here(token)}])
             try:
                 chat_token_store(aid, token, path=path)
             except GoogleKeyError:
@@ -115544,8 +116500,9 @@ class Handler(BaseHTTPRequestHandler):
         for logins one window of their bytes at a time (LoginSearch): a file that a helper of R15 sent first (PUT
         /helper/blobs) is read from the store a piece at a time, and the send keeps only its SHA-256 and its size,
         for commit_outputs. So the hub holds no file of the delivery whole, where it held all of them and their texts
-        at once (24 MiB and more: the R15 validator's finding 3). The bytes of an older helper's send come in its
-        list, in base64, and are searched in the same way."""
+        at once (24 MiB and more: the R15 validator's finding 3), but one that may pack text (PackedEnds): its readers
+        unpack it whole (packed_refusal, R14), one file of all the deliveries at a time. The bytes of an older helper's
+        send come in its list, in base64, and are searched in the same way."""
         allow, files, skipped, seen, total = outputs_allow(ref), {}, [], set(), 0
         # `pending` keeps the delivery's order: a skip (a dict), or a file that passed its checks: (its path, its
         # blob's SHA-256 or None, its size, its bytes from an older helper or None, its facts: BytesFacts.done)
@@ -115589,7 +116546,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json(413, {"error": f"a file is at most {OUTPUTS_FILE_MAX // MIB} MiB and one delivery "
                                                 f"{OUTPUTS_TOTAL_MAX // MIB} MiB"})
             pending.append((path, sha, size, data, facts))
-        search = LoginSearch()
+
+        def lost(e, path, sha):
+            if e.status == 404:
+                return self.json(409, {"error": f"{path}: send its bytes again, to /helper/blobs/{agent}/{sha}",
+                                       "missing": sha})
+            return self.json(e.status, refusal_body(e))
+        search, ends = LoginSearch(), {}
         for n, one in enumerate(pending):
             if isinstance(one, dict):
                 continue
@@ -115600,13 +116563,14 @@ class Handler(BaseHTTPRequestHandler):
                     search.file(n, (view[at:at + BLOB_PIECE] for at in range(0, len(view), BLOB_PIECE)),
                                 BytesFacts().update(data).done())
                 else:
-                    search.file(n, blob_pieces(sha), facts)
+                    ends[n] = PackedEnds()
+                    search.file(n, ends[n].watch(blob_pieces(sha)), facts)
             except BlobFault as e:
-                if e.status == 404:
-                    return self.json(409, {"error": f"{path}: send its bytes again, to /helper/blobs/{agent}/{sha}",
-                                           "missing": sha})
-                return self.json(e.status, refusal_body(e))
+                return lost(e, path, sha)
         search.flush()
+        # what the delivery's packed files unpack and cost the search, all of them together (R14, packed_refusal): a
+        # stored file is read whole for it only when its ends say that it may pack text (PackedEnds)
+        delivery = {"unpack": [OUTPUTS_UNPACK], "reads": 0, "hashes": 0}
         for n, one in enumerate(pending):
             if isinstance(one, dict):
                 skipped.append(one)
@@ -115615,6 +116579,13 @@ class Handler(BaseHTTPRequestHandler):
             if n in search.hits:
                 skipped.append({"path": path, "why": "it holds a registered secret"})
                 continue
+            try:
+                if (sha is None or ends[n].packs()) and \
+                        packed_refusal(data if sha is None else functools.partial(blob_bytes, sha), delivery):
+                    skipped.append({"path": path, "why": "it holds a registered secret"})
+                    continue
+            except BlobFault as e:
+                return lost(e, path, sha)
             files[path] = data if sha is None else {"sha256": sha, "size": size}
         for one in unsent[:50]:             # what the helper did not send, and why: said in the result as it is
             one = one if isinstance(one, dict) else {}

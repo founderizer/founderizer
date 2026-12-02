@@ -1775,7 +1775,7 @@ class MobileMoment(unittest.TestCase):
                 self.assertEqual({held for _, held in build}, {False})
                 self.assertEqual({held for _, held in before[start:start + len(build)]}, {True})
                 self.assertIn(("SELECT * FROM needs WHERE answer IS NULL ORDER BY id", False), build)
-                self.assertEqual(seen[end + 1:], [("SELECT salt, hash, len FROM secrets ORDER BY id", True)])
+                self.assertEqual(seen[end + 1:], [("SELECT salt, hash, len, tag FROM secrets ORDER BY id", True)])
                 self.assertEqual(before[start + len(build):], seen[end + 1:])
         page, text = json.loads(own[2]), own[2].decode()
         self.assertEqual(([t["id"] for t in page["tasks"]], [t["id"] for t in page["recent"]]),
