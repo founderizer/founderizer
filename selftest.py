@@ -814,7 +814,7 @@ try:
 except Exception as root_rights_problem:     # a changed shape is a failure, never a silent pass
     check("the root rights of a machine can be checked", False, repr(root_rights_problem))
 
-# 0c no name of hub.py is bound twice
+# 0c no name of hub.py, fleet.py or lifecycle.py is bound twice
 #
 # Python keeps the last of two definitions of one name and says nothing: every caller of the first one calls the
 # second. Many lanes write hub.py at the same time, each at its own place, and no reader sees both. On 11 November
@@ -825,12 +825,17 @@ except Exception as root_rights_problem:     # a changed shape is a failure, nev
 # (a later `def owner_signed_twice` would replace the one that hub.py imports from vault.py). An import of the very
 # thing that the name holds already binds nothing new (`import urllib.parse` after `import urllib.error`), and a
 # definition whose decorator reads the one before it (`@rows.setter`) keeps that one: neither is a repeat. Source
-# only. This block failed on the hub.py of da272623 before it shipped, with the two lines of `statement_kind`.
+# only. This block failed on the hub.py of da272623 before it shipped, with the two lines of `statement_kind`. The
+# helper's two modules are held to it too: R17 wrote a second `def peer_uid` into fleet.py, which replaced the one that
+# screen_picture reads (the second read of R17, round 3); this block failed on that fleet.py.
 
 try:
-    twice = module_read(os.path.join(KIT, "hub.py"))["twice"]       # bound_twice, over each piece and each class
-    check("no name is bound twice at the top level of hub.py or in one of its classes", not twice,
-          "the later one replaces the earlier in silence: " + "; ".join(twice))
+    twice = list(module_read(os.path.join(KIT, "hub.py"))["twice"])     # bound_twice, over each piece and each class
+    for name in ("fleet.py", "lifecycle.py"):
+        twice += [f"{name}: {one}" for one in module_read(os.path.join(KIT, name))["twice"]]
+        MODULES.pop(os.path.join(KIT, name))        # no other check reads them: their lines and prose go now
+    check("no name is bound twice at the top level of hub.py, fleet.py or lifecycle.py or in one of their classes",
+          not twice, "the later one replaces the earlier in silence: " + "; ".join(twice))
     # The module is read in pieces, and the two definitions of da272623 were 20,000 lines apart: a check that held
     # each piece by itself would have passed that hub.py. So a module of this run's own, whose two definitions of one
     # name are in different pieces, and whose class binds a name twice.
@@ -843,7 +848,7 @@ try:
           found == (True, [f"twin (lines 1 and {PIECE_LINES * 2 + 3})",
                            f"Pair.one (lines {PIECE_LINES * 2 + 6} and {PIECE_LINES * 2 + 7})"]), repr(found))
 except Exception as bound_twice_problem:     # a changed shape is a failure, never a silent pass
-    check("hub.py can be read for names bound twice", False, repr(bound_twice_problem))
+    check("hub.py, fleet.py and lifecycle.py can be read for names bound twice", False, repr(bound_twice_problem))
 
 # 0d each test class of a module that chooses its tests is in that choice
 #

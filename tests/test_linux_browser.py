@@ -2090,7 +2090,8 @@ class BrowserStep(unittest.TestCase):
         self.assertEqual(sweep(["T-1", "T-3", "T-4"], silent), ["T-2-1", "T-5-1"])
         self.assertEqual(sweep(["T-1", "T-3", "T-4"], listed), ["T-3-1", "T-4-2", "T-5-1"])
         self.assertEqual(sorted(os.listdir(self.root)), ["T-1-1"])
-        called = {n.func.attr for n in ast.walk(ast.parse(inspect.getsource(fleet.cmd_run)))
+        self.assertIn("h.loop_round()", inspect.getsource(fleet.cmd_run))      # cmd_run's one body (R17)
+        called = {n.func.attr for n in ast.walk(ast.parse(textwrap.dedent(inspect.getsource(fleet.Helper.loop_round))))
                   if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)}
         self.assertIn("sweep_steps", called)            # the helper's loop runs it at each poll
 

@@ -146,9 +146,10 @@ class ChatProof(unittest.TestCase):
 
     def test_the_helpers_loop_gives_the_count_the_polls_word_on_the_chat(self):
         """Without it the count of a chat with no tools never runs, and every test of it above still passes."""
-        loop = inspect.getsource(fleet.cmd_run)
-        self.assertIn('h.chat_proof(data.get("events", []), data.get("chat"))', loop)
-        self.assertLess(loop.index("h.chat_proof("), loop.index("h.keep_chat("))     # the repair, then the start
+        self.assertIn("h.loop_round()", inspect.getsource(fleet.cmd_run))      # cmd_run's one body (R17)
+        loop = inspect.getsource(fleet.Helper.loop_round)
+        self.assertIn('self.chat_proof(events, data.get("chat"))', loop)
+        self.assertLess(loop.index("self.chat_proof("), loop.index("self.keep_chat("))     # the repair, then the start
 
     def test_a_message_to_a_chat_with_no_tools_goes_on_with_its_count(self):
         """A message that comes while the chat has no tools cannot be read either: the count goes on, and is the

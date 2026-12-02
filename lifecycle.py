@@ -5547,12 +5547,76 @@ def agent_use(agent, mark=None, run=None, now=None, pid=None, cores=None):
     return {"cpu_percent": cpu, "memory": memory}, (now, seconds, cpu)
 
 
+GATE_DRAIN = 2              # seconds an update that missed the gate at its last tick keeps new starts out for its turn
+
+
+class _UpdateGate:
+    """Shared-reader / exclusive-writer gate under `Lifecycle.lock`: concurrent `session_start()` readers share it,
+    and an exclusive Fleet or runtime update (`acquire` / `with`) takes it only when no reader holds it. A reader never
+    waits: while an update holds the gate, or waits for its turn (`waiting_exclusive`), it raises Updating, and its
+    event stays pending. An update waits for its turn only when asked to (`drain`), for at most that many seconds:
+    without it, starts that follow one another without a gap could keep the update out for ever (the second read of
+    R17, round 2)."""
+    def __init__(self, lock):
+        self._lock = lock
+        self._drained = threading.Condition(lock)       # notified when the last reader leaves
+        self.active_starts = 0
+        self.updating_exclusive = False
+        self.waiting_exclusive = 0
+
+    def acquire(self, blocking=False, drain=0):
+        """True when the gate is now this update's. drain: seconds to wait for the readers inside to leave, while no
+        new one comes in; 0 (and the plain `blocking=False` of a lock) never waits."""
+        with self._lock:
+            if self.updating_exclusive:
+                return False
+            if self.active_starts and drain > 0:
+                self.waiting_exclusive += 1
+                try:
+                    end = time.monotonic() + drain
+                    while self.active_starts and not self.updating_exclusive and time.monotonic() < end:
+                        self._drained.wait(max(0.0, end - time.monotonic()))
+                finally:
+                    self.waiting_exclusive -= 1
+            if self.updating_exclusive or self.active_starts > 0:
+                return False
+            self.updating_exclusive = True
+            return True
+
+    def release(self):
+        with self._lock:
+            self.updating_exclusive = False
+
+    def __enter__(self):
+        if not self.acquire(blocking=False):
+            raise Updating()
+        return self
+
+    def __exit__(self, *_):
+        self.release()
+
+    @contextlib.contextmanager
+    def shared(self):
+        with self._lock:
+            if self.updating_exclusive or self.waiting_exclusive:
+                raise Updating()
+            self.active_starts += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self.active_starts -= 1
+                if not self.active_starts:
+                    self._drained.notify_all()
+
+
 class Lifecycle:
     def __init__(self, kit, agent, conf, post, busy, restart=None, run=_run, clock=time.time,
                  platform_name=sys.platform, home=None, vault=None, probe=None, models=codex_model_list, legacy=None,
                  switch=None, which=None, monotonic=time.monotonic, runtimes_busy=None, say=print, slow_file=None,
-                 floor=None, read_key=None, ended=None, releases=None, places=None, hub=None):
+                 floor=None, read_key=None, ended=None, releases=None, places=None, hub=None, kit_lock=None):
         self.kit, self.agent, self.conf, self.post, self.busy = kit, agent, conf, post, busy
+        self.kit_lock = kit_lock
         self.hub = hub                  # the hub's own address: its release step moves a git:// origin there
         # () -> the vendor's own record of Codex's newest releases (codex_releases): its update takes the newest that is
         # onboard.RELEASE_AGE_DAYS old
@@ -5609,7 +5673,8 @@ class Lifecycle:
         self.account_lock = threading.Lock()
         self.account_done = threading.Condition(self.account_lock)      # notified when account_runs ends
         self.account_waiting, self.account_runs, self.account_finished = None, False, None
-        self.gate = threading.Lock()    # held while a session starts, and from the idle check to the restart
+        self.gate = _UpdateGate(self.lock)  # shared while sessions start; exclusive from the idle check to the restart
+        self.gate_missed = False        # a start held the gate at the update's last try (take_gate)
         self.tools_changed = False      # the hub says the standing session's tool list is not the current one
         self.restarting = None          # when this process asked for its own restart
         self.loaded = self.revision()   # the revision this process runs; the checkout can move ahead of it
@@ -6471,16 +6536,20 @@ class Lifecycle:
         self.soon = True
         self.wake.set()
 
+    @property
+    def active_starts(self):
+        return self.gate.active_starts
+
+    @property
+    def updating_exclusive(self):
+        return self.gate.updating_exclusive
+
     @contextlib.contextmanager
     def session_start(self):
-        """The helper opens every task and chat session inside this. It never waits: during an update it
-        raises Updating, the event stays pending, and the restarted helper starts the session."""
-        if not self.gate.acquire(blocking=False):
-            raise Updating()
-        try:
+        """The helper opens every task and chat session inside this. Concurrent session starts share the gate, and
+        during an exclusive Fleet or runtime update it raises Updating without waiting."""
+        with self.gate.shared():
             yield
-        finally:
-            self.gate.release()
 
     def fail(self, detail):
         with self.lock:
@@ -6511,6 +6580,22 @@ class Lifecycle:
             while self.account_runs:
                 self.account_done.wait()
         self.report()
+        # The checkout's lock (kit_lock) covers its git work only, and fail() runs after it: fail() reports, under
+        # report_lock, and a machine check holds report_lock while it reads this checkout's team.json, so a fail()
+        # inside kit_lock could wait for ever on a check that waits for kit_lock (the second read of R17, round 2).
+        with self.kit_lock if self.kit_lock is not None else contextlib.nullcontext():
+            failed = self.move_checkout(desired)
+        if failed is not None:
+            return self.fail(failed)
+        with self.lock:
+            self.pending = None
+        if self.restart():
+            return True                 # the new helper process reports the new revision
+        return self.fail("Updated the checkout; restart the helper service to load it.")
+
+    def move_checkout(self, desired):
+        """The git work of an update (apply), with the checkout's lock held: None when the checkout is where the update
+        wants it, else the words of its failure, which apply reports after the lock."""
         target = desired or self.upstream()
         # The origin moves from the hub's git:// address to its own port first (move_origin), once for each update: a
         # helper that slept through the hub's step (c), after which git:// serves no code, reaches the hub there.
@@ -6522,21 +6607,17 @@ class Lifecycle:
         if not (desired and self.has(desired)):
             code, out, err = self.run(["git", "-C", self.kit, "fetch", "-q", "origin"], timeout=120)
             if code != 0:
-                return self.fail("The checkout could not fetch: " + (err or out).strip()[-300:])
+                return "The checkout could not fetch: " + (err or out).strip()[-300:]
             # The one check of every move (may_take), the release's own start check on this machine, and the files of
             # a task that this machine delivered.
             problem = take(self.kit, target, self.run, self.floor, starts="helper")
             if isinstance(problem, (Refused, CheckTimedOut)):     # in its own words: a request later tries again
-                return self.fail(str(problem))
+                return str(problem)
             if problem:
-                return self.fail("The checkout did not move: " + problem[-300:])
+                return "The checkout did not move: " + problem[-300:]
         if desired and not (self.revision() or "").startswith(desired) and not self.has(desired):
-            return self.fail("The checkout is not at the requested revision.")
-        with self.lock:
-            self.pending = None
-        if self.restart():
-            return True                 # the new helper process reports the new revision
-        return self.fail("Updated the checkout; restart the helper service to load it.")
+            return "The checkout is not at the requested revision."
+        return None
 
     def restart_service(self):
         if self.platform == "darwin":
@@ -6560,7 +6641,7 @@ class Lifecycle:
         with self.lock:
             ready = self.state == "waiting_idle"
             desired = self.pending
-        if not ready or not self.gate.acquire(blocking=False):
+        if not ready or not self.take_gate():
             return                      # nothing to do, or a session is starting: try at the next tick
         restarted = False
         try:
@@ -6579,6 +6660,16 @@ class Lifecycle:
                 self.restarting = self.monotonic()  # keep the gate until this process ends
             else:
                 self.gate.release()
+
+    def take_gate(self):
+        """The session gate for an update of this tick, taken without a wait while no session starts. An update that
+        found a session starting at its last tick waits up to GATE_DRAIN seconds for the starts inside to end, and no
+        new one begins meanwhile (_UpdateGate.drain): starts that overlap one another never keep it out for good, and
+        an update that comes through keeps them out for one short wait at most."""
+        drain = GATE_DRAIN if getattr(self, "gate_missed", False) else 0
+        taken = self.gate.acquire(blocking=False, drain=drain)
+        self.gate_missed = not taken and self.gate.active_starts > 0
+        return taken
 
     def run_forever(self):
         while True:
@@ -6601,7 +6692,7 @@ class Lifecycle:
         with self.lock:
             if self.state in ("waiting_idle", "updating"):
                 return
-        if not self.runtimes_due() or not self.gate.acquire(blocking=False):
+        if not self.runtimes_due() or not self.take_gate():
             return
         try:
             idle = not self.busy() and not self.runtimes_busy() and not self.account_running()

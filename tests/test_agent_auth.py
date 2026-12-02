@@ -11,6 +11,7 @@ import shlex
 import stat
 import subprocess
 import tempfile
+import textwrap
 import time
 import unittest
 import uuid
@@ -848,10 +849,11 @@ class HelperSide(unittest.TestCase):
         the agent is alone. So the loop asks for the key before the standing session's start and never after it: a
         Mac's first standing session started before its helper had a key, and no credential reaches a window that
         runs. The order is read from the loop's calls, not from its text."""
+        self.assertIn("h.loop_round()", inspect.getsource(fleet.cmd_run))      # cmd_run's one body (R17)
         first = {}
-        for node in ast.walk(ast.parse(inspect.getsource(fleet.cmd_run))):
+        for node in ast.walk(ast.parse(textwrap.dedent(inspect.getsource(fleet.Helper.loop_round)))):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and \
-                    isinstance(node.func.value, ast.Name) and node.func.value.id == "h" and \
+                    isinstance(node.func.value, ast.Name) and node.func.value.id == "self" and \
                     node.func.attr in ("enroll", "manage"):
                 first[node.func.attr] = min(first.get(node.func.attr, node.lineno), node.lineno)
         self.assertEqual(sorted(first), ["enroll", "manage"])
@@ -930,8 +932,9 @@ class HelperSide(unittest.TestCase):
                              ([], ["owner-chat"], ("g", 2), ("g", 2)))
 
     def test_a_key_that_the_owner_removed_is_registered_again(self):
-        """The hub answers no_key to a helper whose agent has no key any more (cmd_run calls key_removed): its key file
-        goes, and the next round registers a key again at once, as for a helper that never had one."""
+        """The hub answers no_key to a helper whose agent has no key any more (its loop, Helper.loop_round, calls
+        key_removed): its key file goes, and the next round registers a key again at once, as for a helper that never
+        had one."""
         self.key("alpha", KEYS["alpha"])
         h = fleet.Helper("alpha", self.conf("claude"))
         nothing = subprocess.CompletedProcess([], 1, "", "can't find window")       # no window to close: no real tmux
@@ -944,7 +947,8 @@ class HelperSide(unittest.TestCase):
             self.assertEqual((h.keyed, h.enrolled_at), (False, None))
             self.assertTrue(h.enroll())
             enroll_key.assert_called_once_with("alpha")
-        called = {n.func.attr for n in ast.walk(ast.parse(inspect.getsource(fleet.cmd_run)))
+        self.assertIn("h.loop_round()", inspect.getsource(fleet.cmd_run))      # cmd_run's one body (R17)
+        called = {n.func.attr for n in ast.walk(ast.parse(textwrap.dedent(inspect.getsource(fleet.Helper.loop_round))))
                   if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)}
         self.assertIn("key_removed", called)            # the loop calls it for the hub's no_key
 
@@ -1008,10 +1012,11 @@ class HelperSide(unittest.TestCase):
             self.assertEqual(h.close_revoked(["manager", "owner-chat"], None), [])        # closed already
         self.assertEqual((killed, running, h.manager_due, h.chat_started),
                          (["manager", "owner-chat"], ["T-2", "C-4"], True, None))
+        self.assertIn("h.loop_round()", inspect.getsource(fleet.cmd_run))      # cmd_run's one body (R17)
         first = {}
-        for node in ast.walk(ast.parse(inspect.getsource(fleet.cmd_run))):
+        for node in ast.walk(ast.parse(textwrap.dedent(inspect.getsource(fleet.Helper.loop_round)))):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and \
-                    isinstance(node.func.value, ast.Name) and node.func.value.id == "h" and \
+                    isinstance(node.func.value, ast.Name) and node.func.value.id == "self" and \
                     node.func.attr in ("close_revoked", "keep_chat"):
                 first[node.func.attr] = min(first.get(node.func.attr, node.lineno), node.lineno)
         self.assertEqual(sorted(first), ["close_revoked", "keep_chat"])

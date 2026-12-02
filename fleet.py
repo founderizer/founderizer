@@ -32,6 +32,7 @@ This is a throwaway test kit, not the product.
 """
 import argparse
 import base64
+import collections
 import contextlib
 import datetime
 import fcntl
@@ -132,6 +133,23 @@ class Unlisted(list):
     why = ""
 
 
+class OutsideHold:
+    """One count of outside work (Helper.begin_outside) with one owner at a time. handle() begins it before its ack and
+    keeps it while its job runs in its own call; a job that runs in a thread of its own takes it over (`handed`, set
+    once that thread started), and the thread ends it. end() ends the count once, however often it is called, so
+    neither a count that nobody ends (every later update would wait for it: the first read of R17, round 2) nor one
+    that is ended twice can happen."""
+    def __init__(self, end):
+        self._end, self._lock, self.handed, self.ended = end, threading.Lock(), False, False
+
+    def end(self):
+        with self._lock:
+            if self.ended:
+                return
+            self.ended = True
+        self._end()
+
+
 def die(msg):
     print(f"fleet: {msg}", file=sys.stderr)
     sys.exit(1)
@@ -146,14 +164,32 @@ def load_team():
         die(f"cannot read {path}: {e}")
 
 
+KIT_LOCK = threading.RLock()
+
+
+TEAM_READS = 3      # tries of one read of team.json while git writes it again
+
+
 def checkout_team():
     """This checkout's team.json as it is now, or {} when it cannot be read: the owner's settings change in it while
-    the helper runs (lifecycle.reuse_settings)."""
-    try:
-        with open(os.path.join(KIT, "team.json"), encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return {}
+    the helper runs (lifecycle.reuse_settings). It takes no KIT_LOCK: a task's start holds that lock through the fetch
+    of its checkout sync, and a message to an idle owner chat or to another task window reads team.json on its way
+    (restart_fresh, window_reuse), so with the lock one slow fetch held back every other window of the agent (the first
+    read of R17, round 2), and a machine check, which reads it under its report lock, could wait for an update that
+    waits for that report lock. git writes the file again as a whole new file, so a read in that moment finds no file
+    or a part of one: it tries again, TEAM_READS times."""
+    path = os.path.join(KIT, "team.json")
+    for left in range(TEAM_READS - 1, -1, -1):
+        try:
+            with open(path, encoding="utf-8") as f:
+                return json.load(f)
+        except (FileNotFoundError, ValueError):
+            if not left:
+                return {}
+            time.sleep(0.005)
+        except OSError:
+            return {}
+    return {}
 
 
 def owner_default(runtime):
@@ -980,6 +1016,12 @@ CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")      # typed into a terminal, thes
 # seconds after its session/new in a container (step 1, lane A).
 NO_LISTING_POLLS = 50
 HOOK_TIMEOUT = 2_000_000    # seconds: Claude Code's limit for the permission hook, which asks until a decision (C7)
+# The hook before a task session's deliver_result (stage_hook): its helper sends the task's outputs folder to the hub
+# then, as the folder is at that call (hub.outputs_stage), and the call itself keeps nothing and waits for no
+# helper. Its limit is the helper's own for a send of the files (send_outputs), and a little more: at the limit, or at
+# any fault, the call goes on, and the hub asks the helper for the files as before (its `outputs` event).
+STAGE_TOOL = "mcp__fleet__deliver_result"
+STAGE_HOOK_TIMEOUT = 150
 # The tools whose results the clean hook reads (hook_clean.py): the built-in tools that read outside text, and every MCP
 # tool but the fleet server's, whose answers the hub cleans itself (hub.call_tool). Claude Code reads a matcher with
 # a character other than letters, digits, "_", "-", spaces, "," and "|" as an unanchored JavaScript regular expression.
@@ -999,6 +1041,15 @@ def compaction_hooks(line=None):
         return {"type": "command", "timeout": 10, "command": "printf '%s\\n' " + shlex.quote(text)}
     return {"PreCompact": [{"hooks": [say(COMPACT_KEEP)]}],
             "SessionStart": [{"matcher": "compact", "hooks": [say(line or COMPACTED_LINE)]}]}
+
+
+def stage_hook(agent, task):
+    """The PreToolUse entry of a task session that stages its outputs folder on the hub just before its deliver_result
+    (`fleet.py hook stage`, Helper.preupload_outputs). It prints nothing and always exits 0, so it never stops or
+    changes the call."""
+    hook = f"{shlex.quote(sys.executable)} {shlex.quote(os.path.join(KIT, 'fleet.py'))} hook"
+    return {"matcher": STAGE_TOOL, "hooks": [{"type": "command", "timeout": STAGE_HOOK_TIMEOUT,
+                                              "command": f"{hook} stage {agent} {task} >/dev/null 2>&1 || true"}]}
 
 
 def clean_hook():
@@ -1035,8 +1086,14 @@ CHAT_STOP_LOOKS = 20
 INTERRUPT_WAIT = 30
 # The helper's loop between two polls (Helper.pause): no pause after a poll that the hub held with no event, and
 # LOOP_PAUSE otherwise. A poll that the hub held lasted at least POLL_HELD seconds; one that came back sooner with no
-# event keeps the whole pause, so no loop runs hot.
+# event keeps the whole pause, so no loop runs hot. While a per-window worker handles an event's work, the hub holds
+# the poll until a new event comes (`seen`), and a poll that came back sooner waits ASYNC_POLL_PAUSE: a message for
+# another window is handed out at once, and the loop does not poll the hub several times a second.
 LOOP_PAUSE, POLL_HELD = 2, 4
+ASYNC_POLL_PAUSE = 0.15
+TASK_WORKER_LIMIT = 16
+LIGHT_EVENTS = ("stop", "control", "chat_stop")     # a worker runs them outside TASK_WORKER_LIMIT (_run_window_queue)
+INTERRUPT_FIRST_STEP, INTERRUPT_STEP = 0.05, 0.2
 RETIRE_QUIET = 10           # seconds that the previous runtime's chat must stay quiet before it closes (runtime_switch)
 RUNTIME_HELPERS = ("codex-code-mode",)     # a live Codex session's own helper process
 PROC = "/proc"                              # Linux process files; macOS has none and uses ps
@@ -1488,6 +1545,9 @@ def settings_arg(agent, conf, task, tools=(), needs="none", browser=False, words
             "PostToolUseFailure": [clean_hook()],
             **compaction_hooks(),           # the owner, 19 November 2026: a long task session compacts at 200K
         }
+        if re.fullmatch(r"T-[1-9][0-9]*", str(task)):
+            # its outputs folder goes to the hub just before its delivery, which then waits for no helper (R17)
+            settings["hooks"]["PreToolUse"] = [stage_hook(agent, task)]
     elif conf.get("role") == "manager":
         # The manager's session has WebFetch and Bash too: the clean hook alone, and no permission or activity hook,
         # which are a task's
@@ -1586,11 +1646,70 @@ def task_place(agent, generation, window):
     return os.path.join(task_work(), agent, generation, window)
 
 
+def place_parts(place):
+    """`(agent, generation, window)` when `place` is a `task_place` folder, else `(None, None, None)`."""
+    if not isinstance(place, str) or not place:
+        return None, None, None
+    parts = [p for p in os.path.normpath(place).split(os.sep) if p][-3:]
+    if len(parts) == 3 and PLACE_AGENT.fullmatch(parts[0]) and GENERATION.fullmatch(parts[1]) and \
+            TASK_WINDOW.fullmatch(parts[2]):
+        return parts[0], parts[1], parts[2]
+    return None, None, None
+
+
+# On macOS, where the agents of a machine share one user, each agent's task worktrees come from a shared clone of its
+# own (WORK/.cache/<agent>/<owner>/<name>), so two agents never share a common .git folder (shared_repo_folder).
+PER_AGENT_CACHE = sys.platform == "darwin"
+
+
+def shared_repo_folder(repo, place=None):
+    """The shared cache clone folder for `repo`. With PER_AGENT_CACHE (macOS, where all agents share one UID), task
+    worktrees use a per-agent cache (`WORK/.cache/<agent>/<owner>/<name>`) so sibling agents never share a common
+    `.git` dir."""
+    if PER_AGENT_CACHE and place:
+        agent = place_parts(place)[0]
+        if agent:
+            return os.path.join(WORK, ".cache", agent, *repo.split("/"))
+    return os.path.join(WORK, *repo.split("/"))
+
+
+def helper_work(*parts):
+    """A folder of the helper's own in WORK/.cache, which no task session writes on a Mac (mac_task_sandbox_profile):
+    the locks of the shared clones (.locks), a first clone while it comes (.cloning) and a task's new worktree before
+    it moves into the task's folder (.new). In the tasks' folders a session could leave a link where the helper's next
+    write or delete goes (until 2 December 2026 they were there). No agent's name starts with a dot (PLACE_AGENT)."""
+    return os.path.join(WORK, ".cache", *parts)
+
+
+def open_place_folder(place, names=(), make=False):
+    """A descriptor of the folder <place>/<names...>, opened one name at a time from WORK with no link followed: a link
+    that a session left in its task's folder, or on its way, takes no write or move of the helper's outside it. make:
+    each folder that is not there is made. Raises OSError, for a link on the way too, and for a place outside WORK."""
+    rel = os.path.relpath(os.path.abspath(place), os.path.abspath(WORK))
+    if rel == os.pardir or rel.startswith(os.pardir + os.sep) or os.path.isabs(rel):
+        raise OSError(f"{place} is not in {WORK}")
+    fd = os.open(WORK, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for name in [p for p in rel.split(os.sep) if p not in ("", os.curdir)] + list(names):
+            if make:
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(name, dir_fd=fd)
+            below = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = below
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 @contextlib.contextmanager
-def repo_lock(repo):
-    """One git command at a time on the shared clone of a repository: on a Mac all the helpers of one user share WORK,
-    and a fetch must not run beside a clone from it or a push to it."""
-    path = os.path.join(task_work(), ".locks", *repo.split("/")) + ".lock"
+def repo_lock(repo, place=None):
+    """One git command at a time on the shared clone of a repository: on a Mac each agent's cache has its own lock,
+    and a fetch must not run beside a worktree creation from it or a push to it."""
+    agent = place_parts(place)[0] if PER_AGENT_CACHE and place else None
+    parts = ([agent] if agent else []) + repo.split("/")
+    path = helper_work(".locks", *parts) + ".lock"
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "a") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
@@ -1695,7 +1814,7 @@ def integration_env(agent, conf, keys=None, place=None, closed=False, attempt=No
         line = attempt_note(os.path.join(place, *repo.split("/")), repo, attempt, capture=True)
         if line:
             notes.append(line)
-    refresh_shared(repos, values)
+    refresh_shared(repos, values, place)
     # The access token of each oauth MCP server that the hub gave for this session (owner feature mcp): it goes into
     # the session's mode-600 env file, as GH_TOKEN does, and it stops when the server's token life ends.
     values.update({k: v for k, v in (data.get("mcp") or {}).items()
@@ -1742,7 +1861,7 @@ def integration_env(agent, conf, keys=None, place=None, closed=False, attempt=No
         values["FLEET_GIT_TOKENS_FILE"] = tokens_file(agent, window, {
             "tokens": tokens, "first": groups[0]["token"] if groups else None, "repos": repos,
             "until": {r: g["ends"] for g in groups for r in g["repos"]}, "ends": ends, "waits": [],
-            "asks": ends - TOKENS_RENEW_BEFORE if groups else int(time.time()) + TOKEN_LIFE})
+            "asks": ends - TOKENS_RENEW_BEFORE if groups else int(time.time()) + TOKEN_LIFE}, place=place)
     if tools:
         values["FLEET_TOOLS"] = " ".join(tools)
     if notes:
@@ -1761,6 +1880,109 @@ def git_credentials():
     for i, (key, value) in enumerate(pairs):
         values[f"GIT_CONFIG_KEY_{i}"], values[f"GIT_CONFIG_VALUE_{i}"] = key, value
     return values
+
+
+def session_credentials_file(agent, window):
+    """The mode-600 per-window `.git-credentials` file inside `SESSIONS` (`~/.fleet/sessions/<agent>.<window>.git-credentials`),
+    protected by Claude's `~/.fleet/**` deny rules and swept as soon as `window` ends."""
+    if not (isinstance(agent, str) and agent and isinstance(window, str) and window):
+        return None
+    return os.path.join(SESSIONS, f"{agent}.{window}.git-credentials")
+
+
+def creds_window(agent, name):
+    """The window of `<agent>.<window>.git-credentials` in `SESSIONS`, or None."""
+    prefix, suffix = agent + ".", ".git-credentials"
+    if name.startswith(prefix) and name.endswith(suffix):
+        window = name[len(prefix):-len(suffix)]
+        return window if window and "." not in window else None
+    return None
+
+
+def session_file_window(agent, name):
+    """The window name of any `<agent>.<window>.*` file in `SESSIONS`, or None."""
+    prefix = agent + "."
+    if not name.startswith(prefix):
+        return None
+    window = name[len(prefix):].split(".", 1)[0]
+    return window if (TASK_WINDOW.fullmatch(window) or window in ("owner-chat", "manager") or
+                      window.startswith("wt-")) else None
+
+
+def task_credentials_file(place, agent=None, window=None):
+    """The mode-600 `.git-credentials` file in `SESSIONS` (`~/.fleet/sessions/`) isolated to one task window, never
+    inside `$FLEET_WORK`."""
+    if agent and window:
+        return session_credentials_file(agent, window)
+    if not isinstance(place, str) or not place:
+        return None
+    p_agent, _, p_win = place_parts(place)
+    if p_agent and p_win:
+        return session_credentials_file(p_agent, p_win)
+    digest = hashlib.sha256(os.path.abspath(place).encode("utf-8")).hexdigest()[:12]
+    return session_credentials_file("task", f"wt-{digest}")
+
+
+def write_git_credentials(path, tokens):
+    """Atomically write a mode-600 .git-credentials file for `{repo: token}` so each task worktree holds its own
+    isolated GitHub credentials, renewed in place by `keep_tokens` without leaking across tasks or to the shared cache."""
+    if not path:
+        return
+    valid = sorted((r.lower(), t) for r, t in (tokens or {}).items()
+                   if isinstance(r, str) and REPO_NAME.fullmatch(r.lower())
+                   and isinstance(t, str) and GITHUB_TOKEN.fullmatch(t))
+    lines = []
+    for repo, token in valid:
+        lines.append(f"https://x-access-token:{token}@github.com/{repo}.git\n")
+        lines.append(f"https://x-access-token:{token}@github.com/{repo}\n")
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    new = f"{path}.{secrets.token_hex(4)}.new"
+    try:
+        write_private(new, "".join(lines))
+        os.replace(new, path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.remove(new)
+
+
+def read_git_credentials(path):
+    """`{repo: token}` read from a task's mode-600 .git-credentials file, or None when `path` cannot be read."""
+    if not path:
+        return None
+    try:
+        with open(path, encoding="utf-8") as f:
+            raw = f.read()
+    except OSError:
+        return None
+    tokens = {}
+    for line in raw.splitlines():
+        m = re.fullmatch(r"https://x-access-token:([^@\s]+)@github\.com/([a-z0-9._-]+/[a-z0-9._-]+?)(?:\.git)?",
+                         line.strip())
+        if m and GITHUB_TOKEN.fullmatch(m.group(1)) and REPO_NAME.fullmatch(m.group(2)):
+            tokens[m.group(2)] = m.group(1)
+    return tokens
+
+
+def sync_task_credentials(place, env):
+    """Keep the window's mode-600 `.git-credentials` in `SESSIONS` aligned with any session tokens in `env` (or create
+    an empty mode-600 file on first worktree setup) without overwriting an existing renewed file when `env` carries none."""
+    creds = task_credentials_file(place)
+    if not creds:
+        return
+    has_source = bool(env.get("FLEET_GIT_TOKENS_FILE") or "FLEET_GIT_TOKENS" in env)
+    if has_source:
+        tokens, _ = session_tokens(env)
+        if isinstance(tokens, dict):
+            write_git_credentials(creds, tokens)
+            return
+    if not os.path.exists(creds):
+        write_git_credentials(creds, {})
+
+
+def worktree_credential_helper(place):
+    """The `--worktree` git credential helper command bound exclusively to the window's `SESSIONS` `.git-credentials`."""
+    creds = task_credentials_file(place)
+    return "!" + shlex.join([sys.executable, os.path.join(KIT, "fleet.py"), "git-credential", "--credentials", creds])
 
 
 # A task session's GitHub tokens live one hour (GitHub's rule), and the session as long as its task: the helper types a
@@ -1796,19 +2018,21 @@ def tokens_window(agent, name):
     return parts[0] if len(parts) == 3 and parts[0] and parts[2] == "tokens" else None
 
 
-def tokens_file(agent, window, data):
+def tokens_file(agent, window, data, place=None):
     """The file of the GitHub tokens of a task window that starts now, mode 600, and its path. data: {"tokens": {repo:
     token}, "first": the first group's token, which GH_TOKEN is too, "repos": {repo: level} of the start, "until":
     {repo: the end of its token}, "ends": the first of those or None, "asks": when the window asks for new tokens
     next, "waits": the repositories that wait for a new token (renewed_tokens)}. The window's older files go, so that a
     new attempt in a window of the same name never keeps the tokens of the one before."""
+    stored = dict(data, **({"place": place} if isinstance(place, str) and place else {}))
     with TOKENS_LOCK:
         with contextlib.suppress(OSError):
             for name in os.listdir(SESSIONS):
                 if tokens_window(agent, name) == window:
                     with contextlib.suppress(OSError):
                         os.remove(os.path.join(SESSIONS, name))
-        return session_file(agent, window, "tokens", json.dumps(data, sort_keys=True))
+        write_git_credentials(session_credentials_file(agent, window), stored.get("tokens") or {})
+        return session_file(agent, window, "tokens", json.dumps(stored, sort_keys=True))
 
 
 def read_tokens(path):
@@ -1824,11 +2048,14 @@ def read_tokens(path):
     number = lambda value: isinstance(value, (int, float)) and not isinstance(value, bool)
     until = data["until"] if isinstance(data.get("until"), dict) else {}
     waits = data["waits"] if isinstance(data.get("waits"), list) else []
-    return {"tokens": {r: t for r, t in data["tokens"].items() if isinstance(t, str) and GITHUB_TOKEN.fullmatch(t)},
-            "first": data.get("first"), "repos": data["repos"], "until": {r: e for r, e in until.items() if number(e)},
-            "waits": [r for r in waits if isinstance(r, str)],
-            "ends": data.get("ends") if number(data.get("ends")) else None,
-            "asks": data.get("asks") if number(data.get("asks")) else None}
+    place = data.get("place") if isinstance(data.get("place"), str) and data.get("place") else None
+    return dict({"tokens": {r: t for r, t in data["tokens"].items() if isinstance(t, str) and GITHUB_TOKEN.fullmatch(t)},
+                 "first": data.get("first"), "repos": data["repos"],
+                 "until": {r: e for r, e in until.items() if number(e)},
+                 "waits": [r for r in waits if isinstance(r, str)],
+                 "ends": data.get("ends") if number(data.get("ends")) else None,
+                 "asks": data.get("asks") if number(data.get("asks")) else None},
+                **({"place": place} if place else {}))
 
 
 def renewed_tokens(data, answer, now):
@@ -1858,8 +2085,10 @@ def renewed_tokens(data, answer, now):
             tokens[repo], until[repo] = data["tokens"][repo], end       # its old token, while that one lives
         asks.append(min(end, now + TOKENS_RETRY) if end > now else now + TOKENS_RETRY)
     first = groups[0][0] if groups else data["first"] if data["first"] in tokens.values() else None
-    return {"tokens": tokens, "first": first, "repos": data["repos"], "until": until, "waits": waits,
-            "ends": min(until.values()) if until else None, "asks": min(asks) if asks else now + TOKEN_LIFE}
+    place = data.get("place") if isinstance(data.get("place"), str) and data.get("place") else None
+    return dict({"tokens": tokens, "first": first, "repos": data["repos"], "until": until, "waits": waits,
+                 "ends": min(until.values()) if until else None, "asks": min(asks) if asks else now + TOKEN_LIFE},
+                **({"place": place} if place else {}))
 
 
 GIT_STALLED = 600       # seconds a git transfer may move no data before git ends it (prepare_repos)
@@ -1872,32 +2101,48 @@ def few(names):
     return ", ".join(names[:FEW]) + (f" and {len(names) - FEW} more" if len(names) > FEW else "")
 
 
+def has_git_checkout(path):
+    """True when `path` holds a task git worktree (a `.git` gitdir file) or a standalone git clone (a `.git` folder)."""
+    dotgit = os.path.join(path, ".git")
+    if os.path.isdir(dotgit):
+        return True
+    if not os.path.isfile(dotgit):
+        return False
+    try:
+        with open(dotgit, "rb") as f:
+            return f.read(64).startswith(b"gitdir:")
+    except OSError:
+        return False
+
+
 def held_repos(repos, place):
-    """The repositories of a task session that its start fetches: those whose own clone the task has already, in its
-    place. Each other one waits until the session asks for it (cmd_repo). Before 9 November 2026 every start fetched,
-    or cloned, every repository the agent holds, and the first start of each task made a working tree of each one;
-    the owner, that day: "it should know which repos it has, like knowledge, right? or be able to fetch on demand when
-    it needs them??". Without a place, none: the session asks for each one it works in."""
+    """The repositories of a task session that its start fetches: those whose own worktree or clone the task has
+    already, in its place. Each other one waits until the session asks for it (cmd_repo). Without a place, none."""
     return {r: v for r, v in repos.items()
-            if place and os.path.isdir(os.path.join(place, *r.split("/"), ".git"))}
+            if place and has_git_checkout(os.path.join(place, *r.split("/")))}
 
 
-def refresh_shared(repos, values):
+def refresh_shared(repos, values, place=None):
     """The shared clones in WORK that are there already, fetched in a thread of its own at each task session's start,
     so that what reads them outside a session, such as a duty's check that scans their lockfiles, stays as fresh as
-    when every start fetched them all, and no start waits for it. It clones nothing: a repository comes to this
-    machine when a session asks for it (cmd_repo). The session's own credentials, which last an hour. The thread, or
-    None when no shared clone is there."""
-    there = [r for r in sorted(repos) if os.path.isdir(os.path.join(WORK, *r.split("/"), ".git"))]
+    when every start fetched them all, and no start waits for it. With a place and PER_AGENT_CACHE, the agent's own
+    cache of each repository too (shared_repo_folder), from which its task worktrees come. It clones nothing: a
+    repository comes to this machine when a session asks for it (cmd_repo). The session's own credentials, which last
+    an hour. The thread, or None when no shared clone is there."""
+    there, folders = [], set()
+    for repo in sorted(repos):
+        for folder, lock_place in ((os.path.join(WORK, *repo.split("/")), None), (shared_repo_folder(repo, place), place)):
+            if folder not in folders and os.path.isdir(os.path.join(folder, ".git")):
+                folders.add(folder)
+                there.append((repo, folder, lock_place))
     if not there:
         return None
     env = {**os.environ, **values, "GIT_TERMINAL_PROMPT": "0"}
     stalled = ["-c", "http.lowSpeedLimit=1", "-c", f"http.lowSpeedTime={GIT_STALLED}"]
 
     def fetch():
-        for repo in there:
-            folder = os.path.join(WORK, *repo.split("/"))
-            with contextlib.suppress(OSError), repo_lock(repo):
+        for repo, folder, lock_place in there:
+            with contextlib.suppress(OSError), repo_lock(repo, lock_place):
                 if os.path.isdir(os.path.join(folder, ".git")):         # only a fetch, never a first clone
                     shared_clone(repo, folder, stalled, env)
     thread = threading.Thread(target=fetch, name="shared-clones", daemon=True)
@@ -1908,25 +2153,43 @@ def refresh_shared(repos, values):
 def prepare_repos(repos, values, place=None):
     """Fetch each repository in WORK/<owner>/<name>, or clone a missing one there, with the session's own
     credentials and never a prompt. {repo: problem} of the failures. With a place (task_place), the session works in
-    the task's own clone, <place>/<owner>/<name>: the first time the task asks for it makes it from the shared clone
-    (own_clone), and each later time, or start, only fetches it, so every attempt finds what the one before it left.
-    The shared clone is then only fetched, never worked in. A task session's start gives this only the repositories
-    that the task has already (held_repos); cmd_repo gives it the one that the session asks for."""
+    the task's own git worktree, <place>/<owner>/<name>: the first time the task asks for it makes a git worktree from
+    the shared clone (own_worktree), and each later time, or start, fetches the shared clone, whose origin/* branches
+    the worktree shares, so every attempt finds what the one before it left. The shared clone is only fetched, never
+    worked in, and its HEAD is detached.
+
+    The helper runs this outside every box (a start, Helper.prepare_repo), and a session writes its task's folder: so
+    no git runs with what that folder says. A worktree counts only by its folder in the shared clone (trusted_worktree);
+    one whose .git names another folder is said, never fetched. A standalone clone of before the worktrees, whose
+    .git/config is the session's, is fetched only off a Mac (MAC_BOX), where no box keeps a session from what the
+    helper's user runs: on a Mac the session fetches it in its box. No git of the helper's reads the settings of the
+    machine or of the user (helper_git_env)."""
     problems, env = {}, {**os.environ, **values, "GIT_TERMINAL_PROMPT": "0"}     # values has it too
     # plan C6: no wall clock, because a large first clone is healthy work. git's own rule ends only a transfer that
     # moves less than a byte a second for GIT_STALLED seconds: a dead one.
     stalled = ["-c", "http.lowSpeedLimit=1", "-c", f"http.lowSpeedTime={GIT_STALLED}"]
     for repo in sorted(repos):
-        folder = os.path.join(WORK, *repo.split("/"))
+        folder = shared_repo_folder(repo, place)
         own = os.path.join(place, *repo.split("/")) if place else None
         try:
-            if own and os.path.isdir(os.path.join(own, ".git")):
-                problem = git_problem(["git", *stalled, "-C", own, "fetch", "--quiet", "--prune", "origin"], env)
-            else:
-                with repo_lock(repo):
+            with repo_lock(repo, place):
+                if own and has_git_checkout(own):
+                    gitdir = trusted_worktree(own, folder)
+                    if gitdir:
+                        sync_task_credentials(place, env)
+                        migrate_worktree_credentials(place, gitdir)
+                        problem = shared_clone(repo, folder, stalled, env)
+                    elif os.path.isfile(os.path.join(own, ".git")):
+                        problem = f"{own} is not a worktree of its shared clone"
+                    elif MAC_BOX:
+                        problem = None
+                    else:
+                        problem = git_problem(["git", *stalled, *ATTEMPT_QUIET, "-C", own, "fetch", "--quiet",
+                                               "--prune", "origin"], env)
+                else:
                     problem = shared_clone(repo, folder, stalled, env)
                     if not problem and own:
-                        problem = own_clone(repo, folder, place, env)
+                        problem = own_worktree(repo, folder, place, env)
         except OSError:
             problem = "git could not run"
         if problem:
@@ -1934,10 +2197,24 @@ def prepare_repos(repos, values, place=None):
     return problems
 
 
+def helper_git_env(env=None):
+    """The environment of each git that the helper runs in a task's repositories (git_problem, git_out,
+    attempt_changed): `env` (default: this process's) with lifecycle's HARDENED_ENV over it, so that git reads no
+    settings of the machine or of the user. A session in an open Mac box writes ~/.gitconfig and ~/.config/git/config,
+    and git ran what they named outside its box: a url.<base>.insteadOf with protocol.ext.allow sent GitHub's address
+    of each start's fetch to an ext:: command of the session's (measured with git 2.53, 2 December 2026). The helper's
+    git takes its settings from its command line and from `env`'s GIT_CONFIG_* (git_credentials) alone; a session's
+    own git, in its box, reads the user's settings as before. And no lazy fetch (GIT_NO_LAZY_FETCH, git 2.45 and
+    later; an older git ignores it): in a clone whose settings name a promisor remote, a read of an object that the
+    clone lacks fetched it, and ran the remote's uploadpack command of the session's (git 2.53, the first read of R17,
+    round 11). No clone of the helper's is a partial one."""
+    return {**(os.environ if env is None else env), **dict(lifecycle.HARDENED_ENV), "GIT_NO_LAZY_FETCH": "1"}
+
+
 def git_problem(args, env):
     """None when this git command succeeded, else what it said, in at most 200 characters."""
     try:
-        r = subprocess.run(args, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        r = subprocess.run(args, env=helper_git_env(env), capture_output=True, text=True, stdin=subprocess.DEVNULL)
     except OSError:
         return "git could not run"
     if r.returncode == 0:
@@ -1948,27 +2225,70 @@ def git_problem(args, env):
 def git_out(args, env=None):
     """What a git command printed, or None when it failed."""
     try:
-        r = subprocess.run(args, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        r = subprocess.run(args, env=helper_git_env(env), capture_output=True, text=True, stdin=subprocess.DEVNULL)
     except OSError:
         return None
     return r.stdout.strip() if r.returncode == 0 else None
 
 
+def _ensure_shared_detached(folder, env):
+    """Ensure the shared cache clone has `extensions.worktreeConfig=true`, `gc.auto=0`, and a detached `HEAD` with no
+    stale local default branch locking `git checkout <default>` or misleading `git push origin <default>`."""
+    dotgit = os.path.join(folder, ".git")
+    cfg_path = os.path.join(dotgit, "config")
+    try:
+        with open(cfg_path, encoding="utf-8") as f:
+            cfg = f.read()
+    except OSError:
+        cfg = ""
+    if "worktreeConfig = true" not in cfg:
+        git_problem(["git", *ATTEMPT_QUIET, "-C", folder, "config", "extensions.worktreeConfig", "true"], env)
+    if "auto = 0" not in cfg:
+        git_problem(["git", *ATTEMPT_QUIET, "-C", folder, "config", "gc.auto", "0"], env)
+    try:
+        with open(os.path.join(dotgit, "HEAD"), encoding="utf-8") as f:
+            head_txt = f.read().strip()
+    except OSError:
+        head_txt = ""
+    if head_txt.startswith("ref: refs/heads/"):
+        sym_ref = head_txt[len("ref: "):]
+        if not git_problem(["git", *ATTEMPT_QUIET, "-C", folder, "checkout", "--quiet", "--detach"], env):
+            git_problem(["git", *ATTEMPT_QUIET, "-C", folder, "update-ref", "-d", sym_ref], env)
+
+
 def shared_clone(repo, folder, stalled, env):
     """The fetch of a repository's shared clone in WORK, or its first clone: under repo_lock. gc runs in the
-    foreground, so that no repack of it runs while a task's clone takes its packs. A first clone is made beside its
-    folder and renamed into it, so a clone that stopped half way (a session's command that ran out of time, since
-    9 November 2026 the usual way a first clone starts: cmd_repo) leaves nothing that the next one cannot replace."""
-    nodetach = ["-c", "gc.autoDetach=false"]
+    foreground, so that no repack of it runs while a task's worktree shares its objects. A first clone is made beside
+    its folder, detached so no local branch is locked by the cache, and renamed into place."""
+    nodetach = ["-c", "gc.autoDetach=false", *ATTEMPT_QUIET]
     if os.path.isdir(os.path.join(folder, ".git")):
-        return git_problem(["git", *stalled, *nodetach, "-C", folder, "fetch", "--quiet", "--prune", "origin"], env)
+        problem = git_problem(["git", *stalled, *nodetach, "-C", folder, "fetch", "--quiet", "--prune", "origin"], env)
+        if not problem:
+            _ensure_shared_detached(folder, env)
+        return problem
     if os.path.lexists(folder):
         return f"{folder} is there, but it is not a git clone"
     os.makedirs(os.path.dirname(folder), exist_ok=True)
-    new = os.path.join(task_work(), ".cloning", *repo.split("/"))     # in WORK/.tasks: no owner's name starts so
+    cache_root = os.path.realpath(os.path.join(WORK, ".cache")) + os.sep
+    folder_real = os.path.realpath(folder)
+    agent = folder_real[len(cache_root):].split(os.sep, 1)[0] if folder_real.startswith(cache_root) else None
+    clone_parts = ([agent] if agent else []) + repo.split("/")
+    new = helper_work(".cloning", *clone_parts)
     shutil.rmtree(new, ignore_errors=True)
     os.makedirs(os.path.dirname(new), exist_ok=True)
     problem = git_problem(["git", *stalled, *nodetach, "clone", "--quiet", f"https://github.com/{repo}.git", new], env)
+    for args in ([] if problem else [
+            ["remote", "set-url", "origin", f"https://github.com/{repo}.git"],
+            ["config", "gc.auto", "0"],
+            ["config", "core.logAllRefUpdates", "true"],
+            ["config", "extensions.worktreeConfig", "true"]]):
+        problem = git_problem(["git", *ATTEMPT_QUIET, "-C", new, *args], env)
+        if problem:
+            break
+    if not problem:
+        sym = git_out(["git", *ATTEMPT_QUIET, "-C", new, "symbolic-ref", "--quiet", "HEAD"], env)
+        if sym and not git_problem(["git", *ATTEMPT_QUIET, "-C", new, "checkout", "--quiet", "--detach"], env):
+            git_problem(["git", *ATTEMPT_QUIET, "-C", new, "update-ref", "-d", sym], env)
     if problem:
         shutil.rmtree(new, ignore_errors=True)
         return problem
@@ -1977,72 +2297,316 @@ def shared_clone(repo, folder, stalled, env):
 
 
 def default_branch(clone, env):
-    """The name of origin's default branch in a clone, or None: origin/HEAD, which git sets at a clone, asked of the
-    remote once (remote set-head origin --auto) when it is missing or names a branch that is gone."""
+    """The name of origin's default branch in a clone, or None: read directly from `.git/refs/remotes/origin/HEAD`
+    when available with zero subprocesses, else asked via git (`remote set-head origin --auto` once when missing)."""
+    dotgit = os.path.join(clone, ".git")
+    if os.path.isdir(dotgit):
+        try:
+            with open(os.path.join(dotgit, "refs", "remotes", "origin", "HEAD"), encoding="utf-8") as f:
+                ref_line = f.read().strip()
+        except OSError:
+            ref_line = ""
+        prefix = "ref: refs/remotes/origin/"
+        if ref_line.startswith(prefix):
+            cand = ref_line[len(prefix):]
+            if cand and os.path.isfile(os.path.join(dotgit, "refs", "remotes", "origin", *cand.split("/"))):
+                return cand
+            try:
+                with open(os.path.join(dotgit, "packed-refs"), encoding="utf-8") as f:
+                    packed = f.read()
+            except OSError:
+                packed = ""
+            if cand and f" refs/remotes/origin/{cand}\n" in (packed + "\n"):
+                return cand
     for asked in (False, True):
-        name = git_out(["git", "-C", clone, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"],
-                       env) or ""
-        if name.startswith("origin/") and git_out(["git", "-C", clone, "rev-parse", "--verify", "--quiet",
-                                                   f"refs/remotes/{name}"], env) is not None:
+        name = git_out(["git", *ATTEMPT_QUIET, "-C", clone, "symbolic-ref", "--quiet", "--short",
+                        "refs/remotes/origin/HEAD"], env) or ""
+        if name.startswith("origin/") and git_out(["git", *ATTEMPT_QUIET, "-C", clone, "rev-parse", "--verify",
+                                                   "--quiet", f"refs/remotes/{name}"], env) is not None:
             return name[len("origin/"):]
         if not asked:
-            git_problem(["git", "-C", clone, "remote", "set-head", "origin", "--auto"], env)
+            git_problem(["git", *ATTEMPT_QUIET, "-C", clone, "remote", "set-head", "origin", "--auto"], env)
     return None
 
 
-def own_clone(repo, shared, place, env):
-    """A task's own clone of a repository, made from its shared clone with no download: git clone --local links the
-    packs, origin is GitHub's address with the shared clone's origin/* branches, and the clone is on origin's default
-    branch. It is built in <place>/.new and renamed into place, so no session finds half a clone. A problem, or None.
-    A folder in its place that is not a clone is said, never deleted."""
+def worktree_branch_name(place):
+    """The isolated local branch name for one task's git worktree (`fleet/<agent>/<generation>/<window>`), so multiple
+    task worktrees sharing a repository cache can each commit, rebase and push without mutating the shared cache's HEAD."""
+    parts = [p for p in os.path.normpath(place or "").split(os.sep) if p][-3:]
+    safe = re.compile(r"[A-Za-z0-9._-]+")
+    if len(parts) == 3 and all(safe.fullmatch(p) and ".." not in p for p in parts):
+        return f"fleet/{parts[0]}/{parts[1]}/{parts[2]}"
+    digest = hashlib.sha256(os.path.abspath(place or "").encode("utf-8")).hexdigest()[:12]
+    return f"fleet/wt-{digest}"
+
+
+def worktree_gitdir(own):
+    """The worktree's own git folder (`<shared>/.git/worktrees/<id>`), from its `.git` file. Raises OSError."""
+    with open(os.path.join(own, ".git"), encoding="utf-8") as f:
+        first = f.read().strip()
+    if not first.startswith("gitdir:"):
+        raise OSError("missing worktree gitdir pointer")
+    raw_dir = first[len("gitdir:"):].strip()
+    return raw_dir if os.path.isabs(raw_dir) else os.path.normpath(os.path.join(own, raw_dir))
+
+
+def place_path(path):
+    """`path` (in WORK) with WORK's own real path and no link below it resolved: where a folder of a task's place is,
+    whatever a session made of the names on the way."""
+    return os.path.join(os.path.realpath(WORK), os.path.relpath(os.path.abspath(path), os.path.abspath(WORK)))
+
+
+def trusted_worktree(own, shared):
+    """The real path of the git folder of `own`'s worktree (<shared>/.git/worktrees/<id>) when `own` is a worktree of
+    the shared clone `shared` that sits where that folder says, else None: `own/.git` is a plain file (no link) that
+    names that folder, no link is on the way to it, and the folder's commondir names the shared clone's .git and its
+    gitdir `own/.git`. A session writes `own/.git`, and on a Mac no session writes commondir or gitdir
+    (MAC_BOX_GIT_KEPT): so the helper, outside every box, takes no other folder for this worktree's, and with it no
+    settings that a session wrote (prepare_repos, drop_place)."""
+    dotgit = os.path.join(own, ".git")
+    try:
+        if not stat.S_ISREG(os.lstat(dotgit).st_mode) or os.path.realpath(dotgit) != place_path(dotgit):
+            return None
+        gitdir = os.path.realpath(worktree_gitdir(own))
+        common = os.path.realpath(os.path.join(shared, ".git"))
+        if os.path.dirname(gitdir) != os.path.join(common, "worktrees"):
+            return None
+        with open(os.path.join(gitdir, "commondir"), encoding="utf-8") as f:
+            if os.path.realpath(os.path.join(gitdir, f.read().strip())) != common:
+                return None
+        with open(os.path.join(gitdir, "gitdir"), encoding="utf-8") as f:
+            if os.path.normpath(f.read().strip()) != place_path(dotgit):
+                return None
+    except (OSError, ValueError):
+        return None
+    return gitdir
+
+
+def worktree_config_text(helper, upstream=None):
+    """A worktree's own `config.worktree`: no gc, a push to the branch that it tracks, and git's credential helper
+    bound to the window's file in SESSIONS alone (the empty `helper =` drops every other). upstream: (its branch, the
+    default branch of origin) when own_branch_on made the branch, whose tracking then lives here, with the worktree.
+    On a Mac, a new branch tracks nothing by itself: git writes a branch's tracking into the shared .git/config, which
+    the box keeps (MAC_BOX_GIT_DATA), and `git checkout -b x origin/main` then failed there (git 2.53)."""
+    escaped_helper = helper.replace("\\", "\\\\").replace('"', '\\"')
+    tracks = (f'[branch "{upstream[0]}"]\n\tremote = origin\n\tmerge = refs/heads/{upstream[1]}\n'
+              if upstream else "")
+    return ("[gc]\n\tauto = 0\n"
+            + ("[branch]\n\tautoSetupMerge = false\n" if MAC_BOX else "") +
+            "[push]\n\tdefault = upstream\n"
+            '[credential "https://github.com"]\n'
+            "\thelper = \n"
+            f'\thelper = "{escaped_helper}"\n'
+            "\tuseHttpPath = true\n" + tracks)
+
+
+def write_worktree_config(wt_gitdir, helper, upstream=None):
+    """Write a worktree's own `config.worktree` (worktree_config_text) whole, mode 600."""
+    cfg_tmp = os.path.join(wt_gitdir, f"config.worktree.{secrets.token_hex(4)}.new")
+    write_private(cfg_tmp, worktree_config_text(helper, upstream))
+    os.replace(cfg_tmp, os.path.join(wt_gitdir, "config.worktree"))
+
+
+def loose_refs(shared):
+    """True when the shared clone keeps its refs as files, git's own store (no extensions.refStorage, or `files`):
+    own_branch_on then writes the branch of a new worktree itself, as git does, with its `.lock` file. Another store
+    (reftable) only git writes."""
+    try:
+        with open(os.path.join(shared, ".git", "config"), encoding="utf-8") as f:
+            stores = re.findall(r"^\s*refstorage\s*=\s*(\S+)", f.read(), re.M | re.I)
+    except OSError:
+        return False
+    return all(store.lower() == "files" for store in stores)
+
+
+def write_locked(path, text):
+    """Write a file of git's own as git does: `<path>.lock`, made only when no other writer holds it, and then put in
+    its place. Raises OSError, also when another writer holds the lock."""
+    lock = path + ".lock"
+    fd = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(lock, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.remove(lock)
+        raise
+
+
+def own_branch_on(new, shared, wt_branch):
+    """Put a worktree that `git worktree add --detach` made onto its own branch, in files alone: the branch at the
+    commit that it checked out, and its HEAD on that branch. With -B, git started a second git for the branch (`git
+    branch`), and a warm worktree took about 45 ms on a Mac instead of under 30 (the first read of R17, round 2).
+    Raises OSError: a ref that is a folder, or one whose lock another writer holds."""
+    wt_gitdir = worktree_gitdir(new)
+    with open(os.path.join(wt_gitdir, "HEAD"), encoding="utf-8") as f:
+        sha = f.read().strip()
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha):
+        raise OSError("the new worktree's HEAD is no commit")
+    ref = os.path.join(shared, ".git", "refs", "heads", *wt_branch.split("/"))
+    os.makedirs(os.path.dirname(ref), exist_ok=True)
+    write_locked(ref, sha + "\n")
+    write_locked(os.path.join(wt_gitdir, "HEAD"), f"ref: refs/heads/{wt_branch}\n")
+
+
+def migrate_worktree_credentials(place, gitdir):
+    """A task's worktree that a helper from before SESSIONS' credential files made keeps none of that time when it is
+    used again: the plain `.git-credentials` of its place (`$FLEET_WORK/.git-credentials`) goes, and its git
+    credential helper names the window's file in SESSIONS (the second read of R17, round 2). gitdir: the worktree's
+    folder in its shared clone (trusted_worktree), where git edits its settings: never by the task's folder, whose
+    .git a session writes. The old file goes through no link (open_place_folder)."""
+    old = os.path.join(place, ".git-credentials")
+    with contextlib.suppress(OSError):
+        folder = open_place_folder(place)
+        try:
+            os.unlink(".git-credentials", dir_fd=folder)
+        finally:
+            os.close(folder)
+    helper = worktree_credential_helper(place)
+    try:
+        with open(os.path.join(gitdir, "config.worktree"), encoding="utf-8") as f:
+            now = f.read()
+    except OSError:
+        now = ""
+    if task_credentials_file(place) in now and old not in now:
+        return
+    # git's own edit of the credential section only, so whatever else the session set in the worktree's config stays
+    key = "credential.https://github.com.helper"
+    git = ["git", *ATTEMPT_QUIET, "--git-dir", gitdir, "config", "--worktree"]
+    git_problem([*git, "--unset-all", key], None)
+    for args in (["--add", key, ""], ["--add", key, helper], ["credential.https://github.com.useHttpPath", "true"]):
+        if git_problem([*git, *args], None):
+            break
+
+
+def worktree_staging(place, repo):
+    """Where own_worktree makes a task's new worktree before it moves into the task's folder: in the helper's own
+    folder (helper_work), one for each place and repository."""
+    return helper_work(".new", hashlib.sha256(os.path.abspath(place).encode("utf-8")).hexdigest()[:16],
+                       *repo.split("/"))
+
+
+def _write_worktree_config_and_move(new, place, repo, helper, upstream=None):
+    """Write `<wt_gitdir>/config.worktree` atomically and move the staged worktree from `new` to its place in pure
+    Python, so warm `own_worktree` spawns only a single `git worktree add` subprocess (`<30 ms`). Each write is done
+    before the move, in the helper's own folders, and the move goes through no link (open_place_folder): one that a
+    session left in its task's folder takes no worktree of the helper's anywhere else. Raises OSError, also when the
+    worktree's place is taken."""
+    wt_gitdir = os.path.realpath(worktree_gitdir(new))
+    write_worktree_config(wt_gitdir, helper, upstream)
+    ptr_tmp = os.path.join(new, f".git.{secrets.token_hex(4)}.new")
+    with open(ptr_tmp, "w", encoding="utf-8") as f:
+        f.write(f"gitdir: {wt_gitdir}\n")
+    os.replace(ptr_tmp, os.path.join(new, ".git"))
+    owner, name = repo.split("/")
+    gd_tmp = os.path.join(wt_gitdir, f"gitdir.{secrets.token_hex(4)}.new")
+    with open(gd_tmp, "w", encoding="utf-8") as f:
+        f.write(place_path(os.path.join(place, owner, name, ".git")) + "\n")
+    os.replace(gd_tmp, os.path.join(wt_gitdir, "gitdir"))
+    folder = open_place_folder(place, [owner], make=True)
+    try:
+        try:
+            os.stat(name, dir_fd=folder, follow_symlinks=False)
+        except FileNotFoundError:
+            os.rename(new, name, dst_dir_fd=folder)
+        else:
+            raise FileExistsError(f"{os.path.join(place, repo)} is there")
+    finally:
+        os.close(folder)
+
+
+def own_worktree(repo, shared, place, env):
+    """A task's own git worktree of a repository, created in `<30 ms` from its shared cache clone with no object copy:
+    `git worktree add --quiet --detach` (one git) shares `.git/objects` without mutating the shared cache's HEAD, and
+    own_branch_on puts it on an isolated per-task branch tracking `origin/<default>` (`push.default=upstream`, in its
+    own `config.worktree`, bound to the window's mode-600 `.git-credentials` in `SESSIONS`). A shared clone whose refs
+    are no files (loose_refs), or a branch that cannot be written so, gets `--track -B <wt_branch>` from git. It is
+    made in the helper's own folder (worktree_staging) and moved into the task's folder whole, as its last step, so no
+    session finds half a worktree and no link of a session's takes a write of the helper's elsewhere."""
     own = os.path.join(place, *repo.split("/"))
     if os.path.lexists(own):
         return f"{own} is there, but it is not a git clone"
     branch = default_branch(shared, env)
     if not branch:
         return "the default branch of origin is not known"
-    new = os.path.join(place, ".new", *repo.split("/"))
-    shutil.rmtree(new, ignore_errors=True)          # a start that stopped half way
-    os.makedirs(os.path.dirname(new), exist_ok=True)
-    problem = git_problem(["git", "clone", "--quiet", "--local", "--no-checkout", shared, new], env)
-    first = None if problem else git_out(["git", "-C", new, "symbolic-ref", "--quiet", "--short", "HEAD"], env)
-    for args in ([] if problem else [
-            ["remote", "set-head", "origin", "--delete"],
-            ["fetch", "--quiet", "--prune", shared, "+refs/remotes/origin/*:refs/remotes/origin/*"],
-            ["remote", "set-head", "origin", branch],
-            ["remote", "set-url", "origin", f"https://github.com/{repo}.git"],
-            ["config", "gc.auto", "0"],
-            ["checkout", "--quiet", "-B", branch, f"origin/{branch}"]] +
-            ([["branch", "--quiet", "-D", first]] if first and first != branch else [])):
-        problem = git_problem(["git", "-C", new, *args], env)
-        if problem:
-            break
-    if problem:
+    _ensure_shared_detached(shared, env)
+    new = worktree_staging(place, repo)
+    if os.path.lexists(new):
+        git_problem(["git", *ATTEMPT_QUIET, "-C", shared, "worktree", "remove", "--force", "--force", new], env)
         shutil.rmtree(new, ignore_errors=True)
+    sync_task_credentials(place, env)
+    os.makedirs(os.path.dirname(new), exist_ok=True)
+    wt_branch = worktree_branch_name(place)
+    helper = worktree_credential_helper(place)
+    by_git = ["git", *ATTEMPT_QUIET, "-C", shared, "worktree", "add", "--quiet", "--track", "-B", wt_branch, new,
+              f"origin/{branch}"]
+    fast = loose_refs(shared)
+    add_cmd = ["git", *ATTEMPT_QUIET, "-C", shared, "worktree", "add", "--quiet", "--detach", new,
+               f"origin/{branch}"] if fast else by_git
+    problem = git_problem(add_cmd, env)
+    if problem:
+        git_problem(["git", *ATTEMPT_QUIET, "-C", shared, "worktree", "prune"], env)
+        shutil.rmtree(new, ignore_errors=True)
+        os.makedirs(os.path.dirname(new), exist_ok=True)
+        problem = git_problem(add_cmd, env)
+    if not problem and fast:
+        try:
+            own_branch_on(new, shared, wt_branch)
+        except OSError:                 # git makes the branch instead, in a worktree of its own making
+            git_problem(["git", *ATTEMPT_QUIET, "-C", shared, "worktree", "remove", "--force", "--force", new], env)
+            shutil.rmtree(new, ignore_errors=True)
+            git_problem(["git", *ATTEMPT_QUIET, "-C", shared, "worktree", "prune"], env)
+            os.makedirs(os.path.dirname(new), exist_ok=True)
+            fast, problem = False, git_problem(by_git, env)
+    if not problem:
+        try:
+            _write_worktree_config_and_move(new, place, repo, helper, (wt_branch, branch) if fast else None)
+        except OSError as e:
+            problem = str(e)[:200] or "worktree configuration failed"
+    if problem:         # the move is the last step: nothing of it is in the task's folder
+        git_problem(["git", *ATTEMPT_QUIET, "-C", shared, "worktree", "remove", "--force", "--force", new], env)
+        shutil.rmtree(new, ignore_errors=True)
+        git_problem(["git", *ATTEMPT_QUIET, "-C", shared, "worktree", "prune"], env)
+        git_problem(["git", *ATTEMPT_QUIET, "-C", shared, "update-ref", "-d", f"refs/heads/{wt_branch}"], env)
         return problem
-    os.makedirs(os.path.dirname(own), exist_ok=True)
-    os.rename(new, own)
-    with contextlib.suppress(OSError):
-        os.removedirs(os.path.dirname(new))         # .new/<owner> and .new, when nothing else is in them
+    for folder in (os.path.dirname(new), os.path.dirname(os.path.dirname(new))):    # when nothing else is in them
+        with contextlib.suppress(OSError):
+            os.rmdir(folder)
     return None
 
 
-ATTEMPT_REF = "refs/fleet-attempt/"     # the snapshot of a task's clone as each later attempt starts
-ATTEMPT_MOST = 50 * 1024 * 1024         # bytes of changed and new files above which no snapshot is made
-ATTEMPT_IDS = 5                         # pushes that the line names by their short commit id
+own_clone = own_worktree
+
+
+ATTEMPT_REF = "refs/fleet-attempt/"             # snapshot ref in a standalone clone
+ATTEMPT_WT_REF = "refs/worktree/fleet-attempt/" # per-worktree snapshot ref isolated to one worktree
+ATTEMPT_MOST = 50 * 1024 * 1024                 # bytes of changed and new files above which no snapshot is made
+ATTEMPT_IDS = 5                                 # pushes that the line names by their short commit id
 ATTEMPT_WHO = {"GIT_AUTHOR_NAME": "Founderizer", "GIT_AUTHOR_EMAIL": "helper@founderizer.invalid",
                "GIT_COMMITTER_NAME": "Founderizer", "GIT_COMMITTER_EMAIL": "helper@founderizer.invalid"}
 STOPPED_GIT = (("rebase-merge", "a rebase"), ("rebase-apply", "a rebase"), ("MERGE_HEAD", "a merge"),
                ("CHERRY_PICK_HEAD", "a cherry-pick"), ("REVERT_HEAD", "a revert"))
 
 
-def attempt_changed(own):
+def attempt_ref_prefix(own):
+    """`refs/worktree/fleet-attempt/` for a `git worktree` (strictly per-worktree in Git), else `refs/fleet-attempt/`."""
+    return ATTEMPT_WT_REF if os.path.isfile(os.path.join(own, ".git")) else ATTEMPT_REF
+
+
+def attempt_changed(at):
     """The paths of a clone that are not committed (git status, untracked files one by one), read with no optional
-    lock, so that the read does not write the index either. None when git cannot read it."""
+    lock, so that the read does not write the index either. None when git cannot read it. at: the clone's git words
+    (clone_git)."""
+    # attempt_safe: git status runs a filter's clean command on each changed file, and the file-system monitor;
+    # STATUS_ALONE: and a nested repository's own, with that repository's settings
+    safe = attempt_safe(at)
+    if safe is None:
+        return None
     try:            # not git_out: its strip() would take the first entry's leading space
-        # (attempt_safe: git status runs a filter's clean command on each changed file, and the file-system monitor)
-        r = subprocess.run(["git", "--no-optional-locks", *attempt_safe(own), "-C", own, "status", "--porcelain=v1", "-z",
-                            "--untracked-files=all"], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        r = subprocess.run(["git", "--no-optional-locks", *safe[0], *at, "status", *STATUS_ALONE,
+                            "--porcelain=v1", "-z", "--untracked-files=all"], env=helper_git_env(safe[1]),
+                           capture_output=True, text=True, stdin=subprocess.DEVNULL)
     except OSError:
         return None
     if r.returncode != 0:
@@ -2060,24 +2624,173 @@ def attempt_changed(own):
     return paths
 
 
-ATTEMPT_QUIET = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]
+# The settings of each git of the helper in a task's repository: no file-system monitor, no hook, and no check of a
+# commit's signature by a log or a reflog, which runs gpg.program. A standalone clone of before the worktrees has the
+# settings of its session (its .git/config), and on a Mac `git log -1` there ran a gpg.program of the session's outside
+# its box (git 2.53, 2 December 2026). attempt_safe adds the clone's filters.
+ATTEMPT_QUIET = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "log.showSignature=false"]
+# git status of the helper: a nested repository's state is not read, which runs git in it with its own settings, a
+# filter of a session's among them (git 2.53)
+STATUS_ALONE = ["--ignore-submodules=all"]
+# The settings of a clone's filters, whose commands git runs on each file that a .gitattributes line gives the filter
+FILTER_KEYS = r"filter\..*\.(clean|smudge|process)"
 
 
-def attempt_safe(own):
-    """git options that keep a command of the helper from running a program that the clone's own config names:
-    no file-system monitor, no hook, and each filter that the config has with an empty command, which passes a file
-    through as it is."""
-    names = git_out(["git", *ATTEMPT_QUIET, "-C", own, "config", "--name-only", "--get-regexp",
-                     r"^filter\..*\.(clean|smudge|process)$"]) or ""
-    return ATTEMPT_QUIET + [x for name in names.split() for x in ("-c", f"{name}=")]
+def attempt_safe(at, env=None):
+    """(git words, environment) that keep a command of the helper from running a program that the clone's own config
+    names: no file-system monitor and no hook (ATTEMPT_QUIET), and each filter that the config has with an empty
+    command, which passes a file through as it is. The filters go into the environment, after the GIT_CONFIG_COUNT
+    entries of `env` (default: this process's), where git reads each key whole: git splits a `-c` at its first "=",
+    and `-c filter.a=b.clean=` set filter.a and left the filter a=b, which a .gitattributes line `* filter=a=b` names,
+    to run its command at the helper's git status and git add (git 2.53, both readers of R17 round 10). None when git
+    cannot read the config, or names a setting that is not a filter's in one line of text: no git of the helper's runs
+    there then. at: the clone's git words (clone_git)."""
+    env = dict(os.environ if env is None else env)
+    try:
+        r = subprocess.run(["git", *ATTEMPT_QUIET, *at, "config", "--null", "--name-only", "--get-regexp",
+                            f"^{FILTER_KEYS}$"], env=helper_git_env(), capture_output=True, text=True,
+                           stdin=subprocess.DEVNULL)
+    except (OSError, ValueError):       # ValueError: a name that is not UTF-8
+        return None
+    if r.returncode == 1 and not r.stdout:
+        names = []                      # no filter
+    elif r.returncode == 0 and r.stdout.endswith("\0"):
+        names = r.stdout[:-1].split("\0")
+    else:
+        return None
+    count = env.get("GIT_CONFIG_COUNT") or "0"
+    if not count.isdigit() or not all(re.fullmatch(FILTER_KEYS, name) for name in names):
+        return None
+    for n, name in enumerate(names, int(count)):
+        env[f"GIT_CONFIG_KEY_{n}"], env[f"GIT_CONFIG_VALUE_{n}"] = name, ""
+    env["GIT_CONFIG_COUNT"] = str(int(count) + len(names))
+    return ATTEMPT_QUIET, env
 
 
-def attempt_capture(own, attempt, changed):
-    """refs/fleet-attempt/<attempt> in a task's own clone: one commit of its work tree as this attempt starts, with
-    HEAD as its parent, made as T3 Code makes its checkpoints: a temporary index outside the clone, git add -A (an
-    ignored file stays out), write-tree, commit-tree, update-ref. No file, no index, no branch and no HEAD of the clone
-    changes; only its objects and that one ref are new. "made", "too big" (above ATTEMPT_MOST, no snapshot), or
-    "failed"."""
+def worktree_shared(own, place=None):
+    """(shared clone, folder of `own`'s worktree in it) of a task's worktree `own` (<place>/<owner>/<name>): the shared
+    clone of its place (shared_repo_folder), or else the one of WORK, as trusted_worktree takes it; (None, None) when
+    it takes neither, and for a standalone clone."""
+    place = place or os.path.dirname(os.path.dirname(own))
+    repo = "/".join(os.path.normpath(own).split(os.sep)[-2:])
+    for shared in dict.fromkeys((shared_repo_folder(repo, place), os.path.join(WORK, *repo.split("/")))):
+        gitdir = trusted_worktree(own, shared)
+        if gitdir:
+            return shared, gitdir
+    return None, None
+
+
+def clone_git(own, place=None):
+    """The words of each git command of the helper in a task's clone `own`, after `git`: `-C own`, and for a worktree
+    its own folder in its shared clone too (--git-dir and --work-tree, worktree_shared), so that the helper's git,
+    outside every box, reads nothing that `own/.git` names: a session writes that file. None for a worktree that names
+    no folder of its shared clone, in which the helper runs no git."""
+    if not os.path.isfile(os.path.join(own, ".git")):
+        return ["-C", own]
+    gitdir = worktree_shared(own, place)[1]
+    return ["-C", own, "--git-dir", gitdir, "--work-tree", own] if gitdir else None
+
+
+def _worktree_sibling_branches(common, mine=None):
+    """`(other_branches, other_touched)` of the worktrees of the shared clone whose .git is `common`, but the one whose
+    folder in it is `mine`: the branch that each one has checked out (the shared clone's own HEAD too), and each branch
+    that the HEAD of a live one checked out (its reflog). Each worktree is read by its own folder in common/worktrees,
+    never by its own .git, which a session writes (so a session's settings run no program of the helper's)."""
+    other_branches, other_touched = set(), set()
+    mine = os.path.realpath(mine) if mine else None
+    head = git_out(["git", *ATTEMPT_QUIET, "--git-dir", common, "symbolic-ref", "--quiet", "HEAD"])
+    if head:
+        other_branches.add(head)
+    try:
+        ids = sorted(os.listdir(os.path.join(common, "worktrees")))
+    except OSError:
+        ids = []
+    for wt_id in ids:
+        folder = os.path.join(common, "worktrees", wt_id)
+        if not os.path.isdir(folder) or os.path.realpath(folder) == mine:
+            continue
+        head = git_out(["git", *ATTEMPT_QUIET, "--git-dir", folder, "symbolic-ref", "--quiet", "HEAD"])
+        if head:
+            other_branches.add(head)
+        try:
+            with open(os.path.join(folder, "gitdir"), encoding="utf-8") as f:
+                live = os.path.isfile(f.read().strip())
+        except OSError:
+            live = False
+        for subject in (git_out(["git", *ATTEMPT_QUIET, "--git-dir", folder, "reflog", "show", "--format=%gs", "HEAD",
+                                 "--"]) or "").splitlines() if live else []:
+            if subject.startswith("checkout: moving from "):
+                target = subject.rsplit(" to ", 1)[-1].strip()
+                if target:
+                    other_touched.add(f"refs/heads/{target}")
+    return other_branches, other_touched
+
+
+def worktree_own_refs(own, place, at):
+    """`[(ref_or_head, kept_branch_name)]` belonging strictly to `own` (whether `own` is a `git worktree` sharing
+    `refs/heads/*` with sibling worktrees or a legacy standalone clone). In a worktree: its own branch (the one that it
+    started on, worktree_branch_name), a detached HEAD, and each branch that its own HEAD checked out (its reflog) and
+    no sibling worktree has checked out or holds; never a branch that it only shares a commit with. at: the clone's
+    git words (clone_git), from its caller's one read of `own/.git`, a worktree's with its own folder in its shared
+    clone: a .git that a process of the session swaps meanwhile changes neither which clone this reads nor how (the
+    first read of R17, round 11)."""
+    if "--git-dir" not in at:           # a standalone clone
+        refs = (git_out(["git", *ATTEMPT_QUIET, *at, "for-each-ref", "--format=%(refname)", "refs/heads"]) or
+                "").split()
+        return [(ref, ref[len("refs/heads/"):]) for ref in refs if ref.startswith("refs/heads/")]
+    gitdir = at[at.index("--git-dir") + 1]              # <shared>/.git/worktrees/<id>
+    common = os.path.dirname(os.path.dirname(gitdir))
+    shared = os.path.dirname(common)
+    wt_branch = worktree_branch_name(place)
+    wt_ref = f"refs/heads/{wt_branch}"
+    upstream = git_out(["git", *ATTEMPT_QUIET, *at, "config", f"branch.{wt_branch}.merge"]) or ""
+    default_name = upstream[len("refs/heads/"):] if upstream.startswith("refs/heads/") else \
+        (default_branch(shared, None) or "HEAD")
+    other_branches, other_touched = _worktree_sibling_branches(common, gitdir)
+    head_sym = git_out(["git", *ATTEMPT_QUIET, *at, "symbolic-ref", "--quiet", "HEAD"]) or ""
+    touched = set()
+    for entry in (git_out(["git", *ATTEMPT_QUIET, *at, "reflog", "show", "--format=%H%x09%gs", "HEAD", "--"]) or
+                  "").splitlines():
+        _, _, subject = entry.partition("\t")
+        if subject.startswith("checkout: moving from "):
+            target = subject.rsplit(" to ", 1)[-1].strip()
+            if target:
+                touched.add(f"refs/heads/{target}")
+    head_pairs = {}
+    for entry in (git_out(["git", *ATTEMPT_QUIET, *at, "for-each-ref", "--format=%(refname)%09%(objectname)",
+                           "refs/heads"]) or "").splitlines():
+        r_name, _, r_sha = entry.partition("\t")
+        if r_name:
+            head_pairs[r_name] = r_sha
+    mine = []
+    if wt_ref in head_pairs:
+        mine.append((wt_ref, default_name))
+    for ref in sorted(head_pairs):
+        if ref == wt_ref or ref in other_branches or ref in other_touched or ref.startswith("refs/heads/fleet/"):
+            continue
+        if ref == f"refs/heads/{default_name}" and head_sym != ref and ref not in touched:
+            continue
+        # Only a branch that this worktree checked out is its own. One at a commit that this worktree's HEAD saw (its
+        # start's base, say) can be a sibling's that the sibling never checked out (git branch): taken as this one's,
+        # it was deleted with this worktree (the second read of R17, round 2). Such a branch stays in the shared clone.
+        if head_sym == ref or ref in touched:
+            b_name = ref[len("refs/heads/"):]
+            kept_b = f"branch-{b_name}" if any(k == b_name for _, k in mine) else b_name
+            mine.append((ref, kept_b))
+    if not head_sym and git_out(["git", *ATTEMPT_QUIET, *at, "rev-parse", "--verify", "--quiet", "HEAD"]):
+        wt_unpushed = bool(wt_ref in head_pairs and
+                           (git_out(["git", *ATTEMPT_QUIET, *at, "rev-list", wt_ref, "--not", "--remotes"]) or
+                            "").split())
+        kept_head = "HEAD" if wt_unpushed else default_name
+        mine.append(("HEAD", kept_head))
+    return mine
+
+
+def attempt_capture(own, at, attempt, changed):
+    """Per-worktree `refs/worktree/fleet-attempt/<attempt>` (or `refs/fleet-attempt/<attempt>` for a standalone clone):
+    one commit of `own`'s work tree as this attempt starts, with HEAD as its parent, using a temporary index outside
+    the clone. No file, index, branch or HEAD of `own` changes, and sibling worktrees never clobber each other. at:
+    the clone's git words (clone_git)."""
     size = 0
     for path in changed:
         with contextlib.suppress(OSError):
@@ -2085,85 +2798,124 @@ def attempt_capture(own, attempt, changed):
             size += st.st_size if stat.S_ISREG(st.st_mode) else 0
     if size > ATTEMPT_MOST:
         return "too big"
-    safe = attempt_safe(own)        # on each git call here: write-tree asks the file-system monitor too
     folder = tempfile.mkdtemp(prefix="fleet-attempt-")
     try:
         index = os.path.join(folder, "index")
-        real = git_out(["git", *safe, "-C", own, "rev-parse", "--path-format=absolute", "--git-path", "index"])
+        # on each git call here: write-tree asks the file-system monitor too
+        safe = attempt_safe(at, {**{k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "LANG", "LC_ALL",
+                                                                                 "TMPDIR")},
+                                 **ATTEMPT_WHO, "GIT_INDEX_FILE": index, "GIT_OPTIONAL_LOCKS": "0"})
+        if safe is None:
+            return "failed"
+        safe, env = safe
+        real = git_out(["git", *safe, *at, "rev-parse", "--path-format=absolute", "--git-path", "index"])
         if real and os.path.isfile(real):
             shutil.copyfile(real, index)        # a copy: git add then reads the stat data that is there already
-        # The clone's own git config is the session's to write, and git add runs what it names (a filter's clean
-        # command, a file-system monitor). So those are switched off for this call, and it gets a small environment
-        # and not the helper's own.
-        env = {**{k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR")},
-               **ATTEMPT_WHO, "GIT_INDEX_FILE": index, "GIT_OPTIONAL_LOCKS": "0"}
-        if git_problem(["git", *safe, "-C", own, "add", "-A"], env):
+        # each nested repository of the index (a gitlink) keeps the commit that the index names: git add reads its
+        # state with `git status` in it, with that repository's own settings, a filter of a session's among them, and
+        # takes no option or setting against it (git 2.53)
+        links = [entry.split("\t", 1)[1] for entry in (git_out(["git", *safe, *at, "ls-files", "--stage", "-z"], env)
+                                                       or "").split("\0") if entry.startswith("160000 ")]
+        if git_problem(["git", *safe, *at, "add", "-A", "--", ".",
+                        *(f":(top,literal,exclude){path}" for path in links)], env):
             return "failed"
-        tree = git_out(["git", *safe, "-C", own, "write-tree"], env)
-        head = git_out(["git", *safe, "-C", own, "rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
-        # --no-gpg-sign: a machine whose git signs every commit must not ask for a key here, where nobody answers
-        commit = tree and git_out(["git", *safe, "-C", own, "commit-tree", "--no-gpg-sign", tree,
+        tree = git_out(["git", *safe, *at, "write-tree"], env)
+        head = git_out(["git", *safe, *at, "rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
+        commit = tree and git_out(["git", *safe, *at, "commit-tree", "--no-gpg-sign", tree,
                                    *(["-p", head] if head else []), "-m",
                                    f"The work tree as attempt {attempt} of this task started"], env)
-        if not commit or git_problem(["git", *safe, "-C", own, "update-ref", f"{ATTEMPT_REF}{attempt}", commit], env):
+        ref_name = f"{attempt_ref_prefix(own)}{attempt}"
+        if not commit or git_problem(["git", *safe, *at, "update-ref", ref_name, commit], env):
             return "failed"
         return "made"
     finally:
         shutil.rmtree(folder, ignore_errors=True)
 
 
-def attempt_pushes(own, since):
-    """The short ids of the pushes to origin from this clone after `since` (epoch seconds), oldest first: each push
-    writes "update by push" in the reflog of the branch of origin that it moved, and gc.auto 0 keeps that reflog."""
+def attempt_pushes(own, at, since):
+    """The short ids of the pushes to origin from this worktree/clone after `since` (epoch seconds), oldest first,
+    filtered in worktrees to commits produced/advanced in `own`'s per-worktree `HEAD` reflog (excluding the initial
+    `worktree add` base commit that `own` started from). at: the clone's git words (clone_git)."""
+    is_wt = os.path.isfile(os.path.join(own, ".git"))
+    own_shas = None
+    if is_wt:
+        head_lines = (git_out(["git", *ATTEMPT_QUIET, *at, "reflog", "show", "--format=%H%x09%gs",
+                               "HEAD", "--"]) or "").splitlines()
+        initial_sha = head_lines[-1].partition("\t")[0].strip() if head_lines else ""
+        own_shas = {
+            sha.strip() for sha, _, subj in (entry.partition("\t") for entry in head_lines[:-1])
+            if sha.strip() and (sha.strip() != initial_sha or
+                                (subj not in ("", "reset: moving to HEAD") and
+                                 not subj.startswith("checkout: moving from ")))
+        }
     found = []
-    for ref in (git_out(["git", "-C", own, "for-each-ref", "--format=%(refname)", "refs/remotes/origin/"]) or
-                "").split():
+    for ref in (git_out(["git", *ATTEMPT_QUIET, *at, "for-each-ref", "--format=%(refname)", "refs/remotes/origin/"])
+                or "").split():
         if ref.endswith("/HEAD"):
             continue
-        for line in (git_out(["git", "-C", own, "reflog", "show", "--date=unix", "--format=%h%x09%gd%x09%gs", ref,
-                              "--"]) or "").splitlines():
-            short, _, rest = line.partition("\t")
-            at, _, subject = rest.partition("\t")
-            when = re.search(r"@\{(\d+)\}$", at)
+        for line in (git_out(["git", *ATTEMPT_QUIET, *at, "reflog", "show", "--date=unix",
+                              "--format=%H%x09%h%x09%gd%x09%gs", ref, "--"]) or "").splitlines():
+            parts = line.split("\t", 3)
+            if len(parts) != 4:
+                continue
+            full_sha, short, selector, subject = parts
+            when = re.search(r"@\{(\d+)\}$", selector)
             if subject.startswith("update by push") and when and int(when.group(1)) > since:
-                found.append((int(when.group(1)), short))
+                if own_shas is None or full_sha in own_shas:
+                    found.append((int(when.group(1)), short))
     return [short for _, short in sorted(found)]
+
+
+def attempt_ref_for(own, number):
+    """The snapshot ref for `number` in `own` (`refs/worktree/fleet-attempt/<number>` in worktrees)."""
+    return f"{attempt_ref_prefix(own)}{number}"
 
 
 def attempt_note(own, repo, attempt, capture=False):
     """One line for a later attempt of a task about its own clone of repo: the commits that origin does not have, the
     files not committed, a rebase or a merge that stopped half way, and the pushes since the attempt before this one
-    started (since the clone was made, for attempt 2), with their short ids, so that rule 9 sees a push too. Counts
-    and short commit ids only, never a path or a file's text. capture: the start of the attempt, which first makes
-    refs/fleet-attempt/<attempt> (attempt_capture); cmd_repo gives the same line later in the session, with no new
-    snapshot. None when the clone is not there; a failure leaves the start as before, and the helper's log says it."""
+    started (since the clone was made, for attempt 2), with their short ids, so that rule 9 sees a push too. The
+    helper reads a worktree by its own folder in its shared clone (clone_git), and none that names no such folder. On
+    a Mac, None for a standalone clone of before the worktrees, whose settings its session writes in its box: no git
+    of the helper's runs with them (keep_standalone says why), and `fleet.py repo` in the box gives no line for it
+    either. Each git here takes the words of clone_git's one read of `own/.git`: a process that the session left
+    swapped it from a file to a folder between a check of the helper's and the next, which then ran git in the clone
+    and a lazy fetch there ran its promisor's command (git 2.53, the first read of R17, round 11)."""
     try:
-        if not os.path.isdir(os.path.join(own, ".git")):
+        at = clone_git(own) if has_git_checkout(own) else None
+        if not at or (MAC_BOX and "--git-dir" not in at):
             return None
-        changed = attempt_changed(own)
+        changed = attempt_changed(at)
         if changed is None:
             return None
-        made = attempt_capture(own, attempt, changed) if capture else \
-            "made" if git_out(["git", "-C", own, "rev-parse", "--verify", "--quiet", f"{ATTEMPT_REF}{attempt}"]) \
-            else None
-        ahead = len((git_out(["git", "-C", own, "rev-list", "--branches", "--not", "--remotes"]) or "").split())
+        ref_prefix = attempt_ref_prefix(own)
+        cur_ref = f"{ref_prefix}{attempt}"
+        prev_ref = f"{ref_prefix}{attempt - 1}"
+        made = attempt_capture(own, at, attempt, changed) if capture else \
+            "made" if git_out(["git", *ATTEMPT_QUIET, *at, "rev-parse", "--verify", "--quiet", cur_ref]) else None
+        place = os.path.dirname(os.path.dirname(own))
+        own_refs = [r for r, _ in worktree_own_refs(own, place, at)]
+        ahead = len((git_out(["git", *ATTEMPT_QUIET, *at, "rev-list", *own_refs, "--not", "--remotes"]) or
+                     "").split()) if own_refs else 0
         stopped = next((what for name, what in STOPPED_GIT if os.path.exists(
-            git_out(["git", "-C", own, "rev-parse", "--path-format=absolute", "--git-path", name]) or "\0")), None)
-        before = git_out(["git", "-C", own, "log", "-1", "--format=%ct", f"{ATTEMPT_REF}{attempt - 1}", "--"])
-        pushes = attempt_pushes(own, int(before) if before and before.isdigit() else 0)
-        line = (f"Your clone of {repo} {'as attempt ' + str(attempt) + ' starts' if capture else 'now'}: "
+            git_out(["git", *ATTEMPT_QUIET, *at, "rev-parse", "--path-format=absolute", "--git-path", name]) or
+            "\0")), None)
+        before = git_out(["git", *ATTEMPT_QUIET, *at, "log", "-1", "--format=%ct", prev_ref, "--"])
+        pushes = attempt_pushes(own, at, int(before) if before and before.isdigit() else 0)
+        when_label = f"as attempt {attempt} starts" if capture else "now"
+        line = (f"Your clone of {repo} {when_label}: "
                 f"{ahead} commit(s) that origin does not have, {len(changed)} file(s) not committed"
                 + (f", {stopped} that stopped half way" if stopped else "")
                 + f", {len(pushes)} push(es) to origin since "
                 + (f"attempt {attempt - 1} started" if before else "the task made this clone")
                 + (f" (the last: {' '.join(pushes[-ATTEMPT_IDS:])})" if pushes else "") + ". ")
         if made == "made":
-            line += (f"{ATTEMPT_REF}{attempt} holds all its files as this attempt started (`git diff "
-                     f"{ATTEMPT_REF}{attempt} -- <path>` compares one with it)")
-            line += (f", and `git diff {ATTEMPT_REF}{attempt - 1} {ATTEMPT_REF}{attempt}` shows what attempt "
+            line += (f"{cur_ref} holds all its files as this attempt started (`git diff "
+                     f"{cur_ref} -- <path>` compares one with it)")
+            line += (f", and `git diff {prev_ref} {cur_ref}` shows what attempt "
                      f"{attempt - 1} changed. " if before else ". ")
         elif made == "too big":
-            line += "Its changed files are too big for a snapshot, so this attempt has no refs/fleet-attempt ref. "
+            line += f"Its changed files are too big for a snapshot, so this attempt has no {ref_prefix[:-1]} ref. "
         elif capture:
             line += "No snapshot of it was made. "
         return line + "Check these before you repeat a commit or a push (rule 9)."
@@ -2173,27 +2925,128 @@ def attempt_note(own, repo, attempt, capture=False):
         return None
 
 
+def keep_standalone(own, shared, generation, window):
+    """(commits, problem) of a standalone clone `own` of before the worktrees, whose task ended on a Mac (drop_place):
+    its shared clone fetches each of its branches into refs/fleet-kept/<generation>/<window>/, and then drops each of
+    those refs that holds no commit that no branch of origin has. commits: the ids of the commits that it keeps;
+    problem: None, or why it kept none.
+
+    No git of the helper's runs in `own`, not even a read of its settings, which its session writes in its box: a
+    filter, a gpg.program or a pushInsteadOf there ran outside the box (git 2.53, 2 December 2026), and a process that
+    the session left can change them between a read and the next git (both readers of R17 round 10). The fetch runs in
+    the shared clone with its own settings, by the file transport alone, and git's upload-pack in `own` runs no program
+    that a repository's settings name."""
+    if not os.path.isdir(os.path.join(shared, ".git")):
+        return [], "shared clone is missing"
+    prefix = f"refs/fleet-kept/{generation}/{window}/"
+    problem = git_problem(["git", *ATTEMPT_QUIET, "-c", "protocol.allow=never", *lifecycle.FILE_ALLOWED, "-C", shared,
+                           "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", own,
+                           f"+refs/heads/*:{prefix}*"], None)
+    if problem:
+        return [], problem
+    mine = []
+    for line in (git_out(["git", *ATTEMPT_QUIET, "-C", shared, "for-each-ref", "--format=%(refname)%09%(objectname)",
+                          prefix]) or "").splitlines():
+        ref, _, sha = line.partition("\t")
+        if git_out(["git", *ATTEMPT_QUIET, "-C", shared, "rev-list", "-1", sha, "--not", "--remotes"]):
+            mine.append(sha)
+        else:               # each of its commits is on origin
+            git_problem(["git", *ATTEMPT_QUIET, "-C", shared, "update-ref", "-d", ref, sha], None)
+    return (git_out(["git", *ATTEMPT_QUIET, "-C", shared, "rev-list", *mine, "--not", "--remotes"]) or "").split() \
+        if mine else [], None
+
+
 def drop_place(place, say):
-    """A task's own clones once the task has ended: its files that were not committed go with it, each commit that no
-    branch of origin holds is kept in the shared clone, as refs/fleet-kept/<generation>/<window>/<branch>, and the
-    folder goes. True when it went. Never raises: a clone whose commits could not be kept stays, said once, and the
-    next sweep tries again."""
+    """A task's own worktrees/clones once the task has ended: its files that were not committed go with it, each commit
+    that no branch of origin holds is kept in the shared clone as refs/fleet-kept/<generation>/<window>/<branch>, the
+    folder goes, and then each worktree's folder in its shared clone (`git worktree prune`) and its branches. True when
+    it went. Never raises: a clone whose commits could not be kept stays, said once, and the next sweep tries again.
+
+    The helper runs this outside every box, in a folder that a session wrote: it reads a worktree only by its own
+    folder in its shared clone (worktree_shared), on a Mac a standalone clone by no git in it (keep_standalone), passes
+    by each clone that a link leads to (no clone of this task's), and deletes the files only by the move of the whole
+    place, whose deletion follows no link (until 2 December 2026 a link in the place led a deletion of the helper's to
+    another folder)."""
     try:
         agent, generation, window = place.split(os.sep)[-3:]
         kept = True
-        for own in sorted(glob.glob(os.path.join(place, "*", "*", ".git"))):
-            own = os.path.dirname(own)
+        entries = []
+        for dotgit in sorted(glob.glob(os.path.join(place, "*", "*", ".git"))):
+            own = os.path.dirname(dotgit)
             repo = "/".join(own.split(os.sep)[-2:])
-            dirty = git_out(["git", "-C", own, "status", "--porcelain"]) or ""
+            if os.path.realpath(own) != place_path(own):
+                continue
+            is_wt = os.path.isfile(dotgit)
+            if not is_wt and MAC_BOX:
+                # a standalone clone of before the worktrees, whose settings its session writes in its box: its files
+                # that were not committed go unread, and its shared clone keeps its commits (keep_standalone)
+                with repo_lock(repo, place):
+                    ahead, problem = keep_standalone(own, place_shared_clone(repo, place), generation, window)
+                if problem:
+                    kept = False
+                    if place not in PLACES_TOLD:
+                        PLACES_TOLD.add(place)
+                        say(f"{window}: its clone of {repo} stays: its commits could not be kept ({problem})")
+                elif ahead:
+                    say(f"{window}: {len(ahead)} commit(s) of {repo} that no branch of origin has are kept as "
+                        f"refs/fleet-kept/{generation}/{window}/ in its shared clone: "
+                        f"{' '.join(c[:12] for c in ahead[:5])}")
+                continue
+            if is_wt:
+                shared, gitdir = worktree_shared(own, place)
+                at = ["-C", own, "--git-dir", gitdir, "--work-tree", own] if gitdir else None
+            else:
+                shared, at = place_shared_clone(repo, place), ["-C", own]
+            safe = attempt_safe(at) if at else None
+            dirty = git_out(["git", "--no-optional-locks", *safe[0], *at, "status", *STATUS_ALONE, "--porcelain"],
+                            safe[1]) if safe else None
+            if dirty is None:
+                kept = False
+                if place not in PLACES_TOLD:
+                    PLACES_TOLD.add(place)
+                    named = is_wt and not at and os.path.isdir(os.path.join(shared_repo_folder(repo, place), ".git"))
+                    say(f"{window}: its clone of {repo} stays: its commits could not be kept (" +
+                        ("its worktree names no folder of its shared clone" if named else
+                         "shared clone is missing" if is_wt else "git cannot read it") + ")")
+                continue
             if dirty:
                 say(f"{window}: {len(dirty.splitlines())} file(s) of {repo} that it did not commit go with the task")
-            ahead = (git_out(["git", "-C", own, "rev-list", "--branches", "--not", "--remotes"]) or "").split()
+            own_refs = worktree_own_refs(own, place, at)
+            ref_names = [r for r, _ in own_refs]
+            ahead = (git_out(["git", *ATTEMPT_QUIET, *at, "rev-list", *ref_names, "--not", "--remotes"]) or
+                     "").split() if ref_names else []
+            # the commit of each branch now, which its deletion below expects (update-ref -d <ref> <old>): a branch
+            # that moved meanwhile is somebody else's work, and stays
+            tips = dict(line.split("\t", 1) for line in (git_out(
+                ["git", *ATTEMPT_QUIET, *at, "for-each-ref", "--format=%(refname)%09%(objectname)",
+                 "refs/heads"]) or "").splitlines() if "\t" in line) if is_wt else {}
+            entries.append((repo, shared, is_wt, own_refs, tips))
             if not ahead:
                 continue
-            shared = os.path.join(WORK, *repo.split("/"))
-            with repo_lock(repo):
-                problem = git_problem(["git", "-C", own, "push", "--quiet", "--force", shared,
-                                       f"refs/heads/*:refs/fleet-kept/{generation}/{window}/*"], None)
+            problem = None
+            with repo_lock(repo, place):
+                if not os.path.isdir(os.path.join(shared, ".git")):
+                    problem = "shared clone is missing"
+                elif is_wt:
+                    for src_ref, kept_name in own_refs:
+                        unpushed = (git_out(["git", *ATTEMPT_QUIET, *at, "rev-list", src_ref, "--not",
+                                             "--remotes"]) or "").split()
+                        if not unpushed:
+                            continue
+                        sha = git_out(["git", *ATTEMPT_QUIET, *at, "rev-parse", "--verify", "--quiet", src_ref])
+                        problem = (None if sha else "commit could not be read") or git_problem(
+                            ["git", *ATTEMPT_QUIET, "-C", shared, "update-ref",
+                             f"refs/fleet-kept/{generation}/{window}/{kept_name}", sha], None)
+                        if problem:
+                            break
+                else:
+                    # the shared clone fetches the clone's branches with its own settings, and by the file transport
+                    # alone: a push from the clone went where the clone's settings sent it, and its pushInsteadOf
+                    # ran an ext:: command of the session's outside its box (git 2.53, 2 December 2026)
+                    problem = git_problem(["git", *ATTEMPT_QUIET, "-c", "protocol.allow=never", *lifecycle.FILE_ALLOWED,
+                                           "-C", shared, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
+                                           "--no-recurse-submodules", own,
+                                           f"+refs/heads/*:refs/fleet-kept/{generation}/{window}/*"], None)
             if problem:
                 kept = False
                 if place not in PLACES_TOLD:
@@ -2206,11 +3059,32 @@ def drop_place(place, say):
                     f"{' '.join(c[:12] for c in ahead[:5])}")
         if not kept:
             return False
-        trash = os.path.join(task_work(), agent, ".trash")
-        os.makedirs(trash, exist_ok=True)
-        gone = os.path.join(trash, f"{generation}.{window}.{secrets.token_hex(4)}")
-        os.rename(place, gone)
-        threading.Thread(target=shutil.rmtree, args=(gone, True), name="drop-place", daemon=True).start()
+        if os.path.lexists(place):
+            trash = helper_work(".trash", agent)
+            os.makedirs(trash, exist_ok=True)
+            gone = os.path.join(trash, f"{generation}.{window}.{secrets.token_hex(4)}")
+            # from the folder of the place, opened with no link on the way (open_place_folder): an open box writes
+            # that folder, and a link there led the move to what it named (the first read of R17, round 10)
+            above = open_place_folder(os.path.dirname(place))
+            try:
+                os.rename(window, gone, src_dir_fd=above)
+            finally:
+                os.close(above)
+            threading.Thread(target=shutil.rmtree, args=(gone, True), name="drop-place", daemon=True).start()
+        wt_branch = worktree_branch_name(place)
+        for repo, shared, is_wt, own_refs, tips in entries:
+            if not is_wt or not os.path.isdir(os.path.join(shared, ".git")):
+                continue
+            # the place is gone: what fails here stays in the shared clone, and the next prune there takes it
+            with contextlib.suppress(OSError), repo_lock(repo, place):
+                # its folder in the shared clone names a .git that went with the place
+                git_problem(["git", *ATTEMPT_QUIET, "-C", shared, "worktree", "prune"], None)
+                # what the worktrees that stay hold or checked out, read now that this one is gone: never deleted
+                other_branches, other_touched = _worktree_sibling_branches(os.path.join(shared, ".git"))
+                for src_ref in sorted({f"refs/heads/{wt_branch}", *(r for r, _ in own_refs if r.startswith("refs/heads/"))}):
+                    if src_ref in other_branches or src_ref in other_touched or not tips.get(src_ref):
+                        continue
+                    git_problem(["git", *ATTEMPT_QUIET, "-C", shared, "update-ref", "-d", src_ref, tips[src_ref]], None)
         PLACES_TOLD.discard(place)
         return True
     except Exception as e:          # the next stop or sweep tries again
@@ -2218,9 +3092,25 @@ def drop_place(place, say):
         return False
 
 
+def place_shared_clone(repo, place):
+    """The shared clone that keeps the commits of a task's standalone clone of before the worktrees when the task ends
+    (drop_place): the shared clone of its place (shared_repo_folder), or, when that one is not there, the shared clone
+    of WORK that it was made from: on a Mac the place's own is the agent's cache (PER_AGENT_CACHE), which a machine of
+    before has not, and its clone then stayed for good (the first read of R17, round 2). A worktree's is the one whose
+    folder it has (worktree_shared)."""
+    shared = shared_repo_folder(repo, place)
+    if not os.path.isdir(os.path.join(shared, ".git")):
+        legacy = os.path.join(WORK, *repo.split("/"))
+        if os.path.isdir(os.path.join(legacy, ".git")):
+            return legacy
+    return shared
+
+
 def empty_trash(agent):
-    """What drop_place left to delete when its helper stopped: at the helper's start, in a thread of its own."""
-    shutil.rmtree(os.path.join(task_work(), agent, ".trash"), ignore_errors=True)
+    """What drop_place left to delete when its helper stopped: at the helper's start, in a thread of its own. Its
+    folder is the helper's own (helper_work); the one of before, in the tasks' folders, goes too."""
+    for trash in (helper_work(".trash", agent), os.path.join(task_work(), agent, ".trash")):
+        shutil.rmtree(trash, ignore_errors=True)
 
 
 def gh_token_partial(values):
@@ -2256,10 +3146,23 @@ def github_text(values, tools):
     elif repos:
         text += (f"Before you work in one, run `{command}`: it clones the repository, or fetches it, into "
                  "~/fleet-work/<owner>/<name> and prints that folder. ")
-    if repos:
+    if repos and values.get("FLEET_WORK"):
+        # Each task's clone is a git worktree of one shared clone, on a branch of its own that tracks origin's default
+        # branch (own_worktree): two of them cannot both check out the default branch itself, so the second session
+        # that ran `git checkout <default>` got "already used by worktree" (the first read of R17, round 2)
+        text += ("In each repository, work on the default branch of origin: your clone is already on a branch of its "
+                 "own that tracks it, so git pull --rebase takes origin's default branch and git push sends your "
+                 "commits to it. Commit your change and push it with git push. Do not check out the default branch "
+                 "itself (git checkout <branch>): another task's clone of the same repository can hold that branch, "
+                 "and git then refuses it. Do not make a branch, and do not open a pull request. Give your commit in "
+                 "where_output_is. A task that asks for something else wins. ")
+    elif repos:
         text += ("In each repository, work on the default branch of origin: git pull --rebase, commit your change, and "
-                 "push it to that branch. Do not make a branch, and do not open a pull request. Give your commit in "
-                 "where_output_is. A task that asks for something else wins. "
+                 "push it to that branch (git push, or git push origin HEAD:<branch>). Do not make a branch, and do "
+                 "not open a pull request. Give your commit in "
+                 "where_output_is. A task that asks for something else wins. ")
+    if repos:
+        text += (
                  # what the tokens hold (hub.github_permissions, door.token_permissions): Actions is read at read and
                  # write where the App's installation holds it, and checks and statuses are in no token
                  "Where the hub's GitHub App has the Actions permission, read, write and deploy can all read the "
@@ -3680,6 +4583,7 @@ CLAUDE_RELEASES = "https://downloads.claude.ai/claude-code-releases"
 # The helper's own name at an outside site: an edge can refuse Python's default one (6 November 2026)
 OUTSIDE_AGENT = "Founderizer-Fleet/1 (helper)"
 CLOSED_INSTALLS = {}        # {version: {"thread", "error"}} of the installs that this helper started (closed_program)
+CLOSED_INSTALLS_LOCK = threading.Lock()
 
 
 class Installing(Refused):
@@ -3752,7 +4656,9 @@ def install_thread(version, install):
 
 def closed_installing():
     """The version whose install runs now, else None: a closed conversation waits for it (Helper.handle)."""
-    return next((v for v, install in CLOSED_INSTALLS.items() if install["thread"].is_alive()), None)
+    with CLOSED_INSTALLS_LOCK:
+        items = list(CLOSED_INSTALLS.items())
+    return next((v for v, install in items if install["thread"].is_alive()), None)
 
 
 def closed_program(runtime, version):
@@ -3776,17 +4682,22 @@ def closed_program(runtime, version):
     for path in (kept, vendor):
         if os.path.isfile(path) and os.access(path, os.X_OK):
             return path
-    install = CLOSED_INSTALLS.get(version)
-    if install and install["error"]:
-        CLOSED_INSTALLS.pop(version)
+    with CLOSED_INSTALLS_LOCK:
+        install = CLOSED_INSTALLS.get(version)
+        if install and install["error"]:
+            CLOSED_INSTALLS.pop(version, None)
+            err = install["error"]
+        else:
+            err = None
+            if not (install and install["thread"].is_alive()):
+                install = {"error": None}
+                install["thread"] = threading.Thread(target=install_thread, args=(version, install), daemon=True,
+                                                     name=f"install-claude-{version}")
+                CLOSED_INSTALLS[version] = install
+                install["thread"].start()
+    if err:
         raise Refused(f"Claude Code {version}, the version that closed conversations run at, could not be installed "
-                      f"on this machine: {install['error']}")
-    if not (install and install["thread"].is_alive()):
-        install = {"error": None}
-        install["thread"] = threading.Thread(target=install_thread, args=(version, install), daemon=True,
-                                             name=f"install-claude-{version}")
-        CLOSED_INSTALLS[version] = install
-        install["thread"].start()
+                      f"on this machine: {err}")
     raise Installing(f"Claude Code {version}, the version that closed conversations run at, is being installed on "
                      f"this machine")
 
@@ -4470,6 +5381,13 @@ def cmd_hook(args):
         payload = {}
     try:
         context = {"attempt": os.environ.get("FLEET_ATTEMPT"), "generation": os.environ.get("FLEET_GENERATION")}
+        if args.kind == "stage":
+            # stage_hook: only the session's own task, and only with the token of its start; nothing is printed
+            named = (payload.get("tool_input") or {}).get("task_id") if isinstance(payload, dict) else None
+            number = re.search(r"\d+", str(named or ""))
+            if number and f"T-{int(number.group(0))}" == args.task and os.environ.get("FLEET_HELPER_TOKEN"):
+                request_preupload(args.task, agent=args.agent, timeout=STAGE_HOOK_TIMEOUT - 10)
+            return
         if args.kind == "activity":
             http("POST", f"/hook/activity/{args.agent}/{args.task}", dict(context, tool_name=payload.get("tool_name")), timeout=8)
             return
@@ -4506,8 +5424,9 @@ def cmd_hook(args):
 # history.jsonl), the stores of the other runtimes (Grok, OpenCode), the
 # socket of this Mac's vault broker (vault_socket), and what the agent's other processes show of themselves to the same
 # user: macOS gives a process of that user their arguments and their environment (ps -E), so a task session can read the
-# variables of another window of the agent, its session credential (FLEET_SESSION_TOKEN), GH_TOKEN and another task's
-# access token (CLAUDE_CODE_OAUTH_TOKEN) among them. The other windows' terminals (/dev/ttys*) stay open too: a session
+# variables of another window of the agent, its session credential (FLEET_SESSION_TOKEN), GH_TOKEN, another task's
+# access token (CLAUDE_CODE_OAUTH_TOKEN) and its token for the helper's socket (FLEET_HELPER_TOKEN, ipc_token) among
+# them. The other windows' terminals (/dev/ttys*) stay open too: a session
 # can write into the owner chat's terminal, which only a person who looks at that window reads, since the helper reads
 # no screen and types no key there (architecture item R18): each runner takes its lines from its own inbox, which the
 # box closes to every other window (mac_task_sandbox_profile, part 3). And the files that a runner in a box removed
@@ -4539,6 +5458,11 @@ MAC_BOX = sys.platform == "darwin"
 MAC_SECRET_FOLDERS = (".founderizer", ".fleet/keys", "fleet-chats", "Library/Keychains", "Library/Cookies",
                       "Library/Application Support/Google/Chrome", "Library/Safari")
 MAC_SECRET_FILES = (".fleet/age.key", ".fleet/bws-token", ".fleet/server.key")
+# And each file whose name starts so in the user's home: the keys of the helpers' sockets (ipc_key), from which a
+# session made the token of another window of its agent (ipc_token), and so that window's repositories and outputs
+# (Validator A of R17 round 10). Each start of a name, with its new copies (ipc-<agent>.key.<hex>.new) and an agent that
+# starts later; a Seatbelt prefix, which the folder's spellings carry (mac_box_paths).
+MAC_SECRET_STARTS = (".fleet/ipc-",)
 # What a program outside every box runs or reads later, which no task session writes, links or moves (each one a
 # folder and all in it, or a file). In the user's home: the LaunchAgents, Claude Code's user settings (also in
 # CLAUDE_CONFIG_DIR), Codex's settings, hooks (each a command that a later Codex session runs), instructions
@@ -4580,8 +5504,22 @@ MAC_CONFINED_PLACES = ("/tmp", "/private/tmp", "/private/var/folders", "/dev")
 # configuration and settings (json), its prompts and texts (md) and its GitHub tokens (tokens). Its env file and its
 # profile (sb) are read before the box starts, by its window's shell and by SANDBOX_EXEC. A runner that removes its
 # files when it starts leaves them to the sweep: the prompt (screen_runner.py, acp_runner.py), and an ACP runner's
-# --mcp-file, with the credentials minted for its servers, and its --system-file.
+# --mcp-file, with the credentials minted for its servers, and its --system-file. And, with no hex part, its window's
+# git credentials (session_credentials_file: <agent>.<window>.git-credentials), which git's credential helper reads in
+# the box: read only, as the others.
 MAC_BOX_OWN_FILES = ("json", "md", "tokens")
+# What a task session's git writes in WORK, outside the tasks' folders (mac_task_sandbox_profile, part 5), in its
+# agent's own shared clones (WORK/.cache/<agent>/<owner>/<name>, from which its worktree comes: shared_repo_folder):
+# git's objects, refs, reflogs, LFS files and packed refs, and the files in its worktree's own folder of .git/worktrees
+# (its HEAD, index and reflog). Not the folders .git/objects, refs, logs, lfs and worktrees/<id> themselves: no session
+# makes, moves or removes one, so no folder with a settings file moves in or out of a rule. The helper runs git in a
+# shared clone outside every box (refresh_shared, prepare_repos, drop_place), with what its .git says: no session
+# writes its settings (.git/config and config.worktree), hooks, info, or a worktree's commondir, gitdir and
+# config.worktree, which say where its settings are. The user's settings (~/.gitconfig, ~/.config/git), which a session
+# in an open box writes, the helper's git does not read (helper_git_env).
+MAC_BOX_GIT_DATA = (r"/\.git/(objects|refs|logs|lfs)/", r"/\.git/worktrees/[^/]+/",
+                    r"/\.git/(packed-refs|shallow)(\.lock)?$")
+MAC_BOX_GIT_KEPT = r"/\.git/worktrees/[^/]+/(commondir|gitdir|config\.worktree)(\.lock)?$"
 # An agent's name in the profile's pattern of its own files: the hub's (hub.AGENT_NAME), and an older one with a
 # capital, a "_" or a ".", which the pattern escapes. A name with any other character gets no box, and so no task start.
 MAC_BOX_AGENT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,60}")
@@ -4595,7 +5533,9 @@ MAC_BOX_MARK = "FLEET_MAC_BOX=1"
 MAC_BOX_WORDS = ("This Mac runs your commands in a sandbox, which allows no second sandbox in it: give `swift build`, "
                  "`swift test`, `swift run` and `swift package` the option --disable-sandbox, swiftc -disable-sandbox, "
                  "and xcodebuild -IDEPackageSupportDisableManifestSandbox=YES "
-                 "-IDEPackageSupportDisablePluginExecutionSandbox=YES SWIFTC_DISABLE_SANDBOX=YES. ")
+                 "-IDEPackageSupportDisablePluginExecutionSandbox=YES SWIFTC_DISABLE_SANDBOX=YES. "
+                 "In a repository of `fleet.py repo`, the sandbox keeps git's shared settings, hooks and worktrees: "
+                 "set a setting with `git config --worktree`, and push a new branch with `git push origin <branch>`. ")
 # seconds that a task session's access token lasts at least at its start: one with less is renewed first (mac_sign_in).
 # A token lasts about 8 hours, and Claude Code renews it 5 minutes before its end only, so without this a session
 # could start with 6 minutes left and stop in its first task step.
@@ -4693,7 +5633,7 @@ def mac_tmux_folders(env=None):
 
 
 def mac_task_sandbox_profile(window, session, workspace=None, records=False, home=None, env=None, sessions=None,
-                             agent=None, confined=False, kit=None):
+                             agent=None, confined=False, kit=None, work=None):
     """The Seatbelt profile (SBPL) of the task session `window` of `agent` on a Mac, whose runtime session id is
     `session`. Seatbelt reads its rules in order, and a later rule wins over an earlier one, so the profile has five
     parts, and a sixth before them for a confined session:
@@ -4720,17 +5660,22 @@ def mac_task_sandbox_profile(window, session, workspace=None, records=False, hom
        confined box). And its task's folder (workspace, task_place), whole.
     3. The helper's files of the windows (`sessions`, SESSIONS): no session writes, links or clones one, so none
        changes the env file or the profile of another start before its shell reads it; and a session reads only its
-       own (MAC_BOX_OWN_FILES of `agent` and `window`), so none reads another window's MCP configuration and its
-       credential. The folder's own metadata stays open, and its list closed: realpath(3) of a session's own file
-       read the metadata of each folder on its way, and failed without it (macOS 27). And the runners' control folders
-       and logs (~/.fleet/runners and ~/.fleet/logs of `home`, runner_io), which carry what the helper's tmux carried
-       before (architecture item R18): no session reads or writes another window's, so none gives the owner chat, the
-       manager or another task a line through its inbox, or reads what another session did; the runner of this window,
-       which runs in its box (mac_box_command), reads and writes its own folder and its own log ring (`agent` and
-       `window`), also in a confined box, whose runner takes each line from its inbox once and says its state there.
+       own (MAC_BOX_OWN_FILES of `agent` and `window`, and its window's git credentials), so none reads another
+       window's MCP configuration and its credential. The folder's own metadata stays open, and its list closed:
+       realpath(3) of a session's own file read the metadata of each folder on its way, and failed without it
+       (macOS 27). And the runners' control folders and logs (~/.fleet/runners and ~/.fleet/logs of `home`,
+       runner_io), which carry what the helper's tmux carried before (architecture item R18): no session reads or
+       writes another window's, so none gives the owner chat, the manager or another task a line through its inbox, or
+       reads what another session did; the runner of this window, which runs in its box (mac_box_command), reads and
+       writes its own folder and its own log ring (`agent` and `window`), also in a confined box, whose runner takes
+       each line from its inbox once and says its state there.
     4. What no task session reads, writes, links, clones or reaches by a socket, after every rule that allows, so that
-       no rule above opens it again: MAC_SECRET_FOLDERS and MAC_SECRET_FILES of `home`.
-    5. What a program outside every box runs or reaches later, which no session writes, links or moves: MAC_NO_WRITE
+       no rule above opens it again: MAC_SECRET_FOLDERS, MAC_SECRET_FILES and MAC_SECRET_STARTS of `home`.
+    5. What a program outside every box runs or reaches later, which no session writes, links or moves: first the
+       repositories in `work` (WORK) outside its tasks' folders (task_work), where the helper runs git outside every
+       box (shared_repo_folder): there a session writes only git's data in its agent's own shared clones
+       (MAC_BOX_GIT_DATA, in `work`/.cache/<agent>; with no agent, none), never their settings, hooks, a worktree's
+       pointers (MAC_BOX_GIT_KEPT) or a link, in a confined box and an open one alike; then MAC_NO_WRITE
        of `home` and outside it, Claude Code's settings in CLAUDE_CONFIG_DIR, MAC_NO_WRITE_CODEX in CODEX_HOME, and for
        a confined session MAC_CONFINED_CODEX in ~/.codex and CODEX_HOME (a link among them,
        as ~/.local/bin/codex, at its target too: mac_box_paths), and the helper's tmux sockets (mac_tmux_folders),
@@ -4739,7 +5684,8 @@ def mac_task_sandbox_profile(window, session, workspace=None, records=False, hom
 
     Each path in all its spellings (mac_box_paths). The same arguments give the same text. Raises Refused for a
     window that is not a task's, a session id that is not one, an agent's name that is not one, a path that a profile
-    cannot hold, and a workspace that holds or sits in a path that the box closes."""
+    cannot hold, and a workspace that holds or sits in a path that the box closes (`work` outside its tasks' folders
+    too), or a `work` that holds or sits in one."""
     if not (isinstance(window, str) and TASK_WINDOW.fullmatch(window) and window.startswith("T-")):
         raise Refused("only a task session (T-<id>) starts in a Mac task sandbox")
     if not (isinstance(session, str) and THREAD_ID.fullmatch(session)):
@@ -4771,6 +5717,8 @@ def mac_task_sandbox_profile(window, session, workspace=None, records=False, hom
 
     folders = spelled(os.path.join(home, name) for name in MAC_SECRET_FOLDERS)
     files = spelled(os.path.join(home, name) for name in MAC_SECRET_FILES)
+    starts = [os.path.join(form, os.path.basename(name)) for name in MAC_SECRET_STARTS
+              for form in spelled([os.path.join(home, os.path.dirname(name))])]
     projects = spelled(os.path.join(root, "projects")
                        for root in (os.path.join(home, ".claude"), env.get("CLAUDE_CONFIG_DIR")) if root)
     codex_homes = [root for root in (os.path.join(home, ".codex"), env.get("CODEX_HOME")) if root]
@@ -4789,8 +5737,17 @@ def mac_task_sandbox_profile(window, session, workspace=None, records=False, hom
     closed = folders + files + projects + rollouts + boxes + runners + kept + tmux
     if any(mac_box_overlaps(mine, other) for mine in own for other in closed):
         raise Refused("a task's folder cannot hold, or sit in, a folder that its sandbox denies")
+    # WORK, but its tasks' folders (task_work), and its shared clones' folder, also where a link takes it
+    work = WORK if work is None else work
+    works, cache_roots = spelled([work]), spelled([os.path.join(work, ".cache")])
+    caches = spelled([os.path.join(work, ".cache", agent)]) if agent is not None else []
+    if any(mac_box_overlaps(mine, root) and not any(mine.rstrip("/").startswith(os.path.join(one, ".tasks") + "/")
+                                                    for one in works) for mine in own for root in works + cache_roots):
+        raise Refused("a task's folder cannot hold, or sit in, a folder that its sandbox denies")
+    if any(mac_box_overlaps(one, other) for one in caches for other in closed):
+        raise Refused("a task's shared clones cannot hold, or sit in, a folder that its sandbox denies")
     held = []
-    for path in closed:
+    for path in closed + starts + works + cache_roots:
         parent = os.path.dirname(path.rstrip("/"))
         while parent not in ("", "/"):
             if parent not in held:
@@ -4844,6 +5801,8 @@ def mac_task_sandbox_profile(window, session, workspace=None, records=False, hom
         names, mine = "|".join(MAC_BOX_OWN_FILES), agent.replace(".", "\\.")
         lines.append(rule("allow file-read*", [
             f'(require-all (subpath {sbpl_text(path)}) (regex #"/{mine}\\.{window}\\.[0-9a-f]+\\.({names})$"))'
+            for path in boxes] + [
+            f'(require-all (subpath {sbpl_text(path)}) (regex #"/{mine}\\.{window}\\.git-credentials$"))'
             for path in boxes]))
     lines += [
         "; 3b. The runners' control folders and logs: only this window's own read and written.",
@@ -4862,10 +5821,24 @@ def mac_task_sandbox_profile(window, session, workspace=None, records=False, hom
     lines += [
         "; 4. What no task session reads, writes, links, clones or reaches by a socket: after each rule that allows.",
         rule("deny file-read* file-write* file-link file-clone",
-             subpaths(folders) + [f"(literal {sbpl_text(path)})" for path in files]),
+             subpaths(folders) + [f"(literal {sbpl_text(path)})" for path in files] +
+             [f"(prefix {sbpl_text(path)})" for path in starts]),
         rule("deny network-outbound",
              [f"(remote unix-socket (subpath {sbpl_text(path)}))" for path in folders + tmux]),
-        "; 5. What a program outside the box runs or reaches later: none written, linked or moved.",
+        "; 5. What a program outside the box runs or reaches later: none written, linked or moved. First the",
+        ";    repositories of WORK, where the helper runs git: only git's data in this agent's own shared clones.",
+        rule("deny file-write* file-link",
+             [f"(require-all (subpath {sbpl_text(path)}) (require-not (subpath "
+              f"{sbpl_text(os.path.join(path, '.tasks'))})))" for path in works] + subpaths(cache_roots))]
+    if caches:
+        lines += [
+            rule("allow file-write* file-link", [f'(require-all (subpath {sbpl_text(path)}) (regex #"{data}"))'
+                                                 for path in caches for data in MAC_BOX_GIT_DATA]),
+            rule("deny file-write* file-link",
+                 [f'(require-all (subpath {sbpl_text(path)}) (regex #"{MAC_BOX_GIT_KEPT}"))' for path in caches]),
+            rule("deny file-write-create",
+                 [f"(require-all (subpath {sbpl_text(path)}) (vnode-type SYMLINK))" for path in caches])]
+    lines += [
         rule("deny file-write* file-link", subpaths(kept + tmux)),
         rule("deny file-write-unlink", [f"(literal {sbpl_text(path)})" for path in held])]
     return "\n".join(lines) + "\n"
@@ -5090,7 +6063,8 @@ def mac_task_sandbox_check(run=subprocess.run, sandbox_exec=SANDBOX_EXEC):
         os.makedirs(sessions, mode=0o700)
         profile = os.path.join(sessions, MAC_BOX_FILE)      # where a start's profile is, and which its box denies
         write_private(profile, mac_task_sandbox_profile("T-1", MAC_BOX_SESSION, workspace=work, home=home, env={},
-                                                        sessions=sessions, agent="box"))
+                                                        sessions=sessions, agent="box",
+                                                        work=os.path.join(probe, "work")))
 
         def boxed(words, cwd):
             try:
@@ -6351,6 +7325,25 @@ class Helper:
         self.screens = {}               # {window: {"class", "told", "wid", "idle_run"}} of the watch (watch_runners)
         self.model_list = None          # the latest good reading of the runtime's model list (runs)
         self.last_class = {}            # {window: the class its runner's state had when it went}
+        self.window_lock = threading.RLock()
+        self.kit_lock = KIT_LOCK
+        self.conversation_slot_lock = threading.Lock()
+        self.browser_task_lock = threading.RLock()
+        self.task_worker_sem = threading.BoundedSemaphore(TASK_WORKER_LIMIT)
+        self.window_workers = {}        # {window: active worker Thread}, serialized per window, self-reaping when idle
+        self.window_queues = {}         # {window: deque of (callable, event_id)}
+        self.window_wakes = {}          # {window: threading.Event} for interruptible per-window waits
+        self.inflight_events = set()    # event ids currently queued or running on window_workers
+        self._signal_queued = set()     # windows with a coalesced signal queued on window_workers
+        self.workers_running = False    # enabled in cmd_run / start_workers so per-window slow steps never block others
+        self._worker_wanted = {}        # {thread ident: {window: set of event ids}}
+        self._interrupt_keys_by_window = {}
+        self.interrupt_keys = 0
+        self._last_rhythm_at = None
+        self._rhythm_due = True
+        self.ipc_sock = None
+        self.ipc_sock_path = None
+        self.ipc_thread = None
         if self.worker:
             # what the helper passes to a session when it starts, the owner's default included (requested_now)
             self.tailer = Tailer(conf.get("runtime", ""), self.task_windows,
@@ -6412,6 +7405,8 @@ class Helper:
             return
         turns, at = self.hub_turns if self.hub_turns else (set(), float("inf"))
         for window in names:
+            if Helper.window_busy(self, window):
+                continue
             if not (re.fullmatch(r"T-\d+", window) or CONVERSATION_WINDOW.fullmatch(window) or window == "owner-chat"):
                 continue
             target = f"={self.session}:={window}"
@@ -6447,7 +7442,8 @@ class Helper:
         "moving"), so that a mark of a helper from before runners clears; a task window's report names its attempt. A
         window that runs no runner is closed between two turns, on proof (retire_unrun). A state that says "ended"
         and names another process than the window's own (its pane's) is a closed window's of the same name, and says
-        nothing of this one (runner_io.live_state)."""
+        nothing of this one (runner_io.live_state). A window with work on its worker (window_busy) is read, and
+        retired, only after that work."""
         r = tmux("list-windows", "-t", f"={self.session}:", "-F",
                  "#{window_name}\t#{window_id}\t#{@fleet_attempt}\t#{window_activity}\t#{pane_pid}\t"
                  "#{pane_start_command}")
@@ -6456,13 +7452,20 @@ class Helper:
             name, wid, attempt, activity, pid, start = (line.split("\t", 5) + [""] * 5)[:6]
             if name and name != "home":
                 live[name] = (wid, attempt, start, activity, int(pid) if pid.isdigit() else None)
-        for window in [w for w in self.screens if w not in live]:
-            self.last_class[window] = self.screens.pop(window).get("class")     # for report_start
-        self.retire_unrun(live)
+        wlock = getattr(self, "window_lock", None)
+        with wlock if wlock is not None else contextlib.nullcontext():
+            for window in [w for w in list(self.screens) if w not in live and not Helper.window_busy(self, w)]:
+                popped = self.screens.pop(window, None)
+                if popped is not None:
+                    self.last_class[window] = popped.get("class")     # for report_start
+        self.retire_unrun({w: v for w, v in live.items() if not Helper.window_busy(self, w)})
         for window, (wid, attempt, _, _, pid) in live.items():
-            seen = self.screens.get(window)
-            if seen is None or seen.get("wid") != wid:
-                seen = self.screens[window] = {"class": None, "told": None, "wid": wid, "idle_run": 0}
+            if Helper.window_busy(self, window):
+                continue
+            with wlock if wlock is not None else contextlib.nullcontext():
+                seen = self.screens.get(window)
+                if seen is None or seen.get("wid") != wid:
+                    seen = self.screens[window] = {"class": None, "told": None, "wid": wid, "idle_run": 0}
             state = runner_state(self.agent, window, pid)
             if state is None or state["state"] == "ended":
                 reading = "unknown"
@@ -6704,7 +7707,7 @@ class Helper:
         starts (OWN_WINDOW): a person at the session can have two shells of one name."""
         named, doubled = self.windows_named(), []
         for name, same in (named or {}).items():
-            if len(same) < 2 or not OWN_WINDOW.fullmatch(name):
+            if len(same) < 2 or not OWN_WINDOW.fullmatch(name) or Helper.window_busy(self, name):
                 continue
             closed = [wid for wid, _ in same if tmux("kill-window", "-t", wid).returncode == 0]
             if name == "manager":
@@ -6735,13 +7738,18 @@ class Helper:
                 continue                # .trash, and nothing of another kind
             folder = os.path.join(root, generation)
             for window in sorted(os.listdir(folder)) if os.path.isdir(folder) else ():
-                if not TASK_WINDOW.fullmatch(window) or window in names:
+                if not TASK_WINDOW.fullmatch(window) or window in names or Helper.window_busy(self, window):
                     continue
                 ended = (generation != self.poll_db or
                          (tasks is not None and window.startswith("T-") and window not in tasks) or
                          (talks is not None and window.startswith("C-") and window not in talks))
                 if ended:
-                    drop_place(os.path.join(folder, window), self.say)
+                    lc = getattr(self, "lifecycle", None)
+                    try:
+                        with lc.session_start() if lc else contextlib.nullcontext():
+                            drop_place(os.path.join(folder, window), self.say)
+                    except Updating:
+                        return
             with contextlib.suppress(OSError):
                 os.rmdir(folder)        # only when it is empty
 
@@ -6776,6 +7784,8 @@ class Helper:
             return              # tmux did not answer: a list that cannot be read decides nothing (plan C6)
         self.browser_at = time.monotonic()
         lines = r.stdout.splitlines() if r.returncode == 0 else []
+        if any(Helper.window_busy(self, name) for name in self.open_tasks or []):
+            return
         # a window whose needs tmux did not take (a start that ran out of time) may be a browser task's: it holds them
         if any(line.split("\t") in ([name, "browser"], [name, ""]) for name in self.open_tasks or [] for line in lines):
             return
@@ -7548,6 +8558,8 @@ class Helper:
             if not self.browser_close():
                 raise Refused("its browser did not end for its wait")
         for task in tasks:
+            if Helper.window_busy(self, task):
+                continue
             if task in waits and task not in waiting:
                 self.doing("browser wait", task)
                 if self.browser_try(task, lambda task=task: close(task)):
@@ -7616,9 +8628,11 @@ class Helper:
         origin, and each path that a session changed is logged (lifecycle.follow_hub_commit); without it, the tip.
         Every window of this agent runs in this one folder, so the follow also sets back what a session that still
         runs here changed outside outputs/ (lifecycle.follow_hub_commit says it)."""
-        problem = follow_config_ref(KIT, floor=os.path.join(HOME, FLOOR_FILE),     # DevOps plan 0.1: may_take
-                                    starts="helper", head=config_head, code=lifecycle.code_addresses(HUB),
-                                    tell=lambda line: self.say("checkout: " + line))
+        lock = getattr(self, "kit_lock", None)
+        with lock if lock is not None else contextlib.nullcontext():
+            problem = follow_config_ref(KIT, floor=os.path.join(HOME, FLOOR_FILE),     # DevOps plan 0.1: may_take
+                                        starts="helper", head=config_head, code=lifecycle.code_addresses(HUB),
+                                        tell=lambda line: self.say("checkout: " + line))
         if problem:
             self.say("checkout not brought up to date before the task: " + problem)
 
@@ -7719,7 +8733,7 @@ class Helper:
         if not isinstance(windows, list):
             return []
         return self.close_windows([w for w in ("manager", "owner-chat")
-                                   if w in windows and (alive is None or w in alive)],
+                                   if w in windows and (alive is None or w in alive) and not Helper.window_busy(self, w)],
                                   "the hub revoked its session credential, because this agent's key changed")
 
     def close_windows(self, windows, why):
@@ -7740,7 +8754,8 @@ class Helper:
         """Remove this agent's session files that no window names any more, a minute after they were made. The file of
         a task window's GitHub tokens (tokens_file) is named by no start command: it stays while its window lives, and
         goes at the first sweep after its window ended, with no minute's wait, so that no token of a task that ended
-        stays on the disk. A start writes it in this thread just before its window starts, so no sweep comes between.
+        stays on the disk. A start writes it on its window's worker just before its window starts, and a sweep passes
+        by each file of a window whose worker has work (window_busy).
         Then the session logs and runner folders of the tasks and conversations that ended (sweep_runners)."""
         with TOKENS_LOCK:               # never between a renewal's look at the windows and its write (renew_tokens)
             windows = self.started()
@@ -7752,13 +8767,19 @@ class Helper:
             except OSError:
                 names = []
             for name in names:
-                path, window = os.path.join(SESSIONS, name), tokens_window(self.agent, name)
-                if name.startswith(self.agent + ".") and name not in used and window not in windows:
+                path = os.path.join(SESSIONS, name)
+                tok_win = tokens_window(self.agent, name) or creds_window(self.agent, name)
+                file_win = tok_win or session_file_window(self.agent, name)
+                if file_win and Helper.window_busy(self, file_win):
+                    continue
+                if name.startswith(self.agent + ".") and name not in used and tok_win not in windows:
                     with contextlib.suppress(OSError):
-                        if window or time.time() - os.lstat(path).st_mtime > 60:
+                        if tok_win or time.time() - os.lstat(path).st_mtime > 60:
                             os.remove(path)
         # the session logs and runner folders of tasks and conversations that ended (sweep_runners). A start makes
-        # its window's folder new in this thread just before its window starts (Helper.start), so no sweep comes between
+        # its window's folder new on that window's worker just before its window starts (Helper.start): a sweep that
+        # comes between keeps it, as one of the newest RUNNER_KEEP_MOST folders (at most TASK_WORKER_LIMIT task starts
+        # run at once)
         sweep_runners(self.agent, windows)
         if runtime_fact(self.conf.get("runtime"), "driver") == "acp":
             sweep_acp_folders(self.conf.get("runtime"))     # and the own folders of sessions whose windows ended
@@ -7817,8 +8838,10 @@ class Helper:
                     continue
                 new = f"{path}.{secrets.token_hex(4)}.new"
                 try:
-                    write_private(new, json.dumps(renewed_tokens(data, answer, now), sort_keys=True))
+                    updated = renewed_tokens(data, answer, now)
+                    write_private(new, json.dumps(updated, sort_keys=True))
                     os.replace(new, path)
+                    write_git_credentials(session_credentials_file(self.agent, window), updated["tokens"])
                     written += 1
                 except OSError:
                     with contextlib.suppress(OSError):
@@ -8021,11 +9044,14 @@ class Helper:
             self.manager_problem = (text, time.monotonic())
             self.say(text)
 
-    def start(self, name, command, attempt=0, generation="", session="", needs=None, config_head=None):
+    def start(self, name, command, attempt=0, generation="", session="", needs=None, config_head=None, options=None):
         lifecycle = getattr(self, "lifecycle", None)
+        wlock = getattr(self, "window_lock", None)
+        klock = getattr(self, "kit_lock", None)
         with lifecycle.session_start() if lifecycle else contextlib.nullcontext():     # never during a Fleet update
-            if needs:
-                self.sync_checkout(config_head)     # task windows only; never while a Fleet update runs
+            if needs and not getattr(command, "_syncs_kit", False):
+                with klock if klock is not None else contextlib.nullcontext():
+                    self.sync_checkout(config_head)     # task windows only; never while a Fleet update runs
             # The window's runner starts with a control folder that is new: no message or state of the closed window
             # of this name reaches it, and no link that its session left there (runner_io.reset). Before the window
             # starts, so that a line that the helper gives it before its runner runs waits in its inbox; and before its
@@ -8036,24 +9062,30 @@ class Helper:
             # A runner takes its first line at once and keeps it until its program can take it, but a program whose
             # first prompt waits for the fleet's tools (first_line_due). What the session watch read under this name
             # was the closed window's.
-            self.signalled[name] = time.monotonic()
-            self.ready_base[name] = self.listed.get(name, 0)
-            self.lines.pop(name, None)
-            first = first_line_of(command)
-            if first:
-                # its runner gives the session the helper's line as its first turn (--first-line): it counts as told,
-                # and the line for the same messages is not given again (signal). No first line waits for it, so the
-                # poll does not name it as a window at its empty prompt (first_lines, hub.first_line_waits)
-                self.lines[name] = {"wid": None, "ids": None, "at": time.monotonic(), "retold": False,
-                                    "reported": False, "text": first, "wall": time.time()}
-                self.ready_base.pop(name, None)
-            # for a tmux that takes no option below (window_attempt)
-            self.__dict__.setdefault("started_as", {})[name] = f"{generation}:{attempt}"
-            if name in self.screens:
-                self.last_class[name] = self.screens.pop(name).get("class")     # as watch_runners keeps it
+            with wlock if wlock is not None else contextlib.nullcontext():
+                self.signalled[name] = time.monotonic()
+                self.ready_base[name] = self.listed.get(name, 0)
+                self.lines.pop(name, None)
+                first = first_line_of(command)
+                if first:
+                    # its runner gives the session the helper's line as its first turn (--first-line): it counts as
+                    # told, and the line for the same messages is not given again (signal). No first line waits for
+                    # it, so the poll does not name it as a window at its empty prompt (first_lines,
+                    # hub.first_line_waits)
+                    self.lines[name] = {"wid": None, "ids": None, "at": time.monotonic(), "retold": False,
+                                        "reported": False, "text": first, "wall": time.time()}
+                    self.ready_base.pop(name, None)
+                # for a tmux that takes no option below (window_attempt)
+                self.__dict__.setdefault("started_as", {})[name] = f"{generation}:{attempt}"
+                popped = self.screens.pop(name, None)
+                if popped is not None:
+                    self.last_class[name] = popped.get("class")     # as watch_runners keeps it
             standing = name == "manager" and session      # its session id is its link to its conversation record
+            win_opts = dict(options or {})
             if standing:
-                start_window(self.session, name, command, {"@fleet_session": session})
+                win_opts["@fleet_session"] = session
+            if win_opts:
+                start_window(self.session, name, command, win_opts)
             else:
                 start_window(self.session, name, command)
             try:
@@ -8133,31 +9165,67 @@ class Helper:
         listing since its start, the helper gives its runner the word acp_programs.NO_LISTING once (kind
         "no_listing"), and it never gets a first line after that: its runner ends the start with the cause, and the
         next start counts anew."""
-        if window not in self.ready_base:
+        wlock = getattr(self, "window_lock", None)
+        with wlock if wlock is not None else contextlib.nullcontext():
+            base = self.ready_base.get(window)
+            sig_at = self.signalled.get(window, 0)
+        if base is None:
             return True
-        listed = self.listed.get(window, 0) > self.ready_base[window]
+        listed = self.listed.get(window, 0) > base
         runtime = self.conf.get("runtime")
         if re.fullmatch(r"T-\d+", window) and \
                 acp_programs.adapter(runtime_fact(runtime, "acp_adapter")).first_prompt_waits:
             counts = self.__dict__.setdefault("unlisted", {})       # {window: (its start, polls, word given)}
             start, polls, told = counts.get(window) or (None, 0, False)
-            if start != self.signalled.get(window):                 # Helper.start marks each start of the window
-                start, polls, told = self.signalled.get(window), 0, False
+            if start != sig_at:                                     # Helper.start marks each start of the window
+                start, polls, told = sig_at, 0, False
             if listed and not told:
                 counts.pop(window, None)
-                self.ready_base.pop(window)
+                with wlock if wlock is not None else contextlib.nullcontext():
+                    self.ready_base.pop(window, None)
                 return True
-            polls += 1
-            if polls >= NO_LISTING_POLLS and not told:
-                # a window whose runner is gone gets the word at the next poll
-                told = send_line(self.agent, window, acp_programs.NO_LISTING, kind="no_listing") == "typed"
-                if told:
-                    self.say(f"{window}: its program did not list the fleet's tools at {polls} polls; its runner ends "
-                             f"the start with that cause, and no prompt goes")
+            if self.poll_counts("no_listing", window):
+                polls += 1
+                if polls >= NO_LISTING_POLLS and not told:
+                    # a window whose runner is gone gets the word at the next poll
+                    told = send_line(self.agent, window, acp_programs.NO_LISTING, kind="no_listing") == "typed"
+                    if told:
+                        self.say(f"{window}: its program did not list the fleet's tools at {polls} polls; its runner "
+                                 f"ends the start with that cause, and no prompt goes")
             counts[window] = (start, polls, told)
             return False
-        self.ready_base.pop(window)
+        with wlock if wlock is not None else contextlib.nullcontext():
+            self.ready_base.pop(window, None)
         return True
+
+    def poll_counts(self, count, window):
+        """True when this call is one more poll of `window` for the count `count` (NO_LISTING_POLLS): at most once in
+        each round of the helper's loop that is due (_advance_rhythm), which come LOOP_PAUSE seconds apart on the
+        monotonic clock, for each window and count on its own. While work is in flight the loop polls each
+        ASYNC_POLL_PAUSE seconds, and a window's worker calls signal() at each such poll: counted by calls, an Enter
+        (ENTER_LATER, before R18) went three times in half a second and NO_LISTING ten times too soon, and one flag of
+        the loop's own did not hold for a worker that read it between two rounds (the first read of R17, round 2). A
+        helper whose loop has not run counts each call, as a test's own call is one poll."""
+        at = getattr(self, "_last_rhythm_at", None)
+        if at is None:
+            return True
+        wlock = getattr(self, "window_lock", None)
+        with wlock if wlock is not None else contextlib.nullcontext():
+            counted = self.__dict__.setdefault("poll_counted", {})
+            if counted.get((count, window), float("-inf")) >= at:
+                return False
+            counted[(count, window)] = at
+            return True
+
+    def forget_poll_counts(self, names):
+        """The counts of poll_counts of windows that are gone: a window's next start counts anew."""
+        if names is None or isinstance(names, Unlisted):
+            return
+        wlock = getattr(self, "window_lock", None)
+        with wlock if wlock is not None else contextlib.nullcontext():
+            counted = self.__dict__.get("poll_counted") or {}
+            for key in [k for k in counted if k[1] not in names and not Helper.window_busy(self, k[1])]:
+                counted.pop(key, None)
 
     def first_lines(self, names):
         """The poll's `first` (plan P0): the task windows of `names` (look_known) that this helper started and typed no
@@ -8165,28 +9233,529 @@ class Helper:
         idle runs nothing before that line, so the hub counts no turn of it while a hold of its poll keeps the line
         (hub.first_line_waits); the answer to this poll comes before any line of its round. "" when there is none, and
         when tmux gave no list."""
-        waiting = sorted(w for w in list(self.ready_base) if re.fullmatch(r"T-\d+", w) and w in (names or ()))
+        wlock = getattr(self, "window_lock", None)
+        with wlock if wlock is not None else contextlib.nullcontext():
+            ready_keys = list(self.ready_base)
+        waiting = sorted(w for w in ready_keys if re.fullmatch(r"T-\d+", w) and w in (names or ()))
         return f"&first={','.join(waiting)}" if waiting else ""
 
     def idle_since(self, window, at):
         """True when the window's runner said that its session is idle after `at` (the session watch, watch_runners)."""
         return self.idle_at.get(window, 0) > at
 
+    def start_workers(self):
+        """Enable per-window worker queues (`window_workers`) and the mode-0600 local helper IPC socket so slow git,
+        upload or interrupt work on one window never blocks `/events/<agent>` polling or sibling windows."""
+        with self.window_lock:
+            self.workers_running = True
+        self._start_ipc()
+
+    def stop_workers(self, timeout=5.0):
+        """Disable new async window dispatches, stop the local IPC socket, wake per-window waits, and join workers."""
+        with self.window_lock:
+            self.workers_running = False
+            wakes = list(self.window_wakes.values())
+            threads = list(self.window_workers.values())
+        self._stop_ipc()
+        for wake in wakes:
+            wake.set()
+        deadline = time.monotonic() + max(0.0, timeout)
+        for thread in threads:
+            if thread is not threading.current_thread():
+                thread.join(max(0.0, deadline - time.monotonic()))
+
+    def _start_ipc(self):
+        if getattr(self, "ipc_sock", None) is not None:
+            return
+        sock_path = helper_sock_path(self.agent)
+        if not sock_path:
+            return
+        parent = os.path.dirname(sock_path)
+        try:
+            os.makedirs(parent, mode=0o700, exist_ok=True)
+            with contextlib.suppress(FileNotFoundError):
+                if not os.path.isdir(sock_path):
+                    os.unlink(sock_path)
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(sock_path)
+            os.chmod(sock_path, 0o600)
+            srv.listen(16)
+        except OSError:
+            return
+        self.ipc_sock = srv
+        self.ipc_sock_path = sock_path
+        thread = threading.Thread(target=self._ipc_accept_loop, args=(srv,),
+                                  name=f"helper-ipc-{self.agent}", daemon=True)
+        self.ipc_thread = thread
+        thread.start()
+
+    def _stop_ipc(self):
+        srv = getattr(self, "ipc_sock", None)
+        sock_path = getattr(self, "ipc_sock_path", None)
+        thread = getattr(self, "ipc_thread", None)
+        self.ipc_sock = None
+        self.ipc_sock_path = None
+        self.ipc_thread = None
+        if srv is not None:
+            with contextlib.suppress(OSError):
+                srv.close()
+        if sock_path:
+            with contextlib.suppress(OSError):
+                os.unlink(sock_path)
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=1.0)
+
+    def _ipc_accept_loop(self, srv):
+        while getattr(self, "ipc_sock", None) is srv:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                break
+            threading.Thread(target=self._ipc_handle_client, args=(conn,),
+                             name=f"helper-ipc-client-{self.agent}", daemon=True).start()
+
+    def _ipc_handle_client(self, conn):
+        try:
+            conn.settimeout(60.0)
+            uid = peer_uid(conn)
+            if uid is not None and uid != os.getuid():
+                raise Refused("another user")
+            buf = b""
+            while b"\n" not in buf and len(buf) < 65536:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk
+            req = json.loads(buf.splitlines()[0].decode("utf-8")) if buf.strip() else {}
+            if isinstance(req, dict) and req.get("op") == "preupload_outputs":
+                attempt = self.ipc_attempt(req)
+                if attempt is None:
+                    reply = {"ok": False, "taken": False, "error": "not this task's session"}
+                else:
+                    ok, taken, err = self.preupload_outputs(req.get("task"), attempt)
+                    reply = {"ok": ok, "taken": taken, "error": err}
+            elif isinstance(req, dict) and req.get("op") == "prepare_repo":
+                reply = self.ipc_prepare_repo(conn, req)
+            else:
+                reply = {"ok": False, "taken": False, "error": "unknown op"}
+            conn.sendall((json.dumps(reply) + "\n").encode("utf-8"))
+        except Exception as e:
+            with contextlib.suppress(OSError):
+                conn.sendall((json.dumps({"ok": False, "taken": False, "error": type(e).__name__}) + "\n").encode("utf-8"))
+        finally:
+            with contextlib.suppress(OSError):
+                conn.close()
+
+    def ipc_attempt(self, req):
+        """The attempt of a request of the helper's socket, or None when the request is not one of the session of
+        that task's window as it runs now: its token is the one that this window's start gave (ipc_token), and the
+        window runs that generation and attempt (@fleet_attempt). The socket is this user's alone, and the token binds
+        a request to one task's own folder: no session asks for the files of another task (the second read of R17,
+        round 2)."""
+        ref, token = req.get("task"), req.get("token")
+        generation, attempt = str(req.get("generation") or ""), str(req.get("attempt") or "")
+        if not (isinstance(ref, str) and re.fullmatch(r"T-[1-9][0-9]*", ref) and isinstance(token, str) and token
+                and GENERATION.fullmatch(generation) and re.fullmatch(r"[1-9][0-9]{0,8}", attempt)):
+            return None
+        expected = ipc_token(self.agent, generation, ref, int(attempt))
+        if not expected or not hmac.compare_digest(token, expected):
+            return None
+        try:
+            if self.window_attempt(ref) != f"{generation}:{attempt}":
+                return None
+        except Silent:
+            return None
+        return int(attempt)
+
+    def ipc_prepare_repo(self, conn, req):
+        """The answer of the helper's socket to `fleet.py repo` of a task session (request_prepare_repo): prepare_repo
+        for the session of that task's window as it runs now (ipc_attempt), in a thread of its own, while this one
+        sends a space every IPC_BEAT seconds, so the session tells a long first clone from a helper that is gone and
+        no wall clock ends a clone (plan C6). The socket's other requests wait for none of it: each has its thread."""
+        if self.ipc_attempt(req) is None:
+            return {"ok": False, "had": False, "problem": "not this task's session", "path": ""}
+        done = {}
+
+        def work():
+            try:
+                done["reply"] = self.prepare_repo(req.get("task"), str(req.get("generation")), req.get("repo"))
+            except Exception as e:
+                done["reply"] = {"ok": False, "had": False, "problem": f"the helper failed: {type(e).__name__}",
+                                 "path": ""}
+        thread = threading.Thread(target=work, name=f"helper-repo-{self.agent}", daemon=True)
+        thread.start()
+        while thread.is_alive():
+            thread.join(IPC_BEAT)
+            if thread.is_alive():
+                with contextlib.suppress(OSError):
+                    conn.sendall(b" ")
+        return done.get("reply") or {"ok": False, "had": False, "problem": "the helper gave no answer", "path": ""}
+
+    def prepare_repo(self, ref, generation, name):
+        """One repository for the session of task `ref` (prepare_repos with its place), here, outside every box: a Mac
+        session's box writes neither the shared clones nor the locks (mac_task_sandbox_profile), and it asks for this
+        with `fleet.py repo` (cmd_repo). Only a repository that the helper itself gave that window at its start (its
+        tokens file in SESSIONS, which no session writes), with that window's own credentials, and in the place of its
+        generation: nothing of the request but its name. {"ok", "had", "problem", "path"}: had, when the task had its
+        worktree already."""
+        repo = repo_asked(name) if isinstance(name, str) else ""
+        tokens, data = None, None
+        with contextlib.suppress(OSError):
+            for entry in sorted(os.listdir(SESSIONS)):
+                if tokens_window(self.agent, entry) == ref:
+                    tokens = os.path.join(SESSIONS, entry)
+                    data = read_tokens(tokens)
+                    break
+        access = (data or {}).get("repos", {}).get(repo) if REPO_NAME.fullmatch(repo) else None
+        if access not in REPO_ACCESS:
+            return {"ok": False, "had": False, "problem": "not one of this task's repositories", "path": ""}
+        place = task_place(self.agent, generation, ref)
+        if not place:
+            return {"ok": False, "had": False, "problem": "this task has no folder of its own", "path": ""}
+        values = {**git_credentials(), "GIT_TERMINAL_PROMPT": "0", "FLEET_GIT_TOKENS_FILE": tokens}
+        had = bool(held_repos({repo: access}, place))
+        problem = prepare_repos({repo: access}, values, place).get(repo)
+        return {"ok": problem is None, "had": had, "problem": problem or "",
+                "path": os.path.join(place, *repo.split("/"))}
+
+    def preupload_outputs(self, ref, attempt=None):
+        """Stage task `ref`'s `outputs/<ref>/` folder on the hub for the deliver_result call that follows: the hub keeps
+        it in its store now, and that call keeps nothing and waits for no helper (hub.outputs_stage). First the stage's
+        place among the task's calls (`begin`: its epoch, hub.outputs_stage_begin), then the folder as it is after that:
+        each file's bytes, and the folder's list with that epoch (outputs_post). Since R15 the bytes come before the
+        list, which can take minutes for a large folder on a slow link: a call refused meanwhile makes the stage stale,
+        so its files never become the next call's delivery. (ok, taken, error); taken only when the hub staged it.
+        attempt: the attempt of the session that asks, which the hub checks."""
+        if not (isinstance(ref, str) and re.fullmatch(r"T-[1-9][0-9]*", ref)):
+            return False, False, "task must be T-<id>"
+        path = f"/helper/outputs/{self.agent}"
+        stage = dict({"stage": True, "task": ref}, **({"attempt": attempt} if isinstance(attempt, int) else {}))
+        code, data = http("POST", path, dict(stage, begin=True), timeout=30)
+        epoch = data.get("epoch") if code == 200 and isinstance(data, dict) else None
+        if isinstance(epoch, int) and not isinstance(epoch, bool):
+            try:
+                code, data, _, _ = Helper.outputs_post(self, ref, path, dict(stage, epoch=epoch))
+            except Refused as e:        # a file's bytes that the hub did not take (send_blobs)
+                return False, False, str(e)[:200]
+        if code != 200:
+            err = str((data or {}).get("error") or code)[:200] if isinstance(data, dict) else str(code)
+            return False, False, err
+        taken = isinstance(data, dict) and data.get("taken") is True
+        return True, taken, "" if taken else "the hub did not stage the files"
+
+    def wait_windows(self, timeout=5.0):
+        """Wait up to `timeout` seconds for all currently queued per-window worker items to finish."""
+        deadline = time.monotonic() + max(0.0, timeout)
+        while time.monotonic() < deadline:
+            with self.window_lock:
+                threads = list(self.window_workers.values())
+            if not threads:
+                return True
+            for thread in threads:
+                if thread is not threading.current_thread():
+                    thread.join(min(0.05, max(0.0, deadline - time.monotonic())))
+        return not self.has_inflight()
+
+    def window_busy(self, window):
+        """True while `window` has queued or active work on `window_workers`."""
+        lock = getattr(self, "window_lock", None)
+        queues = getattr(self, "window_queues", None)
+        if lock is None or not queues:
+            return False
+        with lock:
+            return bool(queues.get(window))
+
+    def has_inflight(self):
+        """True while any per-window worker queue holds active work."""
+        lock = getattr(self, "window_lock", None)
+        queues = getattr(self, "window_queues", None)
+        if lock is None or not queues:
+            return False
+        with lock:
+            return any(bool(q) for q in queues.values())
+
+    def _window_wake_event(self, window):
+        lock = getattr(self, "window_lock", None)
+        if lock is None:
+            return threading.Event()
+        with lock:
+            wake = self.window_wakes.get(window)
+            if wake is None:
+                wake = threading.Event()
+                self.window_wakes[window] = wake
+            return wake
+
+    def dispatch_window(self, window, fn, event_id=None):
+        """Enqueue `fn` on `window`'s serialized FIFO worker thread (`window_workers[window]`). Items for the same
+        window run strictly one after another; items for distinct windows run concurrently."""
+        with self.window_lock:
+            if event_id is not None:
+                if event_id in self.inflight_events:
+                    return False
+                self.inflight_events.add(event_id)
+            queue = self.window_queues.get(window)
+            if queue is not None:
+                queue.append((fn, event_id))
+                return True
+            self.window_queues[window] = collections.deque([(fn, event_id)])
+            thread = threading.Thread(target=self._run_window_queue, args=(window,),
+                                      name=f"window-{self.agent}-{window}", daemon=True)
+            self.window_workers[window] = thread
+            thread.start()
+            return True
+
+    def _run_window_queue(self, window):
+        """The worker of one window: its items one after the other. A task window's heavy item (a start, an output
+        send) runs inside task_worker_sem, so at most TASK_WORKER_LIMIT of them run at once; a light one (a stop, a
+        control, a chat_stop, a signal: `light` on the item) takes no place there, so the stop of a task never waits
+        for the starts of sixteen others (the first read of R17, round 2)."""
+        is_task = bool(re.fullmatch(r"T-\d+", str(window)))
+        sem = getattr(self, "task_worker_sem", None) if is_task else None
+        while True:
+            with self.window_lock:
+                queue = self.window_queues.get(window)
+                if not queue:
+                    self.window_queues.pop(window, None)
+                    self.window_workers.pop(window, None)
+                    self.window_wakes.pop(window, None)
+                    self._interrupt_keys_by_window.pop(window, None)
+                    return
+                fn, event_id = queue[0]
+            heavy = sem if sem is not None and not getattr(fn, "light", False) else None
+            try:
+                with heavy if heavy is not None else contextlib.nullcontext():
+                    fn()
+            finally:
+                with self.window_lock:
+                    queue = self.window_queues.get(window)
+                    if queue:
+                        queue.popleft()
+                    if event_id is not None:
+                        self.inflight_events.discard(event_id)
+                    done = not queue
+                    if done:
+                        self.window_queues.pop(window, None)
+                        self.window_workers.pop(window, None)
+                        self.window_wakes.pop(window, None)
+                        self._interrupt_keys_by_window.pop(window, None)
+                if done:
+                    return
+
+    def _async_event_window(self, ev):
+        """The window queue name when `ev` performs potentially blocking per-window work (`outputs`, `control`,
+        `chat_stop`, `stop`, or starting/replacing a `task`, `chat` or `conversation` window), else None."""
+        kind, task = ev.get("kind"), ev.get("task")
+        extra = ev.get("extra") or {}
+        if kind == "outputs":
+            ref = extra.get("task") or task
+            return ref if isinstance(ref, str) and re.fullmatch(r"T-[1-9][0-9]*", ref) else None
+        if kind in ("control", "stop"):
+            return task if isinstance(task, str) and task else None
+        if kind == "chat_stop":
+            return "manager" if self.conf.get("role") == "manager" else "owner-chat"
+        if kind == "task" and isinstance(task, str) and task:
+            if self.window_busy(task):
+                return task
+            expected = f"{extra.get('generation','')}:{extra.get('attempt',1)}"
+            try:
+                ready = task in self.look_sure() and self.window_attempt(task) == expected
+            except Silent:
+                return None
+            return None if ready else task
+        if kind == "chat":
+            if self.window_busy("owner-chat"):
+                return "owner-chat"
+            gen = extra.get("generation")
+            if not self.worker or not gen:
+                return None
+            try:
+                ready = not self.other_runtime_windows() and "owner-chat" in self.look_sure() and \
+                    self.window_attempt("owner-chat") == f"{gen}:1"
+            except Silent:
+                return None
+            return None if ready else "owner-chat"
+        if kind == "conversation":
+            cid = str(extra.get("conversation") or "")
+            if not (self.worker and CONVERSATION_ID.fullmatch(cid) and extra.get("generation")):
+                return None
+            window = f"C-{cid}"
+            if self.window_busy(window):
+                return window
+            try:
+                ready = window in self.look_sure() and \
+                    self.window_attempt(window) == f"{extra['generation']}:{cid}" and \
+                    not self.conversation_switched(window)
+            except Silent:
+                return None
+            return None if ready else window
+        return None
+
+    def _run_window_event(self, window, ev):
+        tid = threading.get_ident()
+        with self.window_lock:
+            wait = self.start_waits.get(ev["id"], (0, 0))[0]
+            self._worker_wanted[tid] = {}
+        try:
+            self.handle(ev)
+            with self.window_lock:
+                self.start_waits.pop(ev["id"], None)
+        except Exception as e:
+            if ev.get("kind") == "task" and not isinstance(e, Updating):
+                wait = min(300, wait * 2 or 15)
+                with self.window_lock:
+                    self.start_waits[ev["id"]] = (wait, time.monotonic() + wait)
+                if not isinstance(e, Silent) or wait >= 300:
+                    self.report_start(ev.get("task"), str(e)[:200] if isinstance(e, Refused) else type(e).__name__)
+            self.say(f"event {ev['id']} remains pending: {type(e).__name__}" +
+                     (f"; next try in {wait} s" if ev.get("kind") == "task" and not isinstance(e, Updating) else ""))
+            return
+        finally:
+            with self.window_lock:
+                wanted = self._worker_wanted.pop(tid, {})
+        for target_win, ids in wanted.items():
+            try:
+                self.signal(target_win, ids)
+            except Exception as e:
+                self.say(f"{target_win}: inbox signal failed: {type(e).__name__}")
+        if not wanted:
+            wake = getattr(self, "loop_wake", None)
+            if wake is not None:
+                wake.set()
+
     def want(self, window, event):
         """A pending event of this poll wants a signal into `window`; handle_events gives each window one."""
+        worker_wanted = getattr(self, "_worker_wanted", None)
+        tid = threading.get_ident()
+        if worker_wanted is not None and tid in worker_wanted:
+            worker_wanted[tid].setdefault(window, set()).add(event)
+            return
         self.wanted.setdefault(window, set()).add(event)
 
-    def pause(self, events, polled):
-        """The seconds between this round of the helper's loop and its next poll.
+    def _advance_rhythm(self):
+        """True at most once every `LOOP_PAUSE` seconds: the slow sweeps and the loop's own poll-counted state machines
+        (`chat_proof`, `keep_chat`, which run in the loop's thread) run at that rhythm, also while the loop polls
+        faster for work in flight. Each window's own counts keep their own rhythm (poll_counts)."""
+        now_m = time.monotonic()
+        last_m = getattr(self, "_last_rhythm_at", None)
+        if last_m is None or now_m - last_m >= LOOP_PAUSE:
+            self._last_rhythm_at = now_m
+            self._rhythm_due = True
+            return True
+        self._rhythm_due = False
+        return False
 
-        The hub answers a poll at once while an event is pending and holds it for eight seconds otherwise, so the
-        pause is what spaces the rounds while something is pending. After a poll that the hub held with no event
-        (POLL_HELD seconds or more) there is nothing to space, and the helper asks again at once: a message of the
-        owner's that came in the pause waited up to LOOP_PAUSE seconds for the next poll, and now the poll that waits
-        for it is already open. Each other round keeps the whole pause: a poll that came back at once with no event
-        too, so that no loop runs hot, and each round with an event, because the counts of rounds in this helper
-        (first_line_due's readings, the lines told again) were set for that rhythm."""
+    def inflight_ids(self):
+        """The ids of the events whose work runs on a window's worker now (dispatch_window): a start, a stop, a
+        control, a chat_stop or an output send. A signal or another short item of a worker is no such work."""
+        lock = getattr(self, "window_lock", None)
+        ids = getattr(self, "inflight_events", None)
+        if lock is None or not ids:
+            return set()
+        with lock:
+            return set(ids)
+
+    def pause(self, events, polled):
+        """The seconds between this round of the helper's loop and its next poll. While an event's work runs on a
+        worker (inflight_ids), the poll asks the hub to hold it until an event comes that the last answer did not
+        have (`seen`, at most LOOP_PAUSE seconds), so a message for another window is handed out at once: no pause
+        after a poll that the hub held, and ASYNC_POLL_PAUSE after one that came back sooner (a new event, or a hub
+        from before `seen`). A short item of a worker (a signal) keeps no fast rhythm: with a message unread, the
+        loop polled six or seven times a second instead of once each LOOP_PAUSE (the first read of R17, round 2)."""
+        if self.inflight_ids():
+            return 0 if polled >= LOOP_PAUSE / 2 else ASYNC_POLL_PAUSE
         return 0 if not events and polled >= POLL_HELD else LOOP_PAUSE
+
+    def poll_once(self, wait=8):
+        """One round of the helper's loop (loop_round), as cmd_run runs it."""
+        return self.loop_round(wait)
+
+    def loop_round(self, wait=8):
+        """One round of the helper's loop, the one body of cmd_run and of poll_once: its slow sweeps at LOOP_PAUSE
+        (_advance_rhythm), the poll of `/events/<agent>?delivery=1`, the poll's own answers, its events (handle_events,
+        which gives per-window work to window_workers), and its pause. The answer of the poll; None when the owner
+        moved this agent to another server (moved_away), and then the helper ends."""
+        rhythm = self._advance_rhythm()
+        try:
+            if rhythm:
+                self.doing("manage")
+                self.keep_session()     # the tmux session is not this helper's to assume (keep_session says why)
+                self.one_window_each()  # and no window keeps a name that a second one has
+                self.enroll()           # owner API 1.12: the agent key first, so that the standing session has its credential
+                self.manage()
+                self.doing("key")
+                self.has_key = self.__dict__.get("has_key") or register_key(self.agent)
+                self.doing("sweep")
+                self.sweep_desktop()
+                self.sweep_sessions()
+                self.retire_old_chat()
+                self.retire_conversations()
+            self.step = None            # the poll is the loop's own check-in
+            names = self.look_known()
+            if rhythm:
+                self.forget_poll_counts(names)
+            # plan C6: a list only when tmux answered; an empty one would read as every window lost
+            listed = f"alive={urllib.parse.quote(','.join(names))}" if names is not None else "alive_unknown=1"
+            self.send_reports()
+            held = ",".join(str(j) for j in list(self.jobs_held) if isinstance(j, int))     # plan C7: the jobs it holds
+            checks = ",".join(str(r) for r in list(self.check_runs) if isinstance(r, int))   # C12: its check runs
+            # an event's work in flight: the hub holds the poll until an event that the last answer did not have
+            seen = sorted(self.__dict__.get("poll_seen") or ()) if self.inflight_ids() else []
+            hold = min(wait, LOOP_PAUSE) if seen else wait
+            asked = time.monotonic()
+            code, data = http("GET", f"/events/{self.agent}?delivery=1&after=0&wait={hold}&{listed}&jobs={held}"
+                                     f"&checks={checks}"
+                                     f"{self.browser_closed()}"     # S3, D10: a wait's place, once Chrome is closed
+                                     f"{self.first_lines(names)}"   # plan P0: windows still at their empty prompt
+                                     + (f"&seen={','.join(map(str, seen))}" if seen else ""))
+            polled = time.monotonic() - asked
+            if code == 403 and data.get("auth") == "moved":
+                self.moved_away()       # agent_move: the owner moved this agent to another server
+                return None
+            if code == 403 and data.get("auth") == "no_key" and load_agent_key(self.agent):
+                self.key_removed()      # the owner removed this agent's key: legacy again until it enrolls
+                self.say("the hub has no key for this agent any more; it enrolls again when it can, or waits for the "
+                         "key that its server service or the owner registers")
+            if code != 200:
+                raise Refused(f"hub answered {code}")
+            if isinstance(data.get("now"), (int, float)) and not isinstance(data.get("now"), bool):
+                self.hub_offset = data["now"] - time.time()     # owner feature chat_stop: a press's time is the hub's
+            events = data.get("events", [])
+            self.poll_seen = {ev.get("id") for ev in events if isinstance(ev, dict) and isinstance(ev.get("id"), int)}
+            self.doing("chat")
+            self.listed = data.get("listed") if isinstance(data.get("listed"), dict) else {}
+            turns = data.get("turns")       # plan P0: the hub sends it to a helper with update_between_turns
+            self.hub_turns = ({t for t in turns if isinstance(t, str)}, time.monotonic()) if isinstance(turns, list) \
+                else None
+            self.conversations = data.get("conversations") if isinstance(data.get("conversations"), list) else None
+            self.conversation_modes = data.get("conversation_modes") \
+                if isinstance(data.get("conversation_modes"), dict) else None
+            self.send_chat_turns(search=False)  # owner feature chat_stop: its last turn end before a step replaces it
+            self.close_revoked(data.get("revoked"), names)  # owner API 1.12: a key change revoked their credential
+            self.chat_proof(events, data.get("chat"))       # the one count on the proof: a read, its tools
+            self.keep_chat(data.get("chat"), data.get("db"))
+            self.open_tasks = data.get("open_tasks") if isinstance(data.get("open_tasks"), list) else None
+            self.poll_db = data.get("db")
+            if data.get("hold") == "os_user":
+                # one OS user for each agent: no window of it runs while the hub holds it; beside the manager none
+                # runs on to the end of its turn either (hold_now, owner API 1.336)
+                self.close_held(now=data.get("hold_now") is True)
+            if rhythm:
+                self.sweep_browser()    # before this round's starts: a unit that no open task holds goes first
+                self.sweep_steps()      # and a browser step whose session ended (B5 piece 4)
+            self.browser_waits(data.get("waits"))   # build plan 04, D10: a wait closes the browser, its end opens it
+            self.keep_places(data.get("browser_places"))    # D6: the setup check says a server with no room
+            self.handle_events(events)
+            if rhythm:
+                self.sweep_places()
+                self.doing("session watch")
+                self.watch_runners()
+            self.step = None
+            # an owner's request that the next round serves ends the pause (manager_start)
+            self.loop_wake.wait(self.pause(events, polled))
+            self.loop_wake.clear()
+            return data
+        finally:
+            self._rhythm_due = True     # outside the loop's round, a call of chat_proof or keep_chat counts
 
     def signal(self, window, ids=()):
         """Tell one session that the hub holds messages for it. ids: the pending events that want the signal.
@@ -8212,9 +9781,11 @@ class Helper:
             return
         r = tmux("display-message", "-p", "-t", target, "#{window_id}")
         wid, ids = (r.stdout.strip() if r.returncode == 0 else ""), frozenset(ids)
-        line = self.lines.get(window)
-        if line and line["wid"] is None and line["ids"] is None:
-            line["wid"], line["ids"] = wid, ids     # the runner's own first line (Helper.start) told these messages
+        wlock = getattr(self, "window_lock", None)
+        with wlock if wlock is not None else contextlib.nullcontext():
+            line = self.lines.get(window)
+            if line and line["wid"] is None and line["ids"] is None:
+                line["wid"], line["ids"] = wid, ids     # the runner's own first line (Helper.start) told these messages
         if line and (line["wid"] != wid or not line["ids"] <= ids):
             line = None             # a new window, or the session read what the line told: it took it
         if line and not self.idle_since(window, line["at"]):
@@ -8268,11 +9839,13 @@ class Helper:
         # clock must not read it as older than its own line (report_limit, the untaken report)
         wall = time.time()
         got = send_line(self.agent, window, text)
-        self.signalled[window] = time.monotonic()
-        if got == "typed":
-            self.typed_at[window] = time.monotonic()
-            self.lines[window] = {"wid": wid, "ids": ids, "at": time.monotonic(), "retold": line is not None,
-                                  "reported": False, "text": text, "wall": wall}
+        now_m = time.monotonic()
+        with wlock if wlock is not None else contextlib.nullcontext():
+            self.signalled[window] = now_m
+            if got == "typed":
+                self.typed_at[window] = now_m
+                self.lines[window] = {"wid": wid, "ids": ids, "at": now_m, "retold": line is not None,
+                                      "reported": False, "text": text, "wall": wall}
         self.say(f"{window}: inbox signal {got}{' again' if line else ''}; only read_messages acknowledges delivery")
 
     def fresh_untaken(self, target, ids):
@@ -8360,14 +9933,20 @@ class Helper:
         if first is None and not self.chat_blind(chat):
             self.chat_wait = {}
             return
+        if Helper.window_busy(self, "owner-chat"):
+            return
+        wlock = getattr(self, "window_lock", None)
         wait = self.chat_wait
         if not wait or wait["id"] not in (None, first):     # the one before it was read: this one has its own count
             wait = self.chat_wait = {"id": first, "polls": 0, "stage": 0, "newest": 0}
         elif first is not None:
             wait["id"] = first          # a message to a chat with no tools: the count goes on
         if unread and unread[-1] > wait["newest"]:
-            self.lines.pop("owner-chat", None)      # a new message: the session that stands there is told of it
+            with wlock if wlock is not None else contextlib.nullcontext():
+                self.lines.pop("owner-chat", None)  # a new message: the session that stands there is told of it
             wait["newest"], wait["stage"] = unread[-1], min(wait["stage"], 1)
+        if not getattr(self, "_rhythm_due", True):
+            return
         wait["polls"] += 1
         if wait["polls"] < CHAT_PROOF_POLLS * min(32, 2 ** wait["stage"]):
             return
@@ -8403,12 +9982,16 @@ class Helper:
         longer before its next try (15 seconds, doubled each time up to 5 minutes), because each start of its session
         can ask GitHub for new tokens and the vault for the session's keys.
 
-        The messages of the poll that want a signal are told after its last event, one signal for each window, so
-        that the signal knows every message it tells of (signal). A window with none pending forgets what it was told:
-        its next message is a new one."""
+        When per-window workers are active (`start_workers`), slow per-window work (`outputs`, `control`, `chat_stop`,
+        `stop` and window starts) runs serialized per window in `window_workers` so one slow session never blocks
+        another window or `/events/<agent>` polling. The messages of the poll that want a signal are told after its
+        last event, one signal for each window, so that the signal knows every message it tells of (signal)."""
         self.send_chat_turns()          # owner feature chat_stop: its turn ends reach the hub before its answers
         pending = {ev["id"] for ev in events}
-        self.start_waits = {i: w for i, w in self.start_waits.items() if i in pending}
+        lock = getattr(self, "window_lock", None)
+        inflight = getattr(self, "inflight_events", set())
+        with lock if lock is not None else contextlib.nullcontext():
+            self.start_waits = {i: w for i, w in self.start_waits.items() if i in pending or i in inflight}
         self.wanted = {}
         # the newest pending message of each conversation window: its start guard counts starts for it
         self.newest = {}
@@ -8417,30 +10000,70 @@ class Helper:
             if ev.get("kind") == "conversation" and CONVERSATION_ID.fullmatch(cid):
                 self.newest[f"C-{cid}"] = max(self.newest.get(f"C-{cid}", 0), ev["id"])
         for ev in events:
-            wait, due = self.start_waits.get(ev["id"], (0, 0))
+            with lock if lock is not None else contextlib.nullcontext():
+                if ev["id"] in inflight:
+                    continue
+                wait, due = self.start_waits.get(ev["id"], (0, 0))
             if time.monotonic() < due:
                 continue
+            if getattr(self, "workers_running", False):
+                async_win = self._async_event_window(ev)
+                if async_win is not None:
+                    dispatched_ev = dict(ev, _newest=self.newest.get(async_win, ev["id"])) \
+                        if ev.get("kind") == "conversation" else ev
+                    item = lambda w=async_win, e=dispatched_ev: self._run_window_event(w, e)
+                    item.light = ev.get("kind") in LIGHT_EVENTS
+                    self.dispatch_window(async_win, item, event_id=ev["id"])
+                    continue
             try:
                 self.doing(f"{ev.get('kind')} event", ev.get("task"))
                 self.handle(ev)
-                self.start_waits.pop(ev["id"], None)
+                with lock if lock is not None else contextlib.nullcontext():
+                    self.start_waits.pop(ev["id"], None)
             except Exception as e:
-                if ev.get("kind") == "task":
+                # an update that holds the session gate, or waits for its turn (Updating), fails no start: the event
+                # stays pending, and this helper or the restarted one starts it at a later round
+                if ev.get("kind") == "task" and not isinstance(e, Updating):
                     wait = min(300, wait * 2 or 15)
-                    self.start_waits[ev["id"]] = (wait, time.monotonic() + wait)
+                    with lock if lock is not None else contextlib.nullcontext():
+                        self.start_waits[ev["id"]] = (wait, time.monotonic() + wait)
                     # A list that tmux did not give says nothing about the task's window, so no start failed
                     # (windows). One that it still does not give at the longest wait is a tmux that stays broken
                     # (a client and a server of two versions, a socket that it may not open): the requester hears it.
                     if not isinstance(e, Silent) or wait >= 300:
                         self.report_start(ev.get("task"), str(e)[:200] if isinstance(e, Refused) else type(e).__name__)
                 self.say(f"event {ev['id']} remains pending: {type(e).__name__}" +
-                         (f"; next try in {wait} s" if ev.get("kind") == "task" else ""))
+                         (f"; next try in {wait} s" if ev.get("kind") == "task" and not isinstance(e, Updating) else ""))
         self.chat_stop_flush(events)
-        for window in [w for w in self.lines if w not in self.wanted]:
-            self.lines.pop(window)
-        if self.manager_untaken is not None and not self.manager_untaken & self.wanted.get("manager", set()):
+        with lock if lock is not None else contextlib.nullcontext():
+            stale_lines = [w for w in list(self.lines) if w not in self.wanted and not Helper.window_busy(self, w)]
+            for window in stale_lines:
+                self.lines.pop(window, None)
+        if self.manager_untaken is not None and not Helper.window_busy(self, "manager") and \
+                not self.manager_untaken & self.wanted.get("manager", set()):
             self.manager_untaken = None     # B3: the messages of that line were read; a later one starts it fresh again
         for window, ids in self.wanted.items():
+            if getattr(self, "workers_running", False):
+                sig_set = getattr(self, "_signal_queued", None)
+                frozen = frozenset(ids)
+                with lock if lock is not None else contextlib.nullcontext():
+                    if sig_set is not None and window in sig_set:
+                        continue
+                    if sig_set is not None:
+                        sig_set.add(window)
+
+                def _run_sig(w=window, msg_ids=frozen):
+                    try:
+                        self.signal(w, msg_ids)
+                    except Exception as e:
+                        self.say(f"{w}: inbox signal failed: {type(e).__name__}")
+                    finally:
+                        with lock if lock is not None else contextlib.nullcontext():
+                            if sig_set is not None:
+                                sig_set.discard(w)
+                _run_sig.light = True
+                self.dispatch_window(window, _run_sig)
+                continue
             try:
                 self.signal(window, ids)
             except Exception as e:      # the messages stay pending in the hub, and the next poll tells them
@@ -8508,6 +10131,18 @@ class Helper:
             return
         window = "owner-chat"
         self.chat_served = chat.get("tools")
+        if not getattr(self, "_rhythm_due", True):
+            return
+        if not chat.get("warm") or not generation or Helper.window_busy(self, window):
+            return
+        if getattr(self, "workers_running", False):
+            chat_snap = dict(chat)
+            self.dispatch_window(window, lambda c=chat_snap, g=generation: self._keep_chat_body(c, g))
+            return
+        self._keep_chat_body(chat, generation)
+
+    def _keep_chat_body(self, chat, generation):
+        window = "owner-chat"
         if not chat.get("warm") or not generation:
             return
         try:
@@ -8621,62 +10256,79 @@ class Helper:
                 if existing != expected or self.conversation_switched(window):
                     tmux("kill-window", "-t", f"={self.session}:={window}", check=True)
             if window not in self.look_sure():
-                if len([w for w in self.look_sure() if CONVERSATION_WINDOW.fullmatch(w)]) >= CONVERSATION_WINDOWS and \
-                        not self.free_conversation_slot(window):
-                    raise Refused(f"{CONVERSATION_WINDOWS} conversation windows are open; {window} waits for one")
-                installing = closed_installing()
-                if installing and (self.conversation_modes or {}).get(cid) != "tools":
-                    # AUTONOMY.md P10: no start and no new credential while its runtime downloads; the hub holds the
-                    # message, and the first poll after the install starts the window
-                    raise Installing(f"{window} waits for Claude Code {installing}, which this helper installs")
-                if (self.conversation_modes or {}).get(cid) == "tools":
-                    programs_wait(self.agent)       # its MCP programs install first: no start, no credential yet
-                if not self.conversation_may_start(window, self.newest.get(window, ev["id"])):
-                    return
-                code, data = http("POST", f"/helper/conversations/{self.agent}/{cid}/start", {})
-                if code != 200:
-                    raise Refused(f"the hub did not give the start of {window} ({code}): {data.get('error', '')}")
-                if data.get("closed") is False:
-                    # AUTONOMY.md P2: a role with tools on runs with this agent's own tools, as a task session does,
-                    # with a session id by which its records reach the hub
-                    if (data.get("mode") == LOCKED_MODE) != locked_start(data.get("shell_off")):
-                        # b5-privacy.md, R7: a locked window starts only from the hub's locked start, and never with
-                        # this agent's own tools
-                        raise Refused(f"the hub's start of {window} names mode {data.get('mode')} with another start")
-                    session = str(uuid.uuid4())
-                    try:
-                        self.start(window, lambda: conversation_work_command(
-                            self.agent, self.run_conf(), extra["generation"], cid, data.get("token"),
-                            data.get("prompt"), session, env=session_env(
+                slot_lock = getattr(self, "conversation_slot_lock", None)
+                wlock = getattr(self, "window_lock", None)
+                newest_ev = ev.get("_newest", self.newest.get(window, ev["id"]))
+                with slot_lock if slot_lock is not None else contextlib.nullcontext():
+                    if len([w for w in self.look_sure() if CONVERSATION_WINDOW.fullmatch(w)]) >= CONVERSATION_WINDOWS and \
+                            not self.free_conversation_slot(window):
+                        raise Refused(f"{CONVERSATION_WINDOWS} conversation windows are open; {window} waits for one")
+                    installing = closed_installing()
+                    if installing and (self.conversation_modes or {}).get(cid) != "tools":
+                        # AUTONOMY.md P10: no start and no new credential while its runtime downloads; the hub holds the
+                        # message, and the first poll after the install starts the window
+                        raise Installing(f"{window} waits for Claude Code {installing}, which this helper installs")
+                    if (self.conversation_modes or {}).get(cid) == "tools":
+                        programs_wait(self.agent)       # its MCP programs install first: no start, no credential yet
+                    if not self.conversation_may_start(window, newest_ev):
+                        return
+                    code, data = http("POST", f"/helper/conversations/{self.agent}/{cid}/start", {})
+                    if code != 200:
+                        raise Refused(f"the hub did not give the start of {window} ({code}): {data.get('error', '')}")
+                    conv_opts = {"@fleet_conversation": data["mode"]} if data.get("mode") else None
+                    if data.get("closed") is False:
+                        # AUTONOMY.md P2: a role with tools on runs with this agent's own tools, as a task session does,
+                        # with a session id by which its records reach the hub
+                        if (data.get("mode") == LOCKED_MODE) != locked_start(data.get("shell_off")):
+                            # b5-privacy.md, R7: a locked window starts only from the hub's locked start, and never with
+                            # this agent's own tools
+                            raise Refused(f"the hub's start of {window} names mode {data.get('mode')} with another start")
+                        session = str(uuid.uuid4())
+
+                        def conv_cmd():
+                            klock = getattr(self, "kit_lock", None)
+                            with klock if klock is not None else contextlib.nullcontext():
+                                self.sync_checkout(None)
+                            env = session_env(
                                 self.agent, self.conf, "task", task_place(self.agent, extra["generation"], window),
-                                closed=isinstance(data.get("shell_off"), dict)),
-                            opening=data.get("opening"), rules=data.get("rules"),
-                            closed=data.get("shell_off")),     # support plan F1
-                            cid, extra["generation"], session, needs="none")
-                    except Installing:      # an MCP program installs: no window started, so the guard counts none
-                        last, count = self.conversation_starts[window]
-                        self.conversation_starts[window] = (last, count - 1)
-                        raise
-                else:
-                    if data.get("mode") is not None and data.get("mode") != "closed" and \
-                            not narrowed_mode(data.get("mode")):
-                        # never a window with tools for a start that this helper does not know (person access plan)
-                        raise Refused(f"the hub's start of {window} names a mode that this helper does not know: "
-                                      f"{data.get('mode')}")
-                    try:
-                        command = conversation_command(self.agent, self.run_conf(), extra["generation"], cid,
-                                                       data.get("url") or HUB + str(data.get("path") or ""),
-                                                       data.get("token"), data.get("prompt"),
-                                                       runtime=data.get("runtime"), version=data.get("version"),
-                                                       mode=data.get("mode"))
-                    except Installing:      # no window started, so the start guard counts no start
-                        last, count = self.conversation_starts[window]
-                        self.conversation_starts[window] = (last, count - 1)
-                        raise
-                    self.start(window, command, cid, extra["generation"])
-                if data.get("mode"):        # how it started, which Helper.retire_conversations holds to the hub's
-                    tmux("set-option", "-w", "-t", f"={self.session}:={window}", "@fleet_conversation", data["mode"])
-                self.conversation_seen[window] = time.monotonic()
+                                closed=isinstance(data.get("shell_off"), dict))
+                            with klock if klock is not None else contextlib.nullcontext():
+                                return conversation_work_command(
+                                    self.agent, self.run_conf(), extra["generation"], cid, data.get("token"),
+                                    data.get("prompt"), session, env=env,
+                                    opening=data.get("opening"), rules=data.get("rules"),
+                                    closed=data.get("shell_off"))     # support plan F1
+
+                        conv_cmd._syncs_kit = True
+                        try:
+                            self.start(window, conv_cmd, cid, extra["generation"], session, needs="none", options=conv_opts)
+                        except Installing:      # an MCP program installs: no window started, so the guard counts none
+                            with wlock if wlock is not None else contextlib.nullcontext():
+                                last, count = self.conversation_starts[window]
+                                self.conversation_starts[window] = (last, count - 1)
+                            raise
+                    else:
+                        if data.get("mode") is not None and data.get("mode") != "closed" and \
+                                not narrowed_mode(data.get("mode")):
+                            # never a window with tools for a start that this helper does not know (person access plan)
+                            raise Refused(f"the hub's start of {window} names a mode that this helper does not know: "
+                                          f"{data.get('mode')}")
+                        try:
+                            command = conversation_command(self.agent, self.run_conf(), extra["generation"], cid,
+                                                           data.get("url") or HUB + str(data.get("path") or ""),
+                                                           data.get("token"), data.get("prompt"),
+                                                           runtime=data.get("runtime"), version=data.get("version"),
+                                                           mode=data.get("mode"))
+                        except Installing:      # no window started, so the start guard counts no start
+                            with wlock if wlock is not None else contextlib.nullcontext():
+                                last, count = self.conversation_starts[window]
+                                self.conversation_starts[window] = (last, count - 1)
+                            raise
+                        self.start(window, command, cid, extra["generation"], options=conv_opts)
+                    if data.get("mode"):        # how it started, which Helper.retire_conversations holds to the hub's
+                        tmux("set-option", "-w", "-t", f"={self.session}:={window}", "@fleet_conversation", data["mode"])
+                with wlock if wlock is not None else contextlib.nullcontext():
+                    self.conversation_seen[window] = time.monotonic()
                 tools = " locked, for a person's work" if data.get("mode") == LOCKED_MODE else \
                     " with the agent's own tools" if data.get("closed") is False else ""
                 self.say(f"{window}: conversation session started{tools}; the agent's read and reply are still pending")
@@ -8712,35 +10364,44 @@ class Helper:
                 # default_model), which is fresher than this helper's reading of up to six hours
                 runner = app_server_task(self.conf, needs)
 
-                def command():          # after the checkout's sync, which Helper.start runs first
+                def command():          # sync_checkout takes KIT_LOCK itself; team.json reads need none (F4)
+                    klock = getattr(self, "kit_lock", None)
+                    if needs:
+                        self.sync_checkout(extra.get(lifecycle.CONFIG_HEAD))
                     conf = self.runner_conf(needs) if runner else self.run_conf()
                     # A start that this machine's own files refuse asks nobody first: not the hub, the vault, GitHub
                     # or a mint server (decision D24). Its cause is told once (report_start), as before.
                     start_refusal(self.agent, conf)
-                    programs_wait(self.agent)       # its MCP programs install first: no credential, no vault read yet
+                    programs_wait(self.agent)   # its MCP programs install first: no credential, no vault read yet
                     closed = extra.get("shell_off")
                     program = closed_start(conf, closed) if isinstance(closed, dict) or shell_off(conf) else None
                     if program:     # AUTONOMY.md P10, as a closed conversation: no browser, credential or mint token
                         closed_program(*program)    # while the program that it runs downloads (Installing)
-                    # build plan 04 (S2): on Linux, the agent's own browser runs before its session starts, and ends
-                    # again when the rest of the start fails, so that no Chrome waits for a session that never comes;
-                    # a colleague's browser step gets a Chrome of its own instead (B5 piece 4, task_browser)
                     browser = self.task_browser(task, extra, needs)
                     try:
                         token = session_credential(self.agent, "task", extra.get("generation", ""), task=task,
                                                    attempt=extra.get("attempt", 1))
+                        is_closed = isinstance(extra.get("shell_off"), dict)
                         env = session_env(self.agent, self.conf, "task",
                                           task_place(self.agent, extra.get("generation"), task),
-                                          closed=isinstance(extra.get("shell_off"), dict),
+                                          closed=is_closed,
                                           attempt=extra.get("attempt", 1), window=task)
-                        started = session_command(self.agent, conf, ev["text"],
-                            task=task, needs=needs, attempt=extra.get("attempt",1),
-                            generation=extra.get("generation",""), session=session, token=token, env=env,
-                            opening=extra.get("opening"), rules=extra.get("rules"),
-                            closed=extra.get("shell_off"),    # support plan F1: the hub's closed start
-                            browser=browser, minted=mint_tokens(self.agent, task, extra.get("attempt", 1), env,  # F3
-                                               closed=extra["shell_off"] if isinstance(extra.get("shell_off"), dict)
-                                               else {} if shell_off(self.conf) else None, held=self.jobs_held))
+                        if getattr(self, "ipc_sock_path", None) and not (is_closed or shell_off(self.conf)):
+                            # the helper's socket for the stage of its outputs before deliver_result (its hook)
+                            token_ipc = ipc_token(self.agent, extra.get("generation", ""), task,
+                                                  extra.get("attempt", 1))
+                            if token_ipc:
+                                env.update(FLEET_HELPER_SOCK=self.ipc_sock_path, FLEET_HELPER_TOKEN=token_ipc)
+                        minted = mint_tokens(self.agent, task, extra.get("attempt", 1), env,  # F3
+                                             closed=extra["shell_off"] if is_closed
+                                             else {} if shell_off(self.conf) else None, held=self.jobs_held)
+                        with klock if klock is not None else contextlib.nullcontext():
+                            started = session_command(self.agent, conf, ev["text"],
+                                task=task, needs=needs, attempt=extra.get("attempt",1),
+                                generation=extra.get("generation",""), session=session, token=token, env=env,
+                                opening=extra.get("opening"), rules=extra.get("rules"),
+                                closed=extra.get("shell_off"),    # support plan F1: the hub's closed start
+                                browser=browser, minted=minted)
                         # on a Mac, in its own box (R21); the app-server runner runs the program of APP_SERVER_RUNTIME,
                         # and a primary task there keeps the write limits of its workspace-write in the box
                         return mac_task_box(self.agent, task, session, started,
@@ -8748,15 +10409,16 @@ class Helper:
                                             runtime=APP_SERVER_RUNTIME if runner else conf.get("runtime"),
                                             confined=bool(runner) and needs != "screen")
                     except BaseException:
-                        # a Chrome that this start kept as it ran keeps the task's pages for its next try, and the
-                        # sweep stops it where no window comes (sweep_browser); a browser step ends whole
                         if extra.get("browser_step") is True:
                             self.step_browser_end(task, extra.get("attempt", 1))
                         elif browser and self.__dict__.get("browser_kept") != task:
                             self.browser_close()
                         raise
-                self.start(task, command, extra.get("attempt",1), extra.get("generation",""), session, needs=needs,
-                           config_head=extra.get(lifecycle.CONFIG_HEAD))     # the hub's own commit (design P3)
+                command._syncs_kit = True
+                btlock = getattr(self, "browser_task_lock", None) if linux_browser(needs) else None
+                with btlock if btlock is not None else contextlib.nullcontext():
+                    self.start(task, command, extra.get("attempt",1), extra.get("generation",""), session, needs=needs,
+                               config_head=extra.get(lifecycle.CONFIG_HEAD))     # the hub's own commit (design P3)
                 self.say(f"{task}: session started, attempt {extra.get('attempt',1)}")
                 if task in self.lines:      # its runner's first turn is the helper's line for this event (start)
                     self.want(task, ev["id"])
@@ -8814,25 +10476,44 @@ class Helper:
                 names = self.look_known()
                 if names is None or task in names:      # its session may still write there: the event comes again
                     raise Refused(f"{task}: its clones wait until its window is gone")
-                drop_place(place, self.say)
+                lc = getattr(self, "lifecycle", None)
+                with lc.session_start() if lc else contextlib.nullcontext():
+                    drop_place(place, self.say)
         elif kind in JOB_KINDS:
-            # plan C7: the ack comes first, so a helper that starts again never runs this job a second time, and the
-            # job is in each poll's list from here until the hub took its report
+            # The job counts as outside work BEFORE its ack (begin_outside), so an update that runs (Updating) leaves
+            # the event pending for the restarted helper and never holds an acknowledged job in jobs_held. The count
+            # has one owner (OutsideHold): this call while the job runs in it, or the job's own thread once it started.
             job = extra.get("job")
-            self.jobs_held[job] = None
+            olog = getattr(self, "outside_lock", None)
+            with olog if olog is not None else contextlib.nullcontext():
+                already = (job in getattr(self, "requests", {})) if kind == "request" else \
+                    (job in self.__dict__.setdefault("signins", set())) if (kind == "signin" and sys.platform != "darwin") \
+                    else False
+            hold = None
+            if not already:
+                self.begin_outside()
+                hold = OutsideHold(self.end_outside)
+                self.jobs_held[job] = None
             try:
-                code, _ = http("POST", f"/helper/ack/{self.agent}", {"ids": [ev["id"]]})
-            except (urllib.error.URLError, OSError, ValueError):
-                code = None
-            if code != 200:
-                self.jobs_held.pop(job, None)
-                raise Refused("the hub did not take the ack of a job, so it does not run; the next poll tries again")
-            if kind == "request":
-                self.request_job(task, extra)
-            elif kind == "signin" and sys.platform != "darwin":
-                self.signin_job(task, extra)    # plan 04, S5: the fill in the agent's own browser takes up to a minute
-            else:
-                self.login_job(kind, task, extra)
+                try:
+                    code, _ = http("POST", f"/helper/ack/{self.agent}", {"ids": [ev["id"]]})
+                except (urllib.error.URLError, OSError, ValueError):
+                    code = None
+                if code != 200:
+                    if hold:
+                        self.jobs_held.pop(job, None)
+                    raise Refused("the hub did not take the ack of a job, so it does not run; the next poll tries again")
+                if already:
+                    return
+                if kind == "request":
+                    self.request_job(task, extra, outside=hold)
+                elif kind == "signin" and sys.platform != "darwin":
+                    self.signin_job(task, extra, outside=hold)
+                else:
+                    self.login_job(kind, task, extra, outside=False)
+            finally:
+                if hold and not hold.handed:
+                    hold.end()
         elif kind == "deposit":
             self.deposit(extra)
         elif kind == "withdraw":
@@ -8902,9 +10583,11 @@ class Helper:
                 raise Refused("invalid MCP package check") from None
             ready = package_ready(package)
             found = ready["program"][-1] if ready else None
-            install = None if ready else PACKAGE_INSTALLS.get(package_folder(package))
-            error = install.get("error") if install else None
-            if error and install.get("check"):      # a pinned tool that did not start: each start runs it again
+            with PACKAGE_INSTALLS_LOCK:
+                install = None if ready else PACKAGE_INSTALLS.get(package_folder(package))
+                error = install.get("error") if install else None
+                install_chk = bool(install and install.get("check"))
+            if error and install_chk:               # a pinned tool that did not start: each start runs it again
                 error += "; the next task session checks this again"
             self.say(f"MCP server package {package['name']} {package['version']}: " +
                      (f"in place at {found}" if found else f"its install failed: {error}" if error else
@@ -8929,19 +10612,8 @@ class Helper:
         ref, token = extra.get("task"), extra.get("outputs")
         if not (isinstance(ref, str) and re.fullmatch(r"T-[1-9][0-9]*", ref) and isinstance(token, str)):
             raise Refused("invalid outputs request")
-        # folder: the agent's own work is in the task's folder here, so a send with no file in it clears the folder at
-        # the hub; a machine without it (an agent that moved, where Fleet made only computer-use/) changes nothing
-        # there (the hub's outputs_sentence)
-        folder = output_folder_held(KIT, ref)
-        for _ in range(2):              # a second round when the hub lost the bytes meanwhile (409 "missing")
-            files, skipped = self.send_blobs(*collect_outputs(KIT, ref, blobs=True))
-            if files is None:           # a hub of before R15: the bytes in the list, as before
-                files, skipped = collect_outputs(KIT, ref)
-            code, data = http("POST", f"/helper/outputs/{self.agent}",
-                              {"outputs": token, "task": ref, "files": files, "skipped": skipped, "folder": folder},
-                              timeout=120)
-            if not (code == 409 and isinstance(data, dict) and data.get("missing")):
-                break
+        code, data, files, skipped = Helper.outputs_post(self, ref, f"/helper/outputs/{self.agent}",
+                                                         {"outputs": token, "task": ref})
         if code >= 500:         # before, a 503 acknowledged the event, and the task's files were lost
             raise Refused(f"{ref}: the hub could not take the output files now ({code}); the next poll sends them")
         if code != 200:
@@ -8950,6 +10622,26 @@ class Helper:
             self.say(f"{ref}: the hub no longer waits for these output files")
         else:
             self.say(f"{ref}: sent {len(files)} output file(s)" + (f", {len(skipped)} not sent" if skipped else ""))
+
+    def outputs_post(self, ref, path, body):
+        """Send task `ref`'s outputs folder to the hub as it is now, for a delivery or a send before it (send_outputs)
+        and for a stage (preupload_outputs): each file's bytes to the hub's store first (send_blobs, R15), then the
+        folder's list by SHA-256, in a POST of `path` with `body`; to a hub of before R15, the bytes in the list
+        (base64). A second round when the hub lost bytes meanwhile (409 `missing`). (code, data, files, skipped). No
+        lock: since R15 no move of the checkout sets a task's files aside, so no Fleet update waits for a send, which
+        can take minutes, nor a send for an update."""
+        # folder: the agent's own work is in the task's folder here, so a send with no file in it clears the folder at
+        # the hub; a machine without it (an agent that moved, where Fleet made only computer-use/) changes nothing
+        # there (the hub's outputs_sentence)
+        folder = output_folder_held(KIT, ref)
+        for _ in range(2):              # a second round when the hub lost the bytes meanwhile (409 "missing")
+            files, skipped = self.send_blobs(*collect_outputs(KIT, ref, blobs=True))
+            if files is None:           # a hub of before R15: the bytes in the list, as before
+                files, skipped = collect_outputs(KIT, ref)
+            code, data = http("POST", path, dict(body, files=files, skipped=skipped, folder=folder), timeout=120)
+            if not (code == 409 and isinstance(data, dict) and data.get("missing")):
+                break
+        return code, data, files, skipped
 
     def send_blobs(self, files, skipped):
         """The bytes of each file of collect_outputs(blobs=True) to the hub's store (send_blob, R15): ([{path, sha256}]
@@ -9151,7 +10843,8 @@ class Helper:
         session has asked for the list."""
         if self.conf.get("role") != "manager":
             return
-        why = "its team tools changed" if self.lifecycle.tools_changed else self.manager_text_changed()
+        lc = getattr(self, "lifecycle", None)
+        why = "its team tools changed" if (lc and lc.tools_changed) else self.manager_text_changed()
         if not why:
             return
         if self.manager_due or self.manager_left or self.manager_retiring is not None or self.outdated():
@@ -9824,7 +11517,7 @@ class Helper:
         the rule that a release waits for), a line given to it since that reading, or its runner's own state. Every
         task window waits while the hub gives no reading (an older hub, or a poll that failed) or tmux gives no
         list."""
-        if self.outside > 0 or self.manager_lock is not None:
+        if self.outside > 0 or self.manager_lock is not None or Helper.has_inflight(self):
             return True
         names = self.look_known()
         if names is None:
@@ -10311,12 +12004,17 @@ class Helper:
             return False
 
     def manage(self):
-        """One round of the standing manager session in the helper's loop. Its start is due (manager_due) when the
-        helper's start found no window, when this round finds none (manager_gone), when this helper closed the
-        previous runtime's session after a switch, or when the owner pressed the control that the hub's manager_down
-        warning carries (owner feature manager_start); it is tried at most each 10 seconds, and it stays due until a
-        start succeeds, also when a later step of the round fails. A session of its start that ends before it came up
-        is a failed start too (owner-contact plan B3, manager_start_failed)."""
+        """One round of the standing manager session in the helper's loop."""
+        if self.conf.get("role") != "manager":
+            return
+        if Helper.window_busy(self, "manager"):
+            return
+        if getattr(self, "workers_running", False):
+            self.dispatch_window("manager", self._manage_body)
+            return
+        self._manage_body()
+
+    def _manage_body(self):
         self.restart_for_tools()
         if self.conf.get("role") == "manager":
             self.manager_came_up()
@@ -10360,15 +12058,24 @@ class Helper:
         message, so a window that ends before its read would start again at every poll. For the same newest message
         it starts twice; then it says why once and starts again only for a newer message. A new helper (a sign-in, a
         settings change, a runtime change) starts fresh."""
-        last, count = self.conversation_starts.get(window, (None, 0))
-        if newest == last and count >= 2:
-            if count == 2:
-                self.conversation_starts[window] = (newest, 3)
-                self.say(f"{window}: started twice for the same message and ended before its read both times; it "
-                         f"starts again on a newer message of this conversation")
-            return False
-        self.conversation_starts[window] = (newest, count + 1 if newest == last else 1)
-        return True
+        wlock = getattr(self, "window_lock", None)
+        with wlock if wlock is not None else contextlib.nullcontext():
+            last, count = self.conversation_starts.get(window, (None, 0))
+            if newest == last and count >= 2:
+                if count == 2:
+                    self.conversation_starts[window] = (newest, 3)
+                    told = True
+                else:
+                    told = False
+                ok = False
+            else:
+                self.conversation_starts[window] = (newest, count + 1 if newest == last else 1)
+                told = False
+                ok = True
+        if told:
+            self.say(f"{window}: started twice for the same message and ended before its read both times; it "
+                     f"starts again on a newer message of this conversation")
+        return ok
 
     def conversation_kind(self, window):
         """How a conversation window started (AUTONOMY.md P2): "tools", "closed", or "" for one from before
@@ -10404,10 +12111,14 @@ class Helper:
         is not an older hub."""
         if self.conversations is False:
             return
+        wlock = getattr(self, "window_lock", None)
         open_windows = [w for w in self.look() if CONVERSATION_WINDOW.fullmatch(w)]
-        for window in [w for w in self.conversation_seen if w not in open_windows]:
-            self.conversation_seen.pop(window, None)
+        with wlock if wlock is not None else contextlib.nullcontext():
+            for window in [w for w in list(self.conversation_seen) if w not in open_windows and not Helper.window_busy(self, w)]:
+                self.conversation_seen.pop(window, None)
         for window in open_windows:
+            if Helper.window_busy(self, window):
+                continue
             modes = getattr(self, "conversation_modes", None)
             narrowed = isinstance(modes, dict) and narrowed_mode(modes.get(window[2:]))
             locked = isinstance(modes, dict) and modes.get(window[2:]) == LOCKED_MODE
@@ -10416,12 +12127,8 @@ class Helper:
             except Silent:
                 continue        # tmux did not say how it started: this round closes nothing of it
             if narrowed and switched:
-                # the person access plan, section 7: the person's access was narrowed, so a window of another mode
-                # ends at once, in the middle of a turn too: its shell and its tokens must not outlive the list
                 why = "its person's access was narrowed"
             elif locked and switched:
-                # b5-privacy.md, R7: people are apart now, so a window with this agent's own tools ends at once, in
-                # the middle of a turn too: its shell must not read another person's work
                 why = "its person's work runs locked now"
             elif switched and not self.turn_running(window):
                 why = "its conversation runs another way now"
@@ -10430,25 +12137,32 @@ class Helper:
                     continue
                 why = "its conversation is not open any more"
             else:
-                quiet = time.monotonic() - max(self.conversation_seen.setdefault(window, time.monotonic()),
-                                               self.signalled.get(window, 0))
+                with wlock if wlock is not None else contextlib.nullcontext():
+                    seen_at = self.conversation_seen.setdefault(window, time.monotonic())
+                    sig_at = self.signalled.get(window, 0)
+                quiet = time.monotonic() - max(seen_at, sig_at)
                 if quiet <= CONVERSATION_IDLE:
                     continue
                 why = f"{CONVERSATION_IDLE // 60} quiet minutes"
             tmux("kill-window", "-t", f"={self.session}:={window}")
-            self.conversation_seen.pop(window, None)
+            with wlock if wlock is not None else contextlib.nullcontext():
+                self.conversation_seen.pop(window, None)
             self.say(f"{window}: closed, {why}; the next message of this person starts a new window")
 
     def free_conversation_slot(self, wanted):
         """A conversation that waits for a window takes the slot of the least recently used open one that runs no
         turn and has nothing unread (plan C5), instead of waiting for a clock to close it. True when one closed."""
-        quiet = [w for w in self.look() if CONVERSATION_WINDOW.fullmatch(w) and w != wanted and w not in self.newest
-                 and (self.screens.get(w) or {}).get("class") == "idle" and not self.background_open(w)]
-        if not quiet:
-            return False
-        window = min(quiet, key=lambda w: max(self.conversation_seen.get(w, 0), self.signalled.get(w, 0)))
+        wlock = getattr(self, "window_lock", None)
+        candidates = [w for w in self.look() if CONVERSATION_WINDOW.fullmatch(w) and w != wanted
+                      and not Helper.window_busy(self, w) and w not in self.newest and not self.background_open(w)]
+        with wlock if wlock is not None else contextlib.nullcontext():
+            quiet = [w for w in candidates if (self.screens.get(w) or {}).get("class") == "idle"]
+            if not quiet:
+                return False
+            window = min(quiet, key=lambda w: max(self.conversation_seen.get(w, 0), self.signalled.get(w, 0)))
         tmux("kill-window", "-t", f"={self.session}:={window}")
-        self.conversation_seen.pop(window, None)
+        with wlock if wlock is not None else contextlib.nullcontext():
+            self.conversation_seen.pop(window, None)
         self.say(f"{window}: closed for {wanted}, which waited for a window; it was idle with nothing unread")
         return True
 
@@ -10459,6 +12173,16 @@ class Helper:
         tell_owner) goes on, and so does a chat without a recorded conversation or with a program that cannot be read:
         the hub holds new chats until this window and every process of it are gone. Its conversation and record stay
         for a switch back."""
+        if Helper.window_busy(self, "owner-chat"):
+            return
+        if getattr(self, "workers_running", False):
+            if not self.retired_left and self.conf.get("role") == "manager":
+                return
+            self.dispatch_window("owner-chat", self._retire_old_chat_body)
+            return
+        self._retire_old_chat_body()
+
+    def _retire_old_chat_body(self):
         if self.retired_left:           # processes of the closed chat that did not end yet: the existing cleanup
             quiet, _, left = self.quiesce("owner-chat", "", keep_runtime=False, also=self.retired_left)
             self.retired_left = {} if quiet else self.task_work("owner-chat", "", False, also=self.retired_left)
@@ -10528,6 +12252,12 @@ class Helper:
             return False
         return (self.screens.get(task) or {}).get("class") != "idle"
 
+    def _record_interrupt_keys(self, window, count):
+        self.interrupt_keys = count
+        by_win = getattr(self, "_interrupt_keys_by_window", None)
+        if by_win is not None:
+            by_win[window] = count
+
     def interrupt(self, window):
         """End the running turn of a window and keep its session: the helper gives the window's runner a cancel
         (runner_io), and no key goes into the window (architecture item R18: until then Esc three times, or Ctrl-C to
@@ -10536,8 +12266,10 @@ class Helper:
         once for a session with no running turn, and when the runner says idle with one more cancel or turn end than
         before the cancel; then the window's newest records go to the hub. A window whose runner says nothing of its
         state is not confirmed: a stop closes it anyway (control). interrupt_keys: the cancels that this call gave the
-        session (owner feature chat_stop: a press of Stop cut a turn only when one went)."""
-        self.interrupt_keys = 0
+        session (owner feature chat_stop: a press of Stop cut a turn only when one went). Its waits are event-driven
+        `threading.Event.wait` steps on the window's worker."""
+        keys_sent = 0
+        Helper._record_interrupt_keys(self, window, 0)
         if window not in self.look_sure():      # a tmux with no answer is no "no session"
             return True, "no session was running"
         state = runner_state(self.agent, window)
@@ -10550,12 +12282,17 @@ class Helper:
                 self.tailer.flush(window)
             return True, "no turn was running"
         before = (state.get("turns") or 0, state.get("cancels") or 0)
+        wake = Helper._window_wake_event(self, window)
         for _ in range(2):
             send_line(self.agent, window, None, kind="cancel")
-            self.interrupt_keys += 1
+            keys_sent += 1
+            Helper._record_interrupt_keys(self, window, keys_sent)
             deadline = time.monotonic() + INTERRUPT_WAIT
+            step = INTERRUPT_FIRST_STEP
             while time.monotonic() < deadline:
-                time.sleep(0.25)
+                if wake.wait(min(step, max(0.0, deadline - time.monotonic()))):
+                    break
+                step = INTERRUPT_STEP
                 if self.gone(window):
                     return True, "the session ended"
                 now = runner_state(self.agent, window)
@@ -10639,23 +12376,36 @@ class Helper:
             ended += len(work) - len(left)
         return False, ended, ", ".join(f"{pid} {args[:60]}" for pid, args in list(work.items())[:5])
 
-    def request_job(self, task, extra):
+    def request_job(self, task, extra, outside=True):
         """call_api: the vault sends a request for a hub job. It runs in a thread of its own, as a check does, so that
         a pause or stop of its task is served while it runs (control has the vault end it). No Fleet update restarts
         the helper until the report is sent. An event that comes again while its job runs starts nothing: the vault
-        would answer that it does not know the outcome, and that answer could come first."""
+        would answer that it does not know the outcome, and that answer could come first. outside: True, and the job
+        counts itself as outside work (begin_outside); or the OutsideHold of handle(), which its thread takes over."""
         job = extra.get("job")
         with self.outside_lock:
             if job in self.requests:
-                return
-        self.begin_outside()
+                return          # a count of the caller's (OutsideHold) stays the caller's, which ends it
+        hold = outside if isinstance(outside, OutsideHold) else None
+        if hold is None:
+            self.begin_outside()
+            hold = OutsideHold(self.end_outside)
         with self.outside_lock:
             self.requests[job] = task
         limit = extra.get("timeout")       # plan C7: the request's own time for the service, which the vault gives it
         limit = limit if isinstance(limit, (int, float)) and not isinstance(limit, bool) and limit > 0 else None
-        threading.Thread(target=self.request_thread, args=(task, job, limit), daemon=True, name=f"request-{job}").start()
+        try:
+            threading.Thread(target=self.request_thread, args=(task, job, limit, hold), daemon=True,
+                             name=f"request-{job}").start()
+        except BaseException:           # no thread: the count stays its owner's, and the job is not running
+            with self.outside_lock:
+                self.requests.pop(job, None)
+            if hold is not outside:
+                hold.end()
+            raise
+        hold.handed = True              # the thread ends it
 
-    def request_thread(self, task, job, limit=None):
+    def request_thread(self, task, job, limit=None, hold=None):
         try:
             try:
                 report = do_request(self.agent, job, limit)
@@ -10673,7 +12423,10 @@ class Helper:
         finally:
             with self.outside_lock:
                 self.requests.pop(job, None)
-            self.end_outside()
+            if hold is not None:
+                hold.end()
+            else:
+                self.end_outside()
 
     def post_job(self, job, report):
         """Send the report of a request job, in its own thread. Without an answer of the hub, send the same report
@@ -10846,6 +12599,9 @@ class Helper:
         correction, after the answer's send failed; its poll then never gives the event again (a helper with no kept
         answer would send Esc into the correction's turn), and the answer, with the cut turn's reads, comes here. One
         that the hub does not take stays for the next pass."""
+        window = "manager" if self.conf.get("role") == "manager" else "owner-chat"
+        if Helper.window_busy(self, window):
+            return
         here = {(ev.get("extra") or {}).get("stop") for ev in events if ev.get("kind") == "chat_stop"}
         for key, answer in load_chat_stop_answers(self.agent).items():
             if not isinstance(answer, dict) or answer.get("stop") in here:
@@ -10982,7 +12738,9 @@ class Helper:
             if self.manager_turn_end + self.hub_offset > float(extra.get("created") or 0):
                 return True, "its turn ended before the interrupt", False
         confirmed, detail = self.interrupt(window)
-        cut = self.interrupt_keys > 0       # "no turn was running" and "no session was running" sent no key
+        by_win = getattr(self, "_interrupt_keys_by_window", None)
+        keys_sent = by_win.get(window, self.interrupt_keys) if by_win is not None else self.interrupt_keys
+        cut = keys_sent > 0             # "no turn was running" and "no session was running" sent no key
         if confirmed and cut and not self.feeds_of(window) and not self.gone(window):
             confirmed, detail = self.chat_file_quiet(generation, detail)
         return confirmed, detail, cut
@@ -10995,13 +12753,15 @@ class Helper:
         path = self.chat_binding(self.conf.get("runtime"), generation)
         if not path:
             return True, detail
+        wake = Helper._window_wake_event(self, "owner-chat")
         for _ in range(CHAT_STOP_LOOKS):
             try:
                 if time.time() - os.path.getmtime(path) >= CHAT_STOP_QUIET:
                     return True, detail
             except OSError:
                 return True, detail
-            time.sleep(0.5)
+            if wake.wait(0.5):
+                break
         return False, "its conversation file still changes after the interrupt"
 
     def cut_reads(self, window, generation, until=None):
@@ -11076,31 +12836,42 @@ class Helper:
         except Exception as e:          # noqa: BLE001  an older broker without op=ungrant must not stall helper events
             self.say(f"swap_ungrant: {type(e).__name__}")
 
-    def signin_job(self, task, extra):
+    def signin_job(self, task, extra, outside=True):
         """A sign-in on a Linux server (plan 04, S5), in a thread of its own, as a request runs: the vault's fill in the
         agent's own browser takes up to a minute, and the helper's loop serves a pause or a stop meanwhile. An event
-        that comes again while its job runs starts nothing."""
+        that comes again while its job runs starts nothing. outside: as for request_job."""
         job = extra.get("job")
         with self.outside_lock:
             running = self.__dict__.setdefault("signins", set())
             if job in running:
-                return
+                return          # a count of the caller's (OutsideHold) stays the caller's, which ends it
             running.add(job)
-        try:
-            self.begin_outside()        # during an update it raises Updating, and the event stays for the new helper
-        except BaseException:
-            with self.outside_lock:
-                running.discard(job)
-            raise
+        hold = outside if isinstance(outside, OutsideHold) else None
+        if hold is None:
+            try:
+                self.begin_outside()    # during an update it raises Updating, and the event stays for the new helper
+            except BaseException:
+                with self.outside_lock:
+                    running.discard(job)
+                raise
+            hold = OutsideHold(self.end_outside)
 
         def run():
             try:
                 self.login_job("signin", task, extra, outside=False)
             finally:
-                self.end_outside()
+                hold.end()
                 with self.outside_lock:
                     running.discard(job)
-        threading.Thread(target=run, daemon=True, name=f"signin-{job}").start()
+        try:
+            threading.Thread(target=run, daemon=True, name=f"signin-{job}").start()
+        except BaseException:           # no thread: the count stays its owner's, and the job is not running
+            with self.outside_lock:
+                running.discard(job)
+            if hold is not outside:
+                hold.end()
+            raise
+        hold.handed = True              # the thread ends it
 
     def login_job(self, kind, task, extra, outside=True):
         """A sign-in or a handover an agent asked for. It happens here, outside the agent's session. `outside`: it
@@ -11784,6 +13555,7 @@ def npm_lock_check(folder, package):
 # "error"}}. A start that finds an install running waits (Installing); one that finds it failed says so and starts
 # without the server, and the start after it tries again.
 PACKAGE_INSTALLS = {}
+PACKAGE_INSTALLS_LOCK = threading.Lock()
 
 
 def package_thread(package, install):
@@ -11791,23 +13563,26 @@ def package_thread(package, install):
     try:
         ensure_package(package)
     except Exception as e:              # the next start says it; a failure here must not end the helper
-        install["check"] = e.check if isinstance(e, NotStarting) else None      # before the error, which starts read
-        install["error"] = str(e) if isinstance(e, (Refused, ValueError)) else type(e).__name__
+        with PACKAGE_INSTALLS_LOCK:
+            install["check"] = e.check if isinstance(e, NotStarting) else None  # before the error, which starts read
+            install["error"] = str(e) if isinstance(e, (Refused, ValueError)) else type(e).__name__
+            err_msg = install["error"]
         print(time.strftime("%H:%M:%S"), f"MCP: {package.get('name')} {package.get('version')}: "
-              f"{install['error']}", flush=True)
+              f"{err_msg}", flush=True)
 
 
 def package_install(package):
     """The install of this package, started in a thread when none runs and none failed: its record of
     PACKAGE_INSTALLS."""
     folder = package_folder(package)
-    install = PACKAGE_INSTALLS.get(folder)
-    if not (install and (install["error"] or install["thread"].is_alive())):
-        install = {"error": None}
-        install["thread"] = threading.Thread(target=package_thread, args=(package, install), daemon=True,
-                                             name=f"install-{package['registry']}-{package['name']}")
-        PACKAGE_INSTALLS[folder] = install
-        install["thread"].start()
+    with PACKAGE_INSTALLS_LOCK:
+        install = PACKAGE_INSTALLS.get(folder)
+        if not (install and (install["error"] or install["thread"].is_alive())):
+            install = {"error": None}
+            install["thread"] = threading.Thread(target=package_thread, args=(package, install), daemon=True,
+                                                 name=f"install-{package['registry']}-{package['name']}")
+            PACKAGE_INSTALLS[folder] = install
+            install["thread"].start()
     return install
 
 
@@ -11820,9 +13595,11 @@ def install_again(folder, install):
     try:
         program_starts(*install["check"])
     except Refused as e:
-        install["error"] = str(e)
+        with PACKAGE_INSTALLS_LOCK:
+            install["error"] = str(e)
         return False
-    PACKAGE_INSTALLS.pop(folder, None)
+    with PACKAGE_INSTALLS_LOCK:
+        PACKAGE_INSTALLS.pop(folder, None)
     return True
 
 
@@ -11841,7 +13618,8 @@ def programs_wait(agent):
         if folder in seen:
             continue
         seen.add(folder)
-        install = PACKAGE_INSTALLS.get(folder)
+        with PACKAGE_INSTALLS_LOCK:
+            install = PACKAGE_INSTALLS.get(folder)
         if install and install["error"] and not install_again(folder, install):
             continue
         package_install(tool["package"])
@@ -11871,16 +13649,21 @@ def package_in_place(name, package, notes, seen=None):
     folder = package_folder(package)
     seen = {} if seen is None else seen
     if folder not in seen:
-        install = PACKAGE_INSTALLS.get(folder)
+        with PACKAGE_INSTALLS_LOCK:
+            install = PACKAGE_INSTALLS.get(folder)
         if install_again(folder, install):
             install = None
-        if install and install["error"]:
-            install["told"] = install.get("told", 0) + 1        # a count, not a clock: the third start tries again
-            if install["told"] >= PACKAGE_FAILED_STARTS:
-                PACKAGE_INSTALLS.pop(folder)
-            seen[folder] = install["error"]
-        else:
-            seen[folder] = None
+        with PACKAGE_INSTALLS_LOCK:
+            if install and install["error"]:
+                install["told"] = install.get("told", 0) + 1    # a count, not a clock: the third start tries again
+                if install["told"] >= PACKAGE_FAILED_STARTS:
+                    PACKAGE_INSTALLS.pop(folder, None)
+                seen[folder] = install["error"]
+                need_install = False
+            else:
+                seen[folder] = None
+                need_install = True
+        if need_install:
             package_install(package)
     if seen[folder] is not None:
         notes.append(f"The tool {name} is not loaded: its program {package['name']} {package['version']} could not "
@@ -13697,8 +15480,18 @@ def screen_cookie(key, display):
 
 
 def peer_uid(sock):
-    """The OS user of the process at the other end of a Unix socket, as the kernel says it (SO_PEERCRED)."""
-    return struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))[1]
+    """The OS user of the process at the other end of a Unix socket, as the kernel says it, or None where the system
+    gives none: SO_PEERCRED on Linux (struct ucred), LOCAL_PEERCRED on macOS (struct xucred, at level SOL_LOCAL, 0).
+    screen_picture and the helper's socket (Helper._ipc_handle_client) both read it."""
+    try:
+        if hasattr(socket, "SO_PEERCRED"):
+            size = struct.calcsize("3i")
+            return struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, size))[1]
+        if hasattr(socket, "LOCAL_PEERCRED"):
+            return struct.unpack_from("=II", sock.getsockopt(0, socket.LOCAL_PEERCRED, 76))[1]
+    except (OSError, struct.error):
+        return None
+    return None
 
 
 MAX_SCREEN = 32 << 20           # bytes of one raw picture that the capture takes (a 1280x800 screen has 4,096,000)
@@ -13908,81 +15701,18 @@ def cmd_run(args):
                             read_key=lambda: account_key(agent, conf),    # the key of a model account, for its check
                             places=lambda: h.browser_places,    # D6: its server's browser places, by the hub
                             ended=collector.sign_in_ended,      # a sign-in that the provider ended is none
-                            hub=HUB)            # its update moves a git:// origin to the hub's own port first
+                            hub=HUB, kit_lock=h.kit_lock)       # serialize checkout take() with send_outputs
     collector.over_changed = h.lifecycle.report_soon    # and the account read's new word on it is reported at once
     threading.Thread(target=h.lifecycle.run_forever, name="machine-status", daemon=True).start()
     threading.Thread(target=h.tailer.run, name="thread-records", daemon=True).start()
     threading.Thread(target=h.presence, name="presence", daemon=True).start()      # plan C2
     if h.worker:            # the GitHub tokens of its task windows, before their hour ends (Helper.renew_tokens)
         threading.Thread(target=h.keep_tokens, name="github-tokens", daemon=True).start()
-    has_key = False
+    h.start_workers()
     while True:
         try:
-            h.doing("manage")
-            h.keep_session()        # the tmux session is not this helper's to assume (keep_session says why)
-            h.one_window_each()     # and no window keeps a name that a second one has
-            h.enroll()              # owner API 1.12: the agent key first, so that the standing session has its credential
-            h.manage()
-            h.doing("key")
-            has_key = has_key or register_key(agent)
-            h.doing("sweep")
-            h.sweep_desktop()
-            h.sweep_sessions()
-            h.retire_old_chat()
-            h.retire_conversations()
-            h.step = None           # the poll is the loop's own check-in
-            names = h.look_known()
-            # plan C6: a list only when tmux answered; an empty one would read as every window lost
-            listed = f"alive={urllib.parse.quote(','.join(names))}" if names is not None else "alive_unknown=1"
-            h.send_reports()
-            held = ",".join(str(j) for j in list(h.jobs_held) if isinstance(j, int))    # plan C7: the jobs it holds
-            checks = ",".join(str(r) for r in list(h.check_runs) if isinstance(r, int))  # C12: its check runs
-            asked = time.monotonic()
-            code, data = http("GET", f"/events/{agent}?delivery=1&after=0&wait=8&{listed}&jobs={held}&checks={checks}"
-                                     f"{h.browser_closed()}"        # S3, D10: a wait's place, once Chrome is closed
-                                     f"{h.first_lines(names)}")     # plan P0: windows still at their empty prompt
-            polled = time.monotonic() - asked
-            if code == 403 and data.get("auth") == "moved":
-                h.moved_away()          # agent_move: the owner moved this agent to another server
-                return
-            if code == 403 and data.get("auth") == "no_key" and load_agent_key(agent):
-                h.key_removed()         # the owner removed this agent's key: legacy again until it enrolls
-                h.say("the hub has no key for this agent any more; it enrolls again when it can, or waits for the "
-                      "key that its server service or the owner registers")
-            if code != 200:
-                raise Refused(f"hub answered {code}")
-            if isinstance(data.get("now"), (int, float)) and not isinstance(data.get("now"), bool):
-                h.hub_offset = data["now"] - time.time()        # owner feature chat_stop: a press's time is the hub's
-            h.doing("chat")
-            h.listed = data.get("listed") if isinstance(data.get("listed"), dict) else {}
-            turns = data.get("turns")       # plan P0: the hub sends it to a helper with update_between_turns
-            h.hub_turns = ({t for t in turns if isinstance(t, str)}, time.monotonic()) if isinstance(turns, list) \
-                else None
-            h.conversations = data.get("conversations") if isinstance(data.get("conversations"), list) else None
-            h.conversation_modes = data.get("conversation_modes") \
-                if isinstance(data.get("conversation_modes"), dict) else None
-            h.send_chat_turns(search=False)     # owner feature chat_stop: its last turn end before a step replaces it
-            h.close_revoked(data.get("revoked"), names)    # owner API 1.12: a key change revoked their credential
-            h.chat_proof(data.get("events", []), data.get("chat"))  # the one count on the proof: a read, its tools
-            h.keep_chat(data.get("chat"), data.get("db"))
-            h.open_tasks = data.get("open_tasks") if isinstance(data.get("open_tasks"), list) else None
-            h.poll_db = data.get("db")
-            if data.get("hold") == "os_user":
-                # one OS user for each agent: no window of it runs while the hub holds it; beside the manager none
-                # runs on to the end of its turn either (hold_now, owner API 1.336)
-                h.close_held(now=data.get("hold_now") is True)
-            h.sweep_browser()       # before this round's starts: a unit that no open task holds goes first
-            h.sweep_steps()         # and a browser step whose session ended (B5 piece 4)
-            h.browser_waits(data.get("waits"))      # build plan 04, D10: a wait closes the browser, its end opens it
-            h.keep_places(data.get("browser_places"))       # D6: the setup check says a server with no room
-            h.handle_events(data.get("events", []))
-            h.sweep_places()
-            h.doing("session watch")
-            h.watch_runners()
-            h.step = None
-            # an owner's request that the next round serves ends the pause (manager_start)
-            h.loop_wake.wait(h.pause(data.get("events"), polled))
-            h.loop_wake.clear()
+            if h.loop_round() is None:
+                return                  # agent_move: the owner moved this agent to another server
         except Silent as e:                 # nothing was decided on windows that tmux did not list
             h.step = None
             h.hub_turns = None
@@ -15287,36 +17017,183 @@ def cmd_leakcheck(args):
     sys.exit(1 if hits or hub_hits else 0)
 
 
+IPC_SHORT_DIR = "/tmp/fleet-ipc-{uid}"       # the folder of the helper's socket when ~/.fleet is too long a path
+IPC_BEAT = 20           # seconds between the spaces that the helper sends while it prepares a repository
+IPC_BEATS_MISSED = 6    # beats that `fleet.py repo` waits for before it takes the helper for gone
+
+
+def helper_sock_path(agent):
+    """The mode-0600 Unix domain socket path for `agent`'s local helper IPC (`~/.fleet/h-<agent>.sock`), or a socket in a
+    folder of this user's own in /tmp only when that path passes AF_UNIX's 104-byte `sun_path` limit. That folder is
+    used only when it is a real folder (no link), this user's, and mode 0700: another local user can make a folder of
+    that name first (the second read of R17, round 2). None when no such folder can be had: the helper then has no
+    socket, and a delivery takes the route of its `outputs` event."""
+    cand = os.path.join(HOME, f"h-{agent}.sock")
+    if len(os.fsencode(cand)) < 100:
+        return cand
+    short_dir = IPC_SHORT_DIR.format(uid=os.getuid())
+    with contextlib.suppress(OSError):     # there already, or /tmp refuses it (EACCES, EROFS, ENOSPC): lstat says which
+        os.mkdir(short_dir, 0o700)
+    try:
+        st = os.lstat(short_dir)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+            return None
+        if stat.S_IMODE(st.st_mode) != 0o700:
+            os.chmod(short_dir, 0o700)      # a folder of this user's in sticky /tmp: no other user moves it
+    except OSError:
+        return None
+    digest = hashlib.sha256(os.fsencode(cand)).hexdigest()[:16]
+    return os.path.join(short_dir, f"{digest}.sock")
+
+
+def ipc_key(agent, make=False):
+    """The key of this agent's helper for the tokens of its socket (ipc_token), mode 600 in ~/.fleet, or None. Made once,
+    by the helper (make)."""
+    path = os.path.join(HOME, f"ipc-{agent}.key")
+    for _ in range(2):
+        try:
+            with open(path, "rb") as f:
+                key = f.read(128).strip()
+            if len(key) >= 32:
+                return key
+        except OSError:
+            pass
+        if not make:
+            return None
+        os.makedirs(HOME, mode=0o700, exist_ok=True)
+        new = f"{path}.{secrets.token_hex(4)}.new"
+        with contextlib.suppress(OSError):
+            write_private(new, secrets.token_urlsafe(32) + "\n")
+            os.link(new, path)      # whole, and only when none is there: two first starts get the same key
+        with contextlib.suppress(OSError):
+            os.remove(new)
+    return None
+
+
+def ipc_token(agent, generation, window, attempt):
+    """The token that one start of one task window gives its session (FLEET_HELPER_TOKEN) for the helper's socket: an
+    HMAC of the agent, the hub's generation, the window and the attempt with the helper's key (ipc_key). The helper
+    takes a request of its socket only with the token of a window that runs that attempt now, so a session asks only
+    for its own task's folder, and a helper that started again still knows the token of a session that runs on."""
+    key = ipc_key(agent, make=True)
+    if not key:
+        return None
+    return hmac.new(key, f"{agent}\0{generation}\0{window}\0{attempt}".encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def request_preupload(task, sock_path=None, agent=None, timeout=60.0):
+    """Ask the local helper over its mode-0600 Unix domain socket to stage `outputs/<task>/` on the hub right before
+    `deliver_result`, which then keeps nothing and waits for no helper (hub.outputs_stage). The request carries the
+    session's own token, generation and attempt (FLEET_HELPER_TOKEN, FLEET_GENERATION, FLEET_ATTEMPT). Its answer:
+    {"ok", "taken", "error"}; `taken` is True only when the hub staged the files."""
+    path = sock_path or os.environ.get("FLEET_HELPER_SOCK") or (helper_sock_path(agent) if agent else "")
+    if not path:
+        return {"ok": False, "taken": False, "error": "no helper socket"}
+    request = {"op": "preupload_outputs", "task": task, "token": os.environ.get("FLEET_HELPER_TOKEN") or "",
+               "generation": os.environ.get("FLEET_GENERATION") or "", "attempt": os.environ.get("FLEET_ATTEMPT") or ""}
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as cli:
+            cli.settimeout(timeout)
+            cli.connect(path)
+            cli.sendall((json.dumps(request) + "\n").encode("utf-8"))
+            buf = b""
+            while b"\n" not in buf and len(buf) < 65536:
+                chunk = cli.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk
+            reply = json.loads(buf.splitlines()[0].decode("utf-8")) if buf.strip() else {}
+    except (OSError, ValueError) as e:
+        return {"ok": False, "taken": False, "error": str(e)}
+    if not isinstance(reply, dict):
+        return {"ok": False, "taken": False, "error": "no answer"}
+    return {"ok": reply.get("ok") is True, "taken": reply.get("taken") is True, "error": str(reply.get("error") or "")}
+
+
+def cmd_preupload_outputs(args):
+    """fleet.py preupload-outputs <task> [--agent <agent>]: pre-stage `outputs/<task>/` via the local helper IPC socket.
+    It fails unless the hub took the files: a hub from before the stage answers 200 with taken false."""
+    agent = getattr(args, "agent", None) or os.environ.get("FLEET_AGENT") or AGENT
+    reply = request_preupload(args.task, agent=agent)
+    if not (reply.get("ok") and reply.get("taken") is True):
+        die(f"{args.task}: {reply.get('error') or 'the hub did not stage the files'}")
+
+
+def request_prepare_repo(repo, sock_path=None):
+    """Ask the local helper over its mode-0600 socket for this task session's worktree of `repo` (Helper.prepare_repo),
+    with the session's own token, task, generation and attempt (FLEET_HELPER_TOKEN, FLEET_TASK, FLEET_GENERATION,
+    FLEET_ATTEMPT). It waits as long as the helper works, which sends a space every IPC_BEAT seconds meanwhile, and
+    takes a helper that sends nothing for IPC_BEATS_MISSED beats for gone. {"ok", "had", "problem", "path"}."""
+    path = sock_path or os.environ.get("FLEET_HELPER_SOCK") or ""
+    request = {"op": "prepare_repo", "repo": repo, "task": os.environ.get("FLEET_TASK") or "",
+               "token": os.environ.get("FLEET_HELPER_TOKEN") or "",
+               "generation": os.environ.get("FLEET_GENERATION") or "", "attempt": os.environ.get("FLEET_ATTEMPT") or ""}
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as cli:
+            cli.settimeout(IPC_BEAT * IPC_BEATS_MISSED)
+            cli.connect(path)
+            cli.sendall((json.dumps(request) + "\n").encode("utf-8"))
+            buf = b""
+            while b"\n" not in buf and len(buf) < 65536:
+                chunk = cli.recv(4096)
+                if not chunk:
+                    break
+                buf = (buf + chunk).lstrip(b" ")         # the helper's beats come before its answer
+            reply = json.loads(buf.splitlines()[0].decode("utf-8")) if buf.strip() else {}
+    except (OSError, ValueError) as e:
+        return {"ok": False, "had": False, "problem": f"the helper did not answer ({e})", "path": ""}
+    if not isinstance(reply, dict):
+        return {"ok": False, "had": False, "problem": "the helper did not answer", "path": ""}
+    return {"ok": reply.get("ok") is True, "had": reply.get("had") is True,
+            "problem": str(reply.get("problem") or reply.get("error") or ""),
+            "path": reply.get("path") if isinstance(reply.get("path"), str) else ""}
+
+
+def repo_asked(name):
+    """The repository that `fleet.py repo` was given as <owner/name>, a GitHub address or a git one, in lower case."""
+    repo = re.sub(r"^(https://github\.com/|git@github\.com:)", "", name.strip().lower()).strip("/")
+    return repo[:-4] if repo.endswith(".git") else repo
+
+
 def cmd_repo(args):
     """fleet.py repo <owner/name>...: a task session brings one of its GitHub repositories to this machine when it
     needs it (owner feature integrations; held_repos says why a start no longer fetches them all). With FLEET_WORK,
     the task's own clone, made from the shared clone in WORK, or fetched when the task has it already; without it, the
     shared clone. The session's own credentials, and only a repository of its FLEET_REPOS. Prints each folder, one a
     line, and on stderr what failed, with exit status 1. In a later attempt (FLEET_ATTEMPT), a clone that the task had
-    already also gets the line of its facts on stderr (attempt_note), as the start of the attempt gave it."""
+    already also gets the line of its facts on stderr (attempt_note), as the start of the attempt gave it.
+
+    A session that has the helper's socket (FLEET_HELPER_SOCK and FLEET_HELPER_TOKEN, a task's) asks the helper,
+    which does it outside every box (Helper.prepare_repo): a Mac's box lets no session write the shared clones."""
     granted = dict(pair.rsplit(":", 1) for pair in os.environ.get("FLEET_REPOS", "").split() if ":" in pair)
     place = os.environ.get("FLEET_WORK") or None
     tasks = os.path.realpath(task_work()) + os.sep
     if place and not os.path.realpath(place).startswith(tasks):
         die(f"FLEET_WORK is not a task's folder in {tasks}")
+    helper = bool(os.environ.get("FLEET_HELPER_SOCK") and os.environ.get("FLEET_HELPER_TOKEN"))
     failed = False
     attempt = int(os.environ["FLEET_ATTEMPT"]) if os.environ.get("FLEET_ATTEMPT", "").isdigit() else 1
     for name in args.repos:
-        repo = re.sub(r"^(https://github\.com/|git@github\.com:)", "", name.strip().lower()).strip("/")
-        repo = repo[:-4] if repo.endswith(".git") else repo
+        repo = repo_asked(name)
         if not REPO_NAME.fullmatch(repo) or repo not in granted:
             print(f"{name}: not one of your repositories. They are in FLEET_REPOS; for another one, ask your "
                   f"requester with needs_access=\"repo:{repo}\".", file=sys.stderr)
             failed = True
             continue
-        had = bool(place) and bool(held_repos({repo: granted[repo]}, place))
-        problem = prepare_repos({repo: granted[repo]}, {}, place).get(repo)
+        reply = request_prepare_repo(repo) if helper else None
+        if reply and reply["problem"] != "unknown op":      # a helper from before prepare_repo: as before it
+            had, problem = reply["had"], None if reply["ok"] else reply["problem"] or "the helper did not prepare it"
+            folder = reply["path"]
+        else:
+            had = bool(place) and bool(held_repos({repo: granted[repo]}, place))
+            problem = prepare_repos({repo: granted[repo]}, {}, place).get(repo)
+            folder = os.path.join(place or WORK, *repo.split("/"))
         if problem:
             print(f"{repo}: {problem}", file=sys.stderr)
             failed = True
             continue
-        print(os.path.join(place or WORK, *repo.split("/")), flush=True)
-        line = attempt_note(os.path.join(place, *repo.split("/")), repo, attempt) if had and attempt > 1 else None
+        print(folder, flush=True)
+        line = attempt_note(folder, repo, attempt) if had and attempt > 1 else None
         if line:
             print(line, file=sys.stderr, flush=True)
     if failed:
@@ -15404,12 +17281,15 @@ def cmd_fetch_output(args):
 
 def cmd_git_credential(args):
     """git's credential helper in a task session (owner feature integrations; git_credentials): the session's token
-    for the github.com repository that git names, from the file that the helper renews, else from FLEET_GIT_TOKENS
-    (session_tokens). Only get answers; git stores nothing here."""
+    for the github.com repository that git names, from the task worktree's isolated .git-credentials or the file that
+    the helper renews, else from FLEET_GIT_TOKENS (session_tokens). Only get answers; git stores nothing here."""
     if args.action != "get":
         return
     asked = dict(line.split("=", 1) for line in sys.stdin.read().splitlines() if "=" in line)
-    tokens, _ = session_tokens(os.environ)
+    creds = getattr(args, "credentials", "") or ""
+    tokens = read_git_credentials(creds) if creds else None
+    if tokens is None:
+        tokens, _ = session_tokens(os.environ)
     if tokens is None:
         return
     path = asked.get("path", "").strip("/").lower()
@@ -15527,7 +17407,7 @@ def main():
     p = sub.add_parser("screen-capture"); p.set_defaults(fn=cmd_screen_capture)    # build plan 04, S7: the live view
     p.add_argument("--db", required=True); p.add_argument("--task", required=True)
     p = sub.add_parser("vnc-run"); p.set_defaults(fn=cmd_vnc_run)                  # build plan 04, S6: the take-over
-    p = sub.add_parser("hook"); p.add_argument("kind", choices=["permission", "activity"])
+    p = sub.add_parser("hook"); p.add_argument("kind", choices=["permission", "activity", "stage"])
     p.add_argument("agent"); p.add_argument("task"); p.set_defaults(fn=cmd_hook)
     p = sub.add_parser("service"); p.add_argument("name"); p.set_defaults(fn=cmd_service)
     p = sub.add_parser("key"); p.add_argument("agent"); p.add_argument("--rotate", action="store_true")
@@ -15552,10 +17432,13 @@ def main():
     p = sub.add_parser("handover"); p.add_argument("--to", required=True); p.add_argument("--login", required=True)
     p.add_argument("--task"); p.add_argument("--agent"); p.set_defaults(fn=cmd_handover)
     p = sub.add_parser("leakcheck"); p.add_argument("login"); p.add_argument("--agent"); p.set_defaults(fn=cmd_leakcheck)
-    p = sub.add_parser("git-credential"); p.add_argument("action"); p.set_defaults(fn=cmd_git_credential)
+    p = sub.add_parser("git-credential"); p.add_argument("--credentials", default=""); p.add_argument("action")
+    p.set_defaults(fn=cmd_git_credential)
     p = sub.add_parser("repo"); p.add_argument("repos", nargs="+", metavar="owner/name"); p.set_defaults(fn=cmd_repo)
     p = sub.add_parser("fetch-output"); p.add_argument("task", metavar="T-<id>"); p.add_argument("--to")
     p.add_argument("--agent"); p.set_defaults(fn=cmd_fetch_output)      # R15: another task's delivered files
+    p = sub.add_parser("preupload-outputs"); p.add_argument("task"); p.add_argument("--agent")
+    p.set_defaults(fn=cmd_preupload_outputs)
     args = ap.parse_args()
     global AGENT
     AGENT = getattr(args, "agent", None) or os.environ.get("FLEET_AGENT") or None      # whose key http() sends

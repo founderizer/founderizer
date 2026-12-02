@@ -848,7 +848,8 @@ class HelperSide(unittest.TestCase):
             "or fetches it, into $FLEET_WORK/<owner>/<name>"), text)
         for words in ("every attempt of this task finds what the last one left", "Work, install and build only in "
                       "$FLEET_WORK", "never change the shared clones in ~/fleet-work", "give the command time",
-                      "work on the default branch of origin: git pull --rebase", "do not open a pull request"):
+                      "work on the default branch of origin: your clone is already on a branch of its own",
+                      "Do not check out the default branch itself", "do not open a pull request"):
             self.assertIn(words, text)
         self.assertEqual(text, fleet.github_text(dict(values, FLEET_WORK=place.replace("T-3", "T-4")), []))
         self.assertNotIn(place, text)
@@ -956,8 +957,7 @@ class HelperSide(unittest.TestCase):
         self.assertIn("password=machine-secret", fill("https://example.com/x.git").stdout)    # other hosts: as before
 
     def test_the_helper_clones_then_fetches_each_repository_and_leaves_its_working_tree(self):
-        remotes, config = self.tmp / "remotes", self.tmp / "offline.gitconfig"
-        config.write_text(f'[url "file://{remotes}/"]\n\tinsteadOf = https://github.com/\n')
+        remotes = self.tmp / "remotes"
         seed = self.tmp / "seed"
         seed.mkdir()
         git("init", "-q", str(seed))
@@ -966,7 +966,11 @@ class HelperSide(unittest.TestCase):
         git("commit", "-q", "-m", "one", cwd=seed)
         git("clone", "-q", "--bare", str(seed), str(remotes / "acme" / "web.git"))
         values = dict(fleet.git_credentials(), FLEET_GIT_TOKENS="{}", GIT_TERMINAL_PROMPT="0")   # as integration_env
-        with patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(config), "GIT_CONFIG_NOSYSTEM": "1"}):
+        # GitHub's address leads to the repositories here: in the helper's own settings, as its credentials are, since
+        # its git reads no settings file of the user (fleet.helper_git_env)
+        values.update(fleet.lifecycle.git_config_env(values, [(f"url.file://{remotes}/.insteadOf",
+                                                                "https://github.com/")]))
+        with patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}):
             self.assertEqual(fleet.prepare_repos({"acme/web": "write"}, values), {})
             clone = self.tmp / "work" / "acme" / "web"
             first = git("-C", str(clone), "rev-parse", "HEAD")
@@ -1100,7 +1104,10 @@ class HelperSide(unittest.TestCase):
         session = {"FLEET_GIT_TOKENS_FILE": str(path), "FLEET_GIT_TOKENS": values["FLEET_GIT_TOKENS"]}
         self.assertEqual(fleet.session_tokens(session), ({"acme/web": NEW_WRITE, "acme/lib": NEW_READ}, NEW_WRITE))
         self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
-        self.assertEqual(os.listdir(fleet.SESSIONS), [path.name])          # and no other file beside it
+        # and no other file beside it but the window's git credentials, which the renewal writes too (R17)
+        credentials = fleet.session_credentials_file("dev", "T-3")
+        self.assertEqual(sorted(os.listdir(fleet.SESSIONS)), sorted([path.name, os.path.basename(credentials)]))
+        self.assertEqual(fleet.read_git_credentials(credentials), {"acme/web": NEW_WRITE, "acme/lib": NEW_READ})
         self.assertEqual(said, ["GitHub tokens of dev renewed for 1 task window(s)"])
         windows.clear()
         windows["T-7"] = "claude"                       # alone: no other window's time helps it
@@ -1138,7 +1145,8 @@ class HelperSide(unittest.TestCase):
                     for _ in range(fleet.TOKENS_FAILED_ROUNDS if refusal else 1):   # a refusal: nine rounds with none
                         self.assertEqual(helper.renew_tokens(), 0)
                     self.assertEqual((path.read_bytes(), len(self.asked)), (kept, asked + 1))
-        self.assertEqual(os.listdir(fleet.SESSIONS), [path.name])
+        self.assertEqual(sorted(os.listdir(fleet.SESSIONS)),
+                         sorted([path.name, os.path.basename(fleet.session_credentials_file("dev", "T-3"))]))
         line = "GitHub tokens of dev: 1 task window(s) not renewed ({}); {}"
         self.assertEqual(said[:3], [line.format("OSError", "the next round asks again"),
                                     line.format(403, "the helper asks again in 10 minutes"),

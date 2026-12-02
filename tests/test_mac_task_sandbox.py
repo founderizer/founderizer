@@ -97,26 +97,31 @@ def read_profile(text):
     return top
 
 
-def matches(given, operation, path, directory):
+def matches(given, operation, path, directory, link=False):
     kind, args = given[0], given[1:]
     if kind == "subpath":
         return path == args[0][1] or path.startswith(args[0][1].rstrip("/") + "/")
     if kind == "literal":
         return path == args[0][1]
+    if kind == "prefix":
+        return path.startswith(args[0][1])
     if kind == "regex":
         return re.search(args[0][1], path) is not None
     if kind == "vnode-type":
-        return directory and args == ["DIRECTORY"]
+        return directory and args == ["DIRECTORY"] or link and args == ["SYMLINK"]
     if kind == "require-all":
-        return all(matches(one, operation, path, directory) for one in args)
+        return all(matches(one, operation, path, directory, link) for one in args)
+    if kind == "require-not":
+        return not matches(args[0], operation, path, directory, link)
     if kind == "remote":
         return operation == "network-outbound" and args[0] == "unix-socket" and \
             matches(args[1], operation, path, directory)
     raise AssertionError(f"a filter that this reader does not know: {kind}")
 
 
-def decides(rules, operation, path, directory=False):
-    """"allow" or "deny": what the last rule that matches `operation` on `path` says, as Seatbelt reads a profile."""
+def decides(rules, operation, path, directory=False, link=False):
+    """"allow" or "deny": what the last rule that matches `operation` on `path` says, as Seatbelt reads a profile.
+    directory, link: the path is a folder, or a symbolic link, that the operation makes."""
     verdict = None
     for rule in rules:
         if rule[0] == "version":
@@ -126,7 +131,7 @@ def decides(rules, operation, path, directory=False):
         if not any(word == operation or word.endswith("*") and operation.startswith(word[:-1]) or word == "default"
                    for word in words):
             continue
-        if words == ["default"] or any(matches(one, operation, path, directory) for one in filters):
+        if words == ["default"] or any(matches(one, operation, path, directory, link) for one in filters):
             verdict = rule[0]
     return verdict
 
@@ -152,7 +157,8 @@ class Profile(unittest.TestCase):
         os.makedirs(self.home)
 
     def profile(self, **given):
-        args = dict(workspace=self.work, home=self.home, env={}, sessions=self.sessions, agent="agent")
+        args = dict(workspace=self.work, home=self.home, env={}, sessions=self.sessions, agent="agent",
+                    work=self.at("fleet-work"))
         args.update(given)
         return fleet.mac_task_sandbox_profile("T-12", SESSION, **args)
 
@@ -166,10 +172,11 @@ class Profile(unittest.TestCase):
         """The plan's promise: a shell of a task session reads, writes, links and clones none of the owner's Founderizer
         keys, the fleet's keys (the server service's key too) and vault files, the conversations' folders, the
         Keychains (the login Keychain's file, its copies and its locks with them), the cookies, Chrome or Safari, and
-        reaches no socket in them. Its own folder, the rest of the machine and the agent's key (which the session's own
-        permission hook sends, cmd_hook) stay open. Bug: a folder left out of MAC_SECRET_FOLDERS, a deny that a later
-        allow undoes, a Keychain file opened again, or all of ~/.fleet denied."""
-        rules = self.rules()
+        the keys of the helpers' sockets, from which a session made the token of another window of its agent (ipc_key,
+        Validator A of R17 round 10), in an open box and a confined one, and reaches no socket in them. Its own folder,
+        the rest of the machine and the agent's key (which the session's own permission hook sends, cmd_hook) stay
+        open. Bug: a folder left out of MAC_SECRET_FOLDERS, a deny that a later allow undoes, a Keychain file opened
+        again, a helper's socket key left open, or all of ~/.fleet denied."""
         secrets = [self.at(".founderizer", "owner-keys", "192.0.2.1_8765"), self.at(".fleet", "keys", "canary"),
                    self.at(".fleet", "age.key"), self.at(".fleet", "bws-token"), self.at(".fleet", "server.key"),
                    self.at("fleet-chats", "7", "notes.md"), self.at("Library", "Keychains", "canary"),
@@ -180,14 +187,17 @@ class Profile(unittest.TestCase):
                    self.at("Library", "Keychains", "metadata.keychain-db"),
                    self.at("Library", "Cookies", "Cookies.binarycookies"),
                    self.at("Library", "Application Support", "Google", "Chrome", "Default", "Cookies"),
-                   self.at("Library", "Safari", "History.db")]
-        for path in secrets:
-            self.assertEqual([decides(rules, operation, path) for operation in
-                              ("file-read-data", "file-write-data", "file-read-metadata", "file-write-unlink",
-                               "file-link", "file-clone")], ["deny"] * 6, path)
+                   self.at("Library", "Safari", "History.db"), self.at(".fleet", "ipc-agent.key"),
+                   self.at(".fleet", "ipc-other.key"), self.at(".fleet", "ipc-agent.key.1a2b3c4d.new")]
+        for confined in (True, False):
+            rules = self.rules(confined=confined)
+            for path in secrets:
+                self.assertEqual([decides(rules, operation, path) for operation in
+                                  ("file-read-data", "file-write-data", "file-read-metadata", "file-write-unlink",
+                                   "file-link", "file-clone")], ["deny"] * 6, (confined, path))
         self.assertEqual(decides(rules, "network-outbound", self.at(".founderizer", "app.sock")), "deny")
-        for path in (os.path.join(self.work, "repo", "README.md"), self.at("fleet-work", "example", "repo", "x"),
-                     self.at(".fleet", "agent-agent.key"), self.at(".fleet", "screen-x.jsonl"), "/usr/bin/git"):
+        for path in (os.path.join(self.work, "repo", "README.md"), self.at(".fleet", "agent-agent.key"),
+                     self.at(".fleet", "screen-x.jsonl"), "/usr/bin/git"):
             self.assertEqual((reads(rules, path), writes(rules, path)), ("allow", "allow"), path)
 
     def test_a_task_reads_its_own_transcript_and_no_other_sessions(self):
@@ -274,21 +284,26 @@ class Profile(unittest.TestCase):
         self.assertEqual(decides(rules, "file-write-create", os.path.join(self.work, "own.sock")), "allow")
 
     def test_a_task_reads_only_its_own_files_of_sessions_and_writes_none(self):
-        """The helper's files of the windows (SESSIONS): a session reads its own MCP configuration, texts and GitHub
-        tokens, and nothing else there: not another window's MCP configuration and its credential (the owner chat's),
+        """The helper's files of the windows (SESSIONS): a session reads its own MCP configuration, texts, GitHub
+        tokens and git credentials (which git's credential helper reads for each fetch and push of its worktree), and
+        nothing else there: not another window's MCP configuration and its credential (the owner chat's),
         not another agent's file of a window with its name, not its own env file or profile, which its shell and
         sandbox-exec read before the box. It writes, makes, links and clones none, so it puts no line into the env file
-        of another start before that start's shell reads it, outside every box. Bug: SESSIONS left open, or opened by a
-        pattern that also takes T-123 for T-12."""
+        of another start before that start's shell reads it, outside every box. Bug: SESSIONS left open, opened by a
+        pattern that also takes T-123 for T-12, or closed to the window's own git credentials, so that each git fetch
+        and push of a boxed task fails."""
         rules = self.rules()
         mine = [os.path.join(self.sessions, f"agent.T-12.0011223344556677.{ext}") for ext in ("json", "md", "tokens")]
+        mine.append(os.path.join(self.sessions, "agent.T-12.git-credentials"))   # git's credential helper reads it
         for path in mine:
             self.assertEqual((reads(rules, path), writes(rules, path), decides(rules, "file-link", path)),
                              ("allow", "deny", "deny"), path)
         for name in ("agent.owner-chat.0011223344556677.json", "agent.T-3.0011223344556677.json",
                      "agent.T-3.0011223344556677.env", "agent.T-3.0011223344556677.sb", "agent.T-123.0011223344556677.md",
                      "agentx.T-12.0011223344556677.json", "xagent.T-12.0011223344556677.json",
-                     "agent.T-12.0011223344556677.env", "agent.T-12.0011223344556677.sb"):
+                     "agent.T-12.0011223344556677.env", "agent.T-12.0011223344556677.sb",
+                     "agent.T-3.git-credentials", "agent.owner-chat.git-credentials", "agent.T-123.git-credentials",
+                     "agentx.T-12.git-credentials", "agent.T-12.git-credentials.new"):
             path = os.path.join(self.sessions, name)
             self.assertEqual([decides(rules, operation, path) for operation in
                               ("file-read-data", "file-write-data", "file-write-create", "file-write-unlink",
@@ -496,6 +511,56 @@ class Profile(unittest.TestCase):
         self.assertEqual(writes(rules, os.path.join(os.path.realpath(os.path.expanduser("~")), "Documents", "probe")),
                          "deny")
 
+    def test_a_tasks_git_writes_its_data_in_its_agents_shared_clone_and_none_of_what_the_helper_runs(self):
+        """A task's worktree (fleet.py repo) keeps git's data in its agent's shared clone, WORK/.cache/<agent>: in a
+        confined box and an open one alike, the session's git writes its objects, refs, reflogs, packed refs and the
+        files of its worktree's folder there, so git add, commit and checkout -b work. The helper runs git in those
+        clones outside every box (each start's fetch, fleet.py repo, the end of a task): so no box writes, links or
+        moves their settings (.git/config, config.worktree), hooks or info, a worktree's commondir, gitdir and
+        config.worktree, which say where git's settings are, the folders that hold them, a link there, the helper's
+        locks and half-made clones and worktrees, another agent's shared clone, or a shared clone of WORK; a
+        repository that the session makes in its own folder stays its own. Bug: a box where every commit of a
+        worktree fails, or one whose session writes core.fsmonitor into the shared clone's settings, which the
+        helper's next fetch runs outside the box."""
+        wt = self.at("fleet-work", ".cache", "agent", "acme", "web", ".git")
+        data = [os.path.join(wt, *parts) for parts in (
+            ("objects", "ab", "cdef0123"), ("objects", "pack", "tmp_pack_x"), ("refs", "heads", "fleet", "x.lock"),
+            ("refs", "heads", "feature"), ("logs", "refs", "heads", "feature"), ("lfs", "objects", "ab", "x"),
+            ("worktrees", "web", "index.lock"), ("worktrees", "web", "HEAD"), ("worktrees", "web", "logs", "HEAD"),
+            ("worktrees", "web", "refs", "worktree", "x"), ("packed-refs.lock",), ("packed-refs",), ("shallow",))]
+        kept = [os.path.join(wt, *parts) for parts in (
+            ("config",), ("config.lock",), ("config.worktree",), ("hooks", "post-checkout"), ("info", "attributes"),
+            ("worktrees", "web", "config.worktree"), ("worktrees", "web", "config.worktree.lock"),
+            ("worktrees", "web", "commondir"), ("worktrees", "web", "gitdir"), ("HEAD",), ("description",))] + [
+            self.at("fleet-work", ".cache", "other", "acme", "web", ".git", "objects", "ab", "x"),
+            self.at("fleet-work", ".cache", ".locks", "agent", "acme", "web.lock"),
+            self.at("fleet-work", ".cache", ".cloning", "agent", "acme", "web", ".git", "objects", "x"),
+            self.at("fleet-work", ".cache", ".new", "0123456789abcdef", "acme", "web", ".git"),
+            self.at("fleet-work", "acme", "web", ".git", "config"), self.at("fleet-work", "acme", "web", ".git", "objects", "x"),
+            self.at("fleet-work", "notes.txt")]
+        folders = [wt, os.path.join(wt, "hooks"), os.path.join(wt, "worktrees"), os.path.join(wt, "worktrees", "web"),
+                   os.path.join(wt, "objects"), self.at("fleet-work", ".cache", "agent", "acme", "web"),
+                   self.at("fleet-work", ".cache"), self.at("fleet-work")]
+        mine = os.path.join(self.work, "repo", ".git")      # git init in its own folder
+        for confined in (True, False):
+            rules = self.rules(confined=confined, kit=self.at("kit"))
+            for path in data + [os.path.join(mine, "config"), os.path.join(mine, "hooks", "pre-commit")]:
+                self.assertEqual([decides(rules, operation, path) for operation in
+                                  ("file-write-create", "file-write-data", "file-write-unlink", "file-link")],
+                                 ["allow"] * 4, (confined, path))
+            for path in kept:
+                self.assertEqual([decides(rules, operation, path) for operation in
+                                  ("file-write-create", "file-write-data", "file-write-unlink", "file-link")],
+                                 ["deny"] * 4, (confined, path))
+                self.assertEqual(reads(rules, path), "allow", path)
+            for folder in folders:
+                self.assertEqual([decides(rules, operation, folder, directory=True) for operation in
+                                  ("file-write-create", "file-write-unlink")], ["deny"] * 2, (confined, folder))
+            self.assertEqual(decides(rules, "file-write-create", os.path.join(wt, "refs", "heads", "x"), link=True),
+                             "deny", confined)
+        no_agent = self.rules(agent=None)
+        self.assertEqual(writes(no_agent, data[0]), "deny")
+
     def test_each_path_is_named_in_each_spelling_that_the_kernel_may_compare(self):
         """Seatbelt compares a path with its links resolved and the Data volume's firmlinks taken back to /: a rule
         on a link's path denied nothing on a Mac. So a home that is reached through a link is denied at its real path
@@ -536,7 +601,9 @@ class Profile(unittest.TestCase):
         or in SESSIONS, or one that holds them (the home), would give the task what its box denies, or give it no
         folder. Bug: a WORK moved under a secret folder, which then starts its tasks."""
         for folder in (self.at(".founderizer", "work"), self.home, self.at(".claude", "projects", "w"),
-                       self.at(".codex"), self.sessions, self.at("Library"), self.at(".local", "share", "claude", "w")):
+                       self.at(".codex"), self.sessions, self.at("Library"), self.at(".local", "share", "claude", "w"),
+                       self.at("fleet-work"), self.at("fleet-work", ".tasks"), self.at("fleet-work", "acme", "web"),
+                       self.at("fleet-work", ".cache", "agent", "acme", "web")):
             with self.assertRaises(fleet.Refused, msg=folder):
                 self.profile(workspace=folder)
         self.assertIn(self.work, self.profile())

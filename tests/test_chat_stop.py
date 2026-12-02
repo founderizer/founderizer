@@ -6,6 +6,7 @@ import datetime
 import json
 import os
 import tempfile
+import threading
 import time
 import unittest
 import unittest.mock
@@ -1767,6 +1768,180 @@ class ChatStop(test_ui_api.OwnerAPI):
         self.assertIsNotNone(hub.q1("SELECT helper_ack FROM events WHERE id=?", (events[0]["id"],))["helper_ack"])
         self.assertEqual(len([e for e in self.events("leo", "chat") if json.loads(e["extra"]).get("stop")]), 1)
         self.assertEqual(self.stop_keys(), {})
+
+    def test_slow_task_outputs_and_interrupt_never_block_owner_chat_or_other_tasks(self):
+        """A slow 5s `send_outputs` upload or `interrupt` on `T-1` runs on `T-1`'s own `window_workers` queue (strictly
+        serialized within `T-1`) and never blocks `/events/<agent>` polling, `owner-chat` or `T-2` message delivery, or
+        `chat_stop` interruption under 400 ms."""
+        home = tempfile.mkdtemp(prefix="chat-stop-concurrency-")
+        self.addCleanup(lambda: __import__("shutil").rmtree(home, True))
+        kit = tempfile.mkdtemp(prefix="chat-stop-kit-")
+        self.addCleanup(lambda: __import__("shutil").rmtree(kit, True))
+        t1_id = hub.ins("INSERT INTO tasks(title,owner,requester,state,created,attempt) VALUES(?,?,?,?,?,1)",
+                        ("Slow task one", "leo", "manager", "working", hub.now()))
+        t2_id = hub.ins("INSERT INTO tasks(title,owner,requester,state,created,attempt) VALUES(?,?,?,?,?,1)",
+                        ("Fast task two", "leo", "manager", "working", hub.now()))
+        t1_ref, t2_ref = f"T-{t1_id}", f"T-{t2_id}"
+        out_dir = os.path.join(kit, "outputs", t1_ref)
+        os.makedirs(out_dir, exist_ok=True)
+        with open(os.path.join(out_dir, "report.md"), "w", encoding="utf-8") as f:
+            f.write("# Output\n")
+        token = "t" * 22
+        hub.OUTPUTS[token] = {"agent": "leo", "task": t1_id, "answer": None, "gave_up": False, "late": False}
+        self.addCleanup(hub.OUTPUTS.pop, token, None)
+
+        upload_entered, upload_gate, upload_done = threading.Event(), threading.Event(), threading.Event()
+        interrupt_entered, interrupt_gate = threading.Event(), threading.Event()
+        signalled = {}
+        sig_lock = threading.Lock()
+        sig_wake = threading.Event()
+        t1_steps = []
+        open_wins = {"owner-chat", t1_ref, t2_ref}
+
+        def helper_http(method, path, data=None, timeout=40):
+            if path == "/helper/outputs/leo":
+                t1_steps.append("outputs_start")
+                upload_entered.set()
+                upload_gate.wait(5.0)
+                t1_steps.append("outputs_end")
+                res = self.request(path, data)
+                upload_done.set()
+                return res
+            if path.startswith("/events/"):
+                return self.request(path)
+            return self.request(path, data)
+
+        for patcher in (unittest.mock.patch.object(fleet, "HOME", home),
+                        unittest.mock.patch.object(fleet, "KIT", kit),
+                        unittest.mock.patch.object(fleet, "HUB", self.base),     # R15: the bytes first
+                        unittest.mock.patch.object(fleet, "http", helper_http)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+        helper = fleet.Helper("leo", dict(hub.TEAM["agents"]["leo"], runtime="claude"))
+        helper.say = lambda *_: None
+        helper.enroll = lambda: True            # the loop's own key and tmux rounds (loop_round) reach no hub key here
+        helper.keep_session = lambda: False
+        keyed = unittest.mock.patch.object(fleet, "register_key", lambda agent: True)
+        keyed.start()
+        self.addCleanup(keyed.stop)
+        helper.look = lambda: sorted(open_wins)
+        helper.look_sure = lambda: sorted(open_wins)
+        helper.look_known = lambda: sorted(open_wins)
+        helper.window_attempt = lambda w: "test-generation:1"
+        helper.other_runtime_windows = lambda *_: []
+        helper.closing = lambda *_: False
+        helper.send_chat_turns = lambda **_: None
+        helper.keep_chat = lambda *_: None
+
+        def record_signal(window, ids=()):
+            with sig_lock:
+                signalled.setdefault(window, set()).update(ids)
+                sig_wake.set()
+        helper.signal = record_signal
+        helper.start_workers()
+        stop_loop = threading.Event()
+
+        def run_loop():
+            while not stop_loop.is_set():
+                try:
+                    helper.poll_once(wait=0)
+                except Exception:
+                    time.sleep(0.02)
+        loop_thread = threading.Thread(target=run_loop, daemon=True)
+        loop_thread.start()
+
+        def cleanup_loop():
+            stop_loop.set()
+            upload_gate.set()
+            interrupt_gate.set()
+            helper.loop_wake.set()
+            helper.stop_workers(timeout=2.0)
+            loop_thread.join(timeout=2.0)
+        self.addCleanup(cleanup_loop)
+
+        # Phase 1: T-1 enters a slow 5s send_outputs upload, with a T-1 stop queued right behind it.
+        orig_handle = helper.handle
+
+        def tracked_handle(ev):
+            if ev.get("kind") == "stop" and ev.get("task") == t1_ref:
+                t1_steps.append("stop")
+                open_wins.discard(t1_ref)
+            return orig_handle(ev)
+        helper.handle = tracked_handle
+
+        hub.emit("leo", "outputs", "send outputs", task=t1_id, extra={"task": t1_ref, "outputs": token})
+        open_wins.discard(t1_ref)       # T-1's window closed, so stop can finish once outputs completes
+        hub.emit("leo", "stop", "stop T-1", task=t1_id, extra={"generation": "test-generation", "needs": "none"})
+        self.assertTrue(upload_entered.wait(2.0), "T-1 did not enter send_outputs")
+
+        # While T-1 is blocked inside 5s send_outputs, owner-chat and T-2 messages arrive and deliver in <400 ms.
+        t0 = time.monotonic()
+        chat_msg = self.send("Quick question while T-1 uploads.")
+        t2_msg = hub.emit("leo", "say", "[agent manager] Urgent update for T-2.", task=t2_id)
+        deadline = t0 + 0.4
+        while time.monotonic() < deadline:
+            with sig_lock:
+                got_chat = chat_msg["event_id"] in signalled.get("owner-chat", set())
+                got_t2 = t2_msg in signalled.get(t2_ref, set())
+            if got_chat and got_t2:
+                break
+            sig_wake.wait(0.02)
+            sig_wake.clear()
+        elapsed_outputs = time.monotonic() - t0
+        self.assertTrue(got_chat and got_t2, f"owner-chat={got_chat}, T-2={got_t2}, signalled={signalled}")
+        self.assertLess(elapsed_outputs, 0.4)
+        self.assertFalse(upload_done.is_set(), "T-1 upload should still be blocked when owner-chat and T-2 deliver")
+        self.assertEqual(t1_steps, ["outputs_start"], "T-1 stop must wait behind T-1 outputs on T-1's worker")
+
+        upload_gate.set()
+        self.assertTrue(helper.wait_windows(timeout=2.0))
+        self.assertEqual(t1_steps, ["outputs_start", "outputs_end", "stop"])
+
+        # Phase 2: T-1 blocks inside a slow 5s Helper.interrupt; chat_stop on owner-chat and T-2 say finish in <400 ms.
+        open_wins.add(t1_ref)
+
+        def slow_interrupt(window):
+            if window == t1_ref:
+                helper._record_interrupt_keys(window, 1)
+                interrupt_entered.set()
+                interrupt_gate.wait(5.0)
+                return True, "interrupted; the session is idle"
+            helper._record_interrupt_keys(window, 1)
+            return True, "interrupted; the session is idle"
+        helper.interrupt = slow_interrupt
+        helper.end_requests = lambda *_: (True, 0)
+        helper.task_work = lambda *_, **__: {}
+        helper.quiesce = lambda *_, **__: (True, 0, "")
+        helper.tailer.flush = lambda *_: 0
+        helper.chat_turn_stop = lambda window, extra: (True, "interrupted; the session is idle", True)
+        helper.cut_reads = lambda window, generation, until=None: ([], None, None)
+
+        hold_id = hub.ins("INSERT INTO holds(task,kind,by,state,created,attempt) VALUES(?,?,?,?,?,1)",
+                          (t1_id, "pause", "owner", "requested", hub.now()))
+        hub.emit("leo", "control", "pause T-1", task=t1_id,
+                 extra={"action": "pause", "generation": "test-generation", "hold": hold_id})
+        self.assertTrue(interrupt_entered.wait(2.0), "T-1 did not enter interrupt")
+
+        self.read("leo")                # owner-chat reads chat_msg so Stop is offered for it
+        t0 = time.monotonic()
+        stop_row = self.press(chat_msg["request_id"], "leo")[1]["stop"]
+        t2_msg2 = hub.emit("leo", "say", "[agent manager] Second fast note for T-2.", task=t2_id)
+        deadline = t0 + 0.4
+        settled = False
+        got_t2_second = False
+        while time.monotonic() < deadline:
+            settled = self.state_of(stop_row) == "stopped"
+            with sig_lock:
+                got_t2_second = t2_msg2 in signalled.get(t2_ref, set())
+            if settled and got_t2_second:
+                break
+            time.sleep(0.02)
+        elapsed_interrupt = time.monotonic() - t0
+        self.assertTrue(settled and got_t2_second, f"settled={settled}, got_t2_second={got_t2_second}")
+        self.assertLess(elapsed_interrupt, 0.4)
+        interrupt_gate.set()
+        self.assertTrue(helper.wait_windows(timeout=2.0))
 
 
 if __name__ == "__main__":

@@ -18570,8 +18570,34 @@ OUTPUTS_CACHE = "__pycache__"
 # its files again.
 OUTPUTS = {}
 OUTPUTS_LOCK = threading.Lock()
-# The token of each delivery whose files one send checks now (helper_outputs): [done, its `taken`, or None when it gave
-# no 200 answer], under OUTPUTS_LOCK. A send of the same files meanwhile waits for it with none of its own body.
+# The outputs folder of a task that its session's hook sent just before its deliver_result (outputs_stage), kept in
+# the hub's store then: {(agent, task_id): {"db_path", "db", "attempt", "digest", "title", "answer", "gone", "at",
+# "epoch"}}, under OUTPUTS_LOCK. One stage serves only the deliver_result call that follows it, of the same attempt and
+# hub database, and only while the store still holds the folder that it kept (its digest): any other send of the
+# folder (an early one, or one that the delivery asks the helper for) and any end of that call drop it, and so does
+# OUTPUTS_STAGED_TTL.
+OUTPUTS_STAGED = {}
+OUTPUTS_STAGED_TTL = 120.0
+# {(agent, task id): the epoch of its newest stage}, under OUTPUTS_LOCK: it moves at the first step of each stage,
+# before its helper reads the folder (outputs_stage_begin), at each deliver_result call that ends without a delivery
+# (outputs_unstage) and at each early send, and goes when the task is delivered and at each start of the hub. A stage
+# whose bytes, list or check end after its epoch moved or went is stale: it is not searched, and it keeps nothing,
+# stages nothing and answers no send (helper_outputs, outputs_checked, outputs_stage), so the stage of a refused call
+# never becomes the next call's delivery, also when its check of a large folder outlasts that call (the second read of
+# R17, round 3), or its bytes or its list come only after it (a large folder on a slow link: the first read of R17,
+# round 4, F1). OUTPUTS_STAGE_LAST: the last epoch given, so that no epoch is given twice in one run of the hub, nor in
+# two: it starts at the clock of the hub's start, in nanoseconds, which no run before gave as many epochs as to reach.
+# A helper keeps its epoch across a restart of the hub, and from 1 at each start an epoch of the run before was given
+# again to a newer stage of the same task, with both live (the second read of R17, round 10, F2).
+OUTPUTS_STAGE_EPOCH = {}
+OUTPUTS_STAGE_LAST = time.time_ns()
+# {(agent, task id): the epoch of its newest stage when its last delivery's send of the folder began}, under
+# OUTPUTS_LOCK: the stage of that epoch came before the send (its own call's hook ran out of time), so it answers that
+# send at most, and keeps nothing of its own, which could land after the send's keep.
+OUTPUTS_STAGE_SENT = {}
+# The token of each delivery whose files one send checks now (helper_outputs), or ("stage", agent, ref, epoch) of a
+# stage: [done, its `taken`, or None when it gave no 200 answer], under OUTPUTS_LOCK. A send of the same files meanwhile
+# waits for it with none of its own body; two stages are never one check, as each has its own epoch.
 OUTPUTS_CHECKS = {}
 # {task id: the token of its newest send}, under OUTPUTS_LOCK: an early send that a newer send of the same folder
 # follows commits nothing, so an older folder never lands over a newer one (outputs_sentence).
@@ -18689,6 +18715,145 @@ def outputs_answer(agent, token, ref, files, skipped, folder=None, copies=()):
         return True
 
 
+def outputs_stage(agent, ref, files, skipped, folder=None, copies=(), attempt=None, epoch=None):
+    """Stage the files of a task's outputs folder that its session's hook sent just before deliver_result (`POST
+    /helper/outputs/<agent>` with `stage: true`): keep them in the hub's store now (commit_outputs), so that the
+    delivery keeps nothing and waits for no helper (deliver_outputs). True when they were staged, or handed to a send of
+    the same attempt that waits for them. attempt: the attempt of the session that sent them (the helper checked it
+    against its window), which must be the task's own now. Each stage whose keep changed the folder counts towards
+    OUTPUTS_EARLY_MAX, as an early send does, so a loop of stages makes no endless writes of the store. epoch: the one
+    that the stage's first step got (OUTPUTS_STAGE_EPOCH, outputs_stage_begin). Once the task's epoch moved on, the
+    stage is stale: False, with nothing kept, staged or answered, read again before its keep and before it is
+    staged."""
+    tid = int(ref[2:])
+    key = (agent, tid)
+    answer = {"files": files, "skipped": skipped, "folder": folder, "copies": list(copies)}
+    t = q1("SELECT id, title, owner, state, attempt FROM tasks WHERE id=?", (tid,))
+    if not t or t["owner"] != agent or t["state"] in TERMINAL or active_hold(tid) or \
+            attempt is not None and attempt != t["attempt"]:
+        return False
+    # A send of the same attempt that waits for the folder already (the hook ran out of time, or came late) takes these
+    # files, as it would take the helper's answer to its own event.
+    late_tokens = []
+    matched_waiter = False
+    with OUTPUTS_LOCK:
+        now_m = time.monotonic()
+        for old in [k for k, v in OUTPUTS_STAGED.items() if now_m - v["at"] > OUTPUTS_STAGED_TTL]:
+            OUTPUTS_STAGED.pop(old, None)
+        # A later stage, a call that ended without a delivery or an early send came after its request began: stale.
+        # The send that waits needs no OUTPUTS_STAGE_SENT here: a stage of the newest epoch began after the last call
+        # that ended, so it holds the files of the call whose send waits (its hook ran out of time).
+        if epoch is None or OUTPUTS_STAGE_EPOCH.get(key) != epoch:
+            return False
+        for tok, o in OUTPUTS.items():
+            if o["agent"] == agent and o["task"] == tid and o.get("attempt") == t["attempt"] and \
+                    o["answer"] is None and not o["gave_up"]:
+                o["answer"] = answer
+                matched_waiter = True
+                TOPICS.bump(f"outputs:{tid}")      # its send waits for it (deliver_outputs)
+                if o["late"]:
+                    late_tokens.append(tok)
+                break
+    if matched_waiter:
+        for lt in late_tokens:
+            late_outputs(lt)
+        return True
+    gone = []
+    digest = outputs_digest(files)
+    if files or folder is True:
+        with OUTPUTS_COMMIT:
+            now_t = q1("SELECT state, attempt, owner FROM tasks WHERE id=?", (tid,))
+            if not now_t or now_t["state"] in TERMINAL or now_t["owner"] != agent or now_t["attempt"] != t["attempt"]:
+                return False
+            with OUTPUTS_LOCK:
+                if not outputs_stage_live(key, epoch):
+                    return False
+            held, _, commit = str(kv_get(OUTPUTS_SENT + str(tid)) or "?").partition(" ")
+            if held != digest or files and not commit:
+                said = str(kv_get(OUTPUTS_EARLY_SENDS + str(tid)) or "")
+                done = int(said.partition(":")[2] or 0) if said.partition(":")[0] == str(t["attempt"]) else 0
+                if done >= OUTPUTS_EARLY_MAX:
+                    return False        # the delivery asks the helper for the folder, as before
+                facts = {"gone": [], "same": True}
+                with area("quiet"):
+                    kv_set(OUTPUTS_SENT + str(tid), "?")
+                try:
+                    commit = commit_outputs(agent, t, files, early=False, facts=facts)
+                except Refusal:
+                    return False        # nothing staged: the delivery asks the helper for the folder
+                gone = list(facts["gone"])
+                with area("quiet"):
+                    kv_set(OUTPUTS_SENT + str(tid), f"{digest} {commit}")
+                    if not facts["same"]:
+                        kv_set(OUTPUTS_EARLY_SENDS + str(tid), f"{t['attempt']}:{done + 1}")
+    entry = {"db_path": str(CFG.get("db") or ""), "db": str(kv_get("db_id") or ""), "attempt": t["attempt"],
+             "digest": digest, "title": t["title"], "answer": answer, "gone": gone, "at": time.monotonic(),
+             "epoch": epoch}
+    with OUTPUTS_LOCK:
+        if not outputs_stage_live(key, epoch):
+            return False        # its epoch moved during the keep: what moved it sends or stages the folder itself
+        OUTPUTS_STAGED[key] = entry
+    return True
+
+
+def outputs_stage_begin(agent, ref, attempt=None):
+    """The first step of a stage (fleet.Helper.preupload_outputs; POST /helper/outputs/<agent> with `stage` and
+    `begin`), before its helper reads the task's folder and sends each file's bytes (PUT /helper/blobs), which can take
+    minutes for a large folder on a slow link: {"epoch": n}, the task's newest stage epoch from now on
+    (outputs_stage_move), which the stage's list then names. A call refused meanwhile (outputs_unstage), a newer stage
+    and an early send move it, and the stage is stale then. An epoch given only when the list's request began was the
+    newest after such a move, since R15 sends the bytes before that request, and the stage of the refused call became
+    the next call's delivery (the first read of R17, round 4, F1). {"taken": False} for a task that is not the
+    agent's own, running, in that attempt."""
+    tid = int(ref[2:])
+    t = q1("SELECT id, owner, state, attempt FROM tasks WHERE id=?", (tid,))
+    if not t or t["owner"] != agent or t["state"] in TERMINAL or attempt is not None and attempt != t["attempt"]:
+        return {"taken": False}
+    with OUTPUTS_LOCK:                  # this stage is the task's newest: each older one is stale
+        return {"epoch": outputs_stage_move(agent, tid)}
+
+
+def outputs_stage_move(agent, task_id):
+    """Move the task's stage epoch (OUTPUTS_STAGE_EPOCH) and give the new one: each stage whose check still runs is
+    stale from now on. Under OUTPUTS_LOCK."""
+    global OUTPUTS_STAGE_LAST
+    OUTPUTS_STAGE_LAST += 1
+    OUTPUTS_STAGE_EPOCH[(agent, task_id)] = OUTPUTS_STAGE_LAST
+    return OUTPUTS_STAGE_LAST
+
+
+def outputs_stage_live(key, epoch):
+    """True while a stage of this epoch may commit and be staged: its epoch is still the task's newest, and no
+    delivery's send of the folder began after it came (OUTPUTS_STAGE_SENT), whose own commit it could land after.
+    Under OUTPUTS_LOCK."""
+    return epoch is not None and OUTPUTS_STAGE_EPOCH.get(key) == epoch and OUTPUTS_STAGE_SENT.get(key) != epoch
+
+
+def outputs_unstage(agent, task_id):
+    """Drop the stage of a task's folder (outputs_stage), and every stage whose check still runs: a deliver_result
+    call ended without a delivery, so a later delivery never commits those files over newer ones."""
+    with OUTPUTS_LOCK:
+        OUTPUTS_STAGED.pop((agent, task_id), None)
+        outputs_stage_move(agent, task_id)
+
+
+def outputs_staged(agent, t, db, held):
+    """The stage of task t's folder that its delivery takes now, or None, and in both cases no stage stays: of this
+    attempt and hub database (db), at most OUTPUTS_STAGED_TTL old, and only while the hub's store holds the folder that
+    it kept (held: the digest of OUTPUTS_SENT, read before OUTPUTS_LOCK, as no read of the database is made under it):
+    a send after it changed the folder, and its files would land over newer ones. Under OUTPUTS_LOCK."""
+    cand = OUTPUTS_STAGED.pop((agent, t["id"]), None)
+    if not cand or cand.get("db_path") != str(CFG.get("db") or "") or cand["db"] != db or \
+            cand["attempt"] != t["attempt"] or cand.get("title") != t["title"] or \
+            time.monotonic() - cand["at"] > OUTPUTS_STAGED_TTL or \
+            cand.get("epoch") != OUTPUTS_STAGE_EPOCH.get((agent, t["id"])):     # a later stage began after it
+        return None
+    answer = cand["answer"]
+    if (answer["files"] or answer.get("folder") is True) and held != cand["digest"]:
+        return None
+    return cand
+
+
 def commit_outputs(agent, t, files, early=False, facts=None):
     """Keep the files of one send of a task's folder in the hub's store (R15: blobs, and a row of task_output_files
     for each), in place of the folder's files there: a file of the folder that this send does not hold leaves it,
@@ -18778,6 +18943,7 @@ def deliver_outputs(agent, t, completed=False, early=False):
             return (f"Not sent: this attempt sent {folder} {OUTPUTS_EARLY_MAX} times already. Send it again with "
                     f"deliver_result.")
     token = secrets.token_urlsafe(16)
+    db, held = str(kv_get("db_id") or ""), str(kv_get(OUTPUTS_SENT + str(t["id"])) or "?").partition(" ")[0]
     with OUTPUTS_LOCK:
         if early and any(o["task"] == t["id"] and not o.get("early") and not o["late"] and
                          o.get("attempt", t["attempt"]) == t["attempt"] for o in OUTPUTS.values()):
@@ -18788,9 +18954,28 @@ def deliver_outputs(agent, t, completed=False, early=False):
                 TOPICS.bump(f"outputs:{t['id']}")   # and its call answers now
                 if o["late"]:
                     OUTPUTS.pop(other)              # and no call waits for it
-        o = OUTPUTS[token] = {"agent": agent, "task": t["id"], "attempt": t["attempt"], "answer": None,
-                              "gave_up": False, "late": False, "early": early}
-        OUTPUTS_NEWEST[t["id"]] = token
+        # a stage serves only the delivery that follows it (outputs_staged); any other send drops it. An early send
+        # makes each stage whose check still runs stale too (its files are older than this send's); a delivery's send
+        # leaves one that came before it only the answer to this send (OUTPUTS_STAGE_SENT)
+        staged = None if early else outputs_staged(agent, t, db, held)
+        OUTPUTS_STAGED.pop((agent, t["id"]), None)
+        if early:
+            outputs_stage_move(agent, t["id"])
+        elif (agent, t["id"]) in OUTPUTS_STAGE_EPOCH:
+            OUTPUTS_STAGE_SENT[(agent, t["id"])] = OUTPUTS_STAGE_EPOCH[(agent, t["id"])]
+        if staged is not None:
+            OUTPUTS_NEWEST[t["id"]] = token
+        else:
+            o = OUTPUTS[token] = {"agent": agent, "task": t["id"], "attempt": t["attempt"], "answer": None,
+                                  "gave_up": False, "late": False, "early": early}
+            OUTPUTS_NEWEST[t["id"]] = token
+    if staged is not None:
+        try:
+            said = outputs_sentence(agent, t, staged["answer"], completed=completed, staged_gone=staged.get("gone"))
+            return f"Not sent: {ref} ended, or a later send of {folder} takes the place of this one." if said is None \
+                else said
+        finally:
+            outputs_done(t["id"], token)
     try:
         try:
             emit(agent, "outputs", f"Send the files of {folder}", extra={"outputs": token, "task": ref})
@@ -18880,7 +19065,7 @@ OUTPUTS_SENT = "outputs_sent:"
 OUTPUTS_NONE = outputs_digest({})
 
 
-def outputs_sentence(agent, t, answer, delivered=False, completed=False, early=None):
+def outputs_sentence(agent, t, answer, delivered=False, completed=False, early=None, staged_gone=None):
     """Keep the files of one send's answer in the hub's store and say where they are. A short fault of the store
     (KitFault) refuses a completed delivery that waits for its files, once in each attempt (ToolError, and the mark
     DELIVER_FILES): nothing is delivered, and the agent's next deliver_result sends them again. A fault at that next
@@ -18918,7 +19103,7 @@ def outputs_sentence(agent, t, answer, delivered=False, completed=False, early=N
                 f"send: {outputs_listed(kept)}." if kept else
                 f"No file of {folder} was sent, so the hub keeps the folder as it was." if early else "")
         return " ".join(part for part in (left, said, aside) if part)
-    facts, digest = {"gone": [], "same": True}, outputs_digest(files)
+    facts, digest = {"gone": list(staged_gone or ()), "same": True}, outputs_digest(files)
     with OUTPUTS_COMMIT:
         now_t = q1("SELECT state, attempt, owner FROM tasks WHERE id=?", (tid,)) or \
             {"state": "canceled", "attempt": None, "owner": None}
@@ -19018,12 +19203,23 @@ def t_deliver_result(agent, a):
     """deliver_result, called without LOCK (call_tool): it waits for the session's helper to send the files of the
     task's outputs folder, which the hub commits before the task closes (deliver_outputs). Every refusal comes before
     that wait, but for a short fault of git that keeps the files out (outputs_sentence), and the task is read again
-    after it, under LOCK both times."""
-    with LOCK:
-        t = deliver_result(agent, a)            # the checks only: nothing is written yet
-    files_said = deliver_outputs(agent, t, str(a.get("outcome") or "completed").strip().lower() == "completed")
-    with LOCK:
-        return deliver_result(agent, a, files_said)
+    after it, under LOCK both times. A stage of the task's folder (outputs_stage) serves only this call: a call
+    that ends without a delivery (its checks refuse it, or a fault of the store kept its files out) drops it and makes
+    each stage whose check still runs stale, and the next call stages the folder again."""
+    try:
+        with LOCK:
+            t = deliver_result(agent, a)        # the checks only: nothing is written yet
+        files_said = deliver_outputs(agent, t, str(a.get("outcome") or "completed").strip().lower() == "completed")
+        with LOCK:
+            said = deliver_result(agent, a, files_said)
+    except BaseException:
+        with contextlib.suppress(ToolError):
+            outputs_unstage(agent, parse_task(a.get("task_id")))
+        raise
+    with OUTPUTS_LOCK:                  # delivered: a stage whose check still runs is stale, and its epochs go
+        OUTPUTS_STAGE_EPOCH.pop((agent, t["id"]), None)
+        OUTPUTS_STAGE_SENT.pop((agent, t["id"]), None)
+    return said
 
 
 def deliver_result(agent, a, files_said=None):
@@ -38962,6 +39158,10 @@ def settle_task_numbers():
     first send of each folder then asks git."""
     with area("quiet"):
         q("DELETE FROM kv WHERE k >= ? AND k < ?", (OUTPUTS_SENT, OUTPUTS_SENT[:-1] + ";"))
+    with OUTPUTS_LOCK:
+        OUTPUTS_STAGED.clear()
+        OUTPUTS_STAGE_EPOCH.clear()         # and a stage whose check runs on is stale: its epoch is gone
+        OUTPUTS_STAGE_SENT.clear()
     rev = kit_revision(fresh=True)
     code, out, _ = git_kit("ls-tree", "--name-only", rev, "outputs/") if rev else (1, "", "")
     if code != 0:
@@ -114855,6 +115055,10 @@ class Handler(BaseHTTPRequestHandler):
             # `polled_at`; the line of this poll's answer comes after that word (first_line_waits)
             first = {int(w[2:]) for w in str(query.get("first") or "").split(",")
                      if re.fullmatch(r"T-[1-9][0-9]{0,17}", w)}
+            # R17: the events of the helper's last answer, sent while a worker of it handles an event's work. The
+            # answer is held, as one with no event is, until an event comes that is not among them: else each poll
+            # came back at once with the event in work, several times a second (fleet.Helper.pause)
+            seen = {int(i) for i in str(query.get("seen") or "").split(",")[:500] if re.fullmatch(r"[1-9][0-9]{0,17}", i)}
             polled_at = now()
 
             def sign_in_holds(r, t, conf):
@@ -115044,7 +115248,8 @@ class Handler(BaseHTTPRequestHandler):
                 # whether its session has its tools. A change ends the wait, so the chat starts as soon as it may.
                 chat = {"warm": chat_wanted(agent, limited or pending or holding or shared),
                         "ready": chat_session_ready(agent), "tools": chat_contract} if worker else None
-                if rows or now() >= deadline or told not in (None, chat) or STOPPING.is_set():
+                fresh_rows = [r for r in rows if r["id"] not in seen] if seen else rows
+                if fresh_rows or now() >= deadline or told not in (None, chat) or STOPPING.is_set():
                     break
                 told = chat
                 if holding and not updating:
@@ -116454,7 +116659,9 @@ class Handler(BaseHTTPRequestHandler):
         helper sent first (PUT /helper/blobs; a 409 with `missing` names one that it did not send to this process).
         Every file is checked here, and the send that waits keeps them. A file that holds a registered secret is left
         out and named; so is each file the helper itself did not send. `taken` is false when no send waits for these
-        files any more: one that a later send of the folder took the place of, too."""
+        files any more: one that a later send of the folder took the place of, too. A stage of the folder before
+        deliver_result (`stage`: true, R17) comes in two steps: `begin` gives it its epoch, before its helper reads the
+        folder (outputs_stage_begin), and its list names that epoch (outputs_stage)."""
         if agent not in agents():
             return self.json(404, {"error": "unknown agent"})
         if not self.allowed(agent):
@@ -116465,23 +116672,46 @@ class Handler(BaseHTTPRequestHandler):
                                                         f"user account of its own")
         f = self.form()
         token, ref, sent, unsent = f.get("outputs"), f.get("task"), f.get("files"), f.get("skipped") or []
+        stage = f.get("stage") is True and not token
+        # the attempt of the session whose hook staged the folder (outputs_stage), which its helper checked
+        attempt = f.get("attempt") if isinstance(f.get("attempt"), int) and not isinstance(f.get("attempt"), bool) \
+            else None
         folder = f.get("folder") if isinstance(f.get("folder"), bool) else None
         copies = f.get("left") if isinstance(f.get("left"), list) else []
         if not isinstance(ref, str) or not re.fullmatch(r"T-[1-9][0-9]{0,17}", ref):
             return self.json(400, {"error": "task must be T-<id>"})
+        if stage and f.get("begin") is True:    # a stage's first step: its epoch, before its folder is read
+            return self.json(200, outputs_stage_begin(agent, ref, attempt))
         if not isinstance(sent, list) or len(sent) > OUTPUTS_FILES or not isinstance(unsent, list):
             return self.json(400, {"error": f"files must be a list of at most {OUTPUTS_FILES}, skipped a list"})
-        if not outputs_waiting(token, agent):
-            return self.json(200, {"taken": False})
+        if stage:
+            # its epoch is the one that its first step gave (outputs_stage_begin): a stage with none, or with one that
+            # moved on since, is not taken and not checked, so that its delivery asks the helper for the folder
+            epoch = f.get("epoch") if isinstance(f.get("epoch"), int) and not isinstance(f.get("epoch"), bool) else None
+            t_open = q1("SELECT id, owner, state, attempt FROM tasks WHERE id=?", (int(ref[2:]),))
+            if not t_open or t_open["owner"] != agent or t_open["state"] in TERMINAL or \
+                    attempt is not None and attempt != t_open["attempt"] or epoch is None:
+                return self.json(200, {"taken": False})
+            with OUTPUTS_LOCK:
+                if OUTPUTS_STAGE_EPOCH.get((agent, t_open["id"])) != epoch:
+                    return self.json(200, {"taken": False})
+            check_key = ("stage", agent, ref, epoch)
+        else:
+            epoch = None
+            if not outputs_waiting(token, agent):
+                return self.json(200, {"taken": False})
+            check_key = token
         # A helper sends the files again after its own 120 s while the first send of them is still checked (a long
         # search for logins: one run of 24 MiB is more than an hour), and again: each send held the whole delivery
         # meanwhile (24 MiB, more than 100 MiB decoded and searched), until a small hub's memory ended. A send that
         # comes while the first one is checked keeps none of its body and answers what the first one answered; after a
         # first one with no 200 answer it gives none, so that its helper sends the files again, to a check of their own.
+        # A stage is never such a send: its epoch makes it a check of its own, and a newer folder never takes the
+        # answer of an older one (the second read of R17, round 3).
         with OUTPUTS_LOCK:
-            first = OUTPUTS_CHECKS.get(token)
+            first = OUTPUTS_CHECKS.get(check_key)
             if first is None:
-                OUTPUTS_CHECKS[token] = mine = [threading.Event(), None]
+                OUTPUTS_CHECKS[check_key] = mine = [threading.Event(), None]
         if first is not None:
             self._raw = f = sent = unsent = None
             first[0].wait()
@@ -116490,13 +116720,15 @@ class Handler(BaseHTTPRequestHandler):
                 return None
             return self.json(200, {"taken": first[1]})
         try:
-            return self.outputs_checked(agent, token, ref, sent, unsent, mine, folder=folder, copies=copies)
+            return self.outputs_checked(agent, token, ref, sent, unsent, mine, folder=folder, copies=copies, stage=stage,
+                                        attempt=attempt, epoch=epoch)
         finally:
             with OUTPUTS_LOCK:
-                OUTPUTS_CHECKS.pop(token, None)
+                OUTPUTS_CHECKS.pop(check_key, None)
             mine[0].set()
 
-    def outputs_checked(self, agent, token, ref, sent, unsent, mine, folder=None, copies=()):
+    def outputs_checked(self, agent, token, ref, sent, unsent, mine, folder=None, copies=(), stage=False, attempt=None,
+                        epoch=None):
         """helper_outputs of the one send of a delivery's files that checks them: every file's checks, the search for
         logins, and the answer to the delivery that waits. mine[1]: its `taken`, for the sends that wait for it.
 
@@ -116556,6 +116788,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json(409, {"error": f"{path}: send its bytes again, to /helper/blobs/{agent}/{sha}",
                                        "missing": sha})
             return self.json(e.status, refusal_body(e))
+        if stage:
+            with OUTPUTS_LOCK:          # its epoch moved while its body came or was read: stale, and never searched
+                if OUTPUTS_STAGE_EPOCH.get((agent, int(ref[2:]))) != epoch:
+                    mine[1] = False
+                    return self.json(200, {"taken": False})
         search, ends = LoginSearch(), {}
         for n, one in enumerate(pending):
             if isinstance(one, dict):
@@ -116604,6 +116841,9 @@ class Handler(BaseHTTPRequestHandler):
             path = LINE_CONTROL.sub("", " ".join(path.split()))[:200] if isinstance(path, str) else ""
             if path and not secret_hit(path):
                 kept.append(path)
+        if stage:
+            taken = mine[1] = outputs_stage(agent, ref, files, skipped, folder, kept, attempt=attempt, epoch=epoch)
+            return self.json(200, {"taken": taken})
         taken = mine[1] = outputs_answer(agent, token, ref, files, skipped, folder, kept)
         if taken:
             late_outputs(token)         # plan C7: files that came after the delivery stopped waiting

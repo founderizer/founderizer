@@ -384,7 +384,11 @@ class Connections(OwnerAPI):
         self.assertLess(time.monotonic() - begun, 1)
         self.assertIn("The hub is full: a long wait got 503", said.getvalue())
         times = self.new_calls(20)
-        self.assertLess(max(times), 0.05, f"slowest {max(times) * 1000:.1f} ms")
+        # The middle of the 20 under 50 ms, and the slowest under 0.5 s: with no place given up, a new call waits out a
+        # connection's 20 s (Handler.timeout). A test server's shared sandbox can lose one tick of some 60 ms to a call.
+        middle = sorted(times)[len(times) // 2]
+        self.assertLess(middle, 0.05, f"middle {middle * 1000:.1f} ms, slowest {max(times) * 1000:.1f} ms")
+        self.assertLess(max(times), 0.5, f"slowest {max(times) * 1000:.1f} ms")
         self.assertLessEqual(threading.active_count(), threads + Small.conn_limit + 4)
         self.assertTrue(self.until(lambda: self.writing() == 58), "a reader or a long wait ended")
 
