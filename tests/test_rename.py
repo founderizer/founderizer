@@ -582,6 +582,13 @@ class Columns(unittest.TestCase):
                                   "now (key_made), so a name used again starts anew (hub.config_keyed_waits)",
         ("sqlite_sequence", "name"): "a table with AUTOINCREMENT, in SQLite's own count of its ids: state_changes, the "
                                      "journal of the owner's state, which a rename resets (hub.apply_team)",
+        ("pages", "name"): "an artifact's folder name under pages/ (artifacts stage 1)",
+        ("page_versions", "made_by"): "the person id (people.id, NO_PERSON, or NULL) whose session wrote a version",
+        ("page_lists", "name"): "a declared list name inside an artifact's page.json",
+        ("page_rows", "by"): "who wrote an artifact row: owner, keeper, or a person id (P-<id>)",
+        ("page_rows", "made_by"): "the person id (people.id, NO_PERSON, or NULL) whose session wrote a row",
+        ("page_record", "by"): "who wrote an artifact audit record entry: owner, keeper, or P-<id>",
+        ("page_record", "made_by"): "the person id (people.id, NO_PERSON, or NULL) whose session wrote an entry",
     }
     WORDS = {"agent", "owner", "requester", "asker", "from_agent", "to_agent", "decided_by", "by", "sender", "recipient",
              "released_by", "paused_by", "created_by", "closed_by", "dropped_by", "name", "who", "machine", "target",

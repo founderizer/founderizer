@@ -910,6 +910,42 @@ CREATE TABLE IF NOT EXISTS server_made(statement TEXT NOT NULL, signature TEXT N
 CREATE INDEX IF NOT EXISTS server_made_by ON server_made(by);
 -- The `by` of each key whose client said that it moved the records of its own files (server_made_swept_keep).
 CREATE TABLE IF NOT EXISTS server_made_swept(by TEXT PRIMARY KEY, received REAL NOT NULL);
+-- Agent artifacts (stage 1, piece 1 step A; dormant while pages_open() is false): each artifact has one keeper and
+-- its own numeric id (PG-<id>), versions with own-file totals for Teams D97, files stored under ~/.fleet/pages by
+-- SHA-256, declared typed lists, rows, audit record, message links, and share grants (room for Teams people in stage 2).
+CREATE TABLE IF NOT EXISTS pages(id INTEGER PRIMARY KEY, keeper TEXT NOT NULL, name TEXT NOT NULL,
+  title TEXT NOT NULL, created REAL NOT NULL, updated REAL NOT NULL, ended REAL,
+  current_version INTEGER NOT NULL DEFAULT 0);
+CREATE UNIQUE INDEX IF NOT EXISTS pages_keeper_name ON pages(keeper, name);
+CREATE INDEX IF NOT EXISTS pages_keeper_updated ON pages(keeper, updated DESC);
+CREATE TABLE IF NOT EXISTS page_versions(id INTEGER PRIMARY KEY, page INTEGER NOT NULL, version INTEGER NOT NULL,
+  total_bytes INTEGER NOT NULL, own_bytes INTEGER NOT NULL, own_files INTEGER NOT NULL,
+  made_by INTEGER, created REAL NOT NULL);
+CREATE UNIQUE INDEX IF NOT EXISTS page_versions_page_ver ON page_versions(page, version);
+CREATE TABLE IF NOT EXISTS page_files(version_id INTEGER NOT NULL, path TEXT NOT NULL, sha256 TEXT NOT NULL,
+  size INTEGER NOT NULL, PRIMARY KEY(version_id, path));
+CREATE INDEX IF NOT EXISTS page_files_sha256 ON page_files(sha256);
+CREATE TABLE IF NOT EXISTS page_lists(page INTEGER NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL,
+  value_type TEXT NOT NULL, spec TEXT NOT NULL DEFAULT '{}', revision INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(page, name));
+CREATE TABLE IF NOT EXISTS page_rows(page INTEGER NOT NULL, list TEXT NOT NULL, key TEXT NOT NULL,
+  value TEXT NOT NULL, by TEXT NOT NULL, hand TEXT, made_by INTEGER, updated REAL NOT NULL,
+  revision INTEGER NOT NULL, struck INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(page, list, key));
+CREATE INDEX IF NOT EXISTS page_rows_made_by ON page_rows(made_by) WHERE made_by IS NOT NULL;
+CREATE TABLE IF NOT EXISTS page_record(id INTEGER PRIMARY KEY, page INTEGER NOT NULL, list TEXT NOT NULL,
+  key TEXT NOT NULL, op TEXT NOT NULL, value TEXT NOT NULL, by TEXT NOT NULL, hand TEXT,
+  made_by INTEGER, at REAL NOT NULL, revision INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS page_record_page ON page_record(page, id);
+CREATE INDEX IF NOT EXISTS page_record_by ON page_record(page, by, id);
+CREATE INDEX IF NOT EXISTS page_record_made_by ON page_record(made_by) WHERE made_by IS NOT NULL;
+CREATE TABLE IF NOT EXISTS page_links(page INTEGER NOT NULL, report INTEGER NOT NULL,
+  created REAL NOT NULL, PRIMARY KEY(page, report));
+CREATE INDEX IF NOT EXISTS page_links_report ON page_links(report);
+CREATE TABLE IF NOT EXISTS page_shares(id INTEGER PRIMARY KEY, page INTEGER NOT NULL, agent TEXT,
+  person INTEGER, level TEXT NOT NULL, created REAL NOT NULL);
+CREATE UNIQUE INDEX IF NOT EXISTS page_shares_agent ON page_shares(page, agent) WHERE agent IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS page_shares_person ON page_shares(page, person) WHERE person IS NOT NULL;
+CREATE INDEX IF NOT EXISTS page_shares_by_person ON page_shares(person) WHERE person IS NOT NULL;
 
 """
 TOOL_KINDS = ("read", "edit", "delete", "move", "search", "execute", "think", "fetch", "other")
@@ -3905,7 +3941,8 @@ APP_DRAWS = {"need_pictures": "pictures as the options of a Needs-you item",    
              # MachineInstall.update, the PC app's InstallPlan.Update) fetches the configuration with the agent's
              # key, which step (c) of who reads the configuration waits for (CODE_APP_FEATURE)
              "machine_update_keyed": "a machine update that fetches the configuration with the agent's key",
-             "need_steps": "steps on a Needs-you item"}         # owner API 1.404: two or three questions, one card
+             "need_steps": "steps on a Needs-you item",         # owner API 1.404: two or three questions, one card
+             "pages": "interactive artifacts that an agent keeps"}   # artifacts stage 1, piece 1 step A (dormant)
 DRAWS_NAME = re.compile(r"[a-z_]{1,40}")
 DRAWS_NAMES_MOST = 16           # names in one header
 DRAWS_CHARS = 512               # characters of one header
@@ -4018,6 +4055,14 @@ def apps_draw(name):
     """True only while the app on the owner's computer and the app on each owner device said that it draws `name`
     (app_not_drawing)."""
     return app_not_drawing(name) is None
+
+
+def pages_open():
+    """True only while the hub holds a valid key of the owner's computer AND every app of the owner said that it draws
+    artifacts (APP_DRAWS 'pages'). On a keyless hub apps_draw can be True, so checking owner_key() enforces design 4.1
+    (H6): no artifact is offered or served without an owner key."""
+    held = owner_key()
+    return bool(held and held.get("sha256") and apps_draw("pages"))
 
 
 def computer_draws(name):
@@ -41058,6 +41103,7 @@ def person_remove(pid, t0):
         if links:
             links.person_rows(pid, t0)
         links_gone_rows(person=pid)     # D24: their links' rows, while their Founderizer rows name the links
+        pages_person_rows(pid)          # artifacts stage 1/2 (D24, D69): clear shares and blank removed person's rows
         DB.execute("DELETE FROM person_handles WHERE person=?", (pid,))
         reminder_person_rows(convs, t0)         # WAKEUPS-INTERFACE.md 8: their reminders, with their words
         removed_commands_rows(pid, convs, cleared, items)   # and the owner's own commands about all of these
@@ -51752,6 +51798,190 @@ def attachment_sweep(t0):
             strays += 1
     if going or files:
         log("hub", f"attachment sweep: {len(going)} rows gone, {files} files removed ({strays} no row named)")
+
+
+# ---------------------------------------------------------------- agent artifacts (stage 1, piece 1 step A, dormant)
+# Files live outside git in ~/.fleet/pages under their SHA-256 (separate from ~/.fleet/attachments so attachment_sweep
+# never touches artifact bytes and page_sweep never touches attachments). All artifact tools and routes stay dormant
+# until pages_open() is True.
+PAGE_FILE_MAX = 8 * 1024 * 1024
+PAGE_VERSION_KEEP_BYTES = 64 * 1024 * 1024
+PAGE_SWEEP_EVERY = 3600
+PAGE_SHA = re.compile(r"[0-9a-f]{64}")
+PAGE_PATH_MAX = 200
+PAGE_DEPTH = 6
+PAGE_SEGMENT = re.compile(r"(?!(?i:agents\.md)\Z)[A-Za-z0-9_-][A-Za-z0-9._-]{0,119}")
+PAGE_EXTENSIONS = frozenset(("html", "css", "js", "json", "csv", "txt", "png", "jpg", "webp", "woff2", "svg"))
+PAGE_BACKUP_PREFIX = re.compile(r"pages/PG-([1-9][0-9]{0,17})/(.+)\Z")
+
+
+def page_path_valid(rel):
+    """True when `rel` (a file path inside an artifact version) matches page-box.json's rules."""
+    if not isinstance(rel, str) or not rel or len(rel) > PAGE_PATH_MAX:
+        return False
+    parts = rel.split("/")
+    if len(parts) > PAGE_DEPTH or not all(PAGE_SEGMENT.fullmatch(p) for p in parts):
+        return False
+    leaf = parts[-1]
+    return "." in leaf and leaf.rsplit(".", 1)[1] in PAGE_EXTENSIONS
+
+
+def page_dir_path():
+    """Folder holding artifact file bytes by SHA-256: CFG['page_dir'] or ~/.fleet/pages (resolved at call time so
+    scratch_home() isolates tests)."""
+    return CFG.get("page_dir") or os.path.expanduser("~/.fleet/pages")
+
+
+def page_dir():
+    path = page_dir_path()
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    return path
+
+
+def page_write(data):
+    """Store artifact file bytes under their SHA-256 in page_dir(), atomically, mode 0o600. Deduplicates by SHA-256."""
+    if len(data) > PAGE_FILE_MAX:
+        raise Refusal(413, f"an artifact file may be at most {PAGE_FILE_MAX // (1024 * 1024)} MiB")
+    digest = hashlib.sha256(data).hexdigest()
+    path = os.path.join(page_dir(), digest)
+    if not os.path.exists(path):
+        tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.part"
+        try:
+            with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f:
+                f.write(data)
+            os.replace(tmp, path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.remove(tmp)
+            raise
+    else:
+        with contextlib.suppress(OSError):
+            os.utime(path)
+    return digest
+
+
+def page_write_stream(read, expected_size, expected_sha):
+    """Stream artifact file bytes from a restore bundle entry into page_dir(), never holding the file whole in memory.
+    Verifies expected_size <= PAGE_FILE_MAX, exact byte count, and exact SHA-256 before atomic move."""
+    if expected_size < 0 or expected_size > PAGE_FILE_MAX or not PAGE_SHA.fullmatch(expected_sha):
+        raise Refusal(422, "invalid artifact file in copy")
+    path = os.path.join(page_dir(), expected_sha)
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.part"
+    digest, total = hashlib.sha256(), 0
+    try:
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f:
+            while True:
+                piece = read(min(COPY_PIECE, expected_size + 1 - total))
+                if not piece:
+                    break
+                total += len(piece)
+                if total > expected_size:
+                    raise Refusal(422, "artifact file in copy is longer than its manifest states")
+                digest.update(piece)
+                f.write(piece)
+        if total != expected_size or digest.hexdigest() != expected_sha:
+            raise Refusal(422, "artifact file in copy does not match its manifest")
+        if os.path.exists(path):
+            os.remove(tmp)
+            with contextlib.suppress(OSError):
+                os.utime(path)
+        else:
+            os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+        raise
+
+
+def page_bytes(sha256, size):
+    """Read artifact file bytes by SHA-256 with size and digest verified, or None when missing or corrupt."""
+    if not isinstance(sha256, str) or not PAGE_SHA.fullmatch(sha256) or not isinstance(size, int) or size < 0:
+        return None
+    path = os.path.join(page_dir_path(), sha256)
+    try:
+        with open(path, "rb") as f:
+            data = f.read(PAGE_FILE_MAX + 1)
+    except OSError:
+        return None
+    return data if len(data) == size and hashlib.sha256(data).hexdigest() == sha256 else None
+
+
+def page_sweep(t0):
+    """Prune old artifact versions over PAGE_VERSION_KEEP_BYTES (always keeping each artifact's current_version), then
+    remove unreferenced files in page_dir_path() older than ATTACH_WAIT. Never touches ~/.fleet/attachments."""
+    if t0 - float(kv_get("page_sweep_at") or 0) < PAGE_SWEEP_EVERY:
+        return
+    kv_set("page_sweep_at", t0)
+    dropped = []
+    for p in q("SELECT id, current_version FROM pages"):
+        vers = q("SELECT id, version, total_bytes FROM page_versions WHERE page=? ORDER BY version DESC", (p["id"],))
+        kept = 0
+        for v in vers:
+            if v["version"] == p["current_version"]:
+                kept += v["total_bytes"]
+                continue
+            if kept + v["total_bytes"] <= PAGE_VERSION_KEEP_BYTES:
+                kept += v["total_bytes"]
+            else:
+                dropped.append(v["id"])
+    if dropped:
+        with transaction():
+            for some in id_lists(dropped):
+                marks = ",".join("?" * len(some))
+                DB.execute(f"DELETE FROM page_files WHERE version_id IN ({marks})", tuple(some))
+                DB.execute(f"DELETE FROM page_versions WHERE id IN ({marks})", tuple(some))
+    named = {r["sha256"] for r in q("SELECT DISTINCT sha256 FROM page_files")}
+    folder = page_dir_path()
+    try:
+        there = os.listdir(folder)
+    except OSError:
+        there = []
+    removed = 0
+    for name in there:
+        if name in named or not PAGE_SHA.fullmatch(name):
+            continue
+        path = os.path.join(folder, name)
+        try:
+            if t0 - os.stat(path).st_mtime < ATTACH_WAIT:
+                continue
+            os.remove(path)
+        except OSError:
+            continue
+        removed += 1
+    if dropped or removed:
+        log("hub", f"page sweep: {len(dropped)} old versions pruned, {removed} files removed")
+
+
+def pages_person_rows(pid):
+    """Inside person_remove's transaction (Teams D24, D69): delete the person's artifact share grants, blank their rows
+    and audit record entries, and replace their made_by references with NO_PERSON."""
+    in_transaction("pages_person_rows")
+    who = f"P-{pid}"
+    DB.execute("DELETE FROM page_shares WHERE person=?", (pid,))
+    DB.execute("UPDATE page_rows SET value='', by=?, made_by=? WHERE by=? OR made_by=?",
+               (f"P-{NO_PERSON}", NO_PERSON, who, pid))
+    DB.execute("UPDATE page_record SET value='', by=?, made_by=? WHERE by=? OR made_by=?",
+               (f"P-{NO_PERSON}", NO_PERSON, who, pid))
+    DB.execute("UPDATE page_versions SET made_by=? WHERE made_by=?", (NO_PERSON, pid))
+
+
+def pages_move_keeper(agent, above):
+    """Inside remove_rows' transaction (design section 3, H9): transfer a deleted agent's artifacts to the agent above
+    it in the reporting line (else the manager), disambiguating any colliding folder name with -<id>."""
+    in_transaction("pages_move_keeper")
+    if not above or above == agent:
+        return
+    owned = DB.execute("SELECT id, name FROM pages WHERE keeper=? ORDER BY id", (agent,)).fetchall()
+    if not owned:
+        return
+    taken = {r["name"] for r in DB.execute("SELECT name FROM pages WHERE keeper=?", (above,)).fetchall()}
+    for r in owned:
+        new_name = r["name"]
+        if new_name in taken:
+            suffix = f"-{r['id']}"
+            new_name = new_name[:64 - len(suffix)] + suffix
+        taken.add(new_name)
+        DB.execute("UPDATE pages SET keeper=?, name=? WHERE id=?", (above, new_name, r["id"]))
 
 
 def attachment_view(row):
@@ -81509,6 +81739,7 @@ def tick():
     step(pin_end_sweep, t0)             # package 4 of the vault's gates: the owner's trust in a vault that ends
     step(settle_checks, t0)
     step(attachment_sweep, t0)          # owner feature attachments: the files that the hub may let go
+    step(page_sweep, t0)                # artifacts stage 1: prune old versions over budget and unreferenced files
     step(blob_sweep, t0)                # R15: the stored files that no row names any more
     step(raw_sweep, t0)                 # F14-3: the raw records of the tasks that ended RAW_KEEP ago
     step(action_runs_sweep, t0)         # D143: the run hashes of customers' words, ACTION_RUNS_DAYS after their call
@@ -91358,7 +91589,9 @@ AGENT_COLUMNS = (
     ("action_yes", "agent"), ("action_yes", "by"),     # D143: the owner's yes for a customer action of the agent
     ("profile_orders", "agent"),            # F15 piece 2: the orders that put its profile in order with no card
     ("acts", "agent"),                      # P1 T1: whose act waits for a person (p1-today.md section 4)
-    ("mail_choices", "agent"))              # P2 piece 2: the agent whose emails a person's choice is for
+    ("mail_choices", "agent"),              # P2 piece 2: the agent whose emails a person's choice is for
+    ("pages", "keeper"),                    # artifacts stage 1: the agent that keeps an artifact
+    ("page_shares", "agent"))               # artifacts stage 1: an agent granted read/write access to an artifact
 # The tables with one row for each agent. A row under the new name is what an agent of that name left before it
 # was removed by hand, so it goes first, and the renamed agent's own row takes the name.
 AGENT_ROWS = {"agents": "name", "agent_usage": "name", "machine_status": "agent", "machine_updates": "agent",
@@ -92157,7 +92390,9 @@ AGENT_REMOVAL = {
     # presses go with them (remove_rows)
     ("acts", "agent"): "delete",
     # P2 piece 2: each person's choice of how it sends their emails, which no new agent of its name takes
-    ("mail_choices", "agent"): "delete"}
+    ("mail_choices", "agent"): "delete",
+    # artifacts stage 1 (H9): a deleted agent's artifacts move to the agent above it; its share grants are deleted
+    ("pages", "keeper"): "move", ("page_shares", "agent"): "delete"}
 REMOVAL_WHERE = {
     ("triggers", "agent"): "state='deleted'",       # remove_rows has put each of its rules in that state
     # an item that a conversation raised is that conversation's, and a conversation with no message is no history
@@ -92214,7 +92449,7 @@ def removed_team(team, agent):
     return out
 
 
-def remove_rows(agent, t0, machine=None):
+def remove_rows(agent, t0, machine=None, above=None):
     """Inside a transaction: what the hub holds of the agent itself, its wake-up rules and its open server jobs. Each
     line deletes what is there, so a second call after a failed removal job finds nothing more to do. Its row stays
     until its server has removed it (free_name), so the Try again of a removal never meets a new agent of that name.
@@ -92271,6 +92506,8 @@ def remove_rows(agent, t0, machine=None):
         history_drop_row(h)
     # P1 T1: the presses of its acts, which hold a person's request ids, before the acts go in the loop below
     DB.execute("DELETE FROM act_presses WHERE act IN (SELECT id FROM acts WHERE agent=?)", (agent,))
+    # artifacts stage 1 (H9): move the deleted agent's artifacts to the agent above it in the reporting line
+    pages_move_keeper(agent, above or (agents().get(agent) or {}).get("reports_to") or manager_name())
     for table, column in REMOVED_OWN:
         DB.execute(f"DELETE FROM {table} WHERE {column}=?", (agent,))
     history_streams_back()
@@ -92435,7 +92672,7 @@ def removed_after(new, agent, a, server, serviced, commit, t0, left, said=None, 
     for row in read_rows(f"SELECT id FROM signin_jobs WHERE agent=? AND {LOGIN_OPEN}", (agent,)):
         LIVE_LOGINS.pop(row["id"], None)
     with transaction():
-        remove_rows(agent, t0, a.get("machine"))
+        remove_rows(agent, t0, a.get("machine"), above=a.get("reports_to") or manager_name())
         if job is None and serviced:
             job = DB.execute("INSERT INTO server_jobs(server,kind,agent,runtime,state,created,updated,user) "
                              "VALUES(?,?,?,?,?,?,?,?)", (server, "remove", agent, a.get("runtime"), "queued", t0, t0,
@@ -99690,11 +99927,28 @@ def bundle_read(path, records_into):
                 continue        # a skill file of a copy's key name, from a copy of before such names were refused
             output = re.match(r"outputs/(T-[1-9][0-9]{0,17})/", name)     # R15: a task's file, for the hub's store
             output = bool(output and outputs_allow(output.group(1)).match(name))
-            if name not in (BACKUP_DB, CENTRAL_MEMBER) and not output and not (
+            page_m = PAGE_BACKUP_PREFIX.match(name)     # artifacts stage 1 (H4 release 1): accept pages/ members
+            page_member = bool(page_m and page_path_valid(page_m.group(2)) and not COPY_KEY_NAME.match(name))
+            if name not in (BACKUP_DB, CENTRAL_MEMBER) and not output and not page_member and not (
                     name.startswith(BACKUP_CONFIG) and CONFIG_FILES.match(name[len(BACKUP_CONFIG):])):
                 raise Refusal(422, f"this copy carries {name}, which is not a file a restore may write")
             if name not in names:
                 raise Refusal(422, f"this copy lists {name} and does not carry it")
+            if page_member:
+                if not isinstance(says, dict) or type(says.get("bytes")) is not int or not (
+                        0 <= says["bytes"] <= PAGE_FILE_MAX) or not (
+                        isinstance(says.get("sha256"), str) and PAGE_SHA.fullmatch(says["sha256"])):
+                    raise Refusal(422, f"{name} in this copy is not the file its own manifest describes")
+                if stated[name] != zf.getinfo(name).file_size:
+                    raise Refusal(422, f"{name} in this copy is not the file its own manifest describes")
+                try:
+                    with zf.open(name) as entry:
+                        page_write_stream(entry.read, max(0, stated[name]), says["sha256"])
+                except Refusal:
+                    raise Refusal(422, f"{name} in this copy is not the file its own manifest describes") from None
+                except (zipfile.BadZipFile, zlib.error, EOFError, ValueError):
+                    raise Refusal(422, "this file is not a copy of a fleet") from None
+                continue
             if output:
                 if not isinstance(says, dict) or not (isinstance(says.get("sha256"), str) and
                                                       BLOB_SHA.fullmatch(says["sha256"])):

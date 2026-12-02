@@ -899,7 +899,7 @@ class Decisions(unittest.TestCase):
     def test_every_column_that_can_name_an_agent_has_a_decision(self):
         self.assertEqual(set(hub.AGENT_REMOVAL), set(hub.AGENT_COLUMNS) | set(hub.AGENT_LISTS),
                          "a column with no decision of what a delete does with it: add it to hub.AGENT_REMOVAL")
-        self.assertLessEqual(set(hub.AGENT_REMOVAL.values()), {"delete", "spent", "history", "team", "row", "stays"})
+        self.assertLessEqual(set(hub.AGENT_REMOVAL.values()), {"delete", "spent", "history", "team", "row", "stays", "move"})
         self.assertLessEqual(set(hub.REMOVAL_WHERE), set(hub.AGENT_REMOVAL))
 
 
