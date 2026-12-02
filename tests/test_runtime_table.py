@@ -147,9 +147,10 @@ MECHANICS = {
     # a Claude session has the id the fleet gave it and a file that appears once the conversation has begun. A
     # provider whose entry says it has no owner chat and cannot be the manager never reaches any of this.
     "fleet.py": {
-        "session_command": "each terminal provider's own command line: the daemon flag, the MCP options, the "
-                           "session id or the prompt marker, and how it resumes (an idle first turn is the "
-                           "fact starts_idle)",
+        "session_command": "each terminal provider's own command line in its runner (lifecycle.TERMINAL_RUNNERS): "
+                           "the MCP options and the session id of Claude Code, the start policy and the thread of "
+                           "Codex, and how each resumes (a first turn that is the helper's line is the fact "
+                           "starts_idle)",
         "chat_command": "the same, for an owner chat window",
         "chat_record_file": "the file name a Codex chat had before each runtime kept a record of its own",
         "manager_conversation": "a Codex record names a marker and a thread, a Claude record a session",
@@ -175,13 +176,11 @@ MECHANICS = {
                              "root, which the helper writes for the checkout",
         "standing_context": "each provider's own conversation file, read for the session reuse rule (plan P9.10)",
         "window_reuse": "the same, for a task window's or a tools-on conversation window's conversation file",
-        "record_files": "the same, for the conversation files of an owner chat whose stuck screen the helper reads "
-                        "(runtime gaps C2)",
         "turn_reads": "how a turn ends in each provider's own records",
         "chat_turn_ends": "the same, for an owner chat's conversation file",
         "chat_turn_file": "only Codex finds a conversation file by a search of its rollouts; Claude's is one path",
-        "reads_its_screen": "only Claude Code's idle input line and turn records are read as facts (plan C5); another "
-                            "provider keeps its clocks until its own are read",
+        "reads_its_turns": "only Claude Code's turn records say a turn after a delivery (plan C5); another "
+                           "provider's window closes at once",
         "cmd_chat_session": "reading a conversation id out of each provider's own records",
         "cmd_connect": "registering the Fleet MCP server with each provider's own CLI configuration",
         "cmd_check": "checking that registration with each provider's own command",
@@ -377,6 +376,15 @@ class TheFacts(unittest.TestCase):
                 self.assertIn(entry["driver"], ("terminal", "acp"))
                 self.assertEqual(bool(entry["acp_command"]), entry["driver"] == "acp")
 
+    def test_each_terminal_entry_has_a_runner_and_an_acp_one_none(self):
+        """A terminal runtime's sessions run in the fleet's runner of its program's protocol (fleet.session_command
+        refuses one with none), and an ACP runtime's in acp_runner.py."""
+        for name, entry in lifecycle.RUNTIMES.items():
+            with self.subTest(name):
+                self.assertEqual(name in lifecycle.TERMINAL_RUNNERS, entry["driver"] == "terminal")
+                if entry["driver"] == "terminal":
+                    self.assertTrue((KIT / lifecycle.TERMINAL_RUNNERS[name]).is_file())
+
     def test_only_a_runtime_with_a_set_of_its_own_can_be_a_switch_target(self):
         """hub.switch_offer reads RUNTIME_CAN[to], so an entry that carries no `can` must carry no `switch` either:
         the two go together, and a fourth provider that wants the switch writes both."""
@@ -505,17 +513,27 @@ class AFourthEntry(unittest.TestCase):
             hub.validate_team(team)
         self.assertIn("claude, codex, fourth, grok or opencode", str(refused.exception))
 
-    def test_a_task_session_starts_it_from_its_own_start_form(self):
+    def test_a_terminal_entry_with_no_runner_of_its_own_starts_no_session(self):
+        """A terminal runtime runs in a runner that speaks its program's own protocol (architecture item R18): its
+        entry alone gives it none, so a task session of it is refused, and never goes into Claude Code's runner
+        with Claude Code's words, where its program would get a protocol it does not speak. With a runner of its own
+        (lifecycle.TERMINAL_RUNNERS), its start form is the one of its entry."""
         conf = {"role": "worker", "runtime": "fourth", "start": FOURTH["full_access"]["start"], "can": ["shell"]}
         files = tempfile.mkdtemp(prefix="fleet-fourth-")       # its first prompt is a file that its window reads
         self.addCleanup(shutil.rmtree, files, True)
         with patch.object(fleet, "team_catalog", dict), patch.object(fleet, "session_env", lambda *a, **k: {}), \
                 patch.object(fleet, "SESSIONS", files):
-            command = fleet.session_command("alpha", conf, "do the thing", task="T-1", generation="g1")
+            with self.assertRaises(fleet.Refused) as refused:
+                fleet.session_command("alpha", conf, "do the thing", task="T-1", generation="g1")
+            self.assertIn("Fourth has no runner", str(refused.exception))
+            self.assertEqual(os.listdir(files), [])             # nothing of a start was written
+            with patch.dict(lifecycle.TERMINAL_RUNNERS, {"fourth": "claude_runner.py"}):
+                command = fleet.session_command("alpha", conf, "do the thing", task="T-1", generation="g1")
         self.assertIn("fourth --wide-open", command)
         self.assertEqual([Path(files, name).read_text() for name in os.listdir(files) if name.endswith(".md")],
                          ["do the thing"])
         self.assertNotIn("acp_runner.py", command)                  # a terminal driver, as its entry says
+
 
     def test_an_acp_provider_needs_no_more_than_its_command(self):
         entry = dict(FOURTH, driver="acp", acp_command="fourth agent stdio", owner_chat=False, manager=False)

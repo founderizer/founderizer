@@ -343,8 +343,9 @@ On a Mac, every session of an agent runs as the agent's one desktop user. So eac
 profile of its own (`/usr/bin/sandbox-exec`, architecture plan R21), and only after a self-test of the box on that
 Mac has passed. In the box, a task session cannot read, write, link, clone or move the owner's Founderizer folder,
 the fleet's keys (`~/.fleet/keys`, `age.key`, `bws-token`, `server.key`), the folders of the conversations,
-`~/Library/Keychains`, the cookies, Chrome, Safari, the records of the agent's other sessions, or the files of
-another window in `~/.fleet/sessions`. It cannot write, link or move these files and folders, which a program outside
+`~/Library/Keychains`, the cookies, Chrome, Safari, the records of the agent's other sessions, the files of another
+window in `~/.fleet/sessions`, or another window's runner folder (`~/.fleet/runners`) and log (`~/.fleet/logs`). It
+cannot write, link or move these files and folders, which a program outside
 the box runs or reads later:
 
 - the LaunchAgents (`~/Library/LaunchAgents`) and the files of a login shell (`.zshrc`, `.zshenv`, `.zprofile`,
@@ -365,7 +366,13 @@ the box runs or reads later:
   writes the file through a new file with a name of its own, so a link that a session leaves in `~/.fleet` takes
   nothing.
 
-It cannot reach or move the helper's tmux sockets either.
+It cannot reach or move the helper's tmux sockets either. A task's runner runs in its box, with Claude Code or Codex
+under it, and reads and writes only its own control folder and log there (architecture item R18): so no task session
+gives the owner chat, the manager or another task a line through its inbox, which is the helper's way to a window, or
+reads what another session did. A session can leave a symbolic link at a name of its own (its control folder, a file
+of its log, its outputs, its task's folder or its `TMPDIR`), but the next box of that task names those names as they
+are and never what a link points to, which stays closed; the helper removes such a link, the link alone, before it
+builds that box, and it never sends a line, reads a state or lists an inbox through one.
 
 Claude Code keeps its sign-in in the login Keychain. The helper reads it outside the box and gives the session its
 access token only, in the session's mode-600 env file, so no session in a box renews a sign-in or writes the Keychain.
@@ -383,7 +390,8 @@ then starts a new attempt of its task, with no card for the owner, and that star
 A primary task of a Codex agent whose start policy is `app-server` runs Codex's thread with no sandbox of its own in
 the box, because the box allows no second sandbox. Its box denies each write, hard link and new file on the whole
 disk, and then allows these places only: its task's folder, its outputs in the checkout (`outputs/<task>`), Codex's
-home (`~/.codex` and `CODEX_HOME`), the runner's record file (`~/.fleet/screen-<session>.jsonl`), `TMPDIR`, `/tmp`,
+home (`~/.codex` and `CODEX_HOME`), the runner's record file (`~/.fleet/screen-<session>.jsonl`), the runner's own
+control folder and log (`~/.fleet/runners/<agent>/<task>`, `~/.fleet/logs/<agent>/<task>.log*`), `TMPDIR`, `/tmp`,
 `/private/var/folders`, `/dev`, and, as in every box, the paths of its own session id in Claude Code's `projects`
 (`~/.claude/projects/*/<session id>.jsonl` and `<session id>/`, also in `CLAUDE_CONFIG_DIR`) and a new folder there. In
 Codex's home it writes none of the files closed to every box above, none of the `skills`, `rules`, `prompts`,

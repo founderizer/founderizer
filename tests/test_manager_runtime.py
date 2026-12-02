@@ -1,8 +1,10 @@
 """The standing manager session across a runtime switch (owner feature runtime_switch), helper side: each runtime keeps
-and continues its own recorded conversation (Codex by the marker at the end of its first prompt, with its Fleet tools
-approved in its own command); the previous runtime's session closes only when it is quiet and its conversation stays,
+and continues its own recorded conversation (Codex by the thread that its runner names in the record file of the
+window's marker, architecture item R18, or by the marker at the end of the first prompt of a session from before
+runners); the previous runtime's session closes only when its runner says it is quiet and its conversation stays,
 under the start lock until every process of it has ended; and the helper's status tells the hub when the new session
-runs. Temporary folders and stand-in tmux, process and hub answers: no AI call, no real runtime, no real session."""
+runs. Temporary folders and stand-in tmux, runner state, process and hub answers: no AI call, no real runtime, no real
+session."""
 import contextlib
 import io
 import json
@@ -20,6 +22,8 @@ from unittest.mock import Mock, patch
 import fleet
 from leftovers import scratch_home
 import lifecycle
+import runner_io
+import threads
 from threads import Tailer
 
 CLAUDE = {"role": "manager", "runtime": "claude", "machine": "hub", "can": ["shell", "web"],
@@ -31,9 +35,11 @@ PROMPT = fleet.MANAGER_START.format(agent="manager", resume=fleet.MANAGER_COLD)
 CLAUDE_SESSION = "11111111-2222-4333-8444-555555555555"
 MARKER = "22222222-3333-4444-8555-666666666666"
 THREAD = "019a0000-1111-7222-8333-444444444444"
-APPROVE = 'mcp_servers.fleet.default_tools_approval_mode="approve"'
-OLD_CLAUDE = f"env FLEET_ATTEMPT=1 FLEET_TASK= claude --resume {CLAUDE_SESSION} --permission-mode bypassPermissions"
-OLD_CODEX = ". /s/manager.env && rm -f /s/manager.env && exec env FLEET_TASK= codex --no-daemon --sandbox danger-full-access"
+# the previous runtime's standing session, as its window shows its start (in its runner, architecture item R18)
+OLD_CLAUDE = f"{fleet.sys.executable} {fleet.KIT}/claude_runner.py --runner-dir /r/manager/manager -- env FLEET_ATTEMPT=1 " \
+             f"FLEET_TASK= claude --resume {CLAUDE_SESSION} --permission-mode bypassPermissions"
+OLD_CODEX = f". /s/manager.env && rm -f /s/manager.env && exec env FLEET_TASK= {fleet.sys.executable} " \
+            f"{fleet.KIT}/screen_runner.py --needs none --sandbox danger-full-access --window manager --runner-dir /r --"
 REAL_ENSURE_SESSION = fleet.ensure_session
 GUIDANCE = "Owner-chat guidance: answer greetings and casual questions naturally with tell_owner.\n\n"
 CLAUDE_LIMIT = {"type": "assistant", "isApiErrorMessage": True, "error": "rate_limit", "sessionId": CLAUDE_SESSION,
@@ -46,18 +52,26 @@ CODEX_LIMIT_END = {"type": "event_msg", "payload": {"type": "task_complete", "tu
 
 
 def first_prompt(words):
-    """A standing start's first prompt: its window's shell reads it from its own file (fleet.file_prompt)."""
-    read = re.fullmatch(r"\$\(cat (\S+); rm -f \1\)", words[-1])
-    assert read, words[-1]
-    return Path(shlex.split(read.group(1))[0]).read_text()
+    """A standing start's first prompt: the file that its runner reads whole (--prompt-file), or None with none."""
+    return Path(words[words.index("--prompt-file") + 1]).read_text() if "--prompt-file" in words else None
 
 
-def env_words(command):
-    """The program's words that a window's env file gives where its command names "$@" (fleet.env_prefix): a Codex
-    session's developer instructions (fleet.codex_rules) come first."""
-    words = shlex.split(command)
-    lines = [line for line in Path(words[1]).read_text().splitlines() if line.startswith("set -- ")]
-    return shlex.split(lines[0][len("set -- "):]) if lines else []
+def option(words, name):
+    """The value of one option of a runner's words, or None."""
+    return words[words.index(name) + 1] if name in words else None
+
+
+def runner_options(words):
+    """A runner's options without the values that each start makes new (its files): what two starts share."""
+    out, skip = [], False
+    for word in words:
+        if skip:
+            skip = False
+        elif word in ("--prompt-file", "--instructions-file"):
+            skip = True
+        else:
+            out.append(word)
+    return out
 
 
 def setUpModule():
@@ -103,8 +117,9 @@ class Base(unittest.TestCase):
                   patch.object(fleet, "SESSIONS", str(self.tmp / ".fleet" / "sessions")),
                   patch.object(fleet, "HUB", "http://127.0.0.1:9"),       # never a real hub: no request leaves
                   patch.object(fleet, "http", return_value=(200, {})),     # a test that needs an answer sets its own
+                  # HOME too: a Codex runner's record file is in ~/.fleet (threads.runner_thread)
                   patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.tmp / ".claude"),
-                                          "CODEX_HOME": str(self.tmp / ".codex")}),
+                                          "CODEX_HOME": str(self.tmp / ".codex"), "HOME": str(self.tmp)}),
                   patch.object(fleet, "mcp_config_file", return_value="/sessions/manager.json"),
                   # team.json of this checkout gives the helper's own runtime: its update is loaded
                   patch.object(fleet, "team_runtime", return_value=None),
@@ -134,15 +149,21 @@ class Base(unittest.TestCase):
         (folder / f"{session}.jsonl").write_text("{}\n")
         return folder / f"{session}.jsonl"
 
-    def codex_rollout(self, marker=MARKER, rows=()):
-        """A stand-in Codex rollout of this checkout whose first prompt ends with the marker."""
+    def codex_rollout(self, marker=MARKER, rows=(), runner=True):
+        """A stand-in Codex rollout of this checkout. runner: the session ran in screen_runner.py, which wrote the
+        thread's id into the record file that the marker names (threads.runner_thread); without it, a session from
+        before runners, whose first prompt ends with the marker."""
         folder = self.tmp / ".codex" / "sessions" / "2026" / "10" / "13"
         folder.mkdir(parents=True, exist_ok=True)
         head = [{"type": "session_meta", "payload": {"id": THREAD, "cwd": os.path.realpath(fleet.KIT)}},
                 {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [
-                    {"type": "input_text", "text": PROMPT + "\n\n" + fleet.MARKER.format(marker)}]}}]
+                    {"type": "input_text", "text": PROMPT if runner else PROMPT + "\n\n" + threads.MARKER.format(marker)}]}}]
         path = folder / f"rollout-2026-10-13T06-00-00-{THREAD}.jsonl"
         path.write_text("".join(json.dumps(r) + "\n" for r in [*head, *rows]))
+        if runner:
+            (self.tmp / ".fleet").mkdir(mode=0o700, exist_ok=True)
+            (self.tmp / ".fleet" / f"screen-{marker}.jsonl").write_text(json.dumps(
+                {"timestamp": 1.0, "method": "fleet/thread", "params": {"threadId": THREAD}}) + "\n")
         return path
 
 
@@ -154,17 +175,20 @@ class Records(Base):
     def test_a_codex_manager_continues_its_thread_with_the_options_of_a_new_start(self):
         """...and with its rules: the parts that the hub named for its start (here the lead's and the manager's) are
         its developer instructions with RULES.md, which Codex builds again at a compaction, and its record keeps them,
-        so that a continued thread gets the same (fleet.codex_rules). Until 20 November 2026 they were in its first
-        prompt, which a compaction summarizes: a Codex manager lost rules/manager.md there."""
+        so that a continued thread gets the same (fleet.codex_instructions, which screen_runner.py gives its thread
+        whole). Until 20 November 2026 they were in its first prompt, which a compaction summarizes: a Codex manager
+        lost rules/manager.md there. Since architecture item R18 the session runs in screen_runner.py: its first prompt
+        has no marker, and the window's marker names its runner's record file, where its thread's id is."""
         parts = ["lead", "manager"]
         with patch.object(fleet, "http", return_value=(200, {"rules": parts})):
             command = fleet.manager_start("manager", CODEX, "g1", TOKEN)
         new, marker, record = fleet.launch_words(command[0]), command[1], command[2]
         self.assertEqual(record["rules"], parts)
-        self.assertEqual(env_words(command[0])[:2], fleet.codex_rules(parts))
-        self.assertIn(APPROVE, new)                                     # its Fleet tools need no machine configuration
+        self.assertEqual(Path(option(new, "--instructions-file")).read_text(), fleet.codex_instructions(parts))
+        self.assertEqual((os.path.basename(new[1]), option(new, "--window")), ("screen_runner.py", "manager"))
+        self.assertIn(f"FLEET_SESSION={marker}", shlex.split(command[0]))     # its runner's record file
         prompt = first_prompt(new)                                      # its profile first, then its own words
-        self.assertTrue(prompt.endswith("\n" + PROMPT + "\n\n" + fleet.MARKER.format(marker)), prompt[-300:])
+        self.assertTrue(prompt.endswith("\n" + PROMPT), prompt[-300:])    # no marker
         with open(os.path.join(fleet.KIT, "rules", "manager.md"), encoding="utf-8") as f:
             self.assertNotIn(f.read().strip()[:200], prompt)            # in its developer instructions instead
         self.assertEqual((record["marker"], record["session"]), (marker, None))
@@ -172,23 +196,32 @@ class Records(Base):
         self.codex_rollout(marker=marker)
         command = fleet.manager_start("manager", CODEX, "g1", TOKEN)
         again, window, found, note = fleet.launch_words(command[0]), command[1], command[2], command[3]
-        self.assertEqual((again[:2], again[-1], window, note),
-                         (["codex", "resume"], THREAD, marker, "it continues its recorded conversation"))
-        self.assertEqual(again[2:-1], new[1:-1])                        # every option of a new start, and no prompt
-        self.assertEqual(env_words(command[0])[:2], fleet.codex_rules(parts))     # and the same rules
+        self.assertEqual((option(again, "--resume"), window, note),
+                         (THREAD, marker, "it continues its recorded conversation"))
+        self.assertIsNone(first_prompt(again))                          # no prompt
+        self.assertEqual([w for w in runner_options(again) if w not in ("--resume", THREAD)],
+                         runner_options(new))                           # every option of a new start
+        self.assertEqual(Path(option(again, "--instructions-file")).read_text(),
+                         fleet.codex_instructions(parts))               # and the same rules
         self.assertEqual(found, dict(record, session=THREAD))           # saved when its window runs
         saved = self.save("codex", marker=marker, session=THREAD)
         third, window, kept, _ = self.words(CODEX)
-        self.assertEqual((third[-1], window, kept), (THREAD, marker, None))
+        self.assertEqual((option(third, "--resume"), window, kept), (THREAD, marker, None))
         self.assertEqual(self.record("codex").read_bytes(), saved)
 
     def test_a_standing_codex_session_gets_its_fleet_route_also_without_a_credential(self):
+        """Its runner's thread has the fleet's route of the standing session, and its Fleet tools need no machine
+        configuration (screen_runner.py approves them in its thread's own configuration); its credential is a
+        variable of its env file, which the runner's thread names as its bearer, only when there is one."""
         for token in (TOKEN, None):
             with self.subTest(credential=bool(token)):
-                words = fleet.launch_words(fleet.manager_start("manager", CODEX, "g1", token)[0])
-                self.assertIn('mcp_servers.fleet.url="http://127.0.0.1:9/mcp/manager"', words)
-                self.assertIn(APPROVE, words)
-                self.assertEqual('mcp_servers.fleet.bearer_token_env_var="FLEET_SESSION_TOKEN"' in words, bool(token))
+                command = fleet.manager_start("manager", CODEX, "g1", token)[0]
+                words = fleet.launch_words(command)
+                self.assertEqual(option(words, "--mcp-url"), "http://127.0.0.1:9/mcp/manager")
+                self.assertEqual(os.path.basename(words[1]), "screen_runner.py")
+                env = Path(shlex.split(command)[1]).read_text()
+                self.assertEqual("export FLEET_SESSION_TOKEN=" in env, bool(token))
+                self.assertNotIn(TOKEN, command)
         claude = fleet.launch_words(fleet.manager_start("manager", CLAUDE, "g1", None)[0])
         servers = json.loads(Path(claude[claude.index("--mcp-config") + 1]).read_text())["mcpServers"]
         self.assertEqual(servers["fleet"], {"type": "http", "url": "http://127.0.0.1:9/mcp/manager"})
@@ -207,12 +240,12 @@ class Records(Base):
                 self.assertEqual(self.record("codex").read_bytes(), saved)
 
     def test_a_codex_start_that_never_began_its_conversation_is_replaced_by_a_new_one(self):
-        self.save("codex", marker=MARKER, session=None)                  # no rollout carries its marker
+        self.save("codex", marker=MARKER, session=None)     # no runner's record file and no rollout name a thread of it
         words, marker, record, note = self.words(CODEX)
         self.assertEqual((note, record["session"]), ("a new conversation: the recorded start never began one", None))
         self.assertNotEqual(marker, MARKER)
-        self.assertEqual(first_prompt(words), PROMPT + "\n\n" + fleet.MARKER.format(marker))
-        self.assertNotIn("resume", words)
+        self.assertEqual(first_prompt(words), PROMPT)
+        self.assertNotIn("--resume", words)
 
 
     def test_a_claude_start_that_continues_its_conversation_marks_its_record_as_begun(self):
@@ -229,9 +262,10 @@ class Records(Base):
 
     def test_a_subagent_s_rollout_is_never_taken_for_the_manager_s_own_conversation(self):
         """A Codex subagent's rollout starts with a copy of its parent's history, also the first prompt with the
-        marker. Whatever order the files are listed in, the marker names only the manager's own thread."""
+        marker of a session from before runners. Whatever order the files are listed in, the marker names only the
+        manager's own thread."""
         self.save("codex", marker=MARKER, session=None)
-        own = self.codex_rollout()
+        own = self.codex_rollout(runner=False)
         fork = own.with_name("rollout-2026-10-13T06-05-00-019a0000-9999-7222-8333-444444444444.jsonl")
         rows = own.read_text().splitlines()
         fork_meta = {"type": "session_meta", "payload": {"id": "019a0000-9999-7222-8333-444444444444",
@@ -244,8 +278,7 @@ class Records(Base):
                     real_glob(pattern), key=lambda p: p != str(first))):
                 fleet.MANAGER_THREADS.clear()
                 words, window, record, _ = self.words(CODEX)
-                self.assertEqual((words[:2], words[-1], window, record["session"]), (["codex", "resume"], THREAD, MARKER,
-                                                                                      THREAD))
+                self.assertEqual((option(words, "--resume"), window, record["session"]), (THREAD, MARKER, THREAD))
                 self.assertEqual(fleet.manager_binding("manager", "codex", MARKER), str(own))
 
     def test_each_runtime_continues_its_own_conversation_and_writes_only_its_own_record(self):
@@ -256,7 +289,7 @@ class Records(Base):
         claude, window, record, _ = self.words(CLAUDE)
         self.assertEqual((claude[claude.index("--resume") + 1], window, record), (CLAUDE_SESSION, CLAUDE_SESSION, None))
         codex, window, record, _ = self.words(CODEX)
-        self.assertEqual((codex[:2], codex[-1], window, record), (["codex", "resume"], THREAD, MARKER, None))
+        self.assertEqual((option(codex, "--resume"), window, record), (THREAD, MARKER, None))
         for conf, other in ((CLAUDE, "codex"), (CODEX, "claude")):     # a start of another hub database
             before = self.record(other).read_bytes()
             helper = fleet.Helper("manager", conf)
@@ -351,13 +384,15 @@ class Records(Base):
 
 
 class StandIn(Base):
-    """Stand-in tmux and process answers for the previous runtime's standing session after a switch."""
-    def helper(self, conf, windows, screen):
+    """Stand-in tmux, runner and process answers for the standing session, also the previous runtime's after a
+    switch. state: [what the manager window's runner says of its session] (turn)."""
+    def helper(self, conf, windows, state):
         h = fleet.Helper("manager", conf)
         h.lifecycle = Mock()
         h.lifecycle.tools_changed = False
         self.addCleanup(lambda: h.manager_lock and h.manager_lock.close())
-        self.windows, self.screen, self.killed, self.commands = windows, screen, [], []
+        self.windows, self.killed, self.commands = windows, [], []
+        self.turn(state[0])
 
         def tmux(*args, check=False, **kw):
             out = ""
@@ -365,8 +400,8 @@ class StandIn(Base):
             if args[0] == "list-windows":
                 out = "".join(f"{name}\t{session}\t{start}\n".replace("\n", "\\n", start.count("\n"))
                               for name, (session, start) in self.windows.items())      # tmux escapes newlines
-            elif args[0] == "capture-pane":
-                out = self.screen[0]
+            elif args[0] in ("capture-pane", "send-keys"):
+                raise AssertionError(f"tmux {args[0]}: no session is read or typed into (architecture item R18)")
             elif args[0] == "display-message" and args[-1] == "#{pane_start_command}":
                 out = self.windows.get("manager", ("", ""))[1]          # what its window started (window_runtime)
             elif args[0] == "kill-window":
@@ -386,6 +421,14 @@ class StandIn(Base):
             setattr(self, name, patcher.start())
             self.addCleanup(patcher.stop)
         return h
+
+    def turn(self, state, turns=0):
+        """What the manager window's runner says of its session (runner_io): "starting", "idle", "running", or None
+        for a window whose runner says nothing. turns: the turns that it ended so far."""
+        folder = fleet.runner_folder("manager", "manager")
+        runner_io.reset(folder)
+        if state is not None:
+            runner_io.State(folder, "claude", state=state, turns=turns)
 
     def lock_held(self):
         try:
@@ -408,7 +451,7 @@ class ToolsChanged(StandIn):
     November 2026: one that continues keeps the tool definitions and the start text that it began with
     (fleet.standing_text), so a changed tool and a changed rule never reached it."""
     def test_the_session_starts_again_when_its_tool_list_is_no_longer_the_one(self):
-        h = self.helper(CLAUDE, {"home": ("", "bash"), "manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["> \n"])
+        h = self.helper(CLAUDE, {"home": ("", "bash"), "manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["idle"])
         h.lifecycle.tools_changed = False
         with patch.object(h, "manager_text_changed", return_value=""):
             h.restart_for_tools()
@@ -422,7 +465,7 @@ class ToolsChanged(StandIn):
                          "new conversation with the hub's brief")
 
     def test_the_session_starts_again_when_its_rules_or_its_profile_changed(self):
-        h = self.helper(CLAUDE, {"home": ("", "bash"), "manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["> \n"])
+        h = self.helper(CLAUDE, {"home": ("", "bash"), "manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["idle"])
         h.lifecycle.tools_changed = False
         with patch.object(h, "manager_text_changed", return_value="its rules or its profile changed"):
             h.restart_for_tools()
@@ -431,48 +474,47 @@ class ToolsChanged(StandIn):
                          "again on a new conversation with the hub's brief")
         self.assertEqual(self.killed, ["=fleet-manager:=manager"])
         # a record from before the helper kept the start text is left one time, and the new one is not
-        h = self.helper(CLAUDE, {"home": ("", "bash"), "manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["> \n"])
+        h = self.helper(CLAUDE, {"home": ("", "bash"), "manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["idle"])
         self.save("claude", session=CLAUDE_SESSION, text=None)
         h.restart_for_tools()
         self.assertEqual((self.killed, h.manager_due, h.manager_fresh), (["=fleet-manager:=manager"], True, True))
         self.assertIn("its record does not say what it began with, so its session starts again on a new "
                       "conversation", h.say.call_args.args[0])
-        h = self.helper(CLAUDE, {"home": ("", "bash"), "manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["> \n"])
+        h = self.helper(CLAUDE, {"home": ("", "bash"), "manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["idle"])
         self.save("claude", session=CLAUDE_SESSION)
         h.restart_for_tools()
         self.assertEqual((self.killed, h.manager_due), ([], False))
-        # never a window of another runtime, which the switch closes with its own care, and never a session with
-        # a question on its screen, which a new conversation would lose
-        h = self.helper(CLAUDE, {"home": ("", "bash"), "manager": (MARKER, OLD_CODEX)}, ["> \n"])
+        # never a window of another runtime, which the switch closes with its own care
+        h = self.helper(CLAUDE, {"home": ("", "bash"), "manager": (MARKER, OLD_CODEX)}, ["idle"])
         self.save("claude", session=CLAUDE_SESSION, text=None)
         h.restart_for_tools()
         self.assertEqual((self.killed, h.manager_due), ([], False))
-        h = self.helper(CLAUDE, {"home": ("", "bash"), "manager": (CLAUDE_SESSION, OLD_CLAUDE)},
-                        ["Do you want to go on?\n❯ 1. Yes\n  2. No\n\nEnter to confirm · Esc to cancel\n"])
+        # and never one whose runner says nothing of its state: it may be in a turn
+        h = self.helper(CLAUDE, {"home": ("", "bash"), "manager": (CLAUDE_SESSION, OLD_CLAUDE)}, [None])
         h.lifecycle.tools_changed = True
         h.restart_for_tools()
         self.assertEqual((self.killed, h.manager_due, h.lifecycle.tools_changed), ([], False, True))
-        self.screen[0] = "> \n"                                         # the question went: the next round acts
+        self.turn("idle")                                               # its runner says idle: the next round acts
         h.restart_for_tools()
         self.assertEqual((self.killed, h.manager_due, h.manager_fresh), (["=fleet-manager:=manager"], True, True))
-        worker = self.helper(dict(CLAUDE, role="worker"), {"home": ("", "bash")}, ["> \n"])
+        worker = self.helper(dict(CLAUDE, role="worker"), {"home": ("", "bash")}, ["idle"])
         with patch.object(worker, "manager_text_changed", return_value="its rules or its profile changed") as asked:
             worker.restart_for_tools()                                  # a worker has no standing session
         asked.assert_not_called()
 
     def test_a_running_turn_keeps_its_session_until_the_next_round(self):
         h = self.helper(CLAUDE, {"home": ("", "bash"), "manager": (CLAUDE_SESSION, OLD_CLAUDE)},
-                        ["Working (3s · esc to interrupt)\n"])
+                        ["running"])
         h.lifecycle.tools_changed = True
         h.restart_for_tools()
         self.assertEqual((self.killed, h.manager_due), ([], False), "a turn of its own is never interrupted")
         self.assertTrue(h.lifecycle.tools_changed, "the hub says it again, and the next round acts")
-        self.screen[0] = "> \n"
+        self.turn("idle", turns=1)                                      # its runner says that the turn ended
         h.restart_for_tools()
         self.assertEqual(self.killed, ["=fleet-manager:=manager"])
 
     def test_a_switch_closes_that_session_itself_and_this_stands_back(self):
-        h = self.helper(CLAUDE, {"home": ("", "bash"), "manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["> \n"])
+        h = self.helper(CLAUDE, {"home": ("", "bash"), "manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["idle"])
         h.lifecycle.tools_changed = True
         h.manager_left = {1234: "claude"}               # a switch is still closing the previous session
         h.restart_for_tools()
@@ -483,9 +525,10 @@ class ToolsChanged(StandIn):
 
     def test_a_background_workflow_or_command_keeps_its_session_until_it_ends(self):
         """The second review of 29 October 2026: an async agent, a workflow or a background command of the manager
-        writes records of its own while its session's screen is idle, and a close for new tools stopped that run."""
+        writes records of its own while its session is idle between turns, and a close for new tools stopped that
+        run."""
         import threads
-        h = self.helper(CLAUDE, {"home": ("", "bash"), "manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["> \n"])
+        h = self.helper(CLAUDE, {"home": ("", "bash"), "manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["idle"])
         feed = threads.Feed(("manager", "", 0, CLAUDE_SESSION), "claude")
         for row in ({"type": "assistant", "sessionId": CLAUDE_SESSION, "message": {"id": "m-a1", "content": [
                         {"type": "tool_use", "id": "a1", "name": "Agent", "input": {"description": "look"}}]}},
@@ -505,7 +548,7 @@ class ToolsChanged(StandIn):
         self.assertEqual(self.killed, ["=fleet-manager:=manager"])
 
     def test_a_worker_has_no_standing_session_to_turn_over(self):
-        h = self.helper(dict(CLAUDE, role="worker"), {"home": ("", "bash")}, ["> \n"])
+        h = self.helper(dict(CLAUDE, role="worker"), {"home": ("", "bash")}, ["idle"])
         h.lifecycle.tools_changed = True
         h.restart_for_tools()
         self.assertEqual(self.killed, [], "its next task window asks for the list itself")
@@ -515,11 +558,11 @@ class OwnerContact(StandIn):
     """Owner-contact plan B3 (6 November 2026), the helper's half: it tells the hub when its own start of the standing
     session failed twice in a row, and it starts a session that left its line untaken fresh, once, so that the owner
     hears only of what the fleet cannot put right itself (hub.manager_flag_update)."""
-    IDLE, RUNNING = "────\n❯ \n────\n", "✻ Working… (3s · esc to interrupt)\n────\n❯ \n────\n"
+    IDLE, RUNNING = "idle", "running"
 
-    def helper(self, conf=CLAUDE, windows=None, screen=None):
+    def helper(self, conf=CLAUDE, windows=None, state=None):
         h = super().helper(conf, {"home": ("", "bash"), "manager": (CLAUDE_SESSION, OLD_CLAUDE)} if windows is None
-                           else windows, [self.IDLE] if screen is None else screen)
+                           else windows, [self.IDLE] if state is None else state)
 
         def start(name, command, session=""):           # a start whose window runs (Helper.start)
             self.windows[name] = (session, "claude --resume x")
@@ -527,7 +570,7 @@ class OwnerContact(StandIn):
         for p in (patch.object(fleet, "manager_generation", return_value="g1"),
                   patch.object(fleet, "manager_credential", return_value=TOKEN),
                   patch.object(fleet, "windows", side_effect=lambda session, checked=False: list(self.windows)),
-                  patch.object(fleet, "type_into", return_value="typed"),
+                  patch.object(fleet, "send_line", return_value="typed"),
                   patch.object(h, "start", side_effect=start),
                   patch.object(h, "restart_fresh", return_value=False),       # the session is not cold
                   patch.object(h.tailer, "flush", return_value=[]),           # its records, read before a report
@@ -600,7 +643,7 @@ class OwnerContact(StandIn):
         for _ in range(3):
             h.manager_due, h.manager_tried = True, None
             h.manage()
-            h.idle_at["manager"] = time.monotonic() + 1             # its screen showed its empty input line
+            h.idle_at["manager"] = time.monotonic() + 1             # its runner said idle
             h.manage()
             self.windows.pop("manager")                             # a crash, later
             h.manage()
@@ -632,8 +675,8 @@ class OwnerContact(StandIn):
                    "message": "Your organization has disabled Claude subscription access for Claude Code"}
         turn = lambda session, *records: h.report_limit({"session": session, "events": [
             dict(r, seq=n, ts=time.time()) for n, r in enumerate(({"type": "user_message", "text": "x"},) + records, 1)]})
-        # the refusal comes back at once, while its line is typed (type_into waits for its Enter)
-        fleet.type_into.side_effect = lambda *a, **kw: turn("fresh", dict(refused, type="error", retryable=False),
+        # the refusal comes back at once, as soon as its line reaches its runner
+        fleet.send_line.side_effect = lambda *a, **kw: turn("fresh", dict(refused, type="error", retryable=False),
                                                             {"type": "result", "stop_reason": "error"}) and "typed"
         h.tailer.flush.side_effect = lambda window: [
             turn("old", dict(refused, type="error", code="api_error"), {"type": "result", "stop_reason": "error"})]
@@ -642,7 +685,7 @@ class OwnerContact(StandIn):
         self.assertEqual(len(self.killed), 1)                       # the owner hears of it, and nothing is closed
         h.handle_events([])                                         # its messages were read
         self.assertIsNone(h.manager_untaken)
-        h.tailer.flush.side_effect = fleet.type_into.side_effect = None
+        h.tailer.flush.side_effect = fleet.send_line.side_effect = None
         turn("fresh", {"type": "result", "stop_reason": "end_turn"})    # a turn that worked: no error any more
         self.assertIsNone(h.manager_error)
         turn("fresh", dict(refused, type="error"), {"type": "result", "stop_reason": "error"})   # before its next line
@@ -651,9 +694,7 @@ class OwnerContact(StandIn):
         self.assertEqual(len(self.killed), 2)
 
     def test_a_session_that_still_moves_is_never_closed_and_its_report_waits(self):
-        for why, screen in (("a turn runs", self.RUNNING), ("a question shows", "Do you want to proceed?\n❯ 1. Yes\n"
-                                                                                "  2. No\n\nEsc to cancel\n"),
-                            ("background work runs", self.IDLE)):
+        for why, state in (("a turn runs", self.RUNNING), ("background work runs", self.IDLE)):
             with self.subTest(why=why):
                 fleet.http.reset_mock()
                 h = self.helper()
@@ -661,11 +702,11 @@ class OwnerContact(StandIn):
                 h.idle_at["manager"] = time.monotonic() + 1
                 h.handle_events([{"id": 1, "kind": "say", "task": None, "text": "x", "extra": {}}])
                 h.idle_at["manager"] = time.monotonic() + 2
-                self.screen[0] = screen
+                self.turn(state)
                 with patch.object(h, "background_open", return_value=why == "background work runs"):
                     h.handle_events([{"id": 1, "kind": "say", "task": None, "text": "x", "extra": {}}])
                 self.assertEqual((self.killed, self.reports()), ([], []))
-                self.screen[0] = self.IDLE                          # between two turns at a later poll
+                self.turn(self.IDLE)                                # between two turns at a later poll
                 h.handle_events([{"id": 1, "kind": "say", "task": None, "text": "x", "extra": {}}])
                 self.assertEqual((self.killed, self.reports()), (["=fleet-manager:=manager"],
                                                                  [{"kind": "untaken", "fresh": True}]))
@@ -677,12 +718,11 @@ class Retire(StandIn):
         saved = self.save("claude", session=CLAUDE_SESSION)
         transcript = self.claude_conversation()
         h = self.helper(CODEX, {"home": ("", "bash"), "manager": (CLAUDE_SESSION, OLD_CLAUDE)},
-                        ["Working (3s · esc to interrupt)\n"])
+                        ["running"])
         self.assertEqual((h.other_runtime_windows(), h.manager_bound()), (["manager"], False))
         self.assertFalse(self.quiet_twice(h))                           # a running turn goes on
         self.assertTrue(self.lock_held())                               # from the first reading: no start meanwhile
-        # (a question on its screen closes with it unanswered: test_an_old_session_at_a_question_closes_...)
-        self.screen[0] = "> \n"
+        self.turn("idle", turns=1)                                      # its runner says that the turn ended
         self.assertFalse(h.retire_old_manager())                        # one quiet reading is not enough
         self.assertEqual(self.killed, [])
         self.assertTrue(self.quiet_twice(h))
@@ -696,7 +736,7 @@ class Retire(StandIn):
     def test_processes_that_remain_keep_the_switch_pending_and_the_lock_held(self):
         self.save("claude", session=CLAUDE_SESSION)
         self.claude_conversation()
-        h = self.helper(CODEX, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["> \n"])
+        h = self.helper(CODEX, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["idle"])
         self.quiesce.return_value, self.task_work.return_value = (False, 0, "4242 claude"), {4242: "claude"}
         self.assertFalse(self.quiet_twice(h))
         self.assertEqual((self.killed, h.other_runtime_windows()), (["=fleet-manager:=manager"], ["manager"]))
@@ -714,7 +754,7 @@ class Retire(StandIn):
         self.claude_conversation()
         for start, why in ((OLD_CLAUDE, "its conversation is not recorded"), ("'unclosed", "its program cannot be read")):
             with self.subTest(why=why):
-                h = self.helper(CODEX, {"manager": (CLAUDE_SESSION, start)}, ["> \n"])
+                h = self.helper(CODEX, {"manager": (CLAUDE_SESSION, start)}, ["idle"])
                 self.assertFalse(self.quiet_twice(h))
                 self.assertEqual((self.killed, h.other_runtime_windows()), ([], ["manager"]))
                 self.assertFalse(self.lock_held())
@@ -727,7 +767,7 @@ class Retire(StandIn):
         `fleet.py start` can go on."""
         self.save("claude", session=CLAUDE_SESSION)
         self.claude_conversation()
-        h = self.helper(CODEX, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["> \n"])
+        h = self.helper(CODEX, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["idle"])
         self.assertFalse(h.retire_old_manager())                        # a first quiet reading, with the lock
         self.assertTrue(self.lock_held())
         self.record("claude").unlink()
@@ -744,7 +784,7 @@ class Retire(StandIn):
                     self.save("codex", marker=MARKER, session=None)     # no rollout carries its marker
                 else:
                     self.save("claude", session=CLAUDE_SESSION, begun=False) # Claude wrote no conversation file
-                h = self.helper(conf, {"manager": (window, start)}, ["error: the model is not available\n"])
+                h = self.helper(conf, {"manager": (window, start)}, ["idle"])     # its first turn ended at an error
                 self.assertTrue(self.quiet_twice(h))
                 self.assertEqual(self.killed, ["=fleet-manager:=manager"])
                 self.assertFalse(self.record(runtime).exists())         # nothing to continue: a later start is new
@@ -754,11 +794,11 @@ class Retire(StandIn):
         self.save("claude", session=CLAUDE_SESSION)
         self.claude_conversation()
         old = {4242: f"claude --resume {CLAUDE_SESSION}"}
-        h = self.helper(CODEX, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["Do you want to proceed?\n❯ 1. Yes\n  2. No\n"])
+        h = self.helper(CODEX, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["running"])
         self.task_work.return_value, self.table = old, [(4242, 1, old[4242], False)]
-        self.assertFalse(h.retire_old_manager())                        # a question: it waits, with the lock
+        self.assertFalse(h.retire_old_manager())                        # a turn runs: it waits, with the lock
         self.assertTrue(self.lock_held())
-        self.windows.pop("manager")                                     # the owner closed it to end the question
+        self.windows.pop("manager")                                     # the owner closed it in that turn
         self.assertFalse(h.retire_old_manager())                        # its process still runs: still pending
         self.assertEqual((h.other_runtime_windows(), self.killed), (["manager"], []))
         self.table = []
@@ -767,9 +807,9 @@ class Retire(StandIn):
 
     def test_a_never_begun_session_closed_by_hand_leaves_no_record_that_stops_a_later_start(self):
         self.save("claude", session=CLAUDE_SESSION, begun=False)         # Claude wrote no conversation file
-        h = self.helper(CODEX, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["Trust this folder?\n❯ 1. Yes\n  2. No, exit\n"])
-        self.assertFalse(h.retire_old_manager())                        # a question: it waits, with the lock
-        self.windows.pop("manager")                                     # the owner answered "No, exit"
+        h = self.helper(CODEX, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["starting"])
+        self.assertFalse(h.retire_old_manager())                        # it starts: it waits, with the lock
+        self.windows.pop("manager")                                     # it ended before its conversation began
         self.assertTrue(h.retire_old_manager())
         self.assertFalse(self.record("claude").exists())
         command, session, record, note = fleet.manager_start("manager", CLAUDE, "g1", TOKEN)
@@ -788,9 +828,9 @@ class Retire(StandIn):
             with self.subTest(record=begun):
                 saved = self.save("claude", session=CLAUDE_SESSION, **begun)      # its file is not found
                 self.assertIsNone(fleet.manager_keeps("manager", "claude", CLAUDE_SESSION))
-                own = self.helper(CLAUDE, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["> \n"])
+                own = self.helper(CLAUDE, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["idle"])
                 self.assertIs(own.manager_bound(), False)
-                h = self.helper(CODEX, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["> \n"])
+                h = self.helper(CODEX, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["idle"])
                 self.assertFalse(self.quiet_twice(h))
                 self.assertEqual((self.killed, h.other_runtime_windows()), ([], ["manager"]))
                 self.assertIn("its conversation is not recorded or not found", h.say.call_args.args[0])
@@ -807,7 +847,7 @@ class Retire(StandIn):
         and marks it, so that a switch back that misses its file stops instead of starting a new conversation."""
         self.save("claude", session=CLAUDE_SESSION, begun=False)
         transcript = self.claude_conversation()
-        h = self.helper(CODEX, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["> \n"])
+        h = self.helper(CODEX, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["idle"])
         self.assertTrue(self.quiet_twice(h))
         self.assertEqual(self.killed, ["=fleet-manager:=manager"])
         self.assertIs(json.loads(self.record("claude").read_text())["begun"], True)
@@ -826,7 +866,7 @@ class Retire(StandIn):
                 self.save("claude", session=CLAUDE_SESSION, begun=False)
                 transcript = self.claude_conversation()
                 h = self.helper(CLAUDE if how.startswith("own") else CODEX, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)},
-                                ["> \n"])
+                                ["idle"])
                 if how == "seen at the start":
                     self.assertFalse(h.manager_first())
                 else:
@@ -849,7 +889,7 @@ class Retire(StandIn):
         at that round, so that its note waits too, also when its window and its file go before the next round."""
         second = "33333333-4444-4555-8666-777777777777"
         self.save("claude", session=CLAUDE_SESSION, begun=False)        # a start that has not begun
-        h = self.helper(CLAUDE, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["> \n"])
+        h = self.helper(CLAUDE, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["idle"])
         self.assertFalse(h.retire_old_manager())
         self.save("claude", session=second, begun=False)                # `fleet.py start` replaced it
         transcript = self.claude_conversation(second)                   # and its conversation began at once
@@ -876,7 +916,7 @@ class Retire(StandIn):
         self.codex_rollout()                                            # its conversation began
         fleet.MANAGER_THREADS.clear()
         old = {4242: f"claude --resume {CLAUDE_SESSION}"}
-        h = self.helper(CODEX, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["Working (3s · esc to interrupt)\n"])
+        h = self.helper(CODEX, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["running"])
         self.task_work.return_value, self.table = old, [(4242, 1, old[4242], False)]
         self.assertFalse(h.retire_old_manager())                        # the old session, busy
         self.windows["manager"] = (MARKER, OLD_CODEX)                   # closed by hand; `fleet.py start` started Codex
@@ -895,7 +935,7 @@ class Retire(StandIn):
                 self.save("codex", marker=MARKER, session=None)          # as its start wrote it
                 rollout = self.codex_rollout()                          # its conversation began
                 fleet.MANAGER_THREADS.clear()
-                h = self.helper(helper, {"manager": (MARKER, OLD_CODEX)}, ["Working (3s · esc to interrupt)\n"])
+                h = self.helper(helper, {"manager": (MARKER, OLD_CODEX)}, ["running"])
                 self.assertFalse(h.retire_old_manager())
                 self.assertEqual(json.loads(self.record("codex").read_text())["session"], THREAD)
                 if h.manager_lock:
@@ -905,7 +945,7 @@ class Retire(StandIn):
                 os.replace(rollout, archived / rollout.name)            # its rollout goes
                 fleet.MANAGER_THREADS.clear()
                 self.assertIsNone(fleet.manager_keeps("manager", "codex", MARKER))
-                switch = self.helper(CLAUDE, {"manager": (MARKER, OLD_CODEX)}, ["> \n"])
+                switch = self.helper(CLAUDE, {"manager": (MARKER, OLD_CODEX)}, ["idle"])
                 self.assertFalse(self.quiet_twice(switch))              # it stays open
                 self.assertEqual(self.killed, [])
                 self.assertEqual(json.loads(self.record("codex").read_text())["session"], THREAD)
@@ -918,7 +958,7 @@ class Retire(StandIn):
         """team.json of the shared checkout already gives Codex; this helper still runs Claude until its update. A
         Codex session that `fleet.py start` started is not closed, and no Claude session starts."""
         self.save("codex", marker=MARKER, session=None)
-        h = self.helper(CLAUDE, {"manager": (MARKER, OLD_CODEX)}, ["> \n"])
+        h = self.helper(CLAUDE, {"manager": (MARKER, OLD_CODEX)}, ["idle"])
         with patch.object(fleet, "team_runtime", return_value="codex"), \
                 patch.object(fleet, "windows", return_value=["manager"]) as listed:
             for _ in range(3):
@@ -938,7 +978,7 @@ class Retire(StandIn):
         service by hand brought the manager back."""
         self.save("codex", marker=MARKER, session=THREAD)
         self.codex_rollout()
-        h = self.helper(CODEX, {"manager": (MARKER, OLD_CODEX)}, ["> \n"])
+        h = self.helper(CODEX, {"manager": (MARKER, OLD_CODEX)}, ["idle"])
         started = patch.object(h, "start_manager", return_value=False).start()
         self.addCleanup(patch.stopall)
         for _ in range(3):
@@ -957,7 +997,7 @@ class Retire(StandIn):
         the helper must not fill the owner's log with one line for each round."""
         self.save("codex", marker=MARKER, session=THREAD)
         self.codex_rollout()
-        h = self.helper(CODEX, {}, ["> \n"])
+        h = self.helper(CODEX, {}, ["idle"])
         with patch.object(h, "start_manager", return_value=False) as started:
             for _ in range(5):                                          # five rounds inside the ten seconds
                 h.manage()
@@ -973,7 +1013,7 @@ class Retire(StandIn):
         session that have not ended, a lock that this helper holds, and a tmux reading that gives no answer."""
         self.save("claude", session=CLAUDE_SESSION)
         self.claude_conversation()
-        h = self.helper(CODEX, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["> \n"])
+        h = self.helper(CODEX, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["idle"])
         self.assertFalse(h.retire_old_manager())                        # the previous runtime's session, seen
         self.assertTrue(self.lock_held())
         self.windows.pop("manager")
@@ -992,7 +1032,7 @@ class Retire(StandIn):
             self.assertFalse(h.manager_gone())                          # unknown is never "no window"
 
     def test_a_worker_helper_watches_no_standing_session(self):
-        h = self.helper(dict(CODEX, role="worker"), {}, ["> \n"])
+        h = self.helper(dict(CODEX, role="worker"), {}, ["idle"])
         with patch.object(h, "start_manager", return_value=False) as started:
             h.manage()
         started.assert_not_called()
@@ -1001,7 +1041,7 @@ class Retire(StandIn):
     def test_the_owner_s_own_control_makes_the_start_due_at_once(self):
         """Owner feature manager_start: the control that the manager_down warning carries. It only asks, so a
         session that runs is left alone, and it does not wait out the ten-second guard."""
-        h = self.helper(CODEX, {}, ["> \n"])
+        h = self.helper(CODEX, {}, ["idle"])
         with patch.object(h, "start_manager", return_value=False) as started:
             h.manage()                                                  # the watch tried once a moment ago
             started.assert_called_once()
@@ -1011,14 +1051,14 @@ class Retire(StandIn):
             h.manage()
             self.assertEqual(started.call_count, 2)                     # no wait for the guard
         self.assertFalse(h.manager_due)
-        worker = self.helper(dict(CODEX, role="worker"), {}, ["> \n"])
+        worker = self.helper(dict(CODEX, role="worker"), {}, ["idle"])
         worker.handle({"id": 8, "kind": "manager_start", "extra": {}})
         self.assertFalse(worker.manager_due)                            # no standing session to start
 
     def test_the_helper_loop_closes_the_old_session_and_then_starts_exactly_one_new_one(self):
         self.save("claude", session=CLAUDE_SESSION)
         self.claude_conversation()
-        h = self.helper(CODEX, {"home": ("", "bash"), "manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["> \n"])
+        h = self.helper(CODEX, {"home": ("", "bash"), "manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["idle"])
         windows, starts = self.windows, []
 
         def start(name, command, **kw):                                 # the new window, as the helper's start makes it
@@ -1037,14 +1077,14 @@ class Retire(StandIn):
         for _ in range(3):
             h.manage()
         self.assertEqual((h.manager_due, len(starts)), (False, 1))      # exactly one new session
-        self.assertEqual(fleet.launch_words(starts[0])[0], "codex")
+        self.assertEqual(fleet.runtime_words(fleet.launch_words(starts[0]))[0], "codex")
         self.assertIs(h.manager_bound(), True)                          # its record names it before its conversation
 
 
     def test_a_close_stays_due_when_a_later_step_of_the_same_round_fails(self):
         self.save("claude", session=CLAUDE_SESSION)
         self.claude_conversation()
-        h = self.helper(CODEX, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["> \n"])
+        h = self.helper(CODEX, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["idle"])
         h.manage()
         h.manager_retiring = (h.manager_retiring[0] - fleet.RETIRE_QUIET - 1, h.manager_retiring[1])
         with patch.object(h, "report_manager_bound", side_effect=OSError("fork failed")):
@@ -1059,7 +1099,7 @@ class Retire(StandIn):
         self.save("claude", session=CLAUDE_SESSION)
         self.claude_conversation()
         old = {4242: f"claude --resume {CLAUDE_SESSION}", 4343: "npm run dev"}
-        h = self.helper(CODEX, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["> \n"])
+        h = self.helper(CODEX, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["idle"])
         self.task_work.return_value, self.table = old, [(pid, 1, args, False) for pid, args in old.items()]
         self.assertFalse(h.retire_old_manager())                        # a reading sees both processes
         self.task_work.return_value = {}                                # the next reading comes after the window went
@@ -1072,7 +1112,7 @@ class Retire(StandIn):
         self.assertTrue(h.retire_old_manager())
 
     def test_a_session_that_ends_at_its_start_never_ends_the_helper(self):
-        h = self.helper(CODEX, {}, ["> \n"])
+        h = self.helper(CODEX, {}, ["idle"])
         error = subprocess.CalledProcessError(1, ["tmux", "set-option"])     # its window was gone at once
         with patch.object(fleet, "windows", return_value=[]), patch.object(fleet, "manager_generation", return_value="g1"), \
                 patch.object(fleet, "manager_credential", return_value=TOKEN), patch.object(h, "start", side_effect=error):
@@ -1085,26 +1125,8 @@ class Retire(StandIn):
         self.assertEqual(note, "a new conversation: the recorded start never began one")    # the next try replaces it
         self.assertNotEqual(marker, first["marker"])
 
-    def test_an_old_session_at_a_question_closes_without_an_answer_and_nobody_is_asked(self):
-        """The second review of 29 October 2026: nobody sits at that screen, so the switch waited for a person, and the
-        owner got switch_stalled ("answer what it shows"). It closes as at its usage-limit menu, which answers nothing,
-        and the screen watch tells the hub nothing of that question meanwhile."""
-        self.save("claude", session=CLAUDE_SESSION)
-        self.claude_conversation()
-        h = self.helper(CODEX, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["Do you want to proceed?\n❯ 1. Yes\n  2. No\n"])
-        with patch.object(fleet, "http", return_value=(200, {})) as sent:
-            self.assertFalse(h.retire_old_manager())                    # its first quiet reading
-            for _ in range(2):
-                h.watch_screens()
-            self.assertTrue(self.quiet_twice(h))
-        self.assertEqual([c.args[2] for c in sent.call_args_list if c.args[1] == "/helper/dialog/manager/manager"
-                          and c.args[2].get("kind") not in ("frozen", "moving")], [])
-        self.assertEqual(self.killed, ["=fleet-manager:=manager"])
-        self.assertNotIn("send-keys", self.commands)                    # no key went into the question
-        self.assertTrue(any("which nobody reads" in c.args[0] for c in h.say.call_args_list))
-
     def test_a_start_makes_the_tmux_session_again_when_it_ended_with_the_old_window(self):
-        h = self.helper(CODEX, {}, ["> \n"])
+        h = self.helper(CODEX, {}, ["idle"])
         session = {"there": False}
         commands = []
 
@@ -1128,51 +1150,25 @@ class Retire(StandIn):
         self.save("claude", session=CLAUDE_SESSION)
         self.claude_conversation()
         windows = {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}
-        first = self.helper(CODEX, windows, ["> \n"])
+        first = self.helper(CODEX, windows, ["idle"])
         self.assertFalse(first.retire_old_manager())
         first.manager_lock.close()                                      # its process ended, and its lock with it
-        second = self.helper(CODEX, windows, ["> \n"])
+        second = self.helper(CODEX, windows, ["idle"])
         self.assertFalse(second.retire_old_manager())                   # its own first reading
         self.assertEqual(self.killed, [])
         self.assertTrue(self.quiet_twice(second))
-
-    def test_an_old_session_in_its_usage_limit_menu_closes_without_an_answer(self):
-        self.save("claude", session=CLAUDE_SESSION)
-        transcript = self.claude_conversation()
-        limit = {"type": "assistant", "isApiErrorMessage": True, "error": "rate_limit", "sessionId": CLAUDE_SESSION,
-                 "timestamp": "2026-10-13T06:00:00.000Z", "quotaLimits": {"status": "rejected", "resetsAt": 1791900000},
-                 "message": {"model": "<synthetic>", "content": [{"type": "text", "text": "Claude usage limit reached."}]}}
-        later = {"type": "assistant", "sessionId": CLAUDE_SESSION,
-                 "message": {"model": "claude-x", "content": [{"type": "text", "text": "Done."}]}}
-        menu = "Claude usage limit reached.\n❯ 1. Stop and wait for limit to reset\n  2. Switch to extra usage\n"
-        transcript.write_text(json.dumps(limit) + "\n" + json.dumps(later) + "\n")
-        transcript.write_text(json.dumps(limit) + "\n" + json.dumps({"type": "system", "subtype": "turn_duration"}) + "\n")
-        h = self.helper(CODEX, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, [menu])
-        self.assertTrue(self.quiet_twice(h))                            # its usage-limit menu: closed, not answered
-        self.assertEqual(self.killed, ["=fleet-manager:=manager"])
-        self.assertNotIn("send-keys", self.commands)                    # no key went into that menu
-        self.assertTrue(any("usage-limit menu" in c.args[0] for c in h.say.call_args_list))
-        self.assertTrue(transcript.exists())
-
-    def test_a_conversation_ends_at_its_usage_limit_only_with_a_limit_as_its_last_record(self):
-        limit = {"timestamp": "2026-10-13T06:00:00.000Z", "type": "event_msg",
-                 "payload": {"type": "error", "message": "You've hit your usage limit.", "codex_error_info": "usage_limit"}}
-        self.assertTrue(fleet.limit_menu("codex", str(self.codex_rollout(rows=[limit]))))
-        self.assertFalse(fleet.limit_menu("codex", str(self.codex_rollout())))     # it ends with its first prompt
-        self.assertFalse(fleet.limit_menu("codex", ""))                            # a start with no conversation
-        self.assertFalse(fleet.limit_menu("codex", str(self.tmp / "missing.jsonl")))
 
     def test_a_restarted_helper_ends_the_closed_session_s_processes_before_any_start(self):
         self.save("claude", session=CLAUDE_SESSION)
         self.claude_conversation()
         windows, old = {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, {4242: f"claude --resume {CLAUDE_SESSION}"}
-        first = self.helper(CODEX, windows, ["> \n"])
+        first = self.helper(CODEX, windows, ["idle"])
         self.task_work.return_value, self.quiesce.return_value = old, (False, 0, "4242 claude")
         self.assertFalse(self.quiet_twice(first))
         self.assertEqual(self.closing_at_kill, {"procs": {"4242": old[4242]}, "start": True})     # kept before the close
         first.manager_lock.close()                                      # the helper stops: its lock ends with it
         self.table = [(4242, 1, old[4242], False)]                      # the old session's process still runs
-        second = self.helper(CODEX, windows, ["> \n"])                  # the restarted helper
+        second = self.helper(CODEX, windows, ["idle"])                  # the restarted helper
         self.assertEqual((second.manager_left, second.other_runtime_windows()), (old, ["manager"]))
         self.assertTrue(second.start_manager())                         # nothing starts while they run
         with patch.object(fleet, "agent_conf", return_value=CODEX), patch.object(fleet, "ensure_session"), \
@@ -1329,7 +1325,7 @@ class Handover(StandIn):
 
     def test_the_start_after_a_switch_saves_the_hand_over_first_and_the_status_reports_it(self):
         self.unfinished_claude()
-        h = self.helper(CODEX, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["> \n"])
+        h = self.helper(CODEX, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["idle"])
         self.assertTrue(self.quiet_twice(h))                            # this helper closed it
         self.assertEqual(h.switch_state()["manager_handover"], {})
         self.assertEqual(self.start(h), [{"claude": [7]}])              # saved before the new session starts
@@ -1339,7 +1335,7 @@ class Handover(StandIn):
     def test_a_session_closed_before_the_helper_read_it_hands_over_at_the_start_too(self):
         """Closed by the owner, or gone with tmux, before the updated helper's first reading: no close ran here."""
         self.unfinished_claude()
-        h = self.helper(CODEX, {}, ["> \n"])
+        h = self.helper(CODEX, {}, ["idle"])
         self.assertFalse(h.retire_old_manager())                        # nothing to close
         self.assertEqual(self.start(h), [{"claude": [7]}])
 
@@ -1348,7 +1344,7 @@ class Handover(StandIn):
         that its usage limit stopped. And each runtime's conversation gives its own list: the hub takes for each
         message the list of the runtime whose session read it last."""
         self.unfinished_claude()
-        h = self.helper(CLAUDE, {}, ["> \n"])
+        h = self.helper(CLAUDE, {}, ["idle"])
         self.assertEqual(self.start(h), [{"claude": [7]}])              # no Codex conversation began
         self.save("codex", marker=MARKER, session=THREAD)
         self.codex_rollout(rows=[*codex_read("m1", 8), CODEX_LIMIT_END])
@@ -1367,7 +1363,7 @@ class Handover(StandIn):
 
     def test_a_start_with_nothing_unfinished_or_of_another_hub_database_hands_nothing_over(self):
         self.unfinished_claude()
-        h = self.helper(CODEX, {}, ["> \n"])
+        h = self.helper(CODEX, {}, ["idle"])
         fleet.save_handover("manager", {"claude": [3]})                 # an earlier one that the hub has not answered
         self.assertEqual(self.start(h, generation="g2"), [{}])          # its ids name another database's messages
         self.save("claude", session=CLAUDE_SESSION)
@@ -1392,8 +1388,8 @@ class Handover(StandIn):
         """The old window was the last one of the tmux session, which tmux then ended: no window, not unknown."""
         self.save("claude", session=CLAUDE_SESSION)
         self.claude_conversation()
-        h = self.helper(CODEX, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["Do you want to proceed?\n❯ 1. Yes\n  2. No\n"])
-        self.assertFalse(h.retire_old_manager())                        # a question: it waits, with the lock
+        h = self.helper(CODEX, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["running"])
+        self.assertFalse(h.retire_old_manager())                        # a turn runs: it waits, with the lock
         gone = subprocess.CompletedProcess([], 1, "", "can't find session: fleet-manager")
         unknown = subprocess.CompletedProcess([], 1, "", "server exited unexpectedly")
         with patch.object(fleet, "tmux", side_effect=lambda *a, **kw: unknown):
@@ -1407,7 +1403,7 @@ class Handover(StandIn):
 
     def test_one_status_takes_both_manager_fields_from_one_reading(self):
         """Two readings could disagree (no window, then no answer): the hub would take that for the new session."""
-        h = self.helper(CODEX, {}, ["> \n"])
+        h = self.helper(CODEX, {}, ["idle"])
         with patch.object(h, "manager_reading", side_effect=[None, fleet.Refused("no answer")]) as reading:
             state = h.switch_state()
         self.assertEqual((state["other_runtime_windows"], state["manager_bound"], reading.call_count), ([], None, 1))
@@ -1418,7 +1414,7 @@ class Handover(StandIn):
     def test_an_old_window_that_goes_before_the_helper_holds_the_lock_still_starts_the_new_session(self):
         self.save("claude", session=CLAUDE_SESSION)
         self.claude_conversation()
-        h = self.helper(CODEX, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["> \n"])
+        h = self.helper(CODEX, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["idle"])
         old = {4242: f"claude --resume {CLAUDE_SESSION}"}
         self.task_work.return_value, self.table = old, [(4242, 1, old[4242], False)]
         with patch.object(fleet, "hold_manager_lock", side_effect=fleet.Refused("a start runs")):
@@ -1439,13 +1435,13 @@ class Handover(StandIn):
         self.claude_conversation()
         for start, due in ((OLD_CLAUDE, True), (OLD_CODEX, False), ("'unclosed", False)):
             with self.subTest(start=start):
-                h = self.helper(CODEX, {"manager": (CLAUDE_SESSION, start)}, ["> \n"])
+                h = self.helper(CODEX, {"manager": (CLAUDE_SESSION, start)}, ["idle"])
                 self.assertFalse(h.manager_first())                     # a window runs: no start now
                 self.windows.pop("manager")                             # it goes before the first round
                 # Only a window of the previous runtime starts the new one; never the agent's own runtime's, which
                 # the owner closed, and never one whose program cannot be read.
                 self.assertEqual(h.retire_old_manager(), due)
-        h = self.helper(CODEX, {}, ["> \n"])
+        h = self.helper(CODEX, {}, ["idle"])
         self.assertTrue(h.manager_first())                              # no window: due at once
 
     def test_a_session_that_fleet_py_start_replaced_still_ends_what_the_old_one_left(self):
@@ -1453,7 +1449,7 @@ class Handover(StandIn):
         runtime with `fleet.py start` before the helper's next round."""
         self.save("claude", session=CLAUDE_SESSION, begun=False)         # Claude wrote no conversation file
         old, new = {4242: f"claude --resume {CLAUDE_SESSION}"}, {5151: "codex --no-daemon"}
-        h = self.helper(CODEX, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["> \n"])
+        h = self.helper(CODEX, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["idle"])
         self.task_work.return_value, self.table = old, [(4242, 1, old[4242], False)]
         with patch.object(fleet, "hold_manager_lock", side_effect=fleet.Refused("a start runs")):
             self.assertFalse(h.retire_old_manager())                    # seen, but `fleet.py start` holds the lock
@@ -1481,7 +1477,7 @@ class Handover(StandIn):
         self.save("claude", session=CLAUDE_SESSION)
         self.claude_conversation()
         old = {4242: f"claude --resume {CLAUDE_SESSION}"}
-        h = self.helper(CODEX, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["> \n"])
+        h = self.helper(CODEX, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["idle"])
         self.task_work.return_value, self.table = old, [(4242, 1, old[4242], False)]
         with patch.object(fleet, "hold_manager_lock", side_effect=fleet.Refused("a start runs")):
             self.assertFalse(h.retire_old_manager())
@@ -1491,7 +1487,7 @@ class Handover(StandIn):
         self.assertEqual(json.loads(Path(fleet.closing_file("manager")).read_text())["start"], False)
         h.manager_lock.close()                                          # this helper stops here and starts again
         self.windows.pop("manager")                                     # the owner closes the new session too
-        again = self.helper(CODEX, self.windows, ["> \n"])
+        again = self.helper(CODEX, self.windows, ["idle"])
         self.assertEqual((again.manager_left, again.manager_left_start), (old, False))
         again.manager_due = again.manager_first()                       # cmd_run's decision: no start now
         self.assertFalse(again.manager_due)
@@ -1506,7 +1502,7 @@ class Handover(StandIn):
     def test_this_helper_s_own_close_also_ends_what_earlier_readings_saw(self):
         self.save("claude", session=CLAUDE_SESSION)
         self.claude_conversation()
-        h = self.helper(CODEX, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["> \n"])
+        h = self.helper(CODEX, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["idle"])
         self.task_work.return_value, self.table = {4000: "npm run dev"}, [(4000, 1, "npm run dev", False)]
         self.assertFalse(h.retire_old_manager())                        # seen at the first reading
         self.task_work.return_value = {}                                # it left the pane: no later reading has it
@@ -1517,9 +1513,9 @@ class Handover(StandIn):
     def test_a_claude_start_of_the_agent_s_runtime_closed_before_it_began_leaves_no_record(self):
         """Its record would stop every later Claude start, also a switch back to Claude."""
         self.save("claude", session=CLAUDE_SESSION, begun=False)         # Claude wrote no conversation file yet
-        h = self.helper(CLAUDE, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["Trust this folder?\n❯ 1. Yes\n"])
+        h = self.helper(CLAUDE, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["starting"])
         self.assertFalse(h.retire_old_manager())
-        self.windows.pop("manager")                                     # the owner closes it at its first question
+        self.windows.pop("manager")                                     # the owner closes it while it starts
         held = fleet.hold_manager_lock("manager")                       # while a start runs: read again
         self.assertFalse(h.retire_old_manager())
         self.assertTrue(self.record("claude").exists())
@@ -1541,7 +1537,7 @@ class Handover(StandIn):
         old = {4242: f"claude --resume {CLAUDE_SESSION}"}
         for replaced in (False, True):
             with self.subTest(replaced=replaced):
-                h = self.helper(CLAUDE, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["> \n"])
+                h = self.helper(CLAUDE, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["idle"])
                 self.task_work.return_value, self.table = old, [(4242, 1, old[4242], False)]
                 with patch.object(fleet, "team_runtime", return_value="codex"):
                     self.assertFalse(h.retire_old_manager())             # it waits for its update
@@ -1553,7 +1549,7 @@ class Handover(StandIn):
                     self.assertFalse(h.retire_old_manager())
                 self.assertEqual((self.killed, json.loads(Path(fleet.closing_file("manager")).read_text())),
                                  ([], {"procs": {"4242": old[4242]}, "start": not replaced}))
-                updated = self.helper(CODEX, self.windows, ["> \n"])
+                updated = self.helper(CODEX, self.windows, ["idle"])
                 self.assertEqual((updated.manager_left, updated.other_runtime_windows()[-1:]), (old, ["manager"]))
                 fleet.save_closing("manager", {})
                 self.windows.pop("manager", None)
@@ -1563,7 +1559,7 @@ class Handover(StandIn):
         session that `fleet.py start` started, this helper does not start it again."""
         self.save("claude", session=CLAUDE_SESSION)
         self.claude_conversation()
-        h = self.helper(CODEX, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["> \n"])
+        h = self.helper(CODEX, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["idle"])
         with patch.object(fleet, "hold_manager_lock", side_effect=fleet.Refused("a start runs")):
             self.assertFalse(h.retire_old_manager())
         self.windows["manager"] = (MARKER, OLD_CODEX)                   # replaced by `fleet.py start`
@@ -1576,7 +1572,7 @@ class Handover(StandIn):
     def test_a_session_that_runs_after_a_tmux_option_failed_keeps_its_record(self):
         """The window started, and one of its tmux options failed: its program did not end, so it is not started
         again, and its conversation stays recorded for a switch back."""
-        h = self.helper(CODEX, {}, ["> \n"])
+        h = self.helper(CODEX, {}, ["idle"])
         running = []
         failed = subprocess.CalledProcessError(1, ["tmux", "set-option"])
 
@@ -1599,7 +1595,7 @@ class Handover(StandIn):
         self.save("claude", session=CLAUDE_SESSION)
         self.claude_conversation()
         old = {4242: f"claude --resume {CLAUDE_SESSION}"}
-        h = self.helper(CODEX, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["> \n"])
+        h = self.helper(CODEX, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["idle"])
         self.task_work.return_value, self.table = old, [(4242, 1, old[4242], False)]
         with patch.object(fleet, "hold_manager_lock", side_effect=fleet.Refused("a start runs")):
             self.assertFalse(h.retire_old_manager())
@@ -1621,7 +1617,7 @@ class Handover(StandIn):
         for after, due, left in (("closed", True, old), ("replaced", False, old), ("runs on", False, {})):
             with self.subTest(after=after):
                 fleet.save_closing("manager", {})
-                h = self.helper(CLAUDE, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["> \n"])
+                h = self.helper(CLAUDE, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["idle"])
                 self.task_work.return_value, self.table = old, [(4242, 1, old[4242], False)]
                 with patch.object(fleet, "team_runtime", return_value="codex"):
                     self.assertFalse(h.retire_old_manager())            # it waits for its update
@@ -1630,7 +1626,7 @@ class Handover(StandIn):
                 elif after == "replaced":
                     self.windows["manager"] = (MARKER, OLD_CODEX)       # `fleet.py start` started codex
                 self.task_work.return_value = {5151: "codex"} if after == "replaced" else {}
-                updated = self.helper(CODEX if after != "runs on" else CLAUDE, self.windows, ["> \n"])
+                updated = self.helper(CODEX if after != "runs on" else CLAUDE, self.windows, ["idle"])
                 # Closed: due, once its leftovers have ended (start_manager waits for them); replaced: never again.
                 self.assertEqual((updated.manager_first(), updated.manager_left), (due, left))
                 if left:
@@ -1649,7 +1645,7 @@ class Handover(StandIn):
                 fleet.save_seen("manager", (CLAUDE_SESSION, "claude", None), old)      # an earlier run saw it
                 windows = {"closed": {}, "replaced": {"manager": (MARKER, OLD_CODEX)},
                            "runs on": {"manager": (CLAUDE_SESSION, OLD_CODEX)}}[after]
-                h = self.helper(CODEX, windows, ["> \n"])
+                h = self.helper(CODEX, windows, ["idle"])
                 with patch.object(fleet, "tmux", side_effect=lambda *a, **kw: unknown):
                     self.assertFalse(h.manager_first())                 # no answer: nothing starts yet
                 self.task_work.return_value = {5151: "codex"} if windows else {}
@@ -1664,7 +1660,7 @@ class Handover(StandIn):
 
     def test_a_never_begun_claude_record_goes_also_when_fleet_py_start_replaces_it_during_the_update(self):
         self.save("claude", session=CLAUDE_SESSION, begun=False)         # Claude wrote no conversation file
-        h = self.helper(CLAUDE, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["Trust this folder?\n❯ 1. Yes\n"])
+        h = self.helper(CLAUDE, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["starting"])
         self.assertFalse(h.retire_old_manager())                        # seen before the switch
         self.windows["manager"] = (MARKER, OLD_CODEX)                   # closed, and `fleet.py start` started codex
         with patch.object(fleet, "team_runtime", return_value="codex"):
@@ -1680,7 +1676,7 @@ class Handover(StandIn):
         for other in (False, True):
             with self.subTest(other_start=other):
                 Path(self.record("codex")).unlink(missing_ok=True)
-                h = self.helper(CODEX, {}, ["> \n"])
+                h = self.helper(CODEX, {}, ["idle"])
                 lists = iter([["home"], fleet.Refused("no answer")])
 
                 def windows(session, **kw):
@@ -1708,7 +1704,7 @@ class Handover(StandIn):
         """The owner closes the old window right after the switch, before the old helper's first round that knows of
         the switch: its processes of the last round before the switch are still ended before the new start."""
         old = {4242: f"claude --resume {CLAUDE_SESSION}"}
-        h = self.helper(CLAUDE, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["> \n"])
+        h = self.helper(CLAUDE, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["idle"])
         self.task_work.return_value, self.table = old, [(4242, 1, old[4242], False)]
         self.assertFalse(h.retire_old_manager())                        # a round before the switch
         self.windows.pop("manager")                                     # the switch, and the owner closes it at once
@@ -1726,7 +1722,7 @@ class Handover(StandIn):
         old, own = {4242: f"claude --resume {CLAUDE_SESSION}"}, {5151: "codex --no-daemon"}
         fleet.save_closing("manager", old, False)                       # left by a session that `fleet.py start` replaced
         self.table = [(4242, 1, old[4242], False), (5151, 1, own[5151], False)]
-        h = self.helper(CODEX, {"manager": (MARKER, OLD_CODEX)}, ["> \n"])
+        h = self.helper(CODEX, {"manager": (MARKER, OLD_CODEX)}, ["idle"])
         self.task_work.return_value = own
         self.assertFalse(h.retire_old_manager())                        # 4242 still runs
         self.table = [(5151, 1, own[5151], False)]                      # it ended; now the owner switches back
@@ -1746,7 +1742,7 @@ class Handover(StandIn):
         self.save("codex", marker=MARKER, session=None)                 # the new session's record, as its start wrote it
         self.codex_rollout()                                            # its conversation began
         fleet.MANAGER_THREADS.clear()
-        h = self.helper(CODEX, {"manager": (MARKER, OLD_CODEX)}, ["> \n"])
+        h = self.helper(CODEX, {"manager": (MARKER, OLD_CODEX)}, ["idle"])
         self.assertFalse(h.retire_old_manager())                        # 4242 still runs
         self.assertEqual(json.loads(self.record("codex").read_text())["session"], THREAD)
 
@@ -1759,7 +1755,7 @@ class Handover(StandIn):
             if seen is None:
                 raise SystemExit("the helper stops here")
             return real(agent, seen, procs)
-        h = self.helper(CLAUDE, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["> \n"])
+        h = self.helper(CLAUDE, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["idle"])
         self.task_work.return_value, self.table = old, [(4242, 1, old[4242], False)]
         with patch.object(fleet, "team_runtime", return_value="codex"):
             self.assertFalse(h.retire_old_manager())                    # it waits for its update, and keeps them
@@ -1773,13 +1769,13 @@ class Handover(StandIn):
     def test_a_never_begun_start_seen_before_a_restart_leaves_no_record(self):
         self.save("claude", session=CLAUDE_SESSION, begun=False)         # Claude wrote no conversation file
         old = {4242: f"claude --session-id {CLAUDE_SESSION}"}
-        h = self.helper(CLAUDE, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["Trust this folder?\n❯ 1. Yes\n"])
+        h = self.helper(CLAUDE, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["starting"])
         self.task_work.return_value, self.table = old, [(4242, 1, old[4242], False)]
         with patch.object(fleet, "team_runtime", return_value="codex"):
             self.assertFalse(h.retire_old_manager())                    # it waits for its update
         self.windows.pop("manager")                                     # closed; then the update restarts it
         self.table = []
-        updated = self.helper(CODEX, self.windows, ["> \n"])
+        updated = self.helper(CODEX, self.windows, ["idle"])
         self.assertTrue(updated.manager_first())
         self.assertFalse(self.record("claude").exists())
         self.assertFalse(self.lock_held())
@@ -1791,7 +1787,7 @@ class Handover(StandIn):
         transcript = self.claude_conversation()
         fleet.save_seen("manager", (CLAUDE_SESSION, "claude", str(transcript)), {})     # an earlier run saw it
         transcript.unlink()                                             # its file went too
-        h = self.helper(CODEX, {}, ["> \n"])
+        h = self.helper(CODEX, {}, ["idle"])
         self.assertTrue(h.manager_first())
         self.assertIs(json.loads(self.record("claude").read_text())["begun"], True)
         self.assertFalse(self.lock_held())
@@ -1803,7 +1799,7 @@ class Handover(StandIn):
         self.save("claude", session=CLAUDE_SESSION, begun=False)
         transcript = self.claude_conversation()
         fleet.save_seen("manager", (CLAUDE_SESSION, "claude", str(transcript)), {})     # an earlier run saw its file
-        h = self.helper(CODEX, {}, ["> \n"])
+        h = self.helper(CODEX, {}, ["idle"])
         held = fleet.hold_manager_lock("manager")                       # `fleet.py start` holds it now
         self.assertTrue(h.manager_first())
         held.close()
@@ -1819,7 +1815,7 @@ class Handover(StandIn):
         self.table = [(4242, 1, old[4242], False)]
         fleet.save_seen("manager", (CLAUDE_SESSION, "claude", ""), old)                # it had not begun
         fleet.save_closing("manager", old)                              # the helper stopped during its close
-        h = self.helper(CODEX, {}, ["> \n"])
+        h = self.helper(CODEX, {}, ["idle"])
         self.assertEqual(h.manager_left, old)
         self.assertTrue(h.manager_first())
         self.assertFalse(self.record("claude").exists())
@@ -1831,11 +1827,11 @@ class Handover(StandIn):
         for how in ("by hand", "own close"):
             with self.subTest(how=how):
                 self.save("claude", session=CLAUDE_SESSION, begun=False) # Claude wrote no conversation file
-                screen = ["Do you want to proceed?\n❯ 1. Yes\n"] if how == "by hand" else ["> \n"]
-                h = self.helper(CODEX, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, screen)
+                state = ["running"] if how == "by hand" else ["idle"]
+                h = self.helper(CODEX, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, state)
                 stop = SystemExit("the helper stops here")
                 if how == "by hand":
-                    self.assertFalse(h.retire_old_manager())            # a question: it waits, with the lock
+                    self.assertFalse(h.retire_old_manager())            # a turn runs: it waits, with the lock
                     self.windows.pop("manager")
                     with patch.object(fleet, "save_closing", side_effect=stop), self.assertRaises(SystemExit):
                         h.retire_old_manager()
@@ -1854,10 +1850,10 @@ class Handover(StandIn):
         """While the old Codex helper waits for its update to Claude, the owner's `fleet.py start` starts Claude, which
         ends before it begins its conversation: its record would stop the updated helper's start."""
         self.save("claude", session=CLAUDE_SESSION, begun=False)         # Claude wrote no conversation file
-        h = self.helper(CODEX, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["Trust this folder?\n❯ 1. Yes\n"])
+        h = self.helper(CODEX, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["starting"])
         with patch.object(fleet, "team_runtime", return_value="claude"):
             self.assertFalse(h.retire_old_manager())                    # it waits for its update, and sees it
-            self.windows.pop("manager")                                 # it ends at its first question
+            self.windows.pop("manager")                                 # it ends while it starts
             self.assertFalse(h.retire_old_manager())
         self.assertFalse(self.record("claude").exists())
         self.assertFalse(self.lock_held())
@@ -1877,7 +1873,7 @@ class Handover(StandIn):
     def test_a_conversation_that_began_is_marked_and_never_replaced_without_notice(self):
         words, session, record, _ = fleet.manager_start("manager", CLAUDE, "g1", TOKEN)
         fleet.save_chat_record("manager", record, "claude", "manager")
-        h = self.helper(CLAUDE, {"manager": (session, OLD_CLAUDE)}, ["> \n"])
+        h = self.helper(CLAUDE, {"manager": (session, OLD_CLAUDE)}, ["idle"])
         self.assertFalse(h.retire_old_manager())                        # its file is not there yet
         self.assertIs(json.loads(self.record("claude").read_text())["begun"], False)
         self.claude_conversation(session)                               # its first prompt: Claude writes its file
@@ -1898,7 +1894,7 @@ class Handover(StandIn):
         """Its first prompt wrote its file after the helper's last reading, and its window went before the next one:
         the record stays and is marked, so that a later start that misses that file stops."""
         self.save("claude", session=CLAUDE_SESSION, begun=False)
-        h = self.helper(CLAUDE, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["> \n"])
+        h = self.helper(CLAUDE, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["idle"])
         self.assertFalse(h.retire_old_manager())                        # its file is not there yet
         transcript = self.claude_conversation()                         # its first prompt
         self.windows.pop("manager")                                     # and the owner closes it at once
@@ -1912,7 +1908,7 @@ class Handover(StandIn):
 
     def test_a_never_begun_claude_record_goes_also_while_the_helper_waits_for_its_update(self):
         self.save("claude", session=CLAUDE_SESSION, begun=False)         # Claude wrote no conversation file
-        h = self.helper(CLAUDE, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["Trust this folder?\n❯ 1. Yes\n"])
+        h = self.helper(CLAUDE, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["starting"])
         self.assertFalse(h.retire_old_manager())                        # seen before the switch
         self.windows.pop("manager")                                     # the owner closes it during the update
         with patch.object(fleet, "team_runtime", return_value="codex"):
@@ -1923,10 +1919,10 @@ class Handover(StandIn):
     def test_a_close_needs_two_equal_quiet_readings(self):
         self.save("claude", session=CLAUDE_SESSION)
         transcript = self.claude_conversation()
-        h = self.helper(CODEX, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["> \n"])
+        h = self.helper(CODEX, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["idle"])
         self.assertFalse(h.retire_old_manager())                        # a first quiet reading
         h.manager_retiring = (h.manager_retiring[0] - fleet.RETIRE_QUIET - 1, h.manager_retiring[1])
-        self.screen[0] = "> \nOne more line of output\n"                # its screen changed meanwhile
+        self.turn("idle", turns=1)                                      # a turn ran and ended meanwhile
         self.assertFalse(h.retire_old_manager())
         h.manager_retiring = (h.manager_retiring[0] - fleet.RETIRE_QUIET - 1, h.manager_retiring[1])
         os.utime(transcript, (time.time() + 5, time.time() + 5))        # and then its conversation file
@@ -1948,7 +1944,7 @@ class Handover(StandIn):
     def test_an_old_window_seen_at_the_start_keeps_its_processes_and_its_record_as_a_reading_does(self):
         self.save("claude", session=CLAUDE_SESSION, begun=False)         # Claude wrote no conversation file
         old = {4242: f"claude --resume {CLAUDE_SESSION}"}
-        h = self.helper(CODEX, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["> \n"])
+        h = self.helper(CODEX, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["idle"])
         self.task_work.return_value, self.table = old, [(4242, 1, old[4242], False)]
         self.assertFalse(h.manager_first())
         self.windows.pop("manager")                                     # the owner closes it before the first round

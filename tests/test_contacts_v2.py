@@ -6,6 +6,7 @@ import ast
 import datetime
 import inspect
 import json
+import os
 import re
 import shlex
 import sqlite3
@@ -2618,12 +2619,18 @@ class Conversations(Base):
                                                   {"start": "codex --no-daemon --sandbox danger-full-access "
                                                             "--ask-for-approval never {prompt}"},
                                                   "test-generation", cid, start["token"], start["prompt"], SESSION)
-        self.assertIn("codex", command)
-        self.assertIn(f"/mcp/vps/test-generation/conversation/{cid}", command)
-        # its first prompt ends with its rollout's marker, from the file that its window's shell reads
-        read = re.fullmatch(r"\$\(cat (\S+); rm -f \1\)", fleet.launch_words(command)[-1])
-        with open(shlex.split(read.group(1))[0], encoding="utf-8") as f:
-            self.assertTrue(f.read().endswith(fleet.MARKER.format(SESSION)))
+        # Codex in screen_runner.py (architecture item R18), on the conversation's own route, with its window's folder
+        words = fleet.launch_words(command)
+        self.assertEqual(fleet.runtime_words(words)[0], "codex")
+        self.assertEqual(os.path.basename(words[1]), "screen_runner.py")
+        self.assertEqual(words[words.index("--mcp-url") + 1].rpartition("/mcp/")[2],
+                         f"vps/test-generation/conversation/{cid}")
+        self.assertEqual(os.path.basename(words[words.index("--runner-dir") + 1]), f"C-{cid}")
+        # its first prompt, whole, from the file that its runner reads; the runner's record file, named by the
+        # session, gives its thread's id, so no marker goes into the prompt
+        with open(words[words.index("--prompt-file") + 1], encoding="utf-8") as f:
+            self.assertEqual(f.read(), start["prompt"])
+        self.assertIn(f"FLEET_SESSION={SESSION}", shlex.split(command))
         # and a Codex agent's closed conversation runs on the chosen provider
         self.add(name="Nora", role="customer", agents=("vps",))
         nora = hub.q1("SELECT id FROM people WHERE name='Nora'")["id"]

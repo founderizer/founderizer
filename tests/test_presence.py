@@ -2,6 +2,10 @@
 names the step; the ping after the first tells the requesters whose work waits behind it, once; and every silence
 counts from the hub's own start at the earliest. Deterministic: an in-process hub, no AI call, no machine."""
 import json
+import os
+import shlex
+import shutil
+import sys
 import time
 import uuid
 import unittest
@@ -846,25 +850,132 @@ class HelperCloses(unittest.TestCase):
         self.assertFalse(helper.closing("T-4"))                 # no records: as before, it closes at the stop
 
     def test_a_pause_of_an_idle_session_is_confirmed_at_once_and_a_running_one_by_its_interrupt(self):
+        """A Pause ends the running turn with a cancel in the window's runner inbox (architecture item R18: until then
+        Esc keys into its screen) and is confirmed when the runner says idle with one more cancel; an idle session's
+        Pause is confirmed at once with no cancel, a window whose runner says nothing is not confirmed, and the
+        window's newest records go to the hub first."""
+        import runner_io
         fleet, helper = self.helper()
+        folder = fleet.runner_folder("vps", "T-5")
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        runner_io.reset(folder)
         ask = {"type": "user", "sessionId": "s1", "message": {"role": "user", "content": "Go."}}
-        feed = self.feed(helper, "T-5", [ask])
-        screens, keys = ["esc to interrupt"], []
+        self.feed(helper, "T-5", [ask])
+        sent, states = [], []
 
-        def tmux(*args, **_kw):
-            if args[0] == "send-keys":
-                keys.append(args[-1])
-                feed.translator.records({"type": "user", "sessionId": "s1", "message": {"content": [
-                    {"type": "text", "text": "[Request interrupted by user]"}]}})
-                screens[0] = "❯ "
-            out = screens[0] if args[0] == "capture-pane" else "0" if "#{pane_in_mode}" in args else ""
-            return unittest.mock.Mock(returncode=0, stdout=out)
-        with patch.object(fleet, "tmux", tmux), patch.object(fleet.time, "sleep"), \
-                patch.object(helper, "look", return_value=["T-5"]), patch.object(helper, "runner", return_value=False), \
-                patch.object(helper.tailer, "flush", return_value=[]):
-            self.assertEqual(helper.interrupt("T-5"), (True, "interrupted; its records show the turn's end"))
-            self.assertEqual(keys, ["Escape"])
+        def send_line(agent, window, text, kind="line"):     # the runner: a cancel ends its turn
+            sent.append((agent, window, kind))
+            states[0].count("cancels")
+            states[0].set(state="idle")
+            return "typed"
+        with patch.object(fleet, "tmux", side_effect=AssertionError("no tmux")), patch.object(fleet.time, "sleep"), \
+                patch.object(fleet, "send_line", send_line), \
+                patch.object(helper, "look_sure", return_value=["T-5"]), patch.object(helper, "gone", return_value=False), \
+                patch.object(helper.tailer, "flush", return_value=[]) as flush:
+            self.assertEqual(helper.interrupt("T-5"), (False, "its session runs no runner that says its state"))
+            states.append(runner_io.State(folder, "claude"))
+            states[0].set(state="running", turns=1)
+            self.assertEqual(helper.interrupt("T-5"), (True, "interrupted; its runner says that the turn ended"))
+            self.assertEqual((sent, helper.interrupt_keys), ([("vps", "T-5", "cancel")], 1))
+            flush.assert_called_with("T-5")
             self.assertEqual(helper.interrupt("T-5"), (True, "no turn was running"))      # idle: at once
+            self.assertEqual((len(sent), helper.interrupt_keys), (1, 0))
+
+    LEGACY = "env FLEET_TASK= claude --session-id x"        # a window's start from before runners
+
+    def unrun(self, fleet, helper, live, at):
+        """One round of retire_unrun at the time `at` (monotonic seconds); the windows that it closed."""
+        killed = []
+        with patch.object(fleet, "tmux", lambda *a, **_k: (killed.append(a[-1]) if a[0] == "kill-window" else None,
+                                                             unittest.mock.Mock(returncode=0, stdout=""))[1]), \
+                patch.object(fleet.time, "monotonic", lambda: at), patch.object(helper, "say"):
+            helper.retire_unrun(live)
+        return killed
+
+    def test_a_window_from_before_runners_closes_between_turns_and_starts_again_in_a_runner(self):
+        """A window that a helper of the release before started runs its runtime's terminal, which takes no line and
+        no cancel any more (architecture item R18). The session watch closes it on proof that no turn runs in it: two
+        readings at least RETIRE_QUIET seconds apart in which its terminal wrote nothing and its records stood still,
+        with the hub's reading of no turn for a task, records read to their end and with no turn for the manager, and
+        an owner chat's conversation file that did not change; never one with a line given after the hub's reading,
+        never a runner's window, and never a window of a name of a person's."""
+        import tempfile
+        fleet, helper = self.helper()
+        runner = shlex.join([sys.executable, os.path.join(fleet.KIT, "claude_runner.py"), "--", "claude"])
+        live = {"T-1": ("@1", "g:1", self.LEGACY, "100", 11), "T-2": ("@2", "g:1", self.LEGACY, "100", 12),
+                "T-3": ("@3", "g:1", self.LEGACY, "100", 13), "T-4": ("@4", "g:1", runner, "100", 14),
+                "manager": ("@5", "", self.LEGACY, "100", 15), "owner-chat": ("@6", "g:1", self.LEGACY, "100", 16),
+                "zsh": ("@7", "", "zsh", "100", 17)}
+        folder = tempfile.mkdtemp(prefix="fleet-unrun-")
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        quiet = os.path.join(folder, "chat.jsonl")             # the owner chat's conversation file
+        with open(quiet, "w") as f:
+            f.write("{}\n")
+        read = time.monotonic()
+        helper.hub_turns = ({"T-2"}, read)                      # the hub reads a turn in T-2
+        helper.typed_at["T-3"] = read + 1                       # and a line went to T-3 after its reading
+        self.feed(helper, "manager", [{"type": "user", "sessionId": "s1", "message": {"role": "user", "content": "Go."}},
+                                      self.USE("u1", "Bash")])  # the manager's records: its turn runs
+        quiet_for = fleet.RETIRE_QUIET
+        with patch.object(helper, "chat_binding", return_value=quiet), \
+                patch.object(helper, "window_generation", return_value="g"):
+            self.assertEqual(self.unrun(fleet, helper, live, 0), [])            # a first reading proves nothing yet
+            self.assertEqual(self.unrun(fleet, helper, live, quiet_for - 1), [])
+            self.assertEqual(self.unrun(fleet, helper, live, quiet_for + 1), ["@1", "@6"])
+            self.assertEqual((helper.chat_started, helper.manager_due), (None, False))
+            helper.tailer.feeds.clear()                         # the manager's turn ended
+            self.assertEqual(self.unrun(fleet, helper, {"manager": live["manager"]}, 20), [])
+            self.assertEqual(self.unrun(fleet, helper, {"manager": live["manager"]}, 20 + quiet_for), ["@5"])
+            self.assertTrue(helper.manager_due)
+            self.assertEqual(self.unrun(fleet, helper, {"owner-chat": live["owner-chat"]}, 40), [])
+            os.utime(quiet, ns=(time.time_ns() + 10**9, time.time_ns() + 10**9))     # its file changed: it stays
+            self.assertEqual(self.unrun(fleet, helper, {"owner-chat": live["owner-chat"]}, 40 + quiet_for), [])
+            helper.hub_turns = None                             # no reading of the hub's: no task window closes
+            self.assertEqual(self.unrun(fleet, helper, {"T-2": live["T-2"]}, 60), [])
+            self.assertEqual(self.unrun(fleet, helper, {"T-2": live["T-2"]}, 60 + quiet_for), [])
+
+    def test_a_closed_conversation_from_before_runners_stays_while_its_terminal_moves(self):
+        """A closed conversation's window C-<id> has no record feed, and the hub's reading of the turns never names it
+        (running_turns skips a locked conversation): until Round 2 of R18 the first watch after the update closed it
+        at once, in the middle of its turn, and a person whose message it had read got no answer. Its terminal repaints
+        its elapsed counter each second while a turn runs (tmux's window_activity), so it closes only after two
+        readings RETIRE_QUIET seconds apart in which it wrote nothing."""
+        fleet, helper = self.helper()
+        helper.hub_turns = (set(), time.monotonic())
+        quiet_for = fleet.RETIRE_QUIET
+        for n, at in enumerate((0, quiet_for + 1, 2 * quiet_for + 2, 3 * quiet_for + 3)):
+            moving = {"C-4": ("@8", "", self.LEGACY, str(1000 + n), 18)}      # a turn runs: its counter moves
+            self.assertEqual(self.unrun(fleet, helper, moving, at), [])
+        still = {"C-4": ("@8", "", self.LEGACY, "2000", 18)}
+        self.assertEqual(self.unrun(fleet, helper, still, 100), [])
+        self.assertEqual(self.unrun(fleet, helper, {"C-4": ("@8", "", self.LEGACY, "", 18)}, 100 + quiet_for), [])
+        self.assertEqual(self.unrun(fleet, helper, still, 200), [])            # tmux gave no time: no proof above
+        self.assertEqual(self.unrun(fleet, helper, still, 200 + quiet_for), ["@8"])
+
+    def test_a_manager_from_before_runners_stays_while_its_feed_is_missing_behind_or_in_a_turn(self):
+        """The manager's records prove nothing while its feed is not read to the end of its file (a new feed reads a
+        large transcript in steps), and no feed at all is no proof of a turn's end: until Round 2 of R18 an empty
+        list of feeds closed it at once. It closes when its terminal and its records stood still for RETIRE_QUIET
+        seconds, with each feed at the end of its file and in no turn."""
+        import tempfile
+        fleet, helper = self.helper()
+        folder = tempfile.mkdtemp(prefix="fleet-unrun-")
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        path = os.path.join(folder, "manager.jsonl")
+        with open(path, "w") as f:
+            f.write('{"type": "user"}\n' * 50)
+        quiet_for = fleet.RETIRE_QUIET
+        moving = lambda n: {"manager": ("@5", "", self.LEGACY, str(500 + n), 15)}
+        self.assertEqual(self.unrun(fleet, helper, moving(0), 0), [])              # no feed, and its turn runs
+        self.assertEqual(self.unrun(fleet, helper, moving(1), quiet_for + 1), [])
+        feed = self.feed(helper, "manager", [])
+        feed.path, feed.offset = path, 10                       # its records are not read to the end
+        still = {"manager": ("@5", "", self.LEGACY, "600", 15)}
+        self.assertEqual(self.unrun(fleet, helper, still, 50), [])
+        self.assertEqual(self.unrun(fleet, helper, still, 50 + quiet_for), [])
+        feed.offset = os.path.getsize(path)                     # read to the end, and no turn in them
+        self.assertEqual(self.unrun(fleet, helper, still, 100), [])
+        self.assertEqual(self.unrun(fleet, helper, still, 100 + quiet_for), ["@5"])
 
     def test_a_conversation_window_closes_when_the_hub_closed_its_conversation_and_gives_way_when_idle(self):
         fleet, helper = self.helper()
@@ -931,37 +1042,6 @@ class HelperCloses(unittest.TestCase):
         self.assertEqual(killed, ["=fleet-vps:=T-5"])
         self.assertEqual((posted[-1]["hold"], posted[-1]["confirmed"]), (4, True))
         self.assertIn("closed with no confirmed interrupt", posted[-1]["detail"])
-
-    def test_a_chat_or_conversation_window_at_a_question_closes_once_until_a_session_of_it_made_a_model_call(self):
-        """Runtime gaps C2: the hub has no turn state of these windows, so the helper decides from its own reading. A
-        window whose records move is no stuck window; a closed conversation frees its slot, and the owner chat starts
-        again on a new conversation with the hub's recap."""
-        fleet, helper = self.helper()
-        wids, records, calls, killed = {"owner-chat": 1, "C-3": 1, "C-4": 1}, {"owner-chat": 5.0, "C-3": 7.0}, {}, []
-
-        def tmux(*args, **_kw):
-            if args[0] == "capture-pane":
-                return unittest.mock.Mock(returncode=0, stdout=HelperScreens.ASKS)
-            if args[0] == "kill-window":
-                killed.append(args[-1].split(":=")[1])
-                wids[killed[-1]] += 1                           # the window that starts next is a new one
-            return unittest.mock.Mock(returncode=0, stdout="".join(f"{w}\t@{w}{i}\t\n" for w, i in wids.items()))
-        with patch.object(fleet, "tmux", tmux), \
-                patch.object(helper, "records_at", lambda w: records.get(w, time.monotonic())),  \
-                patch.object(helper, "window_runtime", lambda _w: "claude"), \
-                patch.object(helper, "conversation_kind", lambda _w: "closed"), \
-                patch.object(helper, "last_call", lambda w: calls.get(w)):
-            for _ in range(2):
-                helper.watch_screens()
-            self.assertEqual(sorted(killed), ["C-3", "owner-chat"])    # C-4's records move: it works
-            self.assertEqual((helper.chat_fresh, helper.chat_started), (True, None))
-            for _ in range(3):
-                helper.watch_screens()          # the sessions that follow show a question before their first call
-            self.assertEqual(len(killed), 2)
-            calls["C-3"], records["C-3"] = time.time() + 1, 8.0      # C-3's session made a model call since
-            for _ in range(2):
-                helper.watch_screens()
-            self.assertEqual(killed[2:], ["C-3"])
 
 
 class Losses(test_runtime.Runtime):
@@ -1259,65 +1339,8 @@ class HelperStarts(unittest.TestCase):
 
 
 class HelperScreens(unittest.TestCase):
-    IDLE = ("✻ Cogitated for 6s · done 7:25 AM\n\n\n                        control this session from your phone\n"
-            "────────────────────────────────────────\n❯ \n────────────────────────────────────────\n"
-            "  ⏵⏵ don't ask on (shift+tab to cycle)\n")          # leo's Claude Code 2.1.285, read on 26 October 2026
-    RUNNING = "✻ Cogitating… (12s · ↓ 300 tokens · esc to interrupt)\n\n────\n❯ \n────\n"
-    ASKS = ("Do you want to make this edit to hub.py?\n❯ 1. Yes\n  2. Yes, allow all edits\n  3. No, and tell Claude\n\n"
-            "Esc to cancel\n")
-
-    def test_each_screen_has_one_class(self):
-        import fleet
-        self.assertEqual([fleet.screen_class(s) for s in (self.IDLE, self.RUNNING, self.ASKS, "Starting…\n", "")],
-                         ["idle", "running", "question", "unknown", "unknown"])
-        self.assertEqual(fleet.screen_class("────\n❯ a line not sent yet\n────\n"), "unknown")
-        self.assertEqual(fleet.screen_class("Fleet: the agent is working. Ctrl-C stops it.\n"), "running")
-        self.assertEqual(fleet.screen_class(self.FRESH), "idle")             # the hint of a new session's empty box
-        self.assertEqual(fleet.screen_class(self.FRESH.replace('Try "fix lint errors"', 'New fleet messages.')),
-                         "unknown")                                          # a typed line that is not taken yet
-
-    # otto's T-156 window on worker-3 (Claude Code 2.1.311, 5 November 2026), which stood at this screen for 3 hours
-    FRESH = (" ▐▛███▛█   Claude Code v2.1.311\n▝▜██████▀  Opus 5.5 · Claude Team\n ▝▝   ▝▝   ~/fleet-otto\n\n"
-             "────────────────────────────────────────\n❯ Try \"fix lint errors\"\n"
-             "────────────────────────────────────────\n  ⏵⏵ don't ask on (shift+tab to cycle)\n")
-
-    def test_a_new_session_whose_empty_box_shows_a_hint_gets_its_first_line(self):
-        """5 November 2026: after 44cf86ad a new Claude session's first line waited for its own empty input line, and
-        a new session's empty box shows a dim hint, which capture-pane gives as text. Two agents' tasks
-        stood at that first screen for hours, with no line typed."""
-        import fleet
-        helper = fleet.Helper("vps", {"role": "worker", "runtime": "claude", "machine": "vps", "can": ["shell"]})
-        shown = ["Starting…\n"]
-
-        def tmux(*args, **_kw):
-            if args[0] == "capture-pane":
-                return unittest.mock.Mock(returncode=0, stdout=shown[0])
-            return unittest.mock.Mock(returncode=0, stdout="T-9\t@5\t\n")
-        with patch.object(fleet, "tmux", tmux), patch.object(fleet, "start_window"), \
-                patch.object(fleet, "http", lambda *_a, **_k: (200, {})), \
-                patch.object(helper, "records_at", lambda _w: None):
-            helper.start("T-9", "claude x", session="x")
-            helper.listed = {"T-9": 1}                              # its session listed its tools
-            helper.watch_screens()
-            self.assertFalse(helper.first_line_due("T-9"))           # its input box is not up
-            shown[0] = self.FRESH
-            helper.watch_screens()
-            self.assertFalse(helper.first_line_due("T-9"))           # one reading of its empty box
-            helper.watch_screens()
-            self.assertTrue(helper.first_line_due("T-9"))            # two that agree: the hint is its empty input line
-
-    def test_an_open_panel_of_claude_code_is_a_question_and_the_prompt_s_own_hints_are_not(self):
-        """/config in leo's T-12 window (Claude Code 2.1.285, 27 October 2026), before and after its first Esc."""
-        import fleet
-        rows = "   ❯ Auto-compact                            true\n     Reduce motion                           false\n"
-        for footer in ("Type to filter · Enter/↓ to select · ↑ to tabs · Esc to clear",
-                       "Enter/Space to change · / to search · Esc to close"):
-            self.assertEqual(fleet.screen_class(f"   Settings  Status   Config\n\n{rows}     ↓ 35 more\n\n   {footer}\n"),
-                             "question", footer)
-        self.assertEqual(fleet.screen_class(self.IDLE.replace("control this session from your phone",
-                                                              "double tap esc to clear input")), "idle")
-        self.assertEqual(fleet.screen_class(self.RUNNING + "  ⏵⏵ don't ask on (shift+tab to cycle) · esc to interrupt\n"),
-                         "running")
+    """The helper's lines and its session watch, from each window's runner (runner_io, architecture item R18): until
+    then from its screen, which tmux read and typed into. No tmux reads a screen or types a key here."""
 
     def lines(self, screens=None):
         import fleet
@@ -1332,13 +1355,9 @@ class HelperScreens(unittest.TestCase):
         fleet, helper, typed, sent, window = self.lines()
         helper.ready_base["T-7"] = 0
         with patch.object(fleet, "tmux", return_value=window), \
-                patch.object(fleet, "type_into", lambda s, w, t: typed.append(w) or "typed"), \
+                patch.object(fleet, "send_line", lambda a, w, t: typed.append(w) or "typed"), \
                 patch.object(fleet, "http", lambda m, p, b=None, timeout=40: (sent.append((p, b)), (200, {}))[1]):
-            helper.signal("T-7", [1])
-            self.assertEqual(typed, [])                         # its tools are not listed yet
-            helper.listed = {"T-7": 1}
-            helper.screens["T-7"] = {"class": "idle", "idle_run": 1}    # and its screen shows its empty input line
-            helper.signal("T-7", [1])
+            helper.signal("T-7", [1])                           # its runner takes its first line at once
             helper.signal("T-7", [1, 2])                        # a new message, and the first line is not taken
             self.assertEqual(typed, ["T-7"])
             helper.idle_at["T-7"] = time.monotonic() + 1        # its next idle point: told once more
@@ -1357,8 +1376,7 @@ class HelperScreens(unittest.TestCase):
         answer never heard of the line. No answer, or a 5xx, leaves it unreported, and the next poll sends the report
         again; only the hub's answer ends it, and nothing is typed again because of it."""
         fleet, helper, typed, sent, window = self.lines()
-        helper.ready_base["T-7"], helper.listed = 0, {"T-7": 1}
-        helper.screens["T-7"] = {"class": "idle", "idle_run": 1}
+        helper.ready_base["T-7"] = 0
         answers = [ConnectionRefusedError("hub away"), (503, {}), (200, {})]
 
         def http(method, path, body=None, timeout=40):
@@ -1368,7 +1386,7 @@ class HelperScreens(unittest.TestCase):
                 raise answer
             return answer
         with patch.object(fleet, "tmux", return_value=window), \
-                patch.object(fleet, "type_into", lambda s, w, t: typed.append(w) or "typed"), \
+                patch.object(fleet, "send_line", lambda a, w, t: typed.append(w) or "typed"), \
                 patch.object(fleet, "http", http):
             helper.signal("T-7", [1])
             helper.idle_at["T-7"] = time.monotonic() + 1        # its next idle point: told once more
@@ -1379,404 +1397,8 @@ class HelperScreens(unittest.TestCase):
         self.assertEqual(typed, ["T-7", "T-7"])
         self.assertEqual(sent, [("/helper/dialog/vps/T-7", {"kind": "untaken"})] * 3)
 
-    def test_a_session_whose_tools_never_list_gets_its_line_after_three_idle_readings(self):
-        fleet, helper, typed, sent, window = self.lines()
-        helper.ready_base["T-8"] = 0
-        helper.screens["T-8"] = {"last": "idle", "class": "idle", "told": None, "idle_run": 3}
-        with patch.object(fleet, "tmux", return_value=window), \
-                patch.object(fleet, "type_into", lambda s, w, t: typed.append(w) or "typed"):
-            helper.signal("T-8", [5])
-        self.assertEqual(typed, ["T-8"])
-
-    def test_a_question_that_opens_before_the_enter_gets_no_enter(self):
-        import fleet
-        screens, keys = ["❯ \n", "Do you trust this folder?\n❯ 1. Yes, I trust this folder\n  2. No, exit\n"], []
-
-        def tmux(*args, **_kw):
-            if args[0] == "send-keys":
-                keys.append(args[-1])
-            out = "0\n" if "#{pane_in_mode}" in args else screens.pop(0) if args[0] == "capture-pane" else ""
-            return unittest.mock.Mock(returncode=0, stdout=out)
-        with patch.object(fleet, "tmux", tmux), patch.object(fleet.time, "sleep"):
-            self.assertEqual(fleet.type_into("fleet-vps", "T-9", "New fleet messages."), "asks")
-        self.assertNotIn("Enter", keys)
-
-    def test_a_line_that_stays_in_the_input_box_gets_its_enter_again(self):
-        """3 November 2026: the Enter after the first line of a new session was lost, the line stayed in Claude Code's
-        input box, and the task waited 1 h 40 min. After the Enter the helper reads the screen, and while the line is
-        still there and no turn runs, it presses Enter again, ENTER_AGAIN times at most. A question that opens gets no
-        Enter, and a runner's window, which has no input box, gets its one Enter only."""
-        import fleet
-        line = 'New fleet messages. Call read_messages(task_id="T-94") now.'
-        empty, held = "────\n❯ \n────\n  ? for shortcuts\n", f"────\n❯ {line}\n────\n  ? for shortcuts\n"
-        running = f"> {line}\n\n✻ Reading… (2s · esc to interrupt)\n────\n❯ \n────\n"
-        question = "Do you trust this folder?\n❯ 1. Yes, I trust this folder\n  2. No, exit\n"
-        cases = (([held, running], 2, True), ([empty], 1, True), ([held] * 5, 1 + fleet.ENTER_AGAIN, True),
-                 ([question, held], 1, True), ([held], 1, False))
-        for after, enters, asks in cases:
-            screens, keys = [empty, held] + after, []
-
-            def tmux(*args, **_kw):
-                if args[0] == "send-keys":
-                    keys.append(args[3:])
-                out = "0\n" if "#{pane_in_mode}" in args else screens.pop(0) if args[0] == "capture-pane" else ""
-                return unittest.mock.Mock(returncode=0, stdout=out)
-            with self.subTest(after=after[0][:20], asks=asks), patch.object(fleet, "tmux", tmux), \
-                    patch.object(fleet.time, "sleep"):
-                self.assertEqual(fleet.type_into("fleet-vps", "T-94", line, asks=asks), "typed")
-                self.assertEqual(keys, [("-l", "--", line)] + [("Enter",)] * enters)
-
-    def later_polls(self, window, screens, mode="0", runner=False):
-        """One poll that types the line into `window` (its own Enters lost), then one more poll for each screen: what
-        was typed, the keys that signal() pressed itself, and what the helper said. mode: tmux's #{pane_in_mode}."""
-        import fleet
-        role = "manager" if window == "manager" else "worker"
-        helper = fleet.Helper("boss", {"role": role, "runtime": "claude", "machine": "m", "can": ["shell"]})
-        shown, typed, keys, said = [self.IDLE] + list(screens), [], [], []
-
-        def tmux(*args, **_kw):
-            if args[0] == "send-keys":
-                keys.append(args[3:])
-            out = "@4" if "#{window_id}" in args else mode if "#{pane_in_mode}" in args else \
-                shown[0] if args[0] == "capture-pane" else ""
-            return unittest.mock.Mock(returncode=0, stdout=out + "\n")
-        with patch.object(fleet, "tmux", tmux), patch.object(helper, "say", said.append), \
-                patch.object(helper, "runner", lambda _t: runner), \
-                patch.object(helper, "restart_fresh", lambda *_a: False), \
-                patch.object(helper, "fresh_task", lambda *_a: False), \
-                patch.object(fleet, "type_into", lambda s, w, t, asks=True: typed.append((w, asks)) or "typed"):
-            while shown:
-                helper.signal(window, [1])
-                shown.pop(0)
-        return typed, keys, said
-
-    def test_a_line_that_its_input_box_still_holds_gets_its_enter_at_later_polls(self):
-        """5 November 2026: the manager's line went 3 seconds after its session started again, Claude Code put it into
-        its input box without sending it, and no turn ran for more than 4 minutes, until a person pressed Enter. A line
-        that the box still holds gets its Enter at each later poll, ENTER_LATER times at most, and is not typed again;
-        the helper says so once. No Enter goes while a turn runs, while a question shows, while somebody is scrolled
-        back in the window, or into a runner's window, which has no input box."""
-        import fleet
-        held = f"────\n❯ {fleet.CHAT_SIGNAL}\n────\n  ⏵⏵ don't ask on (shift+tab to cycle)\n"
-        running = f"> {fleet.CHAT_SIGNAL}\n\n✻ Reading… (2s · esc to interrupt)\n────\n❯ \n────\n"
-        typed, keys, said = self.later_polls("manager", [held] * (fleet.ENTER_LATER + 2))
-        self.assertEqual((typed, keys), ([("manager", True)], [("Enter",)] * fleet.ENTER_LATER))
-        self.assertEqual([s for s in said if "input box" in s],
-                         [f"manager: its line is still in its input box; it gets Enter again at each poll, "
-                          f"{fleet.ENTER_LATER} times at most"])
-        self.assertEqual(self.later_polls("manager", [held, running, running])[1], [("Enter",)])     # it took it
-        for screens, mode, runner in (([running] * 3, "0", False), ([self.ASKS] * 3, "0", False),
-                                      ([held] * 3, "1", False), ([held] * 3, "0", True)):
-            with self.subTest(screen=screens[0][:12], mode=mode, runner=runner):
-                typed, keys, said = self.later_polls("T-7", screens, mode, runner)
-                self.assertEqual((typed, keys), ([("T-7", not runner)], []))
-
-    def test_a_new_session_s_first_line_waits_for_its_own_empty_input_line(self):
-        """5 November 2026: the manager's session started again after its sign-in, and its first line went 3 seconds
-        later, before its input box was up. The hub's listing of its tools can come first, and the screen watch still
-        held the idle readings of the window that the sign-in thread had closed. Its first line now waits until the
-        watch agreed on the new window's own empty input line. A runner's window, which has no input box, and a
-        runtime whose screen the helper does not read go at their listing."""
-        import fleet
-        helper = fleet.Helper("boss", {"role": "manager", "runtime": "claude", "machine": "hub", "can": []})
-        helper.screens["manager"] = {"last": "idle", "class": "idle", "told": "gone", "wid": "@3", "idle_run": 40}
-        shown = ["Resuming conversation…\n"]
-
-        def tmux(*args, **_kw):
-            if args[0] == "capture-pane":
-                return unittest.mock.Mock(returncode=0, stdout=shown[0])
-            return unittest.mock.Mock(returncode=0, stdout="manager\t@5\t\n")
-        with patch.object(fleet, "tmux", tmux), patch.object(fleet, "start_window"), \
-                patch.object(fleet, "http", lambda *_a, **_k: (200, {})), \
-                patch.object(helper, "records_at", lambda _w: None):
-            helper.start("manager", "claude --resume x", session="x")
-            self.assertFalse(helper.first_line_due("manager"))      # the closed window's readings are not its own
-            helper.listed = {"manager": 1}                          # its session listed its tools
-            self.assertFalse(helper.first_line_due("manager"))      # while its input box is not up
-            helper.watch_screens()
-            shown[0] = self.IDLE
-            helper.watch_screens()
-            self.assertFalse(helper.first_line_due("manager"))      # one reading of its empty input line
-            helper.watch_screens()
-            self.assertTrue(helper.first_line_due("manager"))       # two that agree
-        self.assertEqual(helper.last_class["manager"], "idle")       # the closed window's, as the watch keeps it
-        for runtime, runner in (("claude", True), ("codex", False)):
-            worker = fleet.Helper("vps", {"role": "worker", "runtime": runtime, "machine": "vps", "can": ["shell"]})
-            worker.ready_base["T-9"], worker.listed = 0, {"T-9": 1}
-            with patch.object(worker, "runner", lambda _t: runner):
-                self.assertTrue(worker.first_line_due("T-9"), runtime)
-
-    def test_the_watch_tells_a_question_once_when_two_readings_agree_and_once_when_it_goes(self):
-        import fleet
-        helper = fleet.Helper("vps", {"role": "worker", "runtime": "claude", "machine": "vps", "can": ["shell"]})
-        screens, sent = {"T-7": [self.ASKS, self.ASKS, self.ASKS, self.RUNNING, self.RUNNING, self.IDLE, self.IDLE]}, []
-
-        def tmux(*args, **_kw):
-            if args[0] == "capture-pane":
-                return unittest.mock.Mock(returncode=0, stdout=screens["T-7"].pop(0))
-            return unittest.mock.Mock(returncode=0, stdout="home\nT-7\n")
-        with patch.object(fleet, "tmux", tmux), \
-                patch.object(fleet, "http", lambda method, path, body=None, timeout=40: (sent.append((path, body)), (200, {}))[1]):
-            for _ in range(7):
-                helper.watch_screens()
-        # runtime gaps C1: the question stood still between the two readings (no record, no running turn)
-        self.assertEqual([s for s in sent if s[1]["kind"] in ("shown", "gone")],
-                         [("/helper/dialog/vps/T-7", {"kind": "shown", "still": True}),
-                          ("/helper/dialog/vps/T-7", {"kind": "gone"})])
-        self.assertEqual(helper.screens["T-7"]["class"], "idle")
-
-    # leo's T-2 window while a foreground `sleep 300` ran (Claude Code 2.1.285, 27 October 2026), cut to its bottom
-    STILL = ("● Running a 300-second sleep in the foreground and time it · 6s\n"
-             "  ⎿  $ sleep 300 (6s · 2 lines)\n     (ctrl+b ctrl+b (twice) to run in background)\n\n"
-             "✶ Zigzagging… (15s · ↓ 684 tokens)\n────\n❯ \n────\n  ⏵⏵ don't ask on (shift+tab to cycle) · esc to interrupt\n")
-
-    def watch(self, screens, records=None, conf=None, gap=3):
-        """watch_screens over these screens of T-7, `gap` seconds apart; the dialog reports it sent."""
-        import fleet
-        conf = conf or {"role": "worker", "runtime": "claude", "machine": "vps", "can": ["shell"]}
-        helper = fleet.Helper("vps", conf)
-        sent, clock, screens, records = [], [100.0], list(screens), list(records or [None] * len(screens))
-
-        def tmux(*args, **_kw):
-            if args[0] == "capture-pane":
-                return unittest.mock.Mock(returncode=0, stdout=screens.pop(0))
-            return unittest.mock.Mock(returncode=0, stdout="home\nT-7\n")
-        with patch.object(fleet, "tmux", tmux), patch.object(fleet.time, "monotonic", lambda: clock[0]), \
-                patch.object(helper, "records_at", lambda _w: records[0]), \
-                patch.object(fleet, "http", lambda method, path, body=None, timeout=40: (sent.append(body["kind"]), (200, {}))[1]):
-            while screens:
-                helper.watch_screens()
-                records.pop(0)
-                clock[0] += gap
-        return [k for k in sent if k in ("frozen", "moving")], helper
-
-    def test_a_running_screen_that_stops_moving_is_frozen_once_and_moving_once_again(self):
-        """Plan C2 (5): the same running screen with its counter, FROZEN_GAP seconds or more apart and with no new
-        record, is frozen; it is told when two readings agree, and once more when it moves again."""
-        moving = [self.STILL.replace("15s", f"{s}s") for s in (17, 19, 21)]
-        told, helper = self.watch([self.STILL] * 4 + moving)
-        self.assertEqual(told, ["frozen", "moving"])
-        self.assertEqual(helper.screens["T-7"]["class"], "running")
-        told, _ = self.watch([self.STILL] * 5, gap=1)       # readings 1 s apart: frozen only from the old reading
-        self.assertEqual(told, ["moving", "frozen"])
-
-    def test_a_still_screen_is_not_frozen_without_its_counter_with_new_records_or_on_codex(self):
-        runner = "Fleet: the agent is working. Ctrl-C stops it.\n"
-        self.assertEqual(self.watch([runner] * 5)[0], ["moving"])
-        self.assertEqual(self.watch([self.STILL] * 5, records=[1.0, 2.0, 3.0, 4.0, 5.0])[0], ["moving"])
-        codex = {"role": "worker", "runtime": "codex", "machine": "vps", "can": ["shell"]}
-        self.assertEqual(self.watch([self.STILL] * 5, conf=codex)[0], ["moving"])
-
-    def test_a_question_whose_permission_hook_still_runs_is_not_told(self):
-        """Plan C7: while the task's permission hook asks the hub, Claude Code's question is the prompt that the hub
-        carries; only a question with no hook running is the session's own."""
-        import fleet
-        helper = fleet.Helper("vps", {"role": "worker", "runtime": "claude", "machine": "vps", "can": ["shell"]})
-        sent, hooks = [], [[(41, 1, "/usr/bin/python3 /kit/fleet.py hook permission vps T-7", False)]]
-
-        def tmux(*args, **_kw):
-            if args[0] == "capture-pane":
-                return unittest.mock.Mock(returncode=0, stdout=self.ASKS)
-            return unittest.mock.Mock(returncode=0, stdout="home\nT-7\n")
-        with patch.object(fleet, "tmux", tmux), patch.object(fleet, "process_table", lambda *_: hooks[0]), \
-                patch.object(fleet, "http", lambda method, path, body=None, timeout=40: (sent.append((path, body)), (200, {}))[1]):
-            for _ in range(3):
-                helper.watch_screens()
-            self.assertEqual(sent, [("/helper/dialog/vps/T-7", {"kind": "moving"})])   # its first agreed reading
-            hooks[0] = []                       # the hook ended: the question is now the session's own
-            helper.watch_screens()
-        self.assertEqual(sent[1:], [("/helper/dialog/vps/T-7", {"kind": "shown", "still": True})])
-
-    # Runtime gaps C1. A running turn whose diff holds the words of a question (the coordinator's review, 29 October
-    # 2026): its class is "question", and its screen shows the turn.
-    DIFF = "● Update(hub.py)\n  ⎿  + 1. Yes\n     + 2. No\n✻ Cogitating… (12s · ↓ 300 tokens · esc to interrupt)\n"
-    T7 = "home\t@1\t\nT-7\t@5\tg:3\n"            # tmux's window list: name, window id and @fleet_attempt
-
-    def reports(self, screens, records=None, windows=None, menu=None, answers=None, conf=None, needs="none"):
-        """watch_screens over these screens of T-7, one reading each: the reports it sent, but frozen and moving.
-        needs: the window's @fleet_needs."""
-        import fleet
-        conf = conf or {"role": "worker", "runtime": "claude", "machine": "vps", "can": ["shell"]}
-        helper = fleet.Helper("vps", conf)
-        sent, screens = [], list(screens)
-        records, windows = list(records or [None] * len(screens)), list(windows or [self.T7] * len(screens))
-
-        def tmux(*args, **_kw):
-            if args[0] == "capture-pane":
-                return unittest.mock.Mock(returncode=0, stdout=screens.pop(0))
-            if args[0] == "show-options" and args[-1] == "@fleet_needs":
-                return unittest.mock.Mock(returncode=0, stdout=needs + "\n")
-            return unittest.mock.Mock(returncode=0, stdout=windows[0])
-
-        def http(method, path, body=None, timeout=40):
-            sent.append(body)
-            return (answers or {}).get(body["kind"], 200), {}
-        with patch.object(fleet, "tmux", tmux), patch.object(fleet, "http", http), \
-                patch.object(fleet, "hook_waits", return_value=False), \
-                patch.object(helper, "records_at", lambda _w: records[0]), \
-                patch.object(helper, "window_limit", lambda _w: menu):
-            while screens:
-                helper.watch_screens()
-                records.pop(0)
-                windows.pop(0)
-        return [b for b in sent if b["kind"] not in ("frozen", "moving")], helper
-
-    def test_a_question_is_told_with_its_attempt_and_whether_its_session_stood_still_since_it_showed(self):
-        """A record between two readings, or a running turn on its screen, is no standing still: the hub starts no
-        new attempt on it, and its task stays in running_turns."""
-        sent, _ = self.reports([self.ASKS] * 4, records=[1.0, 2.0, 2.0, 2.0])
-        self.assertEqual(sent, [{"kind": "shown", "attempt": 3, "still": False},
-                                {"kind": "shown", "attempt": 3, "still": True}])
-        sent, _ = self.reports([self.DIFF] * 4, records=[1.0] * 4)
-        self.assertEqual(sent, [{"kind": "shown", "attempt": 3, "still": False}])
-
-    def test_the_usage_limit_menu_is_told_as_limit_and_as_a_question_to_a_hub_that_does_not_know_that_kind(self):
-        menu = {"type": "error", "code": "usage_limit", "resets_at": None}
-        sent, _ = self.reports([self.ASKS] * 3, menu=menu)
-        self.assertEqual(sent, [{"kind": "limit", "attempt": 3}])
-        sent, helper = self.reports([self.ASKS] * 3, menu=menu, answers={"limit": 400})     # the release before
-        self.assertEqual(sent, [{"kind": "limit", "attempt": 3}, {"kind": "shown", "attempt": 3, "still": True}])
-        self.assertEqual(helper.screens["T-7"]["told"], "limit")            # and it is not asked again
-
-    def test_a_new_window_of_the_same_name_is_watched_afresh(self):
-        """A new attempt's window replaces the old one under the same name (Helper.handle): its question is its own."""
-        sent, _ = self.reports([self.ASKS] * 4, windows=[self.T7] * 2 + ["T-7\t@6\tg:4\n"] * 2)
-        self.assertEqual(sent, [{"kind": "shown", "attempt": 3, "still": True},
-                                {"kind": "shown", "attempt": 4, "still": True}])
-
-    def test_the_manager_session_at_a_question_closes_once_until_it_made_a_model_call(self):
-        """Runtime gaps C1 for the manager: its helper closes it, the hub tells its next session that the question
-        reached nobody (kind closed), and a question that the next session shows before its first call is the owner's
-        flag, as before. A usage-limit menu waits for its reset."""
-        import fleet
-        helper = fleet.Helper("manager", {"role": "manager", "runtime": "claude", "machine": "hub", "can": []})
-        state = {"wid": 1, "records": 5.0, "call": None, "menu": None}
-        killed, sent = [], []
-
-        def tmux(*args, **_kw):
-            if args[0] == "capture-pane":
-                return unittest.mock.Mock(returncode=0, stdout=self.ASKS)
-            if args[0] == "kill-window":
-                killed.append(args[-1])
-                state["wid"] += 1
-            return unittest.mock.Mock(returncode=0, stdout=f"manager\t@{state['wid']}\t\n")
-        with patch.object(fleet, "tmux", tmux), \
-                patch.object(fleet, "http", lambda m, p, b=None, timeout=40: (b["kind"] in ("frozen", "moving") or
-                                                                                sent.append(b), (200, {}))[1]), \
-                patch.object(helper, "records_at", lambda _w: state["records"]), \
-                patch.object(helper, "window_limit", lambda _w: state["menu"]), \
-                patch.object(helper, "window_runtime", lambda _w: "claude"), \
-                patch.object(helper, "outdated", lambda: False), \
-                patch.object(helper, "last_call", lambda _w: state["call"]):
-            for _ in range(2):
-                helper.watch_screens()
-            self.assertEqual((killed, helper.manager_due, sent),
-                             (["=fleet-manager:=manager"], True, [{"kind": "closed"}]))
-            helper.manager_due = False              # its watch started it again (manage)
-            for _ in range(3):
-                helper.watch_screens()              # the new session shows a question before it made any call
-            self.assertEqual((len(killed), sent[1:]), (1, [{"kind": "shown", "still": True}]))
-            state.update(call=time.time() + 1, records=6.0)     # it made a model call since
-            for _ in range(2):
-                helper.watch_screens()
-            self.assertEqual((len(killed), sent[2:]), (2, [{"kind": "closed"}]))
-            helper.manager_due, state["menu"] = False, {"type": "error", "code": "usage_limit",
-                                                        "resets_at": time.time() + 600}
-            state.update(call=time.time() + 2, records=7.0)
-            for _ in range(3):
-                helper.watch_screens()              # its usage-limit menu: the hold's, until its reset
-            self.assertEqual((len(killed), sent[3:]), (2, [{"kind": "limit"}]))
-            state["menu"]["resets_at"] = time.time() - 1
-            helper.watch_screens()
-            self.assertEqual((len(killed), sent[4:]), (3, []))   # at its reset: a new session, and no word to give
 
 
-    def test_the_manager_s_closed_word_goes_again_until_the_hub_answers(self):
-        """A word lost while the hub restarts would leave the next session untold that its question reached nobody:
-        it goes again at each round until the hub answers, as the frozen word does."""
-        import urllib.error
-        import fleet
-        helper = fleet.Helper("manager", {"role": "manager", "runtime": "claude", "machine": "hub", "can": []})
-        state = {"wid": 1}
-        answers, sent = [None, (503, {}), (200, {})], []
-
-        def tmux(*args, **_kw):
-            if args[0] == "capture-pane":
-                return unittest.mock.Mock(returncode=0, stdout=self.ASKS)
-            if args[0] == "kill-window":
-                state["wid"] += 1
-            return unittest.mock.Mock(returncode=0, stdout=f"manager\t@{state['wid']}\t\n")
-
-        def http(method, path, body=None, timeout=40):
-            if body["kind"] != "closed":
-                return 200, {}
-            sent.append(body)
-            answer = answers.pop(0)
-            if answer is None:
-                raise urllib.error.URLError("the hub restarts")
-            return answer
-        with patch.object(fleet, "tmux", tmux), patch.object(fleet, "http", http), \
-                patch.object(helper, "records_at", lambda _w: 5.0), \
-                patch.object(helper, "window_limit", lambda _w: None), \
-                patch.object(helper, "window_runtime", lambda _w: "claude"), \
-                patch.object(helper, "outdated", lambda: False), \
-                patch.object(helper, "last_call", lambda _w: None):
-            for _ in range(2):
-                helper.watch_screens()              # it closes the session while the hub is away
-            self.assertEqual((sent, helper.closed_due), ([{"kind": "closed"}], True))
-            helper.manager_due = False              # its watch started it again (manage)
-            for _ in range(3):
-                helper.watch_screens()              # a 503, then the hub takes it, then nothing more
-            self.assertEqual((sent, helper.closed_due), ([{"kind": "closed"}] * 3, False))
-
-    def test_a_runner_window_shows_no_question_whatever_its_agent_writes(self):
-        """The review of 29 October 2026: screen_runner.py prints its agent's own words as they come, and nothing in it
-        asks on its screen, so a "1. Yes" or an "Esc to cancel" there must neither cost a healthy screen task its one
-        new attempt nor take it out of running_turns."""
-        sent, _ = self.reports([self.ASKS] * 3, needs="screen")
-        self.assertEqual(sent, [{"kind": "gone", "attempt": 3}])
-
-    def test_a_window_whose_session_has_background_work_open_is_not_closed_at_a_question(self):
-        """The review of 29 October 2026: an async agent, a workflow or a background command writes records of its own
-        while the session's main record file stands still, so neither the manager's session nor a conversation window
-        closes at a question then, and nothing tells the manager that its question reached nobody."""
-        import fleet
-        import threads
-        agent_call = [{"type": "assistant", "sessionId": "s1", "message": {"id": "m-a1", "content": [
-                          {"type": "tool_use", "id": "a1", "name": "Agent", "input": {"description": "look"}}]}},
-                      {"type": "user", "sessionId": "s1", "toolUseResult": {"status": "async_launched", "agentId": "g1"},
-                       "message": {"content": [{"type": "tool_result", "tool_use_id": "a1", "content": "launched"}]}}]
-        shell_call = [{"type": "assistant", "sessionId": "s1", "message": {"id": "m-b1", "content": [
-                          {"type": "tool_use", "id": "b1", "name": "Bash", "input": {"command": "sleep 300"}}]}},
-                      {"type": "user", "sessionId": "s1", "toolUseResult": {"backgroundTaskId": "bash_1"},
-                       "message": {"content": [{"type": "tool_result", "tool_use_id": "b1", "content": "running"}]}}]
-        for agent, role, window, rows in (("manager", "manager", "manager", agent_call),
-                                          ("vps", "worker", "C-3", shell_call)):
-            with self.subTest(window):
-                helper = fleet.Helper(agent, {"role": role, "runtime": "claude", "machine": "m", "can": ["shell"]})
-                feed = threads.Feed((window, "g", 1, "s1"), "claude")
-                for row in rows:
-                    feed.translator.records(row)
-                helper.tailer.feeds[(window, "s1")] = feed
-                killed, sent = [], []
-
-                def tmux(*args, **_kw):
-                    if args[0] == "capture-pane":
-                        return unittest.mock.Mock(returncode=0, stdout=self.ASKS)
-                    if args[0] == "kill-window":
-                        killed.append(args[-1])
-                    return unittest.mock.Mock(returncode=0, stdout=f"{window}\t@1\t\n")
-                with patch.object(fleet, "tmux", tmux), patch.object(fleet, "hook_waits", return_value=False), \
-                        patch.object(fleet, "http", lambda m, p, b=None, timeout=40: (sent.append(b), (200, {}))[1]), \
-                        patch.object(helper, "records_at", lambda _w: 5.0), \
-                        patch.object(helper, "window_limit", lambda _w: None), \
-                        patch.object(helper, "window_runtime", lambda _w: "claude"), \
-                        patch.object(helper, "outdated", lambda: False), patch.object(helper, "last_call", lambda _w: None), \
-                        patch.object(helper, "conversation_kind", lambda _w: "tools"):
-                    for _ in range(3):
-                        helper.watch_screens()
-                self.assertEqual(killed, [])
-                self.assertNotIn({"kind": "closed"}, sent)
 
     def test_a_codex_subagent_is_background_work_for_the_helper_too(self):
         """The final review of 29 October 2026: background_open read only pending, shells and background, so the
@@ -1847,34 +1469,88 @@ class HelperScreens(unittest.TestCase):
         event = lambda kind: {"timestamp": "2026-11-07T10:00:00.000Z", "type": "event_msg",
                               "payload": {"type": kind, "turn_id": "t1"}}
         target = f"={helper.session}:=manager"
-        with patch.object(helper, "working", return_value=True):       # its screen shows a running turn
+        with patch.object(helper, "turn_running", return_value=True):     # its runner says that a turn runs
             for kind, runs in (("task_started", True), ("task_complete", False), ("task_started", True),
                                ("turn_aborted", False)):
                 feed.translator.records(event(kind))
                 self.assertEqual(helper.turn_runs("manager", target), runs, kind)
         feed.translator.records(event("task_started"))
-        with patch.object(helper, "working", return_value=False):      # and its screen says idle: idle
+        with patch.object(helper, "turn_running", return_value=False):    # and its runner says idle: idle
             self.assertFalse(helper.turn_runs("manager", target))
 
     def test_a_runner_window_takes_its_message_signal_whatever_its_agent_printed(self):
-        """The final review of 29 October 2026: a runner's screen is its agent's own words, and the runner reads its
-        signal only as a typed line, so a "1. Yes" there must not keep the line from it (a screen task then waited
-        for ever, and since the runner fix nothing told anybody)."""
+        """The final review of 29 October 2026: a runner's screen is its agent's own words, so nothing on it may keep a
+        line from the runner (a screen task then waited for ever). Since architecture item R18 no screen is read at
+        all: the line goes into the runner's inbox whole, with no key and no tmux, also before the runner wrote its
+        state (it takes it at its start); a window whose runner ended, or that has no runner's folder, is gone."""
         import fleet
-        keys = []
+        import runner_io
+        folder = fleet.runner_folder("vps", "T-3")
+        self.addCleanup(shutil.rmtree, os.path.dirname(folder), ignore_errors=True)
+        line = 'New fleet messages; "1. Yes" \x1b[A and Esc to cancel are no keys here.'
+        with patch.object(fleet, "tmux", side_effect=AssertionError("no tmux")):
+            self.assertEqual(fleet.send_line("vps", "T-3", line), "gone")         # no runner's folder
+            runner_io.reset(folder)                                             # the helper's start of the window
+            self.assertEqual(fleet.send_line("vps", "T-3", line), "typed")       # its runner has not started yet
+            state = runner_io.State(folder, "screen")
+            self.assertEqual(fleet.send_line("vps", "T-3", "the next line"), "typed")
+            self.assertEqual([m["text"] for m in runner_io.Inbox(folder).take()], [line, "the next line"])
+            state.set(state="ended")
+            self.assertEqual(fleet.send_line("vps", "T-3", "a late line"), "gone")
+        self.assertEqual(runner_io.waiting(folder), [])
+
+    def test_the_watch_reads_each_runner_and_tells_the_hub_once_for_each_window(self):
+        """The session watch (Helper.watch_runners): the class of each live window is its runner's word, "idle" only
+        with no line of the helper's still waiting in its inbox, "running" for a turn or a start, "unknown" for a
+        runner that says nothing; an idle reading is an idle point (idle_at). Its first reading of the manager's or a
+        task's window tells the hub once that no question shows and that it moves, with the task's attempt, so that a
+        mark of a helper from before runners clears; a hub that does not answer hears it at the next round, a new
+        window of the same name (a new attempt) is told afresh, and an owner chat or a conversation is not told."""
+        import fleet
+        import runner_io
+        helper = fleet.Helper("vps", {"role": "worker", "runtime": "claude", "machine": "vps", "can": ["shell"]})
+        start = shlex.join([sys.executable, os.path.join(fleet.KIT, "claude_runner.py"), "--", "claude"])
+        windows = {"T-7": ("@5", "g:3"), "owner-chat": ("@6", "g:1"), "T-8": ("@7", "g:1")}
+        folders = {w: fleet.runner_folder("vps", w) for w in windows}
+        for folder in folders.values():
+            self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+            runner_io.reset(folder)
+        states = {"T-7": runner_io.State(folders["T-7"], "claude"), "owner-chat": runner_io.State(folders["owner-chat"],
+                  "claude")}
+        sent, answers = [], [None]
 
         def tmux(*args, **_kw):
-            if args[0] == "display-message":
-                return unittest.mock.Mock(returncode=0, stdout="0\n")
-            if args[0] == "capture-pane":
-                return unittest.mock.Mock(returncode=0, stdout=self.ASKS)
-            if args[0] == "send-keys":
-                keys.append(args[3:])
-            return unittest.mock.Mock(returncode=0, stdout="")
-        with patch.object(fleet, "tmux", tmux), patch.object(fleet.time, "sleep", lambda _s: None):
-            self.assertEqual((fleet.type_into("fleet-vps", "T-3", "New fleet messages."), keys), ("asks", []))
-            self.assertEqual(fleet.type_into("fleet-vps", "T-3", "New fleet messages.", asks=False), "typed")
-        self.assertEqual(keys, [("-l", "--", "New fleet messages."), ("Enter",)])
+            if args[0] in ("capture-pane", "send-keys"):
+                raise AssertionError("no screen is read and no key goes")
+            return unittest.mock.Mock(returncode=0, stdout="home\t@1\t\t\n" + "".join(
+                f"{name}\t{wid}\t{attempt}\t{start}\n" for name, (wid, attempt) in windows.items()))
+
+        def http(method, path, body=None, timeout=40):
+            sent.append((path, body))
+            if answers[0]:
+                raise answers[0]
+            return 200, {}
+        with patch.object(fleet, "tmux", tmux), patch.object(fleet, "http", http):
+            answers[0] = ConnectionRefusedError("hub away")
+            helper.watch_runners()                                      # T-7 starts: running; T-8 says nothing
+            self.assertEqual({w: helper.screens[w]["class"] for w in windows},
+                             {"T-7": "running", "owner-chat": "running", "T-8": "unknown"})
+            answers[0] = None
+            states["T-7"].set(state="idle")
+            fleet.send_line("vps", "owner-chat", "a line")
+            states["owner-chat"].set(state="idle")                      # idle, but its line waits in its inbox
+            helper.watch_runners()
+            self.assertEqual({w: helper.screens[w]["class"] for w in windows},
+                             {"T-7": "idle", "owner-chat": "running", "T-8": "unknown"})
+            self.assertIn("T-7", helper.idle_at)
+            self.assertNotIn("owner-chat", helper.idle_at)
+            helper.watch_runners()                                      # told once
+            windows["T-7"] = ("@9", "g:4")                              # a new attempt's window of the same name
+            helper.watch_runners()
+        told = [(path, body) for path, body in sent]
+        self.assertEqual(told, [("/helper/dialog/vps/T-7", {"kind": "moving", "attempt": 3})] +    # no answer
+                         [("/helper/dialog/vps/T-7", {"kind": k, "attempt": 3}) for k in ("moving", "gone")] +
+                         [("/helper/dialog/vps/T-7", {"kind": k, "attempt": 4}) for k in ("moving", "gone")])
 
     def test_no_conversation_window_closes_for_a_fresh_start_or_a_slot_while_its_background_work_runs(self):
         """The final review of 29 October 2026: a cold conversation window and the least recently used one that gives

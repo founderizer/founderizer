@@ -18,6 +18,7 @@ import fleet
 from leftovers import scratch_home
 import hub
 import lifecycle
+import runner_io
 import usage
 from test_ui_api import OwnerAPI
 
@@ -42,6 +43,13 @@ OPENAI, ANTHROPIC = "openai:" + "a" * 32, "anthropic:" + "b" * 32
 FEATURES = ["trigger_check", "trigger_code", "agent_setup", "agent_key", "runtime_switch"]
 APP_SERVER = FEATURES + ["app_server_tasks"]        # a helper that runs Codex app-server tasks (lifecycle.app_server_task)
 THREAD = "01a1245d-3a00-76a3-9ed4-299dcc277ae6"
+
+
+def codex_chat_start(thread=THREAD):
+    """The start command of a Codex owner chat that continues `thread`, as its window shows it (architecture item R18:
+    in screen_runner.py)."""
+    return f"env FLEET_TASK= {fleet.sys.executable} {fleet.KIT}/screen_runner.py --needs none --window owner-chat " \
+           f"--resume {thread} --runner-dir /runners/vps/owner-chat --"
 CHAT = "You are vps, speaking directly with the owner in this agent's chat. The owner explicitly permits"
 
 
@@ -498,28 +506,33 @@ class HelperSide(unittest.TestCase):
                                                       "content": [{"type": "input_text", "text": CHAT}]}}]
         (folder / f"rollout-2026-10-11T05-50-51-{THREAD}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
 
-    def tmux(self, windows, start, screen="> "):
+    def tmux(self, windows, start):
         def run(*args, check=False, **kw):
             out, code = "", 0
             if args[0] == "display-message" and "#{pane_start_command}" in args:
                 out = start + "\n" if "owner-chat" in windows else ""     # a missing window: 0 and no output (tmux)
             elif args[0] == "show-options":
                 out = "test-db:1\n"
-            elif args[0] == "capture-pane":
-                out = screen
             elif args[0] == "kill-window":
                 windows.remove("owner-chat")
             return subprocess.CompletedProcess(args, code, out, "")
         return run
 
-    def helper(self, windows, start, screen="> "):
+    def helper(self, windows, start):
+        """A helper whose owner chat window runs `start`; the chat's runner says what its session does (chat_state)."""
         h = fleet.Helper("vps", self.CLAUDE)
         h.lifecycle = Mock()
-        for p in (patch("fleet.tmux", self.tmux(windows, start, screen)),
+        for p in (patch("fleet.tmux", self.tmux(windows, start)),
                   patch.object(h, "look", side_effect=lambda: list(windows)), patch.object(fleet.time, "sleep")):
             p.start()
             self.addCleanup(p.stop)
         return h
+
+    def chat_state(self, **fields):
+        """The state that the owner chat's runner writes (runner_io), with this process as its runner."""
+        state = runner_io.State(fleet.runner_folder("vps", "owner-chat"), "codex")
+        state.set(**fields)
+        return state
 
     def quiet_twice(self, h):
         h.retire_old_chat()
@@ -532,7 +545,7 @@ class HelperSide(unittest.TestCase):
         its file (its last turn end) goes to the hub before it closes. The bug of that end: the helper read only the
         new runtime's chat, and the old chat's last end never came, so a press of Stop whose Esc did not take gave a
         result that its turn had handled a second time."""
-        old = "env FLEET_TASK= codex resume --no-daemon " + THREAD
+        old = codex_chat_start()
         fleet.save_chat_record("vps", {"generation": "test-db", "marker": None, "session": THREAD, "started": 1.0})
         self.codex_chat()
         ended = "2026-10-11T05:52:00Z"
@@ -546,11 +559,13 @@ class HelperSide(unittest.TestCase):
             sent.append((path, data.get("ended"), list(windows)))
             return 200, {}
         windows = ["owner-chat"]
-        h = self.helper(windows, old, screen="Working (12s - esc to interrupt)")
+        state = self.chat_state(state="running", turns=3)
+        h = self.helper(windows, old)
         self.assertEqual(h.other_runtime_windows(), ["owner-chat"])
         with patch.object(h, "task_work", return_value={}), patch.object(h, "quiesce", return_value=(True, 0, "")):
             self.quiet_twice(h)
-            self.assertEqual(windows, ["owner-chat"])                 # a running turn goes on
+            self.assertEqual(windows, ["owner-chat"])                 # a running turn goes on, by its runner's word
+        state.set(state="idle", turns=4)
         h = self.helper(windows, old)
         with patch.object(h, "task_work", return_value={}), patch.object(h, "quiesce", return_value=(True, 0, "")), \
                 patch("fleet.http", post):
@@ -563,7 +578,8 @@ class HelperSide(unittest.TestCase):
         self.assertEqual(fleet.load_chat_record("vps")["session"], THREAD)      # kept for a switch back
 
     def test_an_unbound_or_unreadable_old_chat_stays_and_keeps_the_switch_pending(self):
-        for start in ("env FLEET_TASK= codex --no-daemon", "'unclosed"):
+        self.chat_state(state="idle")               # between two turns: only its binding keeps it
+        for start in (codex_chat_start(), "'unclosed"):
             with self.subTest(start):
                 windows = ["owner-chat"]
                 h = self.helper(windows, start)
@@ -573,38 +589,25 @@ class HelperSide(unittest.TestCase):
                 self.assertEqual(windows, ["owner-chat"])
                 self.assertEqual(h.switch_state()["other_runtime_windows"], ["owner-chat"])
 
-    def test_claude_s_unnumbered_trust_question_gets_no_typed_signal(self):
-        """The first start of Claude Code in a folder that it does not trust yet: the inbox signal and its Enter would
-        pick "No, exit", which is selected. The owner answers it; the session gets its signal after that."""
-        screen, sent = ["Accessing workspace:\n\n /home/claude/fleet-pilot\n\n Quick safety check: Is this a project you "
-                        "created or one you trust?\n\n ❯ No, exit\n   Yes, I trust this folder\n"], []
-
-        def tmux(*args, check=False, **kw):
-            if args[0] == "send-keys":
-                sent.append(args)
-            out = "0\n" if "#{pane_in_mode}" in args else screen[0] if args[0] == "capture-pane" else ""
-            return subprocess.CompletedProcess(args, 0, out, "")
-        with patch("fleet.tmux", tmux), patch.object(fleet.time, "sleep"):
-            self.assertEqual((fleet.type_into("fleet-vps", "owner-chat", fleet.CHAT_SIGNAL), sent), ("asks", []))
-            screen[0] = "╭───╮\n│ > \n╰───╯\n  ? for shortcuts\n"
-            self.assertEqual(fleet.type_into("fleet-vps", "owner-chat", fleet.CHAT_SIGNAL), "typed")   # its input box
-        self.assertEqual(len(sent), 2)
-
-    def test_a_new_window_gets_no_signal_while_its_runtime_starts(self):
+    def test_a_new_chat_gets_its_line_once_its_runner_says_idle(self):
+        """An owner chat, a standing session, gets no line while its runner says nothing, starts or runs a turn: a
+        line given then would wait in the runtime's queue and come as one more turn. At its runner's first idle state
+        the line goes into its inbox (runner_io), once (architecture item R18: until then the helper waited for its
+        listing and its empty input line on the screen, and typed the line)."""
         h = fleet.Helper("vps", self.CLAUDE)
-        # tmux answers with an idle screen: an owner chat is not typed into while its screen shows a turn running.
+        folder = fleet.runner_folder("vps", "owner-chat")
         idle = subprocess.CompletedProcess([], 0, "", "")
-        with patch("fleet.start_window"), patch("fleet.tmux", return_value=idle), patch.object(h, "say"), \
-                patch("fleet.type_into", return_value="typed") as typed:
+        with patch("fleet.start_window"), patch("fleet.tmux", return_value=idle), patch.object(h, "say"):
             h.start("owner-chat", "claude --session-id x", 1, "test-db")
-            h.signal("owner-chat", [7])             # the redelivery at the next poll, seconds after the start
-            typed.assert_not_called()
-            h.listed = {"owner-chat": 1}            # its session listed its tools (plan C5)
+            h.signal("owner-chat", [7])             # the redelivery at the next poll, before its runner said a word
+            self.assertEqual(runner_io.waiting(folder), [])
+            state = self.chat_state()               # its runner starts: it asks for its fleet server's status
             h.signal("owner-chat", [7])
-            typed.assert_not_called()               # and its input box is not up yet
-            h.screens["owner-chat"] = {"class": "idle", "idle_run": 1}     # its empty input line: it can take a line now
-            h.signal("owner-chat", [7])             # a message it was never told of
-        typed.assert_called_once()
+            self.assertEqual(runner_io.waiting(folder), [])
+            state.set(state="idle")                 # its fleet server is there, and no turn runs
+            h.signal("owner-chat", [7])
+            h.signal("owner-chat", [7])             # the same message at the next poll: no second line
+        self.assertEqual([m["text"] for m in runner_io.Inbox(folder).take()], [fleet.CHAT_SIGNAL])
 
     def test_a_missing_chat_window_is_not_an_old_window_when_tmux_answers_with_nothing(self):
         windows = []
@@ -617,7 +620,8 @@ class HelperSide(unittest.TestCase):
         fleet.save_chat_record("vps", {"generation": "test-db", "marker": None, "session": THREAD, "started": 1.0})
         self.codex_chat()
         windows = ["owner-chat"]
-        h = self.helper(windows, "env FLEET_TASK= codex resume " + THREAD)
+        self.chat_state(state="idle")
+        h = self.helper(windows, codex_chat_start())
         with patch.object(h, "task_work", return_value={4242: "codex-code-mode"}), \
                 patch.object(h, "quiesce", return_value=(False, 0, "4242 codex-code-mode")), patch.object(h, "say"):
             self.quiet_twice(h)
@@ -639,7 +643,7 @@ class HelperSide(unittest.TestCase):
             h.handle(event)
             session = fleet.load_chat_record("vps", "claude")["session"]
             words = fleet.launch_words(started[-1])
-            self.assertEqual((words[0], words[words.index("--session-id") + 1]), ("claude", session))
+            self.assertEqual((fleet.runtime_words(words)[0], words[words.index("--session-id") + 1]), ("claude", session))
             self.assertEqual(fleet.load_chat_record("vps")["session"], THREAD)     # the Codex binding is untouched
             folder = self.home / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9-]", "-", os.path.realpath(fleet.KIT))
             folder.mkdir(parents=True, exist_ok=True)

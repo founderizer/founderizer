@@ -1,19 +1,33 @@
-"""Deterministic hub checks for thread records, pause and stop, usage-limit waits and live paths. No AI calls."""
+"""Deterministic hub checks for thread records, pause and stop, usage-limit waits and live paths, and the helper's
+control of each session's runner (RunnerSessions, architecture item R18). No AI calls."""
 import hashlib
 import json
+import os
+import signal
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
 import uuid
-from http.server import ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
+import fleet
 import hub
+import runner_io
 import usage
+from leftovers import scratch_home
+from test_claude_runner import STAND_IN as CLAUDE_STAND_IN, control_helper, until
 from test_ui_api import own_files
+
+
+def setUpModule():
+    scratch_home()      # the runners' folders, logs and session files of RunnerSessions are this run's own
 
 SESSION = "0b7d5a8e-3c1f-4e2a-9d6b-1f2e3d4c5b6a"
 SECRET = "Zq7Lm2Xc9Vb4Nn8K"
@@ -1042,6 +1056,252 @@ class Runtime(unittest.TestCase):
         self.assertEqual([tuple(r) for r in hub.q("SELECT t.state, a.reason, e.kind FROM tasks t JOIN attempts a "
                                                   "ON a.task=t.id JOIN events e ON e.task=t.id")],
                          [("submitted", "created", "task")])
+
+
+# ---------------------------------------------------------------- the sessions' runners (architecture item R18)
+
+# A stand-in for `codex app-server --stdio`: it writes each line that it got into STAND_LOG and answers a thread and its
+# turns. A turn's words choose it: SLOW waits for turn/interrupt, ASK asks an approval first, STEER is long enough for a
+# line to come while it runs.
+CODEX_STAND_IN = r'''
+import json, os, sys, threading, time
+log = open(os.environ["STAND_LOG"], "a")
+def note(kind, **f):
+    log.write(json.dumps(dict(f, kind=kind)) + "\n"); log.flush()
+note("argv", argv=sys.argv[1:], env=sorted(os.environ))
+lock, interrupted, answers, turns = threading.Lock(), threading.Event(), {}, [0]
+def send(m):
+    with lock:
+        sys.stdout.write(json.dumps(m) + "\n"); sys.stdout.flush()
+def turn(text, tid):
+    if "SLOW" in text:
+        interrupted.wait(30); interrupted.clear()
+        send({"method": "turn/completed", "params": {"threadId": "thr-1", "turn": {"id": tid, "status": "interrupted"}}})
+        return
+    if "ASK" in text:
+        send({"id": 900, "method": "item/commandExecution/requestApproval",
+              "params": {"threadId": "thr-1", "turnId": tid, "command": "ls"}})
+        while 900 not in answers:
+            time.sleep(0.02)
+    if "STEER" in text:
+        time.sleep(0.4)
+    send({"method": "item/completed", "params": {"threadId": "thr-1", "item": {"type": "agentMessage", "text": "done"}}})
+    send({"method": "turn/completed", "params": {"threadId": "thr-1", "turn": {"id": tid, "status": "completed"}}})
+for line in sys.stdin:
+    m = json.loads(line)
+    note("stdin", msg=m)
+    method = m.get("method")
+    if m.get("id") == 1:
+        send({"id": 1, "result": {}})
+    elif method in ("thread/start", "thread/resume"):
+        send({"id": m["id"], "result": {"thread": {"id": "thr-1"}, "model": m["params"].get("model")}})
+    elif method == "turn/start":
+        turns[0] += 1
+        tid = "turn-%d" % turns[0]
+        send({"id": m["id"], "result": {"turn": {"id": tid}}})
+        threading.Thread(target=turn, args=(m["params"]["input"][0]["text"], tid), daemon=True).start()
+    elif method == "turn/interrupt":
+        interrupted.set()
+        send({"id": m["id"], "result": {}})
+    elif "method" not in m and "id" in m:
+        answers[m["id"]] = m
+'''
+SESSION_A = "3c9d1f0e-5b7a-4e21-9a6d-0f4b2c8e7a11"
+# Fleet's own start forms (lifecycle.start_forms), as a team.json gives them: every fleet's own, not this checkout's
+CLAUDE_WORKER = {"role": "worker", "runtime": "claude", "machine": "mac-studio", "can": ["shell"],
+                 "start": "claude --permission-mode dontAsk {chrome} {settings} {prompt}", "allow": ["mcp__fleet__*"],
+                 "model": "claude-sonnet-5-5"}
+CLAUDE_MANAGER = {"role": "manager", "runtime": "claude", "machine": "hub", "can": [],
+                  "start": "claude --permission-mode bypassPermissions --tools default {settings} {prompt}"}
+CODEX_WORKER = {"role": "worker", "runtime": "codex", "machine": "vps", "can": ["shell"], "model": "gpt-test",
+                "start": "codex --no-daemon --sandbox danger-full-access --ask-for-approval never {prompt}"}
+ALLOW = {"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": {"behavior": "allow"}}}
+
+
+class StandInHub(BaseHTTPRequestHandler):
+    """The hub's routes that a runner calls itself: its activity and a permission, which it allows."""
+    calls = []
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        type(self).calls.append((self.path, json.loads(body or b"{}")))
+        answer = json.dumps(ALLOW if self.path.startswith("/hook/permission/") else {}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(answer)))
+        self.end_headers()
+        self.wfile.write(answer)
+
+    def log_message(self, *_):
+        pass
+
+
+class RunnerSessions(unittest.TestCase):
+    """The helper drives each session through its runner (architecture item R18): Claude Code in claude_runner.py and
+    Codex in screen_runner.py (an ACP program in acp_runner.py: test_acp_runner.InboxControl). Each start command here
+    is the one that fleet.py makes, run as a window runs it, against a stand-in program on PATH; each line, steer and
+    cancel is the helper's own call (send_line, Helper.interrupt), and its watch (Helper.watch_runners) reads the
+    runners' states. No call of tmux reads a screen or types a key (test_claude_runner.Keys), a task's prompt reaches
+    its program whole, and a task's first turn starts at once."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="fleet-runners-")
+        self.addCleanup(subprocess.run, ["rm", "-rf", self.dir])
+        self.bin, self.log = os.path.join(self.dir, "bin"), os.path.join(self.dir, "stand.log")
+        os.makedirs(self.bin)
+        for name, text in (("claude", CLAUDE_STAND_IN), ("codex", CODEX_STAND_IN)):
+            path = os.path.join(self.bin, name)
+            with open(path, "w") as f:
+                f.write(f"#!{sys.executable}\n" + text)
+            os.chmod(path, 0o700)
+        StandInHub.calls = []
+        self.hub = ThreadingHTTPServer(("127.0.0.1", 0), StandInHub)
+        threading.Thread(target=self.hub.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+        self.addCleanup(self.hub.server_close)
+        self.addCleanup(self.hub.shutdown)
+        url = f"http://127.0.0.1:{self.hub.server_port}"
+        for target, name, value in ((fleet, "HUB", url), (fleet, "team_catalog", lambda: {})):
+            patcher = patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.env = dict(os.environ, PATH=self.bin + os.pathsep + os.environ["PATH"], STAND_LOG=self.log,
+                        FLEET_HUB=url)
+        self.env.pop("FLEET_SESSION_TOKEN", None)
+
+    def start(self, window, command):
+        """Run a window's start command as tmux runs it, with the helper's reset of its runner's folder first."""
+        runner_io.reset(fleet.runner_folder("studio", window))
+        proc = subprocess.Popen(["/bin/sh", "-c", fleet.in_checkout(command)], env=self.env, cwd=fleet.KIT,
+                                stdout=subprocess.DEVNULL, start_new_session=True)
+
+        def end():
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                proc.wait(15)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait(5)
+        self.addCleanup(end)
+        return proc
+
+    def notes(self, kind="stdin"):
+        """The stand-ins' notes of one kind, or of every kind (None), in their order."""
+        try:
+            with open(self.log) as f:
+                return [json.loads(line) for line in f if line.strip() and kind in (None, json.loads(line)["kind"])]
+        except FileNotFoundError:
+            return []
+
+    def prompts(self):
+        """The prompts that the stand-ins got, in order: Claude's user messages and Codex's turns."""
+        out = []
+        for row in self.notes():
+            msg = row["msg"]
+            if msg.get("type") == "user":
+                out.append(msg["message"]["content"])
+            elif msg.get("method") == "turn/start":
+                out.append(msg["params"]["input"][0]["text"])
+        return out
+
+    def state(self, window, agent="studio"):
+        return fleet.runner_state(agent, window) or {}
+
+    def helper(self, agent, windows):
+        return control_helper(self, agent, windows)
+
+    def claude_task(self, **kw):
+        return fleet.session_command("studio", CLAUDE_WORKER, "Your task is T-7.", task="T-7", needs="none", attempt=1,
+                                     generation="g", session=SESSION_A, token="tok", **kw)
+
+    def test_a_claude_task_takes_its_first_turn_at_once_and_its_lines_steers_and_cancel_with_no_key(self):
+        command = self.claude_task()
+        helper, keys = self.helper("studio", {"T-7": command})
+        began = time.monotonic()
+        self.start("T-7", command)
+        until(lambda: self.prompts())
+        # cold start to first turn: the helper's line for the task is its first turn, with no wait for a screen
+        self.assertLess(time.monotonic() - began, 1.5)
+        self.assertEqual(self.prompts(), ['New fleet messages. Call read_messages(task_id="T-7") now.'])
+        until(lambda: self.state("T-7").get("state") == "idle")
+        helper.watch_runners()
+        self.assertEqual(helper.screens["T-7"]["class"], "idle")
+        self.assertEqual(fleet.send_line("studio", "T-7", "WAIT for the next step"), "typed")
+        log = runner_io.log_path("studio", "T-7", fleet.HOME)
+        until(lambda: [r["kind"] for r in runner_io.read_log(log)].count("took") == 2)   # Claude Code took it
+        self.assertEqual(fleet.send_line("studio", "T-7", "steer: use the other branch"), "typed")   # mid-turn
+        until(lambda: self.state("T-7").get("turns") == 3 and self.state("T-7").get("state") == "idle")
+        self.assertEqual(self.prompts()[1:], ["WAIT for the next step", "steer: use the other branch"])
+        # the program had the steer before the turn that ran ended: no runner held it for the turn's end
+        notes = [r for r in self.notes(None) if r["kind"] in ("stdin", "result")]
+        got = next(n for n, r in enumerate(notes) if r["kind"] == "stdin" and
+                   (r["msg"].get("message") or {}).get("content") == "steer: use the other branch")
+        self.assertLess(got, next(n for n, r in enumerate(notes) if r["kind"] == "result" and
+                                  r["text"] == "WAIT for the next step"))
+        fleet.send_line("studio", "T-7", "SLOW work")
+        until(lambda: self.state("T-7").get("state") == "running")
+        # chat_stop and a Pause: a cancel, and the session stays for the next line
+        self.assertEqual(helper.interrupt("T-7"), (True, "interrupted; its runner says that the turn ended"))
+        self.assertEqual(helper.interrupt_keys, 1)
+        self.assertEqual(self.state("T-7")["cancels"], 1)
+        fleet.send_line("studio", "T-7", "ASK before you list")
+        until(lambda: self.state("T-7").get("turns") == 5)
+        # the permission request went to the task's requester, by the route of the PermissionRequest hook
+        asked = [body for path, body in StandInHub.calls if path == "/hook/permission/studio/T-7"]
+        self.assertEqual(asked[0]["tool_name"], "Bash")
+        self.assertEqual(len(self.notes("argv")), 1, "one program for every turn")
+        self.assertNotIn("FLEET_SESSION_TOKEN", self.notes("argv")[0]["env"])
+        self.assertFalse([c for c in keys.calls if c[0] in ("capture-pane", "send-keys")])
+        # the session's own log, as `fleet.py logs` prints it
+        shown = subprocess.run([sys.executable, os.path.join(fleet.KIT, "fleet.py"), "logs", "studio", "T-7"],
+                               env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(shown.returncode, 0, shown.stderr)
+        for word in ("prompt", "cancel", "permission", "result"):
+            self.assertIn(word, shown.stdout)
+        self.assertIn("WAIT for the next step", shown.stdout)
+
+    def test_a_300_kib_first_prompt_reaches_claude_and_codex_whole(self):
+        """Until R18 a first prompt was one argument, whose middle fit_argument cut at 128 KiB on Linux."""
+        prompt = "START\n" + "".join(f"line {n:06d}: words of the brief, é 中\n" for n in range(8000)) + "END"
+        self.assertGreater(len(prompt.encode()), 300 * 1024)
+        self.start("manager", fleet.session_command("manager", CLAUDE_MANAGER, prompt, session=SESSION_A, token="tok"))
+        until(lambda: self.prompts())
+        self.assertEqual(self.prompts(), [prompt])
+        self.start("T-9", fleet.session_command("vps", CODEX_WORKER, prompt, task="T-9", needs="none", attempt=1,
+                                                generation="g", session=SESSION_A, token="tok"))
+        until(lambda: len(self.prompts()) == 2)
+        self.assertEqual(self.prompts()[1], prompt)
+
+    def test_a_codex_task_runs_in_the_app_server_with_its_policy_and_takes_lines_and_a_cancel(self):
+        command = fleet.session_command("vps", CODEX_WORKER, "Do T-9.", task="T-9", needs="none", attempt=1, generation="g",
+                                        session=SESSION_A, token="tok")
+        helper, keys = self.helper("vps", {"T-9": command})
+        self.start("T-9", command)
+        until(lambda: self.state("T-9", "vps").get("state") == "idle")
+        start = next(r["msg"]["params"] for r in self.notes() if r["msg"].get("method") == "thread/start")
+        # the agent's own start policy and rules, and a saved thread whose rollout its id names (no marker)
+        self.assertEqual((start["sandbox"], start["approvalPolicy"], start["ephemeral"]),
+                         ("danger-full-access", "never", False))
+        # its sub-agents stay its own (RULES.md), as in its terminal session: neither its thread nor its process
+        # turns them off
+        self.assertNotIn("features.multi_agent", start["config"])
+        self.assertNotIn("features.multi_agent=false", self.notes("argv")[0]["argv"])
+        self.assertTrue(start["developerInstructions"].startswith(fleet.rules_text()[:200]))
+        self.assertEqual(self.prompts(), ["Do T-9."])
+        self.assertEqual(fleet.send_line("vps", "T-9", "SLOW work"), "typed")
+        until(lambda: self.state("T-9", "vps").get("state") == "running")
+        fleet.send_line("vps", "T-9", "steer: one more thing")     # waits for the turn's end
+        self.assertEqual(helper.interrupt("T-9"), (True, "interrupted; its runner says that the turn ended"))
+        self.assertIn({"method": "turn/interrupt"}, [{"method": r["msg"].get("method")} for r in self.notes()])
+        fleet.send_line("vps", "T-9", "after the stop")
+        until(lambda: "after the stop" in self.prompts())
+        self.assertNotIn("steer: one more thing", self.prompts(), "a cancel drops what waited")
+        self.assertEqual(len(self.notes("argv")), 1)
+        self.assertFalse([c for c in keys.calls if c[0] in ("capture-pane", "send-keys")])
+        with open(os.path.join(fleet.HOME, f"screen-{SESSION_A}.jsonl")) as f:
+            self.assertIn('"fleet/thread"', f.read())
 
 
 if __name__ == "__main__":

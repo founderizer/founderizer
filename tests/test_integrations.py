@@ -43,15 +43,15 @@ PROGRAM = "/opt/fleet-test/bin/github-mcp-server"
 
 def start_text(words):
     """A task's start text, from its mode-600 file: a Claude task's appended system prompt, after this checkout's rules
-    (fleet.system_file), or the first prompt that a Codex task's window reads (fleet.file_prompt)."""
+    (fleet.system_file), or the first prompt that a Codex task's runner reads and sends whole (screen_runner.py
+    --prompt-file)."""
     if "--append-system-prompt-file" in words:
         text, core, rules = Path(words[words.index("--append-system-prompt-file") + 1]).read_text(), fleet.rules_file(), ""
         if core:
             with open(core, encoding="utf-8") as f:
                 rules = re.sub(r"\r?\n\Z", "", f.read()) + "\n\n"
         return text[len(rules):] if rules and text.startswith(rules) else text
-    read = re.fullmatch(r"\$\(cat (\S+); rm -f \1\)", words[-1])
-    return Path(shlex.split(read.group(1))[0]).read_text()
+    return Path(words[words.index("--prompt-file") + 1]).read_text()
 
 
 def setUpModule():
@@ -708,6 +708,8 @@ class HelperSide(unittest.TestCase):
         self.assertEqual((values["GH_TELEMETRY"], values["GH_NO_UPDATE_NOTIFIER"]), ("0", "1"))
         self.assertEqual(self.prepared[0], {})     # a new task: each repository comes when it asks for it (held_repos)
         words = fleet.launch_words(command)
+        self.assertEqual(os.path.basename(words[1]), "claude_runner.py")     # Claude Code runs in its runner (R18)
+        words = fleet.runtime_words(words)
         self.assertEqual(words[0], "claude")
         self.assertIn("--strict-mcp-config", words)
         servers = json.loads(Path(words[words.index("--mcp-config") + 1]).read_text())["mcpServers"]
@@ -757,8 +759,11 @@ class HelperSide(unittest.TestCase):
         values = self.env_file(command)
         self.assertEqual((values["FLEET_SESSION_TOKEN"], values["GH_TOKEN"]), ("s" * 43, WRITE))
         words = fleet.launch_words(command)
-        # its catalog servers' options come from its env file, where the command names them ("$@", fleet.env_prefix)
-        self.assertEqual(words[words.index("$@") - 2:words.index("$@")], ["-c", fleet.CODEX_BEARER_OPTION])
+        # it runs in screen_runner.py (R18), whose thread reads the session credential by its variable's name; its
+        # catalog servers' options come from its env file, where the command names them after the runner's "--" ("$@",
+        # fleet.env_prefix), for the app-server's process start
+        self.assertEqual(os.path.basename(words[1]), "screen_runner.py")
+        self.assertEqual(words[words.index("$@") - 1:], ["--", "$@"])
         options = values["$@"]
         args = next(json.loads(o.split("=", 1)[1]) for o in options if o.startswith("mcp_servers.github.args="))
         self.assertEqual(args[-4:], ["mcp-stdio", "--", PROGRAM, "stdio"])
@@ -772,7 +777,7 @@ class HelperSide(unittest.TestCase):
         self.assertNotIn("mcp_servers.github", runner)
         self.assertNotIn("$@", fleet.launch_words(runner))
         self.assertEqual(self.env_file(runner)["GH_TOKEN"], WRITE)
-        self.assertNotIn("Your MCP servers besides Fleet's", Path(fleet.launch_words(runner)[-1]).read_text())
+        self.assertNotIn("Your MCP servers besides Fleet's", start_text(fleet.launch_words(runner)))
 
     def test_an_agent_without_repos_or_tools_asks_the_hub_nothing(self):
         def http(*args, **kw):
@@ -781,10 +786,16 @@ class HelperSide(unittest.TestCase):
             with patch.object(fleet, "checkout_conf", return_value={"repos": {}}), patch.object(fleet, "http", http):
                 command = fleet.session_command("dev", conf, "Do T-3.", task="T-3", generation="g", session=SESSION,
                                                 env=fleet.session_env("dev", conf, "task"))
-            if conf is CLAUDE:
-                self.assertTrue(command.startswith("env FLEET_ATTEMPT="))   # no env file without a variable
-            else:       # a Codex session's env file holds its rules (fleet.codex_rules) and no variable
-                self.assertEqual(self.env_file(command), {"$@": fleet.codex_rules()})
+            if conf is CLAUDE:      # no env file without a variable: its runner first (R18)
+                self.assertTrue(command.startswith(shlex.join([sys.executable, os.path.join(fleet.KIT,
+                                                                                             "claude_runner.py")])))
+            else:       # a Codex session's env file holds the notices that an unattended session turns off (its
+                        # runner turns asking and memory off itself), and no variable; its rules are its runner's
+                        # instructions file (fleet.codex_instructions)
+                self.assertEqual(self.env_file(command), {"$@": fleet.CODEX_NOTICES})
+                words = shlex.split(command)
+                self.assertEqual(Path(words[words.index("--instructions-file") + 1]).read_text(),
+                                 fleet.codex_instructions())
             self.assertNotIn("github", command.lower())
             self.assertEqual("--strict-mcp-config" in command, conf is CLAUDE)    # only Fleet's MCP servers
         with patch.object(fleet, "checkout_conf", return_value={"repos": {"acme/web": "read"}}), \

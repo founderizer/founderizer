@@ -85,10 +85,11 @@ def isolated_python():
     compiled files under PYCACHE all the same (-X pycache_prefix, which -E keeps), never the checkout's __pycache__."""
     return ["-E", "-s", "-X", f"pycache_prefix={PYCACHE}"]
 
-from threads import (CLAUDE_TASK_TOOLS, MARKER, MAX_LINE, THREAD_ID, CodexFiles, Tailer, Translator, complete_rows,
-                     manager_transcript, text_of, when as row_when)
+from threads import (CLAUDE_TASK_TOOLS, MAX_LINE, THREAD_ID, CodexFiles, Tailer, Translator, complete_rows,
+                     manager_transcript, runner_thread, text_of, when as row_when)
 from usage import Collector, local_model, timestamp
 import acp_programs
+import runner_io
 import lifecycle
 from lifecycle import (APP_SERVER_RUNTIME, CHECK_FILE, CHECK_STORE, FLOOR_FILE, GITHUB_TOKEN, MCP_PROGRAM, REPO_ACCESS,
                        REPO_NAME, RUNTIMES, TOOL_CATALOG, Lifecycle, Updating, app_server_task, check_stores, exe,
@@ -435,9 +436,12 @@ def session_file(agent, window, ext, text):
 # What a window command can carry: tmux 3.6 refuses a command over about 16 KiB with "command too long" (on a fleet
 # server, 16 November 2026: 15,000 bytes passed, 17,000 failed). So each part of a command that grows with the
 # fleet's data comes from a mode-600 file of SESSIONS, and a command stays far under it with any data (test_window_size):
-# a first prompt (file_prompt), a Claude start's appended system prompt (system_file), a Claude session's MCP
+# a Claude start's appended system prompt (system_file), a Claude session's MCP
 # configuration and a closed session's settings (session_file), a Codex task's MCP servers (env_prefix's words) and a
-# runner's prompt (screen_runner.py --prompt-file, acp_runner.py --prompt-file). What stays in a command is bounded: a
+# runner's prompt and instructions (claude_runner.py, screen_runner.py and acp_runner.py, --prompt-file), which reaches
+# its program whole over the runner's pipe: no argument of a command carries it, so no exec limit cuts its middle
+# (architecture item R18; until then a first prompt was one argument, of at most 128 KiB on Linux, whose middle was cut
+# to fit). What stays in a command is bounded: a
 # Claude session's own --settings (settings_arg) names each of its catalog servers once (team.json holds at most
 # lifecycle.MCP_LIMIT servers) and this checkout's path in each of its rules for PROTECTED and its hooks, about 40 bytes
 # for each character of that path. A Claude task with the most servers measured 7,682 bytes with a checkout path of 73
@@ -447,107 +451,11 @@ def session_file(agent, window, ext, text):
 # where each rule's path means what it meant before.
 
 
-def arg_most(sysconf=os.sysconf, linux=sys.platform.startswith("linux")):
-    """The most bytes of one argument that this machine's exec takes, the next limit after tmux's: a first prompt is
-    one argument (file_prompt). Linux takes at most 32 pages, its closing NUL included (MAX_ARG_STRLEN: 131,071 bytes
-    with pages of 4 KiB, more with larger pages), and refuses a longer one with "Argument list too long". macOS has no
-    limit of its own for one argument, only for all of them and the environment together (SC_ARG_MAX, 1 MiB), so on
-    each machine this is also at most half of that: what the environment and the other arguments leave. A value that
-    the system does not give, or gives as 0 or less, is unknown: then 1 MiB in all and pages of 4 KiB. The helper finds
-    a Codex session by the marker at the end of so long a first prompt too (threads.HEAD_MOST)."""
-    def known(name, otherwise):
-        try:
-            value = sysconf(name)
-        except (AttributeError, ValueError, OSError):
-            return otherwise
-        return value if isinstance(value, int) and value > 0 else otherwise
-    whole = known("SC_ARG_MAX", 1 << 20) // 2
-    return min(known("SC_PAGE_SIZE", 4096) * 32 - 1, whole) if linux else whole
-
-
-ARG_MOST = arg_most()
-# The line that takes the place of the middle of a first prompt that one argument cannot hold (fit_argument). A cut
-# can fall in a session's stable text, which tells it that its rules and its profile are in its context (STABLE_RULES),
-# so the line names where they are.
-LEFT_OUT = ("\n\n[{cut} bytes of the middle of this text are not here: a program takes one argument of at most {most} "
-            "bytes. Your rules and your profile are in RULES.md, rules/ and profiles/ of this folder, and the fleet's "
-            "record, which your fleet tools read, keeps the rest.]\n\n")
-LINE_NEAR = 2048        # bytes that a cut moves to reach a line end, at most: a longer line is cut where its bytes end
-
-
-def fit_argument(text, most, limit=None):
-    """(text, cut): `text` in at most `most` bytes of UTF-8, and how many of its bytes were left out. limit: the
-    argument's limit, which the line names, when `most` is the room of one part of the argument (fit_prompt).
-    A longer text keeps its start and its end and loses its middle, with a line in its place that says how much went
-    (LEFT_OUT). Each side ends at a line end when one is within LINE_NEAR bytes of the cut, and is cut where its bytes
-    end when none is: one long line, as github_text is with 500 repositories, is not lost whole. The end stays because
-    a session acts on it last: the brief's last words, and the marker that binds a Codex session to its rollout
-    (threads.CodexFiles.find), whose line a final line end does not take away. No character is cut in two. `most` is
-    far more than LEFT_OUT, as ARG_MOST is."""
-    data, limit = text.encode("utf-8"), most if limit is None else limit
-    if len(data) <= most:
-        return text, 0
-    # the note with the whole size, which has at least the digits of the cut, so the text it goes into fits
-    room = max(0, most - len(LEFT_OUT.format(cut=len(data), most=limit).encode("utf-8")))
-    near = min(LINE_NEAR, room // 8)
-    end, start = room // 2, len(data) - (room - room // 2)
-    if data[end:end + 1] != b"\n" and data[end:end + 2] != b"\r\n":
-        found = data.rfind(b"\n", end - near, end)
-        end = found if found > 0 else end
-    if data[start - 1:start] != b"\n":
-        found = data.find(b"\n", start, min(start + near, len(data) - 1))
-        start = found + 1 if found >= 0 else start
-    head, tail = data[:end].decode("utf-8", "ignore"), data[start:].decode("utf-8", "ignore")
-    cut = len(data) - len(head.encode("utf-8")) - len(tail.encode("utf-8"))
-    return head + LEFT_OUT.format(cut=cut, most=limit) + tail, cut
-
-
-def fit_prompt(first, rest, most):
-    """(first + rest, cut) in at most `most` bytes (fit_argument). `first` is what a session reads before its own
-    part: its stable text, with its rules' parts, its profile and its repositories, which it is told are in its context.
-    It stays whole while it leaves `rest` a quarter of `most`, and then only `rest` loses its middle: a Codex task's own
-    block keeps its start, which names the task, and its end. A longer `first` loses its middle too, and `rest` keeps a
-    quarter of `most`, or all of itself when it is shorter."""
-    whole, own = len(first.encode("utf-8")), len(rest.encode("utf-8"))
-    if whole + own <= most:
-        return first + rest, 0
-    if most - whole >= most // 4:
-        rest, cut = fit_argument(rest, most - whole, most)
-        return first + rest, cut
-    keep = min(own, most // 4)
-    first, cut = fit_argument(first, most - keep, most)
-    rest, more = fit_argument(rest, keep, most)
-    return first + rest, cut + more
-
-
-def file_prompt(agent, window, text, first=""):
-    """A first prompt as one word of a window command: the window's shell reads it from a mode-600 file and removes
-    the file before the program starts, so the command is as long with any prompt. A prompt that grows with the fleet
-    cannot ride in the command itself: on 16 November 2026 the manager's brief of about 14,400 bytes made a start
-    command of 16,419, tmux refused it with "command too long" at every try, and the standing session stayed down.
-    The shell's $(...) drops the line ends at the end of the text, which no prompt needs. first: the session's stable
-    text, which comes before `text` (fit_prompt).
-
-    The prompt is still one argument of the program, so ARG_MOST is its limit. The hub bounds each part of what goes
-    here, in characters, not the whole in bytes: the brief (hub.manager_resume_text), a Codex session's stable text
-    with its rules' parts, its profile and, for a task, its repositories' list (github_text, up to 500), a task's block,
-    a Codex owner chat's profile and recap. So a longer prompt loses a middle (fit_prompt) and the session starts with
-    the rest and a line that says so, and the helper's log says how much went. A refusal there stopped every start of
-    it again, as tmux's limit had, and an exec of a longer one fails with "Argument list too long" in a pane that
-    closes."""
-    text, cut = fit_prompt(first, text, ARG_MOST)
-    if cut:
-        print(time.strftime("%H:%M:%S"), f"{window}: {cut} bytes of its first prompt are left out: a program takes one "
-              f"argument of at most {ARG_MOST} bytes", flush=True)
-    path = shlex.quote(session_file(agent, window, "md", text))
-    return f'"$(cat {path}; rm -f {path})"'
-
-
 def system_file(agent, window, text):
     """A mode-600 file for --append-system-prompt-file: this checkout's rules (rules_file), then `text`. It is what a
     Claude start without its stable text gives as its appended system prompt: a task's text with its repositories'
     list (github_text), or an owner chat's instructions, profile and recap. These grow with the fleet, so no word of
-    the command holds them (ARG_MOST). Claude Code takes one --append-system-prompt-file, which the rules had before, so
+    the command holds them. Claude Code takes one --append-system-prompt-file, which the rules had before, so
     `text` joins them in the same file, as Claude Code joined that file and an --append-system-prompt (2.1.312: the
     rules without their last line end, a blank line, then the text): the session's system prompt is the same as
     before. The helper removes the file after its window has ended."""
@@ -597,9 +505,11 @@ def holds_credential(start):
     keeps until the window has ended: that file must hold it, and a runtime of the table that takes its credential
     there (no token_in_env) has none elsewhere. Each other session takes it as FLEET_SESSION_TOKEN from the env file
     that its window's shell reads first (env_prefix): Codex, whose fleet server is its own -c options, only with the
-    option that names that variable (CODEX_BEARER_OPTION), and a runner (screen_runner.py, acp_runner.py) or another
-    runtime of the table as soon as its command names an env file, as every such window counted before. No other file of
-    SESSIONS is a credential: a first prompt (file_prompt), a stable or a system text, settings, the MCP configuration
+    option that names that variable (CODEX_BEARER_OPTION), a Codex session of the agent's own policy in screen_runner.py
+    only with its word --credential (codex_runner_start), and another runner (screen_runner.py of the app-server
+    policy, acp_runner.py) or another runtime of the table as soon as its command names an env file, as every such
+    window counted before. No other file of
+    SESSIONS is a credential: a first prompt (session_file), a stable or a system text, settings, the MCP configuration
     of a session without a credential, or the env file of a Claude or Codex session that holds its keys alone. Until 16
     November 2026 each file of that folder in a command counted, and since e749f6071 the standing session of an agent
     without its key reads its first prompt from one.
@@ -631,6 +541,8 @@ def holds_credential(start):
         return False
     if any(word.startswith("mcp_servers.fleet.url=") for word in program):    # Codex's own form of its fleet server
         return CODEX_BEARER_OPTION in program
+    if runner_start(program) and os.path.basename(program[1]) == "screen_runner.py" and "--mcp-url" in program:
+        return "--credential" in program        # a Codex session of the agent's own policy (codex_runner_start)
     # a runtime of the table that takes its credential in its MCP configuration (Claude) has none in its env file;
     # a runner, whose program is no runtime, and each other runtime take it from there
     return runtime_fact(os.path.basename(program[0]) if program else "", "token_in_env", True) is not False
@@ -853,12 +765,6 @@ def codex_env(names, private=()):
 # (holds_credential reads it)
 CODEX_BEARER_OPTION = 'mcp_servers.fleet.bearer_token_env_var="FLEET_SESSION_TOKEN"'
 CODEX_BEARER = "-c " + shlex.quote(CODEX_BEARER_OPTION) + " "
-# The standing Codex session approves its Fleet tools itself, as `fleet.py connect` does in a machine's configuration,
-# so that a manager can switch to Codex on a machine whose Codex was never connected (owner feature runtime_switch).
-CODEX_APPROVE = "-c " + shlex.quote('mcp_servers.fleet.default_tools_approval_mode="approve"') + " "
-# Codex's terminal UI shows an update menu at its start when a newer version exists, and an unattended session would
-# wait there for ever. Codex updates stay the owner's; Fleet's sessions do not ask (Codex 0.160: a top-level option).
-CODEX_NO_UPDATE_CHECK = ["-c", "check_for_update_on_startup=false"]
 # AUTONOMY.md decision 41 (the owner, 28 October 2026: "when AskUserQuestion from an agent, it should be its boss who
 # gets the question!"): no person reads a Fleet session's screen. Codex 0.163 offers request_user_input and its async
 # form by default, and their question reaches nobody; this option takes both away, in the terminal and in the
@@ -876,17 +782,16 @@ CODEX_NO_ASKING = ["-c", "tools.experimental_request_user_input.enabled=false"]
 CODEX_NO_MEMORY = [x for key, value in lifecycle.RUNTIMES["codex"]["memory_off"]["config"].items()
                    for x in ("-c", f"{key}={json.dumps(value)}")]
 CLAUDE_NO_MEMORY = dict(lifecycle.RUNTIMES["claude"]["memory_off"]["settings"])
-CODEX_UNATTENDED = CODEX_NO_ASKING + ["-c", "notice.hide_rate_limit_model_nudge=true",
-                                      "-c", "notice.hide_gpt5_1_migration_prompt=true",
-                                      "-c", "skills.include_instructions=false", "-c", "skills.bundled.enabled=false"] + \
-    CODEX_NO_MEMORY
+CODEX_NOTICES = ["-c", "notice.hide_rate_limit_model_nudge=true", "-c", "notice.hide_gpt5_1_migration_prompt=true",
+                 "-c", "skills.include_instructions=false", "-c", "skills.bundled.enabled=false"]
+CODEX_UNATTENDED = CODEX_NO_ASKING + CODEX_NOTICES + CODEX_NO_MEMORY
 # Codex 0.163 offers its plan tool, update_plan, only with this option: a turn without it said that it had no such
 # tool (4 November 2026). A task keeps its plan there (RULES.md), which the owner's app shows while the task runs
 # (threads.py), in the terminal and in the app-server (screen_runner.py). A standing session is no task.
 CODEX_PLAN = ["-c", "tools.update_plan.enabled=true"]
 # Codex reads no AGENTS.md of its folder in a Fleet session, which gets RULES.md as its developer instructions
-# (codex_rules): the published repository's AGENTS.md is for the coding agent of a person who changes its code, and
-# it would reach every Codex session of every fleet's checkout (the owner's "Yes, build it" of 17 November 2026).
+# (codex_instructions): the published repository's AGENTS.md is for the coding agent of a person who changes its code,
+# and it would reach every Codex session of every fleet's checkout (the owner's "Yes, build it" of 17 November 2026).
 # Codex 0.163 with this option leaves the folder's file out and changes nothing else of what the model gets (`codex
 # debug prompt-input`, 17 November 2026); the AGENTS.md of its CODEX_HOME still loads, as no option takes it away.
 CODEX_NO_FOLDER_RULES = ["-c", "project_doc_max_bytes=0"]
@@ -916,24 +821,111 @@ def part_texts(parts):
     return [text for text in texts if text]
 
 
-def codex_rules(parts=None):
-    """The words that give a Codex session RULES.md, and after it the parts of the rules that the hub named for it
-    (parts, part_texts), as its developer instructions, or none when this checkout has no RULES.md. Codex 0.163 puts
-    that text first in the first message of a thread, before the environment with its date and before the first
-    prompt, where the folder's AGENTS.md was until 17 November 2026 (the same start, `codex debug prompt-input`), and
-    builds it again with the rest of its instructions when it compacts a thread, while it summarizes the first prompt.
-    So the parts are here and not in the first prompt (20 November 2026, lanes/agent-context-size.md): until then a
-    Codex session lost them at its first compaction, a Codex manager all of rules/manager.md. The value is a TOML
-    string, which is how Codex reads a -c value: JSON writes each character that TOML must have escaped, but the one
-    control character that it leaves as it is (U+007F). The words are one argument of the program, about 92 KB for a
-    manager with every part on 20 November 2026, and Linux takes one of at most 128 KiB (test_window_size); so a session
-    takes them from its env file (env_prefix) and never from its window's command, which tmux takes up to about 16
-    KiB. The profile stays in the first prompt: it is the owner's file, with no ceiling (test_context_size)."""
+def codex_instructions(parts=None):
+    """RULES.md and after it the parts of the rules that the hub named (part_texts): a Codex session's developer
+    instructions, which screen_runner.py gives its thread whole (thread/start developerInstructions), or None when
+    this checkout has no RULES.md. Codex 0.163 puts that text first in the first message of a thread, before the
+    environment with its date and before the first prompt, where the folder's AGENTS.md was until 17 November 2026,
+    and builds it again with the rest of its instructions when it compacts a thread, while it summarizes the first
+    prompt. So the parts are here and not in the first prompt (20 November 2026, lanes/agent-context-size.md): until
+    then a Codex session lost them at its first compaction, a Codex manager all of rules/manager.md. The text comes from
+    a mode-600 file of the runner's (codex_runner_start), about 92 KB for a manager with every part on 20 November 2026:
+    until architecture item R18 it was one -c argument of the program, under Linux's limit of 128 KiB for one. The
+    profile stays in the first prompt: it is the owner's file, with no ceiling (test_context_size)."""
     text = rules_text()
-    if not text:
-        return []
-    text = "\n\n".join([text] + part_texts(parts))
-    return ["-c", "developer_instructions=" + json.dumps(text, ensure_ascii=False).replace("\x7f", "\\u007f")]
+    return "\n\n".join([text] + part_texts(parts)) if text else None
+
+
+def codex_policy(conf):
+    """(sandbox, approval) of a Codex agent's start policy: the words after --sandbox and --ask-for-approval of its
+    start (lifecycle.RUNTIMES "full_access", "manager_access", "first_worker"), which screen_runner.py gives its
+    thread; (None, None) for a start that names neither."""
+    try:
+        words = shlex.split(checked_start(conf))
+    except (Refused, ValueError):
+        return None, None
+    pairs = dict(zip(words, words[1:]))
+    return pairs.get("--sandbox"), pairs.get("--ask-for-approval")
+
+
+def codex_local(conf):
+    """The model provider of a Codex agent's local-model start (lifecycle.start_forms: --oss, alone or with
+    --local-provider), which screen_runner.py gives its thread (thread/start modelProvider), or None for a start that
+    names no local model. Codex's own --oss with no provider takes the oss_provider of its configuration, and its
+    terminal asked the person otherwise; a session in the runner asks nobody, so such a start without that setting is
+    refused. The local server keeps the model itself: the app-server pulls none (Codex's terminal did, at its start)."""
+    try:
+        words = shlex.split(checked_start(conf))
+    except (Refused, ValueError):
+        return None
+    if runtime_fact(conf.get("runtime"), "local_model") not in words:
+        return None
+    pairs = dict(zip(words, words[1:]))
+    provider = pairs.get("--local-provider")
+    if provider is None:
+        try:
+            with open(os.path.join(os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex"), "config.toml"),
+                      encoding="utf-8") as f:
+                found = re.search(r'(?m)^\s*oss_provider\s*=\s*"([a-z]+)"\s*$', f.read())
+        except OSError:
+            found = None
+        provider = found.group(1) if found else None
+    if provider not in lifecycle.LOCAL_PROVIDERS:
+        raise Refused("this agent's local model start names no local model server, and Codex's configuration names "
+                      "none either: name one in its start (--local-provider " + " or ".join(lifecycle.LOCAL_PROVIDERS)
+                      + ")")
+    return provider
+
+
+def runner_window(task, attempt):
+    """The window of a session that session_command starts: a task's own (T-<id>), C-<id> for a conversation with the
+    agent's tools (task "conversation", whose attempt is the conversation), and the manager's."""
+    return f"C-{attempt}" if task == "conversation" else (task or "manager")
+
+
+def codex_runner_start(agent, conf, window, values, url, first, rules, env, *, attempt=0, generation="", session="",
+                       resume=None, extra=(), task=None, sandbox=None, approval=None, more=(), private=()):
+    """The window command of a Codex session in screen_runner.py that is no app-server task (app_server_task): a task
+    of a Codex agent whose start policy is its own, its standing manager session and its owner chat (architecture item
+    R18). The thread gets what the agent's terminal session got: the start policy's sandbox and approval (codex_policy,
+    or the ones given), RULES.md and the hub's parts of the rules as its developer instructions (codex_instructions),
+    the requested model and effort, the first prompt (none for a thread that continues: resume), and as "-c" words of
+    the process start its catalog servers (extra), its shell's variables (codex_env, which hides private: its remote
+    servers' addresses, codex_url_env), what an unattended session turns
+    off (CODEX_UNATTENDED) and more. Those words, the prompt and the instructions grow with the fleet, so they come
+    from mode-600 files and the env file (env_prefix, ARGS), never from the command. task: the session's task (T-<id>,
+    or "conversation" for a conversation window, whose attempt is the conversation); a standing window has none, and
+    url is its own fleet address. A turn that fails waits for the next line (--keep-on-failure), as the terminal
+    session stayed after a failed turn. session: the Fleet session that names the runner's record file, where
+    the runner writes its thread's id (threads.runner_thread), by which the helper finds the thread's rollout."""
+    if sandbox is None and approval is None:
+        sandbox, approval = codex_policy(conf)
+    chosen = [x for key in ("model", "effort") if conf.get(key) for x in (f"--{key}", conf[key])]
+    provider = codex_local(conf)
+    chosen += ["--model-provider", provider] if provider else []
+    args = chosen + ["--needs", "none", "--mcp-url", url, "--keep-on-failure"]
+    # its credential, when its env file holds one: the runner refuses to start without it, and the helper reads that a
+    # window holds one by this word (holds_credential), as its env file is gone once the window started
+    args += ["--credential"] if values.get("FLEET_SESSION_TOKEN") else []
+    args += ["--sandbox", sandbox] if sandbox else []
+    args += ["--approval", approval] if approval else []
+    args += ["--resume", resume] if resume else []
+    if not task:
+        args += ["--window", window]
+    instructions = codex_instructions(rules)
+    if instructions is not None:
+        args += ["--instructions-file", session_file(agent, window, "md", instructions)]
+    if first is not None:
+        args += ["--prompt-file", session_file(agent, window, "md", first)]
+    # CODEX_UNATTENDED: its notices here, and its ask tools and memory off from the runner itself (program_argv)
+    words = list(extra) + codex_env(env, private) + CODEX_NOTICES + list(more)
+    # FLEET_WEB_HOSTS empty: its page reader comes with its catalog servers (extra), and a value in the window's
+    # environment never gives it one that the hub did not grant
+    start = shlex.join(["env", f"FLEET_ATTEMPT={attempt}", f"FLEET_GENERATION={generation}", f"FLEET_HUB={HUB}",
+                        f"FLEET_AGENT={agent}", f"FLEET_TASK={task or ''}", f"FLEET_SESSION={session or ''}",
+                        "FLEET_RULES=", "FLEET_WEB_HOSTS=", sys.executable, os.path.join(KIT, "screen_runner.py"),
+                        *args, *runner_words(agent, window), "--"])
+    return env_prefix(agent, window, values, words) + start + " " + ARGS
 
 
 def in_checkout(command):
@@ -968,50 +960,24 @@ def start_window(session, name, command, options=None):
 
 
 CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")      # typed into a terminal, these would act as keys
-# A question the session shows on its own screen: numbered choices with one picked out, or with "Yes" first.
-CHOICE = re.compile(r"^[^\w\n]*[1-9]\.\s+\S", re.M)
-PICKED = re.compile(r"^[^\w\n]*[\u276f\u203a\u25b8\u25b6\u2192>][^\w\n]*[1-9]\.\s+\S", re.M)
-YES_FIRST = re.compile(r"^[^\w\n]*1\.\s+Yes\b", re.I | re.M)
-FOOTER = re.compile(r"\b(Enter to confirm|Esc to cancel)\b", re.I)     # under Claude Code's own questions
-# The last line of Claude Code's own panels and lists (/config, /resume, …), read on 2.1.285 with /config open in a
-# task window (27 October 2026): how to move, then how to leave, as "Type to filter · Enter/↓ to select · ↑ to tabs ·
-# Esc to clear" or "Enter/Space to change · / to search · Esc to close". The prompt's own hints are never that pair
-# ("double tap esc to clear input", "shift+tab to cycle · esc to interrupt"), so an open panel is a question: nothing
-# is typed into it, and it is told.
-PANEL = re.compile(r"\bto \w+[^\n]*·[^\n]*\besc to (?:cancel|clear|close|back|go back)\b", re.I)
-# Claude Code's workspace trust question at the first start in a folder: no numbers, and "No, exit" is picked, so the
-# Enter of a typed line would answer it. Both of its choices on the screen make it a question.
-TRUST_NO = re.compile(r"^[^\w\n]*(?:[1-9]\.\s+)?No, exit\b", re.I | re.M)
-TRUST_YES = re.compile(r"^[^\w\n]*(?:[1-9]\.\s+)?Yes, (?:I trust this folder|proceed)\b", re.I | re.M)
-WORKING = re.compile(r"\besc to interrupt\b|^Fleet: the agent is working\b", re.I | re.M)    # a turn is running
-# Claude Code's empty input line, between the two rules of its input box (2.1, read on a fleet machine, 26 October
-# 2026): "❯" alone on its line. Text after it is a line the session has not taken yet, and no idle prompt.
-# A new session's empty box shows a dim hint instead, "❯ Try "fix lint errors"" (2.1.311 and 2.1.318, 5 November
-# 2026), and capture-pane gives no dim: that hint is an empty input line too. Without it, every new Claude session
-# stood at its first screen and never got its first line, since that line waits for its own empty input line.
-IDLE_PROMPT = re.compile(r'^\s*[\u276f>]\s*(?:Try "[^"\n]*"\s*)?$', re.M)
-# A running Claude Code turn repaints its elapsed counters every second: the spinner line, the running command and its
-# step title (read on 2.1.285, 2.1.308 and 2.1.311 while a foreground `sleep 300` ran, 27 October 2026). So a running
-# screen that is the same FROZEN_GAP seconds later, counter included, with no new record of its session, is a runtime
-# whose own loop stopped (plan C2, "frozen"). A runner's own lines have no counter and are never frozen.
-COUNTER = re.compile(r"\((?:\d+h\s*)?(?:\d+m\s*)?\d+s\b")
-FROZEN_GAP = 2
-# The helper's new-message signals (Helper.signal, plan C5). A Claude session's lines follow its own facts: its first
-# line when its session listed its tools and its screen showed its empty input line, one untaken line at a time, its
-# Enter again while its input box still holds it (ENTER_LATER), and one more at its next idle screen. A runtime
-# whose idle screen the helper cannot read yet keeps the old clock: its first line SIGNAL_GAP seconds after its start
-# at the soonest when its tools are not listed, and a line it left unread told again after RESIGNAL_FIRST seconds,
-# doubling up to RESIGNAL_MAX.
-SIGNAL_GAP = 20
-# A task window whose program's first prompt waits for the fleet's tools (acp_programs, first_prompt_waits) takes its
-# first line at the hub's listing only, never after SIGNAL_GAP: OpenCode 2.2.5 fixes a session's tool list at its
-# first prompt, so a prompt before the listing gives a session that never has the fleet's tools. When the hub's polls
-# with a message waiting for that window reach NO_LISTING_POLLS and still bring no listing, the helper types
-# acp_programs.NO_LISTING into it, one time, and its runner ends the start with that cause (the AI providers spec,
-# section 6 item 6). A count of polls, not a clock (plan C5). A poll took 2.35 seconds while a message waited
-# (CHAT_PROOF_POLLS), so this is about two minutes, and OpenCode listed 0.3 to 0.5 seconds after its session/new in a
-# container (step 1, lane A). Not measured on a live server: the live proof of step 2 measures a window's start to its
-# listing under load, and this count must leave the slowest one much more.
+# The state of a session comes from its runner (runner_io), never from its screen (architecture item R18, 1 December
+# 2026). Until then the helper read Claude Code's and Codex's terminal screens: a running turn by Claude Code's own
+# hint in its footer, an idle session by its empty input line, a question by numbered choices on the screen, a frozen
+# loop by a counter that stood still; and it typed each line with tmux and pressed Enter again when the line stayed in
+# the input box. Each of those readings was a guess at a vendor's text that a new version could change (5 November
+# 2026: a dim hint in the empty input box held every first line). A runner says it: "running" from a prompt to the
+# turn's end, "idle" between turns, "starting" before its program took a first prompt, "ended" when it is over. It
+# asks no question on a screen: a permission request goes to the hub (fleet.ask_permission) or is refused.
+# The helper's new-message signals (Helper.signal, plan C5). A session's lines follow its own facts: its first line as
+# soon as its runner can take it (the runner keeps a line until its program takes it), one untaken line at a time, and
+# one more at its runner's next idle state. A task window whose program's first prompt waits for the fleet's tools
+# (acp_programs, first_prompt_waits) takes its first line at the hub's listing only: OpenCode 2.2.5 fixes a session's
+# tool list at its first prompt, so a prompt before the listing gives a session that never has the fleet's tools. When
+# the hub's polls with a message waiting for that window reach NO_LISTING_POLLS and still bring no listing, the helper
+# sends the runner its word that no listing came (runner_io kind "no_listing"), one time, and its runner ends the start
+# with that cause (the AI providers spec, section 6 item 6). A count of polls, not a clock (plan C5). A poll took 2.35
+# seconds while a message waited (CHAT_PROOF_POLLS), so this is about two minutes, and OpenCode listed 0.3 to 0.5
+# seconds after its session/new in a container (step 1, lane A).
 NO_LISTING_POLLS = 50
 HOOK_TIMEOUT = 2_000_000    # seconds: Claude Code's limit for the permission hook, which asks until a decision (C7)
 # The tools whose results the clean hook reads (hook_clean.py): the built-in tools that read outside text, and every MCP
@@ -1051,22 +1017,22 @@ def clean_hook():
 
 
 HOOK_ASK = 45               # seconds for one ask of the hook; the hub answers `pending` after 25
-IDLE_READINGS = 3           # a session whose tools never list gets its first line after this many idle readings
-RESIGNAL_FIRST = 60
-RESIGNAL_MAX = 900
-# The standing sessions, which read their messages once more at the end of each turn: nothing is typed into them while
-# a turn runs, because a line typed then waits in the runtime's queue and comes as one more turn that reads nothing.
+# The standing sessions, which read their messages once more at the end of each turn: no line goes to them while a turn
+# runs, because a line given then waits in the runtime's queue and comes as one more turn that reads nothing.
 STANDING_WINDOWS = ("manager", "owner-chat")
 # The windows that a helper starts itself: the standing session, the owner chat, a task and a conversation.
 OWN_WINDOW = re.compile(r"manager|owner-chat|T-\d+|C-\d+")
 # Seconds between two looks at whether the idle owner chat would start fresh at its next message (Helper.chat_cold):
 # each look reads the chat's screen and its conversation file.
 CHAT_COLD_EVERY = 60
-# Owner feature chat_stop: an owner chat has no record feed (task_windows), so after an interrupt that its screen
+# Owner feature chat_stop: an owner chat has no record feed (task_windows), so after an interrupt that its runner
 # confirms, its conversation file stays unchanged for CHAT_STOP_QUIET seconds, at one of CHAT_STOP_LOOKS looks half a
 # second apart, before the helper confirms the stop (Helper.chat_file_quiet).
 CHAT_STOP_QUIET = 5
 CHAT_STOP_LOOKS = 20
+# Seconds that one cancel of an interrupt waits for the runner's word that the turn ended (Helper.interrupt): more than
+# claude_runner's two steps of CANCEL_WAIT, after which its program ended for good.
+INTERRUPT_WAIT = 30
 # The helper's loop between two polls (Helper.pause): no pause after a poll that the hub held with no event, and
 # LOOP_PAUSE otherwise. A poll that the hub held lasted at least POLL_HELD seconds; one that came back sooner with no
 # event keeps the whole pause, so no loop runs hot.
@@ -1160,22 +1126,9 @@ def end_processes(pids, grace=5):
     return [p for p in pids if not process_gone(p)]
 
 
-def screen_class(screen):
-    """One reading of a window's screen (plan C2): "question" (a question of its own waits), "running" (a turn runs),
-    "idle" (its empty input line) or "unknown". Vendor text, read from the bottom lines: a wrong class gives a wrong
-    report, and no class ends work."""
-    tail = "\n".join(screen.rstrip().split("\n")[-15:])
-    if shows_question(screen):
-        return "question"
-    if WORKING.search(tail):
-        return "running"
-    return "idle" if IDLE_PROMPT.search(tail) else "unknown"
-
-
 def screen_report(kind, attempt=None, still=None):
-    """The body of one report of the screen watch (hub Handler.helper_dialog). Runtime gaps C1 (helper feature
-    stuck_screens): the attempt of the task window that it read, and with a question whether its session stood still
-    since the question showed: no record, and no running turn on its screen."""
+    """The body of one report of the session watch (hub Handler.helper_dialog). Runtime gaps C1 (helper feature
+    stuck_screens): the attempt of the task window that it read."""
     body = {"kind": kind}
     if attempt is not None:
         body["attempt"] = attempt
@@ -1184,26 +1137,6 @@ def screen_report(kind, attempt=None, still=None):
     return body
 
 
-def shows_question(screen):
-    tail = "\n".join(screen.rstrip().split("\n")[-15:])
-    if FOOTER.search(tail) or PANEL.search(tail.split("\n")[-1]) or (TRUST_NO.search(tail) and TRUST_YES.search(tail)):
-        return True
-    return bool((PICKED.search(tail) or YES_FIRST.search(tail)) and len(CHOICE.findall(tail)) >= 2)
-
-
-# A lost Enter (3 November 2026): the first line typed into a new Claude Code session stayed in its input box, because
-# the Enter that followed it 0.6 seconds later never reached the session, and the task waited 1 h 40 min with nothing
-# to show it. A steer typed nothing either, because no new line goes while the last one is not taken (Helper.signal).
-# So after the Enter the helper reads the screen, and while the input line still holds the typed line and no turn runs,
-# it presses Enter again: ENTER_AGAIN times at most, ENTER_WAIT seconds apart.
-ENTER_AGAIN, ENTER_WAIT = 3, 1.0
-# Lost again on 5 November 2026, at the end of a customer's onboarding: the manager's session started again after its
-# sign-in, its line went 3 seconds after that start (first_line_due), and every Enter fell inside the start of Claude
-# Code 2.1.311, which takes what is typed before its input box is up into that box later (its "early input"). The line
-# stayed in the box with no turn running for more than 4 minutes, until a person pressed Enter. So a line that the box
-# still holds at a later poll gets its Enter there too (Helper.signal): one at each poll, ENTER_LATER times at most, and
-# the line is never typed again. Polls count, not a clock (plan C5).
-ENTER_LATER = 3
 # The owner chat has one count on the proof of a message's delivery, its session's read (Helper.chat_proof): the polls
 # at which its oldest unread message is still unread. At CHAT_PROOF_POLLS the chat is replaced. A count of polls and
 # no clock. Measured on the owner's fleet, 24 October to 13 November 2026, 104 chat messages: a poll took 2.35
@@ -1211,68 +1144,122 @@ ENTER_LATER = 3
 # seconds (15 polls, a chat that started first), the next ones 24, 23 and 21. The chat that starts after a repair is
 # such a start, so the count leaves it 10 polls more than the slowest one.
 CHAT_PROOF_POLLS = 25
-INPUT_LINE = re.compile(r"^[ \t\u2502]*[\u276f\u203a>][ \t]?(.*?)[ \t\u2502]*$", re.M)  # "❯ x", "› x", "│ > x │"
 
 
-def holds_line(screen, line):
-    """True when the input line of `screen`, its last prompt line, still starts with `line` and no turn runs: the
-    session has not taken the line."""
-    tail = "\n".join(screen.rstrip().split("\n")[-15:])
-    if WORKING.search(tail):
-        return False
-    shown = INPUT_LINE.findall(tail)
-    have, want = (" ".join(shown[-1].split()) if shown else ""), " ".join(line.split())[:24]
-    n = min(len(have), len(want))
-    return n >= 8 and have[:n] == want[:n]
+# ---------------------------------------------------------------- runners
+
+# The runners of the sessions that a helper starts (runner_io): every window of an agent's work runs one of them, and
+# the helper reaches its session only through the window's control folder, never through its terminal.
+RUNNER_SCRIPTS = ("claude_runner.py", "screen_runner.py", "acp_runner.py")
 
 
-def enter_again(target, line):
-    """Press Enter once more in a window whose input box still holds `line` (holds_line): no turn runs, no question of
-    the session's own shows, and nobody is scrolled back in it (an Enter would leave their view). True when pressed."""
-    r = tmux("display-message", "-p", "-t", target, "#{pane_in_mode}")
-    if r.returncode != 0 or r.stdout.strip() not in ("", "0"):
-        return False
-    r = tmux("capture-pane", "-p", "-t", target)
-    if r.returncode != 0 or shows_question(r.stdout) or not holds_line(r.stdout, line):
-        return False
-    return tmux("send-keys", "-t", target, "Enter").returncode == 0
+def runner_folder(agent, window):
+    """The control folder of one window's runner: its inbox and its state (runner_io)."""
+    return runner_io.window_dir(agent, window, HOME)
 
 
-def type_into(session, name, text, asks=True):
-    """Type one line into a session. Returns "typed"; "asks" when the session shows a question of its own
-    (a stray key there could answer it); "reading" when someone is scrolled back in its window (keys would
-    not reach the session); or "gone" when the session is not there. asks=False for a runner's window, which prints
-    its agent's own words and never asks on its screen, so a "1. Yes" there is no question (runtime gaps review).
-    A session's input box that still holds the line after its Enter gets the Enter again (holds_line); a runner's
-    window has no input box, and its terminal takes the line with the Enter."""
-    target = f"={session}:={name}"
-    r = tmux("display-message", "-p", "-t", target, "#{pane_in_mode}")
-    if r.returncode != 0:
+def runner_words(agent, window):
+    """The arguments that give a runner its window's control folder, whose name is the window's (runner_io)."""
+    return ["--runner-dir", runner_folder(agent, window)]
+
+
+def runner_state(agent, window, pid=None):
+    """What the runner of a window says of its session (runner_io.live_state): None while it wrote nothing. pid: the
+    window's own runner (its pane's process), when the caller read it: an "ended" of another process is a closed
+    window's of the same name, and None here."""
+    return runner_io.live_state(runner_folder(agent, window), pid)
+
+
+def turn_state(agent, window):
+    """"running", "idle", "starting" or "ended" of a window's runner, or None while it wrote no state (a window that
+    started before runners, or a runner that has not started yet)."""
+    state = runner_state(agent, window)
+    return state["state"] if state else None
+
+
+def send_line(agent, window, text, kind="line"):
+    """Give one line to a window's session: "typed" when its runner took it into its inbox, "gone" when no runner of
+    that window runs. A runner that has not started yet takes the line at its start, because the helper made its
+    folder new before its window started (Helper.start). The line goes as it is: no character of it is a key."""
+    state = runner_state(agent, window)
+    if state is not None and state["state"] == "ended":
         return "gone"
-    if r.stdout.strip() not in ("", "0"):
-        return "reading"
-    r = tmux("capture-pane", "-p", "-t", target)
-    if r.returncode != 0:
+    folder = runner_folder(agent, window)
+    if state is None and not runner_io.has_inbox(folder):
         return "gone"
-    if asks and shows_question(r.stdout):
-        return "asks"
-    line = " ".join(CONTROL.sub(" ", text).split())
-    if line.endswith(";"):
-        line += " "             # tmux reads a closing semicolon as its own separator
-    for keys in (("-l", "--", line), ("Enter",)):
-        if keys == ("Enter",):
-            time.sleep(0.6)     # let the session take the text in before the Enter
-            r = tmux("capture-pane", "-p", "-t", target)
-            if asks and r.returncode == 0 and shows_question(r.stdout):
-                return "asks"   # a question opened since: an Enter would answer it (plan C5)
-        r = tmux("send-keys", "-t", target, *keys)
-        if r.returncode != 0:
-            return "reading" if r.returncode == 124 else "gone"
-    for _ in range(ENTER_AGAIN if asks else 0):
-        time.sleep(ENTER_WAIT)
-        if not enter_again(target, line):
-            break
+    try:
+        runner_io.post(folder, kind, None if kind == "cancel" else text)
+    except OSError:
+        return "gone"       # a folder or an inbox that is no folder of its own (a link that a session left) takes none
     return "typed"
+
+
+def signal_text(window, worker=True):
+    """The line that tells a session that the hub holds messages for it (Helper.signal): a conversation's, a task's
+    with its id, or the owner chat's and the manager's."""
+    if CONVERSATION_WINDOW.fullmatch(window):
+        return CONVERSATION_SIGNAL
+    if worker and window not in STANDING_WINDOWS:
+        return f'New fleet messages. Call read_messages(task_id="{window}") now.'
+    return CHAT_SIGNAL
+
+
+def claude_runner_words(agent, window, turn=None, signal=None, files=None):
+    """The words that run a Claude Code command in claude_runner.py: the runner, its window's folder (runner_words),
+    its first turn and "--", before the command that it runs, "env NAME=value ... claude <flags>", whose words the
+    runner reads for itself too (its agent, its task and its hub). turn: the first turn's text, from a mode-600 file
+    that the runner removes once it read it (files: the window name of the session's files); signal: a short line
+    that is the first turn in its place (--first-line), which the helper keeps as told."""
+    args = [sys.executable, os.path.join(KIT, "claude_runner.py")] + runner_words(agent, window)
+    if turn is not None:
+        args += ["--prompt-file", session_file(agent, files or window, "md", turn)]
+    elif signal:
+        args += ["--first-line", signal]
+    return shlex.join(args + ["--"])
+
+
+def first_line_of(command):
+    """The signal line that a runner's command gives its session as its first turn (--first-line), or None."""
+    try:
+        words = launch_words(command)
+    except ValueError:
+        return None
+    if not runner_start(words):
+        return None
+    head = words[2:words.index("--")] if "--" in words else words[2:]
+    return next((value for flag, value in zip(head, head[1:]) if flag == "--first-line"), None)
+
+
+def runner_start(words):
+    """True when a window's launch words (launch_words) run one of the fleet's runners."""
+    return len(words) >= 2 and os.path.basename(words[1]) in RUNNER_SCRIPTS
+
+
+def runtime_words(words):
+    """The program words of a window's runtime from its launch words: Claude Code's own command after "--" of
+    claude_runner.py; for screen_runner.py, "codex" with the runner's model and effort in Codex's own flags
+    (lifecycle.RUNTIMES "model_flags"); for acp_runner.py, its --runtime. A window without a runner: its words as
+    they are. So the session reuse rule, a runtime switch and the window's runtime read the same program and model
+    whichever way the session runs."""
+    if not runner_start(words):
+        return words
+    script, rest = os.path.basename(words[1]), words[2:]
+    if script == "claude_runner.py":       # "-- env NAME=value ... claude <flags>"
+        program = rest[rest.index("--") + 1:] if "--" in rest else []
+        if program[:1] == ["env"]:
+            program = program[1:]
+        while program and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", program[0]):
+            program = program[1:]
+        return program
+    pairs = dict(zip(rest, rest[1:]))
+    if script == "acp_runner.py":
+        return [pairs["--runtime"]] if pairs.get("--runtime") else []
+    flags = lifecycle.RUNTIMES["codex"].get("model_flags") or {}
+    out = ["codex"]
+    for key in ("model", "effort"):
+        if pairs.get(f"--{key}") and key in flags:
+            out += [flags[key][0], flags[key][1].replace("{}", pairs[f"--{key}"])]
+    return out
 
 
 # ---------------------------------------------------------------- sessions
@@ -1334,9 +1321,10 @@ NO_TEAMS = "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=0"
 # has it too (test_efficiency.LiveAskingUp.test_a_file_that_the_managers_brief_names_reaches_no_model).
 NO_FILE_MENTIONS = "CLAUDE_CODE_DISABLE_FILE_MENTIONS=1"
 # Plan C2: Claude Code's screen-reader mode draws "no decorative borders or animations", and its "Reduce motion"
-# (prefersReducedMotion) stops the spinner's timer. Either would still the counters by which the screen watch tells a
-# frozen runtime from a working one, so a task or manager session starts with both off: this variable wins over the
-# machine's own axScreenReader, and settings_arg's --settings over its own prefersReducedMotion.
+# (prefersReducedMotion) stops the spinner's timer. Until architecture item R18 the screen watch read those counters to
+# tell a frozen runtime from a working one, so a task or manager session starts with both off: this variable wins over
+# the machine's own axScreenReader, and settings_arg's --settings over its own prefersReducedMotion. A session in
+# claude_runner.py draws no screen, and no watch reads one now; the two stay as the start's tested words and settings.
 MOTION = "CLAUDE_AX_SCREEN_READER=0"
 # Claude Code offers its task list (TaskCreate, TaskUpdate, TaskList, TaskGet) to the models of its own list only, the
 # Claude 3 and 4 models up to Opus 4.7, and to a newer model only with this variable (2.1.312, 4 November 2026) or
@@ -1363,7 +1351,7 @@ DENY = ["Read(~/.fleet/**)", "Edit(~/.fleet/**)", "Bash(*.fleet/*)"] + UNSEEN_TO
 CHROME_TOOLS = "mcp__claude-in-chrome__*"      # the tools that Claude Code's --chrome adds to a browser task
 # The files of this checkout that no worker session edits: Fleet's code, the rules, the owner's files, and the agents'
 # skills, which an agent changes with write_skill only (design v4 D1).
-PROTECTED = ("fleet.py", "hook_clean.py", "hook_hosts.py", "tool_proxy.py", "hidden.py", "lifecycle.py", "onboard.py", "vault.py", "acp_runner.py", "acp_programs.py", "prices/**", "pins.py", "prices.py", "screen_runner.py", "desktop.py", "FleetWorker.swift", "worker_install.py", "install-worker.sh", "Install Fleet Worker.command", "hub.py", "wakeups.py", "usage.py", "threads.py", "selftest.py", "test_logins.py", "tests/test_logins.py", "verify.py", "verify_case.py", "pilot.py", "publish.py", "publish/**", "team.json", "RULES.md", "rules/**", "CLAUDE.md", "AGENTS.md", "profiles/**", "skills/**")
+PROTECTED = ("fleet.py", "hook_clean.py", "hook_hosts.py", "tool_proxy.py", "hidden.py", "lifecycle.py", "onboard.py", "vault.py", "acp_runner.py", "claude_runner.py", "runner_io.py", "acp_programs.py", "prices/**", "pins.py", "prices.py", "screen_runner.py", "desktop.py", "FleetWorker.swift", "worker_install.py", "install-worker.sh", "Install Fleet Worker.command", "hub.py", "wakeups.py", "usage.py", "threads.py", "selftest.py", "test_logins.py", "tests/test_logins.py", "verify.py", "verify_case.py", "pilot.py", "publish.py", "publish/**", "team.json", "RULES.md", "rules/**", "CLAUDE.md", "AGENTS.md", "profiles/**", "skills/**")
 # No Claude session that a helper starts loads a setting source of its machine (--setting-sources ''). A Mac keeps one
 # desktop user for its agents (PRODUCT.md P2), so that person's own CLAUDE.md, rules, skills, agents, plugins and hooks
 # would steer every agent there unseen, and an agent could write them to steer its own later sessions; and the
@@ -1421,7 +1409,7 @@ def kept_user_settings():
 
 
 # Claude Code's prompt suggestions, off in every session that Fleet starts (5 November 2026). From 2.1.318 a finished
-# turn puts a suggested next message into the empty input box, dim, and capture-pane gives no dim: so the screen watch
+# turn puts a suggested next message into the empty input box, dim, and the screen reading gave no dim: so its watch
 # read "❯ The GitHub App installation now shows Actions and Workflows" in an agent's owner chat as a line not taken,
 # never as its empty input line, and each suggestion is one more model call on the account. 2.1.308 to 2.1.318 all
 # read this setting ("When false, prompt suggestions are disabled").
@@ -1478,7 +1466,7 @@ def settings_arg(agent, conf, task, tools=(), needs="none", browser=False, words
         # Workflow for the manager (decisions 41 and 50), also where its account's plan has it off until a setting
         # turns it on, as on Pro: that setting was the user's, which no session loads (kept_user_settings)
         settings["enableWorkflows"] = True
-    settings["prefersReducedMotion"] = False        # the screen watch reads its counters (MOTION)
+    settings["prefersReducedMotion"] = False        # as MOTION says
     settings.update(NO_SUGGESTION)
     settings.update(NO_PEER_MESSAGES)               # a message reaches a session through the hub only
     settings.update(NO_REMOTE_CONTROL)              # and no person reaches it from claude.ai
@@ -2416,7 +2404,8 @@ def codex_server(name, catalog=None):
 # text is the fleet's rules (RULES.md, and the parts of rules/ that hub.rules_parts names for this agent) and the
 # agent's profile, all from this checkout, which the helper brought up to date just before the start. Claude reads it
 # as its appended system prompt, from a file, and takes no CLAUDE.md of the folder (--setting-sources ''); its task
-# is the first answer of read_messages. Codex gets RULES.md and its parts as its developer instructions (codex_rules),
+# is the first answer of read_messages. Codex gets RULES.md and its parts as its developer instructions
+# (codex_instructions),
 # which a compaction keeps, and reads no AGENTS.md of the folder (CODEX_NO_FOLDER_RULES), and its profile and then its
 # task as its first prompt.
 RULES_PARTS = ("lead", "manager", "conversations", "logins", "github", "servers", "duty",
@@ -2475,8 +2464,8 @@ def knowledge_texts(agent):
 def stable_text(agent, opening, parts, head=None, skills=True, knowledge=False, profile=True):
     """The stable start of a session of `agent` whose runtime reads its rules by `opening` (plan P9.2), or None when
     this checkout cannot give it: a file is missing. With the opening "prompt" (Codex) RULES.md and the parts are not
-    in it, because the session gets them as its developer instructions (codex_rules), but this checkout must have them
-    all the same.
+    in it, because the session gets them as its developer instructions (codex_instructions), but this checkout must
+    have them all the same.
     head: what comes first, a task session's line by default, the owner chat's instructions, or ""
     for the standing manager session, whose first prompt says who it is. The same files give the same bytes.
     skills: the list of the agent's own skills comes last (design v4 D3, helper feature stable_skills), so a new
@@ -2706,7 +2695,7 @@ def acp_command(agent, conf, prompt, task, attempt, generation, session, values,
     return env_prefix(agent, window, values) + shlex.join([
         "env", f"FLEET_ATTEMPT={attempt}", f"FLEET_GENERATION={generation}", f"FLEET_HUB={HUB}",
         f"FLEET_AGENT={agent}", f"FLEET_TASK={task}", *quiet, sys.executable, os.path.join(KIT, "acp_runner.py"),
-        *arguments])
+        *arguments, *runner_words(agent, window)])
 
 
 def sweep_acp_folders(runtime):
@@ -2733,20 +2722,28 @@ def sweep_acp_folders(runtime):
 
 
 def session_command(agent, conf, prompt, task=None, needs="none", attempt=1, generation="", session="", token=None,
-                    resume=False, env=None, opening=None, rules=None, closed=None, minted=None, browser=None):
+                    resume=False, env=None, opening=None, rules=None, closed=None, minted=None, browser=None,
+                    marker=None):
     """token: the session credential (owner API 1.12); None starts the session as before, without one. resume: the
     standing session continues its conversation `session` and gets no first prompt: Claude's session (--resume, never
     with a new --session-id) or Codex's thread (codex resume). Everything else is the command of a new start: the same
-    settings, MCP configuration and credential. A new Codex session ends its prompt with its session id as a marker,
-    by which the helper finds its rollout. env: {NAME: value} of session_env, which the session gets as the
-    credential, from a file that its window reads and removes. opening and rules: how the hub said this task's
-    session starts (stable_start); with them, `prompt` is the task's own block and comes last. A task in the screen
+    settings, MCP configuration and credential. A Codex session's runner writes its thread's id into its record file,
+    by which the helper finds its rollout (threads.runner_thread). env: {NAME: value} of session_env, which the
+    session gets as the credential, from a file that its window reads and removes. opening and rules: how the hub
+    said this task's session starts (stable_start); with them, `prompt` is the task's own block and comes last. A
+    task in the screen
     runner gets rules alone: the parts that its thread has after RULES.md (FLEET_RULES of screen_runner.py). closed:
     what the hub said of a closed start (support plan F1), and minted: {server: token} of its mint servers (F3,
     mint_tokens).
     browser: the catalog tool of the agent's own browser on Linux (Helper.browser_start), which the session gets as
     the MCP server BROWSER_SERVER, in place of Claude Code's --chrome (build plan 04, S2); or a colleague's browser
-    step's own (Helper.step_browser_start, B5 piece 4), which only a closed start gets (Helper.task_browser)."""
+    step's own (Helper.step_browser_start, B5 piece 4), which only a closed start gets (Helper.task_browser).
+    marker: the window's own session id of a standing Codex session that continues its thread (`session`), which
+    names its runner's record file (codex_runner_start).
+
+    Every session runs in a runner (architecture item R18): Claude Code in claude_runner.py, Codex in
+    screen_runner.py, an ACP program in acp_runner.py. Its first prompt reaches its program whole, over the runner's
+    pipe, and no word of the command holds it."""
     if resume and (task or conf.get("runtime") not in MANAGER_RUNTIMES or not session):
         raise Refused("only the standing Claude or Codex session continues a conversation")
     if task and (shell_off(conf) or isinstance(closed, dict)):     # this checkout's box, or the hub's start says so
@@ -2796,9 +2793,9 @@ def session_command(agent, conf, prompt, task=None, needs="none", attempt=1, gen
         settings = (screen_settings(conf) or {}) if needs == "screen" else conf
         chosen = [x for key in ("model", "effort") if settings.get(key) for x in (f"--{key}", settings[key])]
         if needs != "screen":
+            # its saved thread's rollout is found by the thread's id, which the runner writes into its record file
+            # (threads.runner_thread): no marker in its prompt (architecture item R18)
             chosen += ["--needs", needs]
-            if session:
-                prompt += "\n\n" + MARKER.format(session)  # binds the saved primary rollout to this task attempt
         # The parts of the rules that the hub named for this task (hub.stable_extra, helper feature runner_rules), of
         # those that this helper knows: the runner gives them to its thread after RULES.md, as its developer
         # instructions, which a compaction keeps. None from an older hub: the thread reads them as its task text says.
@@ -2814,113 +2811,101 @@ def session_command(agent, conf, prompt, task=None, needs="none", attempt=1, gen
         start = shlex.join(["env", f"FLEET_ATTEMPT={attempt}", f"FLEET_GENERATION={generation}",
                             f"FLEET_HUB={HUB}", f"FLEET_AGENT={agent}", f"FLEET_TASK={task}", f"FLEET_SESSION={session}",
                             f"FLEET_RULES={','.join(parts)}", f"FLEET_WEB_HOSTS={web}",
-                            sys.executable, os.path.join(KIT, "screen_runner.py"), *chosen,
+                            sys.executable, os.path.join(KIT, "screen_runner.py"), *chosen, *runner_words(agent, task),
                             "--prompt-file", session_file(agent, task, "md", prompt)])
         return env_prefix(agent, window, values) + start
-    # A Codex session's catalog servers are -c options, which grow with the owner's servers: a program server's
-    # settings and arguments alone can be thousands of characters (lifecycle.MCP_SETTINGS_MOST). They come from its
-    # env file, and the command gives them to Codex where it names ARGS (env_prefix). Its rules come from there too, as
-    # its developer instructions (codex_rules), in each Codex start: with its stable text or without, new or resumed,
-    # with the parts that the hub named (rules; a continued conversation's are those that it began with).
-    served, remote_urls = [], {}
     if runtime == "codex":
-        served = codex_rules(rules)
-        for t in tools:
-            served += shlex.split(codex_server(t, catalog))
-            if catalog[t].get("url"):
-                remote_urls[codex_url_env(t)] = catalog[t]["url"]
-        if browser:
-            served += shlex.split(codex_server(BROWSER_SERVER, {BROWSER_SERVER: browser}))
+        # Every other Codex session runs in screen_runner.py too (architecture item R18), with what its terminal
+        # session had: the agent's own start policy, RULES.md and its parts as its developer instructions, its first
+        # prompt (its stable text first), its catalog servers and its shell's variables. A continued standing session
+        # (resume) continues its thread with no first prompt, and keeps the marker of its window as the name of its
+        # runner's record file (marker).
+        if task and not generation:
+            raise Refused("a Codex task needs a fenced task")
+        if stable is not None:
+            stable += github_text(values, tools) if task else ""    # its repositories' line, after its stable text
+        first = None if resume else (stable + "\n" + prompt if stable is not None else prompt)
+        url = f"{HUB}/mcp/{agent}/{generation}/{task}/{attempt}" if task else f"{HUB}/mcp/{agent}"
+        extra = [w for t in tools for w in shlex.split(codex_server(t, catalog))] + \
+            (shlex.split(codex_server(BROWSER_SERVER, {BROWSER_SERVER: browser})) if browser else [])
+        # A remote server's address reaches its proxy from the env file (codex_url_env), and its shell never sees it
+        remote_urls = {codex_url_env(t): catalog[t]["url"] for t in tools if catalog[t].get("url")}
         values.update(remote_urls)
-    if session and not resume and conf.get("runtime") == "codex":
-        prompt += "\n\n" + MARKER.format(session)       # lets the helper find this session's rollout
+        return codex_runner_start(agent, conf, runner_window(task, attempt), values, url, first, rules, env,
+                                  attempt=attempt, generation=generation, session=(marker or session) if resume else
+                                  session, resume=session if resume else None, extra=extra, task=task,
+                                  private=remote_urls)
+    if lifecycle.TERMINAL_RUNNERS.get(runtime) != "claude_runner.py":
+        # a terminal runtime runs only in a runner that speaks its own protocol (lifecycle.TERMINAL_RUNNERS): one with
+        # none of the fleet's starts no session, and never goes into Claude Code's runner
+        raise Refused(f"{runtime_fact(runtime, 'label', runtime)} has no runner of the fleet's for its sessions, so no "
+                      f"session of it starts")
     flags = model_flags(conf)
-    # A Claude task session starts idle, with its task text as appended system prompt: interactive Claude Code runs a
-    # positional first prompt before it has connected the Fleet MCP server, and its own ToolSearch wait stops after
-    # about 5 s. The first turn is the helper's first inbox signal for the unread task event, after the signal
-    # throttle. A bounded mitigation, not MCP readiness: a slower server still gives a first turn without the Fleet
-    # tools, and the unread task event brings the signal again. The table's fact (starts_idle), which the hub reads too:
-    # it counts no turn of such a session that no line reached yet (hub.first_line_waits).
+    # Claude Code runs headless in claude_runner.py (architecture item R18), and its first turn goes over the runner's
+    # pipe, whole: a standing session's first prompt (the hub's brief), or a task's text after its stable text. Each
+    # text of a start grows with the fleet, so it comes from a mode-600 file (the runner's --prompt-file, an appended
+    # system prompt's file), never from a word of the command, and no argument limit cuts its middle (until R18,
+    # fit_argument cut a first prompt at 128 KiB).
+    # A task session whose task comes with its first read_messages (its stable text with the opening "read", or its
+    # task text as its appended system prompt: starts_idle) takes the helper's signal line as its first turn at once
+    # (--first-line), which until then waited for its terminal's input box and the next poll (Helper.start keeps that
+    # line as told). Claude Code in print mode connects its MCP servers before its first turn, so the first turn has
+    # the fleet's tools.
     idle = task and runtime_fact(conf.get("runtime"), "starts_idle")
-    # Each text of a start grows with the fleet: a standing session's first prompt is the hub's brief, and a task's
-    # holds the list of its repositories (github_text). So no word of the command holds one: a first prompt comes
-    # from its own file (file_prompt), and a Claude task's text from the file of its appended system prompt
-    # (system_file), after the rules that the folder's CLAUDE.md gave before (rules_file).
     standing = not task and not resume
-    if resume:
-        first = shlex.quote(session) if conf.get("runtime") == "codex" else ""
-    elif stable is not None:
-        first = ""                                          # below
+    first, turn = "", None          # the appended system prompt's words, and the text of the first turn
+    if resume or stable is not None:
+        pass                                                # below
     elif idle:
         first = "--append-system-prompt-file " + shlex.quote(system_file(agent, window, prompt))
     else:
-        first = file_prompt(agent, window, prompt)
+        turn = prompt
     if stable is not None:
-        # The stable text first, then what is this session's own: its repositories' line, and for Codex its task.
-        # Claude's task comes with its first read_messages, so no task text is in its start at all; the standing
-        # manager session keeps its first prompt, the brief, after it.
+        # The stable text first, then what is this session's own: its repositories' line. Claude's task comes with its
+        # first read_messages, so no task text is in its start at all; the standing manager session keeps its first
+        # prompt, the brief, after it.
         stable += github_text(values, tools) if task else ""
         if opening == "read":
-            word = " " + file_prompt(agent, window, prompt) if standing else ""
-            first = "--append-system-prompt-file " + shlex.quote(session_file(agent, window, "md", stable)) + word
-        elif resume:
-            first = shlex.quote(session)                    # its thread
-        else:
-            # Codex has RULES.md and its parts as its developer instructions (served), and the rest of its stable
-            # text first here.
-            first = file_prompt(agent, window, prompt, first=stable + "\n")
-    elif conf.get("runtime") == "claude" and not idle:
+            turn = prompt if standing else None
+            first = "--append-system-prompt-file " + shlex.quote(session_file(agent, window, "md", stable))
+        elif not resume:
+            turn = stable + "\n" + prompt
+    elif not idle:
         core = rules_file()                                 # the folder's CLAUDE.md loads no more
-        first = " ".join(x for x in ("--append-system-prompt-file " + shlex.quote(core) if core else "", first) if x)
+        first = "--append-system-prompt-file " + shlex.quote(core) if core else ""
     # Its env words, before the program's name. A Claude session's settings give them again (settings_arg).
     words = f"FLEET_ATTEMPT={attempt} FLEET_GENERATION={shlex.quote(generation)} FLEET_HUB={shlex.quote(HUB)} " \
             f"FLEET_AGENT={shlex.quote(agent)} FLEET_TASK={shlex.quote(task or '')}"
-    if conf.get("runtime") == "claude":
-        words += f" {NO_TIMERS} {NO_TEAMS} {NO_FILE_MENTIONS} {MOTION} {NO_REMOTE_TOOLS}" + \
-            (f" {TODO_TOOLS} {OWN_TASK_LIST}" if task else "")
-    if conf.get("runtime") == "claude":     # a task session too, since the owner's answer of 19 November 2026
-        words += f" CLAUDE_CODE_AUTO_COMPACT_WINDOW={STANDING_COMPACT}"
+    words += f" {NO_TIMERS} {NO_TEAMS} {NO_FILE_MENTIONS} {MOTION} {NO_REMOTE_TOOLS}" + \
+        (f" {TODO_TOOLS} {OWN_TASK_LIST}" if task else "")
+    words += f" CLAUDE_CODE_AUTO_COMPACT_WINDOW={STANDING_COMPACT}"    # a task session too (19 November 2026)
     cmd = checked_start(conf).format(prompt=" ".join(x for x in (flags, first) if x),
                                chrome="--chrome" if needs == "browser" and not linux_browser(needs) else "",
                                settings=settings_arg(agent, conf, task, tools, needs, browser=bool(browser),
                                                      words=shlex.split(words)))
-    if conf.get("runtime") == "codex" and "--no-daemon" not in cmd:
-        cmd = cmd.replace("codex ", "codex --no-daemon ", 1)
-    if conf.get("runtime") == "codex":
-        cmd = cmd.replace("codex ", "codex " + shlex.join(CODEX_NO_UPDATE_CHECK + CODEX_UNATTENDED +
-                                                           CODEX_NO_FOLDER_RULES + (CODEX_PLAN if task else []) +
-                                                           codex_env(env, remote_urls)) + " ", 1)
-    # A task's own route; the standing session's route with its credential, and a standing Codex session's also
-    # without one: Codex would otherwise use only its machine's configuration, which a runtime switch did not write.
-    if task or token or tools or conf.get("runtime") == "codex":
+    # A task's own route, and the standing session's route with its credential or with servers of its own.
+    if task or token or tools:
         url = f"{HUB}/mcp/{agent}/{generation}/{task}/{attempt}" if task else f"{HUB}/mcp/{agent}"
-        if conf.get("runtime") == "codex":
-            cmd = cmd.replace("codex ", "codex -c " + shlex.quote("mcp_servers.fleet.url=" + json.dumps(url)) + " " +
-                              (CODEX_BEARER if token else "") + ("" if task else CODEX_APPROVE) +
-                              (ARGS + " " if served else ""), 1)       # its catalog servers (served, env_prefix)
-        else:
-            servers = {t: claude_server(t, catalog, {catalog[t]["bearer"]: minted[t]} if t in minted else None)
-                       for t in tools}
-            if browser:
-                servers[BROWSER_SERVER] = claude_server(BROWSER_SERVER, {BROWSER_SERVER: browser})
-            # A file also without a credential: its catalog servers grow with the owner's. Only a file whose fleet
-            # server sends a credential counts as one (holds_credential).
-            config = mcp_config_file(agent, window, url, token, servers) if token else \
-                session_file(agent, window, "json",
-                             json.dumps({"mcpServers": dict({"fleet": {"type": "http", "url": url}}, **servers)}))
-            # Only this configuration: the standing session not the folder's fleet server without a credential, and a
-            # task session not the machine's own MCP servers, only Fleet's and its catalog tools (owner feature
-            # integrations). --chrome adds its browser server to this configuration.
-            cmd = cmd.replace("claude ", "claude --strict-mcp-config --mcp-config " + shlex.quote(config) + " ", 1)
-    if session and conf.get("runtime") == "claude":
+        servers = {t: claude_server(t, catalog, {catalog[t]["bearer"]: minted[t]} if t in minted else None)
+                   for t in tools}
+        if browser:
+            servers[BROWSER_SERVER] = claude_server(BROWSER_SERVER, {BROWSER_SERVER: browser})
+        # A file also without a credential: its catalog servers grow with the owner's. Only a file whose fleet server
+        # sends a credential counts as one (holds_credential).
+        config = mcp_config_file(agent, window, url, token, servers) if token else \
+            session_file(agent, window, "json",
+                         json.dumps({"mcpServers": dict({"fleet": {"type": "http", "url": url}}, **servers)}))
+        # Only this configuration: the standing session not the folder's fleet server without a credential, and a
+        # task session not the machine's own MCP servers, only Fleet's and its catalog tools (owner feature
+        # integrations). --chrome adds its browser server to this configuration.
+        cmd = cmd.replace("claude ", "claude --strict-mcp-config --mcp-config " + shlex.quote(config) + " ", 1)
+    if session:
         cmd = cmd.replace("claude ", f"claude {'--resume' if resume else '--session-id'} {session} ", 1)
-    if conf.get("runtime") == "claude":
-        cmd = cmd.replace("claude ", "claude --setting-sources '' ", 1)     # no source of this machine (rules_file)
-    if resume and conf.get("runtime") == "codex":
-        cmd = cmd.replace("codex ", "codex resume ", 1)     # last, so that it comes first: codex resume [options] <thread>
-    # Its env file last, with its credential, its keys and its catalog servers' options: a start that fails above (a
-    # file that cannot be written) leaves none of them behind.
-    return f"{env_prefix(agent, window, values, served)}env {words} {cmd}"
+    cmd = cmd.replace("claude ", "claude --setting-sources '' ", 1)     # no source of this machine (rules_file)
+    signal = signal_text(runner_window(task, attempt), True) if task and turn is None and not resume else None
+    # Its env file first, with its keys: a start that fails above (a file that cannot be written) leaves none behind.
+    return env_prefix(agent, window, values) + \
+        claude_runner_words(agent, runner_window(task, attempt), turn, signal, window) + f" env {words} {cmd}"
 
 
 # Support plan F1: the built-in tools that a closed task session can have, by the Tools box that allows each. Every
@@ -3107,7 +3092,9 @@ def closed_task_command(agent, conf, prompt, task, needs, attempt, generation, s
                 "type": "http", "url": url, "headers": {"Authorization": f"Bearer {token}"}}}, **servers)})),
             "--settings", session_file(agent, task, "json", json.dumps(settings))] + \
         (["--chrome"] if needs == "browser" and step is None else []) + first + shlex.split(model_flags(conf))
-    return shlex.join(words + args)
+    # in claude_runner.py, whose first turn is the helper's line, as an open task's (session_command)
+    window = runner_window(task, attempt)
+    return claude_runner_words(agent, window, None, signal_text(window)) + " " + shlex.join(words + args)
 
 
 def mint_tokens(agent, task, attempt, env, closed=None, held=None):
@@ -3309,7 +3296,7 @@ def started_runs(start, runtime):
     """{"runtime", "model", "effort"} that a window started with, read from its start command with the runtime's own
     model flags (lifecycle.RUNTIMES "model_flags"): what the session reuse rule compares with the agent's now."""
     try:
-        words = launch_words(start)
+        words = runtime_words(launch_words(start))
     except ValueError:
         words = []
     out = {"runtime": os.path.basename(words[0]) if words else None, "model": None, "effort": None}
@@ -3340,7 +3327,7 @@ def account_now(agent, runtime):
 
 
 # A Claude session's start puts RULES.md in its context (stable_text, rules_file), so a session that also read it was
-# given its 17,000 tokens twice; a Codex session has it as its developer instructions (codex_rules). The first 60
+# given its 17,000 tokens twice; a Codex session has it as its developer instructions (codex_instructions). The first 60
 # characters find a session from before session ids (manager_windows), so they stay as they were.
 MANAGER_START = ('You are the manager in Founderizer. Read RULES.md and profiles/{agent}.md in this folder '
                  'first, but RULES.md only if your context does not hold it yet: your helper gives it with your '
@@ -3545,17 +3532,16 @@ def chat_words(agent, generation, claude):
 
 def chat_command(agent, conf, generation, token=None, marker=None, resume=None, recap=None, env=None, rules=None):
     """A separate discussion session: no task tools, login jobs, browser or write sandbox. token: its session
-    credential (owner API 1.12). For Codex: marker goes at the end of a new chat's prompt, so that the helper can find
-    its conversation later; resume is the Codex thread of the same chat to continue, with the same settings and this
-    credential (codex resume keeps the thread and its file). For Claude: marker is a new chat's session id, and resume
-    the session of the same chat to continue. A continued chat starts without a new prompt: the hub delivers the
-    owner's chat event again until it has a reply, and the helper then signals the running window. A Claude chat
-    always starts so, with the instructions as its appended system prompt: interactive Claude Code runs a first
-    prompt before it has connected the fleet MCP server, and with no tools that turn writes tool calls as text. Its
-    first turn is the helper's first signal, after the signal throttle. recap: the hub's own record of what was said
-    in this chat before (chat_recap), for a chat that starts without its conversation, after the standing items that
-    steer the agent; it goes last and whole, after the profile, and the record says in its own first line that it is
-    the hub's record and not this session's memory. env:
+    credential (owner API 1.12). For Codex: marker names the runner's record file, where it writes the thread's id
+    by which the helper finds its conversation later (chat_thread); resume is the Codex thread of the same chat to
+    continue, with the same settings and this credential. For Claude: marker is a new chat's session id, and resume
+    the session of the same chat to continue. Each runs in its runner (claude_runner.py, screen_runner.py). A
+    continued chat starts without a new prompt: the hub delivers the owner's chat event again until it has a reply,
+    and the helper then gives the line to the window's runner. A Claude chat always starts so, with the instructions
+    as its appended system prompt; its first turn is the helper's first line. recap: the hub's own record of what was
+    said in this chat before (chat_recap), for a chat that starts without its conversation, after the standing items
+    that steer the agent; it goes last and whole, after the profile, and the record says in its own first line that it
+    is the hub's record and not this session's memory. env:
     {NAME: value} of session_env, from a file that the window reads and removes, as the credential of a Codex
     chat. rules: the parts of the rules that the hub names (opening_rules); with them the chat starts with its
     instructions, the rules and its profile first, the recap last, and no CLAUDE.md or AGENTS.md of the folder besides
@@ -3564,7 +3550,8 @@ def chat_command(agent, conf, generation, token=None, marker=None, resume=None, 
     Its start text comes from a mode-600 file in each case, and no word of the command holds it: the profile and the
     recap grow with the fleet, and a tmux command must stay under 16 KiB. Until 16 November 2026 a chat without its
     stable text had them in its command, cut only the recap to fit, and a profile alone could pass the limit. A Codex
-    chat's first prompt is one argument of its program: past ARG_MOST its recap loses its middle (file_prompt)."""
+    chat's first prompt reaches its runner whole, from its file (architecture item R18: until then it was one argument
+    of its program, whose recap lost its middle past the limit of one argument)."""
     if not runtime_fact(conf.get("runtime"), "owner_chat"):
         raise Refused(f"a {runtime_fact(conf.get('runtime'), 'label', conf.get('runtime'))} agent has no direct chat "
                       f"yet: its tools cannot be limited to discussion")
@@ -3577,30 +3564,27 @@ def chat_command(agent, conf, generation, token=None, marker=None, resume=None, 
         head, said = prompt + " Your profile follows:\n" + profile, ("\n\n" + recap if recap else "")
     else:
         head, said = stable, ("\n" + recap if recap else "")
-    prompt = head + said            # the recap last: what a Codex chat's first prompt cuts first (file_prompt)
+    prompt = head + said            # the recap last, after the stable text that a cache keeps
     url = f"{HUB}/mcp/{agent}/{generation}/owner-chat/1"
-    # A Codex chat's rules are its developer instructions (codex_rules), with its stable text or without, new or
-    # resumed, with its parts: they come from its env file, as the program's words where its command names ARGS,
-    # before its thread.
-    developer = codex_rules(rules) if conf.get("runtime") == "codex" else []
-    tail = []
     if conf.get("runtime") == "codex":
+        # A Codex chat runs in screen_runner.py (architecture item R18): its rules as its developer instructions
+        # (codex_instructions), new or resumed, with its parts; a new chat's prompt as its first turn; and a resumed
+        # thread with none. The runner writes its thread's id into its record file, named by the chat's marker
+        # (chat_thread), so no marker goes into its prompt.
         if resume is not None and not THREAD_ID.fullmatch(str(resume)):
             raise Refused("a Codex chat resumes only a thread id")
-        args = ["codex"] + (["resume"] if resume else []) + \
-            ["--no-daemon", "--sandbox", "read-only", "--ask-for-approval", "never"] + CODEX_NO_UPDATE_CHECK + \
-            CODEX_UNATTENDED + codex_env(env) + ["-c", "mcp_servers.fleet.url=" + json.dumps(url)] + \
-            (["-c", CODEX_BEARER_OPTION] if token else []) + \
-            ["-c", "features.multi_agent=false", "-c", 'web_search="disabled"'] + shlex.split(model_flags(conf)) + \
-            CODEX_NO_FOLDER_RULES
-        tail = [resume] if resume else []       # a new chat's prompt: last, from its file (below)
-    elif conf.get("runtime") == "claude":
+        values = dict(env or {}, **({"FLEET_SESSION_TOKEN": token} if token else {}))
+        return codex_runner_start(agent, dict(conf), "owner-chat", values, url, None if resume else prompt, rules,
+                                  env, attempt=1, generation=generation, session=marker or "", resume=resume,
+                                  sandbox="read-only", approval="never",
+                                  more=["-c", "features.multi_agent=false", "-c", 'web_search="disabled"'])
+    if conf.get("runtime") == "claude":
         if resume is not None and not THREAD_ID.fullmatch(str(resume)):
             raise Refused("a Claude chat resumes only a session id")
         # no memory folder of Claude Code's own either (AUTONOMY.md decision 41, settings_arg), and none of this
         # machine user's settings (kept_user_settings). Its mode in its settings too: with another defaultMode in the
         # user's own ~/.claude/settings.json and none in a source of the start, Claude Code asks at the start whether
-        # auto mode is to be the default, and the helper's next Enter answers yes (as in a closed start, CLOSED_MODE)
+        # auto mode is to be the default (as in a closed start, CLOSED_MODE)
         settings = dict({**CLAUDE_NO_MEMORY, **NO_SUGGESTION, **NO_PEER_MESSAGES, **NO_REMOTE_CONTROL,
                          "permissions": {"allow": [f"mcp__fleet__{t}" for t in CHAT_TOOLS], "deny": DENY,
                                          "defaultMode": CHAT_MODE}},
@@ -3620,15 +3604,11 @@ def chat_command(agent, conf, generation, token=None, marker=None, resume=None, 
             ["--setting-sources", ""] + ["--append-system-prompt-file", system] + shlex.split(model_flags(conf))
     else:
         raise Refused("direct chat is not configured for this runtime")
-    values = dict(env or {}, **({"FLEET_SESSION_TOKEN": token}
-                                if token and runtime_fact(conf.get("runtime"), "token_in_env", True) else {}))
-    words = chat_words(agent, generation, conf.get("runtime") == "claude")
-    # The window's shell reads a new Codex chat's first prompt from its file, which it removes before Codex starts.
-    # That file first, the env file with the credential after it: a start that fails there leaves no file of it.
-    word = " " + file_prompt(agent, "owner-chat", said + ("\n\n" + MARKER.format(marker) if marker else ""),
-                             first=head) if conf.get("runtime") == "codex" and not resume else ""
-    return env_prefix(agent, "owner-chat", values, developer) + shlex.join(words + args) + \
-        (" " + ARGS if developer else "") + (" " + shlex.join(tail) if tail else "") + word
+    # A Claude chat runs in claude_runner.py, and starts with no first turn: the hub gives the owner's message again
+    # until it has a reply, and the helper's line goes into the runner's inbox (Helper.signal).
+    words = chat_words(agent, generation, True)
+    return env_prefix(agent, "owner-chat", dict(env or {})) + claude_runner_words(agent, "owner-chat") + " " + \
+        shlex.join(words + args)
 
 
 # The Fleet tools that a closed conversation session may call, MCP context conversation (CHAT-APPS 9.4): the hub offers
@@ -3999,9 +3979,39 @@ def forget_path(root, *parts):
     return 0 if os.path.lexists(path) else 1
 
 
+def drop_link(root, *parts):
+    """Remove the symbolic link at root/parts, the link alone and never what it points to, and say 1; 0 when no link is
+    there, or when a name above it is a link (then nothing goes through it)."""
+    path = root
+    for n, part in enumerate(parts):
+        path = os.path.join(path, part)
+        try:
+            info = os.lstat(path)
+        except OSError:
+            return 0
+        if stat.S_ISLNK(info.st_mode):
+            if n < len(parts) - 1:
+                return 0
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(path)
+            return 1
+    return 0
+
+
+def codex_rollout(session):
+    """The rollout of a Codex session of this checkout by its Fleet session id: the thread that its runner wrote into
+    its record file (threads.runner_thread), or, for a session from before runners, the marker at the end of its first
+    prompt (CodexFiles.find). None when neither is found."""
+    files = CodexFiles(os.path.expanduser("~"), KIT)
+    thread = runner_thread(session, os.path.expanduser("~"))
+    return files.thread(thread) if thread else files.find(session)
+
+
 def forget_codex(sessions, cache):
-    """The Codex rollouts of these sessions, deleted (Helper.forget): the session's own, which the marker at the end
-    of its first prompt names (CodexFiles.find, in every folder and at any age), and each rollout that it started at
+    """The Codex rollouts of these sessions, deleted (Helper.forget): the session's own, by the thread that its runner
+    wrote into its record file (threads.runner_thread, kept in cache["runner"] before forget_files removes that file),
+    or by the marker at the end of the first prompt of a session from before runners (CodexFiles.find, in every folder
+    and at any age), and each rollout that it started at
     any depth, a subagent's or a fork's, whose first line names a thread of those as its session_id (Codex writes
     the root's there), its parent_thread_id, its forked_from_id or the parent of its thread_spawn. A rollout's thread
     is the id at the end of its file's name, as Codex names it. Only the files of CODEX_HOME's sessions. cache: what
@@ -4011,8 +4021,10 @@ def forget_codex(sessions, cache):
     files = cache.setdefault("files", CodexFiles(os.path.expanduser("~")))
     heads = cache.setdefault("heads", {})       # rollout -> (its thread, the threads that it names above it)
     paths, threads = set(), set()
+    known = cache.setdefault("runner", {})
     for session in sessions:
-        path = files.find(session, since=0)
+        thread = known[session] if session in known else runner_thread(session, os.path.expanduser("~"))
+        path = files.thread(thread) if thread else files.find(session, since=0)
         found = THREAD_ID.search(os.path.basename(path or "")[-len(".jsonl") - 36:])
         if path and found:
             paths.add(path)
@@ -4059,7 +4071,10 @@ def forget_files(agent, windows, sessions, conversations, cache):
     - Codex's rollouts of the sessions (forget_codex, with `cache`);
     - the helper's own files of the windows in SESSIONS (<agent>.<window>.<hex>.<ext>: a prompt, a credential). Those
       of a conversation with the agent's tools are named for every such conversation (<agent>.conversation.*), and
-      sweep_sessions removes them a minute after their window ended.
+      sweep_sessions removes them a minute after their window ended;
+    - each window's session log and runner folder (architecture item R18, runner_io): HOME/logs/<agent>/<window>.log
+      with its older files .1 and .2, whose lines hold the session's prompts, its answers and its tools' output, and
+      HOME/runners/<agent>/<window>/, its inbox and its state.
     Never a path at or through a symbolic link below those folders (forget_path; a link inside a session's folder goes
     as a file, and what it points to stays), never a session or a window that the event does not name. An ACP
     runner's own folder goes with its window (sweep_acp_folders), and its usage file holds only numbers. What the
@@ -4090,6 +4105,11 @@ def forget_files(agent, windows, sessions, conversations, cache):
         temporary = os.listdir(CLAUDE_TMP) if stat.S_ISDIR(own.st_mode) and own.st_uid == os.getuid() else []
     except OSError:
         temporary = []
+    # a Codex session in the runner names its thread in its record file, which goes below: its thread first
+    known = cache.setdefault("runner", {})
+    for session in sorted(sessions):
+        if session not in known:
+            known[session] = runner_thread(session, os.path.expanduser("~"))
     for session in sorted(found):
         for project in project_names:
             gone += forget_path(projects, project, session + ".jsonl") + forget_path(projects, project, session)
@@ -4112,7 +4132,73 @@ def forget_files(agent, windows, sessions, conversations, cache):
     for name in names:
         if any(name.startswith(f"{agent}.{window}.") for window in windows):
             gone += forget_path(SESSIONS, name)
+    for window in sorted(windows):
+        gone += forget_runner(agent, window)
     return gone
+
+
+def forget_runner(agent, window):
+    """Delete one window's session log ring and its runner folder (runner_io), each by its name, never through a
+    symbolic link (forget_path): a link at one of those names goes itself (drop_link), and what it points to stays;
+    returns how many went."""
+    gone = sum(drop_link(HOME, "logs", agent, name) or forget_path(HOME, "logs", agent, name)
+               for name in runner_log_names(window))
+    return gone + (drop_link(HOME, "runners", agent, window) or forget_path(HOME, "runners", agent, window))
+
+
+def drop_window_links(agent, window, kit=None):
+    """Remove each symbolic link that a session of `window` can have left at a name of its own that its box allows it
+    (mac_task_sandbox_profile): its runner folder, the names of its log ring, and its outputs in the checkout; the
+    link alone, never what it points to (drop_link). Returns how many went."""
+    gone = drop_link(HOME, "runners", agent, window)
+    gone += sum(drop_link(HOME, "logs", agent, name) for name in runner_log_names(window))
+    return gone + drop_link(KIT if kit is None else kit, "outputs", window)
+
+
+def runner_log_names(window):
+    """The names of the files of one window's log ring (runner_io.LOG_FILES): <window>.log, .log.1 and .log.2."""
+    return [f"{window}.log"] + [f"{window}.log.{n}" for n in range(1, runner_io.LOG_FILES)]
+
+
+# A task's or a conversation's session log and runner folder (runner_io) stay RUNNER_KEEP seconds after their window
+# ended, for `fleet.py logs <agent> <window>` after the end, and at most RUNNER_KEEP_MOST of them stay, the oldest
+# going first (sweep_runners): each one is a ring of at most 3 MiB, and a busy agent runs thousands of tasks. The
+# manager's and the owner chat's stay, one ring each. A person's removal deletes theirs at once (forget_files).
+RUNNER_KEEP = 24 * 3600
+RUNNER_KEEP_MOST = 50
+ENDED_RUNNER = re.compile(r"([TC]-\d{1,12})(?:\.log(?:\.\d)?)?")
+
+
+def sweep_runners(agent, windows, now=None):
+    """Remove the session logs and runner folders of this agent's tasks and conversations whose windows ended
+    (windows: the live ones, by name), RUNNER_KEEP seconds after their last change, and beyond the newest
+    RUNNER_KEEP_MOST at once; returns how many windows' files went. Never through a symbolic link (forget_runner): a
+    link at a name of an ended window, which no helper makes and a session of that window can have left, goes at
+    once, the link alone."""
+    now = time.time() if now is None else now
+    ended, linked = {}, set()   # window -> its newest change; the windows with a link at a name of theirs
+    for root in (os.path.join(HOME, "logs", agent), os.path.join(HOME, "runners", agent)):
+        try:
+            entries = list(os.scandir(root)) if not os.path.islink(root) else []
+        except OSError:
+            entries = []
+        for entry in entries:
+            found = ENDED_RUNNER.fullmatch(entry.name)
+            if not found or found.group(1) in windows:
+                continue
+            if entry.is_symlink() and drop_link(root, entry.name):
+                linked.add(found.group(1))
+                continue
+            paths = [entry.path] + ([os.path.join(entry.path, n) for n in ("inbox", "state.json")]
+                                    if entry.is_dir(follow_symlinks=False) else [])
+            for path in paths:
+                with contextlib.suppress(OSError):
+                    ended[found.group(1)] = max(ended.get(found.group(1), 0), os.lstat(path).st_mtime)
+    newest = sorted(ended, key=lambda w: ended[w], reverse=True)
+    old = [w for n, w in enumerate(newest) if n >= RUNNER_KEEP_MOST or now - ended[w] > RUNNER_KEEP]
+    for window in old:
+        forget_runner(agent, window)
+    return len(linked | set(old))
 
 
 def conversation_command(agent, conf, generation, conversation, url, token, prompt, runtime=None, version=None,
@@ -4166,7 +4252,8 @@ def conversation_command(agent, conf, generation, conversation, url, token, prom
             "--mcp-config", mcp_config_file(agent, window, url, token), "--settings", json.dumps(settings),
             "--append-system-prompt-file", session_file(agent, window, "md", prompt)] + \
         (shlex.split(model_flags(conf)) if own else [])
-    return f"cd {shlex.quote(folder)} && exec " + shlex.join(words + args)
+    # in claude_runner.py: the helper's line for the person's message goes into its inbox (Helper.signal)
+    return f"cd {shlex.quote(folder)} && exec " + claude_runner_words(agent, window) + " " + shlex.join(words + args)
 
 
 CLOSED_NO_UPDATES = "DISABLE_AUTOUPDATER=1"     # Claude Code's own updater, off in a closed session at its pinned version
@@ -4292,6 +4379,11 @@ def chat_thread(record):
     marker = record.get("marker")
     if not marker:
         return None
+    # a chat or a manager in screen_runner.py: the thread that its runner wrote into its record file, which the marker
+    # names (threads.runner_thread); one from before runners: the conversation whose first lines carry the marker
+    thread = runner_thread(str(marker), os.path.expanduser("~")) if THREAD_ID.fullmatch(str(marker)) else None
+    if thread:
+        return thread if codex_threads(thread) else None
     path = CodexFiles(os.path.expanduser("~"), KIT).find(marker, since=float(record.get("started") or 0) - 600)
     found = THREAD_ID.search(os.path.basename(path or "")[-len(".jsonl") - 36:])
     return found.group(0) if path and found else None
@@ -4335,7 +4427,8 @@ def cmd_chat_session(args):
     # The owner names this conversation as the one to continue, so its record takes the start text of now as the one
     # that it began with (standing_text): the helper leaves a record without one. Its tools are not known here, and
     # the helper compares none for a record that names none (Helper.chat_changed). Its parts of the rules are the ones
-    # that the hub names now: a continued Codex chat takes them again as its developer instructions (codex_rules).
+    # that the hub names now: a continued Codex chat takes them again as its developer instructions
+    # (codex_instructions).
     rules = opening_rules(data)
     began = standing_text(agent, rules, chat_instructions(agent, dict(conf, runtime=runtime)))
     save_chat_record(agent, {"generation": data["db"], "marker": None, "session": args.session, "started": time.time(),
@@ -4388,13 +4481,6 @@ def cmd_hook(args):
         pass
 
 
-def hook_waits(agent, task):
-    """True when a permission hook of this task runs on this machine (plan C7): a question on its screen is then the
-    one that the hub carries as a permission prompt, which decide_permission answers."""
-    mark = f" hook permission {agent} {task}"
-    return any(args.rstrip().endswith(mark) for _, _, args, _ in process_table(task, ""))
-
-
 # ---------------------------------------------------------------- the box of a Mac task session
 
 # Architecture plan R21 (1 December 2026). A Mac runs every session of its agent as its one desktop user (AUTONOMY.md,
@@ -4422,9 +4508,11 @@ def hook_waits(agent, task):
 # user: macOS gives a process of that user their arguments and their environment (ps -E), so a task session can read the
 # variables of another window of the agent, its session credential (FLEET_SESSION_TOKEN), GH_TOKEN and another task's
 # access token (CLAUDE_CODE_OAUTH_TOKEN) among them. The other windows' terminals (/dev/ttys*) stay open too: a session
-# can write into the owner chat's terminal, which the helper's watch of its screen reads, and read what the helper types
-# there. And the files that a runner in a box removed before (the prompt, an ACP runner's --mcp-file with its minted
-# credentials and its --system-file, all in SESSIONS) now wait for the sweep, a minute after the window has ended.
+# can write into the owner chat's terminal, which only a person who looks at that window reads, since the helper reads
+# no screen and types no key there (architecture item R18): each runner takes its lines from its own inbox, which the
+# box closes to every other window (mac_task_sandbox_profile, part 3). And the files that a runner in a box removed
+# before (the prompt, an ACP runner's --mcp-file with its minted credentials and its --system-file, all in SESSIONS) now
+# wait for the sweep, a minute after the window has ended.
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 SECURITY = "/usr/bin/security"      # the Mac's Keychain command, which Claude Code runs itself for its sign-in
 MAC_BOX = sys.platform == "darwin"
@@ -4549,22 +4637,38 @@ def mac_box_paths(path):
     Raises Refused for a path that a profile cannot hold: an empty one, one with a control character (its line end
     would end a rule's string and could start a rule of its own), and one with no UTF-8 spelling. A link's target is
     checked in the same way. The profile escapes \\ and " in each string (sbpl_text)."""
-    def checked(text):
-        if not isinstance(text, str) or not text or CONTROL.search(text):
-            raise Refused("a task's sandbox cannot name an empty path or a path with a control character")
-        try:
-            text.encode("utf-8")
-        except UnicodeEncodeError:
-            raise Refused("a task's sandbox cannot name a path that is not UTF-8") from None
-        return text
-
-    given = os.path.abspath(os.path.expanduser(checked(path)))
+    given = os.path.abspath(os.path.expanduser(mac_box_checked(path)))
     found = []
     for one in (given, os.path.realpath(given)):
         for form in (one, one[len(MAC_DATA):] if one.startswith(MAC_DATA + "/") else MAC_DATA + one.rstrip("/")):
-            if checked(form) not in found:
+            if mac_box_checked(form) not in found:
                 found.append(form)
     return found
+
+
+def mac_box_checked(text):
+    """`text` when a profile can hold it as a path (mac_box_paths), else Refused."""
+    if not isinstance(text, str) or not text or CONTROL.search(text):
+        raise Refused("a task's sandbox cannot name an empty path or a path with a control character")
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise Refused("a task's sandbox cannot name a path that is not UTF-8") from None
+    return text
+
+
+def mac_box_names(path):
+    """Each spelling that a rule names (mac_box_paths) of a path whose last name a task session can make a symbolic
+    link (its task's folder, its runner folder and log ring, its outputs, its TMPDIR): each spelling of its folder,
+    with that last name as it is, never resolved. A link that a session of an earlier box left there is so named as
+    the link, which the kernel never compares (it resolves each link), and what it points to opens nothing in the next
+    box (architecture item R18, round 7: a task that made its runner folder a link to ~ opened the home, the owner
+    chat's transcript and inbox among it, to the next box of its window)."""
+    given = os.path.abspath(os.path.expanduser(mac_box_checked(path))).rstrip("/")
+    folder, name = os.path.split(given)
+    if not name:
+        return mac_box_paths("/")
+    return [os.path.join(form, name) for form in mac_box_paths(folder or "/")]
 
 
 def sbpl_text(text):
@@ -4618,7 +4722,12 @@ def mac_task_sandbox_profile(window, session, workspace=None, records=False, hom
        changes the env file or the profile of another start before its shell reads it; and a session reads only its
        own (MAC_BOX_OWN_FILES of `agent` and `window`), so none reads another window's MCP configuration and its
        credential. The folder's own metadata stays open, and its list closed: realpath(3) of a session's own file
-       read the metadata of each folder on its way, and failed without it (macOS 27).
+       read the metadata of each folder on its way, and failed without it (macOS 27). And the runners' control folders
+       and logs (~/.fleet/runners and ~/.fleet/logs of `home`, runner_io), which carry what the helper's tmux carried
+       before (architecture item R18): no session reads or writes another window's, so none gives the owner chat, the
+       manager or another task a line through its inbox, or reads what another session did; the runner of this window,
+       which runs in its box (mac_box_command), reads and writes its own folder and its own log ring (`agent` and
+       `window`), also in a confined box, whose runner takes each line from its inbox once and says its state there.
     4. What no task session reads, writes, links, clones or reaches by a socket, after every rule that allows, so that
        no rule above opens it again: MAC_SECRET_FOLDERS and MAC_SECRET_FILES of `home`.
     5. What a program outside every box runs or reaches later, which no session writes, links or moves: MAC_NO_WRITE
@@ -4645,11 +4754,14 @@ def mac_task_sandbox_profile(window, session, workspace=None, records=False, hom
         with contextlib.suppress(KeyError):         # the user's own home, when HOME names another folder
             homes.append(pwd.getpwuid(os.getuid()).pw_dir)
 
-    def spelled(paths):
+    def spelled(paths, spell=mac_box_paths):
         found = []
         for path in paths:
-            found += [form for form in mac_box_paths(path) if form not in found]
+            found += [form for form in spell(path) if form not in found]
         return found
+
+    def named(paths):           # a name that a session can make a link: never resolved (mac_box_names)
+        return spelled(paths, mac_box_names)
 
     def rule(words, filters):
         return f"({words} {' '.join(filters)})"
@@ -4671,8 +4783,10 @@ def mac_task_sandbox_profile(window, session, workspace=None, records=False, hom
                    ([os.path.join(root, name) for root in codex_homes for name in MAC_CONFINED_CODEX] if confined
                     else []))
     tmux = spelled(mac_tmux_folders(env))
-    own = spelled([workspace]) if workspace is not None else []
-    closed = folders + files + projects + rollouts + boxes + kept + tmux
+    fleet_home = os.path.join(home, ".fleet")     # HOME of `home`
+    runners = spelled([os.path.join(fleet_home, "runners"), os.path.join(fleet_home, "logs")])     # runner_io's two
+    own = named([workspace]) if workspace is not None else []
+    closed = folders + files + projects + rollouts + boxes + runners + kept + tmux
     if any(mac_box_overlaps(mine, other) for mine in own for other in closed):
         raise Refused("a task's folder cannot hold, or sit in, a folder that its sandbox denies")
     held = []
@@ -4688,10 +4802,16 @@ def mac_task_sandbox_profile(window, session, workspace=None, records=False, hom
         "(allow default)"]
     if confined:
         outputs, homes = os.path.join(KIT if kit is None else kit, "outputs"), spelled(homes)
-        # a place that is a home or holds one (a TMPDIR or a CODEX_HOME of ~) would open the whole home again
-        writable = [path for path in spelled([os.path.join(outputs, window)] + codex_homes +
-                                             ([env["TMPDIR"]] if env.get("TMPDIR") else []))
-                    if not any((one.rstrip("/") + "/").startswith(path.rstrip("/") + "/") for one in homes)]
+
+        def opens_home(path):
+            # a place that is a home or holds one (a TMPDIR or a CODEX_HOME of ~) would open the whole home again
+            return any((one.rstrip("/") + "/").startswith(path.rstrip("/") + "/") for one in homes)
+        # the task's outputs: its name in each spelling of outputs, never resolved (a confined session can leave a link
+        # at outputs/<window> or at its TMPDIR, mac_box_names), and none in an outputs that is a home or holds one
+        writable = [path for path in named([os.path.join(outputs, window)])
+                    if not opens_home(os.path.dirname(path)) and not opens_home(path)]
+        writable += [path for path in spelled(codex_homes) + named([env["TMPDIR"]] if env.get("TMPDIR") else [])
+                     if path not in writable and not opens_home(path)]
         lines += [
             "; 0. A primary task of the app-server runner: it writes only where workspace-write let it, and in the",
             ";    system's temporary folders and devices, but in no home there.",
@@ -4725,6 +4845,20 @@ def mac_task_sandbox_profile(window, session, workspace=None, records=False, hom
         lines.append(rule("allow file-read*", [
             f'(require-all (subpath {sbpl_text(path)}) (regex #"/{mine}\\.{window}\\.[0-9a-f]+\\.({names})$"))'
             for path in boxes]))
+    lines += [
+        "; 3b. The runners' control folders and logs: only this window's own read and written.",
+        rule("deny file-read* file-write* file-link file-clone", subpaths(runners)),
+        rule("allow file-read-metadata", [f"(literal {sbpl_text(path)})" for path in runners])]
+    if agent is not None:
+        # the window's own names in each spelling of their folders, which no session writes: never the real path of
+        # the window's folder or log, where a session of an earlier box of this window can leave a link (mac_box_names)
+        folder, log = runner_io.window_dir(agent, window, fleet_home), runner_io.log_path(agent, window, fleet_home)
+        logs = [os.path.join(os.path.dirname(log), name) for name in runner_log_names(window)]
+        lines += [
+            rule("allow file-read-metadata",
+                 [f"(literal {sbpl_text(path)})" for path in spelled([os.path.dirname(folder), os.path.dirname(log)])]),
+            rule("allow file-read* file-write*",
+                 subpaths(named([folder])) + [f"(literal {sbpl_text(path)})" for path in named(logs)])]
     lines += [
         "; 4. What no task session reads, writes, links, clones or reaches by a socket: after each rule that allows.",
         rule("deny file-read* file-write* file-link file-clone",
@@ -4913,12 +5047,17 @@ def mac_box_command(command, profile, values=None, agent=None, window=None):
     with which each task command starts its program, which also sets MAC_BOX_MARK and CLOSED_NO_UPDATES (the box closes
     Claude Code's installed versions, so its updater would only fail there). The box then runs `env`, which runs the
     program, each in place of the one before, so the window's process is the program, as before
-    (Helper.task_work). values: {NAME: value} that the session gets from its env file as well (mac_sign_in), added to
-    the file that the command reads, else in one of its own: never in the command. Raises Refused for a command of
-    another shape: no task session starts outside its box."""
+    (Helper.task_work). A Claude task's command starts claude_runner.py itself, with its `env` and Claude Code after
+    its "--" (claude_runner_words, architecture item R18): the box and its `env` go before the runner, which then runs
+    in the box, and Claude Code, its child, with the runner's environment, in the same box. values: {NAME: value} that
+    the session gets from its env file as well (mac_sign_in), added to the file that the command reads, else in one of
+    its own: never in the command. Raises Refused for a command of another shape: no task session starts outside its
+    box."""
     found = ENV_FILE_HEAD.match(command)
     head = found.group(0) if found else ""
     rest = command[len(head):]
+    if rest.startswith(shlex.join([sys.executable, os.path.join(KIT, "claude_runner.py")]) + " "):
+        rest = "env " + rest
     if not rest.startswith("env "):
         raise Refused("this task's start command has no shape that its sandbox knows")
     if values and found:
@@ -5003,10 +5142,17 @@ def mac_task_box(agent, window, session, command, workspace=None, runtime=None, 
     there but its own few, so no session changes the profile or the env file of a start that has not read it yet. The
     session's sign-in from the Keychain comes with its env file (mac_sign_in), renewed outside the box first when it
     runs out soon. Raises Refused while the self-test has not passed (mac_box_ready), for a sign-in that has ended or
-    that its renewal left running out, or for a profile or a command that the box cannot take."""
+    that its renewal left running out, or for a profile or a command that the box cannot take. The folder of the
+    runner's log ring is made here, outside the box, whose runner makes none (mac_task_sandbox_profile, part 3); its
+    control folder the helper makes new before each window (Helper.start). A symbolic link that an earlier box of
+    this window left at its runner folder, a name of its log ring or its outputs goes first, the link alone
+    (drop_window_links): the profile never names what such a link points to (mac_box_names), and no step of the helper
+    or of the runner goes through it."""
     if not MAC_BOX:
         return command
     mac_box_ready()
+    os.makedirs(os.path.dirname(runner_io.log_path(agent, window, HOME)), mode=0o700, exist_ok=True)
+    drop_window_links(agent, window)
     signed = mac_sign_in(runtime)
     profile = mac_task_sandbox_profile(window, session, workspace=workspace,
                                        records=bool(runtime_fact(runtime, "names_own_records")), agent=agent,
@@ -5204,10 +5350,12 @@ def manager_start(agent, conf, generation, token, fresh=False):
                 keep = dict(record, session=found) if record.get("session") != found else None
             # A continued conversation gets no first prompt, so it needs no brief either: that session has what it
             # worked out. The brief is for the one that starts cold. A Codex thread takes its rules again with each
-            # start, as its developer instructions: the parts that it began with, from its record (codex_rules).
+            # start, as its developer instructions: the parts that it began with, from its record (codex_instructions).
+            # a Codex thread's runner keeps naming its record file by the window's marker (codex_runner_start)
             return (session_command(agent, conf, MANAGER_START.format(agent=agent, resume=""), session=found,
                                     token=token, resume=True, env=env,
-                                    rules=opening_rules(record) if runtime == "codex" else None), window, keep,
+                                    rules=opening_rules(record) if runtime == "codex" else None,
+                                    marker=window if runtime == "codex" else None), window, keep,
                     "it continues its recorded conversation")
         note = "a new conversation: the recorded start never began one"
     session, new = str(uuid.uuid4()), None
@@ -5238,7 +5386,7 @@ def manager_window(session):
         if name == "manager":
             window, _, start = rest.partition("\t")
             try:
-                words = launch_words(start)
+                words = runtime_words(launch_words(start))
             except ValueError:
                 words = []
             return window, os.path.basename(words[0]) if words else ""
@@ -5373,32 +5521,6 @@ def team_runtime(agent):
         return None
 
 
-def limit_menu(runtime, path):
-    """True when a session's conversation file ends with its usage limit: the question that its screen shows then is
-    the runtime's usage-limit menu. The helper never answers that menu (one of its choices buys extra usage), but a
-    switch may close the session without an answer: nothing is chosen, and the conversation stays."""
-    return limit_record(runtime, path) is not None
-
-
-def limit_record(runtime, path):
-    """The usage-limit record that a session's conversation file ends with, or None (limit_menu); its resets_at is the
-    provider's reset, when it gave one."""
-    if not path or runtime not in MANAGER_RUNTIMES:
-        return None
-    try:
-        with open(path, "rb") as stream:
-            stream.seek(max(0, os.path.getsize(path) - 256 * 1024))
-            rows = complete_rows(stream.read())
-    except OSError:
-        return None
-    translator, last = Translator(runtime), None
-    for row in rows:
-        for record in translator.records(row):
-            if record.get("type") not in ("session", "model", "result"):
-                last = record           # the last thing that the session did
-    return last if last and last.get("type") == "error" and last.get("code") == "usage_limit" else None
-
-
 HANDOVER_MAX = 256      # message ids in one runtime's list of a hand-over: the hub takes no more (hub.HANDOVER_MAX)
 READ_HEAD = re.compile(r"\AUnread messages: (M-\d+(?:, M-\d+)*)\.\n")     # the first line of a read answer
 FLEET_READ = "mcp__fleet__read_messages"
@@ -5417,10 +5539,9 @@ def read_ids(value):
     return [int(i) for i in re.findall(r"\d+", head.group(1))] if head else []
 
 
-def reads_its_screen(runtime):
-    """Whether the helper reads this provider's idle input line and its turn records as facts (plan C5): when a
-    window takes its first line, when it reached an idle point, when an old session retires, when a delivered task's
-    window closes and when an interrupt took. Only Claude Code's are read; another provider keeps its clocks."""
+def reads_its_turns(runtime):
+    """Whether the helper reads this provider's turn records as facts (plan C5): when a delivered task's window
+    closes. Only Claude Code's records say a turn after a delivery; another provider's window closes at once."""
     return runtime == "claude"
 
 
@@ -6149,7 +6270,6 @@ class Helper:
         self.typed_at = {}        # {window: when its last signal was typed}, a model call of its session (restart_fresh)
         self.chat_wait = {}       # the count on the proof of the owner chat's oldest unread message (chat_proof)
         self.started_as = {}      # {window: the @fleet_attempt that this helper started it with} (window_attempt)
-        self.closed_due = False   # the manager's session closed at a question, and the hub has not heard it (tell_closed)
         self.keyed, self.enrolled_at = False, None      # owner API 1.12: it has its agent key; its last try to get one (enroll)
         self.key_by_server = False      # the hub takes no key from this helper: its server service registers it
         # plan P0 (feature update_between_turns): (the task windows whose turn runs, by the hub's reading at the latest
@@ -6228,12 +6348,9 @@ class Helper:
         self.start_waits = {}           # {event id: (seconds, monotonic time of the next try)} of failed task events
         self.step = None                # (name, task or None, monotonic start) of the main loop's step now (doing)
         self.start_reports = {}         # {task: the last start failure told to the hub} (report_start)
-        self.screens = {}               # {window: {"last", "class", "told"}} of the screen watch (watch_screens)
+        self.screens = {}               # {window: {"class", "told", "wid", "idle_run"}} of the watch (watch_runners)
         self.model_list = None          # the latest good reading of the runtime's model list (runs)
-        self.last_class = {}            # {window: the class its screen had when it went}
-        # runtime gaps C1, C2: {window: when this helper closed it at a question that nobody reads} (stuck_allowed), and
-        # the hub's end of the manager's usage limit, from its answer to the limit's report (report_limit)
-        self.stuck_closed, self.manager_limit_until = {}, None
+        self.last_class = {}            # {window: the class its runner's state had when it went}
         if self.worker:
             # what the helper passes to a session when it starts, the owner's default included (requested_now)
             self.tailer = Tailer(conf.get("runtime", ""), self.task_windows,
@@ -6298,7 +6415,8 @@ class Helper:
             if not (re.fullmatch(r"T-\d+", window) or CONVERSATION_WINDOW.fullmatch(window) or window == "owner-chat"):
                 continue
             target = f"={self.session}:={window}"
-            if not now and (window in turns or self.typed_at.get(window, float("-inf")) >= at or self.working(target)):
+            if not now and (window in turns or self.typed_at.get(window, float("-inf")) >= at or
+                            self.turn_running(window)):
                 continue
             before = self.task_work(window, "", keep_runtime=False)
             tmux("kill-window", "-t", target)
@@ -6315,180 +6433,162 @@ class Helper:
         if not self.step or self.step[:2] != (name, task):
             self.step = (name, task, time.monotonic())
 
-    def watch_screens(self):
-        """The screen watch (plan C2): read the screen of each live window after each poll, and keep its class when
-        two readings in a row agree. A question of the session's own that appears on a task's or the manager's screen
-        is told to the hub once, and once again when it goes (Handler.helper_dialog), so the requester learns of it
-        when it shows and not only when a message must be typed, and the manager's banner goes when the question does.
-        The first agreed reading of a window says its state either way, so a hub that holds a question from before
-        this helper started hears that it went. A running screen that stopped moving is told the same way: "frozen"
-        once, and "moving" once when it changes again.
-
-        Runtime gaps C1 and C2 (helper feature stuck_screens): nobody sits at these screens. A task window's report
-        names its attempt, and with a question whether the session stood still since the question showed (no record
-        and no running turn on its screen), on which the hub starts the task once more; its runtime's usage-limit menu
-        is told as "limit", which the hold covers. The manager's session and an owner chat or a conversation window
-        that stand still at a question close once instead (stuck_manager, close_stuck), and a window of the same name
-        that replaces a closed one starts with a watch of its own."""
-        if getattr(self, "closed_due", False):
-            self.tell_closed()
-        r = tmux("list-windows", "-t", f"={self.session}:", "-F", "#{window_name}\t#{window_id}\t#{@fleet_attempt}")
-        live = {name: (wid, attempt) for name, wid, attempt in
-                ((line.split("\t") + ["", ""])[:3] for line in (r.stdout.split("\n") if r.returncode == 0 else []))
-                if name and name != "home"}
+    def watch_runners(self):
+        """The session watch (plan C2), after each poll: what the runner of each live window says of its session
+        (runner_io), kept as a class: "running" (a turn runs or the session starts), "idle" (no turn runs and its
+        runner took every line that the helper gave it), or "unknown" (no runner says it). The first line, a line told
+        again (idle_since), a delivered task's close (closing), a free conversation slot and a switch's retirement read
+        it. Until architecture item R18 (1 December 2026) this read each window's screen with tmux: a question of the
+        session's own, its usage-limit menu, a running turn by a vendor's hint, a frozen loop by a counter that stood
+        still, and it closed a standing session that stood at a question nobody read (runtime gaps C1, C2). A runner
+        shows no question: a permission request goes to the hub (ask_permission) or is refused, a usage limit ends the
+        turn with its record, and its state says when a turn runs. Its first reading of a window tells the hub once,
+        for the manager and a task, that no question shows and that it moves (Handler.helper_dialog "gone" and
+        "moving"), so that a mark of a helper from before runners clears; a task window's report names its attempt. A
+        window that runs no runner is closed between two turns, on proof (retire_unrun). A state that says "ended"
+        and names another process than the window's own (its pane's) is a closed window's of the same name, and says
+        nothing of this one (runner_io.live_state)."""
+        r = tmux("list-windows", "-t", f"={self.session}:", "-F",
+                 "#{window_name}\t#{window_id}\t#{@fleet_attempt}\t#{window_activity}\t#{pane_pid}\t"
+                 "#{pane_start_command}")
+        live = {}
+        for line in r.stdout.split("\n") if r.returncode == 0 else []:
+            name, wid, attempt, activity, pid, start = (line.split("\t", 5) + [""] * 5)[:6]
+            if name and name != "home":
+                live[name] = (wid, attempt, start, activity, int(pid) if pid.isdigit() else None)
         for window in [w for w in self.screens if w not in live]:
             self.last_class[window] = self.screens.pop(window).get("class")     # for report_start
-        for window, (wid, attempt) in live.items():
-            r = tmux("capture-pane", "-p", "-t", f"={self.session}:={window}")
-            if r.returncode != 0:
-                continue
+        self.retire_unrun(live)
+        for window, (wid, attempt, _, _, pid) in live.items():
             seen = self.screens.get(window)
             if seen is None or seen.get("wid") != wid:
-                seen = self.screens[window] = {"last": None, "class": None, "told": None, "wid": wid}
-            number = attempt.rpartition(":")[2]
-            attempt = int(number) if re.fullmatch(r"T-\d+", window) and re.fullmatch(r"[1-9]\d{0,8}", number) else None
-            reading = screen_class(r.stdout)
-            if reading == "question" and window not in STANDING_WINDOWS and self.runner(f"={self.session}:={window}"):
-                # The review of 29 October 2026: a runner prints its agent's own words as they come, and nothing in it
-                # asks on its screen, so a "1. Yes" or an "Esc to cancel" there is no question
+                seen = self.screens[window] = {"class": None, "told": None, "wid": wid, "idle_run": 0}
+            state = runner_state(self.agent, window, pid)
+            if state is None or state["state"] == "ended":
                 reading = "unknown"
-            # "frozen" (plan C2): the same running screen as the reading kept in `still`, FROZEN_GAP seconds or more
-            # after it, with its counter and no new record, on a runtime whose counter was read live
-            # (lifecycle.RUNTIMES "screen_counter"). A change of screen or of records starts the comparison again.
-            at, records, still = time.monotonic(), self.records_at(window), seen.get("still")
-            tail = "\n".join(r.stdout.rstrip().split("\n")[-15:])
-            if reading == "running" and runtime_fact(self.conf.get("runtime"), "screen_counter") and \
-                    COUNTER.search(tail) and still and still[0] == r.stdout and still[2] == records:
-                if at - still[1] >= FROZEN_GAP:
-                    reading = "frozen"
+            elif state["state"] == "idle" and not runner_io.waiting(runner_folder(self.agent, window)):
+                reading = "idle"
             else:
-                seen["still"] = (r.stdout, at, records)
-            # Runtime gaps C1: a question stands still from its first reading while no record comes, and a record
-            # starts that again. A screen's class is a guess (screen_class), so no window closes on one while its
-            # records move or its screen shows a running turn.
-            quiet = reading == "question" and seen["last"] == "question" and seen.get("asked") == (records,) and \
-                not WORKING.search(tail)
-            if reading != "question" or seen["last"] != "question" or seen.get("asked") != (records,):
-                seen["asked"] = (records,) if reading == "question" else None
-            agreed, seen["last"] = reading == seen["last"], reading
-            if not agreed:
-                seen["idle_run"] = 0
-                continue                # one reading: the next one must agree
+                reading = "running"
             seen["class"] = reading
             seen["idle_run"] = seen.get("idle_run", 0) + 1 if reading == "idle" else 0
             if reading == "idle":
                 self.idle_at[window] = time.monotonic()
-            if window != "manager" and not re.fullmatch(r"T-\d+", window):
-                if quiet and (window == "owner-chat" or CONVERSATION_WINDOW.fullmatch(window)) and \
-                        seen.get("closing") != (records,):
-                    seen["closing"] = (records,)        # one try while nothing moves
-                    self.close_stuck(window)            # runtime gaps C2
+            if seen["told"] or reading == "unknown" or not (window == "manager" or re.fullmatch(r"T-\d+", window)):
                 continue
-            if seen.get("frozen") != (reading == "frozen"):
-                # told once when it stops moving, and once when it moves again (Handler.helper_dialog); the first
-                # agreed reading says it either way, so a mark from before this helper started clears
-                try:
-                    code, _ = http("POST", f"/helper/dialog/{self.agent}/{window}",
-                                   screen_report("frozen" if reading == "frozen" else "moving", attempt), timeout=10)
-                except (urllib.error.URLError, OSError, ValueError):
-                    code = None         # told at the next round
-                if code in (200, 400):  # 400: a hub without these kinds, which is not asked again
-                    seen["frozen"] = reading == "frozen"
-            menu = None
-            if reading == "question":       # runtime gaps C1: read again only when its records changed
-                if seen.get("menu_at") != (records,):
-                    seen["menu"], seen["menu_at"] = self.window_limit(window), (records,)
-                menu = seen["menu"]
-            kind = "gone" if reading != "question" else "limit" if menu else "shown"
-            if window == "manager" and kind != "gone":
-                if self.manager_seen_old is not None and self.manager_seen_old[2] is not None:
-                    continue            # the previous runtime's session, which its switch closes at a question too
-                if kind == "limit" and self.limit_over(menu):
-                    kind = "shown"          # its limit is over: the menu is a question that nobody answers now
-                if kind == "shown" and not quiet:
-                    continue                # told when it stands still, unless it is closed then: no flag before it
-                if kind == "shown" and seen.get("closing") != (records,):
-                    seen["closing"] = (records,)        # one try while nothing moves
-                    if self.stuck_manager():
-                        if not menu:        # its question reached nobody, which the hub tells its next session
-                            self.closed_due = True
-                            self.tell_closed()
-                        continue
-            told = "shown still" if kind == "shown" and quiet else kind
-            if seen["told"] == told:
-                continue
-            if kind == "shown" and window != "manager" and hook_waits(self.agent, window):
-                continue                # plan C7: the hub carries this question as a permission prompt
+            number = attempt.rpartition(":")[2]
+            attempt = int(number) if re.fullmatch(r"T-\d+", window) and re.fullmatch(r"[1-9]\d{0,8}", number) else None
             try:
-                code, _ = http("POST", f"/helper/dialog/{self.agent}/{window}",
-                               screen_report(kind, attempt, quiet if kind == "shown" else None), timeout=10)
-                if code == 400 and kind == "limit":     # a hub before runtime gaps C1: a question, as before
-                    code, _ = http("POST", f"/helper/dialog/{self.agent}/{window}",
-                                   screen_report("shown", attempt, quiet), timeout=10)
+                codes = [http("POST", f"/helper/dialog/{self.agent}/{window}", screen_report(kind, attempt),
+                              timeout=10)[0] for kind in ("moving", "gone")]
             except (urllib.error.URLError, OSError, ValueError):
                 continue                # told at the next round
-            if code == 200:
-                seen["told"] = told
+            if all(code in (200, 400) for code in codes):     # 400: a hub without these kinds, not asked again
+                seen["told"] = "gone"
 
-    def records_at(self, window):
-        """When a record file of this window's sessions last changed, or None when it has none yet: a screen that does
-        not change is frozen only when its session wrote nothing between the two readings (watch_screens), and a
-        question stands still only while its session writes nothing (runtime gaps C1, C2)."""
-        try:
-            return max((os.path.getmtime(p) for p in self.record_files(window)), default=None)
-        except OSError:
-            return None
-
-    def record_files(self, window):
-        """The record files of a window's sessions: the record reader's (a task, a tools-on conversation and the
-        manager), else for runtime gaps C2 an owner chat's recorded conversation and a closed conversation's own
-        transcripts, which its folder's Claude project holds and no other session writes there."""
-        tailer = getattr(self, "tailer", None)
-        if tailer:
-            with tailer.lock:
-                paths = [f.path for f in tailer.feeds.values() if f.name == window and f.path]
-            if paths:
-                return paths
-        runtime = self.conf.get("runtime")
-        if window == "owner-chat" and runtime in MANAGER_RUNTIMES:
+    def retire_unrun(self, live):
+        """A window of this helper's own names (OWN_WINDOW) that runs no runner started before architecture item R18,
+        and can take no line and no cancel. It closes only on positive proof that no turn runs in it: two readings
+        (unrun_reading) at least RETIRE_QUIET seconds apart that are the same, each one a proof by itself. Without one
+        the window stays, and the next round reads it again (Round 2 of R18: until then a window with no record feed,
+        or no turn in the hub's reading, counted as idle, and the update cut a closed conversation, or a manager whose
+        feed had not caught up, in the middle of its turn). Never a standing window of another runtime, which a runtime
+        switch closes with its own care (retire_old_chat, retire_old_manager). Its session starts again in a runner as
+        after any close: the manager at the next round on its recorded conversation, the owner chat on its own, and a
+        task by the hub's next attempt (plan C6). live: {window: (id, attempt, start, activity, pane pid)}."""
+        readings = self.__dict__.setdefault("unrun_readings", {})      # window -> (its reading, when it was read)
+        for window in [w for w in readings if w not in live]:
+            readings.pop(window)
+        for window, (wid, _, start, activity, _) in live.items():
+            if not OWN_WINDOW.fullmatch(window):
+                continue
             try:
-                session = (load_chat_record(self.agent, runtime) or {}).get("session")
-            except Refused:
-                return []
-            if runtime == "claude":
-                return [p for p in [claude_chat_file(session)] if p]
-            return codex_threads(session) if THREAD_ID.fullmatch(str(session or "")) else []
-        if CONVERSATION_WINDOW.fullmatch(window):
-            root = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
-            folder = os.path.join(root, "projects", re.sub(r"[^A-Za-z0-9-]", "-",
-                                                           os.path.realpath(os.path.join(CHATS, window[2:]))))
-            return [p for p in glob.glob(os.path.join(folder, "*.jsonl")) if not os.path.islink(p)]
-        return []
+                words = launch_words(start)
+            except ValueError:
+                continue
+            if not words or runner_start(words):
+                continue
+            if window in STANDING_WINDOWS and \
+                    os.path.basename((runtime_words(words) or [""])[0]) != self.conf.get("runtime"):
+                continue                # the previous runtime's: a switch closes it (retire_old_chat and _manager)
+            reading, first = self.unrun_reading(window, wid, activity), readings.get(window)
+            if reading is None:
+                readings.pop(window, None)          # no proof now: the comparison starts again
+                continue
+            if first is None or first[0] != reading:
+                readings[window] = (reading, time.monotonic())
+                continue
+            if time.monotonic() - first[1] < RETIRE_QUIET:
+                continue
+            readings.pop(window, None)
+            if tmux("kill-window", "-t", wid).returncode != 0:
+                continue
+            if window == "manager":
+                self.manager_due = True         # it starts again in the next round (manage)
+            elif window == "owner-chat":
+                self.chat_started = None        # closed here: not a start that ended (start_chat)
+            self.say(f"{window}: it started before its session ran in a runner, so no line can reach it; it closed "
+                     f"between two turns and starts again in a runner")
 
-    def last_call(self, window):
-        """When a session of this window last made a model call, by its record files (claude_context, codex_context),
-        or None when none shows one."""
-        calls = []
-        for path in self.record_files(window):
-            seen = (codex_context if os.path.basename(path).startswith("rollout-") else claude_context)(path)
-            if seen:
-                calls.append(seen[2])
-        return max(calls, default=None)
-
-    def window_limit(self, window):
-        """The usage-limit record that the newest record file of this window ends with (limit_record), or None: the
-        question on its screen is then its runtime's usage-limit menu (runtime gaps C1)."""
-        try:
-            paths = sorted(self.record_files(window), key=os.path.getmtime)
-        except OSError:
+    def unrun_reading(self, window, wid, activity):
+        """One reading of a window from before runners (retire_unrun): what of it would move while a turn runs, or
+        None when this reading proves nothing. It is a proof when:
+        - tmux gives the time of the window's last output (window_activity): a terminal turn of Claude Code or Codex
+          repaints its elapsed counter each second while it runs, a long command included, and an idle one draws
+          nothing;
+        - each record feed of the window has a file, has read it to its end, and shows no turn that runs, no turn's
+          end that waits and no background work (background_open);
+        - for a task or a conversation, the hub has read the turns since the last line went to it, and names none in
+          this window (running_turns);
+        and then the reading holds that time, the place of each feed, the size and time of each record file (the
+        feeds' own, the owner chat's conversation file, a closed conversation's transcripts: unrun_files) and the
+        time of the last line that went to it."""
+        if not str(activity or "").isdigit():
             return None
-        return limit_record(self.conf.get("runtime"), paths[-1]) if paths else None
+        typed = self.typed_at.get(window)
+        if window not in STANDING_WINDOWS:
+            turns, at = self.hub_turns if self.hub_turns else (None, float("inf"))
+            if turns is None or window in turns or (typed is not None and typed >= at):
+                return None
+        feeds = self.feeds_of(window)
+        places = []
+        for feed in feeds:
+            if not feed.path or feed.translator.turn or feed.translator.ending:
+                return None
+            try:
+                if feed.offset < os.path.getsize(feed.path):
+                    return None             # its records are not read to the end
+            except OSError:
+                return None
+            places.append((feed.path, feed.offset))
+        if self.background_open(window):
+            return None
+        stamps = []
+        for path in sorted({p for p, _ in places} | set(self.unrun_files(window))):
+            try:
+                info = os.stat(path)
+                stamps.append((path, info.st_size, info.st_mtime_ns))
+            except OSError:
+                stamps.append((path, None, None))
+        return wid, activity, tuple(sorted(places)), tuple(stamps), typed
 
-    def limit_over(self, menu):
-        """True when the usage limit behind the manager's menu is over (runtime gaps C1): by the provider's reset in its
-        record, else by the end of the hub's hold, from its answer to the limit's report (report_limit)."""
-        reset = menu.get("resets_at") or self.manager_limit_until
-        return isinstance(reset, (int, float)) and time.time() >= reset
+    def unrun_files(self, window):
+        """The record files of a window from before runners that no feed reads (unrun_reading): the owner chat's
+        conversation file, and a closed conversation's transcripts in its folder's project (as forget_files finds
+        them). A closed conversation of Codex has its terminal's output only."""
+        if window == "owner-chat":
+            path = self.chat_binding(self.conf.get("runtime"), self.window_generation(window))
+            return [path] if path else []
+        if not CONVERSATION_WINDOW.fullmatch(window) or self.feeds_of(window):
+            return []
+        claude = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+        project = os.path.join(claude, "projects", re.sub(r"[^A-Za-z0-9-]", "-", os.path.join(
+            os.path.realpath(CHATS), window[len("C-"):])))
+        try:
+            return [e.path for e in os.scandir(project) if e.name.endswith(".jsonl")
+                    and e.is_file(follow_symlinks=False)] if not os.path.islink(project) else []
+        except OSError:
+            return []
 
     def background_open(self, window):
         """True while a session of this window has background work open by its own records: an async subagent or
@@ -6505,66 +6605,6 @@ class Helper:
         # A Codex subagent is a spawn call with its thread that is still open (threads.Translator.codex_activity)
         return any(t.pending or t.shells or t.background or t.inside() or
                    any(thread and call in t.open for call, thread in t.agents.items()) for t in translators)
-
-    def stuck_allowed(self, window):
-        """Runtime gaps C1, C2: a standing window that this helper closed at a question closes so again only after a
-        session of it made a model call since (last_call): a question that each new session shows at its start, before
-        its first call, is closed one time and then left, for the manager's flag."""
-        closed = self.stuck_closed.get(window)
-        return closed is None or (self.last_call(window) or 0) > closed
-
-    def tell_closed(self):
-        """The hub hears that the manager's session closed at a question that reached nobody, at each round until it
-        answers: a word lost while the hub restarts would leave the next session untold, as the frozen word is kept."""
-        try:
-            code, _ = http("POST", f"/helper/dialog/{self.agent}/manager", screen_report("closed"), timeout=10)
-        except (urllib.error.URLError, OSError, ValueError):
-            code = None
-        if code is not None and code < 500:
-            self.closed_due = False
-
-    def stuck_manager(self):
-        """Runtime gaps C1 for the standing manager session, whose screen stood still at a question since it showed:
-        nobody sits at that screen, so its helper closes it, and its watch starts it again on the same conversation
-        (manage). One time for each started session until it made a model call (stuck_allowed), the bound that
-        restart_fresh keeps too. Not while a workflow or a background command of it runs (background_open), nor while
-        a start or a runtime switch replaces that session anyway. True when it closed it."""
-        if self.conf.get("role") != "manager" or not self.stuck_allowed("manager") or self.background_open("manager"):
-            return False
-        if self.manager_due or self.manager_left or self.manager_retiring is not None or self.outdated() or \
-                self.window_runtime("manager") != self.conf.get("runtime"):
-            return False
-        with contextlib.suppress(subprocess.CalledProcessError, Refused):
-            tmux("kill-window", "-t", f"={self.session}:=manager")
-        self.stuck_closed["manager"], self.manager_due = time.time(), True
-        self.say("manager: its session stood at a question on its screen, which nobody reads, so it starts again on "
-                 "the same conversation")
-        return True
-
-    def close_stuck(self, window):
-        """Runtime gaps C2: an owner chat or a conversation window whose screen stood still at a question since it
-        showed. Nobody sits there, no line can be typed while it shows, and the hub has no turn state of these windows,
-        so the chat would stay deaf for good and two such conversation windows would take every slot of the agent
-        (CONVERSATION_WINDOWS). It closes one time, and not again until a session of it made a model call
-        (stuck_allowed). The owner chat starts again with the hub's recap (keep_chat, start_chat), and the person's
-        next message starts a conversation window whose prompt carries it. True when it closed the window."""
-        if not self.stuck_allowed(window) or self.background_open(window):
-            return False
-        if window == "owner-chat" and (self.retired_left or self.window_runtime(window) != self.conf.get("runtime")):
-            return False                # the previous runtime's chat closes the switch's way (retire_old_chat)
-        if window != "owner-chat" and self.conversation_kind(window) in ("tools", None) and \
-                hook_waits(self.agent, "conversation"):
-            return False                # plan C7: the hub carries this question as a permission prompt
-        with contextlib.suppress(subprocess.CalledProcessError, Refused):
-            tmux("kill-window", "-t", f"={self.session}:={window}")
-        self.stuck_closed[window] = time.time()
-        if window == "owner-chat":      # a new conversation with the hub's recap, and no start that ended
-            self.chat_fresh, self.chat_started = True, None
-        else:
-            self.conversation_seen.pop(window, None)
-        self.say(f"{window}: it stood at a question on its screen, which nobody reads, so it is closed; it starts "
-                 f"again with the hub's recap")
-        return True
 
     def presence(self):
         """The presence thread: a ping while the main loop is inside a step, with the window list when tmux answers.
@@ -6650,7 +6690,7 @@ class Helper:
         returns the names that were doubled.
 
         Every command of this helper names a window by its exact name ("=fleet-dev:=owner-chat"), and tmux refuses
-        an exact name that two windows have: capture-pane and send-keys fail, so nothing can be typed into either,
+        an exact name that two windows have: a command that names one fails, so nothing could be typed into either,
         while show-options and set-option still act on the first. On 12 November 2026 an agent had two owner chat
         windows for eight hours (windows says how the second one started), its helper wrote "inbox signal gone" at
         each poll, and the owner's message waited until a person closed one by hand.
@@ -6672,8 +6712,8 @@ class Helper:
             elif name == "owner-chat":
                 self.chat_started = None        # closed here: not a start that ended (start_chat)
             doubled.append(name)
-            self.say(f"{name}: {len(same)} windows had this name, and tmux types into none of them then; the helper "
-                     f"closed {', '.join(closed) or 'none (tmux refused)'}, and one window of it starts again")
+            self.say(f"{name}: {len(same)} windows had this name, and no command reaches either of them by it; the "
+                     f"helper closed {', '.join(closed) or 'none (tmux refused)'}, and one window of it starts again")
         return doubled
 
     def sweep_places(self):
@@ -7700,7 +7740,8 @@ class Helper:
         """Remove this agent's session files that no window names any more, a minute after they were made. The file of
         a task window's GitHub tokens (tokens_file) is named by no start command: it stays while its window lives, and
         goes at the first sweep after its window ended, with no minute's wait, so that no token of a task that ended
-        stays on the disk. A start writes it in this thread just before its window starts, so no sweep comes between."""
+        stays on the disk. A start writes it in this thread just before its window starts, so no sweep comes between.
+        Then the session logs and runner folders of the tasks and conversations that ended (sweep_runners)."""
         with TOKENS_LOCK:               # never between a renewal's look at the windows and its write (renew_tokens)
             windows = self.started()
             if windows is None:
@@ -7709,13 +7750,16 @@ class Helper:
             try:
                 names = os.listdir(SESSIONS)
             except OSError:
-                return
+                names = []
             for name in names:
                 path, window = os.path.join(SESSIONS, name), tokens_window(self.agent, name)
                 if name.startswith(self.agent + ".") and name not in used and window not in windows:
                     with contextlib.suppress(OSError):
                         if window or time.time() - os.lstat(path).st_mtime > 60:
                             os.remove(path)
+        # the session logs and runner folders of tasks and conversations that ended (sweep_runners). A start makes
+        # its window's folder new in this thread just before its window starts (Helper.start), so no sweep comes between
+        sweep_runners(self.agent, windows)
         if runtime_fact(self.conf.get("runtime"), "driver") == "acp":
             sweep_acp_folders(self.conf.get("runtime"))     # and the own folders of sessions whose windows ended
 
@@ -7795,8 +7839,8 @@ class Helper:
 
     def chat_record_rules(self, runtime):
         """The parts of the rules that this agent's recorded owner chat began with (its record's rules), or None: a
-        continued Codex chat takes them again as its developer instructions (codex_rules). A record that cannot be read
-        gives none, as chat_resume, which read it just before, would have started a new chat."""
+        continued Codex chat takes them again as its developer instructions (codex_instructions). A record that cannot
+        be read gives none, as chat_resume, which read it just before, would have started a new chat."""
         try:
             return opening_rules(load_chat_record(self.agent, runtime) or {})
         except Refused:
@@ -7935,7 +7979,7 @@ class Helper:
 
     def manager_came_up(self):
         """Owner-contact plan B3: the session that this helper started last came up when the hub says that it listed
-        its tools since its start, or when its screen showed its empty input line since then. Facts, and no clock: that
+        its tools since its start, or when its runner said idle since then. Facts, and no clock: that
         ends a run of failed starts (manager_start_failed)."""
         mark = self.manager_mark
         if mark and (self.listed.get("manager", 0) > mark[0] or self.idle_at.get("manager", 0) > mark[1]):
@@ -7982,21 +8026,31 @@ class Helper:
         with lifecycle.session_start() if lifecycle else contextlib.nullcontext():     # never during a Fleet update
             if needs:
                 self.sync_checkout(config_head)     # task windows only; never while a Fleet update runs
+            # The window's runner starts with a control folder that is new: no message or state of the closed window
+            # of this name reaches it, and no link that its session left there (runner_io.reset). Before the window
+            # starts, so that a line that the helper gives it before its runner runs waits in its inbox; and before its
+            # command, whose box on a Mac names that folder (mac_task_box).
+            runner_io.reset(runner_folder(self.agent, name))
             if callable(command):               # a task's command reads team.json of the checkout (integration_env)
                 command = command()
-            # The first signal waits until the session can take it (first_line_due): a runtime's first screen can be
-            # its own question (Claude Code's workspace trust), and a line typed before its input box is up is not
-            # sent (ENTER_LATER). Before the window starts, so that a window whose start tmux did not confirm, and
-            # which runs (start_manager keeps it), waits too. What the screen watch read under this name was the
-            # closed window's: the sign-in thread closes the manager's (restart_after_login), and with no watch
-            # between that and this start, its idle readings made the new session's first line due at once.
+            # A runner takes its first line at once and keeps it until its program can take it, but a program whose
+            # first prompt waits for the fleet's tools (first_line_due). What the session watch read under this name
+            # was the closed window's.
             self.signalled[name] = time.monotonic()
             self.ready_base[name] = self.listed.get(name, 0)
             self.lines.pop(name, None)
+            first = first_line_of(command)
+            if first:
+                # its runner gives the session the helper's line as its first turn (--first-line): it counts as told,
+                # and the line for the same messages is not given again (signal). No first line waits for it, so the
+                # poll does not name it as a window at its empty prompt (first_lines, hub.first_line_waits)
+                self.lines[name] = {"wid": None, "ids": None, "at": time.monotonic(), "retold": False,
+                                    "reported": False, "text": first, "wall": time.time()}
+                self.ready_base.pop(name, None)
             # for a tmux that takes no option below (window_attempt)
             self.__dict__.setdefault("started_as", {})[name] = f"{generation}:{attempt}"
             if name in self.screens:
-                self.last_class[name] = self.screens.pop(name).get("class")     # as watch_screens keeps it
+                self.last_class[name] = self.screens.pop(name).get("class")     # as watch_runners keeps it
             standing = name == "manager" and session      # its session id is its link to its conversation record
             if standing:
                 start_window(self.session, name, command, {"@fleet_session": session})
@@ -8066,34 +8120,26 @@ class Helper:
             publishers[key].start()
 
     def first_line_due(self, window):
-        """True when a window that this helper started can take its first line (plan C5). A Claude session's screen
-        must show its empty input line first, at the screen watch's latest agreed reading of this window: then it is
-        due when the hub says its session listed its tools on its own route since the start, or when that line showed
-        at IDLE_READINGS readings in a row (a session whose Fleet tools never come: its first turn then runs without
-        them, and the turn-end check sees it). The listing alone is not enough: Claude Code lists its tools during its
-        start, before its input box is up, and a line typed then is not sent (ENTER_LATER). A runner's window has no
-        input box, and its listing is enough. A runtime whose idle screen the helper cannot read gets it at its
-        listing, or after SIGNAL_GAP seconds. A window started before this helper ran is due at once.
-
-        **A screen that the helper cannot read holds no first line for ever.** The manager's session and the owner
-        chat take their first line SIGNAL_GAP seconds after their start at the latest, as a runtime with no readable
-        screen does: on 5 November 2026 a new version of Claude Code drew its empty input line in another way, no
-        screen read idle any more, and the first line of every new session waited without an end. A line typed
-        before the input box is up gets its Enter again (ENTER_LATER), and none is typed over a question.
+        """True when a window that this helper started can take its first line (plan C5). A runner takes a line at once
+        and keeps it until its program can take it (runner_io): Claude Code in print mode connects its MCP servers
+        before its first turn, and the Codex and ACP runners start a turn only on a thread or a session that is there.
+        So until architecture item R18 (1 December 2026) the first line waited for a screen: for Claude Code's empty
+        input line and the hub's listing, or SIGNAL_GAP seconds; now it goes at once. A window started before this
+        helper ran is due at once too.
 
         **A program that needs the fleet's tools at its first prompt gets its first line at the listing only** (the
         AI providers spec, section 6 item 6): a task window of a runtime whose ACP adapter has first_prompt_waits.
-        Neither SIGNAL_GAP nor idle readings make it due, because such a session would never have the fleet's tools.
         Each call is one poll at which a message waits for the window (signal); at NO_LISTING_POLLS of them with no
-        listing since its start, the helper types acp_programs.NO_LISTING into it once, and it never gets a first
-        line after that: its runner ends the start with the cause, and the next start counts anew."""
+        listing since its start, the helper gives its runner the word acp_programs.NO_LISTING once (kind
+        "no_listing"), and it never gets a first line after that: its runner ends the start with the cause, and the
+        next start counts anew."""
         if window not in self.ready_base:
             return True
         listed = self.listed.get(window, 0) > self.ready_base[window]
         runtime = self.conf.get("runtime")
         if re.fullmatch(r"T-\d+", window) and \
                 acp_programs.adapter(runtime_fact(runtime, "acp_adapter")).first_prompt_waits:
-            counts = self.__dict__.setdefault("unlisted", {})       # {window: (its start, polls, word typed)}
+            counts = self.__dict__.setdefault("unlisted", {})       # {window: (its start, polls, word given)}
             start, polls, told = counts.get(window) or (None, 0, False)
             if start != self.signalled.get(window):                 # Helper.start marks each start of the window
                 start, polls, told = self.signalled.get(window), 0, False
@@ -8103,23 +8149,15 @@ class Helper:
                 return True
             polls += 1
             if polls >= NO_LISTING_POLLS and not told:
-                # a window that tmux did not type into (gone, or scrolled back) gets the word at the next poll
-                told = type_into(self.session, window, acp_programs.NO_LISTING, asks=False) == "typed"
+                # a window whose runner is gone gets the word at the next poll
+                told = send_line(self.agent, window, acp_programs.NO_LISTING, kind="no_listing") == "typed"
                 if told:
                     self.say(f"{window}: its program did not list the fleet's tools at {polls} polls; its runner ends "
                              f"the start with that cause, and no prompt goes")
             counts[window] = (start, polls, told)
             return False
-        idle = (self.screens.get(window) or {}).get("idle_run", 0)
-        if reads_its_screen(self.conf.get("runtime")):
-            due = idle >= (1 if listed else IDLE_READINGS) or \
-                bool(listed and re.fullmatch(r"T-\d+", window) and self.runner(f"={self.session}:={window}")) or \
-                window in STANDING_WINDOWS and time.monotonic() - self.signalled.get(window, 0) >= SIGNAL_GAP
-        else:
-            due = listed or idle >= IDLE_READINGS or time.monotonic() - self.signalled.get(window, 0) >= SIGNAL_GAP
-        if due:
-            self.ready_base.pop(window)
-        return due
+        self.ready_base.pop(window)
+        return True
 
     def first_lines(self, names):
         """The poll's `first` (plan P0): the task windows of `names` (look_known) that this helper started and typed no
@@ -8131,10 +8169,7 @@ class Helper:
         return f"&first={','.join(waiting)}" if waiting else ""
 
     def idle_since(self, window, at):
-        """True when the window reached an idle point after `at`: its screen showed its empty input line (the screen
-        watch), or, for a runtime whose idle screen the helper cannot read, RESIGNAL_FIRST seconds passed."""
-        if not reads_its_screen(self.conf.get("runtime")):
-            return time.monotonic() - at >= RESIGNAL_FIRST
+        """True when the window's runner said that its session is idle after `at` (the session watch, watch_runners)."""
         return self.idle_at.get(window, 0) > at
 
     def want(self, window, event):
@@ -8157,14 +8192,15 @@ class Helper:
         """Tell one session that the hub holds messages for it. ids: the pending events that want the signal.
 
         Each line is one more model turn over the session's whole context, so lines follow the session's own facts
-        and never a clock (plan C5). Its first line goes when it can take it (first_line_due). Then one untaken line
-        at a time: while the session has read nothing that its last line told and has not been idle since, no new
-        line goes, also for a new message; an input box that still holds that line gets its Enter once more at the
-        poll, ENTER_LATER times at most, and the line is not typed again. A line whose messages are still unread at
-        the session's next idle point is told once more, and one still not taken after that is reported to the hub
-        once (Handler.helper_dialog, kind "untaken"); nothing is typed again because of time. A standing session is
-        not typed into while a turn runs (STANDING_WINDOWS): it reads once more at the end of the turn. A new window
-        (its tmux id) knows nothing of earlier lines. A manager session that a message finds cold and long is not told
+        and never a clock (plan C5). Its first line goes when it can take it (first_line_due), into its runner's
+        inbox (send_line): no key goes into a window. A runner that gave its session the helper's line as its first
+        turn (Helper.start) has told it for the messages of the first poll that wants it. Then one untaken line at a
+        time: while the session has read nothing that its last line told and has not been idle since, no new line
+        goes, also for a new message. A line whose messages are still unread at the session's next idle point is
+        told once more, and one still not taken after that is reported to the hub once (Handler.helper_dialog, kind
+        "untaken"); nothing is told again because of time. A standing session gets no line while a turn runs
+        (STANDING_WINDOWS): it reads once more at the end of the turn. A new window (its tmux id) knows nothing of
+        earlier lines. A manager session that a message finds cold and long is not told
         at all: it starts again on a new conversation, and that one is told (restart_fresh).
 
         The memory of a line told twice is this process's own, and a new helper, or the end of a release run whose
@@ -8177,17 +8213,12 @@ class Helper:
         r = tmux("display-message", "-p", "-t", target, "#{window_id}")
         wid, ids = (r.stdout.strip() if r.returncode == 0 else ""), frozenset(ids)
         line = self.lines.get(window)
+        if line and line["wid"] is None and line["ids"] is None:
+            line["wid"], line["ids"] = wid, ids     # the runner's own first line (Helper.start) told these messages
         if line and (line["wid"] != wid or not line["ids"] <= ids):
             line = None             # a new window, or the session read what the line told: it took it
         if line and not self.idle_since(window, line["at"]):
-            # its last line is not taken yet, and the session has not been idle since: a box that still holds it gets
-            # its Enter at this poll (ENTER_LATER), and a runner's window, which has no box, gets nothing
-            if line["box"] and line["enters"] < ENTER_LATER and enter_again(target, line["text"]):
-                line["enters"] += 1
-                if line["enters"] == 1:
-                    self.say(f"{window}: its line is still in its input box; it gets Enter again at each poll, "
-                             f"{ENTER_LATER} times at most")
-            return
+            return                  # its last line is not taken yet, and the session has not been idle since
         if line and line["retold"]:
             if not line["reported"]:
                 # owner-contact plan B3: the manager's session starts fresh for it first, and the report says so; a
@@ -8232,26 +8263,16 @@ class Helper:
                 return              # a new window starts at the next poll, and its session reads the message
         except Exception as e:      # a check that fails never keeps a message from a session: it is told as before
             self.say(f"{window}: the check for a cold session failed ({type(e).__name__})")
-        text = (CONVERSATION_SIGNAL if CONVERSATION_WINDOW.fullmatch(window) else
-                f'New fleet messages. Call read_messages(task_id="{window}") now.'
-                if self.worker and window != "owner-chat" else CHAT_SIGNAL)
-        # A runner's window prints its agent's own words and never asks, so its line is typed whatever it shows
-        runner = bool(re.fullmatch(r"T-\d+", window) and self.runner(target))
-        # before the typing, which waits for its Enter: a turn that its provider refuses at once ends inside that wait,
-        # and its records' clock must not read it as older than its own line (report_limit, the untaken report)
+        text = signal_text(window, self.worker)
+        # before the line: a turn that its provider refuses at once can end before the next look, and its records'
+        # clock must not read it as older than its own line (report_limit, the untaken report)
         wall = time.time()
-        if runner:
-            got = type_into(self.session, window, text, asks=False)
-        else:
-            got = type_into(self.session, window, text)
+        got = send_line(self.agent, window, text)
         self.signalled[window] = time.monotonic()
         if got == "typed":
             self.typed_at[window] = time.monotonic()
             self.lines[window] = {"wid": wid, "ids": ids, "at": time.monotonic(), "retold": line is not None,
-                                  "reported": False, "text": text, "box": not runner, "enters": 0,
-                                  "wall": wall}
-        # "asks": its screen shows a question, which the screen watch tells (watch_screens). Until runtime gaps C1 this
-        # told it too, before the watch could say whether the session stood still or showed its usage-limit menu.
+                                  "reported": False, "text": text, "wall": wall}
         self.say(f"{window}: inbox signal {got}{' again' if line else ''}; only read_messages acknowledges delivery")
 
     def fresh_untaken(self, target, ids):
@@ -8260,29 +8281,29 @@ class Helper:
         starts it again on a new conversation with the hub's brief (the start of restart_fresh), so the owner hears of
         it only when that start fails or the fresh session leaves its line untaken too: one time until the messages of
         that line are read (handle_events). True when it closed the window. None when not now, and a later poll asks
-        again: a session with a turn or a question on its screen or background work of its own still moves and is
-        never closed, and a start or a switch replaces it anyway. False otherwise, and the hub hears of the line as
-        before: that session is the fresh one already, it runs another runtime, or tmux gives no screen of it."""
+        again: a session whose runner says that a turn runs or starts, or with background work of its own, still moves
+        and is never closed, and a start or a switch replaces it anyway. False otherwise, and the hub hears of the line
+        as before: that session is the fresh one already, it runs another runtime, or no runner says its state."""
         if self.conf.get("role") != "manager" or self.manager_untaken is not None or \
                 self.window_runtime("manager") != self.conf.get("runtime"):
             return False
         if self.manager_due or self.manager_left or self.manager_retiring is not None or self.outdated() or \
                 self.background_open("manager"):
             return None
-        screen = tmux("capture-pane", "-p", "-t", target)
-        if screen.returncode != 0:
-            return False
-        if shows_question(screen.stdout) or WORKING.search("\n".join(screen.stdout.rstrip().split("\n")[-15:])):
-            return None
+        state = turn_state(self.agent, "manager")
+        if state is None:
+            return False                # no runner says how it is: the hub hears of the line as before
+        if state != "idle":
+            return None                 # a turn runs or it starts: a later poll asks again
         with contextlib.suppress(subprocess.CalledProcessError, Refused):
             tmux("kill-window", "-t", target)
         self.manager_untaken, self.manager_due, self.manager_fresh = frozenset(ids), True, True
         return True
 
     def turn_runs(self, window, target):
-        """A standing session runs a turn only when its screen shows one and, for the manager, its own records have
-        no turn end after its last prompt: if either says idle, it is idle (plan C5)."""
-        if not self.working(target):
+        """A standing session runs a turn only when its runner says so and, for the manager, its own records have no
+        turn end after its last prompt: if either says idle, it is idle (plan C5)."""
+        if not self.turn_running(window):
             return False
         if window == "manager":
             feeds = [f for f in self.tailer.feeds.values() if f.name == "manager"]
@@ -8546,8 +8567,8 @@ class Helper:
         keeps). So the start that follows is a new conversation, and the same holds for a chat whose rules,
         instructions or profile changed, and one time for a record that does not say what its conversation began
         with (chat_changed). Never a chat that this helper began with what a start gives now, also when its record
-        could not be written; only between two turns, never while a turn runs or a question waits on its screen; and
-        never a chat without a record of this generation."""
+        could not be written; only between two turns, when its runner says idle; and never a chat without a record of
+        this generation."""
         runtime, target = self.conf.get("runtime"), f"={self.session}:=owner-chat"
         tools = chat_tools(getattr(self, "chat_served", None))
         if runtime not in MANAGER_RUNTIMES:
@@ -8562,10 +8583,8 @@ class Helper:
         changed = self.chat_changed(record) if record and record.get("generation") == generation else ""
         if not changed:
             return False
-        screen = tmux("capture-pane", "-p", "-t", target)
-        if screen.returncode != 0 or shows_question(screen.stdout) or \
-                WORKING.search("\n".join(screen.stdout.rstrip().split("\n")[-15:])):
-            return False                # a turn runs, a question waits or it cannot be read: at a later poll
+        if not self.between_turns("owner-chat"):
+            return False                # a turn runs, it starts, or its runner says nothing: at a later poll
         tmux("kill-window", "-t", target, check=True)
         self.chat_started = None        # a chat closed for its tools is not a start that ended (start_chat)
         self.say(f"owner-chat: {changed}, so it starts again on a new conversation")
@@ -8661,6 +8680,8 @@ class Helper:
                 tools = " locked, for a person's work" if data.get("mode") == LOCKED_MODE else \
                     " with the agent's own tools" if data.get("closed") is False else ""
                 self.say(f"{window}: conversation session started{tools}; the agent's read and reply are still pending")
+                if window in self.lines:    # its runner's first turn is the helper's line for this message (start)
+                    self.want(window, ev["id"])
             else:
                 self.want(window, ev["id"])     # it stays pending until the session reads it (plan C5)
         elif kind == "task":
@@ -8684,7 +8705,7 @@ class Helper:
                 # (a new attempt), also after a restart of this helper; this one says what it saw.
                 seen = self.last_class.get(task)
                 self.report_start(task, "its window ended before its session read the task" +
-                                  (f" (its screen showed: {seen})" if seen else ""))
+                                  (f" (its runner said: {seen})" if seen else ""))
             elif task not in self.look_sure():
                 session = str(uuid.uuid4())     # a new id for every start, so a repeated start never reuses one
                 # an app-server task's runner reads the account's list itself at its start (screen_runner
@@ -8737,6 +8758,8 @@ class Helper:
                 self.start(task, command, extra.get("attempt",1), extra.get("generation",""), session, needs=needs,
                            config_head=extra.get(lifecycle.CONFIG_HEAD))     # the hub's own commit (design P3)
                 self.say(f"{task}: session started, attempt {extra.get('attempt',1)}")
+                if task in self.lines:      # its runner's first turn is the helper's line for this event (start)
+                    self.want(task, ev["id"])
                 # plan C6: the ack says only "started once"; the event stays pending until the session reads it
                 try:
                     code, _ = http("POST", f"/helper/ack/{self.agent}", {"ids": [ev["id"]]})
@@ -9135,14 +9158,11 @@ class Helper:
             return                      # a start or a switch is already going to give it the current list
         target = f"={self.session}:=manager"
         # As restart_fresh: never a window of another runtime, which the switch closes with its own care
-        # (retire_old_manager), and never a session with a question on its screen, which a new conversation would
-        # lose (the restart before 13 November 2026 continued the conversation, and the question with it).
+        # (retire_old_manager), and only between two turns, when its runner says idle.
         if self.window_runtime("manager") != self.conf.get("runtime") or self.background_open("manager"):
             return                      # nothing of this runtime to close, or a workflow or a command: a later round
-        screen = tmux("capture-pane", "-p", "-t", target)
-        if screen.returncode != 0 or shows_question(screen.stdout) or \
-                WORKING.search("\n".join(screen.stdout.rstrip().split("\n")[-15:])):
-            return                      # it cannot be read, a question waits or a turn runs: at a later round
+        if not self.between_turns("manager"):
+            return                      # a turn runs, it starts, or its runner says nothing: at a later round
         with contextlib.suppress(subprocess.CalledProcessError, Refused):
             tmux("kill-window", "-t", target)
         self.lifecycle.tools_changed = False
@@ -9197,11 +9217,9 @@ class Helper:
         if self.window_runtime(window) != runtime:
             return False
         r = tmux("display-message", "-p", "-t", target, "#{@fleet_session}\t#{@fleet_account}\t#{pane_start_command}")
-        screen = tmux("capture-pane", "-p", "-t", target)
-        if r.returncode != 0 or screen.returncode != 0 or shows_question(screen.stdout) or \
-                WORKING.search("\n".join(screen.stdout.rstrip().split("\n")[-15:])) or self.background_open(window):
-            return False                # unknown, a question waits on its screen, a turn runs, or background work
-                                        # (a workflow or a command, whose records are their own): not now
+        if r.returncode != 0 or not self.between_turns(window) or self.background_open(window):
+            return False                # unknown, a turn runs or starts, or background work (a workflow or a
+                                        # command, whose records are their own): not now
         session, account, start = (r.stdout.rstrip("\n").split("\t", 2) + ["", "", ""])[:3]
         if window == "manager" and runtime == "claude" and start.strip() and \
                 "CLAUDE_CODE_AUTO_COMPACT_WINDOW=" not in start and not self.compact_restarted:
@@ -9305,15 +9323,13 @@ class Helper:
     def window_reuse(self, target, window):
         """The session reuse rule (plan P9.10) for a task window or a tools-on conversation window of this agent's
         runtime, from the session's own records: (reuse, why, attempt), or None when the window is no terminal session
-        of that runtime, a question or a turn is on its screen, or it cannot be read."""
+        of that runtime, its runner does not say that it is between two turns, or it cannot be read."""
         runtime = self.conf.get("runtime")
         if runtime_fact(runtime, "driver") != "terminal" or self.window_runtime(window) != runtime:
             return None
         r = tmux("display-message", "-p", "-t", target,
                  "#{@fleet_session}\t#{@fleet_attempt}\t#{@fleet_needs}\t#{@fleet_account}\t#{pane_start_command}")
-        screen = tmux("capture-pane", "-p", "-t", target)
-        if r.returncode != 0 or screen.returncode != 0 or shows_question(screen.stdout) or \
-                WORKING.search("\n".join(screen.stdout.rstrip().split("\n")[-15:])):
+        if r.returncode != 0 or not self.between_turns(window):
             return None
         session, attempt, needs, account, start = (r.stdout.rstrip("\n").split("\t", 4) + [""] * 5)[:5]
         attempt = attempt.rpartition(":")[2]
@@ -9323,7 +9339,7 @@ class Helper:
             path = claude_chat_file(session)
             seen = claude_context(path) if path else None
         else:
-            path = CodexFiles(os.path.expanduser("~"), KIT).find(session)
+            path = codex_rollout(session)
             seen = codex_context(path) if path else None
         if seen:            # a signal typed less than one cache lifetime ago counts as a model call
             typed = time.time() - (time.monotonic() - self.typed_at.get(window, float("-inf")))
@@ -9721,11 +9737,10 @@ class Helper:
         for r in batch["events"]:
             if r["type"] == "error" and r.get("code") == "usage_limit" and r.get("ts") and \
                     (r.get("resets_at") or time.time() - r["ts"] < 900):
-                code, held = http("POST", f"/helper/limit/{self.agent}",   # the hub holds only its runtime's limit
+                code, _ = http("POST", f"/helper/limit/{self.agent}",      # the hub holds only its runtime's limit
                                   {"resets_at": r.get("resets_at"), "runtime": self.conf.get("runtime")}, timeout=10)
                 if code != 200:
                     return code, {}
-                self.manager_limit_until = held.get("until") if isinstance(held, dict) else None   # limit_over
                 self.say(f"manager: usage limit reported to the hub, reset {r.get('resets_at')}")
         turn = {"session": batch.get("session"), "running": self.manager_turn.get("session") == batch.get("session")
                 and self.manager_turn.get("running", False)}
@@ -9776,41 +9791,39 @@ class Helper:
         return 200, {"last_seq": max([0] + [r["seq"] for r in batch["events"]])}
 
     def runner(self, target):
-        """True for a task window in the runner (app_server_task: every screen task, and each task of a Codex agent
-        with the app-server start policy), which runs screen_runner.py instead of a terminal CLI. The window's
-        @fleet_needs decides; a window started before that option existed is judged by its launch argv: after env
-        and its NAME=value words, the program's first argument must be the runner script. A Claude task's settings
-        and prompt can name the file too, so no substring decides."""
-        r = tmux("show-options", "-wv", "-t", target, "@fleet_needs")
-        needs = r.stdout.strip() if r.returncode == 0 else ""
-        if needs and app_server_task(self.conf, needs):
-            return True
-        if needs and runtime_fact(self.conf.get("runtime"), "driver") == "terminal":
-            return False                    # a terminal runtime's task window runs its own CLI
+        """True for a window that runs one of the fleet's runners (RUNNER_SCRIPTS), by its launch words: since
+        architecture item R18 every window that this helper starts for a session. A Claude task's settings and prompt
+        can name such a file too, so no substring decides."""
         try:
             words = launch_words(tmux("display-message", "-p", "-t", target, "#{pane_start_command}").stdout)
         except ValueError:
             return False
-        return len(words) >= 2 and os.path.basename(words[1]) in ("screen_runner.py", "acp_runner.py")
+        return runner_start(words)
 
-    def working(self, target):
-        """Both Claude Code and Codex show "esc to interrupt" while a turn runs. A screen that tmux did not give in
-        time says nothing, so it counts as a turn that runs: each caller that closes a session, takes an update or
-        counts an interrupt as done when no turn runs waits then (a conversation that runs another way now, the
-        previous runtime's chat, the helper's and the runtimes' updates, a Pause). The manager's restart for its tools
-        reads its screen itself, and waits at a screen that tmux did not give (restart_for_tools)."""
-        r = tmux("capture-pane", "-p", "-t", target)
-        return r.returncode == 124 or \
-            r.returncode == 0 and bool(WORKING.search("\n".join(r.stdout.rstrip().split("\n")[-15:])))
+    def turn_running(self, window, agent=None):
+        """True while the runner of a window says that a turn runs or that its session is starting (runner_io). A
+        window whose runner wrote no state counts as running too: a runner that has not started yet, and a window
+        from before runners (retire_unrun closes those between turns). So each caller that closes a session, takes an
+        update or counts an interrupt as done waits then (a conversation that runs another way now, the previous
+        runtime's chat, the helper's and the runtimes' updates, a Pause). agent: another agent's window, of the same
+        user (runtimes_busy). No screen is read (architecture item R18): until then a screen that showed "esc to
+        interrupt" counted as a running turn."""
+        return turn_state(agent or self.agent, window) in (None, "running", "starting")
+
+    def between_turns(self, window):
+        """True when the runner of a window says that its session is idle: no turn runs, none starts, and its program
+        took its last line (runner_io). A window whose runner says nothing is never between turns here."""
+        return turn_state(self.agent, window) == "idle"
 
     def update_busy(self):
         """True while this helper's Fleet update waits (Lifecycle busy): a check or a login job that runs in it, the
         previous runtime's manager session that closes, or a task window whose turn runs. Plan P0: a session between
-        turns survives the helper's restart and the update of its checkout, and the new helper types its next line,
-        so a task window keeps the update waiting only while a turn runs in it: by the hub's reading at the latest
-        poll (running_turns, the rule that a release waits for), a line typed into it since that reading, or its own
-        screen. A window in the runner, which runs Fleet's own code, waits as before, and so does every task window
-        while the hub gives no reading (an older hub, or a poll that failed) or tmux gives no list."""
+        turns survives the helper's restart and the update of its checkout, and the new helper gives its runner its
+        next line (runner_io, whose inbox and state keep their form from one release to the next), so a task window
+        keeps the update waiting only while a turn runs in it: by the hub's reading at the latest poll (running_turns,
+        the rule that a release waits for), a line given to it since that reading, or its runner's own state. Every
+        task window waits while the hub gives no reading (an older hub, or a poll that failed) or tmux gives no
+        list."""
         if self.outside > 0 or self.manager_lock is not None:
             return True
         names = self.look_known()
@@ -9825,9 +9838,7 @@ class Helper:
             return True
         turns, at = self.hub_turns
         for window in windows:
-            target = f"={self.session}:={window}"
-            if window in turns or self.typed_at.get(window, float("-inf")) >= at or self.runner(target) or \
-                    self.working(target):
+            if window in turns or self.typed_at.get(window, float("-inf")) >= at or self.turn_running(window):
                 return True
         return False
 
@@ -9844,7 +9855,7 @@ class Helper:
             if not session.startswith("fleet-") or window == "home":
                 continue
             if session.startswith(LOGIN_SESSION % "") or re.fullmatch(r"T-\d+", window) or \
-                    self.working(f"={session}:={window}"):
+                    self.turn_running(window, session[len("fleet-"):]):
                 return True
         return False
 
@@ -9856,7 +9867,7 @@ class Helper:
             return None
         r = tmux("display-message", "-p", "-t", f"={self.session}:={window}", "#{pane_start_command}")
         try:
-            words = launch_words(r.stdout) if r.returncode == 0 else []
+            words = runtime_words(launch_words(r.stdout)) if r.returncode == 0 else []
         except ValueError:
             words = []
         if not words and window not in self.look():         # it closed meanwhile
@@ -10127,9 +10138,8 @@ class Helper:
         runs the previous runtime, as retire_old_chat closes a chat. The start lock is held from the first reading of
         that session until every process of it has ended, so that no start runs meanwhile. It closes only when its
         conversation and record stay for a switch back (manager_keeps), after two readings at least RETIRE_QUIET
-        seconds apart with no running turn, the same screen and the same conversation file time. A question on its
-        screen, its runtime's usage-limit menu (limit_menu) included, closes with it unanswered: nobody sits at that
-        screen, and the switch waited for a person until the second review of 29 October 2026. True once this
+        seconds apart with no running turn by its runner, the same count of ended turns and the same conversation file
+        time; at once at its runner's idle state when nothing moved. True once this
         helper closed it and its processes have ended: then the new runtime's session is due. The session's processes
         are kept in a file from just before the close until they have ended (save_closing), so that this holds across
         a restart of the helper. When the owner closes that session by hand meanwhile, the switch goes on in the same
@@ -10233,27 +10243,21 @@ class Helper:
                 return False            # a start of the manager session runs now: read again at the next round
         if keeps:
             note_begun(self.agent, old, session)    # its file is there: a later start that misses it stops
-        screen = tmux("capture-pane", "-p", "-t", target)
-        asks = screen.returncode == 0 and shows_question(screen.stdout)
-        if asks and limit_menu(old, keeps):     # its runtime's usage-limit menu: the close answers nothing in it
-            self.say_manager(f"manager: the session of the previous runtime ({old}) waits in its usage-limit menu; it "
-                             f"closes without an answer there, so that no choice of that menu is made")
-        elif asks:      # the second review of 29 October 2026: nobody sits at that screen, and a close answers nothing
-            self.say_manager(f"manager: the session of the previous runtime ({old}) shows a question on its screen, "
-                             f"which nobody reads; it closes without an answer when it stays quiet")
-        if screen.returncode != 0 or WORKING.search("\n".join(screen.stdout.rstrip().split("\n")[-15:])):
+        state = runner_state(self.agent, "manager")
+        if state is not None and state["state"] in ("running", "starting"):
             self.manager_retiring = None
             return False
         try:
-            mark = (screen.stdout, os.path.getmtime(keeps) if keeps else None)
+            mark = ((state or {}).get("turns"), os.path.getmtime(keeps) if keeps else None)
         except OSError:
             self.manager_retiring = None
             return False
         if self.manager_retiring is None or self.manager_retiring[1] != mark:
             self.manager_retiring = (time.monotonic(), mark)
             return False
-        # as retire_old_chat: a Claude session retires at its own turn end, another runtime after RETIRE_QUIET
-        idle = reads_its_screen(old) and (self.screens.get("manager") or {}).get("class") == "idle"
+        # as retire_old_chat: a session retires at its own turn end, when its runner says idle, and else after
+        # RETIRE_QUIET seconds in which nothing moved (a window from before runners, whose state nothing says)
+        idle = (self.screens.get("manager") or {}).get("class") == "idle"
         if not idle and time.monotonic() - self.manager_retiring[0] < RETIRE_QUIET:
             return False
         # Also what earlier readings saw: a process that this reading misses (it left the pane) still ends.
@@ -10419,7 +10423,7 @@ class Helper:
                 # b5-privacy.md, R7: people are apart now, so a window with this agent's own tools ends at once, in
                 # the middle of a turn too: its shell must not read another person's work
                 why = "its person's work runs locked now"
-            elif switched and not self.working(f"={self.session}:={window}"):
+            elif switched and not self.turn_running(window):
                 why = "its conversation runs another way now"
             elif self.conversations is not None:
                 if int(window[2:]) in self.conversations:
@@ -10450,10 +10454,11 @@ class Helper:
 
     def retire_old_chat(self):
         """After a runtime switch, close the owner chat window that still runs the previous runtime, but only when it
-        is quiet: two readings at least RETIRE_QUIET seconds apart that show no running turn, the same screen and the
-        same conversation file time. A chat that is still finishing (for example after tell_owner) goes on, and so
-        does a chat without a recorded conversation or with a program that cannot be read: the hub holds new chats
-        until this window and every process of it are gone. Its conversation and record stay for a switch back."""
+        is quiet: two readings at least RETIRE_QUIET seconds apart in which its runner says idle, with the same count
+        of ended turns and the same conversation file time. A chat that is still finishing (for example after
+        tell_owner) goes on, and so does a chat without a recorded conversation or with a program that cannot be read:
+        the hub holds new chats until this window and every process of it are gone. Its conversation and record stay
+        for a switch back."""
         if self.retired_left:           # processes of the closed chat that did not end yet: the existing cleanup
             quiet, _, left = self.quiesce("owner-chat", "", keep_runtime=False, also=self.retired_left)
             self.retired_left = {} if quiet else self.task_work("owner-chat", "", False, also=self.retired_left)
@@ -10462,7 +10467,8 @@ class Helper:
                 self.lifecycle.report()
             return
         old, target = self.window_runtime("owner-chat"), f"={self.session}:=owner-chat"
-        if old in (None, self.conf.get("runtime")) or self.working(target):
+        if old in (None, self.conf.get("runtime")) or \
+                turn_state(self.agent, "owner-chat") in ("running", "starting"):    # none: by the quiet rule below
             self.retiring = None
             return
         binding = self.chat_binding(old, self.window_generation("owner-chat"))
@@ -10478,17 +10484,16 @@ class Helper:
                 self.say(problem)
             return
         try:
-            mark = (tmux("capture-pane", "-p", "-t", target).stdout, os.path.getmtime(binding))
+            mark = ((runner_state(self.agent, "owner-chat") or {}).get("turns"), os.path.getmtime(binding))
         except OSError:
             self.retiring = None
             return
         if self.retiring is None or self.retiring[1] != mark:
             self.retiring = (time.monotonic(), mark)
             return
-        # A Claude chat retires at its own turn end: the screen watch agreed on its idle input line and nothing moved
-        # since the last reading (plan C5). A runtime whose idle screen the helper cannot read keeps RETIRE_QUIET.
-        idle = reads_its_screen(old) and (self.screens.get("owner-chat") or {}).get("class") == "idle"
-        if not idle and time.monotonic() - self.retiring[0] < RETIRE_QUIET:
+        # A chat retires at its own turn end: its runner says idle and nothing moved since the last reading (plan C5).
+        if time.monotonic() - self.retiring[0] < RETIRE_QUIET and \
+                (self.screens.get("owner-chat") or {}).get("class") != "idle":
             return
         # owner feature chat_stop: the rest of its file (its last turn end) reaches the hub before it closes, since
         # report_chat_turns reads the new runtime's chat now
@@ -10513,10 +10518,10 @@ class Helper:
 
     def closing(self, task):
         """True while a delivered task's window should stay open (plan C5): its records say that the turn after the
-        delivery still runs, its screen does not show it idle, and the session called no tool but Fleet's after the
+        delivery still runs, its runner does not say idle, and the session called no tool but Fleet's after the
         delivery. A window whose records the helper does not read closes at once, as before."""
         feeds = self.feeds_of(task)
-        if not feeds or not reads_its_screen(self.conf.get("runtime")):
+        if not feeds or not reads_its_turns(self.conf.get("runtime")):
             return False
         t = feeds[-1].translator
         if t.after or not (t.turn or t.ending):
@@ -10524,51 +10529,43 @@ class Helper:
         return (self.screens.get(task) or {}).get("class") != "idle"
 
     def interrupt(self, window):
-        """Stop the running turn with Esc, at most three times. Confirmed at once for a session with no running turn,
-        and for a Claude session when its records show the turn's end after the Esc (plan C5); for another runtime
-        when the screen shows no running turn and its record file has been quiet for 5 seconds. interrupt_keys: the
-        keys that this call sent to the session (owner feature chat_stop: a press of Stop cut a turn only when one
-        went)."""
-        target = f"={self.session}:={window}"
+        """End the running turn of a window and keep its session: the helper gives the window's runner a cancel
+        (runner_io), and no key goes into the window (architecture item R18: until then Esc three times, or Ctrl-C to
+        a runner, which then ended). The runner ends the turn with its program's own call (Claude Code's control
+        request `interrupt`, Codex's turn/interrupt, ACP's session/cancel), and counts it in its state. Confirmed at
+        once for a session with no running turn, and when the runner says idle with one more cancel or turn end than
+        before the cancel; then the window's newest records go to the hub. A window whose runner says nothing of its
+        state is not confirmed: a stop closes it anyway (control). interrupt_keys: the cancels that this call gave the
+        session (owner feature chat_stop: a press of Stop cut a turn only when one went)."""
         self.interrupt_keys = 0
-        if window not in self.look_sure():      # before any key: a tmux with no answer is no "no session"
+        if window not in self.look_sure():      # a tmux with no answer is no "no session"
             return True, "no session was running"
-        if tmux("display-message", "-p", "-t", target, "#{pane_in_mode}").stdout.strip() not in ("", "0"):
-            tmux("send-keys", "-t", target, "-X", "cancel")       # someone scrolled back; keys would not arrive
-        if self.runner(target):
-            # Ctrl-C: the runner interrupts its Codex turn, ends its own process group and exits.
-            for _ in range(2):
-                tmux("send-keys", "-t", target, "C-c")
-                self.interrupt_keys += 1
-                deadline = time.monotonic() + 15
-                while time.monotonic() < deadline:
-                    time.sleep(1)
-                    if self.gone(window):
-                        return True, "the screen runner interrupted its turn and stopped"
-            return False, "the screen runner did not stop after two interrupts"
-        claude = reads_its_screen(self.conf.get("runtime")) and bool(self.feeds_of(window))     # with its records
-        ends = lambda: sum(f.translator.ends for f in self.feeds_of(window))
-        if claude and not self.working(target):
-            self.tailer.flush(window)
-            if not any(f.translator.turn or f.translator.ending for f in self.feeds_of(window)):
-                return True, "no turn was running"
-        before = ends()
-        for _ in range(3):
-            if self.working(target):
-                tmux("send-keys", "-t", target, "Escape")
-                self.interrupt_keys += 1
-            deadline = time.monotonic() + 10
+        state = runner_state(self.agent, window)
+        if state is None:
+            return False, "its session runs no runner that says its state"
+        if state["state"] == "ended":
+            return True, "the session ended"
+        if state["state"] == "idle":
+            if self.feeds_of(window):
+                self.tailer.flush(window)
+            return True, "no turn was running"
+        before = (state.get("turns") or 0, state.get("cancels") or 0)
+        for _ in range(2):
+            send_line(self.agent, window, None, kind="cancel")
+            self.interrupt_keys += 1
+            deadline = time.monotonic() + INTERRUPT_WAIT
             while time.monotonic() < deadline:
-                time.sleep(1)
+                time.sleep(0.25)
                 if self.gone(window):
                     return True, "the session ended"
-                if claude:
-                    self.tailer.flush(window)
-                    if ends() > before and not self.working(target):
-                        return True, "interrupted; its records show the turn's end"
-                elif not self.working(target) and self.tailer.quiet(window, 5):
-                    return True, "interrupted; the session is idle"
-        return False, "the session still shows a running turn after three interrupts"
+                now = runner_state(self.agent, window)
+                if now is None or now["state"] == "ended":
+                    return True, "the session ended"
+                if now["state"] == "idle" and (now.get("turns") or 0, now.get("cancels") or 0) != before:
+                    if self.feeds_of(window):
+                        self.tailer.flush(window)
+                    return True, "interrupted; its runner says that the turn ended"
+        return False, "the session still runs its turn after two cancels"
 
     def pane(self, target):
         pid, _, start = tmux("display-message", "-p", "-t", target, "#{pane_pid}\t#{pane_start_command}").stdout.strip().partition("\t")
@@ -10576,7 +10573,9 @@ class Helper:
 
     def runtime(self, target, rows):
         """A paused session's own processes: the pane, its wrappers, the program the helper started and that
-        program's known helper. Everything else in the session, or with the task's environment, is work."""
+        program's known helper; for a runner (RUNNER_SCRIPTS), also the program that the runner started, the session's
+        runtime, which a cancel keeps for the next line (interrupt), and its known helper. Everything else in the
+        session, or with the task's environment, is work: a command of a tool, an MCP server of the program."""
         pane, start = self.pane(target)
         if pane is None:
             return set()
@@ -10601,6 +10600,10 @@ class Helper:
         if program and os.path.basename(args_of.get(current, "").split(" ", 1)[0]) != program:
             return {pane}           # the program is not known: keep only the pane
         keep.update(pid for pid, args in children.get(current, []) if any(h in args for h in RUNTIME_HELPERS))
+        if runner_start(words):     # the runner's own program, and that program's known helper
+            for pid, _ in children.get(current, []):
+                keep.add(pid)
+                keep.update(kid for kid, args in children.get(pid, []) if any(h in args for h in RUNTIME_HELPERS))
         return keep
 
     def task_work(self, window, generation, keep_runtime, also=None):
@@ -10954,13 +10957,12 @@ class Helper:
     def chat_turn_stop(self, window, extra):
         """(confirmed, detail, cut) of a press of Stop for `window` (chat_stop): cut when a key of interrupt went to the
         session. In the order that keeps every
-        key from a screen that does not run the turn of the press: a window of another name or another hub
-        generation, or no window, runs no turn of the message; a question on the screen gets no key and is not
-        confirmed (the screen watch tells of it, watch_screens); a screen with no running turn, and a turn that its
-        records end after the press (the manager's), get no key: Esc at an idle Codex box opens the edit of the
-        message before. Only then interrupt. A window with no record feed, an owner chat, is confirmed by the screen
-        and by its conversation file, which stays unchanged for CHAT_STOP_QUIET seconds (chat_file_quiet). A tmux that
-        does not answer raises Silent or Refused, and the event comes again."""
+        cancel from a session that does not run the turn of the press: a window of another name or another hub
+        generation, or no window, runs no turn of the message; a runner that says no running turn, and a turn that its
+        records end after the press (the manager's), get no cancel. Only then interrupt. A window with no record feed,
+        an owner chat, is confirmed by its runner and by its conversation file, which stays unchanged for
+        CHAT_STOP_QUIET seconds (chat_file_quiet). A tmux that does not answer, or a window whose runner says nothing
+        of its state, raises Silent or Refused, and the event comes again."""
         target = f"={self.session}:={window}"
         generation = str(extra.get("generation") or "")
         if extra.get("window") != window:
@@ -10970,11 +10972,8 @@ class Helper:
         # the manager's window carries no hub generation (start: ":0"); an owner chat's is "<generation>:1"
         if window == "owner-chat" and self.window_attempt(window) != f"{generation}:1":
             return True, "no session of this message runs", False
-        screen = tmux("capture-pane", "-p", "-t", target)
-        if screen.returncode != 0:
-            raise Refused(f"tmux gave no screen of {window}, so nothing was decided on it")
-        if shows_question(screen.stdout) and not WORKING.search("\n".join(screen.stdout.rstrip().split("\n")[-15:])):
-            return False, "its screen shows a question", False
+        if runner_state(self.agent, window) is None:
+            raise Refused(f"the runner of {window} says nothing of its session, so nothing was decided on it")
         if not self.turn_runs(window, target):
             return True, "no turn was running", False
         if self.feeds_of(window):
@@ -13921,7 +13920,7 @@ def cmd_run(args):
         try:
             h.doing("manage")
             h.keep_session()        # the tmux session is not this helper's to assume (keep_session says why)
-            h.one_window_each()     # and tmux types into no window whose name a second one has
+            h.one_window_each()     # and no window keeps a name that a second one has
             h.enroll()              # owner API 1.12: the agent key first, so that the standing session has its credential
             h.manage()
             h.doing("key")
@@ -13978,8 +13977,8 @@ def cmd_run(args):
             h.keep_places(data.get("browser_places"))       # D6: the setup check says a server with no room
             h.handle_events(data.get("events", []))
             h.sweep_places()
-            h.doing("screen watch")
-            h.watch_screens()
+            h.doing("session watch")
+            h.watch_runners()
             h.step = None
             # an owner's request that the next round serves ends the pause (manager_start)
             h.loop_wake.wait(h.pause(data.get("events"), polled))
@@ -14105,6 +14104,8 @@ def cmd_start(args):
             if record:      # first: no window runs without it (a start that never begins is replaced next time)
                 save_chat_record(agent, record, conf.get("runtime"), "manager")
             account = account_now(agent, conf.get("runtime"))
+            # a new control folder, as Helper.start makes it: no cancel or line of the closed runner reaches this one
+            runner_io.reset(runner_folder(agent, "manager"))
             try:
                 start_window(session, "manager", command, dict({"@fleet_session": sid},
                                                                **({"@fleet_account": account} if account else {})))
@@ -14381,6 +14382,55 @@ def cmd_verify_case(args):
         die("cannot read verification records from the owner machine")
     ok = verify(records, KIT, case_id=args.case, run=args.run)
     sys.exit(0 if ok else 1)
+
+
+LOG_WINDOW = re.compile(r"manager|owner-chat|[TC]-\d{1,12}")    # the windows whose runners keep a session log
+
+
+def cmd_logs(args):
+    """`fleet.py logs <agent> [window | session id] [--tail N] [--json]`: a session's structured log for a person who
+    debugs it, oldest first, from the ring-buffered files that its runner writes (runner_io: ~/.fleet/logs/<agent>/
+    <window>.log and its older files .1 and .2). A window (T-12, C-3, manager, owner-chat) gives its log; a session
+    id gives the lines of that session in each of the agent's logs; no second word lists the agent's logs. --tail
+    keeps the last N lines, and --json prints each line as the runner wrote it. Nothing here reaches the hub."""
+    agent = args.agent
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", agent or ""):
+        die("an agent's name is letters, digits, '-' and '_'")
+    folder = os.path.join(HOME, "logs", agent)
+    if not args.session:
+        try:
+            names = sorted(n for n in os.listdir(folder) if n.endswith(".log"))
+        except OSError:
+            names = []
+        if not names:
+            print(f"{agent} has no session logs on this machine")
+            return
+        for name in names:
+            files = runner_io.ring_files(os.path.join(folder, name))
+            size = sum(os.path.getsize(p) for p in files)
+            when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(max(os.path.getmtime(p) for p in files)))
+            print(f"{name[:-len('.log')]:<12} {size:>9} bytes  last {when}")
+        return
+    if LOG_WINDOW.fullmatch(args.session):
+        rows = runner_io.read_log(runner_io.log_path(agent, args.session, HOME))
+    elif THREAD_ID.fullmatch(args.session):
+        rows = []
+        try:
+            names = sorted(n for n in os.listdir(folder) if n.endswith(".log"))
+        except OSError:
+            names = []
+        for name in names:
+            rows += runner_io.read_log(os.path.join(folder, name), session=args.session)
+        rows.sort(key=lambda row: row.get("ts") or 0)
+    else:
+        die("name a window (T-<id>, C-<id>, manager, owner-chat) or a session id")
+    if args.tail:
+        rows = rows[-args.tail:]
+    if not rows:
+        print(f"no log lines of {args.session} for {agent} on this machine")
+        return
+    for row in rows:
+        print(json.dumps(row, ensure_ascii=False) if args.json else runner_io.show(row))
 
 
 def cmd_watch(args):
@@ -15494,6 +15544,8 @@ def main():
     p.set_defaults(fn=cmd_verify_case)
     p = sub.add_parser("watch"); p.set_defaults(fn=cmd_watch)
     p = sub.add_parser("say"); p.add_argument("text"); p.set_defaults(fn=cmd_say)
+    p = sub.add_parser("logs"); p.add_argument("agent"); p.add_argument("session", nargs="?")     # R18: a session's
+    p.add_argument("--tail", type=int); p.add_argument("--json", action="store_true"); p.set_defaults(fn=cmd_logs)
     p = sub.add_parser("board"); p.set_defaults(fn=cmd_board)
     p = sub.add_parser("hub"); p.set_defaults(fn=cmd_hub)
     p = sub.add_parser("signin"); p.add_argument("login"); p.add_argument("--agent"); p.set_defaults(fn=cmd_signin)

@@ -152,16 +152,24 @@ class SessionEnv(Checkout):
                 text = self.env_file(command).read_text()
                 self.assertIn(f"export OPENAI_API_KEY={VALUE}\n", text)
                 self.assertEqual("FLEET_SESSION_TOKEN" in text, name.startswith("codex"))   # Claude's is in its config
-                self.assertIn(fleet.launch_words(command)[0], ("claude", "codex"))
+                # each runs in its runner (architecture item R18), whose program is the runtime's own
+                self.assertIn(fleet.runtime_words(fleet.launch_words(command))[0], ("claude", "codex"))
+
+        def words_of(command):      # a Codex start's words for its app-server's process start: its env file's
+            text = self.env_file(command).read_text()
+            return next((shlex.split(line[len("set -- "):]) for line in text.splitlines()
+                         if line.startswith("set -- ")), [])
         for name in ("codex task", "codex chat"):       # Codex hides *KEY* names from its commands: this one goes through
-            words = shlex.split(commands[name])
+            words = words_of(commands[name])
             self.assertIn("shell_environment_policy.ignore_default_excludes=true", words)
             hidden = json.loads(next(w for w in words if w.startswith("shell_environment_policy.exclude="))[33:])
             self.assertIn("FLEET_SESSION_TOKEN", hidden)
             self.assertNotIn("OPENAI_API_KEY", hidden)
+            self.assertNotIn("shell_environment_policy", commands[name])     # never in the command itself
         plain = fleet.session_command("beta", CODEX, "Go.", task="T-4", generation="g", session="s")
-        self.assertNotIn("shell_environment_policy", plain)            # without values: the start of before
-        self.assertTrue(plain.startswith("env FLEET_ATTEMPT="))
+        self.assertNotIn("shell_environment_policy", plain)            # without values: no policy of the agent's
+        self.assertNotIn("shell_environment_policy", " ".join(words_of(plain)))
+        self.assertNotIn("export ", self.env_file(plain).read_text())  # and no variable in its env file
 
     def test_the_window_shell_exports_the_values_and_removes_the_file_before_the_program_starts(self):
         prefix = fleet.env_prefix("alpha", "T-3", {"OPENAI_API_KEY": VALUE, "QUOTED_KEY": "a'b \"c\" $d\nline"})

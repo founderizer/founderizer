@@ -24,6 +24,7 @@ import fleet
 import hub
 import lifecycle
 import onboard
+import runner_io
 from leftovers import scratch_home, tmux_socket
 from lifecycle import RUNTIME_INSTALL_WAIT, RUNTIME_UPDATE_EVERY, Lifecycle, Updating
 
@@ -524,26 +525,26 @@ class EveryFleetSessionOfTheUser(unittest.TestCase):
         self.helper = fleet.Helper("alpha", {"role": "worker", "runtime": "claude", "can": ["shell"],
                                              "start": "claude --permission-mode dontAsk {settings} {prompt}"})
 
-    def shows(self, target, text):
-        for _ in range(50):
-            if text in fleet.tmux("capture-pane", "-p", "-t", target).stdout:
-                return True
-            time.sleep(0.1)
-        return False
-
     def test_a_task_a_turn_or_a_sign_in_of_any_agent_of_the_user_holds_the_update(self):
+        """A turn runs where the window's runner says so (runner_io, architecture item R18: until then a screen that
+        showed "esc to interrupt"), and a window whose runner says nothing may be starting one: both hold it."""
         t = fleet.tmux
+        runner_io.State(fleet.runner_folder("alpha", "owner-chat"), "claude").set(state="idle")
         t("new-session", "-d", "-s", "fleet-alpha", "-n", "home", "sleep 120", check=True)
         t("new-window", "-t", "fleet-alpha", "-n", "owner-chat", "sleep 120", check=True)
         t("new-session", "-d", "-s", "work", "-n", "T-1", "sleep 120", check=True)     # the owner's own, not Fleet's
         self.assertFalse(self.helper.runtimes_busy())
 
-        t("new-window", "-t", "fleet-alpha", "-n", "C-7",
-          "sh -c 'echo \"* Working (4s - esc to interrupt)\"; sleep 120'", check=True)
-        self.assertTrue(self.shows("fleet-alpha:=C-7", "esc to interrupt"))
+        t("new-window", "-t", "fleet-alpha", "-n", "C-7", "sleep 120", check=True)
+        self.assertTrue(self.helper.runtimes_busy())                    # its runner says nothing yet
+        conversation = runner_io.State(fleet.runner_folder("alpha", "C-7"), "claude")
+        conversation.set(state="running")
         self.assertTrue(self.helper.runtimes_busy())                    # a turn runs in a conversation window
-        t("kill-window", "-t", "fleet-alpha:=C-7", check=True)
+        conversation.set(state="idle")
         self.assertFalse(self.helper.runtimes_busy())
+        conversation.set(state="running")
+        t("kill-window", "-t", "fleet-alpha:=C-7", check=True)
+        self.assertFalse(self.helper.runtimes_busy())                   # no window of it: its state is no turn
 
         t("new-session", "-d", "-s", "fleet-beta", "-n", "T-4", "sleep 120", check=True)
         self.assertTrue(self.helper.runtimes_busy())                    # a task of another agent of this user

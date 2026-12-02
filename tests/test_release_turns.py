@@ -993,15 +993,16 @@ class HelperUpdate(unittest.TestCase):
     """Plan P0: a helper takes its own Fleet update while its task sessions are between turns. A session parked
     between turns survives the helper's restart and the update of its checkout, and the new helper types its next
     line: proven on 27 October 2026 with the real helper, a real Claude Code 2.1.311 and Codex 0.163 window, a real
-    hub and a scripted stand-in model (COORDINATION.md, "Readiness"). These are the helper's own rules, with stand-in
-    windows and screens."""
+    hub and a scripted stand-in model (COORDINATION.md, "Readiness"). Since architecture item R18 every session runs in
+    a runner, whose inbox and state keep their form from one release to the next, so a runner between turns lets the
+    update go too, and the new helper gives it its next line. These are the helper's own rules, with stand-in windows
+    and runner states."""
 
     def setUp(self):
         self.helper = fleet.Helper("vps", {"role": "worker", "runtime": "codex", "machine": "vps", "can": ["shell"]})
-        self.windows, self.runners, self.screens = ["home", "owner-chat"], set(), set()
+        self.windows, self.running = ["home", "owner-chat"], set()
         for p in (patch.object(self.helper, "look_known", side_effect=lambda: self.windows),
-                  patch.object(self.helper, "runner", side_effect=lambda t: t.split(":=")[1] in self.runners),
-                  patch.object(self.helper, "working", side_effect=lambda t: t.split(":=")[1] in self.screens)):
+                  patch.object(self.helper, "turn_running", side_effect=lambda w, agent=None: w in self.running)):
             p.start()
             self.addCleanup(p.stop)
 
@@ -1020,14 +1021,13 @@ class HelperUpdate(unittest.TestCase):
         read = time.monotonic()
         cases = {"the hub reads a turn in it": lambda: setattr(self.helper, "hub_turns", ({"T-2"}, read)),
                  "a line went in after the reading": lambda: self.helper.typed_at.update({"T-1": read + 1}),
-                 "its screen shows a turn": lambda: self.screens.add("T-1"),
-                 "it runs in the runner": lambda: self.runners.add("T-2"),
+                 "its runner says that a turn runs or starts": lambda: self.running.add("T-1"),
                  "tmux gives no list": lambda: setattr(self, "windows", None),
                  "a check or a login job runs": lambda: setattr(self.helper, "outside", 1)}
         for case, make in cases.items():
             with self.subTest(case):
                 self.helper.hub_turns, self.helper.outside, self.windows = (set(), read), 0, ["T-1", "T-2"]
-                self.helper.typed_at.clear(), self.screens.clear(), self.runners.clear()
+                self.helper.typed_at.clear(), self.running.clear()
                 self.assertFalse(self.helper.update_busy())
                 make()
                 self.assertTrue(self.helper.update_busy())
@@ -1039,16 +1039,25 @@ class HelperUpdate(unittest.TestCase):
         self.assertFalse(self.helper.update_busy())
 
     def test_the_poll_names_a_task_window_until_its_first_line_goes(self):
-        """The hub counts no turn of a session that starts idle while its helper says that it typed no line into its
-        window yet (hub.first_line_waits). A window that the helper still named after its first line went would read
-        as idle while its first turn runs, and a release would cut that turn."""
+        """The hub counts no turn of a session that starts idle while its helper says that it gave its window no line
+        yet (hub.first_line_waits). A window that the helper still named after its first line went would read as idle
+        while its first turn runs, and a release would cut that turn. A runner's window takes its first line at once
+        (architecture item R18), and from then on it is no longer named."""
         helper = fleet.Helper("vps", {"role": "worker", "runtime": "claude", "machine": "vps", "can": ["shell"]})
         helper.ready_base.update({"T-1": 0, "T-2": 0, "owner-chat": 0})     # as Helper.start leaves a new window
         self.assertEqual(helper.first_lines(["home", "owner-chat", "T-1", "T-2"]), "&first=T-1,T-2")
         self.assertEqual((helper.first_lines(["T-2"]), helper.first_lines(None)), ("&first=T-2", ""))
-        helper.listed["T-1"], helper.screens["T-1"] = 1, {"idle_run": 1}    # its tools listed, its input line shows
-        self.assertTrue(helper.first_line_due("T-1"))
+        self.assertTrue(helper.first_line_due("T-1"))                       # its first line goes
         self.assertEqual(helper.first_lines(["T-1", "T-2"]), "&first=T-2")
+        # a runner that gives the session its first line at its start (--first-line) is never named: until Round 2
+        # of R18 the poll named it until the next signal, and the hub took back the mark of the start while the
+        # session's first turn already ran
+        command = fleet.claude_runner_words("vps", "T-3", signal=fleet.signal_text("T-3")) + " env FLEET_TASK=T-3 claude"
+        with patch.object(fleet, "start_window"), patch.object(fleet, "account_now", return_value=None), \
+                patch.object(fleet, "tmux", return_value=subprocess.CompletedProcess([], 0, "", "")):
+            helper.start("T-3", command, attempt=1, generation="g")
+        self.assertEqual(helper.lines["T-3"]["text"], fleet.signal_text("T-3"))     # its line counts as told
+        self.assertEqual(helper.first_lines(["T-2", "T-3"]), "&first=T-2")
 
 
 # ---- the rollback reads: what the later lanes of AUTONOMY.md write (section 6.1), as they would write it

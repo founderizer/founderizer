@@ -8,11 +8,11 @@ import os
 import shutil
 import subprocess
 import tempfile
-import time
 import unittest
 from unittest.mock import Mock, patch
 
 import fleet
+import runner_io
 from leftovers import scratch_home, tmux_socket
 
 WORKER = {"role": "worker", "runtime": "claude", "machine": "mac-studio", "can": ["shell"],
@@ -167,7 +167,7 @@ class ChatProof(unittest.TestCase):
             self.assertEqual((self.helper.chat_wait["id"], self.helper.chat_wait["polls"]), (9, 1))
 
     def test_a_name_that_two_windows_have_is_repaired_by_their_ids_at_the_count(self):
-        """12 November 2026: a second owner chat window started beside the first. tmux types into no window whose
+        """12 November 2026: a second owner chat window started beside the first. tmux typed into no window whose
         name two windows have and closes none by that name, so the helper wrote "inbox signal gone" at each poll
         for eight hours, and the owner's message of the next morning waited until a person closed one window by its
         id. The count asks for no cause: the message brought no read in so many polls, so every window of the name
@@ -176,7 +176,6 @@ class ChatProof(unittest.TestCase):
         self.chat()
         target = f"={self.helper.session}:=owner-chat"
         self.assertEqual(len(self.chats()), 2)
-        self.assertEqual(fleet.type_into(self.helper.session, "owner-chat", "New fleet messages."), "gone")
         self.assertNotEqual(fleet.tmux("kill-window", "-t", target).returncode, 0)     # tmux closes neither by name
 
         self.polls(POLLS - 1)
@@ -190,17 +189,14 @@ class ChatProof(unittest.TestCase):
         self.hub.assert_not_called()                        # the hub hears nothing: it judges by its own clock
 
     def test_a_turn_that_does_not_end_is_replaced_at_the_count_like_every_other_cause(self):
-        """The count reads no screen. An owner chat answers or opens a task, and its longest turn of three weeks was
-        19 seconds, so a turn that still runs after the whole count while a message waits is a tool that hangs, or a
-        screen that shows a turn for ever: the helper types nothing into a standing session whose screen shows a
-        turn (signal), so without the count that message would wait for as long as the screen says so."""
-        self.chat("printf 'working\\n\\n  esc to interrupt\\n'; exec sleep 120")
-        target = f"={self.helper.session}:=owner-chat"
-        for _ in range(50):
-            if self.helper.working(target):
-                break
-            time.sleep(0.1)
-        self.assertTrue(self.helper.working(target))        # its screen shows a turn, and goes on showing it
+        """The count reads no runner's state. An owner chat answers or opens a task, and its longest turn of three
+        weeks was 19 seconds, so a turn that still runs after the whole count while a message waits is a tool that
+        hangs, or a runner that says a turn for ever: the helper gives no line to a standing session whose runner
+        says that a turn runs (signal), so without the count that message would wait for as long as the runner says
+        so."""
+        self.chat()
+        runner_io.State(fleet.runner_folder("studio", "owner-chat"), "claude").set(state="running")
+        self.assertTrue(self.helper.turn_running("owner-chat"))     # its runner says a turn, and goes on saying it
         self.polls(POLLS - 1)
         self.assertEqual(len(self.chats()), 1)
         self.polls(1)
@@ -341,26 +337,22 @@ class ChatProof(unittest.TestCase):
         self.assertEqual(len(self.chats()), 1)
         self.assertNotIn("chat_fresh", self.helper.__dict__)     # the start worked: the one after it continues it
 
-    def test_a_standing_window_whose_screen_never_reads_idle_gets_its_first_line_all_the_same(self):
+    def test_a_new_standing_window_gets_its_first_line_when_its_runner_says_idle_and_by_no_screen(self):
         """5 November 2026: a new version of Claude Code drew its empty input line in another way, the helper read no
-        idle screen any more, and the first line of every new session waited for one without an end. The owner chat
-        and the manager's session take their first line SIGNAL_GAP seconds after their start at the latest, as a
-        runtime whose screen the helper cannot read does; a task window keeps its rule."""
-        self.helper.start("owner-chat", "cat", 1, "g1")     # a session that shows no input line that the helper knows
+        idle screen any more, and the first line of every new session waited for one without an end. Since
+        architecture item R18 no screen is read: a new owner chat's line goes into its runner's inbox as soon as its
+        runner says that the session is idle, and not while it starts; a task window's first line is due at once."""
+        self.helper.start("owner-chat", "cat", 1, "g1")     # a window whose screen says nothing that the helper reads
         self.helper.start("T-5", "cat", 1, "g1", "s-5", needs="none")
-        target = f"={self.helper.session}:=owner-chat"
-
-        def screen():
-            return fleet.tmux("capture-pane", "-p", "-t", target).stdout
-
+        folder = fleet.runner_folder("studio", "owner-chat")
+        state = runner_io.State(folder, "claude")           # its runner starts
         self.helper.signal("owner-chat", [7])
-        self.assertNotIn("New fleet messages", screen())    # a new window: its line waits for its screen
-        for window in ("owner-chat", "T-5"):                # their start is longer ago than SIGNAL_GAP now
-            self.helper.signalled[window] = time.monotonic() - fleet.SIGNAL_GAP - 1
-        self.assertFalse(self.helper.first_line_due("T-5"))
+        self.assertEqual(runner_io.waiting(folder), [])     # no line while it starts
+        state.set(state="idle")
         self.helper.signal("owner-chat", [7])
-        self.assertIn(fleet.CHAT_SIGNAL, screen())
+        self.assertEqual([m["text"] for m in runner_io.Inbox(folder).take()], [fleet.CHAT_SIGNAL])
         self.assertIn("owner-chat: inbox signal typed", self.said[-1])
+        self.assertTrue(self.helper.first_line_due("T-5"))
 
 
 if __name__ == "__main__":

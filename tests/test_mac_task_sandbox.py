@@ -15,6 +15,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
@@ -296,6 +297,97 @@ class Profile(unittest.TestCase):
         # the folder's own metadata, for realpath(3) of its own files, and no list of it
         self.assertEqual((decides(rules, "file-read-metadata", self.sessions), reads(rules, self.sessions)),
                          ("allow", "deny"))
+
+    def test_a_runner_keeps_its_own_folder_and_log_and_no_session_reaches_another_windows(self):
+        """Since architecture item R18 the helper gives a window its lines through the inbox of its runner's control
+        folder (~/.fleet/runners/<agent>/<window>, runner_io), where its tmux typed them before, and each runner keeps a
+        log ring of what its session did (~/.fleet/logs/<agent>/<window>.log). A task's runner runs in its box
+        (mac_box_command): it reads, writes and removes in its own folder and its own ring, in the open and the confined
+        box, and nothing of another window's, so no session gives the owner chat or the manager, which run outside
+        every box, a line as if the helper gave it, and none reads or links what another session did. Bug: the
+        runners' folders open as the rest of ~/.fleet, so that a task's shell posts a turn into the manager's inbox;
+        or a confined box that denies its runner its own inbox, whose line then stays there and starts a new turn at
+        every poll."""
+        home = self.at(".fleet")
+        folder, log = fleet.runner_io.window_dir("agent", "T-12", home), fleet.runner_io.log_path("agent", "T-12", home)
+        mine = [os.path.join(folder, "inbox", "00000000000000000001-0011aabb.json"), os.path.join(folder, "state.json"),
+                os.path.join(folder, "state.json.0011aabb.part"), os.path.join(folder, "state.lock"),
+                log, log + ".1", log + ".2"]
+        others = [os.path.join(fleet.runner_io.window_dir(agent, window, home), name)
+                  for agent, window in (("agent", "manager"), ("agent", "owner-chat"), ("agent", "C-7"),
+                                        ("agent", "T-3"), ("agent", "T-123"), ("agentx", "T-12"), ("other", "T-12"))
+                  for name in ("inbox/00000000000000000001-0011aabb.json", "state.json")] + \
+            [fleet.runner_io.log_path(agent, window, home) + end
+             for agent, window, end in (("agent", "manager", ""), ("agent", "owner-chat", ".1"), ("agent", "T-3", ""),
+                                        ("agent", "T-123", ""), ("other", "T-12", ""), ("agent", "T-12", ".3"))]
+        for confined in (False, True):
+            rules = self.rules(confined=confined, kit=self.at("fleet-pilot"))
+            for path in mine:
+                self.assertEqual([decides(rules, operation, path) for operation in
+                                  ("file-read-data", "file-write-create", "file-write-data", "file-write-unlink")],
+                                 ["allow"] * 4, (confined, path))
+            self.assertEqual(decides(rules, "file-link", mine[1]), "deny")
+            for path in others:
+                self.assertEqual([decides(rules, operation, path) for operation in
+                                  ("file-read-data", "file-write-create", "file-write-data", "file-write-unlink",
+                                   "file-link", "file-clone")], ["deny"] * 6, (confined, path))
+            # the folders on its way: their metadata (realpath(3), makedirs of a folder that is there), no list of
+            # them, no rename, and no folder of another window made there
+            for path in (self.at(".fleet", "runners"), os.path.dirname(folder), self.at(".fleet", "logs"),
+                         os.path.dirname(log)):
+                self.assertEqual((decides(rules, "file-read-metadata", path), reads(rules, path),
+                                  decides(rules, "file-write-unlink", path)), ("allow", "deny", "deny"), path)
+            self.assertEqual(decides(rules, "file-write-create", fleet.runner_io.window_dir("agent", "T-99", home),
+                                     directory=True), "deny")
+        self.assertEqual(writes(self.rules(agent=None), mine[1]), "deny")      # a box with no agent opens none
+
+    def test_a_link_that_a_session_left_at_a_name_of_its_own_opens_nothing_in_the_next_box(self):
+        """A session writes its own runner folder, log ring and task folder, and a confined one its outputs and its
+        TMPDIR, so it can leave a symbolic link at each of those names when its window ends. The next box of that task
+        (a new attempt, a cold start or a restart, or the task of that number in another hub database) names those
+        names as they are and never what a link points to: the kernel resolves the link and compares its target, which
+        stays closed. Bug (architecture item R18, round 6): a profile that took the real path of the window's folder,
+        so that a task that made it a link to ~ read and wrote the owner chat's transcript, its files of sessions and
+        its inbox in its next attempt; or one that took the real path of outputs/<task> or of TMPDIR, so that a
+        confined task wrote /Users/Shared or ~/Documents in its next attempt."""
+        fleet_home, kit, tmpdir = self.at(".fleet"), self.at("fleet-pilot"), self.at("tmp")
+        folder = fleet.runner_io.window_dir("agent", "T-12", fleet_home)
+        log = fleet.runner_io.log_path("agent", "T-12", fleet_home)
+        chat = fleet.runner_io.window_dir("agent", "owner-chat", fleet_home)
+        chat_log = fleet.runner_io.log_path("agent", "owner-chat", fleet_home)
+        outputs = os.path.join(kit, "outputs", "T-12")
+        for one in (os.path.join(chat, "inbox"), os.path.dirname(log), os.path.dirname(outputs),
+                    os.path.dirname(self.work), self.at("Documents")):
+            os.makedirs(one)
+        open(chat_log, "w").close()
+        closed = [os.path.join(chat, "inbox", "00000000000000000001-0011aabb.json"), os.path.join(chat, "state.json"),
+                  chat_log, self.at(".claude", "projects", "-kit", f"{OTHER}.jsonl"),
+                  os.path.join(self.sessions, "agent.owner-chat.0011223344556677.json")]
+        for target in (self.home, chat):
+            for path in (folder, log, log + ".1", outputs, tmpdir, self.work):
+                if os.path.lexists(path):
+                    os.remove(path)
+            os.symlink(target, folder)
+            for path in (log, log + ".1"):
+                os.symlink(chat_log, path)
+            os.symlink("/Users/Shared", outputs)
+            os.symlink(self.at("Documents"), tmpdir)
+            os.symlink(self.at(".ssh"), self.work)
+            for confined in (False, True):
+                text = self.profile(confined=confined, kit=kit, env={"TMPDIR": tmpdir})
+                rules = read_profile(text)
+                self.assertNotIn("owner-chat", text)
+                for path in closed:
+                    self.assertEqual([decides(rules, operation, path) for operation in
+                                      ("file-read-data", "file-write-data", "file-write-create", "file-link")],
+                                     ["deny"] * 4, (target, confined, path))
+                if confined:
+                    for path in ("/Users/Shared/x", self.at("Documents", "x"), self.at(".ssh", "authorized_keys")):
+                        self.assertEqual([decides(rules, operation, path) for operation in
+                                          ("file-write-create", "file-write-data")], ["deny"] * 2, (target, path))
+                # its own names, as they are: a runner whose folder is no link keeps it
+                self.assertEqual((writes(rules, os.path.join(folder, "state.json")), writes(rules, log),
+                                  writes(rules, os.path.join(self.work, "a.txt"))), ("allow",) * 3, (target, confined))
 
     def test_no_session_writes_what_a_program_outside_its_box_runs_later(self):
         """A LaunchAgent, a login shell's file, Claude Code's user settings (in ~/.claude and in CLAUDE_CONFIG_DIR),
@@ -982,15 +1074,26 @@ class TaskStart(unittest.TestCase):
         task folder and its own files of SESSIONS, after the env file that the window's shell reads and before env,
         which marks the box (FLEET_MAC_BOX) and turns Claude Code's updater off (the box closes its installed versions,
         so each try would fail): so the program still runs in the window's own process, and the helper still reads
-        which program it is (launch_words). Bug: a box with another session's id, which shuts the session out of its
-        own transcript."""
+        which program it is (launch_words). Since architecture item R18 that program is claude_runner.py, with Claude
+        Code under it in the same box; the runner's control folder, which its command names, and its log ring are
+        its own in that box, and the helper made the ring's folder, which the box lets it make nowhere. Bug: a box
+        with another session's id, which shuts the session out of its own transcript, or with another window's
+        runner folder, which shuts the runner out of its own inbox."""
         with patch.object(fleet, "MAC_BOX", True):
             for env in ({}, {"FLEET_EXAMPLE": "1"}):        # with no env file of its own, and with one
                 command = self.start_task(env)
                 words, at, rules, _ = self.boxed(command)
                 self.assertEqual((words[at + 1], words[at + 3], words[at + 4], words[at + 5], words[at - 1]),
                                  ("-f", "env", fleet.MAC_BOX_MARK, fleet.CLOSED_NO_UPDATES, "exec"))
-                self.assertEqual(fleet.launch_words(shlex.join(words))[0], "claude")
+                launch = fleet.launch_words(shlex.join(words))
+                self.assertEqual((os.path.basename(launch[1]), fleet.runtime_words(launch)[0]),
+                                 ("claude_runner.py", "claude"))
+                folder = words[words.index("--runner-dir") + 1]
+                log = fleet.runner_io.log_path("agent", "T-7", fleet.HOME)
+                self.assertEqual(folder, fleet.runner_folder("agent", "T-7"))
+                self.assertEqual((writes(rules, os.path.join(os.path.realpath(folder), "state.json")),
+                                  writes(rules, os.path.realpath(log)), os.path.isdir(os.path.dirname(log))),
+                                 ("allow", "allow", True))
                 profile = words[at + 2]
                 self.assertEqual((os.path.dirname(profile), stat.S_IMODE(os.stat(profile).st_mode)),
                                  (fleet.SESSIONS, 0o600))
@@ -1001,6 +1104,55 @@ class TaskStart(unittest.TestCase):
                 self.assertEqual((reads(rules, os.path.realpath(own)), writes(rules, os.path.join(place, "f")),
                                   reads(rules, os.path.realpath(config))), ("allow", "allow", "allow"))
         self.assertEqual(self.checks, [1])          # one self-test for the process
+
+    def test_a_link_that_an_earlier_box_left_goes_before_the_next_box_and_takes_no_line(self):
+        """A task's session can leave a symbolic link at its runner folder and at the names of its log ring, which its
+        box lets it write, and a confined one at its outputs. Before the next box of that window, the helper makes the
+        folder new (Helper.start, before the command that builds the box) and removes each such link, the link alone
+        (mac_task_box, drop_window_links), so what it pointed to stays as it was; and while a link is there, the
+        helper's line and cancel go nowhere, and no state is read through it (send_line). Bug (architecture item R18,
+        round 6): a box built while the link stood, a removal that followed the link and emptied the owner chat's
+        folder, or a signal that went through the link into the owner chat's inbox and started a turn there."""
+        chat, folder = fleet.runner_folder("agent", "owner-chat"), fleet.runner_folder("agent", "T-7")
+        chat_log, log = (fleet.runner_io.log_path("agent", window, fleet.HOME) for window in ("owner-chat", "T-7"))
+        fleet.runner_io.reset(chat)
+        os.makedirs(os.path.dirname(log), exist_ok=True)
+        with open(chat_log, "w") as f:
+            f.write("the owner chat's words\n")
+
+        def plant():
+            for path in (folder, log, log + ".1"):
+                if os.path.islink(path) or os.path.isfile(path):
+                    os.remove(path)
+                elif os.path.isdir(path):
+                    shutil.rmtree(path)
+            os.symlink(chat, folder)
+            for path in (log, log + ".1"):
+                os.symlink(chat_log, path)
+        plant()
+        self.assertEqual([fleet.send_line("agent", "T-7", "New fleet messages.", kind=kind)
+                          for kind in ("line", "cancel")], ["gone", "gone"])
+        self.assertEqual((fleet.runner_io.waiting(chat), fleet.runner_state("agent", "T-7")), ([], None))
+        with patch.object(fleet, "MAC_BOX", True):
+            command = self.start_task()
+            plant()                     # and the box alone, before its profile, with no reset before it
+            fleet.mac_task_box("agent", "T-7", SESSION, "env FLEET_TASK=T-7 claude --x", runtime="claude")
+        self.assertEqual([os.path.islink(path) for path in (folder, log, log + ".1")], [False] * 3)
+        self.assertEqual((os.path.isdir(chat), fleet.runner_io.waiting(chat)), (True, []))
+        with open(chat_log) as f:
+            self.assertEqual(f.read(), "the owner chat's words\n")
+        words, at, rules, _ = self.boxed(command)
+        with open(words[at + 2]) as f:
+            self.assertNotIn("owner-chat", f.read())
+        self.assertEqual((writes(rules, os.path.join(os.path.realpath(chat), "state.json")),
+                          reads(rules, os.path.realpath(chat_log))), ("deny", "deny"))
+        # a confined task's outputs in a checkout: the link alone goes
+        kit = tempfile.mkdtemp(prefix="fleet-box-kit-")
+        self.addCleanup(shutil.rmtree, kit, True)
+        os.makedirs(os.path.join(kit, "outputs"))
+        os.symlink(chat, os.path.join(kit, "outputs", "T-7"))
+        self.assertEqual(fleet.drop_window_links("agent", "T-7", kit=kit), 1)
+        self.assertEqual((os.path.lexists(os.path.join(kit, "outputs", "T-7")), os.path.isdir(chat)), (False, True))
 
     def test_a_boxed_claude_session_takes_its_sign_in_from_its_env_file_and_the_keychains_stay_closed(self):
         """The box closes ~/Library/Keychains, where Claude Code keeps its sign-in: the session gets the access token
@@ -1025,20 +1177,23 @@ class TaskStart(unittest.TestCase):
         lets its session make a new rollout in ~/.codex/sessions, and reads no Keychain for it; a Claude task makes
         none. A primary task of a Codex worker whose start policy is app-server also runs in the runner, and its box
         keeps the write limits of the workspace-write that the owner approved for it (confined); a screen task and a
-        terminal session keep the open box. Bug: a box that denies Codex its rollout, so that the helper reads nothing
-        of the task, or a primary app-server task that writes all of the home with no question."""
+        Codex task of the agent's own start policy keep the open box. Since architecture item R18 every Codex task
+        runs in screen_runner.py, and a Claude task in claude_runner.py, each in its box. Bug: a box that denies Codex
+        its rollout, so that the helper reads nothing of the task, or a primary app-server task that writes all of the
+        home with no question."""
         rollout = os.path.realpath(os.path.expanduser("~/.codex/sessions/2026/12/01/rollout-new.jsonl"))
         elsewhere = os.path.realpath(os.path.expanduser("~/Documents/probe"))
         screen = dict(CLAUDE, can=["shell", "web", "screen"], screen_command="/synthetic/codex")
         primary = dict(CODEX, start=lifecycle.APP_SERVER)
         with patch.object(fleet, "MAC_BOX", True):
-            for conf, needs, create, program, write in ((CODEX, "none", "allow", "codex", "allow"),
-                                                        (screen, "screen", "allow", sys.executable, "allow"),
-                                                        (primary, "none", "allow", sys.executable, "deny"),
-                                                        (CLAUDE, "none", "deny", "claude", "allow")):
+            for conf, needs, create, program, write in ((CODEX, "none", "allow", "screen_runner.py", "allow"),
+                                                        (screen, "screen", "allow", "screen_runner.py", "allow"),
+                                                        (primary, "none", "allow", "screen_runner.py", "deny"),
+                                                        (CLAUDE, "none", "deny", "claude_runner.py", "allow")):
                 command = self.start_task(conf=conf, needs=needs)
                 words, at, rules, _ = self.boxed(command)
-                self.assertEqual(fleet.launch_words(shlex.join(words))[0], program)
+                launch = fleet.launch_words(shlex.join(words))
+                self.assertEqual((launch[0], os.path.basename(launch[1])), (sys.executable, program))
                 self.assertEqual(decides(rules, "file-write-create", rollout), create, conf["runtime"] + needs)
                 self.assertEqual(writes(rules, elsewhere), write, conf["start"] + needs)
                 self.assertIn(fleet.MAC_BOX_MARK, words)           # the runner runs Codex with no sandbox of its own
@@ -1078,10 +1233,13 @@ class TaskStart(unittest.TestCase):
         self.assertEqual(self.starts, [])
 
     def test_every_shape_of_a_task_command_goes_into_the_box_or_none_starts(self):
-        """Each task command starts its program with env, after an env file or not (session_command, the closed and
-        the ACP starts, the screen runner): the box goes before env, and its mark after it. A command of another shape
-        is refused, so that a new start form cannot start a task session outside its box. Bug: a box that wraps only
-        the shape it knew."""
+        """Each task command starts its program with env, after an env file or not (the Codex and the screen runner's
+        starts, the ACP start), or with claude_runner.py, whose own env and Claude Code follow its "--" (an open and a
+        closed Claude task: claude_runner_words, architecture item R18): the box goes before env and before the
+        runner, and its mark after it, so that the runner and its program run in the box. A command of another shape is
+        refused, so that a new start form cannot start a task session outside its box. Bug: a box that wraps only the
+        shape it knew, or one that wraps Claude Code after the runner's "--" and leaves the runner, which reads the
+        task's inbox, outside it."""
         head = fleet.env_prefix("agent", "T-7", {"FLEET_SESSION_TOKEN": "x" * 24})
         box = shlex.join([fleet.SANDBOX_EXEC, "-f", "/p/a.sb", "env", fleet.MAC_BOX_MARK,
                           fleet.CLOSED_NO_UPDATES]) + " "
@@ -1089,6 +1247,13 @@ class TaskStart(unittest.TestCase):
             boxed = fleet.mac_box_command(command, "/p/a.sb")
             self.assertEqual(boxed.replace(box, "env "), command)
             self.assertNotEqual(boxed, command)
-        for command in ("claude --x", "exec env claude", head + "claude --x", ". /f && env claude"):
+        runner = fleet.claude_runner_words("agent", "T-7", signal="New fleet messages.") + " env FLEET_TASK=T-7 claude --x"
+        for command in (runner, head + runner):
+            boxed = fleet.mac_box_command(command, "/p/a.sb")
+            self.assertEqual(boxed.replace(box, ""), command)
+            self.assertEqual(fleet.launch_words(boxed)[:2], [sys.executable, os.path.join(fleet.KIT, "claude_runner.py")])
+        elsewhere = shlex.join([sys.executable, "/elsewhere/claude_runner.py", "--", "env", "claude"])
+        for command in ("claude --x", "exec env claude", head + "claude --x", ". /f && env claude", elsewhere,
+                        head + elsewhere, "python3 " + runner):
             with self.assertRaises(fleet.Refused):
                 fleet.mac_box_command(command, "/p/a.sb")

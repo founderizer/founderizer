@@ -152,10 +152,12 @@ class Helper(unittest.TestCase):
                                      env=env, closed=closed, minted=minted, opening=opening, rules=rules)
 
     def parts(self, command):
+        """(env words, program words, option) of a closed start: it runs in claude_runner.py, and after the runner's
+        "--" come "env NAME=value ..." and the pinned program (architecture item R18)."""
         words = shlex.split(command)
         start = words.index(str(self.pinned))
         option = lambda name: words[words.index(name) + 1]
-        return words[:start], words[start:], option
+        return words[words.index("--") + 1:start], words[start:], option
 
     def private(self, path):
         self.assertEqual(Path(path).parent, self.sessions)
@@ -212,6 +214,12 @@ class Helper(unittest.TestCase):
 
     def test_a_shell_off_task_starts_the_pinned_claude_with_the_web_box_tools_and_no_other(self):
         env, args, option = self.parts(self.build())
+        runner = shlex.split(self.build())
+        runner = runner[:runner.index("--")]
+        # in claude_runner.py, whose first turn is the helper's line for the task (--first-line)
+        self.assertEqual(os.path.basename(runner[1]), "claude_runner.py")
+        self.assertEqual(runner[runner.index("--first-line") + 1],
+                         'New fleet messages. Call read_messages(task_id="T-5") now.')
         self.assertEqual(env[0], "env")
         self.assertIn(fleet.CLOSED_NO_UPDATES, env)
         self.assertIn(fleet.NO_TEAMS, env)

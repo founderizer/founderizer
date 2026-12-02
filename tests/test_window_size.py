@@ -1,16 +1,18 @@
 """Every window command that the helper builds stays far under what tmux takes, whatever the size of the data that the
 session gets. tmux 3.6 refuses a command over about 16 KiB with "command too long": on 16 November 2026 the hub's brief
 made the standing session's start command 16,419 bytes, and every start of it failed for 44 minutes (e749f6071 gave
-that brief its own file). Each other part of a command that grows with the fleet comes from a mode-600 file now
-(fleet.ARG_MOST says which): a task's text with the list of its repositories, a runner's prompt, a Codex task's MCP
-servers, an owner chat's profile and recap, a closed session's settings with its host list.
+that brief its own file). Each other part of a command that grows with the fleet comes from a mode-600 file now: a
+task's text with the list of its repositories, a runner's first prompt and instructions, a Codex session's MCP servers,
+an owner chat's profile and recap, a closed session's settings with its host list.
 
+Each session runs in its runner (architecture item R18): Claude Code in claude_runner.py, Codex in screen_runner.py.
 Each test builds one command with data of several times 16 KiB, with quotes, $, backticks and $(...), and checks that
 the command stays under 8 KiB. Then each shell that tmux may run it in (sh, bash, dash and zsh, as this machine has
-them) runs it, with a stand-in program that keeps the arguments it was given: the program gets the data whole, the
-shell ran no word of it, and each file that the shell reads is gone. A first prompt longer than one argument takes
-reaches the program with its start and its end, and a line in place of its middle (fleet.fit_prompt). And only the
-file of a session credential counts as one (fleet.holds_credential). No AI, no network, no tmux."""
+them) runs it: a Claude command in the real claude_runner.py with a stand-in Claude Code, and a Codex command with a
+stand-in for the runner's Python, each of which keeps the arguments it was given. The program gets the data whole, the
+shell ran no word of it, and each file that the shell or the runner reads and removes is gone. A first prompt longer
+than one argument of a program reaches its runner whole, from its file: no argument holds it, and nothing of it is
+cut. And only the file of a session credential counts as one (fleet.holds_credential). No AI, no network, no tmux."""
 import contextlib
 import io
 import json
@@ -26,6 +28,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import claude_runner
 import fleet
 import lifecycle
 import screen_runner
@@ -54,6 +57,11 @@ SERVERS = {f"server-{i:02d}-" + "x" * 21: {
                  for j in range(lifecycle.MCP_SETTINGS_MOST)}} for i in range(lifecycle.MCP_LIMIT)}
 # 500 repositories, the most that one agent holds (hub.REPOS_MOST), with names of 100 characters
 REPOS = " ".join(f"acme/repository-{i:03d}-" + "r" * 81 + ":" + ("write", "read", "deploy")[i % 3] for i in range(500))
+# What claude_runner.py adds to Claude Code's command when it starts it (headless, its prompts over stdin)
+HEADLESS = claude_runner.HEADLESS + claude_runner.PROMPT_TOOL
+# More than one argument of a program takes on Linux with pages of 4 KiB (32 pages, its closing NUL included), which a
+# first prompt was until architecture item R18
+ONE_ARGUMENT = 32 * 4096 - 1
 # Each shell that tmux may run a window's command in: the login shell, zsh on a Mac and bash or dash on a server
 SHELLS = [found for found in map(shutil.which, ("sh", "bash", "dash", "zsh")) if found]
 STANDIN = """#!{python}
@@ -85,6 +93,9 @@ class Sizes(unittest.TestCase):
         for program in (self.bin / "claude", self.bin / "codex", self.bin / "python", kept / "claude-2.1.312"):
             program.write_text(STANDIN.format(python=sys.executable))
             program.chmod(0o755)
+        # the checkout's own Claude runner and its contract with the helper, which a Claude command runs from it
+        for name in ("claude_runner.py", "runner_io.py"):
+            shutil.copy(os.path.join(ROOT, name), self.kit / name)
         team = {"agents": {AGENT: CLAUDE}, "mcp": SERVERS}
         self.catalog = lifecycle.tool_catalog(team)
         self.assertEqual(sorted(SERVERS), sorted(n for n in self.catalog if n in SERVERS))     # all of them taken
@@ -141,11 +152,19 @@ class Sizes(unittest.TestCase):
         return path.read_text()
 
     def shell_files(self, command):
-        """The files of a command that its window's shell reads and removes: its env file and its first prompt."""
+        """The files of a command that its window reads and removes: its env file, which its shell reads, and a Claude
+        runner's first prompt, which claude_runner.py reads (a Codex command's runner is a stand-in here)."""
         words = shlex.split(command)
-        found = [w for w in words if w.startswith(str(self.sessions)) and w.endswith(".env")] + \
-            [shlex.split(w[len("$(cat "):].split(";")[0])[0] for w in words if w.startswith("$(cat ")]
+        found = [w for w in words if w.startswith(str(self.sessions)) and w.endswith(".env")]
+        if any(os.path.basename(w) == "claude_runner.py" for w in words) and "--prompt-file" in words:
+            found.append(words[words.index("--prompt-file") + 1])
         return [Path(w) for w in dict.fromkeys(found)]
+
+    def stand_in_python(self):
+        """sys.executable as the stand-in, for a Codex command: screen_runner.py's own start is its test's."""
+        python = patch.object(sys, "executable", str(self.bin / "python"))
+        python.start()
+        self.addCleanup(python.stop)
 
     def rules_and(self, text):
         """The appended system prompt of a Claude start without its stable text: the rules, then the text, as Claude
@@ -174,7 +193,8 @@ class Sizes(unittest.TestCase):
         self.assertIn("WebFetch", settings["permissions"]["deny"])
         self.assertNotIn(fleet.WEB_TOOL, settings["permissions"]["allow"])
         given = self.run_window(command)
-        self.assertEqual(given["argv"], words[words.index("claude") + 1:])
+        # Claude Code got its command whole from its runner, headless, and its env words
+        self.assertEqual(given["argv"], words[words.index("claude") + 1:] + HEADLESS)
         self.assertEqual(self.private(system), self.rules_and(prompt + fleet.github_text(env, servers)))
         self.assertEqual(given["env"]["FLEET_TASK"], "T-7")
         # without a credential (an agent before its key) the configuration is a file too, and no credential
@@ -184,38 +204,46 @@ class Sizes(unittest.TestCase):
         self.assertEqual((sorted(config["mcpServers"]), config["mcpServers"]["fleet"]),
                          (sorted(["fleet", *servers]), {"type": "http", "url": "http://hub.test:8765/mcp/dev-lead/g1/T-7/1"}))
 
-    def test_a_codex_task_reads_its_prompt_and_its_mcp_servers_from_files(self):
-        """A Codex task's prompt is its first argument, and its rules and its catalog servers are -c options of Codex:
-        its developer instructions are all of RULES.md (fleet.codex_rules), and each of the most servers with the most
-        settings is thousands of characters. The window's shell reads the prompt from its file and the options from
-        its env file, as the positional parameters that "$@" gives Codex in their place."""
+    def test_a_codex_task_reads_its_prompt_its_rules_and_its_mcp_servers_from_files(self):
+        """A Codex task runs in screen_runner.py, and its prompt, its rules and its catalog servers grow with the fleet:
+        its developer instructions are all of RULES.md (fleet.codex_instructions), and each of the most servers with
+        the most settings is thousands of characters. The runner reads the prompt and the instructions from their files
+        (--prompt-file, --instructions-file), and the window's shell reads the servers' -c options from its env file,
+        as the positional parameters that "$@" gives the runner, after its "--", for its app-server's process start."""
+        self.stand_in_python()
         prompt, env = self.tricky("Task"), self.env(EXAMPLE_API_KEY="example-value")
         command = fleet.session_command(AGENT, CODEX, prompt, task="T-7", attempt=2, generation="g1", session=SESSION,
                                         token=TOKEN, env=env)
         words = self.small(command)
         files = self.shell_files(command)
-        self.assertEqual(len(files), 2)
+        self.assertEqual(len(files), 1)                             # its env file
         given = self.run_window(command)
-        options = fleet.codex_rules() + [w for t in SERVERS for w in shlex.split(fleet.codex_server(t, self.catalog))]
-        self.assertEqual(options[:2], ["-c", "developer_instructions=" + json.dumps("# Rules\n\nFLEET-RULES-MARKER")])
-        bearer = given["argv"].index(fleet.CODEX_BEARER_OPTION)
-        self.assertEqual(given["argv"][bearer + 1:bearer + 1 + len(options)], options)   # where "$@" stood, whole
-        self.assertEqual(given["argv"][-1], prompt + fleet.github_text(env, list(SERVERS)) + "\n\n" +
-                         fleet.MARKER.format(SESSION))
-        self.assertEqual(given["argv"][:bearer + 1], words[words.index("codex") + 1:words.index("$@")])
+        self.assertEqual(given["argv"][0], os.path.join(str(self.kit), "screen_runner.py"))
+        options = [w for t in SERVERS for w in shlex.split(fleet.codex_server(t, self.catalog))] + \
+            fleet.codex_env(env) + fleet.CODEX_NOTICES     # the runner turns asking and memory off itself (program_argv)
+        end = given["argv"].index("--")
+        self.assertEqual(given["argv"][end + 1:], options)          # where "$@" stood, whole
+        self.assertEqual(given["argv"][:end], words[words.index("$@") - 1 - end:words.index("$@") - 1])
+        option = lambda name: given["argv"][given["argv"].index(name) + 1]
+        self.assertEqual(self.private(option("--instructions-file")), "# Rules\n\nFLEET-RULES-MARKER")
+        self.assertEqual(self.private(option("--prompt-file")), prompt + fleet.github_text(env, list(SERVERS)))
         self.assertEqual(given["env"].get("FLEET_SESSION_TOKEN"), TOKEN)
-        self.assertFalse([f for f in files if f.exists()])         # both read and removed before Codex ran
+        self.assertFalse([f for f in files if f.exists()])         # read and removed before the runner ran
 
-    def test_a_codex_session_s_rules_fit_in_one_argument_on_linux(self):
-        """A Codex session's developer instructions are all of this checkout's RULES.md and of its parts of rules/ in
-        one argument of the program (fleet.codex_rules), and Linux takes one of at most 131,071 bytes with pages of 4
-        KiB: rules that grew past it would end every Codex start on Linux with "Argument list too long", in a pane that
-        closes. A manager that holds every part has the most (about 92 KB on 20 November 2026)."""
+    def test_a_codex_session_s_rules_with_every_part_reach_its_runner_whole_from_a_file(self):
+        """A Codex session's developer instructions are all of this checkout's RULES.md and of the parts of rules/ that
+        the hub names (about 92 KB for a manager with every part on 20 November 2026). Until architecture item R18 they
+        were one argument of Codex, which Linux takes up to 131,071 bytes, so rules that grew past it would have ended
+        every Codex start on Linux. They are the runner's instructions file now, which no argument limit reaches, with
+        each part after RULES.md, and the command stays small."""
         with patch.object(fleet, "KIT", ROOT):
-            core, words = fleet.codex_rules(), fleet.codex_rules(list(fleet.RULES_PARTS))
-        self.assertEqual(words[0], "-c")
-        self.assertGreater(len(words[1]), len(core[1]))                 # each part is in this checkout
-        self.assertLess(len(words[1].encode("utf-8")), 32 * 4096 - 1)
+            command = fleet.session_command(AGENT, CODEX, "Do T-7.", task="T-7", generation="g1", session=SESSION,
+                                            token=TOKEN, rules=list(fleet.RULES_PARTS))
+            whole, core = fleet.codex_instructions(list(fleet.RULES_PARTS)), fleet.codex_instructions()
+        words = self.small(command)
+        self.assertEqual(self.private(words[words.index("--instructions-file") + 1]), whole)
+        self.assertGreater(len(whole), len(core))                       # each part is in this checkout
+        self.assertTrue(whole.startswith(core))
 
     def test_a_runner_task_reads_its_prompt_from_a_file_that_it_removes(self):
         """A task in the runner (screen_runner.py) had its prompt, with the list of its repositories, as one word of
@@ -226,13 +254,17 @@ class Sizes(unittest.TestCase):
         with patch.object(sys, "executable", str(self.bin / "python")):     # its program, and the repository command
             command = fleet.session_command(AGENT, RUNNER, prompt, task="T-7", attempt=2, generation="g1",
                                             session=SESSION, token=TOKEN, env=env, rules=list(fleet.RULES_PARTS))
-            whole = prompt + fleet.github_text(env, []) + "\n\n" + fleet.MARKER.format(SESSION)
+            whole = prompt + fleet.github_text(env, [])         # no marker: the runner names its thread itself
         words = self.small(command)
         given = self.run_window(command)
-        self.assertEqual(given["argv"][0], os.path.join(str(self.kit), "screen_runner.py"))
-        self.assertEqual(given["argv"][1:-1], ["--needs", "none", "--prompt-file"])
+        argv = given["argv"]
+        option = lambda name: argv[argv.index(name) + 1]
+        self.assertEqual(argv[0], os.path.join(str(self.kit), "screen_runner.py"))
+        self.assertEqual(argv[1:3], ["--needs", "none"])
+        self.assertEqual(sorted(argv[3::2]), ["--prompt-file", "--runner-dir"])    # nothing else of the data
+        self.assertEqual(option("--runner-dir"), fleet.runner_folder(AGENT, "T-7"))
         self.assertEqual(given["env"].get("FLEET_RULES"), ",".join(fleet.RULES_PARTS))
-        path = Path(given["argv"][-1])
+        path = Path(option("--prompt-file"))
         self.assertEqual(self.private(path), whole)
         self.assertEqual(given["env"]["FLEET_SESSION_TOKEN"], TOKEN)
         self.assertNotIn(str(path), [str(f) for f in self.shell_files(command)])
@@ -240,14 +272,16 @@ class Sizes(unittest.TestCase):
         fixed = {"FLEET_AGENT": AGENT, "FLEET_TASK": "T-7", "FLEET_ATTEMPT": "2", "FLEET_GENERATION": "g1",
                  "FLEET_SESSION": SESSION}
         start = next(i for i, w in enumerate(words) if w.endswith("screen_runner.py"))
-        for argv in (words[start:], words[start:-2] + ["--prompt", "Do T-61."]):     # and as a helper of before
-            with self.subTest(argv[-2]), patch.object(fleet, "agent_conf", return_value=RUNNER), \
+        at = words.index("--prompt-file")
+        before = words[start:at] + ["--prompt", "Do T-61."] + words[at + 2:]    # and as a helper of before gave it
+        for argv in (words[start:], before):
+            with self.subTest("then" if argv is before else "now"), patch.object(fleet, "agent_conf", return_value=RUNNER), \
                     patch.object(fleet, "AGENT", None), patch.object(lifecycle, "exe", return_value="/opt/example/codex"), \
                     patch.object(screen_runner, "Runner") as runner, patch.dict(os.environ, fixed), \
                     patch.object(sys, "argv", argv):
                 runner.return_value.run.return_value = 0
                 self.assertEqual(screen_runner.main(), 0)
-                self.assertEqual(runner.call_args.args[4], whole if argv[-2] == "--prompt-file" else "Do T-61.")
+                self.assertEqual(runner.call_args.args[4], whole if argv is not before else "Do T-61.")
         self.assertFalse(path.exists())
 
     def test_an_owner_chat_without_its_stable_text_reads_its_profile_and_recap_from_a_file(self):
@@ -265,18 +299,21 @@ class Sizes(unittest.TestCase):
         system = words[words.index("--append-system-prompt-file") + 1]
         self.assertEqual(self.private(system), self.rules_and(expected))
         given = self.run_window(command)
-        self.assertEqual(given["argv"], words[words.index("claude") + 1:])
+        self.assertEqual(given["argv"], words[words.index("claude") + 1:] + HEADLESS)
         self.assertEqual(self.private(system), self.rules_and(expected))
         marker = "22222222-3333-4444-8555-666666666666"
+        self.stand_in_python()
         command = fleet.chat_command(AGENT, CODEX, "g1", token=TOKEN, marker=marker, recap=recap,
                                      env={"EXAMPLE_API_KEY": "example-value"})
         self.small(command)
         files = self.shell_files(command)
         given = self.run_window(command)
-        self.assertEqual(given["argv"][-1], fleet.chat_instructions(AGENT, CODEX) + " Your profile follows:\n" +
-                         (self.kit / "profiles" / f"{AGENT}.md").read_text() + "\n\n" + recap + "\n\n" +
-                         fleet.MARKER.format(marker))
-        self.assertEqual((len(files), [f for f in files if f.exists()]), (2, []))
+        # its runner's first prompt, whole, with no marker: the runner names its thread itself
+        self.assertEqual(self.private(given["argv"][given["argv"].index("--prompt-file") + 1]),
+                         fleet.chat_instructions(AGENT, CODEX) + " Your profile follows:\n" +
+                         (self.kit / "profiles" / f"{AGENT}.md").read_text() + "\n\n" + recap)
+        self.assertEqual(given["env"]["FLEET_SESSION"], marker)    # the name of its runner's record file
+        self.assertEqual((len(files), [f for f in files if f.exists()]), (1, []))
 
     def test_a_closed_task_reads_its_settings_from_a_file(self):
         """A task session whose Shell box is off had its settings in its command: one rule for each host of its list
@@ -299,194 +336,67 @@ class Sizes(unittest.TestCase):
         servers = json.loads(self.private(words[words.index("--mcp-config") + 1]))["mcpServers"]
         self.assertEqual(servers[fleet.WEB_SERVER]["args"][-1].split(","), hosts)
         given = self.run_window(command)
-        self.assertEqual(given["argv"], words[words.index(str(self.root / "kept" / "claude-2.1.312")) + 1:])
+        self.assertEqual(given["argv"], words[words.index(str(self.root / "kept" / "claude-2.1.312")) + 1:] + HEADLESS)
         self.assertEqual(json.loads(self.private(given["argv"][given["argv"].index("--settings") + 1])), settings)
 
-    def linux_limit(self):
-        """ARG_MOST as Linux has it with pages of 4 KiB, which no machine's own limit is under."""
-        limit = patch.object(fleet, "ARG_MOST", 32 * 4096 - 1)
-        limit.start()
-        self.addCleanup(limit.stop)
-
-    def left_out(self, prompt, count=1):
-        """The parts of a prompt on each side of its LEFT_OUT lines, and the cut that each line names."""
-        line = re.compile(re.escape(fleet.LEFT_OUT).replace(r"\{cut\}", r"(\d+)")
-                          .replace(r"\{most\}", str(fleet.ARG_MOST)))
-        found = list(line.finditer(prompt))
-        self.assertEqual(len(found), count, prompt[:300])
-        sides = line.split(prompt)[::2]
-        return sides, [int(f.group(1)) for f in found]
-
-    def test_a_first_prompt_longer_than_one_argument_loses_its_middle_and_the_session_starts(self):
-        """The next limit is the program's: a first prompt is one argument, and exec takes one of at most ARG_MOST
-        bytes (Linux: 32 pages; macOS: half of what all the arguments and the environment may hold). One of that size
-        reaches the program whole. A longer one loses a middle, with a line that says how much went, and the session
-        starts: a refusal there stopped every start of the standing session again, as tmux's limit had. A stable text,
-        and a chat's instructions and profile, come first and stay whole, so the session has what it is told it has;
-        the session's own part keeps its start, which names its task, and its end: the brief's last words, and the
-        marker that binds a Codex session to its rollout. Each cut ends at a line end, and the helper's log says how
-        much went. With Linux's limit on every machine, so that the same sizes cut in the same places."""
-        self.linux_limit()
-        fits = "\u00e9" * (fleet.ARG_MOST // 2) + "x" * (fleet.ARG_MOST % 2)
-        self.assertEqual(len(fits.encode()), fleet.ARG_MOST)
-        given = self.run_window("codex " + fleet.file_prompt(AGENT, "manager", fits))
-        self.assertEqual(given["argv"], [fits])
+    def test_a_first_prompt_longer_than_one_argument_reaches_its_runner_whole(self):
+        """Until architecture item R18 a first prompt was one argument of its program, of at most ONE_ARGUMENT bytes on
+        Linux, and a longer one lost its middle (fit_argument), its stable text and its profile too when they were
+        long. Now each runner reads its first prompt from its file and gives it to its program over a pipe: one a third
+        longer than an argument reaches the runner's file whole, for each standing and task session, with what comes
+        first (its stable text, a chat's instructions and profile) and its own start and end, and no line in place of
+        a middle. The command stays small, no word of the text runs, and a Claude runner reads and removes the file."""
         head = f"Your task, first: `touch {self.ran}` $(touch {self.ran})\n"
         last = "Then call read_messages: its read is the receipt."
-        # a third over the limit, in numbered lines of two-byte characters with a shell's words in each
         long = head + "".join(f"{i:06d} " + "\u00e9" * 40 + " \"q\" `true` $(true) $HOME\n"
-                              for i in range(fleet.ARG_MOST // 80)) + last
-        self.assertGreater(len(long.encode()), fleet.ARG_MOST * 6 // 5)
+                              for i in range(ONE_ARGUMENT // 80)) + last
+        self.assertGreater(len(long.encode()), ONE_ARGUMENT * 6 // 5)
         profile = (self.kit / "profiles" / f"{AGENT}.md").read_text().strip()
         keys = {"EXAMPLE_API_KEY": "example-value"}
-        marker = "\n\n" + fleet.MARKER.format(SESSION)
-        # 50 repositories: a stable text that leaves its task a quarter of the limit (the next test has 500)
+        # 50 repositories in a stable text, whose end they are
         some = dict(self.env(**keys), FLEET_REPOS=" ".join(REPOS.split()[:50]))
         repos = ("acme/repository-000-", "acme/repository-049-")
         for name, start, ends, whole in (
-                ("codex manager", lambda: fleet.session_command(AGENT, CODEX_MANAGER, long, session=SESSION,
-                                                                token=TOKEN, env=keys), last + marker, ()),
                 ("claude manager", lambda: fleet.session_command(AGENT, MANAGER, long, session=SESSION, token=TOKEN,
                                                                  env=keys), last, ()),
+                ("codex manager", lambda: fleet.session_command(AGENT, CODEX_MANAGER, long, session=SESSION,
+                                                                token=TOKEN, env=keys), last, ()),
                 # a Codex task's text without its stable text ends with its repositories and catalog servers
                 ("codex task", lambda: fleet.session_command(AGENT, CODEX, long, task="T-7", generation="g1",
                                                              session=SESSION, token=TOKEN, env=self.env(**keys)),
-                 "Their tools are mcp__<server>__*." + marker, ()),
+                 "Their tools are mcp__<server>__*.", ()),
                 ("codex chat", lambda: fleet.chat_command(AGENT, CODEX, "g1", token=TOKEN, marker=SESSION, env=keys,
-                                                          recap=long), last + marker, (profile,)),
+                                                          recap=long), last, (profile,)),
                 ("codex manager, stable", lambda: fleet.session_command(AGENT, CODEX_MANAGER, long, session=SESSION,
                                                                         token=TOKEN, env=keys, rules=[]),
-                 last + marker, (profile,)),
+                 last, (profile,)),
                 ("codex task, stable", lambda: fleet.session_command(
                     AGENT, CODEX, long, task="T-7", generation="g1", session=SESSION, token=TOKEN, env=some,
-                    opening="prompt", rules=[]), last + marker, (profile,) + repos),
+                    opening="prompt", rules=[]), last, (profile,) + repos),
                 ("codex chat, stable", lambda: fleet.chat_command(AGENT, CODEX, "g1", token=TOKEN, marker=SESSION,
                                                                   env=keys, recap=long, rules=[]),
-                 last + marker, (profile,))):
+                 last, (profile,))):
             with self.subTest(name):
                 log = io.StringIO()
                 with contextlib.redirect_stdout(log):
                     command = start()
-                self.small(command)
-                prompt = self.run_window(command)["argv"][-1]
-                self.assertLessEqual(len(prompt.encode()), fleet.ARG_MOST)
-                (before, after), (cut,) = self.left_out(prompt)
-                self.assertGreater(cut, 0)
-                self.assertIn(f"{cut} bytes of its first prompt are left out", log.getvalue())
-                self.assertTrue(after.endswith(ends), after[-200:])
-                self.assertEqual(prompt.count("\n" + last), 1)
-                for part in whole:                  # what comes first stays whole, before the cut
-                    self.assertIn(part, before)
+                words = self.small(command)
+                self.assertEqual(log.getvalue(), "")                # nothing is left out, so nothing to say
+                text = self.private(words[words.index("--prompt-file") + 1])
+                self.assertGreater(len(text.encode()), ONE_ARGUMENT)
+                self.assertNotIn("of the middle of this text are not here", text)
+                self.assertEqual(text.count(head), 1)
+                self.assertEqual(text.count("\n" + last), 1)
+                self.assertTrue(text.endswith(ends), text[-200:])
+                self.assertIn(long, text)                           # every line, in its order
+                for part in whole:                                  # what comes first, before the session's own part
+                    self.assertIn(part, text[:text.index(head)])
                 # the stable subtests take the stable path, whose text says that the profile is in the context
-                self.assertEqual("do not read them again" in before, name.endswith("stable"))
-                self.assertIn(head, before)         # the session's own part keeps its start
-                self.assertTrue(before.endswith("$HOME"), before[-80:])     # a whole line on each side of the cut
-                self.assertRegex(after, r"\A\d{6} \u00e9")
+                self.assertEqual("do not read them again" in text, name.endswith("stable"))
+                if name == "claude manager":                        # its runner reads the file and removes it
+                    given = self.run_window(command)
+                    self.assertEqual(given["argv"], words[words.index("claude") + 1:] + HEADLESS)
                 self.assertFalse(self.ran.exists())
-
-    def test_a_stable_text_longer_than_its_room_loses_its_middle_too(self):
-        """A stable text that would leave the session's own part less than a quarter of ARG_MOST loses its middle as
-        well: the session's part keeps that quarter, with its start and its end, and the whole fits."""
-        self.linux_limit()
-        (self.kit / "profiles" / f"{AGENT}.md").write_text(
-            "# Profile\n\nPROFILE-START\n" + "A line of the profile, with $HOME and `true` in it.\n" *
-            (fleet.ARG_MOST // 50) + "PROFILE-END\n")
-        head, last = "Your task, first.\n", "Then call read_messages: its read is the receipt."
-        long = head + "Another line of the task's block.\n" * (fleet.ARG_MOST // 100) + last
-        log = io.StringIO()
-        with contextlib.redirect_stdout(log):
-            command = fleet.session_command(AGENT, CODEX, long, task="T-7", generation="g1", session=SESSION,
-                                            token=TOKEN, env=self.env(), opening="prompt", rules=[])
-        self.small(command)
-        prompt = self.run_window(command)["argv"][-1]
-        self.assertLessEqual(len(prompt.encode()), fleet.ARG_MOST)
-        (stable, own, after), cuts = self.left_out(prompt, 2)
-        self.assertTrue(all(cuts))
-        self.assertIn(f"T-7: {sum(cuts)} bytes of its first prompt are left out", log.getvalue())
-        self.assertIn("PROFILE-START", stable)
-        self.assertNotIn("PROFILE-END", stable)             # in its own lost middle
-        self.assertIn("acme/repository-499-", own)          # the stable text's end: its repositories
-        self.assertIn(head, own)
-        self.assertTrue(after.endswith(last + "\n\n" + fleet.MARKER.format(SESSION)))
-        mine = len(own[own.index(head):].encode()) + len(fleet.LEFT_OUT.format(cut=cuts[1], most=fleet.ARG_MOST)
-                                                          .encode()) + len(after.encode())
-        self.assertLessEqual(mine, fleet.ARG_MOST // 4)                     # the task's own part: its quarter
-        self.assertGreater(mine, fleet.ARG_MOST // 4 - 2 * fleet.LINE_NEAR - 8)
-
-    def test_fit_argument_keeps_whole_characters_and_near_line_ends_within_its_limit(self):
-        """fit_argument: a text that fits, to the byte, is given back as it is. A longer one is at most `most` bytes,
-        keeps its start and its end with no character cut in two, and loses only the middle that the line names. Each
-        side ends at a line end within LINE_NEAR bytes of the cut, keeps a line that already starts or ends there, and
-        is cut where its bytes end when no line end is near: one long line is not lost whole, and a last line end does
-        not take the end away."""
-        for most in (2048, 4096):
-            for char in ("x", "\u00e9", "\u4e2d", "\U0001F600"):
-                fits = char * (most // len(char.encode()))
-                fits += "x" * (most - len(fits.encode()))
-                self.assertEqual(fleet.fit_argument(fits, most), (fits, 0))
-                fitted, cut = fleet.fit_argument(fits + "x", most)
-                self.assertTrue(cut > 0 and len(fitted.encode()) <= most, (char, most))
-            for text in ("\U0001F600" * 3000, "\u4e2d\u6587" * 2500, "ab\n" * 3000, ("\u00e9" * 37 + "\n") * 300,
-                         "line\r\n" * 2000, "\n" * 9000, "first\n" + "y" * 9000 + "\nlast", "x" * 50 + "\n" * 3):
-                for extra in ("", "z", "zz\n", "z" * 977):
-                    whole = text + extra
-                    fitted, cut = fleet.fit_argument(whole, most)
-                    size = len(whole.encode())
-                    if size <= most:
-                        self.assertEqual((fitted, cut), (whole, 0))
-                        continue
-                    self.assertLessEqual(len(fitted.encode()), most, (most, size))
-                    note = fleet.LEFT_OUT.format(cut=cut, most=most)
-                    self.assertEqual(fitted.count(note), 1)
-                    before, _, after = fitted.partition(note)
-                    self.assertEqual(len(before.encode()) + len(after.encode()) + cut, size)
-                    self.assertTrue(whole.startswith(before) and whole.endswith(after) and after)
-            room = lambda size: most - len(fleet.LEFT_OUT.format(cut=size, most=most).encode())
-            # short lines: both sides end at a line end
-            whole = "ab\n" * 3000
-            before, _, after = fleet.fit_argument(whole, most)[0].partition("\n\n[")
-            after = after.split("]\n\n", 1)[1]
-            self.assertEqual((whole[len(before)], whole[-len(after) - 1]), ("\n", "\n"))
-            # one long line at each cut: cut where its bytes end, so nearly all of the room stays
-            whole = "You are the manager.\n" + "y" * (most * 3) + "\nThen call read_messages."
-            fitted, _ = fleet.fit_argument(whole, most)
-            self.assertGreaterEqual(len(fitted.encode()), most - 4)
-            self.assertTrue(fitted.startswith("You are the manager.\n"))
-            self.assertTrue(fitted.endswith("\nThen call read_messages."))
-            # a last line end after a long last line: the end stays
-            whole = "first\n" + "z" * (most * 3) + "\n"
-            fitted, _ = fleet.fit_argument(whole, most)
-            self.assertTrue(fitted.endswith("z" * (most // 4) + "\n"), fitted[-40:])
-            # sides that already end and start at a line end keep each of their lines
-            size = most * 3
-            end, start = room(size) // 2, size - (room(size) - room(size) // 2)
-            whole = "a" * (end // 2) + "\n" + "a" * (end - end // 2 - 1) + "\n" + "b" * (start - end - 2) + "\n" + \
-                "c" * ((size - start) // 2) + "\n" + "c" * (size - start - (size - start) // 2 - 1)
-            self.assertEqual(len(whole), size)
-            fitted, cut = fleet.fit_argument(whole, most)
-            self.assertEqual(fitted, whole[:end] + fleet.LEFT_OUT.format(cut=start - end, most=most) + whole[start:])
-            # a line end of \r\n just after the cut: the head keeps that line whole, up to its \r
-            whole = "a" * (end - 10) + "\n" + "a" * 9 + "\r\n" + "b" * (size - end - 2)
-            self.assertEqual(len(whole), size)
-            self.assertEqual(fleet.fit_argument(whole, most)[0].partition("\n\n[")[0], whole[:end])
-
-    def test_the_argument_limit_is_the_machines_own(self):
-        """fleet.arg_most: Linux takes one argument of at most 32 pages with its closing NUL, and each machine at most
-        half of what all its arguments and its environment may hold, which is macOS's only limit. A value that the
-        system does not give, or gives as 0 or less, is unknown: then 1 MiB in all, and pages of 4 KiB."""
-        given = lambda **values: (lambda name: values[name])
-
-        def unknown(name):
-            raise ValueError(name)
-        for linux, values, most in ((True, dict(SC_ARG_MAX=2 << 20, SC_PAGE_SIZE=4096), 131071),
-                                    (True, dict(SC_ARG_MAX=2 << 20, SC_PAGE_SIZE=65536), 1 << 20),
-                                    (True, dict(SC_ARG_MAX=128 << 10, SC_PAGE_SIZE=4096), 64 << 10),     # a small stack
-                                    (False, dict(SC_ARG_MAX=1 << 20), 512 << 10),
-                                    (True, dict(SC_ARG_MAX=-1, SC_PAGE_SIZE=0), 131071),
-                                    (False, dict(SC_ARG_MAX=0), 512 << 10)):
-            with self.subTest(linux=linux, **values):
-                self.assertEqual(fleet.arg_most(given(**values), linux), most)
-        self.assertEqual((fleet.arg_most(unknown, True), fleet.arg_most(unknown, False)), (131071, 512 << 10))
 
     # ---------------------------------------------------------------- which window holds its credential
 

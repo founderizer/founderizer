@@ -1868,6 +1868,27 @@ class PrimaryRunnerTasks(unittest.TestCase):
         browser = tailer.feed(("T-9", "gen1", 1, OTHER, "codex_app", "browser"))
         self.assertEqual((browser.translator.runtime, browser.runner), ("codex", True))
 
+    def test_a_session_in_the_runner_is_found_by_the_thread_that_its_runner_names(self):
+        """Architecture item R18: a Codex session in screen_runner.py has no marker in its prompt. Its runner writes
+        the thread's id first ("fleet/thread"), and the rollout whose name ends with that id is its one source: for a
+        task, and for the manager's feed, whose runtime is the agent's own. A rollout of another folder is not it."""
+        rows = primary_rollout()
+        rows[3]["payload"]["item"]["content"][0]["text"] = "Your task is T-7."      # no marker
+        self.runner_file([app("fleet/thread", threadId=THREAD), ended("completed", thread=THREAD)])
+        self.assertEqual(threads.runner_thread(SESSION, self.home), THREAD)
+        self.assertIsNone(threads.runner_thread(OTHER, self.home))
+        self.rollout(rows)
+        self.assertIsNone(threads.CodexFiles(self.home, kit="/another").thread(THREAD))
+        tailer = self.tailer(kit="/kit")
+        tailer.scan()
+        records = self.records()
+        self.assertEqual([r["type"] for r in records][:3], ["session", "model", "user_message"])
+        self.assertEqual(records[2]["text"], "Your task is T-7.")
+        manager = threads.Tailer("codex", lambda: [("manager", "", 0, SESSION)], self.post, home=self.home, kit="/kit")
+        self.hub.clear()
+        manager.scan()
+        self.assertEqual(self.records()[2]["text"], "Your task is T-7.")
+
     def test_a_failed_end_comes_one_time_from_the_runner_file_after_the_rollout(self):
         limit = {"message": "You've hit your usage limit.", "codexErrorInfo": "usageLimitExceeded"}
         model = {"message": "The 'gpt-5.6-sol' model is not supported.", "codexErrorInfo": "badRequest"}

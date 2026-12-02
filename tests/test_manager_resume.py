@@ -29,19 +29,15 @@ SESSION = "11111111-2222-4333-8444-555555555555"
 OTHER = "99999999-8888-4777-8666-555555555555"
 TOKEN = "standing-credential-" + "s" * 24
 PROMPT = fleet.MANAGER_START.format(agent="manager", resume=fleet.MANAGER_COLD)
-# The standing Claude session's first prompt, as its command names it: a file that its window's shell reads and removes
-# (fleet.file_prompt), and the file's own name, which is new at each start.
-FILE_PROMPT = re.compile(r"\$\(cat (\S+); rm -f (\S+)\)")
+# The standing session's first prompt, as its command names it: the mode-600 file that its runner reads whole and
+# removes (claude_runner.py, screen_runner.py --prompt-file), whose own name is new at each start.
 PROMPT_FILE = re.compile(r"manager\.manager\.[0-9a-f]{16}\.md")
+THREAD = "0d1e2f3a-4b5c-4d6e-8f70-8192a3b4c5d6"
 
 
 def first_prompt(words):
-    """The first prompt that a start gives its program: the text of the file that its last word reads, or that word."""
-    found = FILE_PROMPT.fullmatch(words[-1])
-    if not found:
-        return words[-1]
-    assert found.group(1) == found.group(2), words[-1]
-    return Path(shlex.split(found.group(1))[0]).read_text()
+    """The first prompt that a start gives its program: the text of its runner's prompt file, or None with none."""
+    return Path(words[words.index("--prompt-file") + 1]).read_text() if "--prompt-file" in words else None
 
 
 def setUpModule():
@@ -93,17 +89,17 @@ class ManagerResume(unittest.TestCase):
     def test_a_brief_longer_than_a_tmux_command_can_carry_reaches_the_session_whole(self):
         """The hub's brief grows with the fleet, and a tmux command must stay under 16 KiB: on 16 November 2026 a
         brief of about 14,400 bytes made a start command of 16,419, tmux refused every start with "command too long",
-        and the manager stayed down. Its window's shell reads the brief from its own file now (fleet.file_prompt): the
-        command is as long with any brief, the program gets the whole brief as its one first prompt, whatever words it
-        holds, and the file is gone before the program runs."""
+        and the manager stayed down. Its runner reads the brief from its own file (claude_runner.py --prompt-file): the
+        command is as long with any brief, the program gets the whole brief as its first turn over its stdin, whatever
+        words it holds and however long (no argument limit cuts it), and the file is gone once the runner read it."""
         ran = self.tmp / "ran"
         # one line that would write a file if a shell ran it, then lines of a fixed size: the brief's size must not
         # depend on the folder of the test (Linux takes one argument of at most 128 KiB)
         tricky = f"T-6 `touch {ran}` $(touch {ran})\n" + \
-            "Where the fleet stands: T-7 \"quoted\" 'single' $HOME `true` $(true) \\ @/etc/hosts; exit 3\n" * 600
+            "Where the fleet stands: T-7 \"quoted\" 'single' $HOME `true` $(true) \\ @/etc/hosts; exit 3\n" * 3000
         brief = tricky + "\n\n"
         prompt = fleet.MANAGER_START.format(agent="manager", resume=brief)
-        self.assertGreater(len(prompt.encode()), 3 * 16384)
+        self.assertGreater(len(prompt.encode()), 2 * 131072)        # more than one argument of Linux takes
         short, _, _, _ = fleet.manager_start("manager", MANAGER, "g1", TOKEN)
         with patch.object(fleet, "manager_resume", return_value=brief):
             command, _, _, _ = fleet.manager_start("manager", MANAGER, "g1", TOKEN)
@@ -111,20 +107,31 @@ class ManagerResume(unittest.TestCase):
         self.assertLess(len(fleet.in_checkout(command).encode()), 8192)
         words = shlex.split(command)
         self.assertEqual(first_prompt(words), prompt)
-        path = Path(shlex.split(FILE_PROMPT.fullmatch(words[-1]).group(1))[0])
+        path = Path(words[words.index("--prompt-file") + 1])
         self.assertEqual((path.parent, oct(path.stat().st_mode & 0o777)), (Path(fleet.SESSIONS), "0o600"))
-        # the window's shell, with a stand-in program that keeps what it was given
-        bin_dir, given = self.tmp / "bin", self.tmp / "argv.json"
+        # the window's command, with a stand-in program that says its fleet server is connected, keeps its arguments
+        # and its first user message, and ends
+        bin_dir, given = self.tmp / "bin", self.tmp / "given.json"
         bin_dir.mkdir()
-        (bin_dir / "claude").write_text(f"#!{sys.executable}\nimport json, sys\n"
-                                        f"open({str(given)!r}, 'w').write(json.dumps(sys.argv[1:]))\n")
+        (bin_dir / "claude").write_text(f"#!{sys.executable}\nimport json, sys\n" + """
+for line in sys.stdin:
+    message = json.loads(line)
+    if message.get("type") == "control_request":
+        sys.stdout.write(json.dumps({"type": "control_response", "response": {"subtype": "success",
+            "request_id": message["request_id"], "response": {"mcpServers": [{"name": "fleet",
+            "status": "connected"}]}}}) + "\\n")
+        sys.stdout.flush()
+    elif message.get("type") == "user":
+        open(GIVEN, "w").write(json.dumps({"argv": sys.argv[1:], "prompt": message["message"]["content"]}))
+        break
+""".replace("GIVEN", repr(str(given))))
         (bin_dir / "claude").chmod(0o755)
-        subprocess.run(["sh", "-c", fleet.in_checkout(command)], check=True, timeout=60,
+        subprocess.run(["sh", "-c", fleet.in_checkout(command)], check=True, timeout=60, stdout=subprocess.DEVNULL,
                        env={"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(self.tmp)})
-        argv = json.loads(given.read_text())
-        self.assertEqual(argv[-1], prompt)
-        self.assertEqual(argv.count(prompt), 1)
-        self.assertFalse(path.exists())                                 # read and removed before the program ran
+        given = json.loads(given.read_text())
+        self.assertEqual(given["prompt"], prompt)
+        self.assertNotIn(prompt, given["argv"])                         # no argument holds it
+        self.assertFalse(path.exists())                                 # read and removed by the runner
         self.assertFalse(ran.exists())                                  # and none of its words ran
 
     def test_a_restart_continues_the_recorded_conversation_with_the_same_settings_and_no_prompt(self):
@@ -136,11 +143,12 @@ class ManagerResume(unittest.TestCase):
         self.assertEqual(again[again.index("--resume") + 1], SESSION)
         for word in ("--session-id", "--fork-session", PROMPT):
             self.assertNotIn(word, again)
-        self.assertFalse([w for w in again if FILE_PROMPT.fullmatch(w)])     # and no file of a first prompt
+        self.assertIsNone(first_prompt(again))                          # and no file of a first prompt
         self.assertEqual(first_prompt(fresh), PROMPT)
         # everything else is the command of a new start: permissions, settings, model, MCP configuration, credential
+        prompt_file = fresh[fresh.index("--prompt-file") + 1]
         self.assertEqual([w for w in again if w not in ("--resume", SESSION)],
-                         [w for w in fresh[:-1] if w not in ("--session-id", new)])
+                         [w for w in fresh if w not in ("--session-id", new, "--prompt-file", prompt_file)])
         self.assertEqual(self.said, [("mcp", "manager", "manager", "http://hub:8765/mcp/manager", TOKEN)] * 2)
         self.assertEqual(self.record.read_bytes(), saved)               # a continued conversation keeps its record
 
@@ -226,14 +234,36 @@ class ManagerResume(unittest.TestCase):
         self.assertEqual(note, "a new conversation: the recorded one is of another hub database")
 
     def test_a_codex_manager_starts_its_own_recorded_conversation_and_leaves_the_claude_record(self):
+        """A Codex manager runs in screen_runner.py (architecture item R18). Its record keeps the window's session id
+        as its marker, which names its runner's record file, where the runner writes its thread's id: no marker in its
+        prompt. A start whose record names that thread continues it (--resume) with no first prompt, and its runner's
+        record file keeps the marker's name, by which the helper's reader finds the thread."""
         saved = self.save()                                             # a Claude record is not this runtime's
         self.conversation()
         words, session, record, note = self.words(CODEX)
-        self.assertEqual(first_prompt(words), PROMPT + "\n\n" + fleet.MARKER.format(session))  # its rollout's marker
+        self.assertEqual([os.path.basename(w) for w in words if w.endswith("screen_runner.py")], ["screen_runner.py"])
+        self.assertEqual(first_prompt(words), PROMPT)                   # no marker
+        self.assertIn(f"FLEET_SESSION={session}", words)
+        self.assertEqual(words[words.index("--window") + 1], "manager")
         self.assertEqual((record["generation"], record["marker"], record["session"], note), ("g1", session, None, ""))
-        self.assertNotIn("resume", words)
+        self.assertNotIn("--resume", words)
         self.assertNotIn(SESSION, words)
         self.assertEqual(self.record.read_bytes(), saved)
+        # its runner wrote its thread's id into the record file that the marker names; the thread's rollout is there
+        codex = self.tmp / ".codex"
+        os.makedirs(codex / "sessions" / "2026" / "12" / "01")
+        (codex / "sessions" / "2026" / "12" / "01" / f"rollout-2026-12-01T10-00-00-{THREAD}.jsonl").write_text("{}\n")
+        self.home.mkdir(mode=0o700, exist_ok=True)
+        (self.home / f"screen-{session}.jsonl").write_text(json.dumps(
+            {"timestamp": 1.0, "method": "fleet/thread", "params": {"threadId": THREAD}}) + "\n")
+        fleet.save_chat_record("manager", record, "codex", "manager")
+        with patch.dict(os.environ, {"CODEX_HOME": str(codex), "HOME": str(self.tmp)}):
+            again, window, keep, note = self.words(CODEX)
+        self.assertEqual((window, note), (session, "it continues its recorded conversation"))
+        self.assertEqual(keep["session"], THREAD)                       # the record learns its thread
+        self.assertEqual(again[again.index("--resume") + 1], THREAD)
+        self.assertIsNone(first_prompt(again))
+        self.assertIn(f"FLEET_SESSION={session}", again)                # the same record file: the marker's
         with self.assertRaises(fleet.Refused):                          # a task session never continues one
             fleet.session_command("manager", MANAGER, PROMPT, task="T-7", generation="g", session=SESSION, resume=True)
         with self.assertRaises(fleet.Refused):                          # nor another runtime's standing session

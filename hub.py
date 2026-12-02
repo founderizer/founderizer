@@ -100792,8 +100792,10 @@ def turn_before(t):
 
 def first_line_waits(t):
     """True while the session of task row `t` stands at its empty prompt, for all that the hub can tell (plan P0): a
-    session that starts idle (the table's fact starts_idle, which fleet.session_command reads too: a Claude task in a
-    terminal, whose first turn is the first line that its helper types), whose helper took the start of the current
+    session that starts idle (the table's fact starts_idle, which fleet.session_command reads too: a Claude task, whose
+    first turn is its helper's signal line: a helper from before architecture item R18 typed it into the session's
+    terminal at a poll, and since R18 the session's runner sends it at the session's start, read_messages first, so
+    that its read of the start ends this soon), whose helper took the start of the current
     attempt (events.helper_ack, after the poll answer that handed it out), which has not read that start, and into
     whose window no later poll answer can have had its helper type a line (events.signalled). A helper types a line
     into a task window only for an event of the poll answer that it handles (fleet.Helper.handle_events): that task's

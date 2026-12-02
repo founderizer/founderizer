@@ -6,11 +6,13 @@ The helper starts this runner in the task's tmux window, as it starts screen_run
 runner starts the agent and speaks ACP to it in JSON-RPC lines: initialize, authenticate with the method that the
 start names, session/new with the task-bound fleet MCP server and the agent's own MCP servers, the session's model
 and effort as options of the session, then one session/prompt per turn. Every session/update becomes a thread record
-for the hub, in the shapes that the transcript readers send. A line typed into the window (the helper's inbox signal)
-is the next prompt. With the policy `full` the runner allows each permission request itself, as a worker with full
-access; with `ask` the request goes to the task's requester through the hub, as a Claude Code hook does. Ctrl-C
-cancels the turn with session/cancel, ends the agent's process group and exits, so the window closes and the helper
-can confirm the hold.
+for the hub, in the shapes that the transcript readers send. A line in the window's inbox (runner_io: the helper's
+signal, never a key typed into the window) is the next prompt. With the policy `full` the runner allows each
+permission request itself, as a worker with full access; with `ask` the request goes to the task's requester through
+the hub, as a Claude Code hook does. A cancel (the inbox's, or Ctrl-C) ends the turn with session/cancel and keeps
+the session for the next line; a program that does not end its turn after the cancel ends with the runner. SIGTERM
+and SIGHUP (a window that closes) cancel the turn, end the agent's process group and exit. The runner says its state
+in the window's state file and writes its structured events into the session's ring-buffered log.
 
 A prompt that fails ends its turn and not the runner: the failure is a thread record with its cause (a limit, no
 credit, a refused call, no answer), the turn's result is `error`, and the runner waits for the next line. So the hub's
@@ -34,6 +36,7 @@ import threading
 import time
 
 import acp_programs
+import runner_io
 
 TOOL_KINDS = ("read", "edit", "delete", "move", "search", "execute", "think", "fetch", "other")
 STATUSES = ("pending", "in_progress", "completed", "failed")
@@ -334,14 +337,15 @@ def options_of(answer):
 class Runner:
     def __init__(self, argv, prompt, mcp_url, cwd, runtime, records, permission, lines, token=None, *, system=None,
                  model=None, effort=None, auth=None, stored=None, label=None, servers=(), usage=None, policy="ask",
-                 adapter=None, env=None, session=None, unlisted=None):
+                 adapter=None, env=None, session=None, unlisted=None, state=None, log=None, stopping=None):
         """system: the session's stable text, which goes on the program's own road to its system message (the
         adapter's), else at the head of the first prompt. auth: the ACP sign-in method of this start, and stored: the
         method that the program names while it holds a sign-in of its own, where `auth` is the account's key.
         servers: the agent's own MCP servers, in the shapes of ACP. usage: the session's Usage, or None. policy:
         "full" allows each permission request here; "ask" asks the hub. env: the program's environment. session: the
         Fleet session's id, whose folder the adapter removes at the end. unlisted: the threading.Event that the reader
-        of the typed lines sets at the helper's word acp_programs.NO_LISTING (stdin_lines)."""
+        of the typed lines sets at the helper's word acp_programs.NO_LISTING (stdin_lines). stopping: the
+        threading.Event of the session's end, which also ends the reader of the window's inbox (inbox_lines)."""
         self.argv, self.prompt, self.mcp_url, self.cwd, self.runtime = argv, prompt, mcp_url, cwd, runtime
         self.headers = [{"name": "Authorization", "value": f"Bearer {token}"}] if token else []     # owner API 1.12
         self.records, self.permission, self.lines = records, permission, lines
@@ -353,9 +357,12 @@ class Runner:
         self.adapter.servers = ("fleet", *(s["name"] for s in self.servers
                                            if isinstance(s, dict) and isinstance(s.get("name"), str) and s["name"]))
         self.env, self.session = env, session
-        self.stopping = threading.Event()
+        self.stopping = stopping if stopping is not None else threading.Event()
         self.unlisted = unlisted if unlisted is not None else threading.Event()
         self.cancelled_at = None
+        self.turn_cancel = None         # monotonic time of a cancel of the turn that runs (cancel_turn)
+        self.state = state or runner_io.State(None, "acp")
+        self.log = log or runner_io.RingLog(None)
         self.client = self.sid = None
         self.current = None             # the session's model now
         self.limited = False            # this turn ended at the program's own word for a limit
@@ -381,6 +388,18 @@ class Runner:
             self.cancelled_at = time.monotonic()
             self.end_turn()
 
+    def cancel_turn(self, *_):
+        """A cancel of the helper's (chat_stop, a Pause) or Ctrl-C: the turn that runs ends with session/cancel, and the
+        session stays for the next line."""
+        if self.stopping.is_set():
+            return
+        if self.state.data.get("state") != "running":
+            self.log.write("cancel", text="no turn was running")
+            return
+        self.turn_cancel = time.monotonic()
+        self.log.write("cancel", text="session/cancel requested")
+        self.end_turn()
+
     def end_turn(self):
         if self.client and self.sid:
             try:
@@ -389,6 +408,10 @@ class Runner:
                 pass
 
     def given_up(self):
+        if self.turn_cancel is not None and time.monotonic() - self.turn_cancel > 10:
+            self.stopping.set()             # the program did not end its turn: the session ends with the runner
+            self.cancelled_at = self.cancelled_at or self.turn_cancel
+            return True
         return self.stopping.is_set() and time.monotonic() - self.cancelled_at > 10
 
     def update(self, update):
@@ -538,25 +561,38 @@ class Runner:
                 self.records.add({"type": "error", "code": "error", "message": words[:500], "retryable": False})
                 print(f"Fleet: {words}", flush=True)
                 return 1
+            self.state.set(session=str(self.session or self.sid)[:80])
             while text is not None and not self.stopping.is_set():
                 self.records.add({"type": "user_message", "text": shown[:4000]})
                 self.records.send()
-                print("Fleet: the agent is working. Ctrl-C stops it.", flush=True)
+                self.state.set(state="running")
+                self.log.write("prompt", text=shown, bytes=len(text.encode("utf-8")))
+                print("Fleet: the agent is working. Ctrl-C stops the turn.", flush=True)
                 try:
                     stop = self.turn(text)
                 except (Ended, OSError, ValueError) as e:       # the agent's process is gone: nothing takes a prompt
                     self.records.add({"type": "error", "code": "error", "message": str(e)[:500], "retryable": False})
                     self.records.add({"type": "result", "stop_reason": "error"})
+                    self.log.write("error", text=str(e))
                     print(f"Fleet: {e}", flush=True)
                     return 1
                 self.records.add({"type": "result", "stop_reason": stop})
                 self.records.send()
+                self.log.write("result", stop=stop)
+                self.state.count("turns")
+                if self.turn_cancel is not None:
+                    self.turn_cancel = None
+                    self.state.count("cancels")
+                if self.lines.empty():          # a line that waits runs its turn next: no idle state between
+                    self.state.set(state="idle")
                 print(f"Fleet: turn ended ({stop}). Waiting for the next message.", flush=True)
                 text = shown = self.next_line()
             return 0
         finally:
             self.client.stop()
             self.records.send()
+            self.state.set(state="ended")
+            self.log.write("ended")
             if self.session:
                 self.adapter.remove(self.session)       # the session's own folder goes with its window
 
@@ -667,6 +703,36 @@ def stdin_lines(unlisted=None, stream=None):
     return lines
 
 
+def inbox_lines(folder, unlisted=None, cancel=None, every=0.1, stop=None, state=None):
+    """stdin_lines for a runner of the helper: a queue of the lines of the window's inbox (runner_io), in their order.
+    The helper's word that no listing came (kind "no_listing", or acp_programs.NO_LISTING as a line) sets `unlisted`
+    at once and is never a line; a cancel calls `cancel`. stop: a threading.Event that ends the reading. state: the
+    runner's State, which says "running" for a line that waits for its turn before the line's file leaves the inbox,
+    so that the helper never reads the session as idle with a line on its way."""
+    lines, inbox = queue.Queue(), runner_io.Inbox(folder)
+
+    def one(message):
+        if message["kind"] == "no_listing" or message["text"].strip() == acp_programs.NO_LISTING:
+            if unlisted is not None:
+                unlisted.set()
+        elif message["kind"] == "cancel":
+            if cancel is not None:
+                cancel()
+        elif message["text"].strip():
+            if state is not None and state.data.get("state") == "idle":
+                state.set(state="running")
+            lines.put(message["text"])
+        if state is not None:
+            state.count("taken")
+
+    def read():
+        while not (stop is not None and stop.is_set()):
+            inbox.take(one)
+            time.sleep(every)
+    threading.Thread(target=read, daemon=True, name="inbox-lines").start()
+    return lines
+
+
 def taken(path):
     """The text of one of the session's mode-600 files, which is removed once it is read: a prompt, the system text,
     the MCP servers with their credentials."""
@@ -698,6 +764,7 @@ def main(argv=None):
     ap.add_argument("--mcp-file", help='{"servers": [...]}: the agent\'s own MCP servers, in the shapes of ACP')
     ap.add_argument("--usage-file", help="where the session's tokens are kept for the usage collector")
     ap.add_argument("--policy", choices=("full", "ask"), default="ask")
+    ap.add_argument("--runner-dir", help="the window's control folder (runner_io), whose name is the window's")
     args = ap.parse_args(argv)
     agent, task = os.environ["FLEET_AGENT"], os.environ["FLEET_TASK"]
     fleet.AGENT = agent                 # its hub calls send the agent key (owner API 1.12)
@@ -716,18 +783,29 @@ def main(argv=None):
         decision = ((data or {}).get("hookSpecificOutput") or {}).get("decision") or {}
         return decision.get("behavior") == "allow"
 
+    folder = args.runner_dir or None
+    window = os.path.basename(folder) if folder else task
+    state = runner_io.State(folder, "acp", session=args.session)
+    log = runner_io.RingLog(runner_io.log_path(agent, window), session=args.session)
     prompt, system = taken(args.prompt_file), taken(args.system_file)
     servers = (json.loads(taken(args.mcp_file)).get("servers") or []) if args.mcp_file else []
     usage = Usage(args.usage_file, args.session, os.path.realpath(fleet.KIT), args.runtime) if args.usage_file else None
     methods = lifecycle.runtime_fact(args.runtime, "acp_auth") or {}
     unlisted = threading.Event()        # the helper's word that the program did not list the fleet's tools
+    cancels = []                        # the runner, for the inbox's cancel (it is made after the reader starts)
+    stopping = threading.Event()        # the session's end ends the inbox's reader: a new window's lines stay there
+    lines = inbox_lines(folder, unlisted, lambda: cancels and cancels[0].cancel_turn(), stop=stopping, state=state) \
+        if folder else stdin_lines(unlisted)    # a runner started by hand reads its lines from its terminal
     runner = Runner(shlex.split(args.agent_command), prompt, args.mcp_url, fleet.KIT, args.runtime, records,
-                    permission, stdin_lines(unlisted), token=token, system=system, model=args.model, effort=args.effort,
+                    permission, lines, token=token, system=system, model=args.model, effort=args.effort,
                     auth=args.auth, stored=methods.get("plan"),
                     label=lifecycle.runtime_fact(args.runtime, "label", args.runtime), servers=servers, usage=usage,
                     policy=args.policy, adapter=adapter, session=args.session,
-                    env=started_env(args.runtime, adapter, args.session, args.auth), unlisted=unlisted)
-    for one in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):      # a window that is closed ends as Ctrl-C does
+                    env=started_env(args.runtime, adapter, args.session, args.auth), unlisted=unlisted,
+                    state=state, log=log, stopping=stopping)
+    cancels.append(runner)
+    signal.signal(signal.SIGINT, runner.cancel_turn)            # Ctrl-C ends the turn; the session stays
+    for one in (signal.SIGTERM, signal.SIGHUP):                 # a window that is closed ends the session
         signal.signal(one, runner.cancel)
     return runner.run()
 

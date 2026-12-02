@@ -599,11 +599,17 @@ class Helper(unittest.TestCase):
 
     @unittest.skipUnless(os.path.isfile(os.path.join(fleet.KIT, "profiles", "vps.md")),
                          "it reads profiles/vps.md, the owner's own profile, which a published copy has not got")
+    def runs_luna(self, command):
+        """A Codex start that gives its thread gpt-6-luna at medium: screen_runner.py's own words (architecture item
+        R18), which the session reuse rule reads back as Codex's flags (fleet.started_runs)."""
+        self.assertIn(" --model gpt-6-luna --effort medium ", command)
+        self.assertEqual(fleet.started_runs(command, "codex"), {"runtime": "codex", "model": "gpt-6-luna",
+                                                                "effort": "medium"})
+
     def test_new_sessions_get_the_runtime_flags(self):
         codex = {"role": "worker", "runtime": "codex", "start": START, "model": "gpt-6-luna", "effort": "medium"}
-        self.assertIn("-m gpt-6-luna -c 'model_reasoning_effort=\"medium\"' ",
-                      fleet.session_command("vps", codex, "Do it", task="T-1", attempt=1, generation="g", session="s"))
-        self.assertIn("-m gpt-6-luna -c 'model_reasoning_effort=\"medium\"' ", fleet.chat_command("vps", codex, "g"))
+        self.runs_luna(fleet.session_command("vps", codex, "Do it", task="T-1", attempt=1, generation="g", session="s"))
+        self.runs_luna(fleet.chat_command("vps", codex, "g"))
         claude = {"role": "worker", "runtime": "claude", "model": "opus", "effort": "high",
                   "start": "claude --permission-mode dontAsk {chrome} {settings} {prompt}"}
         self.assertEqual(fleet.model_flags(claude), "--model opus --effort high")
@@ -634,11 +640,9 @@ class Helper(unittest.TestCase):
         helper = fleet.Helper("vps", codex)
         self.assertEqual(helper.runs(), {"model": None, "effort": None})        # no reading: the runtime's own
         helper.lifecycle = unittest.mock.Mock(models=None, read_models=lambda force=False: listed)
-        self.assertIn("-m gpt-6-luna -c 'model_reasoning_effort=\"medium\"' ",
-                      fleet.chat_command("vps", helper.run_conf(), "g"))
-        self.assertIn("-m gpt-6-luna -c 'model_reasoning_effort=\"medium\"' ",
-                      fleet.session_command("vps", helper.run_conf(), "Do it", task="T-1", attempt=1, generation="g",
-                                            session="s"))
+        self.runs_luna(fleet.chat_command("vps", helper.run_conf(), "g"))
+        self.runs_luna(fleet.session_command("vps", helper.run_conf(), "Do it", task="T-1", attempt=1, generation="g",
+                                             session="s"))
         helper.lifecycle.models = dict(listed, ok=False, options=[])       # a failed reading keeps the one before
         self.assertEqual(helper.runs(), {"model": "gpt-6-luna", "effort": "medium"})
         self.assertNotIn("model", {k for k, v in helper.conf.items() if v})     # the owner's choice stays empty

@@ -27,7 +27,8 @@ import leftovers
 import test_config_ref
 import test_ui_api
 
-HOLD_MOST = 0.020       # seconds: the longest hold of LOCK, by any thread, in a pass of the timers under load
+HOLD_MOST = 0.050       # seconds: the longest hold of LOCK, by any thread, in a pass of the timers under load (one
+                        # COMMIT's fsync took 26.2 ms in a test server's container)
 READERS = 8             # reads at one time while a writer holds LOCK
 PASSES = 5              # passes of the timers under load, and each one counts
 
@@ -391,10 +392,10 @@ class Pass(test_ui_api.OwnerAPI):
                         (f"w{i}", "working" if n < 3 else "completed", hub.now()))
         hub.tick()
 
-    def test_each_pass_under_load_holds_the_lock_less_than_20_ms_at_a_time(self):
+    def test_each_pass_under_load_holds_the_lock_less_than_50_ms_at_a_time(self):
         """While the owner's app reads the state again at each change, two sessions read their tasks, one writes its
         progress and owner commands write, each pass of the timers holds LOCK one step at a time, and in each pass no
-        thread holds it for 20 ms or more: the pass's own steps, the writers and the moments of the state's reads.
+        thread holds it for 50 ms or more: the pass's own steps, the writers and the moments of the state's reads.
         Every pass counts, not the quietest one (R13's first reader, finding 3). Until R13 a pass held LOCK across its
         about 60 steps, and each read of a session waited for it. Under this load the longest step (liveness) holds it
         for 2 to 8 ms on a Mac: each read in a hold gives the other threads their turn of the interpreter. The
@@ -466,17 +467,20 @@ class Pass(test_ui_api.OwnerAPI):
     def test_a_pass_that_indexes_a_backlog_of_the_history_holds_the_lock_one_index_step_at_a_time(self):
         """The history's step of a pass (history_sweep) indexes for up to HISTORY_STEP (50 ms), one transaction at a
         time, each of which takes LOCK: the pass runs it with no hold of its own. Until R13's second round the pass's
-        hold covered all of it, here about 40 ms of 3,000 notes."""
+        hold covered all of it: about 40 ms of 3,000 notes on a Mac, under HOLD_MOST, so the backlog here outlasts
+        HISTORY_STEP, and a hold of all of it is HOLD_MOST or more on any machine."""
         tid = hub.q1("SELECT id FROM tasks WHERE owner='w0' AND state='working'")["id"]
         with hub.write_tx():
             hub.DB.executemany("INSERT INTO notes(task,agent,ts,text) VALUES(?,'w0',?,?)",
-                               [(tid, hub.now(), f"Step {n} of the work on the certificate.") for n in range(3000)])
+                               [(tid, hub.now(), f"Step {n} of the work on the certificate.") for n in range(12000)])
         before = hub.q1("SELECT COUNT(*) n FROM history")["n"]
         watched = Holds(hub.LOCK)
         with patch.object(hub, "LOCK", watched):
             hub.tick()
         self.assertEqual(self.faults, [])
         self.assertGreater(hub.q1("SELECT COUNT(*) n FROM history")["n"], before + 400)    # more than one step's rows
+        self.assertGreater(hub.history_behind(), 0)     # the pass stopped at its budget, not at the backlog's end
+        self.assertLessEqual(HOLD_MOST, hub.HISTORY_STEP)
         self.assertLess(max(seconds for _, _, seconds in watched.held), HOLD_MOST,
                         sorted(seconds for _, _, seconds in watched.held)[-5:])
 

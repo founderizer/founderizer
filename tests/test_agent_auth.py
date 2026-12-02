@@ -7,6 +7,7 @@ import inspect
 import json
 import os
 import pwd
+import shlex
 import stat
 import subprocess
 import tempfile
@@ -735,7 +736,7 @@ class HelperSide(unittest.TestCase):
             self.assertIn(token, text, name)
             if kind == "env":
                 self.assertTrue(command.startswith(f". {path} && rm -f {path} && exec env "), name)
-                # the credential, and beside it only the words of a Codex program (its rules, fleet.codex_rules)
+                # the credential, and beside it only the words of a Codex program (its rules, fleet.codex_instructions)
                 first, *rest = text.splitlines()
                 self.assertEqual(first, f"export FLEET_SESSION_TOKEN={token}", name)
                 self.assertTrue(all(line.startswith("set -- ") for line in rest), name)
@@ -743,16 +744,21 @@ class HelperSide(unittest.TestCase):
             else:
                 config = json.loads(text)["mcpServers"]["fleet"]
                 self.assertEqual(config["headers"], {"Authorization": "Bearer " + token})
-        self.assertIn("mcp_servers.fleet.bearer_token_env_var", cases[1][1])
+        # a Codex task runs in screen_runner.py, whose thread names the variable of its env file as its fleet server's
+        # bearer (test_screen_runner checks the thread's configuration): no word of the command names the token
+        self.assertEqual(os.path.basename(fleet.launch_words(cases[1][1])[1]), "screen_runner.py")
         self.assertIn('"http://hub:8765/mcp/manager"', (self.home / "sessions" / next(
             n for n in self.files() if n.startswith("manager.") and n.endswith(".json"))).read_text())
         self.assertIn("--strict-mcp-config --mcp-config", cases[3][1])
         legacy = fleet.session_command("alpha", self.conf("claude"), "Go.", task="T-3", generation="g", session="s")
-        self.assertTrue(legacy.startswith("env FLEET_ATTEMPT="))
+        # no env file: the runner first, and the start's env words before Claude Code (claude_runner.py)
+        self.assertTrue(legacy.startswith(shlex.quote(fleet.sys.executable) + " ") or
+                        legacy.startswith(fleet.sys.executable + " "), legacy[:80])
+        self.assertIn(" -- env FLEET_ATTEMPT=", legacy)
         # without a credential, its files hold none: only the file of a credential counts as one (legacy_windows)
         self.assertEqual([fleet.holds_credential(command) for _, command, _ in cases], [True] * len(cases))
         self.assertFalse(fleet.holds_credential(legacy))
-        self.assertEqual(fleet.launch_words(cases[1][1])[0], "codex")
+        self.assertEqual(fleet.runtime_words(fleet.launch_words(cases[1][1]))[0], "codex")
 
     def test_a_window_list_that_tmux_did_not_give_closes_no_record_feed(self):
         """The audit of 24 November 2026, finding 6: task_windows and manager_windows gave [] when `tmux list-windows`

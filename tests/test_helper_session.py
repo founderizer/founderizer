@@ -19,6 +19,7 @@ import uuid
 from unittest.mock import patch
 
 import fleet
+import runner_io
 from leftovers import TEST_DIR, scratch_home, tmux_socket
 
 SOCKET = tmux_socket("fleet-session-test")
@@ -114,9 +115,12 @@ class HelperSession(unittest.TestCase):
         """The agents of a Mac share one tmux server, and tmux takes a session that is not there as the start of
         another: with fleet-studio gone, "fleet-studio" found "fleet-studio-lead" (tmux 3.4 and 3.6a). Studio's helper
         then ended that agent's session when it moved away, read that agent's windows as its own, typed into one of
-        them, and took its own session for there, so its next task started in the other agent's session."""
+        them, and took its own session for there, so its next task started in the other agent's session. A line goes to
+        a window's runner by the agent's own folder (architecture item R18), so it never reaches the other agent's."""
         fleet.tmux("new-session", "-d", "-s", "fleet-studio-lead", "-n", "home", "sleep 120", check=True)
         fleet.tmux("new-window", "-d", "-t", "=fleet-studio-lead:", "-n", "T-1", "sleep 120", check=True)
+        lead = fleet.runner_folder("studio-lead", "T-1")
+        runner_io.reset(lead)                   # that agent's runner of its window
         real_run = subprocess.run
         with patch.object(fleet.sys, "platform", "linux"), \
                 patch.object(fleet.subprocess, "run", lambda argv, **kw: real_run(argv, **kw) if argv[0] == "tmux"
@@ -124,33 +128,35 @@ class HelperSession(unittest.TestCase):
             self.helper.moved_away()
         self.assertEqual(fleet.windows("fleet-studio-lead"), ["home", "T-1"])
         self.assertEqual(self.helper.look(), [])
-        self.assertEqual(fleet.type_into("fleet-studio", "T-1", "not for this agent"), "gone")
+        self.assertEqual(fleet.send_line("studio", "T-1", "not for this agent"), "gone")
+        self.assertEqual(runner_io.waiting(lead), [])
         self.assertTrue(self.helper.keep_session())
         self.task("T-2")
         self.assertEqual((fleet.windows("fleet-studio"), fleet.windows("fleet-studio-lead")),
                          (["home", "T-2"], ["home", "T-1"]))
 
-    def test_two_windows_of_one_name_take_no_line_and_the_helper_closes_them_for_one_new_window(self):
-        """tmux refuses an exact name that two windows have, so nothing can be typed into either. An agent had two
+    def test_two_windows_of_one_name_are_closed_for_one_new_window(self):
+        """tmux refuses an exact name that two windows have, so nothing could be typed into either. An agent had two
         owner chat windows for eight hours (12 November 2026): its helper wrote "inbox signal gone" at each poll, and
         the owner's message waited until a person closed one by hand. The loop closes them by their tmux ids, both:
-        the second start revoked the first window's credential, and its options went to the first by name."""
+        the second start revoked the first window's credential, and its options went to the first by name. The one
+        window that starts again takes the next line into its runner's inbox (architecture item R18)."""
         self.assertTrue(self.helper.keep_session())
         self.helper.start("owner-chat", "sleep 120", 1, "g1")
         self.task("T-3")
         # the second window, as a start on a window list that tmux did not give made it
         self.helper.start("owner-chat", "sleep 120", 1, "g2")
         self.assertEqual(self.helper.look(), ["owner-chat", "T-3", "owner-chat"])
-        self.assertEqual(fleet.type_into("fleet-studio", "owner-chat", "a line", asks=False), "gone")
         both = self.helper.windows_named()["owner-chat"]
         self.assertEqual([attempt for _, attempt in both], ["g2:1", ""])    # the second start's option: on the first
         self.said.clear()
         self.assertEqual(self.helper.one_window_each(), ["owner-chat"])
         self.assertEqual(self.helper.look(), ["T-3"])                       # the name is free; the task goes on
-        self.assertEqual(self.said, [f"owner-chat: 2 windows had this name, and tmux types into none of them then; "
+        self.assertEqual(self.said, [f"owner-chat: 2 windows had this name, and no command reaches either of them by it; "
                                      f"the helper closed {both[0][0]}, {both[1][0]}, and one window of it starts again"])
         self.helper.start("owner-chat", "sleep 120", 1, "g1")               # the next poll's start
-        self.assertEqual(fleet.type_into("fleet-studio", "owner-chat", "a line", asks=False), "typed")
+        self.assertEqual(fleet.send_line("studio", "owner-chat", "a line"), "typed")
+        self.assertEqual(len(runner_io.waiting(fleet.runner_folder("studio", "owner-chat"))), 1)
         self.said.clear()
         self.assertEqual((self.helper.one_window_each(), self.said), ([], []))      # one each: no word, nothing closes
 
@@ -182,7 +188,7 @@ class TaskLessMessage(unittest.TestCase):
         self.typed, self.said = [], []
         for p in (patch.object(fleet, "tmux", lambda *a, **kw: subprocess.CompletedProcess(a, 0, "", "")),
                   patch.object(fleet, "http", return_value=(200, {})),
-                  patch.object(fleet, "type_into", lambda session, window, text:
+                  patch.object(fleet, "send_line", lambda agent, window, text:
                                self.typed.append((window, text)) or "typed")):
             p.start()
             self.addCleanup(p.stop)
@@ -220,6 +226,9 @@ class TaskLessMessage(unittest.TestCase):
         self.assertEqual((self.typed, self.said), ([], []))
 
     def test_the_manager_is_still_signalled_in_its_standing_session(self):
+        folder = fleet.runner_folder("x", "manager")
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        runner_io.State(folder, "claude").set(state="idle")         # its runner: between two turns
         self.helper("manager", []).handle_events([self.event()])
         self.assertEqual([w for w, _ in self.typed], ["manager"])
 
@@ -486,16 +495,18 @@ class ChatDelivery(unittest.TestCase):
 
     def test_a_helper_that_starts_again_types_the_line_of_a_pending_message_at_its_first_poll(self):
         """A release starts each helper again, on some days each half hour. The hub gives a chat event at each poll
-        until its session read it and replied, and a new helper knows nothing of a line that the one before it typed:
-        it types into the window that ran before it at once (first_line_due), and one line, not one at each poll."""
-        with patch("fleet.type_into", return_value="typed") as typed:
+        until its session read it and replied, and a new helper knows nothing of a line that the one before it gave:
+        it gives the runner of the window that ran before it the line at once (first_line_due), and one line, not one
+        at each poll."""
+        runner_io.State(fleet.runner_folder("studio", "owner-chat"), "claude").set(state="idle")   # the chat's runner
+        with patch("fleet.send_line", return_value="typed") as typed:
             again = fleet.Helper("studio", WORKER)                      # the helper after the release
             again.say = self.said.append
             with patch.object(again, "other_runtime_windows", return_value=[]), \
                     patch.object(again, "restart_fresh", return_value=False), \
                     patch.object(again, "start_chat") as start:
                 again.handle_events(self.EVENTS)
-                typed.assert_called_once_with("fleet-studio", "owner-chat", fleet.CHAT_SIGNAL)
+                typed.assert_called_once_with("studio", "owner-chat", fleet.CHAT_SIGNAL)
                 again.handle_events(self.EVENTS)                        # its line is not taken yet: no second one
                 # also not for his next message, by signal's own rule; in the helper's loop the count on the proof
                 # forgets the line at a new message, so that it is told (chat_proof, test_chat_proof)
@@ -582,17 +593,29 @@ class ChatDelivery(unittest.TestCase):
             "T-5", "tmux gave no list of the windows of fleet-studio (timed out), so they are not known; nothing was "
                    "decided on them")
 
-    def test_a_screen_that_tmux_does_not_give_is_no_idle_session(self):
-        """working read a screen with no answer as "no turn runs". On that word the helper closes the manager's
-        session for its new tools, a conversation window that runs another way now and the previous runtime's chat,
-        takes its own update and a runtime's, and counts a Pause as done: each one in a turn that may run. A screen
-        that tmux did not give says nothing, so it counts as a turn that runs, and each of them waits."""
-        target = "=fleet-studio:=owner-chat"
-        self.assertFalse(self.helper.working(target))               # tmux answers: an idle screen
-        self.silent = ("capture-pane",)
-        self.assertTrue(self.helper.working(target))
-        self.silent, self.refused = (), ("capture-pane",)
-        self.assertFalse(self.helper.working(target))               # no such window: no turn runs in it
+    def test_a_window_whose_runner_says_nothing_is_no_idle_session(self):
+        """The helper closes the manager's session for its new tools, a conversation window that runs another way now
+        and the previous runtime's chat, takes its own update and a runtime's, and counts a Pause as done, each only
+        when no turn runs. Until architecture item R18 working() read that from a screen, and one that tmux did not
+        give read as "no turn runs" once. A runner that says nothing (it has not started, or the window is from before
+        runners) counts as a turn that runs, and each of them waits; so does one that starts; only its idle state is
+        between two turns, and a runner whose process ended runs no turn."""
+        folder = fleet.runner_folder("studio", "owner-chat")
+        self.assertTrue(self.helper.turn_running("owner-chat"))       # no state at all
+        self.assertFalse(self.helper.between_turns("owner-chat"))
+        state = runner_io.State(folder, "claude")                       # it starts
+        self.assertTrue(self.helper.turn_running("owner-chat"))
+        state.set(state="idle")
+        self.assertEqual((self.helper.turn_running("owner-chat"), self.helper.between_turns("owner-chat")),
+                         (False, True))
+        state.set(state="running")
+        self.assertEqual((self.helper.turn_running("owner-chat"), self.helper.between_turns("owner-chat")),
+                         (True, False))
+        ended = subprocess.Popen(["true"])
+        ended.wait()
+        runner_io.State(folder, "claude", pid=ended.pid).set(state="running")     # its process is gone
+        self.assertEqual((self.helper.turn_running("owner-chat"), self.helper.between_turns("owner-chat")),
+                         (False, False))
 
     def test_a_conversation_window_whose_start_tmux_does_not_tell_is_not_closed(self):
         """How a conversation window started is its tmux option. An answer that did not come read as "", which is
@@ -695,12 +718,12 @@ class ChatDelivery(unittest.TestCase):
         self.assertEqual((got["confirmed"], got["detail"], quiesced, self.windows),
                          (True, "interrupted and closed", [True, False], ["owner-chat"]))
 
-    def cold(self, idle, screen="", context=True, kills=True):
-        """Patches for restart_fresh: a chat whose last model call was `idle` seconds ago, with this screen. context
-        False: a session that made no model call yet. kills False: tmux does not answer its kill-window."""
+    def cold(self, idle, state="idle", context=True, kills=True):
+        """Patches for restart_fresh: a chat whose last model call was `idle` seconds ago, whose runner says `state`.
+        context False: a session that made no model call yet. kills False: tmux does not answer its kill-window."""
         reading = (40000, 30000, time.time() - idle, None) if context else None
         window = subprocess.CompletedProcess([], 0, f"session-1\t{self.A}\tenv X=1 claude --x\n", "")
-        shown = subprocess.CompletedProcess([], 0, screen, "")
+        runner_io.State(fleet.runner_folder("studio", "owner-chat"), "claude").set(state=state)
 
         def tmux(*args, **_):
             self.calls.append(args)
@@ -710,7 +733,7 @@ class ChatDelivery(unittest.TestCase):
                 self.windows.remove("owner-chat")
             if args[0] == "show-options":
                 return subprocess.CompletedProcess(args, 0, "g1:1\n", "")
-            return shown if args[0] == "capture-pane" else window
+            return window
         self.helper.chat_cold_at = float("-inf")
         return (patch.object(self.helper, "look", side_effect=lambda: list(self.windows)),
                 patch.object(self.helper, "window_runtime", return_value="claude"),
@@ -737,9 +760,8 @@ class ChatDelivery(unittest.TestCase):
 
     def test_a_new_session_is_not_cold_and_a_warm_or_working_chat_goes_on(self):
         cases = (dict(idle=30), dict(idle=7200, context=False),         # warm; no model call yet: nothing to read
-                 dict(idle=7200, screen="\n✻ Working… (12s · esc to interrupt)\n"),
-                 dict(idle=7200, screen="\nDo you trust the files in this folder?\n❯ 1. Yes, I trust this folder\n"
-                                        "  2. No, exit\n"))
+                 dict(idle=7200, state="running"),                      # a turn runs, or its runner starts
+                 dict(idle=7200, state="starting"))
         for case in cases:
             with self.subTest(case=case):
                 patches = self.cold(**case)

@@ -508,7 +508,9 @@ def web_hosts(value):
 # cannot be the manager, a runtime with no sign_in is one the owner signs in to themselves.
 #
 #   label             what the owner is shown, never the key
-#   driver            "terminal" (a CLI in a tmux window) or "acp" (Agent Client Protocol, through acp_runner.py)
+#   driver            "terminal" (the runtime's own CLI, which the helper drives in its runner: claude_runner.py for
+#                     Claude Code, screen_runner.py for Codex, since architecture item R18) or "acp" (Agent Client
+#                     Protocol, through acp_runner.py)
 #   acp_command       the agent command of an acp runtime, when team.json "start" gives none
 #   can               the kinds of work its sessions do, where the fleet writes a set; None when it writes none, and
 #                     then no agent can be switched to it (hub.switch_offer)
@@ -562,8 +564,9 @@ def web_hosts(value):
 #   sandbox           how its start command says what it may touch, as the owner reads it; None when Fleet cannot
 #                     read it
 #   screen_counter    a running turn of its terminal session repaints an elapsed counter every second, read live on
-#                     the fleet's machines, so the screen watch takes a running screen that stopped changing for a
-#                     frozen runtime (fleet.Helper.watch_screens, plan C2); False where nobody has read it
+#                     the fleet's machines; the screen watch took a running screen that stopped changing for a frozen
+#                     runtime (plan C2) until architecture item R18, and no session of the helper's runs in a terminal
+#                     interface since (fleet.Helper.watch_runners); False where nobody has read it
 #   tool_pictures     a picture in an MCP tool's answer reaches its model, and the runtime keeps what the model takes
 #                     for many pictures in one request, as its source says: read_attachment gives such an agent the
 #                     owner's picture as the answer's image (hub.ATTACH_PICTURES). False where no source says so, and
@@ -610,11 +613,14 @@ def web_hosts(value):
 #                     P9.2) gets its task: "read", in its first read_messages answer, because the rules and the
 #                     profile are its appended system prompt; "prompt", at the end of its first prompt, after its
 #                     parts of the rules and its profile, because it has RULES.md as its developer instructions
-#                     (fleet.codex_rules); None where Fleet starts none so
-#   starts_idle       its task session starts with no prompt and runs nothing until its helper types a first line
-#                     into its window (fleet.session_command), so the hub counts no turn of one that no line
-#                     reached yet (hub.first_line_waits); False where its first prompt begins its first turn, and
-#                     for an ACP program, whose runner holds its first prompt in its own way (acp_runner.py)
+#                     (fleet.codex_instructions); None where Fleet starts none so
+#   starts_idle       its task session gets no task text as a prompt: its task is in its appended system prompt, and
+#                     its first turn is the helper's signal line (fleet.session_command). Since architecture item
+#                     R18 its runner sends that line as soon as the session starts (claude_runner.py --first-line),
+#                     and the helper names no such window as one at its empty prompt (first_lines); a helper of
+#                     before typed the line into its terminal later, so the hub counts no turn of a session that no
+#                     line reached yet (hub.first_line_waits). False where its first prompt begins its first turn,
+#                     and for an ACP program, whose runner holds its first prompt in its own way (acp_runner.py)
 #   token_weights     its list prices in dollars per million tokens, {model key: {input, cache_read, cache_write,
 #                     output}}, so that the cost of a session compares across providers (AUTONOMY.md P8, P10); on a
 #                     subscription account they are weights, not money spent. A session's model takes the entry
@@ -977,6 +983,12 @@ RUNTIMES = {
 # Claude's extension in the Chrome Web Store, the browser of a runtime with browser_tabs (offer_extension).
 CLAUDE_EXTENSION = "fcoeoabgfenejglbffodgkkbkcdhcgfn"
 CHATGPT_CODEX = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"
+# The fleet's runner of each terminal runtime's sessions (architecture item R18), which speaks that program's own
+# protocol over pipes: Claude Code's stream-json (claude_runner.py) and Codex's app-server (screen_runner.py). A
+# runner is code, not a fact: a terminal entry with no runner here has no session that a helper starts
+# (fleet.session_command refuses it, and never gives it to another program's runner). An ACP runtime runs in
+# acp_runner.py, by its driver.
+TERMINAL_RUNNERS = {"claude": "claude_runner.py", "codex": "screen_runner.py"}
 # Every fact above in one list, so that a new entry cannot quietly leave one out (test_runtime_table).
 RUNTIME_FACTS = ("label", "maker", "driver", "acp_command", "can", "full_access", "manager_access", "first_worker",
                  "manager", "owner_chat", "agent_messages", "conversation", "conversation_why", "closed_versions",
@@ -3854,18 +3866,18 @@ START_PROGRAMS = {"helper": "fleet.py", "server": "server.py"}     # each role's
 # hub.py is not loaded: verify.py imports it for one rule, it is the hub's own program, it costs seconds and more than
 # 100 MB, and the hub's own check of a release loads it (releases.Update.checks).
 START_LEFT_OUT = ("hub",)
-# The files of the tree that each role's program starts by their path, as a program or a hook, and does not import:
-# the import step never reads them, and a line that this machine's Python refuses in hook_hosts.py ends each tool call
-# of each session there with status 2. The check compiles each of them, and each file that it imports that the import
-# step did not load (hook_clean.py's hidden.py), with this machine's Python, and runs none of them: a hook runs at each
-# tool call and a runner for a whole task, and their code reads and writes the machine. The helper starts the two hooks
-# (fleet.clean_hook, fleet.hosts_hook), the two runners of a task (fleet.acp_command, fleet.session_command), the chat
-# bridge (fleet.cmd_service), the door's `ops` command (fleet.ensure_ops) and `lifecycle.py mcp-start`
+# The files of the tree that each role's program starts by their path, as a program or a hook, and does not import: the
+# import step never reads them, and a line that this machine's Python refuses in hook_hosts.py ends each tool call of
+# each session there with status 2. The check compiles each of them, and each file that it imports that the import step
+# did not load (hook_clean.py's hidden.py), with this machine's Python, and runs none of them: a hook runs at each tool
+# call and a runner for a whole task, and their code reads and writes the machine. The helper starts the two hooks
+# (fleet.clean_hook, fleet.hosts_hook), the three runners of a session (fleet.acp_command, fleet.session_command), the
+# chat bridge (fleet.cmd_service), the door's `ops` command (fleet.ensure_ops) and `lifecycle.py mcp-start`
 # (fleet.program_start); the server service starts `fleet.py` in an agent's checkout of the same release (its key, its
 # service, a pinned install) and home_reading.py as each agent's user. test_signed_code reads fleet.py and server.py and
 # fails for a file that one of them starts by its path and that is in neither list.
-START_FILES = {"helper": ("acp_runner.py", "channels.py", "hook_clean.py", "hook_hosts.py", "lifecycle.py", "ops.py",
-                          "screen_runner.py", "tool_proxy.py"),
+START_FILES = {"helper": ("acp_runner.py", "channels.py", "claude_runner.py", "hook_clean.py", "hook_hosts.py",
+                          "lifecycle.py", "ops.py", "screen_runner.py", "tool_proxy.py"),
                "server": ("fleet.py", "home_reading.py")}
 # Each file that a program names by its path and does not start, and why, for that test.
 START_NOT_STARTED = {"vault.py": "read and hashed, never started: the vault broker runs a root-owned copy of its own, "

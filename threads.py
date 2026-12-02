@@ -33,10 +33,12 @@ MARKER_TEXT = re.compile(r"\s*\[fleet-session [0-9a-f-]{36}\]\s*$")
 MARKER_BYTES = re.compile(rb"\[fleet-session ([0-9a-f-]{36})\]")
 # How much of a Codex rollout CodexFiles.find reads at most: up to the row of its first prompt, whose marker comes
 # last. Codex writes rows of its own before that prompt (its instructions, the folder's AGENTS.md, its tools: up to
-# about 180 KB in the rollouts of one Mac, 16 November 2026), and the prompt is up to fleet.ARG_MOST bytes as the
+# about 180 KB in the rollouts of one Mac, 16 November 2026), and the prompt was up to one argument's limit as the
 # helper gave it (2 MiB at most), which JSON writes in up to six bytes for each character. Until that day find read
 # the first line and 256 KiB more, and took a rollout whose first prompt ended beyond them for one without a marker
 # for good: the session of a long first prompt started, and its helper never read its records or found its thread.
+# Only a session from before runners has a marker (architecture item R18): one in screen_runner.py names its thread in
+# its record file (runner_thread).
 HEAD_MOST = 16 << 20
 
 
@@ -1353,6 +1355,31 @@ def screen_file(session, home):
     return path if UUID.fullmatch(session) and os.path.isfile(path) and not os.path.islink(path) else None
 
 
+def runner_thread(session, home):
+    """The Codex thread of a session that screen_runner.py runs, from its record file's "fleet/thread" (or the first
+    record that names a thread), or None. A saved thread's rollout has the thread's id in its name (CodexFiles.thread),
+    so a session in the runner needs no marker in its prompt (architecture item R18)."""
+    path = screen_file(session, home) if session else None
+    if not path:
+        return None
+    try:
+        with open(path, "rb") as stream:
+            for line in stream:
+                if not line.endswith(b"\n") or len(line) > MAX_LINE:
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                params = row.get("params") if isinstance(row, dict) and isinstance(row.get("params"), dict) else {}
+                thread = params.get("threadId")
+                if isinstance(thread, str) and THREAD_ID.fullmatch(thread):
+                    return thread
+    except OSError:
+        return None
+    return None
+
+
 def manager_transcript(home, kit, prompt):
     """The session id of the newest transcript in the kit's own project folder that starts with this prompt.
     Only for a manager session started before session ids; other projects' files are never opened."""
@@ -1445,6 +1472,22 @@ class CodexFiles:
                 return path
         return None
 
+
+    def thread(self, thread):
+        """The rollout of a saved thread by its id, which ends its name (this checkout's folder only), or None."""
+        if not THREAD_ID.fullmatch(str(thread or "")):
+            return None
+        for path in glob.glob(os.path.join(self.root, "sessions", "*", "*", "*", f"rollout-*-{thread}.jsonl")):
+            if os.path.islink(path):
+                continue
+            try:
+                with open(path, "rb") as stream:
+                    first = stream.readline(MAX_LINE)
+            except OSError:
+                continue
+            if first.endswith(b"\n") and (not self.kit or self.ours(first)) and not self.forked(first):
+                return path
+        return None
 
     def subagent(self, thread, offset=0):
         """A Codex subagent's complete rows after a byte offset, and the offset after them, by the thread id
@@ -1641,8 +1684,12 @@ class Tailer:
             return True
         if not feed.path:
             runtime = feed.translator.runtime
+            # a Codex session in the runner: its thread's rollout, by the id that its runner wrote; one from before
+            # runners: by the marker at the end of its first prompt
+            thread = runner_thread(feed.session, self.home) if runtime == "codex" else None
             feed.path = (screen_file(feed.session, self.home) if runtime == "codex_app" else
-                         claude_file(feed.session, self.home) if runtime == "claude" else self.codex.find(feed.session))
+                         claude_file(feed.session, self.home) if runtime == "claude" else
+                         self.codex.thread(thread) if thread else self.codex.find(feed.session))
             if not feed.path:
                 if last and feed.runner:        # a primary task that ended before its thread was saved
                     self.runner_end(feed)

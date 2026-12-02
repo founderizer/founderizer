@@ -632,7 +632,7 @@ class Narrowed(Base):
         with patch.object(fleet, "tmux", lambda *a, **_k: killed.append(a)), \
                 patch.object(helper, "look", lambda: [f"C-{cid}"]), \
                 patch.object(helper, "conversation_kind", lambda window: before), \
-                patch.object(helper, "working", lambda target: True):          # in the middle of a turn
+                patch.object(helper, "turn_running", lambda window, agent=None: True):    # its runner: in a turn
             helper.retire_conversations()
         self.assertTrue(any(a[0] == "kill-window" for a in killed), killed)
         for mode, locked in (("narrowed", True), (after, True), ("tools", False), ("closed", False), (None, False),

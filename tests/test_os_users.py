@@ -1253,10 +1253,10 @@ class HelperHold(unittest.TestCase):
         """The bug of hold_now: a held agent's running session keeps working beside the manager, whose key it can
         read, until its turn ends."""
         h = fleet.Helper.__new__(fleet.Helper)
-        h.session, h.typed_at = "fleet-scout", {"T-3": 200.0}
+        h.agent, h.session, h.typed_at = "scout", "fleet-scout", {"T-3": 200.0}
         h.hub_turns = ({"T-2"}, 100.0)
         h.look_known = lambda: ["T-1", "T-2", "T-3", "C-4", "owner-chat", "notes"]
-        h.working = lambda target: target.endswith("=C-4")
+        h.turn_running = lambda window, agent=None: window == "C-4"
         h.task_work = lambda window, text, keep_runtime=False: {"pid"}
         quiet, killed = [], []
         h.quiesce = lambda window, text, keep_runtime=False, also=None: quiet.append(window)
