@@ -4154,10 +4154,12 @@ MANAGER_COMPACTED_LINE = ("Your conversation was just summarized, and the summar
                           "see_goals for the goals and their plans, see_standing for your standing items, and see_team "
                           "for your team.")
 # What the summary keeps (the PreCompact hook): the hub holds no record of what a session did through its shell, and
-# rule 9 asks it never to repeat a send, a post or a payment; and no tool gives again what the session holds.
+# rule 9 asks it never to repeat a send, a post or a payment; no tool gives again what the session holds; and keeping
+# active file paths and verified decisions avoids redundant re-reads after compaction.
 COMPACT_KEEP = ("In the summary, keep each act that left the building (a send, a post, a push, a payment, a release), "
                 "with its time and where it went; what this session holds (its repositories, keys, logins and "
-                "servers), as its start listed them; and the ref of your task.")
+                "servers), as its start listed them; active file paths and verified decisions of this work; and the "
+                "ref of your task.")
 # A standing Claude session that is told of a message after the provider's cache of it has expired reads its whole
 # context again at the price of writing it. Claude keeps a session's cache for an hour (five minutes on some plans,
 # which its own records say), and the manager's session waited for hours between messages, so each of those messages

@@ -447,8 +447,11 @@ class SiteMfa(unittest.TestCase):
         # left out of the comparison and not added to it: FTS5 writes its config and one empty data block when
         # migrate creates the table, so its shadow tables are non-empty from birth rather than from anything this
         # page did. The roles table is left out for the same reason: migrate writes its three default roles
-        # (AUTONOMY.md P1).
-        self.assertEqual({t for t in tables if not t.startswith(("memory_fts", "history_fts")) and t != "roles"
+        # (AUTONOMY.md P1). So are the journal of the owner's state (hub.CURSOR_TABLES) and SQLite's count of its ids
+        # (sqlite_sequence): migrate writes its reset, its counts and its one meta row, and a registered login journals
+        # a reset, which names no row (feature ui_state_stream). Their text is in `kept` above, as each table's.
+        self.assertEqual({t for t in tables if not t.startswith(("memory_fts", "history_fts"))
+                          and t not in ("roles", "sqlite_sequence", *hub.CURSOR_TABLES)
                           and hub.q(f"SELECT 1 FROM {t} LIMIT 1")},
                          {"kv", "log", "secrets"})
 

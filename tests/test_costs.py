@@ -975,6 +975,68 @@ class Slots(Base):
         by_day = {r["day"]: r["input"] for r in read("by=day")[1]}
         self.assertEqual(by_day[(day - datetime.timedelta(days=2)).isoformat()], 7_000)
 
+    def test_by_task_groups_attempts_reconciles_standing_and_avoids_double_counting(self):
+        """GET /ui/costs by=task (owner feature costs_by_task): sums multiple attempts of one task without
+        double-counting repeated session events, maps a reused session to the newest task (as session_kind does),
+        keeps chat/standing sessions under task=None so sums reconcile with by=agent, splits models in
+        by=day,task,model, and resolves a deleted agent's sessions to tasks created before its delete."""
+        import datetime
+        import zoneinfo
+        hub.TEAM["goals"] = {"timezone": "Europe/Madrid"}
+        zone = zoneinfo.ZoneInfo("Europe/Madrid")
+        day = (datetime.datetime.now(zone) - datetime.timedelta(days=1)).date()
+        noon = datetime.datetime.combine(day, datetime.time(12, 0), zone).timestamp()
+
+        t1 = self.new_task("hand", title="Multi-attempt task", created=noon - 100)
+        t2 = self.new_task("hand", title="Earlier reused", created=noon - 50)
+        t3 = self.new_task("hand", title="Newest reused", created=noon - 10)
+        # t1 has two attempts (s_a, s_b) AND a duplicate session thread event for s_a (reconnect): must not double-count
+        self.link(t1, "s_a")
+        self.link(t1, "s_a")
+        self.link(t1, "s_b")
+        # s_shared appears in t2 and t3: newest task (t3) owns it
+        self.link(t2, "s_shared")
+        self.link(t3, "s_shared")
+        # s_stand is a chat/standing session with no task
+        self.usage("hand", [
+            dict(session("s_a", noon, input=400_000, cache_read=0, output=0, calls=2),
+                 models=[["claude-opus-5-5", 300_000, 0, 0, 0, 1], ["claude-haiku-5-5", 100_000, 0, 0, 0, 1]]),
+            session("s_b", noon + 60, input=200_000, cache_read=0, output=0, calls=1),
+            session("s_shared", noon + 120, input=150_000, cache_read=0, output=0, calls=1),
+            session("s_stand", noon + 180, input=50_000, cache_read=0, output=0, calls=1),
+        ])
+
+        code, by_task = self.request(f"/ui/costs?db=test-generation&agent=hand&by=task&from={day}&to={day}")
+        self.assertEqual(code, 200, by_task)
+        self.assertEqual([(r["task"], r["input"], r["calls"]) for r in by_task["rows"]],
+                         [(t1, 600_000, 3), (t3, 150_000, 1), (None, 50_000, 1)])
+        code, by_agent = self.request(f"/ui/costs?db=test-generation&agent=hand&by=agent&from={day}&to={day}")
+        self.assertEqual(code, 200, by_agent)
+        self.assertEqual(by_task["total"], by_agent["total"])
+        self.assertAlmostEqual(sum(r["cost"] for r in by_task["rows"]), by_agent["rows"][0]["cost"], places=4)
+
+        code, split = self.request(f"/ui/costs?db=test-generation&agent=hand&by=day,task,model&from={day}&to={day}")
+        self.assertEqual(code, 200, split)
+        t1_models = {r["model"]: r["input"] for r in split["rows"] if r["task"] == t1}
+        self.assertEqual(t1_models, {"claude-opus-5-5": 500_000, "claude-haiku-5-5": 100_000})
+        self.assertIn("costs_by_task", self.request()[1]["ui_features"])
+
+        # Deleted agent: its sessions resolve to tasks owned by its pre-delete name created before delete time
+        t_gone_before = self.new_task("gone", title="Before delete", created=noon - 10)
+        t_gone_after = self.new_task("gone", title="After delete", created=noon + 500)
+        self.link(t_gone_before, "g_sid")
+        self.link(t_gone_after, "g_sid")
+        gone = hub.spent_name("gone", noon + 100)
+        hub.q("INSERT INTO session_tokens(agent,session_id,total,last_activity,reported,input,cache_read,cache_write,"
+              "output,calls,model,runtime,kind) VALUES(?,'g_sid',100,?,?,100,0,0,0,1,'claude-opus-5-5','claude','task')",
+              (gone, noon, noon))
+        hub.q("INSERT INTO token_slots(agent,session_id,slot,model,input,cache_read,cache_write,output,calls) "
+              "VALUES(?,'g_sid',?,'claude-opus-5-5',100,0,0,0,1)", (gone, hub.slot_of(noon)))
+        code, all_tasks = self.request(f"/ui/costs?db=test-generation&by=agent,task&from={day}&to={day}")
+        self.assertEqual(code, 200, all_tasks)
+        gone_rows = [(r["task"], r["input"], r.get("deleted")) for r in all_tasks["rows"] if r["agent"] == "gone"]
+        self.assertEqual(gone_rows, [(t_gone_before, 100, noon + 100)])
+
     def test_every_provider_counts_at_its_own_prices_and_a_model_of_the_owner_s_own_costs_nothing(self):
         """The owner, 20 November 2026: "make sure it works with any ai model provider!!". An ACP runtime's models
         are priced from the price file, each at its own; a Codex agent that runs a model on its own machine (--oss)

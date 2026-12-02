@@ -542,7 +542,7 @@ class SameBytes(StateCase):
                                 "needs", "agents",
                                 "messages", "reports", "chat_apps", "goals", "responsibilities", "steers", "secrets",
                                 "knowledge", "owner_computer", "door_grant_waits",
-                                "owner_asks", "owner_work"])  # 1.273, 1.275, 1.360, R22: new keys last
+                                "owner_asks", "owner_work", "seq", "mask"])  # 1.273, 1.275, 1.360, R22: new keys last
 
     def test_the_rows_of_the_five_tables_become_dicts_after_the_lock(self):
         """Each row of the five tables is made into a dict once, by the thread of the read, and never while that thread
@@ -1578,9 +1578,11 @@ class OwnMoment(StateCase):
         """Every function that the body of the state's `with state_moment()` reaches in hub.py reads the records through
         q, q1, read_rows, read_row or db_read (kv_get's since R13), and the team through team_read, which read the
         moment's (SNAP) first, and none writes. One that named DB or TEAM itself would read the records or the team of
-        now, and a writer would write from a read. The scan follows names: a call through an attribute (self.x(),
-        obj.y()), a function in a table or code in another module is not followed. The block has no self. at all, and
-        this test keeps it so."""
+        now, and a writer would write from a read. So does the moment of a cursor's changes (cursor_delta, R24), which
+        makes the views of the reports, their grant lines and the duties inside it: a grant line that took a resource's
+        title from TEAM (grant_names) would name it as the team of now beside the rows of the moment. The scan follows
+        names: a call through an attribute (self.x(), obj.y()), a function in a table or code in another module is not
+        followed. The blocks have no self. at all, and this test keeps it so."""
         tree = ast.parse(inspect.getsource(hub))
         functions = {}
         for node in tree.body:
@@ -1592,30 +1594,55 @@ class OwnMoment(StateCase):
 
         def names(node):
             return {n.id for n in ast.walk(node) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
-        block = next(n for n in ast.walk(functions["Handler.ui_state"]) if isinstance(n, ast.With)
-                     and ast.unparse(n.items[0].context_expr) == "state_moment()")
-        selfs = [ast.unparse(n) for stmt in block.body for n in ast.walk(stmt)      # the scan cannot follow these
-                 if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == "self"]
-        self.assertEqual(selfs, [])
-        # q's write path is not followed: inside the moment q reads SNAP.conn and returns before it (execute_committed)
-        apart = {"q": {"execute_committed"}}
-        reached, todo = set(), [n for stmt in block.body for n in names(stmt) if n in functions]
-        while todo:
-            name = todo.pop()
-            if name not in reached:
-                reached.add(name)
-                todo.extend(n for n in names(functions[name]) if n in functions and n not in apart.get(name, ()))
-        watched = {"DB", "TEAM", "LOCK", "ins", "kv_set", "log", "emit", "transaction", "committed", "log_row",
-                   "commit"}
-        self.assertEqual({name: names(functions[name]) & watched for name in reached
-                          if names(functions[name]) & watched},
-                         {"read_rows": {"DB", "LOCK"}, "team_read": {"TEAM"}, "held": {"LOCK"},
-                          "db_read": {"LOCK"}, "reader": {"DB"}})
-        self.assertGreater(len(reached), 50)
-        self.assertTrue({"agents", "chat_apps", "setting", "unplaced", "goal_view", "DutyReads"} <= reached)
-        writes = re.compile(r"\s*(INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER)\b", re.I)     # through q: refused
-        self.assertEqual([(name, n.value) for name in sorted(reached) for n in ast.walk(functions[name])
-                          if isinstance(n, ast.Constant) and isinstance(n.value, str) and writes.match(n.value)], [])
+        # The route's body is Handler.state_snapshot since the owner-state cursor (R24), which reads a snapshot for a
+        # cursor of 0 or one that the hub no longer holds too, and the route calls it after ui_allowed.
+        self.assertIn("state_snapshot", {n.attr for n in ast.walk(functions["Handler.cursor_answer"])
+                                         if isinstance(n, ast.Attribute)})
+        self.assertIn("cursor_delta", names(functions["Handler.cursor_answer"]))
+        # cursor_on compares the connection that the journal was installed on with DB, and reads no row through it
+        held = {"read_rows": {"DB", "LOCK"}, "team_read": {"TEAM"}, "held": {"LOCK"}, "db_read": {"LOCK"},
+                "reader": {"DB"}, "cursor_on": {"DB"}}
+        # The delta's duty view is duty_view(row) with no reads, whose file lines are case_list_lines with read=False:
+        # the lines that a read of the state kept, or none. It reads neither the knowledge catalog nor a file's text,
+        # which since R15 come from the hub's store too (owner_knowledge_bytes, blob_bytes, whose key can come from the
+        # central vault), so the scan does not follow those two branches, and the calls that keep them out are held.
+        self.assertEqual([ast.unparse(n) for n in ast.walk(functions["cursor_value"]) if isinstance(n, ast.Call)
+                          and isinstance(n.func, ast.Name) and n.func.id == "duty_view"], ["duty_view(row)"])
+        calls = sorted(ast.unparse(n) for n in ast.walk(functions["duty_view"]) if isinstance(n, ast.Call)
+                       and isinstance(n.func, ast.Name) and n.func.id == "case_list_lines")
+        self.assertEqual(calls, ["case_list_lines(r['lists'], read=False)"] * 2
+                         + ["case_list_lines(r['lists'], reads.catalog)"])
+        unread = {"duty_view": {"knowledge_entries"}, "case_list_lines": {"knowledge_entries", "knowledge_text"}}
+        snapshot = {"agents", "chat_apps", "setting", "unplaced", "goal_view", "DutyReads"}
+        delta = {"cursor_value", "report_grants", "grant_names", "resource_title", "rows_team", "door_conf",
+                 "duty_view", "case_list_lines", "agents", "chat_apps"}
+        for body, skipped, wanted in (("Handler.state_snapshot", {}, snapshot), ("cursor_delta", unread, delta)):
+            with self.subTest(body):
+                block = next(n for n in ast.walk(functions[body]) if isinstance(n, ast.With)
+                             and ast.unparse(n.items[0].context_expr) == "state_moment()")
+                selfs = [ast.unparse(n) for stmt in block.body for n in ast.walk(stmt)  # the scan cannot follow these
+                         if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == "self"]
+                self.assertEqual(selfs, [])
+                # q's write path is not followed: inside the moment q reads SNAP.conn and returns before it
+                # (execute_committed)
+                apart = {"q": {"execute_committed"}, **skipped}
+                reached, todo = set(), [n for stmt in block.body for n in names(stmt) if n in functions]
+                while todo:
+                    name = todo.pop()
+                    if name not in reached:
+                        reached.add(name)
+                        todo.extend(n for n in names(functions[name])
+                                    if n in functions and n not in apart.get(name, ()))
+                watched = {"DB", "TEAM", "LOCK", "ins", "kv_set", "log", "emit", "transaction", "committed", "log_row",
+                           "commit"}
+                self.assertEqual({name: names(functions[name]) & watched for name in reached
+                                  if names(functions[name]) & watched}, held)
+                self.assertGreater(len(reached), 50)
+                self.assertTrue(wanted <= reached, wanted - reached)
+                writes = re.compile(r"\s*(INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER)\b", re.I)  # q refuses
+                self.assertEqual([(name, n.value) for name in sorted(reached) for n in ast.walk(functions[name])
+                                  if isinstance(n, ast.Constant) and isinstance(n.value, str)
+                                  and writes.match(n.value)], [])
 
     def test_a_moment_inside_a_moment_of_its_own_thread_is_that_moment(self):
         self.fill()

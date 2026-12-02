@@ -1269,6 +1269,7 @@ TOPIC_TRIGGERS = (
 # It is in the transaction too, so a transaction whose writes were all undone counts none.
 CHANGED_ROW = ""
 WIRED = {"db": None, "errors": ()}
+CURSOR_TABLES = ("state_changes", "state_cursor_meta", "state_counts")     # the owner-state journal (cursor_triggers)
 
 
 def sql_name(name):
@@ -1278,11 +1279,13 @@ def sql_name(name):
 def topic_tables(db):
     """The tables of main that take a trigger: not SQLite's own, and neither a virtual table nor its shadow tables,
     which its module writes itself (a trigger on an FTS5 shadow table ended the process at the next insert, SQLite
-    3.49.1). A write to those alone counts no change: the search indexes, beside rows that do."""
+    3.49.1). A write to those alone counts no change: the search indexes, beside rows that do. Nor the owner-state
+    journal's own tables (CURSOR_TABLES): their rows come with the write that they name, which counts, or with a
+    change that its caller counts (cursor_flush_external, cursor_mark)."""
     rows = db.execute("SELECT name, sql FROM main.sqlite_master WHERE type='table'").fetchall()
     virtual = [r[0] for r in rows if (r[1] or "").lstrip().upper().startswith("CREATE VIRTUAL")]
     return sorted(r[0] for r in rows if not r[0].startswith("sqlite_") and r[0] not in virtual and
-                  not any(r[0].startswith(v + "_") for v in virtual))
+                  r[0] not in CURSOR_TABLES and not any(r[0].startswith(v + "_") for v in virtual))
 
 
 def topics_wire(db, again=False):
@@ -1359,9 +1362,14 @@ def area(name):
         AREA.name = before
 
 
-def changed(name="state"):
-    """One change: `state` wakes every waiter, `activity` only moves the token."""
+def changed(name="state", *, external=True):
+    """One change: `state` wakes every waiter, `activity` only moves the token. external: a `state` change that no row
+    of the database names (a file, the vault, a provider's refusal), which the owner-state journal takes as a reset at
+    its next read (cursor_flush_external); counted() and a caller that wrote its own marks (cursor_mark) pass False."""
+    global CURSOR_EXTERNAL
     with CHANGES:
+        if external and name == "state":
+            CURSOR_EXTERNAL += 1
         CHANGE[name] += 1
         CHANGE_TIMES.append((now(), name))
         if name == "state":
@@ -1376,7 +1384,7 @@ def counted():
     area. The apps that wait for this area can read the committed rows."""
     name = getattr(AREA, "name", "state")
     if name != "quiet":
-        changed(name)
+        changed(name, external=False)       # its rows wrote their own marks into state_changes (cursor_triggers)
 
 
 def no_commit_inside():
@@ -2813,6 +2821,7 @@ UI_FEATURES = ["direct_chat", "corrections", "thread_events", "task_controls", "
                "settings", "standing", "history", "costs",
                "costs_by",          # owner API 1.260: GET /ui/costs by= gives the tokens by day, agent, model, kind
                                     # or machine (token_slots)
+               "costs_by_task",     # GET /ui/costs by= also accepts task (task id, or null for chat/standing sessions)
                "server_names",      # the owner, 30 October 2026: a server's name is its name in Tailscale
                "mac_setup",         # the owner, 31 October 2026: one sitting at a new Mac
                "agent_move",        # DevOps plan C7, 2 November 2026: an agent moves to an empty server
@@ -2995,6 +3004,7 @@ UI_FEATURES = ["direct_chat", "corrections", "thread_events", "task_controls", "
                                     # POST /ui/servers/made, POST /ui/servers/made/swept) and the mark of an install's
                                     # end (POST /ui/servers/<server>/install-ended, servers[].install_ended of GET
                                     # /ui/servers); nothing on the owner's screen (UI-API.md 1.362)
+               "ui_state_stream",   # durable state cursor and /ui/stream
                "state_changes",     # the owner, 26 November 2026 ("can yuo do them all?" to the resource findings):
                                     # GET /ui/state?changes=1&base=<window> gives only what changed since the window
                                     # that the reader holds, and the whole window when the hub no longer holds it
@@ -3304,6 +3314,8 @@ def device_may(path, method):
     stay on the owner's Mac, and so does every write of the owner's knowledge."""
     path = path.split("?", 1)[0].rstrip("/") or "/"
     method = "GET" if method == "HEAD" else method
+    if (method, path) == ("GET", "/ui/stream"):
+        return True
     if method == "POST" and DEVICE_PUSH.fullmatch(path):      # the one device write under /ui/owner/devices
         return True
     if (method, path) == ("POST", "/ui/attachments") or (method == "GET" and DEVICE_FILE.fullmatch(path)):
@@ -6199,7 +6211,7 @@ def chat_stop_act(agent, body, hand):
     return {"stop": chat_stop_view(read_row("SELECT * FROM chat_stops WHERE id=?", (sid,))), "changed": True}
 
 
-def mobile_agent(name, config, stops=None, waiting=None):
+def mobile_agent(name, config, stops=None, waiting=None, open_count=None):
     """One agent for the phone: what its row, its chat header and its page show, without the whole usage record.
     `machine` is the server it runs on (its team.json `machine`), which its page names under Runs on. The preview of
     its newest message is the whole text here: Handler.ui_mobile cuts it after scrub (mobile_cut). stops:
@@ -6217,10 +6229,12 @@ def mobile_agent(name, config, stops=None, waiting=None):
                for w in (((json.loads(usage["data"]) or {}).get("limits") or {}).get("windows") or [])[:4]]         if usage else []
     # hand and runtime of the owner's side (owner feature message_hands, message_hand), so that the phone's and the PC's
     # chat list can tell his own words from an AI session's (they write "You: " before the owner's side); the agent's
-    # side has null in both
+    # side has null in both. The agent's reports in their two halves, each in the order of its index
+    # (owner_report_unnamed, state_reply_latest), so that each half gives its newest row first and nothing is sorted.
     last = q1("SELECT created, text, 'owner' AS side, hand, session FROM ui_requests WHERE recipient=? "
-              "UNION ALL SELECT created, text, 'agent' AS side, NULL, NULL FROM owner_reports WHERE agent=? "
-              "ORDER BY created DESC LIMIT 1", (name, name))
+              "UNION ALL SELECT created, text, 'agent' AS side, NULL, NULL FROM owner_reports WHERE agent=? AND "
+              "in_reply_to IS NULL UNION ALL SELECT created, text, 'agent' AS side, NULL, NULL FROM owner_reports "
+              "WHERE agent=? AND in_reply_to IS NOT NULL ORDER BY created DESC LIMIT 1", (name, name, name))
     return {"name": name, "role": config["role"], "title": config.get("title"), "runtime": config["runtime"],
             "active": agent_active(name),
             # owner feature agent_spelling: the name as the owner typed it, only where there is one (agent_spelling)
@@ -6230,7 +6244,7 @@ def mobile_agent(name, config, stops=None, waiting=None):
             "alive_ts": row["alive_ts"] if row else None,
             # owner API 1.426: its avatar's three parts, only once the hub holds them (avatar_view)
             **({"avatar": look} if look else {}),
-            "open_tasks": q1("SELECT COUNT(*) n FROM tasks WHERE owner=? AND state NOT IN "
+            "open_tasks": open_count if open_count is not None else q1("SELECT COUNT(*) n FROM tasks WHERE owner=? AND state NOT IN "
                              "('completed','failed','rejected','canceled')", (name,))["n"],
             "limit": limit_view(lim, task=False),
             "usage": windows, "turn_ended_after": turn, "waits_since": chat_waits_since(name, stops, asked),
@@ -6505,6 +6519,8 @@ def ended_mark():
     """Owner API 1.166: a short value that changes whenever the answer of GET /ui/mobile/ended would: a task that ends,
     and a check or an activity of one that ended (its count, its newest id, its accepted marks, its newest check and
     activity). A client that holds the read of the same mark has every ended head as it is."""
+    if cursor_on():
+        return f"cursor.{read_row('SELECT ended_seq FROM state_cursor_meta')[0]}"
     r = q1(f"SELECT COUNT(*) n, MAX(id) top, SUM(accepted IS NOT NULL) checked, SUM(COALESCE(accepted, 0)) accepted, "
            f"MAX(COALESCE(checked_at, 0)) checked_at, MAX(COALESCE(last_activity, 0)) moved, "
            f"MAX(COALESCE(trigger_id, 0)) schedule FROM tasks WHERE state IN {ENDED_STATES}")
@@ -6715,7 +6731,7 @@ def older_unwatch(table):
     block once, for the writes that no trigger saw meanwhile; message_label_trigger makes its own again, and
     message_labels_rows fills the rows that no trigger saw (closed NULL)."""
     for r in q("SELECT name FROM sqlite_master WHERE type='trigger' AND (name LIKE 'task\\_block\\_%' ESCAPE '\\' OR "
-               "name LIKE 'row\\_block\\_%' ESCAPE '\\' OR name=?)", (MESSAGE_LABEL_NAME,)):
+               "name LIKE 'row\\_block\\_%' ESCAPE '\\' OR name GLOB 'cursor_*' OR name=?)", (MESSAGE_LABEL_NAME,)):
         q(f"DROP TRIGGER IF EXISTS {r['name']}")
 
 
@@ -7380,7 +7396,7 @@ def mobile_tagged(answer):
     t = answer["time"]
     agents = [dict({k: v for k, v in a.items() if k not in ("last_seen", "alive_ts")},
                    seen=bool(a["last_seen"]) and -5 <= t - a["last_seen"] < MOBILE_SEEN) for a in answer["agents"]]
-    return dict({k: v for k, v in answer.items() if k not in ("time", "token")}, agents=agents)
+    return dict({k: v for k, v in answer.items() if k not in ("time", "token", "seq")}, agents=agents)
 
 
 def mobile_chat(agent, since):
@@ -12686,6 +12702,10 @@ def migrate(schema_stepped=False):
         repair_indexes(problems)    # SCHEMA's indexes whose words changed, after every column step
     older_schema(problems)      # the lane "A bound for the state page": last, after every column of its six tables
     row_schema(problems)        # the lane "A bound for the rest of the state page": after every column of its tables
+    try:
+        state_cursor_schema()
+    except sqlite3.Error as e:
+        problems.append(f"the owner state cursor: {e}")
     problems.extend(topics_wire(DB, again=True))
     return problems
 
@@ -13913,22 +13933,15 @@ def task_start_text(agent, task_id, resume=False, note="", row=None, opening=Non
         mates = []                      # peer_task_refusal's two refusals
     if role_of(agent) == "worker" and mates:
         said += (f' Your peers report to {reports_to(agent)} as you do: {", ".join(mates)}. You may give one of them a '
-                 f'part of {tref(task_id)} with create_task: it becomes a subtask of {tref(task_id)}, and its result, '
-                 f'questions, reports and permission prompts arrive in this session: check the result with '
-                 f'check_result, answer with answer, decide prompts with decide_permission and reports with '
-                 f'decide_report, and deliver {tref(task_id)} only when it is finished; see_team shows each part and what '
-                 f'waits on you. {peer_canceler(agent)} is told, and may cancel it.')
+                 f'part of {tref(task_id)} with create_task (subtasks report back here; deliver {tref(task_id)} only '
+                 f'when they finish); {peer_canceler(agent)} is told and may cancel it.')
     if role_of(agent) == "lead" and not closed and not step:      # F1: a closed session gives out no part, nor a step
         team = ", ".join(n for n in agents() if task_giver(n) == agent) or "nobody yet"
-        said += (f' You lead {team}. Give parts of {tref(task_id)} to them with create_task: each becomes a subtask of '
-                 f'{tref(task_id)}. Their results, questions and permission prompts arrive in this session: check each '
-                 f'result with check_result, answer with answer, and decide prompts with decide_permission. A question '
-                 f'that you cannot answer goes up with answer(question_id, pass_up=true), and your work goes on. '
-                 f'Deliver {tref(task_id)} only when its subtasks are finished.' +
+        said += (f' You lead {team}. Give parts of {tref(task_id)} to them with create_task, and deliver '
+                 f'{tref(task_id)} only when its subtasks are finished.' +
                  ('' if apart else            # R3: set_duty and change_duty are not a person's session's
-                  f' Standing work of your team is yours to write as a duty, with set_duty and change_duty: your '
-                  f'team\'s and your own, and nobody else\'s. {manager_name()} stays the authority over every duty of '
-                  f'the fleet, so it reads what you write and it writes a duty outside your team.') +
+                  f' Standing work of your team is yours to write as a duty (set_duty, change_duty; '
+                  f'{manager_name()} stays the authority over every duty).') +
                  (f' Your peers report to {reports_to(agent)} as you do: {", ".join(mates)}. You may give one of them a '
                   f'part of {tref(task_id)} the same way, and {peer_canceler(agent)} is told.' if mates else ''))
     if resume:
@@ -14463,7 +14476,7 @@ def held_task_limit(t, held, task=True, usage=NOT_READ):
     return limit_view(lim, task)
 
 
-def task_since(parks, reads=None):
+def task_since(parks, reads=None, task_id=None):
     """Owner API 1.237: by task, since when each open task is in the state that the owner's apps show for it, in the
     order of the mark that the Mac app draws on its row: a hold that is not released, since it was set; a usage limit
     of its agent that holds it (task_limit), since it began (or since the task was made, when that was later); a
@@ -14480,7 +14493,8 @@ def task_since(parks, reads=None):
     agent_limits gives the limits (limit_reads), else None for a read of its own. read_rows: it is read inside the
     state's own hold of the lock."""
     rows = read_rows(f"SELECT id, owner, needs, state, created, started, waiting_on, stalled_since, nudge_level, "
-                     f"nudged_at, missing_since FROM tasks WHERE {OPEN_TASK}")
+                     f"nudged_at, missing_since FROM tasks WHERE {OPEN_TASK}" + (" AND id=?" if task_id is not None else ""),
+                     (task_id,) if task_id is not None else ())
     if not rows:
         return {}
     waits = {}
@@ -14624,7 +14638,7 @@ def doing_words(call):
             "execute": "Running a command", "fetch": "Reading a web page"}.get(kind)
 
 
-def task_turns():
+def task_turns(task_id=None):
     """Owner API 1.147 and 1.148: by task, what the hub knows of the session of each task in state working whose
     current attempt has a turn record of its helper (plan C1, turn_state): {"works", "doing"}.
     works: True while a turn of its session runs, or a tool call that it started in the background is open (a command,
@@ -14638,7 +14652,8 @@ def task_turns():
     a reminder, and one had work that ran. read_rows: it is read inside the state's own hold of the lock."""
     out = {}
     for r in read_rows("SELECT a.task, a.turn FROM attempts a JOIN tasks t ON t.id=a.task AND t.attempt=a.attempt "
-                       "WHERE t.state='working' AND a.turn IS NOT NULL"):
+                       "WHERE t.state='working' AND a.turn IS NOT NULL" + (" AND t.id=?" if task_id is not None else ""),
+                       (task_id,) if task_id is not None else ()):
         try:
             state = json.loads(r["turn"])
         except ValueError:
@@ -30166,7 +30181,8 @@ def ui_features():
     code opens nothing then. client_list, the name of POST /ui/vault/client (owner API 1.317), is not in the list: no
     app uses that route before the piece that gives each device its list key."""
     ok = central_ok()
-    return [name for name in UI_FEATURES if name != "recovery_copy" or not central_listed()] + \
+    return [name for name in UI_FEATURES if (name != "recovery_copy" or not central_listed())
+            and (name != "ui_state_stream" or cursor_on())] + \
         (["central_vault"] if ok else []) + \
         (["secret_replace"] if central_replaces(ok=ok) else []) + \
         (["contact_roles"] if contacts_v2() else []) + (["connected_apps"] if capp_ready() else []) + \
@@ -64166,10 +64182,10 @@ def validate_resources(team, carried=()):
 def resource_title(kind, what, team=None):
     """The resource in the owner's words: a secret by its name in the catalog, everything else by what it is."""
     if kind == "secret":
-        got = ((team or TEAM).get("logins") or {}).get(what) or {}
+        got = ((team or team_read()).get("logins") or {}).get(what) or {}
         return got.get("env") or got.get("title") or what
     if kind == "tool":
-        return (tool_catalog(team or TEAM).get(what) or {}).get("title") or what
+        return (tool_catalog(team or team_read()).get(what) or {}).get("title") or what
     return what
 
 
@@ -68204,7 +68220,7 @@ def grant_names(rids, team=None, catalog=None):
         kind, what = resource_parts(rid)
         if kind == "tool":              # one build of the MCP catalog for a read, not one for each line
             if not catalog:
-                catalog.append(tool_catalog(team or TEAM))
+                catalog.append(tool_catalog(team or team_read()))
             named[rid] = (kind, (catalog[0].get(what) or {}).get("title") or what, RESOURCE_WORDS[kind])
         elif kind == "drive" and "/" in what and DRIVE_ID.fullmatch(what.rpartition("/")[2]):
             # a folder's ID has no @: the last part of an address with a / in its local part is no folder
@@ -72010,7 +72026,7 @@ def costs_view(names, start, end, minimum=COSTS_MINIMUM):
     return out
 
 
-COSTS_BY = ("day", "agent", "model", "kind", "machine")     # GET /ui/costs by=: the parts of a token series
+COSTS_BY = ("day", "agent", "model", "kind", "machine", "task")     # GET /ui/costs by=: the parts of a token series
 
 
 def costs_by(value):
@@ -72019,30 +72035,77 @@ def costs_by(value):
         return None
     parts = [p.strip().lower() for p in str(value).split(",")]
     if any(p not in COSTS_BY for p in parts) or len(set(parts)) != len(parts):
-        raise ToolError("by is one or more of day, agent, model, kind and machine, with commas between them.")
+        raise ToolError("by is one or more of day, agent, model, kind, machine and task, with commas between them.")
     return parts
+
+
+def session_tasks_for(pairs):
+    """{(slot_agent, session_id): newest task id} for a set of (agent, session_id) pairs from token_slots.
+    Uses the thread_session_of index in chunks so a 90-day read never scans thread_events; each session maps to
+    at most one task (the newest task of that owner whose thread records name it, matching session_kind), so
+    summing over by=task never double-counts tokens and reconciles with by=agent."""
+    if not pairs:
+        return {}
+    sids = sorted({sid for _, sid in pairs if sid})
+    if not sids:
+        return {}
+    by_owner = {}
+    for slot_agent, _ in pairs:
+        owner, _, at = slot_agent.partition(":deleted:")
+        try:
+            deleted = float(at) if at else None
+        except ValueError:
+            deleted = None
+        by_owner.setdefault(owner, set()).add((slot_agent, deleted))
+    found = {}
+    for i in range(0, len(sids), 500):
+        chunk = sids[i:i + 500]
+        marks = ",".join("?" * len(chunk))
+        for r in read_rows(
+                f"SELECT t.owner AS owner, json_extract(te.data, '$.session_id') AS sid, "
+                f"t.id AS tid, t.created AS created "
+                f"FROM thread_events te JOIN tasks t ON t.id=te.task "
+                f"WHERE te.type='session' AND json_extract(te.data, '$.session_id') IN ({marks})",
+                tuple(chunk)):
+            for slot_agent, deleted in by_owner.get(r["owner"], ()):
+                if deleted is not None and (r["created"] or 0) > deleted:
+                    continue
+                key = (slot_agent, r["sid"])
+                if key in pairs and r["tid"] > found.get(key, -1):
+                    found[key] = r["tid"]
+    return found
 
 
 def costs_series(names, start, end, by, everyone=False):
     """The tokens of these agents' sessions in [start, end), by the parts that `by` names (the lane "Tokens by day and
-    model", owner API 1.260): from token_slots, each slot in the period of its start; a day in the fleet's own time
-    zone; a kind of work as session_kind gave it to the session (standing when none did, as costs_kinds counts it);
-    and the list dollars of the rows that have a price, at the runtime facts' prices of now, each model at its own, as
-    session_cost prices a session. everyone: a reading of the whole fleet, which has the agents that the owner deleted
-    too, each with the time of its delete, as costs_view has them. SQL adds up each group of the parts that it needs,
-    each model with its runtime for its prices, so Python reads one row for each group; Handler.ui_costs reads it in a
-    moment of its own (state_moment), with no lock held."""
+    model", owner API 1.260; plus `task` in costs_by_task): from token_slots, each slot in the period of its start; a
+    day in the fleet's own time zone; a kind of work as session_kind gave it to the session (standing when none did, as
+    costs_kinds counts it); a task as the newest task of that agent whose thread records name the session (None for a
+    chat or standing session, matching session_kind so sums reconcile with by=agent); and the list dollars of the rows
+    that have a price, at the runtime facts' prices of now, each model at its own, as session_cost prices a session.
+    everyone: a reading of the whole fleet, which has the agents that the owner deleted too, each with the time of its
+    delete, as costs_view has them. SQL adds up each group of the parts that it needs, each model with its runtime for
+    its prices, so Python reads one row for each group; Handler.ui_costs reads it in a moment of its own
+    (state_moment), with no lock held."""
     import datetime
     zone, book, team = goal_settings()[2], price_book(), list(agents())
+    by_task = "task" in by
     columns = [f"{column} AS {name}" for part, column, name in (
         ("day", "ts.slot", "slot"), ("agent", "ts.agent", "agent"), ("kind", "st.kind", "kind"),
-        ("machine", "ts.machine", "machine")) if part in by] + ["ts.model AS model", "st.runtime AS runtime"]
+        ("machine", "ts.machine", "machine")) if part in by]
+    if by_task:
+        if "agent" not in by:
+            columns.append("ts.agent AS agent")
+        columns.append("ts.session_id AS session_id")
+    columns += ["ts.model AS model", "st.runtime AS runtime"]
     names_in = "" if everyone else f" AND ts.agent IN ({','.join('?' * len(names))})"
     sql = (f"SELECT {', '.join(columns)}, " + ", ".join(f"SUM(ts.{k}) {k}" for k in SLOT_FIELDS) +
            " FROM token_slots ts LEFT JOIN session_tokens st ON st.agent=ts.agent AND st.session_id=ts.session_id "
            f"WHERE ts.slot>=? AND ts.slot<?{names_in} GROUP BY " + ", ".join(c.split(" AS ")[0] for c in columns))
+    fetched = read_rows(sql, (start, end, *([] if everyone else names)))
+    session_tasks = session_tasks_for({(r["agent"], r["session_id"]) for r in fetched}) if by_task else {}
     days, groups = {}, {}
-    for r in read_rows(sql, (start, end, *([] if everyone else names))):
+    for r in fetched:
         parts = {"model": r["model"] or None}
         if "day" in by:
             if r["slot"] not in days:
@@ -72054,6 +72117,8 @@ def costs_series(names, start, end, by, everyone=False):
             parts["kind"] = r["kind"] or "standing"
         if "machine" in by:
             parts["machine"] = r["machine"]
+        if by_task:
+            parts["task"] = session_tasks.get((r["agent"], r["session_id"]))
         g = groups.setdefault(tuple(parts[p] for p in by), {**dict.fromkeys(SLOT_FIELDS, 0), "cost": None})
         for k in SLOT_FIELDS:
             g[k] += r[k]
@@ -72061,7 +72126,8 @@ def costs_series(names, start, end, by, everyone=False):
         if price:
             g["cost"] = (g["cost"] or 0) + sum(r[k] * price[k] for k in TOKEN_KINDS) / 1e6
     rows, total = [], {**dict.fromkeys(SLOT_FIELDS, 0), "cost": None}
-    for key, g in sorted(groups.items(), key=lambda item: [(v is None, str(v)) for v in item[0]]):
+    for key, g in sorted(groups.items(),
+                         key=lambda item: [(v is None, v if isinstance(v, int) else str(v)) for v in item[0]]):
         row = dict(zip(by, key))
         if "agent" in row and row["agent"] not in team:
             name, _, at = row["agent"].partition(":deleted:")
@@ -81324,8 +81390,12 @@ def tick_changes(t0):
                            if not r["last_seen"] or quiet_for(r["last_seen"], t0) > CFG.get("offline_after", 90)))
     stale = tuple(sorted(r["agent"] for r in q("SELECT agent, reported FROM machine_status")
                          if t0 - r["reported"] > MACHINE_STALE))
-    if TICK_SEEN.get("last") not in (None, (offline, stale)):
-        changed()
+    last = TICK_SEEN.get("last")
+    if last not in (None, (offline, stale)):
+        # the owner-state journal: the row of each agent and machine that went or came back (cursor_mark), not a reset
+        cursor_mark({("agents", n) for n in set(offline) ^ set(last[0])} |
+                    {("machines", n) for n in set(stale) ^ set(last[1])})
+        changed(external=False)
     TICK_SEEN["last"] = (offline, stale)
 
 
@@ -81476,6 +81546,7 @@ def tick():
     step(fault_steps)                   # the lanes "Bug reports" and "Error reports", at a time read under LOCK
     step(licence_sweep, t0)             # Founderizer for Teams: the licence's own poll, only with a licence
     step(tick_changes, t0)
+    step(owner_work_changes)            # R22's marks that no row journals, for the owner's Mac's deltas
     # The last line of the pass, and the only thing that says the pass reached it (tick_heartbeat). It moves
     # unless a step that restarts work raised: the warning it holds up says "no stuck task or session is
     # restarted", which is then true, and a hub whose sweep of one row breaks no longer stops restarting the
@@ -96422,7 +96493,7 @@ def grant_server(body):
 def door_conf():
     """{address, port, token, record} of this fleet's door, or None when it has none: team.json gives the address,
     and the hub's own file the two secrets."""
-    door = TEAM.get("door")
+    door = team_read().get("door")
     if not isinstance(door, dict) or not door.get("address"):
         return None
     try:
@@ -97189,6 +97260,27 @@ def owner_work_vault():
         return
     with LOCK:
         OWNER_WORK.update(vault=owner_vault_mark(vault_view()), tried=tried)
+
+
+OWNER_WORK_SEEN = {}    # owner_work_changes: owner_work's marks at the tick before
+
+
+def owner_work_changes():
+    """A step of the tick (feature ui_state_stream): owner_work's marks also move with what no row of the owner's state
+    journals as them: the central vault's readings (owner_work_vault, the door's pin) and an agent's OS user
+    (machine_status, which marks only its agent's row). A change of the team makes a new snapshot already
+    (cursor_flush_external). A change of these journals the header owner_work (cursor_mark), so that the next delta of
+    GET /ui/state and /ui/stream carries it and the owner's Mac starts that work then (OwnerSigningCoordinator), and not
+    at its whole read, up to ten minutes later. The first reading of a start journals it too, with no count: a snapshot
+    made before it can hold the marks of before the vault's first reading."""
+    if not cursor_on():
+        return
+    work, last = owner_work(TEAM), OWNER_WORK_SEEN.get("last")
+    if work != last:
+        cursor_mark({("header", "owner_work")})
+        if last is not None:
+            changed(external=False)
+    OWNER_WORK_SEEN["last"] = work
 
 
 def door_round_pause():
@@ -103340,9 +103432,10 @@ REAP_EVERY = 5          # seconds between two looks at the child processes of th
 
 
 class Stopping(threading.Event):
-    """STOPPING: its set() wakes each long wait of TOPICS too, which reads it when it wakes. A signal handler only marks
-    it (`signalled`, on_stop_signal): a plain value, which is_set reads at once and which takes no lock, so a second
-    SIGTERM, or one that comes while the main thread is inside Event.set, waits for nothing. after_serving sets it."""
+    """STOPPING: its set() wakes each long wait of TOPICS and of CHANGES too, which reads it when it wakes. A signal
+    handler only marks it (`signalled`, on_stop_signal): a plain value, which is_set reads at once and which takes no
+    lock, so a second SIGTERM, or one that comes while the main thread is inside Event.set, waits for nothing.
+    after_serving sets it."""
     signalled = False
 
     def is_set(self):
@@ -103351,6 +103444,8 @@ class Stopping(threading.Event):
     def set(self):
         super().set()
         TOPICS.wake_all()
+        with CHANGES:               # and each wait on CHANGES: GET /ui/wait and an open /ui/stream end now
+            CHANGES.notify_all()
 
     def clear(self):
         self.signalled = False
@@ -105096,6 +105191,573 @@ def save_connect(on):
     return {"on": on, "revoked": revoked, "revision": commit, "sha256": hashlib.sha256(data).hexdigest()}
 
 
+# ---------------------------------------------------------------- durable owner-state cursor
+#
+# The journal stores identities, never a copy of a task, a chat, a file or a credential.
+# A reader resolves each identity through the same public projection as the snapshot. All
+# identities and the high watermark come from the reader's single SQLite snapshot.
+STATE_CHANGE_LIMIT = 50000
+STREAM_HEARTBEAT = 15           # seconds of a stream with no frame: a keepalive, or the rows of `activity` writes
+STREAM_GAP = 1.0                # seconds at least between two frames of one stream: a burst of commits is one frame
+STREAMS_PER_KEY = 4             # open streams of one owner key or one device key; a new one ends the oldest
+CURSOR_BATCH = 512
+CURSOR_DB = None
+CURSOR_EXTERNAL = 0             # changed() calls with no journal row (a file, a vault, a clock): each is a reset
+CURSOR_RECORDED = 0
+STREAMS = {}                    # ("owner",) or ("device", <id>): its open streams, the oldest first (under CHANGES)
+
+
+CURSOR_ABOUT_ID = ("CASE WHEN json_valid(about) THEN "
+                   "coalesce(json_extract(about,'$.task'),json_extract(about,'$.job')) END")
+# Columns that move with every check-in or tool call, and that no row of the owner's views needs at once. A write of
+# only these journals nothing (the check-ins of `agents`), or only the task's own row (an activity of a task).
+AGENT_PULSE = ("last_seen", "alive_ts", "client_seen")
+TASK_PULSE = ("last_activity", "last_tool")
+# A check-in moves its agent's row in the journal once in this many seconds at most: both apps draw a helper seen in the
+# last 60 seconds as online (MOBILE_SEEN), and a row that is this old, read at the next frame (STREAM_HEARTBEAT at the
+# latest), is still inside that minute.
+AGENT_PULSE_STEP = 20
+# The kv keys that a row of the owner's views reads (state_snapshot, mobile_state, agent_view): each has its own mark,
+# and a key that no view reads has none, so the many keys of the hub's own bookkeeping (a presence ping, the end of a
+# turn, a tool listing) journal nothing. These reset, because a change of them changes every row or no table names it.
+CURSOR_RESET_KEYS = ("db_id", "fleet_id", "os_user_kept")
+
+
+def cursor_triggers():
+    """The triggers that journal what each write changes in the owner's views: a mark of each row that it changes, of
+    both ends when a key or a relationship moves, and a reset only for a write that changes every row or how each one
+    is masked (the registered logins, a grant, a person's name). Each effect is listed: a table or a kv key that no view
+    reads has none. The SQL uses only built-in SQLite functions."""
+    triggers = {}
+
+    def columns(table):
+        return [r[1] for r in DB.execute(f"PRAGMA table_info({table})")]
+
+    def moved(table, pulse):
+        """An update that changed a column other than `pulse`."""
+        return " OR ".join(f'OLD."{c}" IS NOT NEW."{c}"' for c in columns(table) if c not in pulse) or "0"
+
+    def watch(table, effects, name=None, when=None):
+        """when: {event: the WHEN of its trigger}."""
+        for event, refs in (("insert", ["NEW"]), ("update", ["OLD", "NEW"]), ("delete", ["OLD"])):
+            steps = []
+            for ref in refs:
+                for kind, key, source in effects:
+                    expr = key.replace("@", ref)
+                    tail = source.replace("@", ref)
+                    if event == "update" and ref == "OLD" and source == f" WHERE {key} IS NOT NULL":
+                        tail += " AND " + expr + " IS NOT " + key.replace("@", "NEW")
+                    op = "delete" if ref == "OLD" else "upsert"
+                    steps.append(f"INSERT INTO state_changes(entity_kind,entity_key,op,updated_at) "
+                                 f"SELECT '{kind}',{expr},'{op}',(julianday('now')-2440587.5)*86400 {tail};")
+            trigger = f"cursor_{name or table}_{event}"
+            condition = f" WHEN {when[event]}" if when and event in when else ""
+            triggers[trigger] = (f"CREATE TRIGGER {trigger} AFTER {event} ON {table}{condition} "
+                                 f"BEGIN {' '.join(steps)} END")
+
+    def ident(kind, column):
+        return kind, "@." + column, f" WHERE @.{column} IS NOT NULL"
+
+    def reset(condition=""):
+        return "reset", "'state'", condition
+
+    # A task's own row moves with each write of it; what is derived from it (its agent's head on the phone, its goal,
+    # its duty, the owner's asks) only with a write of more than its activity (activity, at each tool call).
+    watch("tasks", [ident("tasks", "id")])
+    watch("tasks", [ident("mobile_agent", "owner"), ("ended", "@.id", f" WHERE @.state IN {ENDED_STATES}"),
+                    ident("goals", "goal_id"), ident("responsibilities", "responsibility"),
+                    ("asks", "'owner_asks'", " WHERE @.ask IS NOT NULL")],
+          name="task_heads", when={"update": moved("tasks", TASK_PULSE)})
+    # A duty shows the id and the state of each task of its cases, open or joined (duty_case_view).
+    duty_of = ("(SELECT responsibility FROM duty_cases WHERE id={case} UNION "
+               "SELECT responsibility FROM duty_joins WHERE duty_case={case})")
+    for event, cases, when in (
+            ("insert", ["NEW"], "NEW.duty_case IS NOT NULL"), ("delete", ["OLD"], "OLD.duty_case IS NOT NULL"),
+            ("update", ["OLD", "NEW"], "(OLD.duty_case IS NOT NULL OR NEW.duty_case IS NOT NULL) AND "
+                                       "(OLD.duty_case IS NOT NEW.duty_case OR OLD.state IS NOT NEW.state)")):
+        name = f"cursor_duty_task_{event}"
+        triggers[name] = (f"CREATE TRIGGER {name} AFTER {event} ON tasks WHEN {when} BEGIN "
+                          + " ".join("INSERT INTO state_changes(entity_kind,entity_key,op,updated_at) "
+                                     "SELECT 'responsibilities',responsibility,'upsert',(julianday('now')-2440587.5)"
+                                     f"*86400 FROM {duty_of.format(case=ref + '.duty_case')};" for ref in cases)
+                          + " END")
+    # Message references hold JSON of the form {"task": id} or {"job": id}. A
+    # task's own public fields change its referencing messages. A job name may
+    # also be inherited by descendants whose links pass through the changed task.
+    about_id = CURSOR_ABOUT_ID
+    for event, ref in (("insert", "NEW"), ("update", "NEW"), ("delete", "OLD")):
+        name = f"cursor_about_task_{event}"
+        # message_about_names reads no activity column: a tool call of the task marks none of its messages. +id: a
+        # trigger's NEW.id and a task's id have the type INTEGER, and SQLite looks up no number of that type in
+        # state_about_id, an index of values with no type, so each write of a task read every message with an about
+        # (round 12). About names a whole number only (message_about_given), which matches as before.
+        condition = f" WHEN {moved('tasks', TASK_PULSE)}" if event == "update" else ""
+        triggers[name] = (
+            f"CREATE TRIGGER {name} AFTER {event} ON tasks{condition} BEGIN "
+            "INSERT INTO state_changes(entity_kind,entity_key,op,updated_at) "
+            "SELECT 'messages',request_id,'upsert',(julianday('now')-2440587.5)*86400 FROM ui_requests "
+            f"WHERE about IS NOT NULL AND ({about_id})=+{ref}.id; END")
+        descendants = (f"(EXISTS(SELECT 1 FROM tasks WHERE job={ref}.id OR follows={ref}.id) "
+                       "AND EXISTS(SELECT 1 FROM ui_requests WHERE about IS NOT NULL))")
+        children = f"EXISTS(SELECT 1 FROM tasks WHERE parent={ref}.id)"
+        if event == "update":
+            descendants = (f"({descendants} AND (OLD.title IS NOT NEW.title OR OLD.job IS NOT NEW.job "
+                           "OR OLD.job_name IS NOT NEW.job_name OR OLD.follows IS NOT NEW.follows "
+                           "OR OLD.scope_person IS NOT NEW.scope_person OR OLD.duty_case IS NOT NEW.duty_case))")
+            children = (f"({children} AND (OLD.parent IS NOT NEW.parent OR "
+                        "OLD.source_conversation IS NOT NEW.source_conversation))")
+        name = f"cursor_related_task_{event}"
+        triggers[name] = (f"CREATE TRIGGER {name} AFTER {event} ON tasks WHEN {descendants} OR {children} BEGIN "
+                          "INSERT INTO state_changes(entity_kind,entity_key,op,updated_at) "
+                          "VALUES('reset','state','reset',(julianday('now')-2440587.5)*86400); END")
+    for event, ref, when in (
+            ("insert", "NEW", f"NEW.state NOT IN {ENDED_STATES}"),
+            ("delete", "OLD", f"OLD.state NOT IN {ENDED_STATES}"),
+            ("update", "NEW", f"(OLD.state NOT IN {ENDED_STATES}) IS NOT (NEW.state NOT IN {ENDED_STATES})")):
+        name = f"cursor_task_window_{event}"
+        triggers[name] = (f"CREATE TRIGGER {name} AFTER {event} ON tasks WHEN {when} "
+                          "BEGIN INSERT INTO state_changes(entity_kind,entity_key,op,updated_at) "
+                          f"VALUES('task_window',{ref}.id,'upsert',(julianday('now')-2440587.5)*86400); END")
+    watch("ui_requests", [ident("messages", "request_id"), ident("chat_agent", "recipient"),
+                          ("asks", "'owner_asks'", " WHERE @.ask IS NOT NULL OR @.asked IS NOT NULL OR @.replaces_request_id IS NOT NULL")])
+    for event, when in (("insert", "NEW.asked IS NOT NULL"), ("delete", "OLD.asked IS NOT NULL"),
+                        ("update", "OLD.asked IS NOT NEW.asked")):
+        name = f"cursor_about_ask_{event}"
+        ref = "OLD" if event == "delete" else "NEW"
+        triggers[name] = (
+            f"CREATE TRIGGER {name} AFTER {event} ON ui_requests WHEN {when} BEGIN "
+            "INSERT INTO state_changes(entity_kind,entity_key,op,updated_at) "
+            "SELECT 'messages',u.request_id,'upsert',(julianday('now')-2440587.5)*86400 "
+            f"FROM tasks t JOIN ui_requests u ON ({about_id})=+t.id WHERE u.about IS NOT NULL AND t.ask={ref}.request_id; END")
+    watch("owner_reports", [ident("reports", "id"), ident("chat_agent", "agent"),
+                            ("asks", "'owner_asks'", " WHERE @.in_reply_to IS NOT NULL OR @.turn_word IS NOT NULL")])
+    watch("needs", [ident("needs", "id"), ("answered", "@.id", " WHERE @.answer IS NOT NULL"),
+                    ident("tasks", "takeover_task"), ident("tasks", "door_task_id"),
+                    reset(" WHERE @.replaced_by IS NOT NULL"),
+                    reset(" WHERE @.secret IS NOT NULL")])
+    watch("need_talk", [ident("needs", "need")])
+    watch("events", [("messages", "request_id", " FROM ui_requests WHERE event_id=@.id"),
+                     ("steers", "id", " FROM steers WHERE event_id=@.id"),
+                     ("chat_agent", "recipient", " FROM ui_requests WHERE event_id=@.id"),
+                     ("goals", "id", " FROM goals WHERE event_id=@.id")])
+    watch("attachments", [ident("messages", "message"), ident("reports", "report"), ident("needs", "need"),
+                          ("steers", "id", " FROM steers WHERE request_id=@.message")])
+    watch("chat_out", [ident("reports", "report")])
+    watch("session_credentials", [ident("agents", "agent")])
+    for table, kind in (("notes", "notes"), ("prompts", "permissions"), ("holds", "holds"),
+                        ("outcomes", "outcomes"), ("steers", "steers")):
+        watch(table, [ident(kind, "id"), ident("tasks", "task")])
+    watch("questions", [ident("tasks", "task"), ("needs", "id", " FROM needs WHERE question=@.id")])
+    for table in ("attempts", "reminders", "conversation_messages"):
+        watch(table, [ident("tasks", "task")])
+    # The files of a task's output in the hub's store (R15, commit_outputs): its row, for the apps' own pages of its
+    # files. A folder of before R15 that a send emptied has only its kv mark (OUTPUTS_CLEARED, below).
+    watch("task_output_files", [ident("tasks", "task")])
+    # A check-in (touch, a presence ping) moves its agent's row once in AGENT_PULSE_STEP seconds at most, and any other
+    # column of it at once.
+    step = " OR ".join(f'CAST(OLD."{c}"/{AGENT_PULSE_STEP} AS INTEGER) IS NOT '
+                       f'CAST(NEW."{c}"/{AGENT_PULSE_STEP} AS INTEGER)' for c in AGENT_PULSE if c in columns("agents"))
+    watch("agents", [ident("agents", "name")], when={"update": f"{moved('agents', AGENT_PULSE)} OR {step or '0'}"})
+    for table in ("chat_stops", "agent_keys", "server_jobs", "signin_jobs", "standing"):
+        watch(table, [ident("agents", "agent")])
+    # A usage reading comes every 30 seconds in the area `activity`: its agent's row, read at the next frame.
+    watch("agent_usage", [ident("agents", "name")],
+          when={"update": "OLD.data IS NOT NEW.data OR OLD.name IS NOT NEW.name"})
+    # A hold of a usage limit: its agent's row, and each open task of the agent, whose `limit` and `since` it sets.
+    watch("agent_limits", [ident("agents", "agent"), ident("tasks", "task"),
+                           ("tasks", "id", f" FROM tasks WHERE owner=@.agent AND state NOT IN {ENDED_STATES}")])
+    # account_problem: the turns and the machine checks of every agent on one account. The mark names the agent whose
+    # turn or check it was, and cursor_delta adds the agents that share its account (team.json, not SQLite).
+    watch("machine_checks", [ident("accounts", "agent")])
+    watch("chat_status", [("header", "'chat_apps'", "")])
+    watch("triggers", [ident("responsibilities", "responsibility")])
+    watch("trigger_runs", [("responsibilities", "responsibility",
+                            " FROM triggers WHERE id=@.trigger_id AND responsibility IS NOT NULL")])
+    watch("thread_events", [("goals", "goal_id", " FROM tasks WHERE id=@.task AND goal_id IS NOT NULL "
+                             "AND @.type='session'"),
+                            ("accounts", "owner", " FROM tasks WHERE id=@.task AND owner IS NOT NULL "
+                             "AND @.type IN ('error','result')")])
+    # A session's token reading (every 30 seconds) moves the goals of its own tasks only, as goal_tokens joins them
+    # (thread_session_of): with every goal task of its agent it wrote two rows for each one, and from 257 of them each
+    # reading took more rows than a delta reads (CURSOR_BATCH), so every client read a new snapshot.
+    watch("session_tokens", [("goals", "t.goal_id", " FROM thread_events te JOIN tasks t ON t.id=te.task WHERE "
+                              "te.type='session' AND json_extract(te.data, '$.session_id')=@.session_id AND "
+                              "t.owner=@.agent AND t.goal_id IS NOT NULL")])
+
+    for table in ("machine_status", "machine_updates"):
+        watch(table, [ident("machines", "agent")])
+    watch("responsibilities", [ident("responsibilities", "id")])
+    watch("goals", [ident("goals", "id")])
+    # The parts of a duty and of a goal: the one duty or goal that shows them.
+    watch("duty_cases", [ident("responsibilities", "responsibility"),
+                         ("responsibilities", "responsibility", " FROM duty_joins WHERE duty_case=@.id")])
+    watch("duty_joins", [ident("responsibilities", "responsibility"),
+                         ("responsibilities", "responsibility", " FROM duty_cases WHERE id=@.duty_case")])
+    watch("duty_steps", [("responsibilities", "responsibility", f" FROM {duty_of.format(case='@.duty_case')}")])
+    watch("duty_reports", [ident("responsibilities", "from_duty"), ident("responsibilities", "to_duty")])
+    watch("duty_history", [ident("responsibilities", "responsibility")])
+    for table in ("goal_steps", "goal_history", "spends", "goal_holds"):
+        watch(table, [ident("goals", "goal")])
+    # The licence: the state's `teams`, and the parts of Teams in `ui_features` (teams_state, ui_features).
+    watch("entitlement", [("header", "'teams'", ""), ("header", "'ui_features'", "")])
+    # What masks every row (the registered logins), a grant that each report and reader list shows, and a person's name
+    # that each duty with a person shows: a new snapshot.
+    for table in ("secrets", "resource_grants", "people"):
+        watch(table, [reset()])
+    agent_kv = ("'turn_ended:*'", "'chat_undelivered:*'", "'account_refused:*'")
+    agent_match = " OR ".join(f"@.k GLOB {pattern}" for pattern in agent_kv)
+    resets = ",".join(f"'{k}'" for k in CURSOR_RESET_KEYS)
+    watch("kv", [("agents", "substr(@.k,instr(@.k,':')+1)", f" WHERE {agent_match}"),
+                 ("tasks", "task", " FROM reminders WHERE @.k GLOB 'park_ended:*' "
+                                   "AND id=CAST(substr(@.k,12) AS INTEGER) AND task IS NOT NULL"),
+                 ("tasks", f"substr(@.k,{len(OUTPUTS_CLEARED) + 1})", f" WHERE @.k GLOB '{OUTPUTS_CLEARED}*'"),
+                 ("header", "'manager_flag'", " WHERE @.k GLOB 'mgr_flag*'"),
+                 ("header", "'manager_warning'", " WHERE @.k GLOB 'mgr_flag*'"),
+                 ("header", "'chat_apps'", " WHERE @.k='chat_apps_paused'"),
+                 ("header", "'door_grant_waits'", " WHERE @.k='door_grants'"),
+                 reset(f" WHERE @.k IN ({resets})")])
+    for table, field, condition in (("tasks", "tasks_open", f"@.state NOT IN {ENDED_STATES}"),
+                                    ("needs", "needs_open", "@.answer IS NULL")):
+        for event, refs in (("insert", ["NEW"]), ("delete", ["OLD"]), ("update", ["OLD", "NEW"])):
+            steps = []
+            for ref in refs:
+                scopes = ["''"] + ([f"'agent:' || {ref}.owner"] if table == "tasks" else [])
+                for scope in scopes:
+                    change = -1 if ref == "OLD" else 1
+                    steps.append(f"INSERT INTO state_counts(kind,scope,n) SELECT '{field}', {scope}, {change} "
+                                 f"WHERE {condition.replace('@', ref)} AND {scope} IS NOT NULL "
+                                 "ON CONFLICT(kind,scope) DO UPDATE SET n=n+excluded.n;")
+            columns_of = "state,owner" if table == "tasks" else "answer"
+            clause = f"UPDATE OF {columns_of}" if event == "update" else event
+            name = f"cursor_count_{table}_{event}"
+            triggers[name] = f"CREATE TRIGGER {name} AFTER {clause} ON {table} BEGIN {' '.join(steps)} END"
+    return triggers
+
+
+def state_cursor_schema():
+    """Install the journal atomically on an existing fleet. A new process or schema invalidates
+    cursors from before it, including projections that depended on the old code or team."""
+    global CURSOR_DB, CURSOR_RECORDED
+    CURSOR_DB = None
+    with transaction():
+        DB.execute("CREATE TABLE IF NOT EXISTS state_changes(seq INTEGER PRIMARY KEY AUTOINCREMENT, "
+                   "entity_kind TEXT NOT NULL, entity_key TEXT NOT NULL, op TEXT NOT NULL, "
+                   "payload_json TEXT, updated_at REAL NOT NULL)")
+        DB.execute("CREATE TABLE IF NOT EXISTS state_cursor_meta(id INTEGER PRIMARY KEY CHECK(id=1), "
+                   "min_kept_seq INTEGER NOT NULL, boot TEXT, ended_seq INTEGER NOT NULL)")
+        DB.execute("INSERT OR IGNORE INTO state_cursor_meta VALUES(1,1,NULL,0)")
+        # No index of every ended task, and no copy of need_open: the hub runs no ANALYZE, so SQLite took an index of
+        # every ended task over task_stop_unsent for the timers' pass (stop_finished_sessions), which then read each
+        # ended task every 5 seconds. The newest ended tasks of a delta (cursor_mobile_fields) read the table from its
+        # newest id, as the phone's snapshot does.
+        # For the same reason no index here holds every report of an agent, every task with a goal or every secret
+        # request (round 12 of the second read): SQLite took them over main's plans and sorted what they hold, for
+        # report_again (every report of the manager, at each of its reports), goal_marker (every task that ever had a
+        # goal, at each pass of the timers) and the chat stop's check of each older message (every report of the
+        # agent, in place of its reply and its turn). The replies' index is the half of an agent's reports that
+        # owner_report_unnamed does not hold (mobile_agent reads the two), and only a read that names json_valid takes
+        # the index of the secret requests (task_since).
+        for name, clause in (
+                ("state_reply_latest", "owner_reports(agent,created) WHERE in_reply_to IS NOT NULL"),
+                ("state_grant_time", "resource_grants(ts)"),
+                ("state_need_talk", "need_talk(need,id)"),
+                ("state_need_question", "needs(question) WHERE question IS NOT NULL"),
+                ("state_need_replaced", "needs(replaced_by) WHERE replaced_by IS NOT NULL"),
+                ("state_need_takeover", "needs(takeover_task) WHERE takeover_task IS NOT NULL"),
+                ("state_need_secret", "needs(id) WHERE secret IS NOT NULL AND json_valid(secret)"),
+                ("state_goal_event", "goals(event_id) WHERE event_id IS NOT NULL"),
+                ("state_about_id", f"ui_requests(({CURSOR_ABOUT_ID})) WHERE about IS NOT NULL"),
+                ("state_job_link", "tasks(job) WHERE job IS NOT NULL")):
+            DB.execute(f"CREATE INDEX IF NOT EXISTS {name} ON {clause}")
+        DB.execute("CREATE TABLE IF NOT EXISTS state_counts(kind TEXT,scope TEXT,n INTEGER NOT NULL,"
+                   "PRIMARY KEY(kind,scope)) WITHOUT ROWID")
+        want = cursor_triggers()
+        want["cursor_ended"] = ("CREATE TRIGGER cursor_ended AFTER INSERT ON state_changes "
+                                "WHEN NEW.entity_kind='ended' BEGIN UPDATE state_cursor_meta SET ended_seq=NEW.seq; END")
+        want["cursor_prune"] = ("CREATE TRIGGER cursor_prune AFTER INSERT ON state_changes "
+                                f"WHEN NEW.seq > {STATE_CHANGE_LIMIT} BEGIN DELETE FROM state_changes "
+                                f"WHERE seq <= NEW.seq-{STATE_CHANGE_LIMIT}; UPDATE state_cursor_meta "
+                                "SET min_kept_seq=(SELECT MIN(seq) FROM state_changes) WHERE id=1; END")
+        have = dict(DB.execute("SELECT name,sql FROM sqlite_master WHERE type='trigger' AND name GLOB 'cursor_*'"))
+        for name, sql in have.items():
+            if want.get(name) != sql:
+                DB.execute(f'DROP TRIGGER "{name}"')
+        for name, sql in want.items():
+            if have.get(name) != sql:
+                DB.execute(sql)
+        if have != want:
+            DB.execute("DELETE FROM state_counts")
+            DB.execute(f"INSERT INTO state_counts SELECT 'tasks_open','',count(*) FROM tasks WHERE {OPEN_TASK}")
+            DB.execute(f"INSERT INTO state_counts SELECT 'tasks_open','agent:' || owner,count(*) FROM tasks "
+                       f"WHERE owner IS NOT NULL AND {OPEN_TASK} GROUP BY owner")
+            DB.execute("INSERT INTO state_counts SELECT 'needs_open','',count(*) FROM needs WHERE answer IS NULL")
+        boot = CHANGE["boot"]
+        if have != want or DB.execute("SELECT boot FROM state_cursor_meta").fetchone()[0] != boot:
+            DB.execute("INSERT INTO state_changes(entity_kind,entity_key,op,updated_at) VALUES('reset','state','reset',?)",
+                       (now(),))
+            DB.execute("UPDATE state_cursor_meta SET boot=?", (boot,))
+    CURSOR_DB, CURSOR_RECORDED = DB, CURSOR_EXTERNAL
+
+
+def cursor_flush_external():
+    """A change to the team, knowledge files or the key lives outside SQLite. Turn its signal
+    into a durable reset before the next snapshot, without taking LOCK inside the notifier."""
+    global CURSOR_RECORDED
+    if cursor_on() and CURSOR_RECORDED != CURSOR_EXTERNAL:
+        with LOCK:
+            pending = CURSOR_EXTERNAL
+            if CURSOR_RECORDED != pending:
+                with transaction():
+                    DB.execute("INSERT INTO state_changes(entity_kind,entity_key,op,updated_at) "
+                               "VALUES('reset','state','reset',?)", (now(),))
+                CURSOR_RECORDED = pending
+
+
+def cursor_mark(marks):
+    """Journal these (kind, key) marks for a change that no table's trigger sees: a helper that went quiet with time
+    alone (tick_changes), the header owner_work (owner_work_changes). The caller holds LOCK and counts the change
+    itself (changed with external=False), which wakes the streams."""
+    if marks and cursor_on():
+        with transaction():
+            DB.executemany("INSERT INTO state_changes(entity_kind,entity_key,op,updated_at) VALUES(?,?,'upsert',?)",
+                           [(kind, str(key), now()) for kind, key in sorted(marks)])
+
+
+def cursor_mask(logins):
+    """The mark of these registered logins (secret_key), with which scrub masked a snapshot: a client keeps the rows of
+    older blocks across a snapshot of the same database only while it holds the same mark, because those rows were
+    masked with the logins of before. A digest of salted digests: it says no login."""
+    return hashlib.sha256(json.dumps(logins).encode()).hexdigest()[:16]
+
+
+def cursor_on():
+    """True when this process installed the journal on the connection that it writes with (state_cursor_schema): a
+    comparison of the two objects, which reads no row, so a read of the state's moment may make it."""
+    return CURSOR_DB is not None and CURSOR_DB is DB
+
+
+def cursor_seq():
+    return read_row("SELECT MAX(seq) AS seq FROM state_changes")["seq"] if cursor_on() else 0
+
+
+def cursor_task(row, mobile):
+    tid = row["id"]
+    task = {k: row[k] for k in MOBILE_HEAD} if mobile else dict(row)
+    task["limit"] = held_task_limit(row, limit_reads(read_rows)[0], task=not mobile)
+    parks = {}
+    if row["live_path"] and row["live_path"].startswith(PARKED_PATH) and row["state"] not in TERMINAL:
+        park = parked(tid)
+        if park:
+            parks[tid] = task["parked_until"] = park["due"]
+    if not mobile:
+        since = task_since(parks, task_id=tid)
+        if tid in since:
+            task["since"] = since[tid]
+        task["from_conversation"] = conversation_opened(tid, lambda i: row if i == tid else read_row(
+            "SELECT parent,source_conversation FROM tasks WHERE id=?", (i,)))
+    turn = task_turns(tid).get(tid)
+    if turn:
+        task["works"] = turn["works"]
+        if turn["doing"]:
+            task["doing"] = turn["doing"]
+    return task
+
+
+def cursor_value(kind, key, task_before, befores, mobile):
+    """The row as it belongs to this snapshot shape. None removes a deleted or out-of-window row."""
+    if kind == "agents":
+        config = agents().get(key)
+        return agent_view(key, config) if config else None
+    if kind == "messages":
+        rows = read_rows(ROWS_MESSAGES + " WHERE u.request_id=? AND (u.rowid<0 OR u.rowid>=?)",
+                         (key, befores.get(kind, 0)))
+        if rows:
+            attached = {key: [attachment_view(r) for r in read_rows(
+                "SELECT * FROM attachments WHERE message=? ORDER BY id", (key,))]}
+            return message_views(rows, attached, chat_apps(), message_about_reads(rows))[0]
+        return None
+    if kind == "reports":
+        rows = read_rows("SELECT * FROM owner_reports WHERE id=? AND (id<0 OR id>=?)",
+                         (key, befores.get(kind, 0)))
+        if not rows:
+            return None
+        files = read_rows("SELECT * FROM attachments WHERE report=? ORDER BY id", (key,))
+        sent = read_rows("SELECT * FROM chat_out WHERE report=? AND kind='message' ORDER BY id DESC LIMIT 1", (key,))
+        grants = read_rows("SELECT ts,resource,agent,level,by FROM resource_grants WHERE ts=?", (rows[0]["created"],))
+        return report_views(rows, files, sent, report_grants(rows, grants, team_read()))[0]
+    table = {"permissions": "prompts"}.get(kind, kind)
+    if kind == "steers":
+        row = read_row("SELECT s.*, e.read_at FROM steers s JOIN events e ON e.id=s.event_id WHERE s.id=?", (key,))
+    else:
+        row = read_row(f"SELECT * FROM {table} WHERE id=?", (key,))
+    if row is None:
+        return None
+    if kind == "tasks":
+        closed = row["state"] is None or row["state"] in TERMINAL
+        return None if closed and (mobile or row["id"] < task_before) else cursor_task(row, mobile)
+    if kind == "needs":
+        if row["answer"] is not None and (mobile or 0 <= row["id"] < befores.get(kind, 0)):
+            return None
+        return need_view(row)
+    if kind == "responsibilities":
+        duty = duty_view(row)
+        if befores:
+            for case in duty["cases"] + duty["joined"] + [duty["last_case"] or {}]:
+                case.pop("steps", None)
+        return duty
+    if kind == "goals":
+        return goal_view(row)
+    if row["task"] is not None and 0 <= row["task"] < task_before and not read_row(
+            f"SELECT 1 FROM tasks WHERE id=? AND {OLDER_OPEN}", (row["task"],)):
+        return None
+    if kind == "steers":
+        files = read_rows("SELECT * FROM attachments WHERE message=? ORDER BY id", (row["request_id"],))
+        return steer_view(row, [attachment_view(f) for f in files])
+    if mobile and (kind == "holds" and row["released"] is not None or kind == "outcomes" and row["resolved"] is not None):
+        return None
+    return dict(row)
+
+
+def cursor_mobile_fields(keys, names, at):
+    kinds = {kind for kind, _ in keys}
+    heads = []
+    for name in sorted(names & agents().keys()):
+        counted = read_row("SELECT n FROM state_counts WHERE kind='tasks_open' AND scope=?", ("agent:" + name,))
+        heads.append(mobile_agent(name, agents()[name], open_count=counted[0] if counted else 0))
+    counts = dict(read_rows("SELECT kind,n FROM state_counts WHERE scope=''"))
+    counts.update(messages=read_row("SELECT COUNT(*) FROM ui_requests")[0],
+                  reports=read_row("SELECT COUNT(*) FROM owner_reports")[0])
+    fields = {"mobile_agents": heads, "mobile_counts": counts}
+    def page_patch(table, where, cap, touched, render):
+        order = [r[0] for r in reversed(read_rows(
+            f"SELECT id FROM {table} WHERE {where} ORDER BY id DESC LIMIT ?", (cap,)))]
+        # A removal can bring one unchanged older row into the page; an insertion can evict one.
+        relevant = {i for i in touched if len(order) < cap or i >= order[0]}
+        if relevant:
+            page = set(order)
+            supply = (relevant & page) | set(order[:len(relevant - page)])
+            rows = read_rows(f"SELECT * FROM {table} WHERE id IN ({','.join('?' * len(supply))}) ORDER BY id",
+                             sorted(supply)) if supply else []
+            return {"order": order, "rows": [render(r) for r in rows]}
+
+    if "asks" in kinds:
+        # the phone's "Asked by me", whole, and the names of the asks that its task heads name (mobile_state), in
+        # place of a new snapshot at each answer in a chat. The open ones through task_open: +ask keeps SQLite from
+        # task_ask, which holds every task that ever had an ask
+        fields["asks"] = owner_asks_rows(at)
+        fields["asked"] = ask_names(read_rows(
+            f"SELECT ask FROM tasks WHERE state NOT IN {ENDED_STATES} AND +ask IS NOT NULL UNION ALL SELECT ask FROM "
+            f"(SELECT ask FROM tasks WHERE state IN {ENDED_STATES} ORDER BY id DESC LIMIT ?) WHERE ask IS NOT NULL",
+            (MOBILE_TASKS,)))
+    if "ended" in kinds:
+        fields["ended_mark"] = ended_mark()
+        patch = page_patch("tasks", f"state IN {ENDED_STATES}", MOBILE_TASKS,
+                           {int(key) for kind, key in keys if kind == "ended"},
+                           lambda r: dict({k: r[k] for k in MOBILE_HEAD}, limit=None))
+        if patch is not None:
+            fields["recent_patch"] = patch
+    if "needs" in kinds:
+        # A discussion or attachment of an answered item also changes that historical card.
+        ids = {int(key) for kind, key in keys if kind == "needs"}
+        answered = {int(key) for kind, key in keys if kind == "answered"}
+        answered.update(r[0] for r in read_rows(
+            f"SELECT id FROM needs WHERE id IN ({','.join('?' * len(ids))}) AND answer IS NOT NULL", sorted(ids)))
+        if answered:
+            patch = page_patch("needs", "answer IS NOT NULL", MOBILE_ANSWERED, answered, need_view)
+            if patch is not None:
+                fields["answered_patch"] = patch
+    return fields
+
+
+def cursor_delta(query):
+    """None calls for a snapshot of a new moment, with its own cursor. No writer or reader lock is
+    held while the HTTP server sends the answer. Bound catch-up work before resolving changed rows."""
+    since = int(query["since"])
+    if not since or not cursor_on():
+        return None
+    cursor_flush_external()
+    with state_moment() as (token, at):
+        db, seq = kv_get("db_id"), cursor_seq()
+        floor = read_row("SELECT min_kept_seq FROM state_cursor_meta WHERE id=1")[0]
+        if query.get("db") != db or not floor <= since <= seq:       # a read with since > 0 names its db (cursor_valid)
+            return None
+        marks = read_rows("SELECT entity_kind,entity_key FROM state_changes WHERE seq>? ORDER BY seq LIMIT ?",
+                          (since, CURSOR_BATCH + 1))
+        keys = {(r[0], r[1]) for r in marks}
+        if len(marks) > CURSOR_BATCH or ("reset", "state") in keys:
+            return None
+        answer = dict(db=db, seq=seq, since=since, reset=False, time=at, token=token, changes=[], tombstones=[])
+        if not keys:
+            return answer
+        names = {key for kind, key in keys if kind in ("mobile_agent", "chat_agent", "agents", "machines")}
+        kinds = {kind for kind, _ in keys}
+        mobile = query.get("view") == "mobile"
+        before = older_before() if OLDER["on"] and query.get("tasks") == "window" else 0
+        befores = {n: rows_before(n) for n in ROW_LISTS} if ROWS["on"] and query.get("rest") == "window" else {}
+        # Rows linked to an older task move in or out with it, even if they had no write.
+        moved = [key for kind, key in keys if kind == "task_window" and 0 <= int(key) < before]
+        if moved:
+            marks_sql = ",".join("?" * len(moved))
+            for table, kind in (("notes", "notes"), ("prompts", "permissions"), ("holds", "holds"),
+                                ("outcomes", "outcomes"), ("steers", "steers")):
+                rows = read_rows(f"SELECT id FROM {table} WHERE task IN ({marks_sql}) LIMIT ?", [*moved, CURSOR_BATCH+1])
+                keys.update((kind, str(r["id"])) for r in rows)
+                if len(keys) > CURSOR_BATCH:
+                    return None
+        changes = answer["changes"]
+        if "accounts" in kinds:
+            # account_problem: the agent of the turn or the check, and each agent on the same account (team.json)
+            team, turned = agents(), {key for kind, key in keys if kind == "accounts"}
+            held = {team[n].get("account") for n in turned if n in team} - {None}
+            shared = {n for n in turned if n in team} | {n for n, config in team.items()
+                                                          if config.get("account") in held}
+            keys.update(("agents", n) for n in shared)
+            names |= shared
+        header = {"manager_flag": manager_flag_shown, "manager_warning": manager_warning,
+                  "chat_apps": lambda: {"paused": chat_paused(), **({} if mobile else {"problems": chat_problems()})},
+                  "door_grant_waits": door_grant_waits, "ui_features": ui_features,
+                  "teams": lambda: teams_state().get("teams"),
+                  "owner_work": lambda: owner_work(team_read())}    # R22: of this moment's team (owner_work_changes)
+        for field in sorted(key for kind, key in keys if kind == "header"):
+            if mobile and field in ("door_grant_waits", "teams", "owner_work"):
+                continue
+            value = header[field]()
+            if field == "teams" and value is None:      # no licence: the snapshot has no such field (teams_state)
+                answer["tombstones"].append(dict(kind="header", key=field))
+            else:
+                changes.append(dict(kind="header", key=field, value=value))
+        if not mobile and query.get("tasks") == "window" and OLDER["on"] and kinds & {
+                "tasks", "notes", "permissions", "holds", "outcomes", "steers"}:
+            changes.append(dict(kind="header", key="older_tasks", value=older_head(before)))
+        if not mobile and befores and kinds.intersection(ROW_LISTS):
+            head = {n: rows_head(n, b, rows_counted(n, b), rows_team(n, rows_team_reads(n), chat_apps(), team_read()))
+                    for n, b in befores.items()}
+            changes.append(dict(kind="header", key="older_rows", value=head))
+        if mobile:
+            answer.update(cursor_mobile_fields(keys, names, at))
+        elif "asks" in kinds:
+            changes.append(dict(kind="header", key="owner_asks", value=owner_asks_rows(at)))
+        # Machines have their own owner-only route. Only the public agent row belongs in this response.
+        keys = {("agents" if k in ("machines", "chat_agent") else k, key) for k, key in keys if k not in ("mobile_agent", "ended", "answered", "asks", "header", "accounts", "task_window")}
+        for kind, key in sorted(keys):
+            if mobile and kind in ("agents", "goals", "responsibilities", "permissions", "steers", "notes"):
+                continue
+            value = cursor_value(kind, key, before, befores, mobile)
+            item = dict(kind=kind, key=key)
+            if value is None:
+                answer["tombstones"].append(item)
+            else:
+                changes.append(dict(item, value=value))
+    answer = scrub(answer)
+    if mobile:
+        mobile_cut({"agents": answer["mobile_agents"], "asks": answer.get("asks")})
+    else:
+        for item in answer["changes"]:
+            if item["kind"] == "header" and item["key"] == "owner_asks":
+                owner_asks_cut(item["value"])
+    return answer
+
+
 # ---------------------------------------------------------------- the changes of the state (feature state_changes)
 #
 # The Mac app reads GET /ui/state at each change that the hub announces (at most one in 2 seconds) and 3 seconds after
@@ -105284,23 +105946,28 @@ def phone_mobile(query):
     """GET /ui/mobile after ui_allowed: (status, answer, headers). The answer carries the change token (live_changes)
     of the moment that its rows are of, for the phone's GET /ui/wait; the ETag in the headers leaves it out, and the
     route compares it with If-None-Match."""
-    generation = kv_get("db_id")
-    if query.get("db") not in (None, generation):
-        return 409, refusal_words.answer("hub_changed"), None
+    cursor_flush_external()
     with state_moment() as (token, at):
+        generation = kv_get("db_id")
+        if query.get("db") not in (None, generation):
+            return 409, refusal_words.answer("hub_changed"), None
         # The rows, the token, the time and the team of one moment, as GET /ui/state reads them (state_moment):
         # LOCK is held for that moment only. A write after it is not in this answer, and it moves the token past
         # this answer's (live_changes). Until 11 November 2026 the build held LOCK for all its statements: 138 on a
         # copy of the first fleet's records, and 148 on one with 2.3 times its rows.
-        result = dict(mobile_state(generation, at), token=token, owner_computer=None)
+        result = dict(mobile_state(generation, at), token=token, owner_computer=None, seq=cursor_seq())
         result["asks"] = owner_asks_rows(at)     # owner feature ask_follow_ups: the phone's "Asked by me"
     # Owner API 1.273: after the moment, so a change of the key's file that this answer does not hold moves the token
     # past this answer's (keep_owner_computer, then changed()), and the phone's GET /ui/wait wakes for it.
     result["owner_computer"] = owner_computer()
     # scrub masks a login in old text too, because a login can be registered after the text was stored. As in
     # GET /ui/state, it reads the logins after the moment, so it also masks a login registered during the build.
-    # The previews are cut after it (mobile_cut).
-    result = mobile_cut(scrub(result))
+    # The previews are cut after it (mobile_cut). The logins are read once, for scrub and for `mask`, their mark
+    # (cursor_mask, feature ui_state_stream), which goes after the scrub and is no text of the answer.
+    logins = secret_key()
+    with logins_held(logins):
+        result = scrub(result)
+    result = mobile_cut(dict(result, mask=cursor_mask(logins)))
     tag = '"' + hashlib.sha256(json.dumps(mobile_tagged(result), sort_keys=True).encode()).hexdigest()[:32] + '"'
     return 200, result, {"ETag": tag, "Cache-Control": "no-store"}
 
@@ -107827,6 +108494,7 @@ class Handler(BaseHTTPRequestHandler):
     # or the last byte that came (heard); whether a byte of its next request came, until that request ends (asking);
     # and the place of a request that waits for news (waits_long), which handle_one_request gives back.
     quiet_since, asking, long_held = 0.0, False, None
+    stream_ended = False        # a newer stream of the same key ends this one (Handler.ui_stream, STREAMS_PER_KEY)
     # The owner device that ui_allowed took this request for, or None for the owner's computer: set at each call of it,
     # because one handler serves every request of a keep-alive connection, and a device until a call sets it.
     ui_device = ""
@@ -107911,7 +108579,8 @@ class Handler(BaseHTTPRequestHandler):
         return self.long_wait_admitted()
 
     def waits_long(self):
-        """True for a request whose route waits for news before it answers: GET /ui/wait (WAIT_MAX), /events/<agent>
+        """True for a request whose route waits for news before it answers: GET /ui/stream always (until its client or
+        the hub ends it, whatever its query says), GET /ui/wait (WAIT_MAX), /events/<agent>
         and /bridge/out (50 seconds at most) with a wait above 0, or with none named, and POST /hook/permission, which
         holds an ask HOOK_POLL seconds, or hook_wait. None of them reads its socket while it waits, so Handler.timeout
         never ends one."""
@@ -107919,8 +108588,11 @@ class Handler(BaseHTTPRequestHandler):
         if self.command == "POST":
             return len(parts) == 4 and parts[:2] == ["hook", "permission"]
         if self.command not in ("GET", "HEAD") or not (
-                parts in (["ui", "wait"], ["bridge", "out"]) or len(parts) == 2 and parts[0] == "events"):
+                parts in (["ui", "wait"], ["ui", "stream"], ["bridge", "out"])
+                or len(parts) == 2 and parts[0] == "events"):
             return False
+        if parts == ["ui", "stream"]:
+            return True                 # it reads no wait: a wait=0 or a word would take no place, with no end
         try:
             return float(query.get("wait") or 1) > 0
         except ValueError:
@@ -108996,19 +109668,139 @@ class Handler(BaseHTTPRequestHandler):
     def ui_state(self):
         if not self.ui_allowed():
             return
-        self.draws_heard()              # what this app draws (owner API 1.285), also on a read of the head alone
+        self.draws_heard()
+        query = self.route()[1]
+        if query.get("head") == "1":
+            return self.json(200, scrub(state_head(repo_address())))
+        if "since" in query and not self.cursor_valid(query):
+            return
+        answer = self.cursor_answer(query)
+        # A read with since (feature ui_state_stream) is no-store; one without has the headers that it always had.
+        return self.json(200, answer, {"Cache-Control": "no-store"} if "since" in query else None)
+
+    def cursor_valid(self, query):
+        """The cursor of GET /ui/state and /ui/stream: a sequence number, and the database that it is of (db) when it
+        is above 0, so that a cursor of another database never reads as one of this (feature ui_state_stream)."""
+        raw = query.get("since", "")
+        if not raw.isascii() or not raw.isdigit() or len(raw) > 19 or int(raw) > 2**63 - 1:
+            self.json(400, {"error": "since must be a nonnegative SQLite sequence number"})
+            return False
+        if int(raw) > 0 and not query.get("db"):
+            self.json(400, {"error": "db is required with a since above 0"})
+            return False
+        return True
+
+    def cursor_answer(self, query):
+        if "since" in query:
+            delta = cursor_delta(query)
+            if delta is not None:
+                return delta
+        cursor_flush_external()
+        if query.get("view") == "mobile":
+            result = phone_mobile({})[1]
+        else:
+            result = self.state_snapshot(query)
+        if "since" in query:
+            result["reset"] = True
+        return result
+
+    def stream_authorized(self):
+        # The request passed ui_allowed(). Check its binding again before writing each frame.
+        if not address_of("owner"):
+            return False
+        src, token = self.client_address[0], self.bearer()
+        if self.ui_device is not None:
+            return owner_device_at(src) == self.ui_device and device_key_matches(self.ui_device, token)
+        return address_of("owner") == src and not unplaced("owner") and (
+            owner_key_matches(token) if token is not None else owner_key() is None)
+
+    def ui_stream(self, query):
+        """GET /ui/stream?since=&db= (feature ui_state_stream): the owner state's changes from the cursor `since` on, as
+        server-sent events, until the hub stops, the key that opened it goes, or a newer stream of the same key ends it
+        (STREAMS_PER_KEY). It holds a place of a long wait (Handler.waits_long), as GET /ui/wait does."""
+        if not self.ui_allowed() or not self.cursor_valid(query):
+            return
+        if not cursor_on():
+            return self.json(503, {"error": "state cursor unavailable"})
+        self.draws_heard()
+        key = ("owner",) if self.ui_device is None else ("device", self.ui_device)
+        self.stream_ended = False
+        if self.command != "HEAD":      # before its head goes: a client that has the head has a stream that counts
+            with CHANGES:
+                held = STREAMS.setdefault(key, [])
+                over = max(0, len(held) + 1 - STREAMS_PER_KEY)
+                for older in held[:over]:
+                    older.stream_ended = True       # an app that opened it again, or another of the same key
+                del held[:over]
+                held.append(self)
+                CHANGES.notify_all()
+        try:
+            self.answered = self.close_connection = True
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.stream_frames(dict(query))
+        finally:
+            with CHANGES:
+                held = STREAMS.get(key, [])
+                if self in held:
+                    held.remove(self)
+                if not held:
+                    STREAMS.pop(key, None)
+
+    def stream_frames(self, query):
+        """The frames of one stream. A frame goes when a commit of the area `state` came (changed), as a wake of GET
+        /ui/wait: WAIT_GATHER seconds after it, so that the commits of one action are one frame, and STREAM_GAP seconds
+        after the frame before at the soonest. A write of `activity` (a usage reading, a tool call) wakes nothing: its
+        rows go with the next frame, at STREAM_HEARTBEAT at the latest; a `quiet` write (a check-in) has none. With
+        nothing new, a keepalive. A frame whose rows did not change (seq is since) still tells the app's pages to read
+        their own routes again, as a wake did. Nothing is held while it waits: not LOCK, and no row is written."""
+        def ended():
+            return STOPPING.is_set() or self.stream_ended
+
+        with CHANGES:
+            sent = CHANGE["state"]
+        last = -STREAM_GAP
+        deadline = time.monotonic() + STREAM_HEARTBEAT
+        while not ended():
+            # Read before the snapshot: a commit between the read and the wait makes the wait end at once.
+            with CHANGES:
+                observed = CHANGE["state"]
+            answer = self.cursor_answer(query)
+            if not self.stream_authorized() or ended():
+                return
+            if answer["reset"] or answer["seq"] != int(query["since"]) or observed != sent:
+                # a snapshot in parts (json_text), so that other threads run between them; no part has a newline
+                text = json_text(answer) if answer["reset"] else json.dumps(answer, separators=(",", ":"))
+                self.wfile.write(b"event: delta\ndata: " + text.encode() + b"\n\n")
+                query.update(since=str(answer["seq"]), db=answer["db"])
+                sent, last = observed, time.monotonic()
+                deadline = last + STREAM_HEARTBEAT
+            elif time.monotonic() >= deadline:
+                self.wfile.write(b": keepalive\n\n")
+                deadline = time.monotonic() + STREAM_HEARTBEAT
+            self.wfile.flush()
+            with CHANGES:
+                woke = CHANGES.wait_for(lambda: ended() or CHANGE["state"] != observed,
+                                        max(0, deadline - time.monotonic()))
+                if woke and not ended():        # the rest of the burst, and the gap after the frame before
+                    CHANGES.wait_for(ended, max(WAIT_GATHER, last + STREAM_GAP - time.monotonic()))
+
+    def state_snapshot(self, query):
         plain_rows = {}
         repository = repo_address()     # before LOCK: its first reading asks git
         # Owner API 1.254: with tasks=window the answer holds the tasks that have not ended and the ended ones of the
         # newest ids, with the rows of the five tables of those tasks, and `older_tasks`, which says where the others
         # are (older_read). Without it, or on a hub whose marks are not in place, every task is in this answer.
-        window = OLDER["on"] and self.route()[1].get("tasks") == "window"
+        window = OLDER["on"] and query.get("tasks") == "window"
         # Owner API 1.258: with rest=window the answer holds the Needs-you items that are open and the items, reports
         # and messages of the newest keys, and `older_rows`, which says where the others are (rows_read); its duties
         # carry their cases without their steps. Without it, or on a hub whose marks are not in place, every row.
-        rest = ROWS["on"] and self.route()[1].get("rest") == "window"
-        if self.route()[1].get("head") == "1":      # owner API 1.256: the head alone, and no list (state_head)
-            return self.json(200, scrub(state_head(repository)))
+        rest = ROWS["on"] and query.get("rest") == "window"
         with state_moment() as (token, at):
             # The rows, the token and the team of one moment (state_moment): LOCK is held for that moment only. A write
             # after it is not in this answer, and it moves the token past this answer's (live_changes).
@@ -109016,6 +109808,7 @@ class Handler(BaseHTTPRequestHandler):
                       "manager_flag": manager_flag_shown(),
                       "manager_warning": manager_warning(),
                       "ui_features": ui_features(), "repository": repository, **teams_state()}
+            sequence = cursor_seq()
             before = older_before() if window else None
             reads = {table: read for table, _, read in OLDER_TABLES}
             for table, key in (("tasks", "tasks"), ("notes", "notes"),
@@ -109147,20 +109940,22 @@ class Handler(BaseHTTPRequestHandler):
         result["door_grant_waits"] = door_grant_waits()
         # owner feature ask_follow_ups: his list, after every key of before; its answers cut after the mask
         result["owner_asks"] = owner_asks
-        # R22: last, the marks on which the owner's Mac starts its work with the owner key (owner_work)
+        # R22: after them, the marks on which the owner's Mac starts its work with the owner key (owner_work)
         result["owner_work"] = work
+        result["seq"] = sequence        # feature ui_state_stream: the cursor
+        # What scrub masks now, read once: for the answer, for its base (state_kept), and for `mask`, the mark of these
+        # logins (cursor_mask), which goes after the scrub and is no text of the state.
+        logins = secret_key()
+        with logins_held(logins):
+            answer = scrub(result)
+        answer["mask"] = cursor_mask(logins)
+        owner_asks_cut(answer["owner_asks"])
         # Owner API 1.370 (feature state_changes): the changes since the reader's window, or the whole window with the
         # id of this one, after scrub and with no LOCK held (state_answer). Only for a read of the Mac's shape, both
         # windows, which keeps no history; and a HEAD, which gets no body, keeps no window.
-        if self.route()[1].get("changes") != "1" or self.command == "HEAD" or not (window and rest):
-            answer = scrub(result)
-            owner_asks_cut(answer["owner_asks"])
-            return self.json(200, InParts(answer))
-        logins = secret_key()           # what scrub masks now, for the answer and for its base (state_kept)
-        with logins_held(logins):
-            answer = scrub(result)
-        owner_asks_cut(answer["owner_asks"])
-        return self.json(200, state_answer(answer, self.route()[1].get("base"), logins))
+        if "since" in query or query.get("changes") != "1" or self.command == "HEAD" or not (window and rest):
+            return InParts(answer)
+        return state_answer(answer, query.get("base"), logins)
 
     def ui_machines(self, query):
         """Machine status, Fleet revision and update state for every agent (owner API 1.2)."""
@@ -114738,6 +115533,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.helper_desktop(parts[2], parts[3], query)
         if len(parts) == 4 and parts[:2] == ["helper", "login"]:        # owner feature machine_signin
             return self.machine_login(parts[2], parts[3], post=False)
+        if parts == ["ui", "stream"]:
+            return self.ui_stream(query)
         if parts == ["ui", "state"]:
             return self.ui_state()
         if parts == ["ui", "tasks", "older"]:           # owner API 1.254

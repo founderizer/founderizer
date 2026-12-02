@@ -1142,7 +1142,7 @@ class Devices(test_ui_api.OwnerAPI):
         self.assertEqual(set(state), {"schema_version", "db", "time", "manager_flag", "manager_warning", "agents",
                                       "needs", "answered_needs", "tasks", "recent", "holds", "outcomes", "chat_apps",
                                       "counts", "ui_features", "token", "ended_mark", "asked",
-                                      "owner_computer", "asks"})
+                                      "owner_computer", "asks", "seq", "mask"})
         self.assertEqual([n["id"] for n in state["needs"]], [need])     # the open item only
         # owner API 1.244: an item that is no team card says so, so the phone draws each of its options to press
         self.assertIs(state["needs"][0]["team"], False)
@@ -1930,10 +1930,11 @@ class MobileMoment(unittest.TestCase):
                 todo.extend(n for n in names(functions[name]) if n in functions and n not in apart.get(name, ()))
         watched = {"DB", "TEAM", "LOCK", "ins", "kv_set", "log", "emit", "transaction", "committed", "log_row",
                    "commit"}
+        # cursor_on compares the connection that the journal was installed on with DB, and reads no row through it
         self.assertEqual({name: names(functions[name]) & watched for name in reached
                           if names(functions[name]) & watched},
                          {"read_rows": {"DB", "LOCK"}, "team_read": {"TEAM"}, "held": {"LOCK"},
-                          "db_read": {"LOCK"}, "reader": {"DB"}})
+                          "db_read": {"LOCK"}, "reader": {"DB"}, "cursor_on": {"DB"}})
         self.assertGreater(len(reached), 25)
         self.assertTrue({"mobile_state", "mobile_agent", "need_view", "agents", "setting", "kv_get"} <= reached)
         self.assertNotIn("scrub", reached)

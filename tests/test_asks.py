@@ -887,8 +887,8 @@ class FollowUps(Asks):
         self.assertTrue(mine["answer"]["text"].startswith("Leo checks it now."))
         self.assertLessEqual(len(mine["answer"]["text"]), hub.OWNER_ASK_WORDS)
         self.assertNotIn(password[:6], json.dumps(state))                  # cut after the mask: no part of it
-        keys = list(state)          # after every key of before it; R22's owner_work came after it
-        self.assertEqual(keys[keys.index("door_grant_waits") + 1:], ["owner_asks", "owner_work"])
+        keys = list(state)          # after every key of before it; R22's owner_work and R24's cursor came after it
+        self.assertEqual(keys[keys.index("door_grant_waits") + 1:], ["owner_asks", "owner_work", "seq", "mask"])
         code, phone = self.request("/ui/mobile")
         self.assertEqual((code, {a["id"] for a in phone["asks"]}), (200, set(listed)))
         # his own follow-up that goes on with an AI session's ask puts that ask on his list

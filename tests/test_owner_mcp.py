@@ -420,6 +420,10 @@ class Shape(WithServer):
             return parts, Recorded(words)
         query = {word: "1" if word in ("after", "before", "since", "limit") else "manager"
                  for word in owner_mcp.PAGE_QUERY}
+        # The words that a page's route reads and that fleet_read refuses on purpose: /ui/state's `since` is the cursor
+        # of an app's cache (feature ui_state_stream), which needs `db` above 0 and gives a delta that only a cache of
+        # the snapshot before it can apply. An agent reads the whole state.
+        kept_out = {"state": {"since"}}
         listed = [{"path": "knowledge/owner/none.md", "scope": "owner"}]
         with patch.object(hub.Handler, "route", recorded), patch.object(hub, "knowledge_entries", lambda: listed):
             for page, (path, about) in owner_mcp.PAGES.items():
@@ -440,7 +444,9 @@ class Shape(WithServer):
                 with contextlib.suppress(urllib.error.HTTPError):
                     urllib.request.urlopen(self.base + address + "?" + urllib.parse.urlencode(
                         dict(query, db="test-generation")), timeout=30).close()
-                self.assertEqual(sorted(read.get(page, set()) & set(owner_mcp.PAGE_QUERY)),
+                words, kept = read.get(page, set()), kept_out.get(page, set())
+                self.assertLessEqual(kept, words, f"{page}: {path} no longer reads a word that kept_out names")
+                self.assertEqual(sorted(words & set(owner_mcp.PAGE_QUERY) - kept),
                                  sorted(owner_mcp.PAGE_TAKES.get(page, ())), f"{page}: the words that {path} reads")
         self.assertLessEqual(set(owner_mcp.PAGE_TAKES), set(owner_mcp.PAGES))
         # The schema has no `name` in this release: see PAGE_QUERY's comment.

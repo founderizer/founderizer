@@ -976,9 +976,8 @@ TRIGGER_ID = {"type": "integer", "description": "The trigger number, for example
 BASE = {"type": "integer", "description": "The revision of the trigger that see_triggers shows. A trigger that "
                                           "changed meanwhile is refused: read it again."}
 REQUEST_ID = {"type": "string",
-              "description": "A new id for each new call, which you make up: 8 to 64 letters, digits, '.', '_', ':' or "
-                             "'-', the first a letter or a digit, for example a UUID. The same id with the same fields "
-                             "again repeats that call: you get its first answer, and nothing is done twice."}
+              "description": "New id per call (8-64 letters, digits, '.', '_', ':' or '-', first a letter or digit, "
+                             "e.g. UUID). Same id and fields repeats the first answer."}
 
 # The read check's words are here and not in the text of save_trigger, which stays short (test_checks_v2 holds it
 # under 2,000 characters).

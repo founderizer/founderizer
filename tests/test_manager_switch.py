@@ -27,6 +27,27 @@ FEATURES = ["trigger_check", "trigger_code", "agent_setup", "agent_key", "runtim
 HELD = "No unread messages. Wait for the next signal."
 
 
+class Kept:
+    """hub.DB that keeps each statement as the hub wrote it, with its values, for the plan of each (as test_direct_chat's
+    Kept, which a published test cannot import: test_direct_chat is private)."""
+
+    def __init__(self, db):
+        self.db, self.ran = db, []
+
+    def execute(self, sql, args=()):
+        self.ran.append((sql, args))
+        return self.db.execute(sql, args)
+
+    def __getattr__(self, name):
+        return getattr(self.db, name)
+
+    def __enter__(self):
+        return self.db.__enter__()
+
+    def __exit__(self, *exc):
+        return self.db.__exit__(*exc)
+
+
 def load_tests(loader, _tests, _pattern):
     return unittest.TestSuite(ManagerSwitch(name) for name in ManagerSwitch.__dict__ if name.startswith("test_"))
 
@@ -419,7 +440,9 @@ class ManagerSwitch(OwnerAPI):
     def test_the_same_report_again_is_one_report_until_the_owner_writes_again(self):
         """tell_owner has no request id, so the manager's newest report again, with the same words and about and no
         message of the owner's read since, is the same call: nothing is saved or sent twice, whatever it names. After
-        a message of the owner's that the manager read, the same words are a report of their own."""
+        a message of the owner's that the manager read, the same words are a report of their own. The check reads the
+        manager's newest report and sorts none: an index of every report of an agent made it sort them all (R24's
+        second read, round 12: 320,023 steps with 16,000 reports of the manager, at each of its reports)."""
         (first, m1), (second, m2) = self.owner_says("What is the status?", "And when is the release?")
         for args in ({"text": "All tasks run."},                                # no name: no link
                      {"text": "On Friday.", "in_reply_to": m2},                 # the named one
@@ -427,6 +450,13 @@ class ManagerSwitch(OwnerAPI):
                      {"text": "No news yet.", "about": f"{m1}, G-5"}):          # the one that about names
             self.assertNotIn("already saved", hub.t_tell_owner("manager", args))
             self.assertIn("already saved. No duplicate was sent.", hub.t_tell_owner("manager", args))
+        kept = Kept(hub.DB)
+        with patch.object(hub, "DB", kept):
+            self.assertIn("already saved. No duplicate was sent.", hub.t_tell_owner("manager", args))
+        plans = [" | ".join(r["detail"] for r in hub.DB.execute("EXPLAIN QUERY PLAN " + sql, values))
+                 for sql, values in kept.ran if "FROM owner_reports" in sql]
+        self.assertTrue(plans)
+        self.assertEqual([plan for plan in plans if "TEMP B-TREE" in plan], [], plans)
         self.assertEqual(self.count("owner_reports"), 4)
         self.assertEqual([self.linked(t) for t in ("All tasks run.", "On Friday.", "It moved to Monday.", "No news yet.")],
                          [[None], [second], [None], [first]])
