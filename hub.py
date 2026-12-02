@@ -3004,6 +3004,9 @@ UI_FEATURES = ["direct_chat", "corrections", "thread_events", "task_controls", "
                                     # enough"): an item can have `steps`, two or three questions of one job that the
                                     # owner answers in order on one card, and POST /ui/needs/<id> takes `steps`, while
                                     # each app of the owner's says need_steps in X-Fleet-Draws (UI-API.md 1.404)
+               "need_question_fold",  # the owner, 2 December 2026 ("Yes, closed fold inside Details"): an item's
+                                    # `asked_questions` carries each asking agent's own words whole, behind a closed
+                                    # fold inside Details instead of clipped into `details` (UI-API.md 1.427)
                "need_updates",      # the owner, 22 November 2026 ("Yes, as drawn" to the pictures of a card that the
                                     # agent updates after his Needs clarification): an item's `awaits`, `versions` and
                                     # `since`, and a close of the card that answers his message is a reply under it
@@ -5241,6 +5244,25 @@ def need_voice(row):
     return not NEED_MONEY.search("\n".join(map(str, words + need_options(row))))
 
 
+def need_question_quotes(row):
+    """The asking agents' own words on a Needs-you item (owner API 1.427, feature need_question_fold): a list of
+    {"agent": name, "text": words} from needs.question_quotes, or None when empty or missing."""
+    keys = row.keys() if hasattr(row, "keys") else ()
+    raw = row["question_quotes"] if "question_quotes" in keys else None
+    if not raw:
+        return None
+    try:
+        items = json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(items, list):
+        return None
+    out = [{"agent": e["agent"], "text": e["text"]} for e in items
+           if isinstance(e, dict) and isinstance(e.get("agent"), str) and e["agent"]
+           and isinstance(e.get("text"), str) and e["text"]]
+    return out or None
+
+
 def need_view(row, reads=None):
     """One Needs-you item for the owner: its row, with the agent's options as a list and the option that the owner
     pressed as its index. chosen is null for an answer that the owner typed. secret is what a secret request asks
@@ -5264,6 +5286,9 @@ def need_view(row, reads=None):
     # task ended with no default, has left it. [] for an item of no question
     view["question_ids"] = need_question_ids(row)
     view.pop("questions", None)
+    # owner API 1.427 (need_question_fold): each asking agent's own words, whole, behind a closed fold inside Details
+    view["asked_questions"] = need_question_quotes(row)
+    view.pop("question_quotes", None)
     # the lane "Give on a card": the grant that the item's first option makes, {agent, level, repos, resources}, else
     # null
     view["give"] = need_give_view(row)
@@ -12278,7 +12303,11 @@ def migrate(schema_stepped=False):
                   # JSON (need_step_list: each label, step 1's ends, and each later step's question, options and
                   # recommended; step 1's options and recommended are the row's own), and the indexes that the owner
                   # pressed, one for each step pressed, as a JSON list (need_step_answer). Null on every other item
-                  "step_list": "TEXT", "step_chose": "TEXT"},
+                  "step_list": "TEXT", "step_chose": "TEXT",
+                  # owner API 1.427 (the owner, 2 December 2026: "Yes, closed fold inside Details"): each asking
+                  # agent's own words as JSON [{"agent": name, "text": words}], whole and unclipped, shown behind a
+                  # closed fold inside Details instead of appended into details
+                  "question_quotes": "TEXT"},
         # owner API 1.316: the hand of a message of the owner's under a card that the owner did not type (an AI
         # session's or a program's, request_hand), else null: the hub's ask and its second look say that such words are
         # not the owner's, as the line that told them did (NEED_TALK_NOT_HIS). The row keeps it when the talk moves to
@@ -17098,11 +17127,12 @@ def clip(text, limit=WARM_LINE):
     return line if len(line) <= limit else cut_whole(line, limit).rstrip() + "..."
 
 
-def clip_lines(text, limit):
+def clip_lines(text, limit=None):
     """The lines of a text that the owner reads as Markdown (a card's Details, the owner's words on the Task page),
-    cut as clip cuts: each line keeps the spaces and tabs at its start and is one line as clip makes it, a run of empty
-    lines is one, and no empty line starts or ends the text. A text with no line break comes out exactly as from clip
-    (20 November 2026: a question of four lines stood on the owner's card as one paragraph)."""
+    cut as clip cuts when limit is given (None keeps the text whole): each line keeps the spaces and tabs at its start
+    and is one line as clip makes it, a run of empty lines is one, and no empty line starts or ends the text. A text
+    with no line break comes out exactly as from clip (20 November 2026: a question of four lines stood on the owner's
+    card as one paragraph)."""
     lines = []
     for raw in str(text or "").strip().splitlines():
         rest = " ".join(raw.split())
@@ -17111,7 +17141,7 @@ def clip_lines(text, limit):
         elif lines and lines[-1]:
             lines.append("")
     said = "\n".join(lines).rstrip("\n")
-    return said if len(said) <= limit else cut_whole(said, limit).rstrip() + "..."
+    return said if limit is None or len(said) <= limit else cut_whole(said, limit).rstrip() + "..."
 
 
 def capped(lines, limit=WARM_CHARS):
@@ -26351,25 +26381,24 @@ def t_raise_needs_you(agent, a):
         # and no other item takes one between this check and the take (need_takes_pictures)
         t0 = now()
         picture_files = picture_rows(pictures, card_picture(agent, t0, old), "Nothing was raised.")
-        # the asker's own words, which the owner answers: behind Details, with no code, and once: not where the
-        # agent's details quote them already (the owner, 20 November 2026: "why is the text like repeated ... I need
-        # more brevity and clarity"). Not on a card of a runtime's sign-in, whose words are the hub's alone: an asker's
-        # text, which can hold any address and any code, would stand beside the hub's step (F6, piece 1). A code of
-        # the asker's that the question can mean is words (need_quote_words), and the details that quote the question
-        # already hold those words, as need_words keeps codes out of them
+        # owner API 1.427 (the owner, 2 December 2026: "Yes, closed fold inside Details"): keep each asking agent's
+        # own words in its own field (question_quotes -> asked_questions), whole and never clipped mid-sentence,
+        # instead of appending them into details. Still skipped where details already quote the question verbatim, and
+        # on a door_script or sign_in card. Codes the question can mean become plain words (need_quote_words), and a
+        # key's card still names the key by its title, never its reference.
+        question_quotes = []
         for each in qus if door_script is None and not sign_in else ():
             shown = need_quote_words(each, agent)
             if shown is not None and not words_held(details, shown):
-                words = clip_lines(shown, 1000)
+                words = clip_lines(shown, None)
                 if give and give["resources"] and resource_parts(give["resources"][0])[0] == "secret":
                     # a key's card names the key by its name, never its reference, also in the asker's own words
                     ref = resource_parts(give["resources"][0])[1]
                     for code in (ref, ref.rpartition("/")[2]):
                         words = re.sub(re.escape(code), lambda _: resource_title("secret", ref), words,
                                        flags=re.IGNORECASE)
-                gap = "\n" if "\n" in words else " "    # a question of several lines starts on a line of its own
-                details = (details + "\n\n" if details else "") + \
-                    f"{shown_role(each['asker'])}'s question, in its own words:{gap}\"{words}\""
+                if words:
+                    question_quotes.append({"agent": each["asker"], "text": words})
         # the task that a door's card is for, which hears his answer (need_door_task_rows): of each card of a door call;
         # the title names it only on the card of a run, whose title the owner's Mac signs under
         asking = door_asking_task(door_call, qu) if door_call else None
@@ -26379,8 +26408,8 @@ def t_raise_needs_you(agent, a):
         nid = ins("INSERT INTO needs(id,title,why,todo,raised,by,options,question,door_call,door_host,github_app,"
                   "add_device,github_key,details,multi,door_script,door_task,door_task_id,key_swap_server,give_agent,"
                   "give_level,give_repos,give_resource,recommended,pictures,sign_in_agent,sign_in_runtime,"
-                  "sign_in_server,questions,step_list) "
-                  "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                  "sign_in_server,questions,step_list,question_quotes) "
+                  "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                   (unused_id("needs"), title, why, todo, t0, agent, options, qu["id"] if qu else None, door_call,
                    door_host, github_app, 1 if add_device else None, github_key, details or None,
                    1 if multi else None, door_script, door_task, asking["id"] if asking else None, key_swap_server,
@@ -26391,7 +26420,8 @@ def t_raise_needs_you(agent, a):
                    sign_in["agent"] if sign_in else None, sign_in["runtime"] if sign_in else None,
                    sign_in["server"] if sign_in else None,
                    json.dumps([each["id"] for each in qus]) if len(qus) > 1 else None,
-                   need_step_list(steps) if steps else None))
+                   need_step_list(steps) if steps else None,
+                   json.dumps(question_quotes, ensure_ascii=False) if question_quotes else None))
         need_takes_pictures(nid, picture_files, t0, old)
         # owner feature asks: the ask that the agent named, else the ask of the item that this one replaces, else the
         # ask of the task whose question it carries to the owner

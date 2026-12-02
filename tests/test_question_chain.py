@@ -257,8 +257,9 @@ class Needs(Chain):
         qid = self.up_to_manager()
         need, said = self.raised(qid)
         self.assertEqual(need["question"], qid)
-        # owner feature need_talk: the asker's words go behind Details, with its name and no code
-        self.assertEqual(need["details"], 'W\'s question, in its own words: "Blue or green?"')
+        # owner feature need_question_fold: the asker's words live in asked_questions, not appended to details
+        self.assertIsNone(need["details"])
+        self.assertEqual(self.item(need["id"])["asked_questions"], [{"agent": "w", "text": "Blue or green?"}])
         self.assertNotIn("Quoting", need["why"])
         self.assertIn(f"the owner's answer goes to w as the answer of Q-{qid} by itself", said)
         self.assertNotIn("goes on with", said)     # bug: the line of a default on the card of a question with none
@@ -281,9 +282,9 @@ class Needs(Chain):
         qid, need, said = self.default_card()
         self.assertEqual(need["question"], qid)
         # bug: the hub writes a line of its own on the owner's card, which the owner never said yes to (AGENTS.md,
-        # "The owner's screen"): the manager's details name the default
-        self.assertEqual(need["details"], f"Until you answer, top goes on with: {self.DEFAULT}.\n\n"
-                                          'Top\'s question, in its own words: "Blue or green?"')
+        # "The owner's screen"): the manager's details name the default, and the asker's words stay in asked_questions
+        self.assertEqual(need["details"], f"Until you answer, top goes on with: {self.DEFAULT}.")
+        self.assertEqual(self.item(need["id"])["asked_questions"], [{"agent": "top", "text": "Blue or green?"}])
         # bugs: the asker's running session hears nothing, and a default that sends runs before the owner's no (the
         # validation of 25 November 2026, R2-S1); or a session that waits on another question reads "go on" (R3-S3)
         self.assertEqual(self.said("top", self.t1)[-1],
@@ -629,8 +630,9 @@ class Needs(Chain):
         font = self.ask("top", self.t1, question="Which font?")
         said = self.ok("manager", "raise_needs_you", dict(self.CARD, question_ids=[f"Q-{qid}", f"Q-{font}"]))
         need = hub.q1("SELECT * FROM needs ORDER BY id DESC LIMIT 1")
-        self.assertEqual(need["details"], 'W\'s question, in its own words: "Blue or green?"\n\n'
-                                          'Top\'s question, in its own words: "Which font?"')
+        self.assertIsNone(need["details"])
+        self.assertEqual(self.item(need["id"])["asked_questions"],
+                         [{"agent": "w", "text": "Blue or green?"}, {"agent": "top", "text": "Which font?"}])
         self.assertIn(f"It is for Q-{qid} of w and Q-{font} of top: the owner's answer goes to each asker as the "
                       f"answer of its question by itself.", said)
         self.assertEqual((self.item(need["id"])["question"], self.item(need["id"])["question_ids"]), (qid, [qid, font]))

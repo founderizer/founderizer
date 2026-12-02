@@ -1024,17 +1024,29 @@ class Talk(NeedsCase):
         self.raise_item(question_id=f"Q-{qid}")
         item = self.item()
         self.assertNotIn("Quoting", item["why"])
-        self.assertEqual(item["details"], "Dev's question, in its own words: \"I need read on the repository.\"")
-        self.assertIsNone(hub.NEED_CODES.search(item["why"] + item["details"]))
+        self.assertIsNone(item["details"])
+        self.assertEqual(item["asked_questions"], [{"agent": "dev", "text": "I need read on the repository."}])
+        self.assertIsNone(hub.NEED_CODES.search(item["why"] + item["asked_questions"][0]["text"]))
         self.assertIn("need_talk", hub.ui_features())
-        # a question of several lines keeps them on the card (20 November 2026: four lines stood as one paragraph)
+        self.assertIn("need_question_fold", hub.ui_features())
+        # a question of several lines keeps them on the card, whole and never clipped at 1,000 characters
         qid = hub.ins("INSERT INTO questions(task, asker, requester, text, asked) VALUES(?,?,?,?,?)",
                       (task, "dev", "manager", "Which way do I fix the check?\r\nA) Add the schema.  \n\n\n\n"
                        "B) Skip the file.\n  - one\tpart\nMy suggestion: A.\n", hub.now()))
         self.raise_item(question_id=f"Q-{qid}", also=self.ANOTHER)
-        self.assertEqual(self.item(2)["details"], "Dev's question, in its own words:\n\"Which way do I fix the check?\n"
-                                                  "A) Add the schema.\n\nB) Skip the file.\n  - one part\n"
-                                                  "My suggestion: A.\"")
+        self.assertIsNone(self.item(2)["details"])
+        self.assertEqual(self.item(2)["asked_questions"], [{"agent": "dev", "text":
+                         "Which way do I fix the check?\nA) Add the schema.\n\nB) Skip the file.\n  - one part\n"
+                         "My suggestion: A."}])
+        # a long question (>1,000 chars) stays whole in asked_questions and never bloats or clips details
+        long_q = ("Detailed context about the prospect's four stores and capacity constraints. " * 20).strip()
+        self.assertGreater(len(long_q), 1200)
+        qid_long = hub.ins("INSERT INTO questions(task, asker, requester, text, asked) VALUES(?,?,?,?,?)",
+                           (task, "dev", "manager", long_q, hub.now()))
+        self.raise_item(question_id=f"Q-{qid_long}", also=self.ANOTHER, details="Summary table of the prospect.")
+        item_long = self.item(3)
+        self.assertEqual(item_long["details"], "Summary table of the prospect.")
+        self.assertEqual(item_long["asked_questions"], [{"agent": "dev", "text": long_q}])
         # details that quote the question already get no second copy of it (the owner, 20 November 2026: "why is the
         # text like repeated ... I need more brevity and clarity")
         qid = hub.ins("INSERT INTO questions(task, asker, requester, text, asked) VALUES(?,?,?,?,?)",
@@ -1043,8 +1055,8 @@ class Talk(NeedsCase):
         self.raise_item(question_id=f"Q-{qid}", also=self.ANOTHER,
                         details="The lead's proposal, as written:\n> **Strip the seller's branding** on import, or "
                                 "keep it? Option 1 is faster.\n\nI agree with option 1.")
-        self.assertEqual(self.item(3)["details"].count("branding"), 1)
-        self.assertNotIn("in its own words", self.item(3)["details"])
+        self.assertEqual(self.item(4)["details"].count("branding"), 1)
+        self.assertIsNone(self.item(4)["asked_questions"])
         # the asker's codes (RULES.md, "People read words, not codes"; on 25 November 2026, 42 of 85 question cards of a
         # fleet quoted them): a code that the question can mean is words, and every other code stays as it is written
         t0, first = hub.now(), hub.q1("SELECT question FROM needs WHERE id=1")["question"]
@@ -1086,11 +1098,12 @@ class Talk(NeedsCase):
                                                   "The new one is faster and cheaper.")))
 
         def quoted(text, **extra):
-            """The details of the card of a new question of dev's with these words, and the question's row."""
+            """The asked_questions (and details) of the card of a new question of dev's, and the question's row."""
             qid = hub.ins("INSERT INTO questions(task, asker, requester, text, asked) VALUES(?,?,?,?,?)",
                           (task, "dev", "manager", text, hub.now()))
             self.raise_item(question_id=f"Q-{qid}", also=self.ANOTHER, **extra)
-            return (self.item(hub.q1("SELECT MAX(id) n FROM needs")["n"])["details"],
+            it = self.item(hub.q1("SELECT MAX(id) n FROM needs")["n"])
+            return (it["asked_questions"], it["details"],
                     hub.q1("SELECT text FROM questions WHERE id=?", (qid,))["text"])
 
         # bugs (the validation of 26 November 2026, M1, S2 and S3): the hub names a row that the question cannot mean,
@@ -1103,7 +1116,7 @@ class Talk(NeedsCase):
                 f"T-{later}, `T-{later}`, `outputs/T-{later}/report.md`, T-{later}@example.com, "
                 f"outputs/T-{later}/plan.md, outputs/T-{later}, T-{narrowed} and Q-{private}.\n- T-99: failed\n"
                 f"Step:\n```\ncat T-{later}\n```")
-        self.assertEqual(quoted(kept)[0], f"Dev's question, in its own words:\n\"{kept}\"")
+        self.assertEqual(quoted(kept)[0], [{"agent": "dev", "text": kept}])
         # bugs: a code stays where the question means a thing of its own work; a thing has another thing's words (a
         # goal its long words, not its title); a name keeps its line break or a Markdown mark, or is longer than 70
         # characters; a question's words read as a statement with no "the question" before them; a code of a kind
@@ -1111,20 +1124,21 @@ class Talk(NeedsCase):
         asked = (f"Can I merge T-{task} after T-{later}? Q-{first} and Q-{long} asked it, N-1 waits, and N-340 is "
                  f"another card. It is for G-5 and R-{duty}/C-3 of R-{duty}, per I-7 and M-40102 (AM-14, P-9, UP-3, "
                  f"OR-4), and the report UP-3 is old.")
-        details, row = quoted(asked)
-        self.assertEqual(details, "Dev's question, in its own words: \"Can I merge “Survey” after “Fix the weekly "
-                                  "report”? The question “I need read on the repository.” and the question “Which "
-                                  "export do I keep for the shop, the old one or the new one? Th...” asked it, “Which "
-                                  "name?” waits, and N-340 is another card. It is for “Grow the shop” and “Late "
-                                  "invoice of a shop” of “Answer the late invoices”, per “Each grant is a card for the "
-                                  "owner” "
-                                  "and “Use the cheaper plan” (an agent's message, a permission request, a report, a "
-                                  "message to you), and the report is old.\"")
+        quotes, _details, row = quoted(asked)
+        self.assertEqual(quotes, [{"agent": "dev", "text":
+                                   "Can I merge “Survey” after “Fix the weekly report”? The question “I need read on "
+                                   "the repository.” and the question “Which export do I keep for the shop, the old "
+                                   "one or the new one? Th...” asked it, “Which name?” waits, and N-340 is another "
+                                   "card. It is for “Grow the shop” and “Late invoice of a shop” of “Answer the late "
+                                   "invoices”, per “Each grant is a card for the owner” and “Use the cheaper plan” "
+                                   "(an agent's message, a permission request, a report, a message to you), and the "
+                                   "report is old."}])
         # bug: the asker's own row loses its codes, which the agents and the tools read
         self.assertEqual(row, asked)
         # bug: details that quote the question with the hub's words get a second copy of it (the validation, S4)
-        self.assertEqual(quoted(f"Is T-{later} done?", details="Dev asks: is “Fix the weekly report” done?")[0],
-                         "Dev asks: is “Fix the weekly report” done?")
+        q_dedup, d_dedup, _ = quoted(f"Is T-{later} done?", details="Dev asks: is “Fix the weekly report” done?")
+        self.assertIsNone(q_dedup)
+        self.assertEqual(d_dedup, "Dev asks: is “Fix the weekly report” done?")
 
 
 class Steps(NeedsCase):
