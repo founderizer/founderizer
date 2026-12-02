@@ -81,6 +81,7 @@ from usage import IDENTITY_CHANGED, IDENTITY_ERRORS, READING_AHEAD, SCREEN_RUNTI
 from lifecycle import EDITABLE_FACTS, TOKEN_KINDS, facts_now, token_price     # AUTONOMY.md P8, P10: lane L7
 from threads import page_read_record, page_tool_title
 from vault import owner_signed_twice      # owner feature door_calls: a phone's yes, as the door checks it
+from vault import DOOR_TARGET             # R06: the name of a door target, as the central vault pins it
 from vault import canonical as vault_canonical, owner_key as vault_owner_key, owner_signed     # F17's SP1: the form of
                                           # a server-made's key and text
 # R14: the tags of the logins, as the central vault makes them, and the marks of a text that find them
@@ -97807,17 +97808,14 @@ DOOR_PIN = "door"               # the name under which the owner pins the door's
 
 
 def door_seal_target(team, ref):
-    """The Door target (`db:<name>`, `<provider>:<account>`, `app:<app>:<NAME>`) bound to `ref` in `team`, prioritizing
-    provider and `db:` credentials over `app:` settings as `door.first_names` does; None when unbound or shared across
-    several `app:` settings."""
+    """The Door target (`db:<name>`, `<provider>:<account>`, `app:<app>:<NAME>`) that binds `ref` in `team`: the one
+    credential that names it, as the door takes a copy's target (door.py open_door_copy keeps out a copy whose target
+    another name of the same secret does not share, and the central vault keeps the first target that it sees); None
+    when no credential or several name it."""
     credentials = ((team or {}).get("door") or {}).get("credentials") or {}
-    found = [n for n, c in sorted(credentials.items())
-             if isinstance(c, dict) and str(c.get("secret") or "").lower() == ref.lower()
-             and vault.DOOR_TARGET.fullmatch(str(n))]
-    if not found:
-        return None
-    others = sorted((n for n in found if not n.startswith("app:")), key=lambda n: n.startswith("db:"))
-    return others[0] if others else found[0] if len(found) == 1 else None
+    named = [n for n, c in sorted(credentials.items())
+             if isinstance(c, dict) and str(c.get("secret") or "").lower() == ref.lower()]
+    return named[0] if len(named) == 1 and DOOR_TARGET.fullmatch(str(named[0])) else None
 
 
 def door_reconcile():

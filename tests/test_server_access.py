@@ -3435,8 +3435,13 @@ class DoorCalls(Access):
 
     def test_only_a_grant_that_the_owner_signed_for_the_door_is_sealed_and_kept(self):
         """Lane B's V1: the central vault seals a secret for the door only when the owner signed a grant to the
-        machine "door". A copy that waited too long, or of a grant that ended, goes; the door reads what it may keep."""
+        machine "door". A copy that waited too long, or of a grant that ended, goes; the door reads what it may keep.
+        R06: the seal names the door target that the secret is bound to, so that the central vault pins it (release
+        2026.11.904 named it through a module that hub.py does not import: no secret with a target was sealed)."""
         self.owner("/ui/secrets/grant", login=self.ref, agent="door", grant="use")
+        team = self.origin_team()
+        team["door"]["credentials"] = {"cloudflare:acme": {"secret": self.ref}}
+        self.write_team(team)
         status = {"central": True, "pins": {"door": {"recipient": "age1" + "q" * 58}}, "grants": [], "pool": []}
         asked = []
 
@@ -3462,7 +3467,7 @@ class DoorCalls(Access):
                     patch.object(hub, "door_deliver", lambda ref, text, t0=None: times.append(t0) or 41):
                 self.assertEqual(hub.door_reconcile(), [41])
             self.assertTrue(len(times) == 1 and start < times[0] < sealed[0], (times, sealed))
-            self.assertEqual(asked, [("seal", {"login": self.ref, "machine": "door"})])
+            self.assertEqual(asked, [("seal", {"login": self.ref, "machine": "door", "target": "cloudflare:acme"})])
             with patch.object(hub, "central_sealed", lambda answer, ref, machine, pin: "armored"), \
                     patch.object(hub, "door_deliver", lambda ref, text, t0=None: None):
                 self.assertEqual(hub.door_reconcile(), [])      # a copy that was not kept is no copy
@@ -3476,6 +3481,19 @@ class DoorCalls(Access):
             self.assertEqual(hub.q1("SELECT COUNT(*) n FROM door_copies")["n"], 0)
         with patch.dict(hub.CENTRAL, status=None):
             self.assertIsNone(hub.door_sealed(DOOR)["keep"])    # the vault does not answer: the door keeps all
+
+    def test_a_seal_names_a_target_only_when_one_credential_names_the_secret(self):
+        """R06: the door keeps out a copy whose target another name of the same secret does not share (door.py
+        open_door_copy), and the central vault keeps the first target that it sees. A target that the hub picked from
+        two names would keep every copy of that secret out, also each new value after a replace."""
+        one = {"door": {"credentials": {"cloudflare:acme": {"secret": self.ref.upper()}}}}
+        other = "bws://00000002-0000-4000-8000-000000000000"
+        two = {"door": {"credentials": {"cloudflare:acme": {"secret": self.ref},
+                                        "app:web:CF_TOKEN": {"secret": self.ref}, "hetzner:main": {"secret": other}}}}
+        self.assertEqual(hub.door_seal_target(one, self.ref), "cloudflare:acme")
+        self.assertIsNone(hub.door_seal_target(two, self.ref))
+        self.assertEqual(hub.door_seal_target(two, other), "hetzner:main")
+        self.assertIsNone(hub.door_seal_target({"door": {"address": DOOR}}, self.ref))
 
     def test_the_door_is_no_machine_of_the_fleet(self):
         team = self.origin_team()
