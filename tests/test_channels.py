@@ -907,8 +907,9 @@ class DiscordTests(Base):
     def test_a_forward_and_a_reply_say_so_and_an_edit_or_a_reaction_reaches_nobody(self):
         """P2 piece 7 (CHAT-APPS.md 8.1): a forwarded "send it" is `forwarded` (before, its snapshot's words went as
         the person's own), by its reference of type 1 or by its snapshots alone, and a "send it" under an older message
-        names that message in `reply_to` (or "elsewhere" when Discord names none), so that the hub never reads either
-        as the person's own answer; an edit to "send it" and a 👍 reaction never reach the hub at all."""
+        names that message in `reply_to` (or "elsewhere" when Discord names none, or names one that is not an id: a "$"
+        pattern took "1000\\n" as one, Door's triage of 3 December 2026), so that the hub never reads either as the
+        person's own answer; an edit to "send it" and a 👍 reaction never reach the hub at all."""
         self.ready()
         peer = self.gw.latest()
         peer.dispatch("MESSAGE_CREATE", dm(1301, "", message_reference={"type": 1, "message_id": "900"},
@@ -918,15 +919,18 @@ class DiscordTests(Base):
         peer.dispatch("MESSAGE_CREATE", dm(1302, "send it", type=19,
                                            message_reference={"type": 0, "message_id": "1000"}))
         peer.dispatch("MESSAGE_CREATE", dm(1303, "send it", type=19, message_reference={"type": 0}))
+        peer.dispatch("MESSAGE_CREATE", dm(1308, "send it", type=19,
+                                           message_reference={"type": 0, "message_id": "1000\n"}))
         peer.dispatch("MESSAGE_UPDATE", dm(1305, "send it", edited_timestamp="2026-11-27T10:00:00+00:00"))
         peer.dispatch("MESSAGE_REACTION_ADD", {"user_id": OWNER, "channel_id": "700", "message_id": "1000",
                                                "emoji": {"name": "\N{THUMBS UP SIGN}"}})
         peer.dispatch("MESSAGE_CREATE", dm(1304, "send it"))
-        self.wait_for(lambda: len(self.hub.inbound) == 6, "six messages")
+        self.wait_for(lambda: len(self.hub.inbound) == 7, "seven messages")
         self.assertEqual([(e["id"], e["text"], e["forwarded"], e["reply_to"]) for e in self.hub.posted],
                          [("1301", "send it", True, None), ("1306", "", True, None), ("1307", "send it", True, None),
                           ("1302", "send it", False, "1000"),
-                          ("1303", "send it", False, channels.REPLY_ELSEWHERE), ("1304", "send it", False, None)])
+                          ("1303", "send it", False, channels.REPLY_ELSEWHERE),
+                          ("1308", "send it", False, channels.REPLY_ELSEWHERE), ("1304", "send it", False, None)])
 
     def test_attachments_have_their_kind(self):
         """Each message's kind, with its words: a picture's words go with it (CHAT-APPS.md 8.1), and a forwarded

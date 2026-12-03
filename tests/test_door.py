@@ -201,9 +201,17 @@ class DoorCase(unittest.TestCase):
         self.door.back = lambda access, host: None
 
     def write_access(self, data):
+        """The access file, replaced whole as root's `door.py access` writes it (door.write_json), with a time that only
+        grows. The door reads the file again when its mark (mtime, ctime, size, inode) moves; a write in place of the
+        same size within one tick of the clock moved none of them, and the door kept the file before it (a test that
+        changed the file twice in a few ms failed at random, Chat and files' runs of 3 December 2026)."""
         os.makedirs(self.root + door.ETC, exist_ok=True)
-        with open(self.root + door.ACCESS_FILE, "w") as f:
+        path = self.root + door.ACCESS_FILE
+        with open(path + ".new", "w") as f:
             json.dump(data, f)
+        self.access_at = max(time.time_ns(), getattr(self, "access_at", 0) + 1_000_000)
+        os.utime(path + ".new", ns=(self.access_at, self.access_at))
+        os.replace(path + ".new", path)
 
     def call(self, address, target, op, *args, content=None):
         return self.door.call(address, target, op, list(args), content)
