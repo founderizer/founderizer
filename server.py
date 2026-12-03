@@ -877,27 +877,44 @@ class Service:
                 time.sleep(0.2)
 
     def browser_proof(self, browser, keep=lifecycle.BROWSER_PROOF, prove=True):
-        """**The port rule, tested as it works, at each reading.** This service has no root and cannot list nftables,
-        so it tries each agent's DevTools port itself, as this service's user, which the rule refuses with a reset
-        (prove_port). A connection is a table that is not loaded (a flush of the whole ruleset that no event of
-        nftables.service brought, such as `nft flush ruleset` by hand):
-        then it stops each agent's browser and screen units at once, and the reading says `table_missing`. The
+        """**The port rule, tested as it works, at each reading.** This service has no root and cannot list nftables
+        or the kernel's cgroup programs, so it tries each agent's ports itself, as this service's user (prove_port).
+        Two layers of root's refuse that try: the cgroup guard (ports.browser_instructions, the error EPERM), whose
+        links stay pinned, so where the loaded guard names a port it holds that port alone while the table reloads and
+        after a flush; and the table's rule (a reset). lifecycle.browser_connect counts either as `refused`. So a
+        verdict `holds` proves "the guard or the table", and a connection proves that neither holds that port: the table
+        gone, or the owner's `table.nft` in its place, which has no step rule (a flush of the whole ruleset that no
+        event of nftables.service brought, such as `nft flush ruleset` by hand, or an nftables.service event after which
+        browser-guard failed), on a server whose guard does not name that port (no guard loaded; a guard of an earlier
+        release with no step ports, until root's copy of ports.py is of this release and loads again: a release loads no
+        root code; the server service's run of root's helper at each release (prepare_browser_users) and the door's
+        fleet-helper form put the copy in place, and the next browser-check or nftables event loads it; the Mac's
+        browser step does both; or a table loaded with no guard after browser-guard failed). Then it stops each agent's
+        browser and screen units at once, and a `ready` reading says `table_missing`. Where the loaded guard names the
+        port, a flush alone gives no connection, and stops nothing. What the table adds alone, which the proof cannot
+        see: its out chain drops each answer from a socket that holds a guarded port with no bind() of its own (the
+        local port of an outgoing connection, which the outgoing gate's reserved ports keep out of the step ports) or
+        with a bind() from before the guard named that port (at boot before the guard loads, or of a port before its
+        line came), which no reserved port stops; and its last client rule closes each port of the three ranges that no
+        line assigns, which the guard does not name. The
         verdicts, one for each agent, go into `keep` with the version of the table that they tested (the SHA-256 of
         the ports file): a file of this service's own, in a folder that the owner's Mac made for it and that no agent
         can write, from which an agent's helper starts its browser only with a verdict `holds` of its own for the
         current version. The reading says how many agents got each verdict, and `proof_kept` whether that file holds
-        them. One proof at a time: the heartbeat of a job and the report after it can read at once. `prove` false:
-        every verdict is `unread` (browser_now).
+        them. A `ready` reading says `table_missing` also where no agent's DevTools and screen verdict is `holds` (each
+        one `unread`), which stops nothing. One proof at a time: the heartbeat of a job and the report after it can read
+        at once. `prove` false: every verdict is `unread` (browser_now).
 
         An agent with a step port (`step_ports`, the step lines of the ports file, B5 piece 4) gets it proved too, by
-        the same try (the MUST 1 of the area "Door and security" on the step port's part 3): the table's step rule
-        resets each user but root and the agent, as its DevTools rule does. Its verdict is a line of its own,
+        the same try (the MUST 1 of the area "Door and security" on the step port's part 3): the guard and the table's
+        step rule refuse each user but root and the agent, as they do for its DevTools port with the broker, so its
+        verdict proves "the guard or the table" too. Its verdict is a line of its own,
         `<user> step <verdict> <port>`, from which the helper starts a step only with `holds` for its own port
         (lifecycle.browser_step_proof_holds), so that a squat on the step port keeps no agent's own browser from its
-        start. A port that connects, either one, is a missing table: the verdicts go into `keep` first (where they
-        cannot be written, the file of before goes), so that no helper starts a step or a browser on the verdicts of
-        before while the stops run, and then each agent's browser
-        steps stop too (lifecycle.STEP_SCOPES: each filter, its proxy, its server and its Chrome; MUST 2). The counts
+        start. A port that connects, either one, is held by neither guard nor table: the verdicts go into `keep` first
+        (where they cannot be written, the file of before goes), so that no helper starts a step or a browser on the
+        verdicts of before while the stops run, and then each agent's browser steps stop too (lifecycle.STEP_SCOPES:
+        each filter, its proxy, its server and its Chrome; MUST 2). The counts
         take an agent with a step port as `holds` only where both hold, and as `open` where either connects."""
         rows = browser.get("ports") or []
         if not rows:
@@ -913,7 +930,7 @@ class Service:
             for user in proof:
                 if screens[user] == "busy":
                     # The owner's take-over: x11vnc -once took the viewer and listens no more, while its start holds
-                    # the screen's lock. The DevTools try of this reading proves the table loaded, and the screen
+                    # the screen's lock. The DevTools try of this reading proves the guard or the table, and the screen
                     # keeps the verdict that this table's version had before, so that the take-over goes on.
                     on = self.run(["systemctl", "is-active", "--quiet",
                                    "fleet-vnc@" + user.removeprefix("fleet-") + ".service"], timeout=10)[0] == 0
@@ -972,9 +989,10 @@ class Service:
 
     def prove_port(self, user, port, lock=lifecycle.BROWSER_LOCK):
         """One agent's DevTools port or step port, tried as this service's user (lifecycle.browser_connect,
-        browser_verdict). A reset says nothing where nobody listens there, because the kernel resets that too: so a
-        listener of the agent's own takes the port first (PROOF_LISTENER), or its browser or its step holds it already,
-        and a reset counts only while the kernel lists a socket of the agent's own that listens there. `unread` where
+        browser_verdict). A refusal (the table's reset, or the guard's EPERM) says nothing where nobody listens there,
+        because the kernel resets that too: so a listener of the agent's own takes the port first (PROOF_LISTENER), or
+        its browser or its step holds it already, and a refusal counts only while the kernel lists a socket of the
+        agent's own that listens there. `unread` where
         the agent has no user here, or its listener could not take its lock or did not start; `busy` for a screen port
         whose own start holds its lock with no listener: a take-over runs (browser_proof). `lock`: the lock of
         that port in the agent's runtime folder, which its own start takes too (lifecycle.BROWSER_LOCK for the

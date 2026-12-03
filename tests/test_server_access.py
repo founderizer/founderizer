@@ -1108,6 +1108,40 @@ class DoorTokens(Access):
         self.assertEqual(self.owner("/ui/door/repo-app", code="a b", repo="acme/source")[0], 400)
         self.assertEqual(StubDoor.calls, [])
 
+    def test_owner_repo_reach_asks_door_strips_extra_fields_and_refuses_non_owner(self):
+        """M5: POST /ui/door/repo-reach is owner-only (never an agent route), forwards {repo_id, known} to the door's
+        POST /github/repo-reach, returns only ids/counts/fixed words, and refuses non-owner callers and bad bodies
+        without contacting the door."""
+        self.assertIn("/ui/door/repo-reach", hub.MANAGER_OPS["owner"])
+        StubDoor.calls = []
+        StubDoor.answers["/github/repo-reach"] = (200, {
+            "repo_id": 42, "in": "no", "apps": ["12345", "99001"], "known": {"12345": [1], "99001": [2]},
+            "token": "ghs_must_not_leak", "full_name": "acme/source",
+            "installations": [{"app_id": "12345", "installation": 77, "selection": "selected", "total_count": 2,
+                               "read": 2, "direct": "no", "in": "no", "known": [1], "token": "ghs_row_secret"}]})
+        status, answer = self.owner("/ui/door/repo-reach", repo_id=42, known={"12345": [1], "99001": [2]})
+        self.assertEqual(status, 200, answer)
+        self.assertEqual(answer["in"], "no")
+        self.assertNotIn("ghs_", json.dumps(answer))
+        self.assertNotIn("acme/source", json.dumps(answer))
+        sent = [(path, auth, body) for _, path, auth, body in StubDoor.calls if path == "/github/repo-reach"]
+        self.assertEqual(sent, [("/github/repo-reach", "Bearer token-secret",
+                                 {"repo_id": 42, "known": {"12345": [1], "99001": [2]}})])
+        # door 503 (busy), 400 -> 409, 502 -> 502
+        for door_code, want_code in ((503, 503), (400, 409), (502, 502)):
+            StubDoor.answers["/github/repo-reach"] = (door_code, {"error": f"door-{door_code}"})
+            status, answer = self.owner("/ui/door/repo-reach", repo_id=42, known={"12345": [1]})
+            self.assertEqual(status, want_code, (door_code, answer))
+        # invalid body and non-owner caller never reach the door
+        StubDoor.calls = []
+        for bad in ({"repo_id": "42", "known": {"12345": [1]}}, {"repo_id": 42, "known": {"12345": [42]}},
+                    {"repo_id": 42, "known": {"12345": [1]}, "extra": 1}):
+            self.assertEqual(self.owner("/ui/door/repo-reach", **bad)[0], 400, bad)
+        status, _ = self.request("/ui/door/repo-reach",
+                                 self.command(repo_id=42, known={"12345": [1]}), source="127.0.0.9")
+        self.assertEqual(status, 403)
+        self.assertEqual(StubDoor.calls, [])
+
     def test_a_github_app_item_and_the_id_of_the_app_that_the_app_made(self):
         options = ["Make the App on GitHub", "Not now"]
         with self.assertRaisesRegex(hub.ToolError, "needs options"):
@@ -4161,7 +4195,7 @@ def boundary_probe(kind, value):
                     raise AssertionError(f"agent opened {path} in {mode}")
         return
     for family, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
-        for port in (9300, 5910):
+        for port in tuple(int(word) for word in value.split()) or (9300, 5910):
             with socket.socket(family) as sock:
                 sock.settimeout(3)
                 try:
@@ -4228,7 +4262,7 @@ def boundary_inside():
         os.chown(folder, broker.pw_uid, gid)
         os.chmod(folder, mode)
     Path("/etc/fleet-browser").mkdir()
-    Path("/etc/fleet-browser/ports").write_text("fleet-alpha 9300 5910\n")
+    Path("/etc/fleet-browser/ports").write_text("fleet-alpha 9300 5910\nfleet-alpha step 9500\n")
     # All children inherit this disposable scope. The container has its own network and cgroup namespace.
     scope, pins = Path("/sys/fs/cgroup/r05-test"), Path("/run/r05-bpf")
     scope.mkdir()
@@ -4237,7 +4271,10 @@ def boundary_inside():
     subprocess.run(["mount", "-t", "bpf", "bpf", str(pins)], check=True)
     rows = ports.browser_rows()
     assert rows == [(browser.pw_uid, 9300, 5910)]
-    ports.browser_guard(rows, scope=str(scope), pins=str(pins))
+    _, steps, kept = ports.browser_assignments("/etc/fleet-browser/ports")
+    assert steps == {9500: agent.pw_uid}, steps
+    # a real kernel loads the guard with a step port (its verifier takes the program), and holds it below
+    ports.browser_guard(rows, scope=str(scope), pins=str(pins), steps=steps, kept=kept)
 
     def launch(user, args, wait=True, group=None, timeout=20, **options):
         command = [sys.executable] + list(args)
@@ -4298,6 +4335,8 @@ def boundary_inside():
     launch(agent, ["-c", "from pathlib import Path; import sys; assert Path(sys.argv[1]).read_text() == 'ordinary download'", stage])
     probe("private-file", stage, user=foreign)
     probe("bind")  # both ports are vacant
+    probe("bind", "9500", user=foreign)  # another agent binds no step port of fleet-alpha's (finding A)
+    probe("bind", "9500", user=browser)  # nor does fleet-alpha's own browser account: a step is the agent's alone
     password = secrets.token_urlsafe(24)
     seed = base64.b32encode(os.urandom(16)).decode()
     accepted = []

@@ -2041,6 +2041,14 @@ class Shown(Base):
         with hub.LOCK, hub.transaction():
             hub.attempt_rows(t, "restart", event, self.clock)
         self.assertEqual(self.rows(tid), [(1, 1), (1, 2)])
+        # a browser step's start reads no lesson either (R7b), so a restart of one records none
+        hub.q("UPDATE tasks SET scope_person=NULL WHERE id=?", (tid,))
+        t = hub.q1("SELECT * FROM tasks WHERE id=?", (tid,))
+        with patch.object(hub, "browser_step", lambda task_id: task_id == tid):
+            event = hub.attempt_event(t)
+            with hub.LOCK, hub.transaction():
+                hub.attempt_rows(t, "restart", event, self.clock)
+        self.assertEqual(self.rows(tid), [(1, 1), (1, 2)])
 
     def test_words_that_quote_a_memory_block_mark_nothing(self):
         """The task's own words come first in a start, and other people write them: what a start showed is worked out

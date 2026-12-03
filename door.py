@@ -2620,6 +2620,7 @@ class Door:
         raise door_providers.Stop("GitHub gave no installation of the App for these repositories")
 
     SELECTED = {}       # installation id -> (time, its repositories in lower case), for a minute
+    SELECTED_IDS = {}   # installation id -> {owner/name in lower case: GitHub repository id}, paired with SELECTED
 
     def selected(self, jwt, inst):
         """The repositories of an installation that has selected repositories, in lower case and kept a minute, or
@@ -2629,17 +2630,20 @@ class Door:
         got = self.SELECTED.get(inst["id"])
         if got and got[0] > now() - 60:
             return got[1]
-        repos = self.installation_repos(jwt, inst["id"], inst.get("account", {}).get("login", "?"))
+        repo_ids = {}
+        repos = self.installation_repos(jwt, inst["id"], inst.get("account", {}).get("login", "?"), ids=repo_ids)
         if repos is not None:
             self.SELECTED[inst["id"]] = (now(), repos)
+            self.SELECTED_IDS[inst["id"]] = repo_ids
         return repos
 
-    def installation_repos(self, jwt, iid, login, active=False):
+    def installation_repos(self, jwt, iid, login, active=False, ids=None):
         """Every repository of one installation, in lower case, read with a token of metadata only; None when it has
         more than the door reads. A page that GitHub does not give (a 5xx, a rate limit) is an error, never the end of
         the list: a short list would mark repositories that the App reaches as unreached for the hub (github_reach)
         and drop them from a token as no longer listed (selected; the coordinator's validator of 26 November 2026).
-        active (github_repos): archived repositories are left out."""
+        active (github_repos): archived repositories are left out. ids: optional dict populated with
+        {owner/name in lower case: GitHub repository id} when GitHub returns valid positive integer ids."""
         status, got = self.http("POST", f"{GitHub.API}/app/installations/{iid}/access_tokens",
                                 {"Authorization": "Bearer " + jwt, "Accept": "application/vnd.github+json",
                                  "Content-Type": "application/json"},
@@ -2655,8 +2659,12 @@ class Door:
             if not isinstance(rows, list):
                 raise door_providers.Stop(f"GitHub gave no list of {login}'s repositories ({status})")
             rows = [r for r in rows or [] if isinstance(r, dict)]
-            repos.update(r["full_name"].lower() for r in rows
-                         if isinstance(r.get("full_name"), str) and not (active and r.get("archived")))
+            for r in rows:
+                if isinstance(r.get("full_name"), str) and not (active and r.get("archived")):
+                    full = r["full_name"].lower()
+                    repos.add(full)
+                    if ids is not None and github_id(r.get("id")):
+                        ids[full] = r["id"]
             if len(rows) < 100:
                 return repos
         return None
@@ -2670,7 +2678,7 @@ class Door:
         apps = sorted({(str(c["app_id"]), str(c["secret"]).lower())
                        for k, c in (self.access().get("credentials") or {}).items()
                        if k.lower().startswith("github:") and isinstance(c, dict) and c.get("app_id") and c.get("secret")})
-        accounts = {}
+        accounts, ids = {}, {}
         for app_id, ref in apps:
             jwt = door_providers.app_jwt(app_id, self.secret(ref))
             status, installs = self.http("GET", f"{GitHub.API}/app/installations?per_page=100",
@@ -2684,7 +2692,7 @@ class Door:
                 if isinstance(iid, bool) or not isinstance(iid, int) or not isinstance(login, str) or \
                         not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}", login) or one.get("suspended_at"):
                     continue
-                listed = self.installation_repos(jwt, iid, login, active=True)
+                listed = self.installation_repos(jwt, iid, login, active=True, ids=ids)
                 if listed is None:
                     raise door_providers.Stop(f"{login} has more repositories than the door reads")
                 entry = accounts.setdefault(login.lower(), {"name": login, "repos": set()})
@@ -2693,28 +2701,37 @@ class Door:
                 # M2: whether an installation of the door's own App holds all the account's repositories, the one
                 # fact that tells the order's two branches apart; its key is on the door only
                 entry["whole"] = entry.get("whole", False) or one.get("repository_selection") == "all"
-        for repo in self.repo_apps_reached():       # M2: the one repository of each App of its own
+        for repo in self.repo_apps_reached(ids=ids):       # M2: the one repository of each App of its own
             accounts.setdefault(repo.split("/")[0], {"name": repo.split("/")[0], "repos": set()})["repos"].add(repo)
-        return {"accounts": {a: {"name": e["name"], "repos": sorted(e["repos"]), "whole": e.get("whole", False)}
-                             for a, e in sorted(accounts.items())}}
+        kept_ids = {r: ids[r] for e in accounts.values() for r in e["repos"] if r in ids}
+        out = {"accounts": {a: {"name": e["name"], "repos": sorted(e["repos"]), "whole": e.get("whole", False)}
+                            for a, e in sorted(accounts.items())}}
+        if kept_ids:
+            out["ids"] = kept_ids
+        return out
 
     REACH_LOCK = threading.Lock()   # one read by repository id at a time: a second ask gets 503 and does not wait
 
     def github_repo_reach(self, data):
         """POST /github/repo-reach, for the hub's owner route and the proof of step M5 of the order of `main` on GitHub
         (version 17): whether one repository, by its id, is in an installation of the door's GitHub Apps (the agents'
-        App and the door's own App). By the id, so that a rename does not hide it, and in every installation, also one
-        with all its account's repositories (installation_holds). An installation or an App that the door cannot read in
-        full says why (a word of REACH_WORDS) and "unknown", never "no", and so does a read that takes more than
-        REACH_BUDGET seconds. "no" needs each installation's "no", the Apps of the door's file equal to the Apps of
-        known, and each App's known ids found in that App's installations. The answer holds ids, counts and fixed words
-        only: no token, no repository name and no account name."""
+        App in REPO_APPS_FILE and the door's own App in credentials). By the id, so that a rename does not hide it, and
+        in every installation, also one with all its account's repositories (installation_holds). An installation or an
+        App that the door cannot read in full says why (a word of REACH_WORDS) and "unknown", never "no", and so does
+        a read that takes more than REACH_BUDGET seconds. "no" needs each installation's "no", REPO_APPS_FILE readable,
+        the Apps of the door's files equal to the Apps of known, and each App's known ids found in that App's
+        installations. The answer holds ids, counts and fixed words only: no token, no repository name and no account
+        name."""
         repo_id, known = reach_form(data)
         deadline = REACH_CLOCK() + REACH_BUDGET
         apps = {}
         for k, c in (self.access().get("credentials") or {}).items():
             if k.lower().startswith("github:") and isinstance(c, dict) and c.get("app_id") and c.get("secret"):
-                apps.setdefault(str(c["app_id"]), set()).add(str(c["secret"]).lower())
+                apps.setdefault(str(c["app_id"]), set()).add(("secret", str(c["secret"]).lower()))
+        own = repo_apps()
+        if own is not None:
+            for entry in own.values():
+                apps.setdefault(str(entry["app_id"]), set()).add(("repo_app", str(entry["app_id"])))
         rows, found = [], {}
         for app_id in sorted(apps):
             found[app_id] = set()
@@ -2726,6 +2743,8 @@ class Door:
                 break
             except Exception:       # an answer cut short (IncompleteRead) or any other fault: "unknown", never none
                 rows.append({"app_id": app_id, "installation": None, "in": "unknown", "why": "failed"})
+        if own is None:             # REPO_APPS_FILE is present but unreadable: fail closed, never "no"
+            rows.append({"app_id": None, "installation": None, "in": "unknown", "why": "no_list"})
         names = sorted(apps)
         if any(r["in"] == "yes" for r in rows):
             verdict = "yes"
@@ -2743,35 +2762,41 @@ class Door:
             raise ReachLate()
         return self.http(method, url, headers, data)
 
-    def app_holds(self, app_id, refs, repo_id, known, deadline, found, rows):
+    def app_holds(self, app_id, sources, repo_id, known, deadline, found, rows):
         """The rows of one App, added to rows one by one, so that a read that stops keeps those before. With the first
         of its keys that GitHub takes (a stale second key of the same App does not make each answer "unknown"), every
         installation, each with a JWT made just before its use, so that the JWT's nine minutes do not end in a long
-        read. The list of installations is read again after the reads: an
-        installation that went from a page read already moves another one out of the read, and one can come during the
-        read, so two lists that differ are no_list."""
-        key = installs = None
+        read. Supports both secret-ref credentials ("secret", ref) and per-repository Apps ("repo_app", app_id) whose
+        keys stay on disk in REPO_APPS_DIR. The list of installations is read again after the reads: an installation
+        that went from a page read already moves another one out of the read, and one can come during the read, so two
+        lists that differ are no_list."""
+        make_jwt = installs = None
         signed = False
-        for ref in refs:
+        for source in sources:
+            kind, target = source if isinstance(source, tuple) else ("secret", source)
             try:
-                key = self.secret(ref)
-                jwt = door_providers.app_jwt(app_id, key)
+                if kind == "repo_app":
+                    make = lambda tid=int(target): repo_app_jwt(tid)
+                else:
+                    key = self.secret(target)
+                    make = lambda key=key: door_providers.app_jwt(app_id, key)
+                jwt = make()
             except (Refused, door_providers.Stop, ValueError, OSError, subprocess.SubprocessError):
                 continue
             signed = True
             installs = self.app_installations(jwt, deadline)
             if installs is not None:
+                make_jwt = make
                 break
         if installs is None:
             rows.append({"app_id": app_id, "installation": None, "in": "unknown",
                          "why": "no_list" if signed else "no_key"})
             return
         for one in installs:
-            row = dict({"app_id": app_id}, **self.installation_holds(door_providers.app_jwt(app_id, key), one, repo_id,
-                                                                     known, deadline))
+            row = dict({"app_id": app_id}, **self.installation_holds(make_jwt(), one, repo_id, known, deadline))
             found.update(row["known"])
             rows.append(row)
-        again = self.app_installations(door_providers.app_jwt(app_id, key), deadline)
+        again = self.app_installations(make_jwt(), deadline)
         if again is None or {o["id"] for o in again} != {o["id"] for o in installs}:
             rows.append({"app_id": app_id, "installation": None, "in": "unknown", "why": "no_list"})
 
@@ -2957,11 +2982,12 @@ class Door:
         key (DevOps plan 13, item 4): each installation's settings page, built here from its account and its id and
         never taken from GitHub's answer; the accounts whose installation has all their repositories; the repositories
         of the others; the page that installs the App on another account; and the accounts that own the Apps. Every
-        name in lower case."""
+        name in lower case. When GitHub returns repository ids, `ids` maps owner/name to its GitHub id and `own_ids`
+        lists the ids of repositories with a GitHub App of their own (so a rename never leaks them into the pool)."""
         apps = sorted({(str(c["app_id"]), str(c["secret"]).lower())
                        for k, c in (self.access().get("credentials") or {}).items()
                        if k.lower().startswith("github:") and isinstance(c, dict) and c.get("app_id") and c.get("secret")})
-        pages, every, repos, install, owners = {}, set(), set(), None, set()
+        pages, every, repos, install, owners, ids, own_ids = {}, set(), set(), None, set(), {}, set()
         for app_id, ref in apps:
             headers = {"Authorization": "Bearer " + door_providers.app_jwt(app_id, self.secret(ref)),
                        "Accept": "application/vnd.github+json"}
@@ -2989,17 +3015,25 @@ class Door:
                 if one.get("repository_selection") == "all":
                     every.add(login.lower())
                     continue
-                listed = self.installation_repos(headers["Authorization"][7:], iid, login)
+                listed = self.installation_repos(headers["Authorization"][7:], iid, login, ids=ids)
                 if listed is None:
                     every.add(login.lower())    # more than the door reads: the hub marks none of this account's
                 else:
                     repos.update(listed)
-        own = self.repo_apps_reached()       # M2: the hub keeps such a repository the owner's to give (resource_kept)
+        for app in (repo_apps() or {}).values():
+            if github_id(app.get("repo_id")):
+                own_ids.add(app["repo_id"])
+        own = self.repo_apps_reached(ids=ids, own_ids=own_ids)  # M2/M5: kept the owner's to give (resource_kept)
         repos.update(own)
-        return {"pages": pages, "all": sorted(every), "repos": sorted(repos), "install": install,
-                "owners": sorted(owners), "own": own}
+        out = {"pages": pages, "all": sorted(every), "repos": sorted(repos), "install": install,
+               "owners": sorted(owners), "own": own}
+        if ids:
+            out["ids"] = ids
+        if own_ids:
+            out["own_ids"] = sorted(own_ids)
+        return out
 
-    def repo_apps_reached(self):
+    def repo_apps_reached(self, ids=None, own_ids=None):
         """The repositories whose own App's installation holds them now, and only them (M2): each App counts for its
         one repository only, never for its account's others, and gives no installation page and no owner, which stay
         the door's own App's. An App that the door cannot read, or whose installation holds more than its repository
@@ -3016,6 +3050,14 @@ class Door:
                 continue
             if repo_app_installation_fault(inst, listed, repo) is None:     # its one repository, and no other
                 reached.append(repo)
+                rid = (self.SELECTED_IDS.get(inst["id"]) or {}).get(repo) if inst["id"] in self.SELECTED else None
+                if not github_id(rid) and github_id(app.get("repo_id")):
+                    rid = app["repo_id"]
+                if github_id(rid):
+                    if ids is not None:
+                        ids[repo] = rid
+                    if own_ids is not None:
+                        own_ids.add(rid)
         return reached
 
 

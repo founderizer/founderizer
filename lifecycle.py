@@ -1281,7 +1281,8 @@ STEP_KEY = re.compile(r"(T-[0-9]{1,12})-([1-9][0-9]{0,5})")
 STEP_SCOPE = "fleet-step-{key}.scope"
 STEP_UNIT = re.compile(r"fleet-step-(T-[0-9]{1,12}-[1-9][0-9]{0,5})\.scope")
 # Each step scope of an agent's systemd, as a pattern of systemctl's own: the server service stops them all with the
-# agent's browser units where its live proof finds the browsers' table not loaded (server.Service.browser_proof)
+# agent's browser units where its live proof finds a port that neither the guard nor the table holds
+# (server.Service.browser_proof)
 STEP_SCOPES = "fleet-step-T-*.scope"
 SYSTEMD_RUN = "/usr/bin/systemd-run"
 ENV_PROGRAM = "/usr/bin/env"
@@ -5382,8 +5383,8 @@ def browser_reading(platform_name=sys.platform, root="", run=None, machine=lambd
 
 
 def browser_connect(port, timeout=2.0, connect=socket.create_connection):
-    """This user's try of 127.0.0.1:<port> for the live proof (plan 04, D11): `connected`, `refused` (a reset), or
-    `silent` (no answer in time, or another error)."""
+    """This user's try of 127.0.0.1:<port> for the live proof (plan 04, D11): `connected`, `refused` (the table's
+    reset, or the EPERM of root's cgroup guard), or `silent` (no answer in time, or another error)."""
     try:
         connect(("127.0.0.1", port), timeout=timeout).close()
         return "connected"
@@ -5412,10 +5413,10 @@ def browser_listening(port, uid, opener=open):
 
 
 def browser_verdict(said, listening):
-    """The live proof of one port (plan 04, D11): `open` where this user's try connected (the port rule is not loaded),
-    `holds` where it was reset while the kernel listed a socket that listens there, else `unread`. A reset alone proves
-    nothing: the kernel resets a try of a port where nothing listens too, and the proof's own listener runs as the
-    agent, which can end it."""
+    """The live proof of one port (plan 04, D11): `open` where this user's try connected (neither root's guard nor the
+    table holds the port), `holds` where it was refused (the table's reset, or the guard's EPERM) while the kernel
+    listed a socket that listens there, else `unread`. A refusal alone proves nothing: the kernel resets a try of a
+    port where nothing listens too, and the proof's own listener runs as the agent, which can end it."""
     if said == "connected":
         return "open"
     return "holds" if said == "refused" and listening else "unread"

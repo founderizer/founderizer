@@ -8211,7 +8211,7 @@ class Helper:
         name BROWSER_SERVER. The step is one attempt of one task (step_key). It refuses (Refused, with the reason) a
         Mac, an agent with no OS user of its own, a server whose browser parts are not ready, an agent with no step
         port in root's ports file (step_port), on which its proxy listens, an agent whose step port has no verdict
-        `holds` in the server service's live proof now (a table that is not loaded keeps no port for it,
+        `holds` in the server service's live proof now (a port that neither the guard nor the table keeps for it,
         server.Service.browser_proof; its filter checks it again at its own start), and a step while one of another
         task of the agent has its folder, which it looks for under a lock of the steps' folder until its own folder is
         made (step_lock): one step port
@@ -15053,9 +15053,10 @@ def cmd_step_browser(argv):
     then. It does not start, and it ends whole once it started, where root's ports file does not give this agent that
     port (StepLine, step_line_watch). It does not start where the server service's live proof has no verdict `holds`
     for that port now (lifecycle.browser_step_proof_holds): the session can start it after the helper's own check,
-    and again later, so it checks for itself; a proof that finds the table gone writes its verdicts before it stops
-    the steps, so a filter that passed this check runs in a scope that the stop then ends. It checks under the lock of
-    its step port, which the proof's listener holds while it tries that port, and binds under it (step_listen)."""
+    and again later, so it checks for itself; a proof that finds neither guard nor table writes its verdicts before
+    it stops the steps, so a filter that passed this check runs in a scope that the stop then ends. It checks under the
+    lock of its step port, which the proof's listener holds while it tries that port, and binds under it
+    (step_listen)."""
     if len(argv) < 4 or not lifecycle.STEP_KEY.fullmatch(os.path.basename(argv[0])) or \
             not os.path.isabs(argv[0]) or not os.path.isdir(argv[0]) or not lifecycle.STEP_PORT.fullmatch(argv[2]) or \
             not os.path.isabs(argv[3]):

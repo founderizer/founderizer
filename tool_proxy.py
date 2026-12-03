@@ -322,21 +322,44 @@ def write_diagnostic(text):
 STDERR_LOCK = threading.Lock()
 
 
+def group_runs(pgid):
+    """Whether a member of the process group `pgid` still runs, for a signal that it refused (EPERM): macOS refuses any
+    signal to a group whose members are all zombies that wait for their parent (Linux takes signal 0 there), so ps
+    decides, as hub.kit_group_alive does: a member whose state does not begin with Z runs, and a ps that gives no
+    answer reads as running (the stop then waits its short time and sends SIGKILL)."""
+    try:
+        r = subprocess.run(["ps", "-A", "-o", "pgid=,stat="], capture_output=True, text=True, timeout=10,
+                           stdin=subprocess.DEVNULL, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+    except (OSError, subprocess.SubprocessError):
+        return True
+    if r.returncode != 0:
+        return True
+    rows = [line.split() for line in r.stdout.split("\n")]
+    return any(len(row) >= 2 and row[0] == str(pgid) and not row[1].startswith("Z") for row in rows)
+
+
 def stop_group(child):
-    """The group can still hold our pipes after its leader exits."""
+    """The group can still hold our pipes after its leader exits. A group of zombies only refuses each signal on macOS
+    (PermissionError, which before 2 December 2026 came out of this stop): then ps decides whether a member runs."""
+    deadline = time.monotonic() + 0.3       # set first, so that a slow ps is inside the stop's short wait
     try:
         os.killpg(child.pid, signal.SIGTERM)
     except ProcessLookupError:
         return
-    deadline = time.monotonic() + 0.3
+    except PermissionError:
+        if not group_runs(child.pid):
+            return
     while time.monotonic() < deadline:
         child.poll()
         try:
             os.killpg(child.pid, 0)
         except ProcessLookupError:
             return
+        except PermissionError:
+            if not group_runs(child.pid):
+                return
         time.sleep(0.02)
-    with contextlib.suppress(ProcessLookupError):
+    with contextlib.suppress(ProcessLookupError, PermissionError):
         os.killpg(child.pid, signal.SIGKILL)
 
 
@@ -386,7 +409,7 @@ def mcp_stdio(command, env):
                             try:
                                 sink.write(line)
                                 sink.flush()
-                            except (BrokenPipeError, ValueError):
+                            except (OSError, ValueError):      # also our own close of its stdin, at the stop
                                 reading = False     # Keep reading stdin to see the runtime leave.
                 except (BrokenPipeError, ValueError):
                     pass
@@ -453,6 +476,10 @@ def mcp_stdio(command, env):
         finally:
             RUNTIME_CLOSING.set()
             stop_group(child)
+            # A server that the stop may not signal (another user's, as under sudo) still ends at the end of its
+            # input: our end of its stdin closes before the wait, as Popen's own exit would close it.
+            with contextlib.suppress(OSError, ValueError):
+                child.stdin.close()
             status = child.wait()
             # The threads own their buffers so Popen can close its raw files
             # without taking a reader lock.

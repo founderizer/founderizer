@@ -1141,16 +1141,17 @@ class BrowserRead(unittest.TestCase):
         self.assertEqual((free["proof"], tried), ({"holds": 2, "open": 0, "unread": 0}, ["fleet-browser-alpha", "fleet-browser-beta"] * 2))
 
     def test_a_table_that_is_not_loaded_stops_the_agents_browsers(self):
-        """The service's proof (server.Service.browser_proof), one verdict for each agent: one port that connects is a
-        missing table, which stops each agent's browser and screen units and each of its browser steps (their scopes)
-        and says `table_missing`; the verdicts go into the service's own file with the version of the table that they
-        tested, before the stops, so that no helper starts on the verdicts of before while they run (where they
+        """The service's proof (server.Service.browser_proof), one verdict for each agent: one port that connects (no
+        guard and no table hold it) stops each agent's browser and screen units and each of its browser steps (their
+        scopes) and says `table_missing`; the verdicts go into the service's own file with the version of the table that
+        they tested, before the stops, so that no helper starts on the verdicts of before while they run (where they
         cannot be written, the file of before goes), and `proof_kept` says whether they are there for the agents'
         helpers. The step port's try takes the step's own lock, never the one that the agent's browser start holds
         for long. An agent's step port is tried too (Door's
         MUST 1 on the step port's part 3), and its verdict is a line of its own, so that a step port that does not
-        hold keeps only the steps from their start: one that connects is a missing table as well. A step port of
-        another shape is tried for nobody. A fault in the reading of the parts never stops the server's report."""
+        hold keeps only the steps from their start: one that connects (no guard and no table) stops them too. A step
+        port of another shape is tried for nobody. A fault in the reading of the parts never stops the server's
+        report."""
         import server
         ran, seen = [], []
         keep = self.root / "proof" / "state"

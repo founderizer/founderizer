@@ -15,6 +15,7 @@ import os
 import shutil
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -157,6 +158,69 @@ class Rule(unittest.TestCase):
                           "ip6 saddr ::1 tcp sport 8767 tcp flags & (syn | ack) == syn | ack drop",
                           "ip6 saddr ::1 tcp sport 8767 meta skuid != @gate drop"])
         self.assertEqual((ports.HUB_PORT, ports.GIT_PORT, ports.GATE_PORT), (8765, 9418, gate.PORT))
+
+    def test_the_kernel_guard_holds_a_step_port_for_root_and_its_owner_alone(self):
+        """The cgroup guard that holds the browser ports while the table reloads also holds each step port: only root
+        and the step's owner bind it or connect to it, never the broker or another agent, and a step port with no owner
+        is root's alone (finding A of 2 December 2026: without it, another user could bind a step port while no step
+        runs and answer the step's Chrome). The program is run by a small interpreter of its own instructions, and
+        browser_guard passes the steps to the kernel's loader."""
+        import socket
+        broker, owner, other, browser = 700, 2001, 2002, 3210
+        rows, steps = [(browser, 9300, 5910)], {9500: owner, 9501: None}
+
+        def run(attach, port, uid, address="127.0.0.1"):
+            code = ports.browser_instructions(rows, attach, broker, steps)
+            v6 = attach in (9, 11)
+            words = (struct.unpack("=4I", socket.inet_pton(socket.AF_INET6, address)) if v6
+                     else (0, 0, 0, 0))
+            ctx = {4: 0 if v6 else struct.unpack("=I", socket.inet_aton(address))[0],
+                   8: words[0], 12: words[1], 16: words[2], 20: words[3],
+                   24: socket.htons(port), 36: socket.IPPROTO_TCP}
+            return bpf_run(code, ctx, uid, attach=attach)
+
+        for attach in (8, 9):                       # bind4, bind6
+            address = "::1" if attach == 9 else "127.0.0.1"
+            for uid, allowed in ((0, True), (owner, True), (other, False), (broker, False), (browser, False)):
+                self.assertEqual(run(attach, 9500, uid, address), allowed, (attach, uid))
+            for uid, allowed in ((0, True), (owner, False), (broker, False)):
+                self.assertEqual(run(attach, 9501, uid, address), allowed, (attach, "no owner", uid))
+            self.assertTrue(run(attach, 9300, browser, address))
+            self.assertFalse(run(attach, 9300, owner, address))
+            self.assertTrue(run(attach, 8080, other, address))
+        for attach, address in ((10, "127.0.0.1"), (11, "::1"), (11, "::ffff:127.0.0.1")):   # connect4, connect6
+            for uid, allowed in ((0, True), (owner, True), (other, False), (broker, False)):
+                self.assertEqual(run(attach, 9500, uid, address), allowed, (attach, address, uid))
+            self.assertFalse(run(attach, 9501, owner, address))
+            self.assertTrue(run(attach, 9300, broker, address))
+            self.assertFalse(run(attach, 9300, owner, address))
+        self.assertTrue(run(10, 9500, other, "10.0.0.5"))          # not loopback: no business of this guard
+        # steps alone, with no row, are still guarded
+        rows[:] = []
+        self.assertFalse(run(8, 9500, other))
+        self.assertTrue(run(8, 9500, owner))
+        # a guard of rows alone still holds the rows (no step: no allow-all program)
+        rows[:] = [(browser, 9300, 5910)]
+        self.assertFalse(bpf_run(ports.browser_instructions(rows, 8, broker), {24: socket.htons(9300), 36: 6},
+                                 other, attach=8))
+        # browser_guard gives the steps to the program through the real kernel loader: its first program is stopped
+        # before any bpf call, and its arguments are read
+        class Stop(Exception):
+            pass
+        seen = []
+
+        def program(*args):
+            seen.append(args)
+            raise Stop
+
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(ports.platform, "machine", lambda: "x86_64"), \
+                patch.object(ports, "browser_instructions", program), \
+                patch.object(ports, "uid_of", lambda name: broker):
+            with self.assertRaises(Stop):
+                ports.browser_guard([(browser, 9300, 5910)], scope=folder, pins=os.path.join(folder, "pins"),
+                                    steps={9500: owner})
+        self.assertEqual(seen, [([(browser, 9300, 5910)], 8, broker, {9500: owner})])
 
     def test_browser_units_and_raw_ports_use_the_paired_browser_account(self):
         rules = ports.browser_filter([(3210, 9300, 5910), (3211, 9301, 5911)], 700)
@@ -923,6 +987,44 @@ class Callers(unittest.TestCase):
                          (ports.HOLDER, ports.SUDOERS, ports.GATE_USER, ports.GATE_SERVICE, ports.APT_LOCK_WAIT,
                           ports.BROKER_SERVICE + ".service"))
         self.assertEqual(hubsetup.CONNECT_TARGET, f"http://127.0.0.1:{ports.GATE_PORT}")
+
+
+def bpf_run(code, ctx, uid, gid=1000, attach=8):
+    """A small interpreter of the instructions that ports.browser_instructions emits (cgroup/sock_addr): it answers
+    True for allow (1) and False for deny (0). `ctx`: {offset in struct bpf_sock_addr: its u32 as the kernel reads it}.
+    As the kernel's verifier: r1 is the context until a call, r1 to r5 are not readable after one, and a hook reads only
+    its own family's address words (user_ip4 in bind4 and connect4, user_ip6 in bind6 and connect6)."""
+    readable = {24, 36} | ({4} if attach in (8, 10) else {8, 12, 16, 20})
+    regs, pc, mask = [0] * 11, 0, 0xffffffff
+    regs[1] = "ctx"
+    insns = [struct.unpack("=BBhi", code[i:i + 8]) for i in range(0, len(code), 8)]
+    for _ in range(10000):
+        op, r, off, imm = insns[pc]
+        dst, src, pc = r & 0xf, r >> 4, pc + 1
+        if op == 0x61:                              # ldx w: dst = *(u32 *)(src + off), src the context
+            assert regs[src] == "ctx", "the guard loads from the context only, through r1 before a call"
+            assert off in readable, f"offset {off} is not readable in hook {attach}"
+            regs[dst] = ctx[off]
+        elif op in (0x16, 0x56):                    # jmp32 jeq / jne, an immediate
+            equal = regs[dst] & mask == imm & mask
+            if equal == (op == 0x16):
+                pc += off
+        elif op == 0x05:                            # ja
+            pc += off
+        elif op == 0x54:                            # alu32 and, an immediate
+            regs[dst] = regs[dst] & imm & mask
+        elif op == 0x85:                            # call
+            assert imm == 15, "the guard calls bpf_get_current_uid_gid only"
+            regs[0] = gid << 32 | uid
+            regs[1:6] = [None] * 5                  # the call clobbers r1 to r5
+        elif op == 0xb7:                            # mov64, an immediate
+            regs[dst] = imm
+        elif op == 0x95:                            # exit
+            assert regs[0] in (0, 1)
+            return regs[0] == 1
+        else:
+            raise AssertionError(f"an instruction that the interpreter does not know: {op:#x}")
+    raise AssertionError("the program did not end")
 
 
 if __name__ == "__main__":

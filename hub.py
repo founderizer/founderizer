@@ -1792,7 +1792,9 @@ QUIET_KEYS = ("tick_ok", "releases_swept", "releases_found", "bridge_seen", "bri
               "error_reports_health_hold", "error_reports_starts", "error_reports_oom", "error_reports_running",
               "error_reports_restart", "error_reports_warnings", "error_reports_took",
               # the funnel's steps that our side took, and its hold (the SMB audit's Q8: error_report_funnel)
-              "error_reports_funnel", "error_reports_funnel_hold")
+              "error_reports_funnel", "error_reports_funnel_hold",
+              # the hub's release control hold and newest Mac build seen for the pull route
+              "release_control_hold", "release_control_mac_build")
 
 
 def kv_set(k, v):
@@ -13774,13 +13776,15 @@ def allowance_start_text(agent, task_id):
         # Where it went, when it was not this agent that spent it (account_limits): an agent held for an allowance
         # it shares reads the same line as one that reached its own limit, and would otherwise pace against a
         # window of its own that is nowhere near full.
-        # b5-privacy.md, R3: a person's session reads no other agent's name (apart_task_person)
-        source = limit_source(lim) if lim and apart_task_person(task_id) is None else None
+        # b5-privacy.md, R3: a person's session reads no other agent's name (apart_task_person), nor a browser step
+        # (R7b), whatever the switch says now
+        source = limit_source(lim) if lim and apart_task_person(task_id) is None and not browser_step(task_id) \
+            else None
         return ("\nYOUR ALLOWANCE is used up" +
                 (f": a session of {source}, which spends the same provider account, reached its usage limit" if source
                  else "") + ". The hub holds your work until " +
                 (clock(state["until"]) if state["until"] else "the provider resets it, at a time nobody has given") +
-                (".\n" if shell_off(agent) else     # support plan F1: it has no report_progress
+                (".\n" if shell_off(agent) or browser_step(task_id) else     # F1 and R7b: no report_progress
                  ". Report progress now if you can; the session that resumes this task reads it.\n"))
     if state["state"] != "available":
         return ""
@@ -13791,7 +13795,7 @@ def allowance_start_text(agent, task_id):
             f"{worst['used_percent']:g}% used" +
             (f" and resets at {clock(worst['resets_at'])}" if worst["resets_at"] else ", with no given reset") +
             ". Take the cheap route: fewer and bigger steps" +
-            (".\n" if shell_off(agent) else       # support plan F1: none of these tools is on its fixed list
+            (".\n" if shell_off(agent) or browser_step(task_id) else   # F1, R7b: none of these tools is its own
              ", and read what the fleet already wrote (see_earlier_work, search_knowledge, recall) instead of "
              "deriving it again. If the limit stops you mid-task, one report_progress is worth more than anything "
              "else you do with that turn.\n"))
@@ -16703,14 +16707,22 @@ def spread_limit(agent, route, cause, until, known, t0):
                    "ORDER BY id", (name, r)):
             if t["id"] == told or not session_alive(name, t["id"]):
                 continue        # no session to tell; its next one reads allowance_start_text
-            emit(name, "say", (f"[hub] A session of {agent} on the provider account you share with it reached its "
+            # b5-privacy.md, R3 and R7b: a person's session and a browser step read no other agent's name, and a step
+            # has no report_progress
+            step = browser_step(t["id"])
+            neutral = step or apart_task_person(t["id"]) is not None
+            emit(name, "say", ("[hub] Another session on the provider account that you share reached its usage "
+                               "limit" if name != agent and neutral else
+                               f"[hub] A session of {agent} on the provider account you share with it reached its "
                                f"usage limit" if name != agent else
                                "[hub] Another session of yours on the same provider account reached its usage limit") +
                  f", so the allowance you were spending is gone too. The hub holds your work on "
-                 f"{tref(t['id'])} until {clock(until)}" + ("" if known else NO_RESET) + f". The best thing you can "
-                 f"do with this turn is one report_progress on {tref(t['id'])} saying where you got to and what is "
-                 f"left: the session that resumes this task reads it. After the reset, check what was already done "
-                 f"before you repeat anything (rule 9).", task=t["id"], extra=LIMIT_SAY)
+                 f"{tref(t['id'])} until {clock(until)}" + ("" if known else NO_RESET) + "." +
+                 ("" if step else f" The best thing you can do with this turn is one report_progress on "
+                                  f"{tref(t['id'])} saying where you got to and what is left: the session that resumes "
+                                  f"this task reads it.") +
+                 " After the reset, check what was already done before you repeat anything (rule 9).",
+                 task=t["id"], extra=LIMIT_SAY)
     return held, None
 
 
@@ -16757,11 +16769,13 @@ def start_limit(agent, resets_at, task_id=None):
         # reset, which is why nothing paced itself and no result said where the allowance ran out. end_limits
         # already writes to the worker at the other end of the hold, so this is the same pattern.
         emit(agent, "say", f"[hub] You reached your usage limit. The hub holds your work on {tref(task_id)} until "
-             f"{clock(until)}" + ("" if known else NO_RESET) +
-             f". Your session can stop at any moment, so the best thing you can do with this turn is one "
-             f"report_progress on {tref(task_id)} saying where you got to and what is left: the session that "
-             f"resumes this task reads it, and whatever else you start now is lost. Say in your result where the "
-             f"allowance ran out. After the reset, check what was already done before you repeat anything (rule 9).",
+             f"{clock(until)}" + ("" if known else NO_RESET) + "." +
+             ("" if browser_step(task_id) else       # R7b: a step has no report_progress
+              f" Your session can stop at any moment, so the best thing you can do with this turn is one "
+              f"report_progress on {tref(task_id)} saying where you got to and what is left: the session that "
+              f"resumes this task reads it, and whatever else you start now is lost. Say in your result where the "
+              f"allowance ran out.") +
+             " After the reset, check what was already done before you repeat anything (rule 9).",
              task=task_id, extra=LIMIT_SAY)
     also, why_not = spread_limit(agent, route, cause, until, known, t0)
     # its desktop tasks spend the account of its own route: the spread held its own route, and so all of its work
@@ -20632,7 +20646,9 @@ def t_create_task(agent, a):
     late += same_work_note(agent, owner, tid, a, f)     # it names work that the same agent runs already
     lim = needs_limit(owner, f["needs"])        # its own limit, or for a screen task its screen route's
     if lim:
-        source = limit_source(lim)      # account_limits: an allowance another agent spent is not this one's limit
+        # account_limits: an allowance another agent spent is not this one's limit; b5-privacy.md, R3: a person's
+        # session reads no other agent's name
+        source = limit_source(lim) if apart_person(agent) is None else None
         late += (f" Note: {limit_words(lim)} {'are' if limit_route(lim) == 'screen' else 'is'} held until "
                  f"{clock(lim['until'])}, because a session of {source} on the account they share reached its usage "
                  f"limit; the task waits until then." if source else
@@ -62301,8 +62317,8 @@ def memory_shown_rows(agent, task_id, attempt, t0):
     written in between can be missed here: it is shown by the next start."""
     in_transaction("memory_shown_rows")
     if task_scope(read_row("SELECT id, owner, scope_person, source_conversation FROM tasks WHERE id=?", (task_id,))) \
-            is not None:            # start_text: a narrowed task reads no lesson (person access plan, section 5)
-        return
+            is not None or browser_step(task_id):    # start_text: a narrowed task (person access plan, section 5) and a
+        return                                       # browser step (R7b) read no lesson
     for mid in memory_start_fit(agent, task_id)[3]:
         DB.execute("INSERT OR IGNORE INTO memory_shown(memory,task,attempt,at) VALUES(?,?,?,?)",
                    (mid, task_id, attempt, t0))
@@ -65859,26 +65875,97 @@ def money_secrets():
 
 # The product's own private source: in the default of no fleet, ever (the supervisor's decision of 26 November 2026),
 # so that the read default cannot open it when the fleet's GitHub App comes to reach its account (the migration's step
-# M5), by its name under any account, so that the migration's row 6, a transfer or a rename of the account keeps it.
-# Developer agents get it through the agents' own App. Unlike door_targets.VENDOR_REPOS, which every route refuses,
-# it is kept as the owner's ("source"): their own level on its row, and their Give on a card, still give it.
+# M5), by its name under any account AND by its GitHub repository id (PRODUCT_SOURCE_ID), so that a transfer or a
+# rename on GitHub never leaks it into the read pool. Developer agents get it through the agents' own App. Unlike
+# door_targets.VENDOR_REPOS, which every route refuses, it is kept as the owner's ("source"): their own level on its
+# row, and their Give on a card, still give it.
 PRODUCT_SOURCE_NAME = "founderizer-source"
+PRODUCT_SOURCE_ID = 1448159325
+
+
+def github_repo_id(value):
+    """True when `value` is a GitHub repository id: a positive whole number, never a boolean."""
+    return isinstance(value, int) and not isinstance(value, bool) and 0 < value <= 2 ** 53
+
+
+def github_repo_id_of(what):
+    """The GitHub repository id of `owner/name` from the newest reach or list reading in memory, or None."""
+    key = str(what or "").lower()
+    if not key:
+        return None
+    ids = (GITHUB_REACH.get("reach") or {}).get("ids")
+    if isinstance(ids, dict) and github_repo_id(ids.get(key)):
+        return ids[key]
+    with GITHUB_REPOS_LOCK:
+        found = GITHUB_REPO_IDS.get(key)
+    return found if github_repo_id(found) else None
+
+
+def repo_apps_record():
+    """(names, ids) from the hub's own record of repositories that have a GitHub App of their own on the door
+    (REPO_APPS_KV, written by POST /ui/door/repo-app and door reach reads). Accepts the legacy list of names, a list
+    with {repo, repo_id} entries, or {repos, ids}. read_row only: resource_kept runs inside transactions and under
+    LOCK."""
+    row = read_row("SELECT v FROM kv WHERE k=?", (REPO_APPS_KV,))
+    try:
+        held = json.loads(row["v"]) if row and row["v"] else []
+    except ValueError:
+        return set(), set()
+    names, ids = set(), set()
+    if isinstance(held, list):
+        for item in held:
+            if isinstance(item, str):
+                names.add(item.lower())
+            elif isinstance(item, dict):
+                if isinstance(item.get("repo"), str):
+                    names.add(item["repo"].lower())
+                if github_repo_id(item.get("repo_id")):
+                    ids.add(item["repo_id"])
+            elif github_repo_id(item):
+                ids.add(item)
+    elif isinstance(held, dict):
+        for r in held.get("repos") or ():
+            if isinstance(r, str):
+                names.add(r.lower())
+        for i in held.get("ids") or ():
+            if github_repo_id(i):
+                ids.add(i)
+    return names, ids
 
 
 def repo_apps_kept():
     """The repositories that the hub's own record names as having a GitHub App of their own on the door (REPO_APPS_KV,
     written by POST /ui/door/repo-app). read_row only: resource_kept runs inside transactions and under LOCK."""
-    row = read_row("SELECT v FROM kv WHERE k=?", (REPO_APPS_KV,))
-    try:
-        held = json.loads(row["v"]) if row and row["v"] else []
-    except ValueError:
-        return ()
-    return {str(r).lower() for r in held} if isinstance(held, list) else ()
+    return repo_apps_record()[0]
 
 
-def product_source(what):
-    """True for the product's own private source (PRODUCT_SOURCE_NAME) under any account."""
-    return str(what or "").lower().rsplit("/", 1)[-1] == PRODUCT_SOURCE_NAME
+def repo_apps_kept_ids():
+    """The GitHub repository ids that the hub's own record names as having a GitHub App of their own on the door
+    (REPO_APPS_KV), so renaming a repository on GitHub never opens it to the read pool."""
+    return repo_apps_record()[1]
+
+
+def repo_apps_keep(repos=(), repo_ids=()):
+    """Record repositories and/or their GitHub repository ids in REPO_APPS_KV. Keeps the plain list form while no ids
+    are stored and writes {repos, ids} once any repository id is known."""
+    names, ids = repo_apps_record()
+    new_names = names | {str(r).lower() for r in repos if isinstance(r, str) and r}
+    new_ids = ids | {i for i in repo_ids if github_repo_id(i)}
+    if new_names == names and new_ids == ids:
+        return
+    if new_ids:
+        kv_set(REPO_APPS_KV, json.dumps({"repos": sorted(new_names), "ids": sorted(new_ids)}))
+    else:
+        kv_set(REPO_APPS_KV, json.dumps(sorted(new_names)))
+
+
+def product_source(what, repo_id=None):
+    """True for the product's own private source under any account, by its name (PRODUCT_SOURCE_NAME) or by its
+    GitHub repository id (PRODUCT_SOURCE_ID), so renaming it on GitHub never opens it to the read pool."""
+    if str(what or "").lower().rsplit("/", 1)[-1] == PRODUCT_SOURCE_NAME:
+        return True
+    rid = github_repo_id_of(what) if repo_id is None else repo_id
+    return github_repo_id(rid) and rid == PRODUCT_SOURCE_ID
 
 
 def resource_kept(rid, team=None):
@@ -65938,10 +66025,14 @@ def resource_kept(rid, team=None):
             return "money"
         return None
     # before the door's first reading (and after one that failed) only the hub's own record of the route keeps such a
-    # repository; the product's source is kept by its name in any case (product_source)
+    # repository; both the repo-apps list and the product's source match by GitHub repository id too, so renaming on
+    # GitHub never leaks them into the read pool
+    repo_id = github_repo_id_of(what) if kind == "repo" else None
     if kind == "repo" and (what.lower() in ((GITHUB_REACH.get("reach") or {}).get("own") or ()) or     # no read starts
-                           what.lower() in repo_apps_kept()):
-        # M2: a repository with a GitHub App of its own on the door (the developer agents' source): only the owner's
+                           what.lower() in repo_apps_kept() or
+                           (repo_id is not None and (repo_id in ((GITHUB_REACH.get("reach") or {}).get("own_ids") or ())
+                                                     or repo_id in repo_apps_kept_ids()))):
+        # M2/M5: a repository with a GitHub App of its own on the door (the developer agents' source): only the owner's
         # own level gives it, never the default, so that no other worker reads it by the pool (the order's M5)
         return "owner"
     if kind == "repo" and product_source(what):
@@ -96540,15 +96631,27 @@ def github_reach_read():
                             {"permissions": {"metadata": "read"}}).get("token")
         if not isinstance(token, str) or not GITHUB_TOKEN.fullmatch(token):
             raise GitHubError("GitHub gave no valid token")
+        ids = {}
         for page in range(1, GITHUB_REACH_PAGES + 1):
             got = github_call("GET", f"/installation/repositories?per_page=100&page={page}", token)
-            names = [r.get("full_name") for r in got.get("repositories") or [] if isinstance(r, dict)]
-            reach["repos"].update(n.lower() for n in names if isinstance(n, str))
+            rows = [r for r in got.get("repositories") or [] if isinstance(r, dict)]
+            names = [r.get("full_name") for r in rows]
+            for r in rows:
+                full = r.get("full_name")
+                if isinstance(full, str):
+                    low = full.lower()
+                    reach["repos"].add(low)
+                    if github_repo_id(r.get("id")):
+                        ids[low] = r["id"]
             if len(names) < 100:
                 break
         else:
             reach["all"].add(login.lower())     # more than the hub reads: it marks none of this account's
             reach["many"].add(login.lower())    # but the pool reaches only those that it read (github_reaches)
+        if ids:
+            reach.setdefault("ids", {}).update(ids)
+            with GITHUB_REPOS_LOCK:
+                GITHUB_REPO_IDS.update(ids)
     return reach
 
 
@@ -96578,22 +96681,35 @@ def door_reach_read(conf=None):
                                                                      GITHUB_USER_PAGE.fullmatch(page))):
             pages[login.lower()] = page
     install = answer.get("install")
-    return {"pages": pages,
-            "all": {a.lower() for a in answer.get("all") or [] if isinstance(a, str) and GITHUB_LOGIN.fullmatch(a)},
-            "repos": {r.lower() for r in answer.get("repos") or [] if isinstance(r, str) and
-                      GITHUB_FULL_NAME.fullmatch(r.lower())},
-            "install": install if isinstance(install, str) and GITHUB_INSTALL_PAGE.fullmatch(install) else None,
-            "owners": {o.lower() for o in answer.get("owners") or [] if isinstance(o, str) and GITHUB_LOGIN.fullmatch(o)},
-            "many": {a.lower() for a in answer.get("many") or [] if isinstance(a, str) and GITHUB_LOGIN.fullmatch(a)},
-            # M2: the repositories that a GitHub App of their own reaches on the door, which stay the owner's to give
-            "own": {r.lower() for r in answer.get("own") or [] if isinstance(r, str) and
-                    GITHUB_FULL_NAME.fullmatch(r.lower())}}
+    out = {"pages": pages,
+           "all": {a.lower() for a in answer.get("all") or [] if isinstance(a, str) and GITHUB_LOGIN.fullmatch(a)},
+           "repos": {r.lower() for r in answer.get("repos") or [] if isinstance(r, str) and
+                     GITHUB_FULL_NAME.fullmatch(r.lower())},
+           "install": install if isinstance(install, str) and GITHUB_INSTALL_PAGE.fullmatch(install) else None,
+           "owners": {o.lower() for o in answer.get("owners") or [] if isinstance(o, str) and GITHUB_LOGIN.fullmatch(o)},
+           "many": {a.lower() for a in answer.get("many") or [] if isinstance(a, str) and GITHUB_LOGIN.fullmatch(a)},
+           # M2: the repositories that a GitHub App of their own reaches on the door, which stay the owner's to give
+           "own": {r.lower() for r in answer.get("own") or [] if isinstance(r, str) and
+                   GITHUB_FULL_NAME.fullmatch(r.lower())}}
+    ids = {r.lower(): i for r, i in (answer.get("ids") or {}).items()
+           if isinstance(r, str) and GITHUB_FULL_NAME.fullmatch(r.lower()) and github_repo_id(i)} \
+        if isinstance(answer.get("ids"), dict) else {}
+    own_ids = {i for i in answer.get("own_ids") or [] if github_repo_id(i)} \
+        if isinstance(answer.get("own_ids"), list) else set()
+    if ids:
+        out["ids"] = ids
+        with GITHUB_REPOS_LOCK:
+            GITHUB_REPO_IDS.update(ids)
+    if own_ids:
+        out["own_ids"] = own_ids
+    return out
 
 
 # Every repository that the fleet's GitHub Apps reach, for the app's list that gives an agent its repositories (owner
 # feature repo_picker; the owner, 9 November 2026: "ok yes" to that list). Unlike the reading above, it names the
 # repositories of an installation that has all its account's repositories too. Only in the hub's memory.
 GITHUB_REPOS = {"at": 0.0, "list": None, "failed": 0.0, "reading": None, "part": None, "again": 0.0, "told": None}
+GITHUB_REPO_IDS = {}            # {owner/name in lower case: GitHub repository id}, under GITHUB_REPOS_LOCK
 GITHUB_REPOS_LOCK = threading.Lock()
 
 
@@ -96605,7 +96721,7 @@ def github_repos_read():
     with no repositories and "product": the app's list leaves it out (ui_github_repos), and github_repo_known reads it
     as an account read whole, where a name does not exist (the owner's card N-327)."""
     import door_targets
-    found, problems = {}, []
+    found, problems, ids = {}, [], {}
 
     def keep(login, name, repos, whole=False):
         mine = {r for r in repos if REPO_NAME.fullmatch(r) and r.split("/")[0] == login.lower()}
@@ -96644,8 +96760,12 @@ def github_repos_read():
                 if not isinstance(rows, list):      # no short list: a name after it would read as one that is not
                     raise GitHubError(f"GitHub gave no list of the repositories of {login}")    # there
                 rows = [r for r in rows if isinstance(r, dict)]
-                repos |= {r["full_name"].lower() for r in rows
-                          if isinstance(r.get("full_name"), str) and not r.get("archived")}
+                for r in rows:
+                    if isinstance(r.get("full_name"), str) and not r.get("archived"):
+                        low = r["full_name"].lower()
+                        repos.add(low)
+                        if github_repo_id(r.get("id")):
+                            ids[low] = r["id"]
                 if len(rows) < 100:
                     break
             else:
@@ -96663,10 +96783,17 @@ def github_repos_read():
                     name = entry.get("name")
                     keep(login, name if isinstance(name, str) and name.lower() == login.lower() else login,
                          {r.lower() for r in entry.get("repos") or [] if isinstance(r, str)}, entry.get("whole"))
+            if isinstance(answer.get("ids"), dict):
+                for r, i in answer["ids"].items():
+                    if isinstance(r, str) and GITHUB_FULL_NAME.fullmatch(r.lower()) and github_repo_id(i):
+                        ids[r.lower()] = i
         else:
             problems.append("the door's code does not list repositories yet" if status == 404 else
                             "the door gave no list of repositories" + (f": {answer['error']}" if isinstance(answer, dict)
                                                                       and isinstance(answer.get("error"), str) else ""))
+    if ids:
+        with GITHUB_REPOS_LOCK:
+            GITHUB_REPO_IDS.update(ids)
     return {a: dict({"name": e["name"], "repos": sorted(e["repos"]), "whole": e.get("whole", False)},
                     **({"product": True} if e.get("product") else {}))
             for a, e in sorted(found.items())}, problems
@@ -96790,6 +96917,8 @@ def github_reach_refresh():
         log("hub", f"the reading of what the GitHub App reaches failed: {error}")
     if reach:
         with LOCK:
+            if reach.get("own_ids") and door_conf() is not None:
+                repo_apps_keep(repo_ids=reach["own_ids"])
             github_app_asks(reach)
 
 
@@ -98835,8 +98964,46 @@ def save_door_repo_app(body, sent):
     log("owner", f"the door holds the GitHub App {answer['app_id']} of {body['repo']}")
     # the hub's own record of such a repository, which keeps it the owner's to give (resource_kept) also while the
     # door's reading of its reach fails or a hub starts again (the door's `own` is the other source)
-    kv_set(REPO_APPS_KV, json.dumps(sorted(set(repo_apps_kept()) | {body["repo"]})))
+    rid = answer.get("repo_id") if github_repo_id(answer.get("repo_id")) else github_repo_id_of(body["repo"])
+    repo_apps_keep([body["repo"]], [rid] if github_repo_id(rid) else ())
     return {k: answer.get(k) for k in ("repo", "app_id", "slug", "owner", "permissions", "install", "key_sha256")}
+
+
+DOOR_REACH_WAIT = 400           # door.REACH_BUDGET (300 s) + 100 s for the running GitHub call and token delete
+DOOR_REACH_APPS_MOST = 10
+DOOR_REACH_KNOWN_MOST = 20
+
+
+def door_repo_reach_send(body):
+    """Outside LOCK, for POST /ui/door/repo-reach (M5, order of `main` on GitHub): asks the door
+    (POST /github/repo-reach) whether one repository id is in any installation of the door's GitHub Apps."""
+    conf = door_conf()
+    if conf is None:
+        return None, {"error": "this hub is not linked to its door"}
+    return door_call(conf, "POST", "/github/repo-reach", conf["token"],
+                     {"repo_id": body["repo_id"], "known": body["known"]}, timeout=DOOR_REACH_WAIT)
+
+
+def door_repo_reach_answer(body, sent):
+    """POST /ui/door/repo-reach: the door's answer to POST /github/repo-reach, stripped to the fixed contract fields
+    (ids, counts and fixed words only: no token, repository name or account name)."""
+    status, answer = sent
+    if status != 200 or not isinstance(answer, dict) or answer.get("in") not in ("yes", "no", "unknown") or \
+            answer.get("repo_id") != body["repo_id"] or not isinstance(answer.get("apps"), list) or \
+            not isinstance(answer.get("known"), dict) or not isinstance(answer.get("installations"), list):
+        said = answer.get("error") if isinstance(answer, dict) else None
+        if status == 503:
+            raise Refusal(503, str(said or "a read by repository id runs already: ask again when it ends"))
+        raise Refusal(502 if status is None or status >= 500 else 409, str(said or f"the door answered {status}"))
+    rows = []
+    for row in answer["installations"]:
+        if not isinstance(row, dict):
+            continue
+        clean = {k: row[k] for k in ("app_id", "installation", "selection", "total_count", "read", "direct", "in",
+                                     "known", "why") if k in row}
+        rows.append(clean)
+    return {"repo_id": answer["repo_id"], "in": answer["in"], "apps": answer["apps"],
+            "known": answer["known"], "installations": rows}
 
 
 def save_door_entry(body):
@@ -99046,7 +99213,7 @@ def save_door_credential(name, ref, asker, named=False):
     return save_integration(None, change, f"the door uses {ref} as {name}")
 
 
-def door_call(conf, method, path, secret, body=None, clock=None):
+def door_call(conf, method, path, secret, body=None, clock=None, timeout=None):
     """One call to the door with one of the hub's two secrets: (status, answer). Never under LOCK. clock: a dict that
     gets `skew`, the door's clock minus the hub's in seconds, from the Date of the door's answer (door_skew)."""
     if LOCK._is_owned():
@@ -99056,7 +99223,8 @@ def door_call(conf, method, path, secret, body=None, clock=None):
                                  data=None if body is None else json.dumps(body).encode(),
                                  headers={"Authorization": "Bearer " + secret, "Content-Type": "application/json"})
     try:
-        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=DOOR_WAIT) as r:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
+                req, timeout=DOOR_WAIT if timeout is None else timeout) as r:
             if clock is not None:
                 clock["skew"] = door_skew(r.headers.get("Date"))
             return r.status, json.loads(r.read() or b"{}")
@@ -103622,6 +103790,97 @@ def set_releases_automatic(on):
     return {"automatic": bool(on)}
 
 
+# ---- release control pull-route signer notification (optional, only active when socket is configured)
+CONTROL_SIGN_SOCKET_VAR = "FOUNDERIZER_CONTROL_SIGN_SOCKET"
+CONTROL_HOLD_KEY = "release_control_hold"
+CONTROL_MAC_BUILD_KEY = "release_control_mac_build"
+CONTROL_SIGN_WAIT = 15
+
+
+def control_sign_socket():
+    """Unix socket path of the separate-user control signer, or None when not configured."""
+    raw = os.environ.get(CONTROL_SIGN_SOCKET_VAR) or CFG.get("control_sign_socket") or ""
+    path = raw.strip()
+    return path or None
+
+
+def release_control_state():
+    """Current `(hold_word, last_taken_revision, last_taken_mac_build)` tuple for the control signer."""
+    hold_word = "held" if kv_get(CONTROL_HOLD_KEY) == "1" else "free"
+    row = db_read_one("SELECT revision FROM releases WHERE state=? ORDER BY finished DESC, id DESC LIMIT 1",
+                      (releases.DONE,))
+    rev = row["revision"] if row and isinstance(row["revision"], str) and releases.REVISION.fullmatch(row["revision"]) else "-"
+    raw_build = kv_get(CONTROL_MAC_BUILD_KEY) or ""
+    mac_build = raw_build if re.fullmatch(r"[1-9][0-9]{0,9}", raw_build) else "-"
+    return hold_word, rev, mac_build
+
+
+def notify_control_signer(socket_path=None, timeout=CONTROL_SIGN_WAIT):
+    """Send current release control state to the separate-user control signer over its Unix socket.
+    No-op when no socket is configured; logs and returns None on any error so hubs are never disrupted."""
+    path = socket_path if socket_path is not None else control_sign_socket()
+    if not path:
+        return None
+    hold_word, rev, mac_build = release_control_state()
+    request = f"state {hold_word} {rev} {mac_build}\n".encode("ascii")
+    sock = None
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        sock.connect(path)
+        sock.sendall(request)
+        sock.shutdown(socket.SHUT_WR)
+        chunks = []
+        total = 0
+        while total < 4096:
+            chunk = sock.recv(4096 - total)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        answer = b"".join(chunks)
+    except OSError as e:
+        with LOCK:
+            log("hub", f"release control signer unreachable ({e})")
+        return None
+    finally:
+        if sock is not None:
+            sock.close()
+    if answer.startswith(b"ok\n"):
+        return answer[3:].decode("utf-8", "replace").strip()
+    said = answer.decode("utf-8", "replace").strip()[:200]
+    with LOCK:
+        log("hub", f"release control signer refused state: {said}")
+    return None
+
+
+def set_release_control_hold(held):
+    """Toggle the hub's own release control hold and notify the control signer when configured."""
+    on = bool(held)
+    word = "on" if on else "off"
+    with LOCK:
+        kv_set(CONTROL_HOLD_KEY, "1" if on else "0")
+        log("owner", f"release control hold is {word}")
+    notify_control_signer()
+    return {"held": on}
+
+
+def record_mac_build_taken(build):
+    """Record a newer Mac app build seen from the owner's Mac and notify the control signer when configured."""
+    if isinstance(build, bool) or not isinstance(build, int) or not 1 <= build <= 999999999:
+        return False
+    held = kv_get(CONTROL_MAC_BUILD_KEY)
+    if held and held.isdigit() and build <= int(held):
+        return False
+    with LOCK:
+        held = kv_get(CONTROL_MAC_BUILD_KEY)
+        if held and held.isdigit() and build <= int(held):
+            return False
+        kv_set(CONTROL_MAC_BUILD_KEY, str(build))
+    notify_control_signer()
+    return True
+
+
 # ---- the entitlement (PRODUCT.md 4.2): carried, never enforced
 
 def entitlement_token():
@@ -105281,6 +105540,7 @@ def finish_release(rid, state, step, says, automatic, result=None, cause=None, p
     emit(manager_name(), "say", f"[hub] This fleet took release {row['version']} ({row['reached'][:12]}). "
          + rules_news(row["pinned"], row["reached"])
          + (f" {len(asked)} machine(s) update when they are idle." if asked else ""), extra=QUIET_SAY)
+    notify_control_signer()
     if placed != "start":
         restart_hub_soon(row["pinned"], here)
     return row
@@ -108438,7 +108698,8 @@ MANAGER_OPS = {
         "/ui/owner/devices/{}/push", "/ui/owner/devices/{}/recovery", "/ui/owner/devices/{}/recovery/held",
         "/ui/owner/enroll", "/ui/owner/key", "/ui/owner/computer",
         "/ui/connect/code", "/ui/connect/settings", "/ui/connect/{}/revoke", "/ui/error-reports", "/ui/github-app",
-        "/ui/door", "/ui/door/secrets", "/ui/door/github-app", "/ui/door/repo-app", "/ui/door/host", "/ui/door/mode",
+        "/ui/door", "/ui/door/secrets", "/ui/door/github-app", "/ui/door/repo-app", "/ui/door/repo-reach",
+        "/ui/door/host", "/ui/door/mode",
     ),
 }
 
@@ -111150,6 +111411,10 @@ class Handler(BaseHTTPRequestHandler):
             return False
         if self.headers.get(PRESENCE_HEADER) == "1":       # only here: the owner's Mac, after its check
             owner_seen_present(self.client_address[0])
+        if control_sign_socket():
+            mac_ua = QR_OLD_APP.match(self.headers.get("User-Agent", ""))
+            if mac_ua:
+                record_mac_build_taken(int(mac_ua.group(1)))
         return True
 
     def draws_heard(self):
@@ -115201,6 +115466,30 @@ class Handler(BaseHTTPRequestHandler):
                     "code_sha256": hashlib.sha256(code.encode()).hexdigest()}
         return self.ui_command("door/repo-app", read, save_door_repo_app, outside=door_repo_app_send)
 
+    def ui_door_repo_reach(self):
+        """POST /ui/door/repo-reach (owner only; M5, order of `main` on GitHub): asks the door's POST
+        /github/repo-reach whether one repository id is in any installation of the door's GitHub Apps (both the door's
+        own App and every repository App in repo-apps.json). Never exposed to agents; returns only ids, counts and
+        fixed words."""
+        def read(data):
+            extra = sorted(set(data) - {"request_id", "db", "repo_id", "known"})
+            if extra:
+                raise ValueError(f"unknown field {extra[0]}")
+            repo_id, known = data.get("repo_id"), data.get("known")
+            if not github_repo_id(repo_id):
+                raise ValueError("repo_id is the repository's id of GitHub, a whole number")
+            if not isinstance(known, dict) or not 1 <= len(known) <= DOOR_REACH_APPS_MOST:
+                raise ValueError(f"known is an object of 1 to {DOOR_REACH_APPS_MOST} Apps, by their ids")
+            for app_id, ids in known.items():
+                if not isinstance(app_id, str) or not re.fullmatch(r"[1-9][0-9]{0,11}", app_id):
+                    raise ValueError("each key of known is an App's id")
+                if not isinstance(ids, list) or not 1 <= len(ids) <= DOOR_REACH_KNOWN_MOST or \
+                        not all(github_repo_id(k) for k in ids) or len(set(ids)) != len(ids) or repo_id in ids:
+                    raise ValueError(f"each App of known has a list of 1 to {DOOR_REACH_KNOWN_MOST} ids of other "
+                                     f"repositories, each one once")
+            return {"repo_id": repo_id, "known": known}
+        return self.ui_command("door/repo-reach", read, door_repo_reach_answer, outside=door_repo_reach_send)
+
     def ui_door_host(self):
         """POST /ui/door/host (owner feature door_setup, new-projects plan N8 (b)): the app's word about one business
         server: installed, passed or failed, with its words."""
@@ -118971,6 +119260,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.ui_door_github_app()
         if parts == ["ui", "door", "repo-app"]:      # M2: GitHub's one-time code of a repository's own App, to the door
             return self.ui_door_repo_app()
+        if parts == ["ui", "door", "repo-reach"]:    # M5: whether one repository id is in any GitHub App of the door
+            return self.ui_door_repo_reach()
         if parts == ["ui", "door", "host"]:          # new-projects plan N8 (b): the door's parts on one server
             return self.ui_door_host()
         if parts == ["ui", "door", "mode"]:          # owner feature door_mode_set: his signed mode of one server

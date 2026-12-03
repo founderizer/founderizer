@@ -232,6 +232,47 @@ class Runtime(unittest.TestCase):
             self.assertNotIn("partial", done.stdout)
 
 
+class StopGroup(unittest.TestCase):
+    def test_a_group_of_zombies_that_refuses_signals_ends_the_stop_and_a_running_one_is_killed(self):
+        """stop_group on a group that refuses each signal (EPERM, as macOS answers for a group of zombies only): before
+        2 December 2026 the PermissionError came out of the stop (5 runs in 20 on a Mac), and the MCP server's end
+        failed. Now ps decides: a group of zombies ends the stop with no error, and a group whose member runs is still
+        killed after the stop's short wait. The refusal is made on any system, so the test runs on Linux too."""
+        import tool_proxy
+        real = os.killpg
+
+        def refused(pgid, sig):
+            if sig in (0, signal.SIGTERM):
+                raise PermissionError("Operation not permitted")
+            return real(pgid, sig)
+
+        dead = subprocess.Popen(["sh", "-c", "exit 0"], start_new_session=True)
+        self.addCleanup(dead.wait)
+        for _ in range(200):                    # its leader exits and stays a zombie: nobody reaps it yet
+            if not tool_proxy.group_runs(dead.pid):
+                break
+            time.sleep(0.01)
+        self.assertFalse(tool_proxy.group_runs(dead.pid))
+        with patch.object(tool_proxy.os, "killpg", refused):
+            tool_proxy.stop_group(dead)         # no PermissionError comes out
+        dead.wait()
+        live = subprocess.Popen(["sleep", "30"], start_new_session=True)
+        self.addCleanup(lambda: live.poll() is None and live.kill())
+        self.assertTrue(tool_proxy.group_runs(live.pid))
+        with patch.object(tool_proxy.os, "killpg", refused):
+            tool_proxy.stop_group(live)         # SIGKILL still goes to a group whose member runs
+        self.assertEqual(live.wait(timeout=5), -signal.SIGKILL)
+        # every signal refused, SIGKILL too, while ps reads the group as running (a ps that fails, or a leader that ended
+        # in the stop's last look): the stop ends with no error after its short wait
+        def all_refused(pgid, sig):
+            raise PermissionError("Operation not permitted")
+        gone = subprocess.Popen(["sh", "-c", "exit 0"], start_new_session=True)
+        self.addCleanup(gone.wait)
+        with patch.object(tool_proxy.os, "killpg", all_refused), \
+                patch.object(tool_proxy, "group_runs", lambda pgid: True):
+            tool_proxy.stop_group(gone)         # no PermissionError comes out of the SIGKILL either
+
+
 class Page(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass

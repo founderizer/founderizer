@@ -1145,11 +1145,16 @@ def browser_filter(rows, broker, steps=None, kept=()):
     return "\n".join(rules + ["}", "}", ""])
 
 
-def browser_instructions(rows, attach, broker):
-    """Linux cgroup/sock_addr. Guard assigned TCP binds and connects to loopback during nft reloads."""
+def browser_instructions(rows, attach, broker, steps=None):
+    """Linux cgroup/sock_addr. Guard assigned TCP binds and connects to loopback: the program stays attached, so it holds
+    the ports at all times, and alone while the nft table reloads (or is flushed). A browser step's
+    port (`steps`: {port: the step's owner, or None}) as browser_filter's step rule has it: only root and the step's
+    owner bind it or connect to it, never the broker (the step's own Chrome is the step proxy's one client); a step port
+    with no owner is root's alone. Without it, while the table reloads, another user could bind a step port while no
+    step runs and answer the step's Chrome at its next start (the Linux browser area's finding A, 2 December 2026)."""
     import socket
     import struct
-    if not rows:
+    if not rows and not steps:
         return struct.pack("=BBhiBBhi", 0xb7, 0, 0, 1, 0x95, 0, 0, 0)  # return allow
     insns, labels = [], {}
 
@@ -1188,6 +1193,13 @@ def browser_instructions(rows, attach, broker):
     label("local")
     emit(0x85, imm=15)  # bpf_get_current_uid_gid (UID in the low word)
     emit(0x16, 0, target="allow")
+    # The step ports before the broker's pass: the broker is no client of a step's proxy.
+    for port, owner in sorted((steps or {}).items()):
+        emit(0x56, 6, target=f"nostep{port}", imm=socket.htons(port))
+        if owner is not None:
+            emit(0x16, 0, target="allow", imm=owner)
+        emit(0x05, target="deny")
+        label(f"nostep{port}")
     if attach in (10, 11) and broker is not None:
         emit(0x16, 0, target="allow", imm=broker)
     for owner, cdp, vnc in rows:
@@ -1211,7 +1223,7 @@ def browser_instructions(rows, attach, broker):
     return b"".join(code)
 
 
-def kernel_browser_filter(rows, scope, pins, broker):
+def kernel_browser_filter(rows, scope, pins, broker, steps=None):
     """Pin cgroup v2 bind/connect links. Replace each program on its existing link at reload."""
     import ctypes
     import errno
@@ -1234,7 +1246,7 @@ def kernel_browser_filter(rows, scope, pins, broker):
         scope_fd = os.open(scope, os.O_DIRECTORY | os.O_RDONLY)
         stack.callback(os.close, scope_fd)
         for attach, name in ((8, "bind4"), (9, "bind6"), (10, "connect4"), (11, "connect6")):
-            code = browser_instructions(rows, attach, broker)
+            code = browser_instructions(rows, attach, broker, steps)
             storage = ctypes.create_string_buffer(code)
             # BPF_PROG_LOAD for BPF_PROG_TYPE_CGROUP_SOCK_ADDR, expected_attach_type bind4 or bind6.
             attr = struct.pack("=IIQQIIQII16sII", 18, len(code) // 8, ctypes.addressof(storage),
@@ -1257,7 +1269,7 @@ def kernel_browser_filter(rows, scope, pins, broker):
 
 def browser_guard(rows, scope="/sys/fs/cgroup", pins=BROWSER_PINS, steps=None, kept=()):
     broker = uid_of("fleet-vault")
-    kernel_browser_filter(rows, scope, pins, broker)
+    kernel_browser_filter(rows, scope, pins, broker, steps)
     code, _, err = run_argv([NFT, "-f", "-"], input=browser_filter(rows, broker, steps, kept))
     if code:
         raise Refused(f"could not install browser connection rules: {err.strip()}")

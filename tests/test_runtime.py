@@ -555,6 +555,31 @@ class Runtime(unittest.TestCase):
                       hub.q1("SELECT live_path FROM tasks WHERE id=?", (theirs,))["live_path"])
         self.assertIn("YOUR ALLOWANCE is used up: a session of studio", hub.start_text("vps", theirs))
 
+    def check_no_other_name(self, name, marked, step):
+        """vps's task as a browser step, or as a person's session, while studio's session reaches the shared limit."""
+        later, mine, theirs = self.shared()
+        real = getattr(hub, name)
+        with patch.object(hub, name, lambda tid, *a, **k: marked if tid == theirs else real(tid, *a, **k)):
+            self.hit(mine, later)
+            said = [e["text"] for e in self.delivered("vps") if e["kind"] == "say" and "usage limit" in e["text"]]
+            line = [x for x in hub.start_text("vps", theirs).splitlines() if "YOUR ALLOWANCE" in x]
+        self.assertTrue(said)
+        self.assertFalse([x for x in said if "studio" in x])
+        self.assertEqual(any("report_progress" in x for x in said), not step)
+        self.assertTrue(line)
+        self.assertNotIn("studio", line[0])
+        self.assertEqual("report progress" in line[0].lower(), not step)       # a step has no report_progress
+
+    def test_a_limit_names_no_other_agent_to_a_browser_step(self):
+        """b5-privacy.md, R7b: a step's session reads no other agent's name in the shared limit's line or in its
+        start's allowance line, and is not told to call report_progress, which it does not have. The bug: a step
+        learns a colleague's name, which a stranger's page could make it send out (Chat and files' merge reader)."""
+        self.check_no_other_name("browser_step", True, step=True)
+
+    def test_a_limit_names_no_other_agent_to_a_persons_session(self):
+        """The same for a session whose label is a person's while people.apart is on (R3)."""
+        self.check_no_other_name("apart_task_person", 7, step=False)
+
     def test_a_limit_that_spreads_to_a_screen_route_holds_only_the_desktop_tasks_of_that_agent(self):
         """The owner, 24 November 2026: it is concerning that the fleet has wrong data about an agent. studio's own
         account is at 6%, and the Codex of its desktop spends vps's account. vps reaches

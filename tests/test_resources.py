@@ -595,6 +595,50 @@ class Resources(OwnerAPI):
             self.assertIsNone(hub.grant_check("dev", "tool:notes", "use"))
             self.assertIsNone(hub.grant_check("dev", "tool:lookalike", "use"))
 
+    def test_product_source_and_repo_apps_stay_kept_by_github_repo_id_after_rename(self):
+        """M5: renaming founderizer-source or a repository with its own door App on GitHub keeps its GitHub repository
+        id, so resource_kept / product_source / repo_apps_kept_ids still exclude it from the read pool (and from an
+        account-level repo:<account>/* rule) even when the repository name no longer matches."""
+        with hub.GITHUB_REPOS_LOCK:
+            before_ids = dict(hub.GITHUB_REPO_IDS)
+        self.addCleanup(lambda: (hub.GITHUB_REPO_IDS.clear(), hub.GITHUB_REPO_IDS.update(before_ids)))
+        try:
+            self.assertEqual(self.stand("repo:acme/*", {"max": "read"})[0], 200)
+            reach = {"pages": {"acme": "https://github.com/organizations/acme/settings/installations/1"},
+                     "all": set(), "repos": {"acme/renamed-core", "acme/renamed-app", "acme/other", "acme/door-own"},
+                     "install": None, "owners": {"acme"}, "many": set(), "own": set(),
+                     "ids": {"acme/renamed-core": hub.PRODUCT_SOURCE_ID, "acme/renamed-app": 777888,
+                             "acme/other": 111222, "acme/door-own": 999000},
+                     "own_ids": {999000}}
+            with patch.dict(hub.GITHUB_REACH, {"at": hub.now(), "reach": reach, "reading": False}):
+                # renamed founderizer-source (matched by PRODUCT_SOURCE_ID, not name) never leaks into the read pool
+                self.assertTrue(hub.product_source("acme/renamed-core"))
+                self.assertEqual(hub.resource_kept("repo:acme/renamed-core"), "source")
+                self.assertIsNone(hub.resource_standing("repo:acme/renamed-core"))
+                self.assertIsNotNone(hub.grant_check("dev", "repo:acme/renamed-core", "read"))
+                # control: another repository in the same account is still pooled at read
+                self.assertFalse(hub.product_source("acme/other"))
+                self.assertIsNone(hub.resource_kept("repo:acme/other"))
+                self.assertEqual(hub.resource_standing("repo:acme/other")["max"], "read")
+                # door reach own_ids keeps a renamed repo-app repository out of the pool
+                self.assertEqual(hub.resource_kept("repo:acme/door-own"), "owner")
+                self.assertIsNone(hub.resource_standing("repo:acme/door-own"))
+                # hub's persisted REPO_APPS_KV keeps a renamed repo-app repository by repo_id too
+                hub.repo_apps_keep(["acme/secret-app"], [777888])
+                self.assertEqual(hub.repo_apps_kept(), {"acme/secret-app"})
+                self.assertEqual(hub.repo_apps_kept_ids(), {777888})
+                self.assertEqual(hub.resource_kept("repo:acme/renamed-app"), "owner")
+                self.assertIsNone(hub.resource_standing("repo:acme/renamed-app"))
+            # even with no reach cache, GITHUB_REPO_IDS (populated by github_repos_read / door_reach_read) still locks by id
+            with hub.GITHUB_REPOS_LOCK:
+                hub.GITHUB_REPO_IDS["acme/renamed-core"] = hub.PRODUCT_SOURCE_ID
+                hub.GITHUB_REPO_IDS["acme/renamed-app"] = 777888
+            with patch.dict(hub.GITHUB_REACH, {"at": None, "reach": None, "reading": False}):
+                self.assertEqual(hub.resource_kept("repo:acme/renamed-core"), "source")
+                self.assertEqual(hub.resource_kept("repo:acme/renamed-app"), "owner")
+        finally:
+            hub.kv_set(hub.REPO_APPS_KV, None)
+
     def test_the_vault_is_owed_a_pool_statement_for_each_secret_of_the_default(self):
         """GET /ui/vault's standing.due (pool_default): the owner's app signs a default_pool for each secret of the
         default that the vault's pool lacks, and an unpool for each pooled one that is the owner's now, an end first;

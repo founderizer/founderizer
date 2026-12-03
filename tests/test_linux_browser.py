@@ -1993,8 +1993,8 @@ class BrowserStep(unittest.TestCase):
         """Interface item 1 and Door's condition 5: a Mac, an agent with no OS user of its own, a server whose
         browser parts are not ready, an agent with no step port in root's ports file (the gate would send its
         Chrome's requests to its own handler, whom the proxy refuses), and an agent whose verdict in the server
-        service's live proof is not `holds` (a table that is not loaded keeps neither its DevTools port nor its step
-        port for it: Door's MUST 2 on the step port's part 3) make nothing; nothing falls back to the agent's own
+        service's live proof is not `holds` (a port that neither the guard nor the table keeps for it: Door's MUST 2
+        on the step port's part 3) make nothing; nothing falls back to the agent's own
         Chrome. A server that gives another tool leaves no folder, no scope and no proxy."""
         for kwargs, h in ((dict(platform="darwin"), None), ({}, helper(CLOSED, own_user=lambda: False)),
                           (dict(reading="missing"), None), (dict(port=None), None), (dict(proof=False), None)):

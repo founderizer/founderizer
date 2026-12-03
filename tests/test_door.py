@@ -11682,6 +11682,67 @@ class RepoReach(Served):
         self.assertEqual((status, got["in"], got["known"], got["installations"][0]["in"]),
                          (200, "unknown", {"12345": []}, "no"))
 
+    def repo_app(self, repo, app_id, *held, write_key=True, repo_id=None):
+        """Install a per-repository App in REPO_APPS_FILE (with its key in REPO_APPS_DIR, mode 400)."""
+        apps_dir = self.root + door.REPO_APPS_DIR
+        os.makedirs(apps_dir, mode=0o700, exist_ok=True)
+        os.chmod(apps_dir, 0o700)
+        key_path = os.path.join(apps_dir, f"{int(app_id)}.pem")
+        if write_key:
+            with open(key_path, "w") as f:
+                f.write("pem-of-" + str(app_id))
+            os.chmod(key_path, 0o400)
+        entry = {"app_id": int(app_id), "slug": "agents-app", "owner": repo.split("/")[0],
+                 "permissions": {"metadata": "read"}, "made": 1}
+        if repo_id is not None:
+            entry["repo_id"] = repo_id
+        existing = door.repo_apps() or {}
+        existing[repo.lower()] = entry
+        with open(self.root + door.REPO_APPS_FILE, "w") as f:
+            json.dump(existing, f)
+        self.app(str(app_id), *held)
+        return key_path
+
+    def test_repo_apps_are_checked_by_id_and_fail_closed_when_unreadable(self):
+        """M5 gap: POST /github/repo-reach checks every App in REPO_APPS_FILE (the agents' App) alongside credentials
+        Apps, using metadata:read-only tokens, paginated /installation/repositories checked against total_count,
+        direct /repositories/<id>, token revocation, and ids/counts/fixed words only. A missing key, omitted known
+        entry or unreadable REPO_APPS_FILE fails closed to "unknown", never "no"."""
+        self.app("12345", (77, [1, 2]))
+        key_path = self.repo_app("acme/source", 99001, (88, range(101, 351)), repo_id=350)
+        self.names[350] = "acme/source"
+        status, got = self.ask(350, {"12345": [1], "99001": [101]})
+        self.assertEqual(status, 200, got)
+        self.assertEqual((got["in"], got["apps"], got["known"]),
+                         ("yes", ["12345", "99001"], {"12345": [1], "99001": [101]}))
+        self.assertEqual(self.pages(self.token(88)), [1, 2, 3])
+        self.assertEqual([d for m, u, d in self.calls if u.endswith("/access_tokens")], [self.TOKEN_BODY] * 2)
+        self.assertEqual([t for m, u, t in self.calls if m == "DELETE"], [self.token(77), self.token(88)])
+        text = json.dumps(got)
+        for held in ("ghs_", "repo-", "acme/source", "One-Org"):
+            self.assertNotIn(held, text)
+        # absent from both Apps -> "no" only when both Apps are covered and their known controls found
+        status, got = self.ask(999, {"12345": [1], "99001": [101]})
+        self.assertEqual((status, got["in"], got["apps"]), (200, "no", ["12345", "99001"]))
+        # omitting the agents' App from known -> "unknown", never "no"
+        status, got = self.ask(999, {"12345": [1]})
+        self.assertEqual((status, got["in"], got["apps"]), (200, "unknown", ["12345", "99001"]))
+        # missing key file for agents' App -> "unknown" (no_key)
+        os.remove(key_path)
+        status, got = self.ask(999, {"12345": [1], "99001": [101]})
+        self.assertEqual(status, 200, got)
+        self.assertEqual(got["in"], "unknown")
+        self.assertIn(("99001", "unknown", "no_key"),
+                      [(r["app_id"], r["in"], r.get("why")) for r in got["installations"]])
+        # corrupt REPO_APPS_FILE (repo_apps() is None) -> fail closed to "unknown" (no_list)
+        with open(self.root + door.REPO_APPS_FILE, "w") as f:
+            f.write("{corrupt")
+        status, got = self.ask(999, {"12345": [1]})
+        self.assertEqual(status, 200, got)
+        self.assertEqual(got["in"], "unknown")
+        self.assertIn((None, "unknown", "no_list"),
+                      [(r["app_id"], r["in"], r.get("why")) for r in got["installations"]])
+
 
 class LongLines(unittest.TestCase):
     """No reader of the door takes more than a moment on one long line that an agent's commit, a repository's file, an
