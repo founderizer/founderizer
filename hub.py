@@ -42554,13 +42554,19 @@ def conversation_post_rows(conv, text, t0, task=None):
 def conversation_result(task_id):
     """A task that a conversation opened (open_work, ask_team) ended: its result goes back into that conversation, and
     the conversation's session tells the person. Called from end_waits, which every end of a task calls after its row
-    is written; committing. A conversation task, and a task of no conversation, have nothing to tell."""
+    is written; committing. A conversation task, and a task of no conversation, have nothing to tell; nor has a run of
+    a duty with a person while W1 is off (own_work_on): no W1 words reach a person before the owner's yes to them, and
+    the task's row keeps its end for the owner."""
     t = q1("SELECT * FROM tasks WHERE id=?", (task_id,))
     if not t or "source_conversation" not in t.keys() or t["source_conversation"] is None or is_conversation_task(t):
         return
     conv = q1("SELECT * FROM conversations WHERE id=?", (t["source_conversation"],))
     if not conv:
         return                          # the person was removed with their conversations
+    if w1_run_task(t) and not own_work_on():
+        # a run that was in flight when W1 went off: its end is as silent to the person as a hold (w1_wake_decision)
+        log(conv["agent"], f"the result of {tref(task_id)} stays out of C-{conv['id']}: work for one person is off")
+        return
     if person_scope(conv["person"], conv["agent"]) is not None:
         # person access plan, section 7: open work from before the person's list says nothing in the narrowed thread
         log(conv["agent"], f"the result of {tref(task_id)} stays out of C-{conv['id']}, which is narrowed now")
@@ -57761,8 +57767,8 @@ def w1_wake_decision(t, r, manual, t0, due):
     of wake_decision's path. Each refusal is a hold: the rule is never paused, so a run that its gates held starts
     at its next time once they pass (an agent in setup and then active). tell: the person reads one line of the hold
     (w1_held_rows); not for a run that waits for the last one, which the owner's row says, and none while W1 is off
-    (own_work_on): a hold gives a person no W1 words before the owner's yes to them (a run that was in flight when W1
-    went off still ends with its line at its next start, w1_run_end: piece 3b's known hole). No case, no duty_block.
+    (own_work_on): a hold gives a person no W1 words before the owner's yes to them, and nor does the end of a run
+    that was in flight when W1 went off (conversation_result). No case, no duty_block.
     An unknown outcome of the last run waits for the hub's own looks in Sent (w1_sent_sweep), which settle it within
     W1_SENT_PASSES of the tick, so a daily run is not held by it."""
     org, on = wake_org(), own_work_on()
@@ -57865,7 +57871,8 @@ def w1_run_end(tid, why, running=False):
     """Under LOCK, with no transaction open (a task's end commits): run task `tid` ends `failed`. Its `what` is the
     approved line for its person (w1_could_not) with the hub's reason marked as the agent's alone, and the hub takes
     the result (W1_TAKEN), so no requester session checks it; the result goes to the person's chat (end_waits,
-    conversation_result), and the duty's hold mark is set, so the next hold gives no second line. running: a session
+    conversation_result), and while W1 is on the duty's hold mark is set, so the next hold gives no second line (off,
+    the person reads no end, so a later hold still tells them). running: a session
     runs it now, which is told to stop. False when the task was not open."""
     t = q1("SELECT * FROM tasks WHERE id=?", (tid,))
     if not t or t["state"] in TERMINAL:
@@ -57879,7 +57886,7 @@ def w1_run_end(tid, why, running=False):
       "checked_at=?, check_note=? WHERE id=?", (w1_could_not(r) + w1_for_agent(name, why), t0, t0, W1_TAKEN, tid))
     q("UPDATE attempts SET ended=? WHERE task=? AND attempt=? AND ended IS NULL", (t0, tid, t["attempt"]))
     q("UPDATE events SET read_at=? WHERE task=? AND kind='task' AND read_at IS NULL", (t0, tid))
-    if r is not None:
+    if r is not None and own_work_on():   # off, the end is silent (conversation_result): nobody was told
         with transaction():
             w1_held_mark_rows(r, t0)
     unfile_notices(tid)
@@ -58029,8 +58036,9 @@ def w1_sent_decide(oid, found, failed, receipt, n, last=False):
     nothing count (kv w1_sent:<oid>): the second miss at a pass of W1_SENT_LATE or later settles it as not sent, and
     the person reads that it did not go; the last look with fewer (or `last`, the sweep's own end) settles it as not
     known, and the person reads that it may not have gone and that the agent does not send it again by itself, so that
-    a late copy in Sent leads to no second send. The settle, its mark and the person's line are one write. Either way
-    the next run goes."""
+    a late copy in Sent leads to no second send. While W1 is off (own_work_on), it settles with no line to the
+    person, as the end of a run in flight does (conversation_result). The settle, its mark and the person's line are
+    one write. Either way the next run goes."""
     o = q1("SELECT * FROM outcomes WHERE id=?", (oid,))
     if not o or o["state"] != "unknown":
         return
@@ -58046,7 +58054,8 @@ def w1_sent_decide(oid, found, failed, receipt, n, last=False):
                            ("not_done", f"Not known whether it went: do not send it again before a look in Sent. The "
                                         f"hub could not find it in Sent at {count} looks.", "may not have gone"))
     t = q1("SELECT * FROM tasks WHERE id=?", (o["task"],))
-    conv = q1("SELECT * FROM conversations WHERE id=?", (t["source_conversation"],)) if t and went else None
+    conv = (q1("SELECT * FROM conversations WHERE id=?", (t["source_conversation"],))
+            if t and went and own_work_on() else None)   # off, it settles with no W1 words to the person
     person = q1("SELECT * FROM people WHERE id=?", (conv["person"],)) if conv else None
     t0 = now()
     with transaction():
@@ -98201,7 +98210,15 @@ def check_mcp_server(name, entry, agent=None, new=False):
                 f"{url} answers and asks for a sign-in. The saved sign-in of {name} goes only to {kept.get('url')}: "
                 f"save the new address, then Connect again."))
         elif e.status in (401, 403) and made["auth"] == "oauth" and not access:
-            result.update(answers=True, needs="connect", says=f"{url} answers and asks for a sign-in: Connect it.")
+            has_oauth = None
+            try:
+                mcp.discover(url)
+                has_oauth = True
+            except mcp.McpError as de:
+                if de.why == "no_oauth":
+                    has_oauth = False
+            result.update(answers=True, needs="connect", oauth=has_oauth,
+                          says=f"{url} answers and asks for a sign-in: Connect it.")
         elif e.status in (401, 403) and made["auth"] == "oauth":
             result.update(answers=False, needs="connect",
                           says=f"{url} refused the access that the hub has saved: Connect this server again.")

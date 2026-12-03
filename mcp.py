@@ -12,6 +12,7 @@ import base64
 import hashlib
 import http.client
 import json
+import re
 import secrets
 import time
 import urllib.error
@@ -193,14 +194,17 @@ def _json(method, url, access=None, body=None, form=None, headers=None, expect_i
 
 
 def _metadata(url, path, unsure=None):
-    """The metadata document at one well-known path of url's host, or None. Both forms are tried: the path of RFC 8414
-    (the well-known part first) and the plain one, which many servers use. unsure: a list that gets each failure that
-    is not a plain absence (no 404 or 410: an outage, a refusal, a timeout), so that a caller can tell "this server
-    has none" from "this server did not answer now"."""
+    """The metadata document at one well-known path of url's host, or None. Three forms are tried: RFC 8414
+    (/.well-known/<path><folder>), OIDC Discovery 1.0 (<folder>/.well-known/<path>) and the host root
+    (/.well-known/<path>). unsure: a list that gets each failure that is not a plain absence (no 404 or 410: an
+    outage, a refusal, a timeout), so that a caller can tell "this server has none" from "this server did not answer
+    now"."""
     parts = urllib.parse.urlsplit(url)
     base = f"{parts.scheme}://{parts.netloc}"
     folder = parts.path.rstrip("/")
-    for place in ([f"{base}/.well-known/{path}{folder}"] if folder else []) + [f"{base}/.well-known/{path}"]:
+    places = ([f"{base}/.well-known/{path}{folder}", f"{base}{folder}/.well-known/{path}"] if folder else []) + \
+        [f"{base}/.well-known/{path}"]
+    for place in places:
         try:
             answer, _ = _json("GET", place, headers={"Accept": "application/json"})
         except McpError as e:
@@ -212,15 +216,71 @@ def _metadata(url, path, unsure=None):
     return None
 
 
+def _www_authenticate(headers):
+    """(resource_metadata URL or None, scopes list) parsed from 401 WWW-Authenticate Bearer header(s) (RFC 9728)."""
+    meta, scopes = None, []
+    for header in headers or ():
+        if not isinstance(header, str) or not re.search(r"(?i)\bBearer\b", header):
+            continue
+        if meta is None:
+            m = re.search(r'(?i)\bresource_metadata\s*=\s*(?:"([^"]+)"|([^\s,]+))', header)
+            if m:
+                meta = m.group(1) or m.group(2)
+        if not scopes:
+            m = re.search(r'(?i)\bscope\s*=\s*(?:"([^"]+)"|([^\s,]+))', header)
+            if m:
+                scopes = [s for s in (m.group(1) or m.group(2)).split() if s]
+    return meta, scopes
+
+
+def _challenge(url, unsure=None):
+    """Probe url without credentials for a 401 WWW-Authenticate Bearer header (RFC 9728 / MCP 2025-06-18):
+    (resource metadata dict or None, scopes list). A resource_metadata URL is fetched only when it is on url's own
+    host, so an untrusted server cannot redirect discovery to another host."""
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": VERSION, "capabilities": {},
+        "clientInfo": {"name": "founderizer", "title": "Founderizer", "version": "1"}}}).encode()
+    head = {"User-Agent": AGENT, "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream", "MCP-Protocol-Version": VERSION}
+    try:
+        with OPENER.open(urllib.request.Request(url, data=body, method="POST", headers=head), timeout=TIMEOUT):
+            return None, []
+    except urllib.error.HTTPError as e:
+        try:
+            headers = e.headers.get_all("WWW-Authenticate") if e.code == 401 and e.headers else []
+        finally:
+            e.close()
+    except (urllib.error.URLError, http.client.HTTPException, OSError):
+        return None, []
+    meta_url, scopes = _www_authenticate(headers)
+    if not meta_url:
+        return None, scopes
+    checked = address(meta_url, host=_host(url))
+    if not checked:
+        return None, scopes
+    try:
+        answer, _ = _json("GET", checked, headers={"Accept": "application/json"})
+    except McpError as e:
+        if unsure is not None and e.status not in (404, 410):
+            unsure.append(e)
+        return None, scopes
+    return (answer or None), scopes
+
+
 def discover(url):
     """The OAuth endpoints of one MCP server: {issuer, authorization_endpoint, token_endpoint, registration_endpoint,
-    scopes, resource}. The server names its authorization servers (RFC 9728); without that document the server's own
-    host is the authorization server, as a server that protects itself. Every endpoint must be on the host of its
-    authorization server, so the hub sends a secret or a token to no other host."""
+    scopes, resource}. The server names its authorization servers (RFC 9728, at its well-known path or in a 401
+    WWW-Authenticate resource_metadata pointer on the same host); without that document the server's own host is the
+    authorization server, as a server that protects itself. Every endpoint must be on the host of its authorization
+    server, so the hub sends a secret or a token to no other host."""
     if not address(url):
         raise McpError("the address of the MCP server must be https (http only on 127.0.0.1)")
     unsure = []         # an outage of the resource's document too: it may name an authorization server elsewhere
-    resource = _metadata(url, "oauth-protected-resource", unsure) or {}
+    resource = _metadata(url, "oauth-protected-resource", unsure)
+    challenge_scopes = []
+    if not resource:
+        resource, challenge_scopes = _challenge(url, unsure)
+    resource = resource or {}
     servers = [s for s in resource.get("authorization_servers") or [] if address(s)]
     issuer = servers[0] if servers else f"{urllib.parse.urlsplit(url).scheme}://{urllib.parse.urlsplit(url).netloc}"
     found = _metadata(issuer, "oauth-authorization-server", unsure) or _metadata(issuer, "openid-configuration", unsure)
@@ -238,7 +298,7 @@ def discover(url):
     grants = found.get("grant_types_supported")
     if isinstance(grants, list) and "authorization_code" not in grants:
         raise McpError("this MCP server does not take an authorization code")
-    scopes = [s for s in resource.get("scopes_supported") or found.get("scopes_supported") or []
+    scopes = [s for s in challenge_scopes or resource.get("scopes_supported") or found.get("scopes_supported") or []
               if isinstance(s, str) and s and not any(c.isspace() for c in s)][:20]
     return dict(ends, issuer=issuer, scopes=scopes,
                 grants=[g for g in grants if isinstance(g, str)] if isinstance(grants, list) else [],

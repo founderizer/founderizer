@@ -85,6 +85,31 @@ class McpApiTest(unittest.TestCase):
         self.assertEqual((found["issuer"], found["token_endpoint"], found["scopes"], found["resource"]),
                          (self.s.url, self.s.url + "/t", [], None))
 
+    def test_discovery_follows_www_authenticate_resource_metadata_on_same_host_and_oidc_path_issuer(self):
+        # A 401 WWW-Authenticate Bearer header pointing to a tenant metadata path on the same host, whose
+        # authorization server uses an OIDC path issuer (<issuer>/.well-known/openid-configuration).
+        meta = self.s.url + "/tenant-a/protected-resource"
+        issuer = self.s.url + "/realms/acme"
+        self.s.on("POST", "/mcp", {"error": "unauthorized"}, status=401,
+                  headers={"WWW-Authenticate": f'Bearer resource_metadata="{meta}", scope="read:crm write:crm"'})
+        self.s.on("GET", "/tenant-a/protected-resource",
+                  {"resource": self.s.url + "/mcp", "authorization_servers": [issuer]})
+        self.s.on("GET", "/realms/acme/.well-known/openid-configuration",
+                  {"issuer": issuer, "authorization_endpoint": self.s.url + "/realms/acme/auth",
+                   "token_endpoint": self.s.url + "/realms/acme/token",
+                   "registration_endpoint": self.s.url + "/realms/acme/register"})
+        found = mcp.discover(self.s.url + "/mcp")
+        self.assertEqual((found["issuer"], found["authorization_endpoint"], found["token_endpoint"],
+                          found["registration_endpoint"], found["scopes"], found["resource"]),
+                         (issuer, self.s.url + "/realms/acme/auth", self.s.url + "/realms/acme/token",
+                          self.s.url + "/realms/acme/register", ["read:crm", "write:crm"], self.s.url + "/mcp"))
+
+    def test_discovery_ignores_www_authenticate_resource_metadata_on_another_host(self):
+        self.s.on("POST", "/mcp", {"error": "unauthorized"}, status=401,
+                  headers={"WWW-Authenticate": 'Bearer resource_metadata="https://other.example.com/meta"'})
+        e = self.refused(mcp.discover, self.s.url + "/mcp")
+        self.assertEqual(e.why, "no_oauth")
+
     def test_discovery_refuses_a_server_without_oauth_or_with_an_endpoint_on_another_host(self):
         self.assertIn("no OAuth metadata", str(self.refused(mcp.discover, self.s.url + "/mcp")))
         self.s.on("GET", "/.well-known/oauth-authorization-server",

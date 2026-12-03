@@ -3,4 +3,4 @@ pilot.db-journal
 *.log
 __pycache__/
 pilot.db.lock
-pages/
+/pages/

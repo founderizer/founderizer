@@ -1,8 +1,9 @@
 """Agent artifacts stage 1, piece 1 step A: helper feature page_files, fleet.collect_page (refuses a symlink anywhere
-in the path), Helper.send_page, and pages/ in .gitignore so verify.py never warns on an agent's artifacts."""
+in the path), Helper.send_page, and /pages/ in .gitignore so verify.py never warns on an agent's artifacts."""
 import base64
 import os
 import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -34,10 +35,24 @@ class PageFiles(unittest.TestCase):
         self.kit.mkdir()
 
     def test_feature_and_gitignore_are_published(self):
-        """pages/ in .gitignore stops verify.py from warning on untracked artifacts; page_files tells the hub."""
+        """page_files tells the hub. The published .gitignore keeps an agent's artifacts (pages/<name>/ at the top of
+        the checkout) out of git's status, so `fleet.py verify` gives no "changed file" warning on the owner's
+        checklist for them, and no other folder: a bare `pages/` (0d789c0566) also hid each new screen of the Windows
+        app (app/windows/Founderizer.Windows/Pages/) on a Mac, whose git ignores case, so a builder's commit could
+        leave out a new page and break the Windows build (the release area's read, 3 December 2026)."""
         self.assertIn("page_files", lifecycle.FEATURES)
-        lines = (Path(fleet.__file__).resolve().parent / ".gitignore").read_text(encoding="utf-8").splitlines()
-        self.assertIn("pages/", lines)
+        repo = self.root / "repo"
+        repo.mkdir()
+        shutil.copy(Path(fleet.__file__).resolve().parent / ".gitignore", repo / ".gitignore")
+        subprocess.run(["git", "init", "-q", "--template="], cwd=repo, check=True)     # no template's info/exclude
+
+        def ignored(path):
+            return subprocess.run(["git", "-c", "core.ignorecase=true", "-c", "core.excludesFile=/dev/null",
+                                   "check-ignore", "-q", "--no-index", path],
+                                  cwd=repo).returncode == 0
+        self.assertEqual([ignored(path) for path in ("pages/tracker/index.html",
+                                                     "app/windows/Founderizer.Windows/Pages/NewPage.xaml",
+                                                     "app/pages/a.txt")], [True, False, False])
 
     def test_collects_valid_files_in_order_and_nothing_else(self):
         write(self.kit, {

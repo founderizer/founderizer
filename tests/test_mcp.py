@@ -950,8 +950,15 @@ class HubSide(OwnerAPI):
         self.mcp_endpoint(bearer=ACCESS)                 # it refuses every call that has no token
         url = self.stand.url + "/mcp"
         code, data = self.post("/ui/mcp/check", name="crm", server=dict(CRM, url=url))
-        self.assertEqual((code, data["checked"], data["answers"], data["needs"]), (200, True, True, "connect"), data)
+        self.assertEqual((code, data["checked"], data["answers"], data["needs"], data["oauth"]),
+                         (200, True, True, "connect", False), data)
         self.assertIn("asks for a sign-in", data["says"])
+        # With OAuth metadata advertised, the same check reports oauth=True so the app can choose Connect in browser.
+        self.oauth()
+        self.mcp_endpoint(bearer=ACCESS)
+        code, data = self.post("/ui/mcp/check", name="crm", server=dict(CRM, url=url))
+        self.assertEqual((code, data["checked"], data["answers"], data["needs"], data["oauth"]),
+                         (200, True, True, "connect", True), data)
         code, data = self.post("/ui/mcp/check", name="shop", server=dict(KEYED, url=url))
         self.assertEqual((code, data["answers"], data["needs"]), (200, True, "key"), data)
         self.assertEqual(data["keys"], {"needs": ["SHOP_KEY"], "missing": ["SHOP_KEY"]})
