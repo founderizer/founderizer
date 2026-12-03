@@ -1037,6 +1037,42 @@ class Slots(Base):
         gone_rows = [(r["task"], r["input"], r.get("deleted")) for r in all_tasks["rows"] if r["agent"] == "gone"]
         self.assertEqual(gone_rows, [(t_gone_before, 100, noon + 100)])
 
+    def test_by_hour_buckets_slots_in_fleet_timezone_and_combines_with_task(self):
+        """GET /ui/costs by=hour (owner feature costs_by_hour): groups 15-minute slots into YYYY-MM-DDTHH:00 wall-clock
+        hours in the fleet's time zone (including half-hour zones), combines with day/agent/task/model, and reconciles
+        with by=agent over a rolling 24-hour timestamp range."""
+        import datetime
+        import zoneinfo
+        hub.TEAM["goals"] = {"timezone": "Asia/Kolkata"}        # +05:30: tests non-integer UTC offset
+        zone = zoneinfo.ZoneInfo("Asia/Kolkata")
+        now_dt = datetime.datetime.now(zone).replace(minute=0, second=0, microsecond=0)
+        h_prev = now_dt - datetime.timedelta(hours=2)
+        h_curr = now_dt - datetime.timedelta(hours=1)
+        t1 = self.new_task("hand", title="Hourly task", created=h_prev.timestamp() - 60)
+        self.link(t1, "hr1")
+        # Two 15-minute slots inside h_prev collapse into one hour bucket; another slot in h_curr is a second bucket
+        self.usage("hand", [
+            session("hr1", h_prev.timestamp() + 10 * 60, input=100_000, cache_read=0, output=0, calls=1),
+        ])
+        self.usage("hand", [
+            session("hr1", h_prev.timestamp() + 40 * 60, input=250_000, cache_read=0, output=0, calls=3),
+            session("hr_stand", h_curr.timestamp() + 15 * 60, input=50_000, cache_read=0, output=0, calls=1),
+        ])
+        since_iso = (now_dt - datetime.timedelta(hours=24)).strftime("%Y-%m-%dT%H:00")
+        code, page = self.request(f"/ui/costs?db=test-generation&agent=hand&by=hour,task,model&from={since_iso}")
+        self.assertEqual(code, 200, page)
+        self.assertEqual([(r["hour"], r["task"], r["input"], r["calls"]) for r in page["rows"]],
+                         [(h_prev.strftime("%Y-%m-%dT%H:00"), t1, 250_000, 3),
+                          (h_curr.strftime("%Y-%m-%dT%H:00"), None, 50_000, 1)])
+        code, by_agent = self.request(f"/ui/costs?db=test-generation&agent=hand&by=agent&from={since_iso}")
+        self.assertEqual(code, 200, by_agent)
+        self.assertEqual(page["total"], by_agent["total"])
+        # Combining day and hour works without duplicating the slot column
+        code, both = self.request(f"/ui/costs?db=test-generation&agent=hand&by=day,hour&from={since_iso}")
+        self.assertEqual(code, 200, both)
+        self.assertEqual(len(both["rows"]), 2)
+        self.assertIn("costs_by_hour", self.request()[1]["ui_features"])
+
     def test_every_provider_counts_at_its_own_prices_and_a_model_of_the_owner_s_own_costs_nothing(self):
         """The owner, 20 November 2026: "make sure it works with any ai model provider!!". An ACP runtime's models
         are priced from the price file, each at its own; a Codex agent that runs a model on its own machine (--oss)

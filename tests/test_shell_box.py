@@ -1130,6 +1130,10 @@ class Tools(Fleet):
             # R20: a Shell-off session keeps its fixed list whole, so it has no pack to turn on or to call into
             **{name: "its list is fixed: a capability pack would widen it" for name in ("enable_capabilities",
                                                                                          "call_capability")},
+            # Agent artifacts stage 1 (piece 1, dormant): held from Shell-off sessions (write_page needs a shell
+            # checkout; row/read/share/end stay off Shell-off until typed-only artifact access is designed)
+            **{name: "agent artifacts stage 1: held from Shell-off sessions" for name in (
+                "write_page", "share_page", "page_data", "read_page", "end_page")},
             forget=("held until the lesson plan's trial ends after 30 November 2026 (a change of what a review does "
                     "waits for it); then it comes with remember to the duty that names remember"))
         lists = (set(hub.SHELL_OFF_TOOLS) | set(hub.SHELL_OFF_DUTY_TOOLS) | set(hub.SHELL_OFF_ASKED_TOOLS) |

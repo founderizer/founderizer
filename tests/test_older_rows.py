@@ -451,6 +451,30 @@ class Marks(RowsCase):
         self.assertEqual([r["id"] for r in self.blocks("reports")[0]["reports"]], left)
         self.assertEqual(second["older_rows"]["reports"]["rows"], len(left))
 
+    def test_a_linked_artifact_moves_the_mark_of_its_report_block(self):
+        """H3: linking, renaming, ending, or unlinking an artifact moves the block mark of its older report; a row
+        write (updating only pages.updated) moves no block."""
+        self.fill_rows()
+        q = hub.q
+        old = self.reports[0]
+        page_id = hub.ins("INSERT INTO pages(keeper,name,title,created,updated,current_version) "
+                          "VALUES('manager','board','Sales board',?,?,1)", (T0 - 10, T0 - 10))
+        with patch.object(hub, "pages_open", return_value=True):
+            for moved, why, write in (
+                (True, "an artifact links to an old report", lambda: q(
+                    "INSERT INTO page_links(page,report,created) VALUES(?,?,?)", (page_id, old, T0))),
+                (True, "a linked artifact is renamed", lambda: q(
+                    "UPDATE pages SET title='Sales board v2' WHERE id=?", (page_id,))),
+                (True, "a linked artifact ends", lambda: q(
+                    "UPDATE pages SET ended=? WHERE id=?", (T0, page_id))),
+                (False, "a linked artifact's updated time moves (a row write)", lambda: q(
+                    "UPDATE pages SET updated=? WHERE id=?", (T0 + 5, page_id))),
+                (True, "the artifact link leaves", lambda: q(
+                    "DELETE FROM page_links WHERE page=? AND report=?", (page_id, old))),
+            ):
+                with self.subTest(why):
+                    self.changes("reports", write, moved, why)
+
 
 class Schema(RowsCase):
     def triggers(self):

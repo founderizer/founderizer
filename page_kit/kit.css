@@ -1,0 +1,595 @@
+/* Founderizer Artifact Kit styles (design section 17).
+ * - Dark-theme surfaces, text, and borders matching the Founderizer apps.
+ * - One accent: the keeper agent's colour via --accent (or --k-accent), used only for selected
+ *   states, chart bars/sparklines, and the soft top light. With no accent set, no light shows.
+ * - Cards are translucent white over the surface so they remain lighter even under the light.
+ * - Three checked data colours live in kit.js (COLORS); failure text uses --k-bad (word only).
+ * - Never uses the app's own marks: no Needs-you orange, no link/brand violet, no white primary
+ *   button, no green status dots, and no fixed-bottom controls.
+ */
+
+:root,
+.pg {
+  --bg: #161616;
+  --surface: rgba(255, 255, 255, .047);
+  --surface-raised: #262626;
+  --surface-input: #212121;
+  --surface-btn: #303030;
+  --surface-btn-hover: #393939;
+  --surface-tip: #2F2F2F;
+  --surface-pic: #2A2A2A;
+  --text: #E6E6E6;
+  --text-muted: #999999;
+  --text-subtle: #B8B8B8;
+  --text-placeholder: #777777;
+  --border: rgba(255, 255, 255, .075);
+  --border-input: rgba(255, 255, 255, .1);
+  --border-strong: rgba(255, 255, 255, .14);
+  --k-a: var(--accent, var(--k-accent, #D6D6D6));
+  --k-light: var(--accent, var(--k-accent, transparent));
+  --k-soft: color-mix(in srgb, var(--k-a) 17%, transparent);
+  --k-line: color-mix(in srgb, var(--k-a) 55%, transparent);
+  --k-bad: #e66767;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 13.5px/1.45 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.pg {
+  padding: 18px 20px 22px;
+  color: var(--text);
+  font-size: 13.5px;
+  line-height: 1.45;
+  animation: k-in .15s ease-out;
+  background: radial-gradient(75% 320px at 100% 0, color-mix(in srgb, var(--k-light) 15%, transparent), transparent 72%) no-repeat;
+}
+
+@keyframes k-in {
+  from { opacity: 0; }
+}
+
+.pg h1 {
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: -0.2px;
+  margin: 0 0 12px;
+  color: var(--text);
+}
+
+.pg h2 {
+  font-size: 15px;
+  font-weight: 600;
+  margin: 18px 0 8px;
+  color: var(--text);
+}
+
+.pg h3 {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-muted);
+  margin: 20px 0 9px;
+}
+
+.pg p {
+  margin: 0 0 10px;
+}
+
+.pg button,
+.pg input,
+.pg textarea,
+.pg select {
+  font: inherit;
+}
+
+.pg :focus-visible {
+  outline: 2px solid rgba(255, 255, 255, .55);
+  outline-offset: 1px;
+}
+
+.k-muted {
+  color: var(--text-muted);
+}
+
+.k-bad {
+  color: var(--k-bad);
+}
+
+.k-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.k-row h3 {
+  margin: 0;
+}
+
+.k-sp {
+  flex: 1;
+}
+
+/* Segmented tabs / chips */
+.k-chips {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--surface-raised);
+}
+
+.k-chips button {
+  border: 0;
+  background: none;
+  color: #C8C8C8;
+  font-size: 12.5px;
+  padding: 5px 12px;
+  border-radius: 6px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  transition: background-color .15s, color .15s;
+}
+
+.k-chips button:hover {
+  color: #FFFFFF;
+}
+
+.k-chips button.on {
+  background: var(--k-soft);
+  color: #FFFFFF;
+  box-shadow: inset 0 0 0 1px var(--k-line);
+}
+
+/* Buttons (never a white primary button) */
+.k-btn {
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 8px;
+  background: var(--surface-btn);
+  border: 1px solid var(--border-input);
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color .15s, border-color .15s, transform .12s ease-out;
+}
+
+.k-btn:active:not(:disabled) {
+  transform: scale(.98);
+}
+
+.k-btn:hover:not(:disabled) {
+  background: var(--surface-btn-hover);
+}
+
+.k-btn.on {
+  background: var(--k-soft);
+  border-color: var(--k-line);
+  color: #FFFFFF;
+}
+
+.k-btn:disabled {
+  opacity: .45;
+  cursor: default;
+}
+
+.k-link {
+  border: 0;
+  background: none;
+  color: var(--text-subtle);
+  font-size: 12.5px;
+  cursor: pointer;
+  padding: 2px 4px;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.k-link:hover {
+  color: var(--text);
+}
+
+/* Text inputs */
+.k-field {
+  height: 30px;
+  min-width: 0;
+  border-radius: 8px;
+  background: var(--surface-input);
+  border: 1px solid var(--border-input);
+  color: var(--text);
+  padding: 0 10px;
+  font-size: 13px;
+}
+
+.k-field::placeholder {
+  color: var(--text-placeholder);
+}
+
+.k-note {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.k-note .k-field {
+  flex: 1;
+}
+
+/* KPI tiles */
+.k-tiles {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 9px;
+  margin-top: 14px;
+}
+
+.k-tile {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 11px 13px 10px;
+  min-width: 0;
+}
+
+.k-tile .tv {
+  font-size: 22px;
+  font-weight: 600;
+  letter-spacing: -0.4px;
+  font-variant-numeric: tabular-nums;
+}
+
+.k-tile .tl {
+  font-size: 12.5px;
+  color: var(--text-muted);
+  margin-top: 1px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.k-tile .td {
+  font-size: 12.5px;
+  color: var(--text-subtle);
+  margin-top: 6px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.k-delta.up::before,
+.k-delta.down::before {
+  font-size: 8.5px;
+  margin-right: 4px;
+  vertical-align: 1.5px;
+}
+
+.k-delta.up::before {
+  content: "\25B2";
+  color: #9A9A9A;
+}
+
+.k-delta.down::before {
+  content: "\25BC";
+  color: #9A9A9A;
+}
+
+.k-spark {
+  display: block;
+  width: 100%;
+  height: 26px;
+  margin-top: 9px;
+  overflow: visible;
+}
+
+.k-spark .ln {
+  fill: none;
+  stroke: var(--k-a);
+  stroke-width: 1.6;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+  vector-effect: non-scaling-stroke;
+}
+
+.k-spark .ar {
+  fill: var(--k-soft);
+}
+
+/* Cards & charts */
+.k-card {
+  position: relative;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 12px 14px;
+}
+
+.k-card svg {
+  display: block;
+  width: 100%;
+}
+
+.k-bar {
+  fill: var(--c, color-mix(in srgb, var(--k-a) 32%, #3A3A3A));
+  cursor: pointer;
+  transition: opacity .15s, fill .15s;
+}
+
+.k-bar.last {
+  fill: var(--c, var(--k-a));
+}
+
+.k-bar:hover {
+  filter: brightness(1.25);
+}
+
+.k-card.picked .k-bar {
+  opacity: .3;
+}
+
+.k-card.picked .k-bar.on {
+  opacity: 1;
+  fill: var(--c, var(--k-a));
+}
+
+.k-tip {
+  position: absolute;
+  z-index: 2;
+  pointer-events: none;
+  transform: translate(-50%, -100%);
+  margin-top: -8px;
+  background: var(--surface-tip);
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  padding: 5px 9px;
+  font-size: 12.5px;
+  white-space: nowrap;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, .45);
+}
+
+.k-tip b {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.k-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--c, #777777);
+  margin-right: 7px;
+  flex: none;
+}
+
+.k-state {
+  display: inline-flex;
+  align-items: center;
+}
+
+/* Pictures as choices: picture opens whole, caption picks */
+.k-pics {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(140px, 184px));
+  gap: 9px;
+  margin-top: 10px;
+}
+
+.k-pic {
+  border: 1px solid var(--border-input);
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--surface-pic);
+  transition: border-color .15s, background-color .15s;
+}
+
+.k-pic-see {
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: zoom-in;
+}
+
+.k-pic img {
+  display: block;
+  width: 100%;
+  aspect-ratio: 1;
+  object-fit: contain;
+}
+
+.k-pic-word {
+  display: block;
+  width: 100%;
+  padding: 7px 10px 8px;
+  border: 0;
+  border-top: 1px solid rgba(255, 255, 255, .08);
+  background: none;
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color .15s;
+}
+
+.k-pic-word:hover {
+  background: rgba(255, 255, 255, .05);
+}
+
+.k-pic.on {
+  border-color: var(--k-a);
+  box-shadow: 0 0 0 1px var(--k-a);
+  background: var(--k-soft);
+}
+
+.k-view {
+  position: absolute;
+  left: 0;
+  right: 0;
+  z-index: 5;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 10px;
+  background: rgba(14, 14, 14, .94);
+  cursor: zoom-out;
+  animation: k-in .15s ease-out;
+}
+
+.k-view img {
+  display: block;
+  max-width: min(88%, 560px);
+  border-radius: 10px;
+}
+
+.k-view span {
+  color: #C8C8C8;
+  font-size: 12.5px;
+}
+
+/* Meters & change highlight */
+.k-meter {
+  height: 4px;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, .09);
+  overflow: hidden;
+}
+
+.k-meter i {
+  display: block;
+  height: 100%;
+  border-radius: 2px;
+  background: var(--k-a);
+  transform-origin: left;
+  transform: scaleX(var(--v, 0));
+  transition: transform .3s ease-out;
+}
+
+.k-flash {
+  animation: k-flash .3s ease-out;
+}
+
+@keyframes k-flash {
+  from { background-color: rgba(255, 255, 255, .07); }
+}
+
+/* Sortable / filterable tables */
+.k-tbl-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 9px;
+}
+
+.k-tbl-bar .k-field {
+  flex: 1;
+  max-width: 280px;
+}
+
+.k-tblwrap {
+  border-radius: 12px;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  margin-top: 9px;
+}
+
+.k-tbl {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+  background: var(--surface);
+}
+
+.k-tbl th {
+  text-align: left;
+  font-weight: 500;
+  color: var(--text-muted);
+  font-size: 12px;
+  padding: 0;
+}
+
+.k-tbl th button {
+  border: 0;
+  background: none;
+  color: inherit;
+  font-size: 12px;
+  padding: 8px 13px 6px;
+  cursor: pointer;
+  width: 100%;
+  text-align: inherit;
+}
+
+.k-tbl th button:hover {
+  color: var(--text);
+}
+
+.k-tbl td {
+  padding: 7px 13px;
+  border-top: 1px solid var(--border);
+  font-variant-numeric: tabular-nums;
+}
+
+.k-tbl tr.k-clickable {
+  cursor: pointer;
+}
+
+.k-tbl tr.k-clickable:hover td {
+  background: rgba(255, 255, 255, .03);
+}
+
+.k-tbl .num {
+  text-align: right;
+}
+
+.k-tbl .mu {
+  color: var(--text-muted);
+}
+
+.k-empty {
+  padding: 12px 13px;
+  color: var(--text-muted);
+  background: var(--surface);
+  font-size: 13px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pg,
+  .k-flash,
+  .k-view {
+    animation: none;
+  }
+
+  .k-btn,
+  .k-bar,
+  .k-meter i,
+  .k-chips button,
+  .k-pic,
+  .k-pic-word {
+    transition: none;
+  }
+}
+
+@media (max-width: 520px) {
+  .k-tiles {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .k-pics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}

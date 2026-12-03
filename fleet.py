@@ -4411,7 +4411,8 @@ CHAT_SIGNAL = "New fleet messages. Call read_messages now."     # the helper's s
 # chat only. Until then the hub serves them to no chat, and an allowed name that no server lists does nothing.
 CHAT_TOOLS = ("read_messages", "tell_owner", "message_owner", "message_agent", "see_responsibilities", "recall",
               "start_task", "request_secret", "search_history", "read_history", "read_attachment",
-              "keep_instruction", "end_standing", "set_kpi", "see_history")
+              "keep_instruction", "end_standing", "set_kpi", "see_history",
+              "share_page", "page_data", "read_page", "end_page")
 def chat_instructions(agent, conf):
     """The instructions of an owner chat, the head of its start text (chat_command, standing_text)."""
     prompt = (f'You are {agent}, speaking directly with the owner in this agent\'s chat. '
@@ -13338,6 +13339,10 @@ BROWSER_MCP_ARGS = ["--categoryNetwork=false", "--javascriptEvaluation=false", "
                     "--categoryExperimentalWebmcp=false", "--categoryPwa=false"]
 BROWSER_MCP_SETTINGS = {"CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS": "1", "CHROME_DEVTOOLS_MCP_NO_CONFIG_DISCOVERY": "1",
                         "CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS": "1"}
+# The variable that gives browser-socket.cjs the broker's socket (browser_socket_path). It is a setting of the server,
+# so lifecycle.mcp_start must pass it on: a name of lifecycle.SETTING_REFUSED (FLEET_..., 2 December 2026) stopped every
+# browser task's server before its start.
+BROWSER_SOCKET_SETTING = "BROWSER_CDP_SOCKET"
 # The tools that this pin gives with these flags, each with the SHA-256 of its input schema as canonical JSON
 # (tool_schema_hash). A server that gives another tool, or another input for one, gives no browser
 # (browser_tools_fault): Codex runs this server's tools without asking, and Claude Code's list names each one.
@@ -13938,7 +13943,7 @@ def browser_tool(port):
     package, its DevTools port and its flags, and its fixed variables as settings."""
     return {"custom": True, "package": dict(BROWSER_MCP_PACKAGE), "browser_socket": True,
             "args": ["--wsEndpoint", "ws://fleet-browser.invalid/devtools/browser/fleet"] + BROWSER_MCP_ARGS,
-            "settings": dict(BROWSER_MCP_SETTINGS, FLEET_CDP_SOCKET=browser_socket_path()), "tools": browser_tools()}
+            "settings": dict(BROWSER_MCP_SETTINGS, **{BROWSER_SOCKET_SETTING: browser_socket_path()}), "tools": browser_tools()}
 
 
 def tool_schema_hash(schema):

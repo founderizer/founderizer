@@ -31,32 +31,36 @@ def load_tests(loader, _tests, _pattern):
 
 
 class PageGuard(DrawsCase):
-    """pages_open() stays closed on a keyless hub, with a broken key, or while any enrolled app omits 'pages'."""
+    """Mac-first pages_open(): closed on a keyless hub, with a broken key, or while the owner's computer omits 'pages';
+    opens as soon as the computer advertises 'pages' with a valid owner key, even if an enrolled phone does not."""
 
-    def test_pages_open_requires_valid_owner_key_and_all_apps(self):
+    def test_pages_open_requires_valid_owner_key_and_computer_draws_mac_first(self):
         self.assertIn("pages", hub.APP_DRAWS)
         self.assertFalse(hub.pages_open())
-        # H6: on a keyless hub, apps_draw('pages') is True after computer sends header, yet pages_open() stays False
+        # H6: on a keyless hub, computer_draws('pages') is True after computer sends header, yet pages_open() stays False
         self.read(source=MAC, draws="need_pictures,pages", present=True)
-        self.assertTrue(hub.apps_draw("pages"))
+        self.assertTrue(hub.computer_draws("pages"))
         self.assertFalse(hub.pages_open())
 
-        # Enrolling a phone (before registering the computer key) + registering the computer key
+        # Enrolling a phone (which does NOT advertise 'pages') + registering the computer key
         phone_key = self.enrolled()
         self.keyed(KEY)
         self.assertFalse(hub.pages_open())      # old keyless draw row no longer matches the new key
-        self.read(source=MAC, token=KEY, draws="need_pictures,pages", present=True)
-        self.assertFalse(hub.pages_open())      # enrolled phone has not advertised 'pages' yet
-
-        # Phone sending only need_pictures keeps pages_open() closed; sending pages opens it
         self.read(source=PHONE, token=phone_key, draws="need_pictures", path="/ui/mobile")
-        self.assertFalse(hub.pages_open())
-        self.read(source=PHONE, token=phone_key, draws="need_pictures,pages", path="/ui/mobile")
+        self.assertFalse(hub.pages_open())      # computer has not advertised 'pages' with its key yet
+
+        # Mac-first: once the computer sends 'pages' with its key, pages_open() opens even though phone omits 'pages'
+        self.read(source=MAC, token=KEY, draws="need_pictures,pages", present=True)
+        self.assertFalse(hub.apps_draw("pages"))    # phone still omits 'pages'
         self.assertTrue(hub.pages_open())
 
         # A broken owner key file closes the guard immediately
         with patch.object(hub, "owner_key", return_value=dict(hub.OWNER_KEY_BROKEN)):
             self.assertFalse(hub.pages_open())
+
+        # Computer dropping 'pages' closes the guard again
+        self.read(source=MAC, token=KEY, draws="need_pictures", present=True)
+        self.assertFalse(hub.pages_open())
 
 
 class PageStore(DrawsCase):

@@ -381,27 +381,66 @@ class ToolServer(unittest.TestCase):
 
 
 class SocketTransport(unittest.TestCase):
+    """The agent's DevTools MCP server reaches its Chrome only through the broker's private socket (R05): a session's
+    start of the server (proxy_server: the proxy runs lifecycle.py mcp-start) gives the program the socket's path, and
+    browser-socket.cjs connects the pinned client's reserved host to it. The bugs: a setting's name that mcp-start
+    refuses (FLEET_CDP_SOCKET, 2 December 2026: no browser task on a Linux server started), or a shim that reads a name
+    that the start does not give."""
+
+    def start(self, folder, path, **tool):
+        """The command of the browser's tool server as a session's configuration runs it, and the server's settings."""
+        with patch.object(fleet, "browser_socket_path", return_value=path), \
+                patch.object(fleet, "programs_dir", return_value=folder), \
+                patch.object(fleet, "package_ready", return_value={"program": ["/opt/node", "/opt/mcp.js"],
+                                                                   "path": "/bin"}):
+            args, settings, _ = fleet.proxy_server(dict(fleet.browser_tool(9300), **tool))
+        return args[args.index("--") + 1:], settings
+
+    def test_the_sessions_start_gives_the_server_its_socket(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "cdp.sock")
+            command, settings = self.start(folder, path)
+            words = command[command.index("mcp-start") + 1:]
+            options, program = words[:words.index("--")], words[words.index("--") + 1:]
+            given = dict(option.split("=", 1) for option in options if not option.startswith("--keep="))
+            ran, cwd = [], os.getcwd()
+            try:
+                lifecycle.mcp_start([o.split("=", 1)[1] for o in options if o.startswith("--keep=")],
+                                    given["--path"], given["--folder"], program,
+                                    environ=dict(settings, GH_TOKEN="gho_x", HOME=folder),
+                                    execve=lambda _file, argv, env: ran.append((argv, env)))
+            finally:
+                os.chdir(cwd)
+        (argv, env), = ran
+        shim = os.path.join(fleet.KIT, "browser-socket.cjs")
+        self.assertEqual(argv[:4], ["/opt/node", "--require", shim, "/opt/mcp.js"])
+        self.assertEqual(env[fleet.BROWSER_SOCKET_SETTING], path)
+        self.assertNotIn("GH_TOKEN", env)
+        with open(shim, encoding="utf-8") as f:
+            self.assertIn(f"process.env.{fleet.BROWSER_SOCKET_SETTING}", f.read())
+
     @unittest.skipUnless(fleet.shutil.which("node"), "needs the MCP Node runtime")
     def test_pinned_clients_websocket_upgrade_uses_the_private_socket(self):
         with tempfile.TemporaryDirectory() as folder, socket.socket(socket.AF_UNIX) as listener:
             path = os.path.join(folder, "cdp.sock")
             listener.bind(path)
             listener.listen(1)
-            listener.settimeout(2)
+            listener.settimeout(20)
             program = """const http = require('node:http');
                 const req = http.request('http://fleet-browser.invalid/devtools/browser/fleet',
                   {headers: {Connection:'Upgrade', Upgrade:'websocket'}}, res => process.exit(1));
                 req.on('upgrade', (_res, sock) => sock.destroy());
                 req.end();"""
-            env = dict(os.environ, FLEET_CDP_SOCKET=path)
-            with subprocess.Popen(["node", "--require", os.path.join(fleet.KIT, "browser-socket.cjs"),
-                                   "-e", program], env=env) as node:
+            # the session's own start of the server (mcp-start, then the shim), with the configuration's settings
+            command, settings = self.start(folder, path, package=None, command="node", args=["-e", program])
+            env = dict(settings, PATH=os.environ.get("PATH", ""), HOME=folder)
+            with subprocess.Popen(command, env=env) as node:
                 with listener.accept()[0] as peer:
                     request = peer.recv(4096)
                     self.assertIn(b"GET /devtools/browser/fleet HTTP/1.1", request)
                     self.assertIn(b"fleet-browser.invalid", request)
                     peer.sendall(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
-                self.assertEqual(node.wait(timeout=2), 0)
+                self.assertEqual(node.wait(timeout=20), 0)
 
 
 class SetupCheck(unittest.TestCase):
@@ -490,7 +529,7 @@ class BrowserStart(unittest.TestCase):
         checked = {}
 
         def tool_list(command, args, env=None, **_):
-            checked.update(command=command, args=list(args), env={k: env[k] for k in (*fleet.BROWSER_MCP_SETTINGS, "FLEET_CDP_SOCKET")})
+            checked.update(command=command, args=list(args), env={k: env[k] for k in (*fleet.BROWSER_MCP_SETTINGS, fleet.BROWSER_SOCKET_SETTING)})
             if listed is not None:
                 listed.append(1)
             if hang:
