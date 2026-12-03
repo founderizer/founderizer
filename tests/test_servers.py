@@ -827,6 +827,61 @@ class Servers(OwnerAPI):
         self.assertEqual(self.ask_signin(runtime=None)[0], 400)
         self.assertEqual(self.count("signin_jobs"), 0)
 
+    def test_a_sign_in_that_ended_failed_ends_the_job_that_waits_for_it(self):
+        """The sign-in step of an install or a preparation waits for the hub's sign-in that its prompt names (server.py
+        claude_sign_in). A sign-in that ended failed, by its helper's report (a code that the provider refused, a
+        login that stopped) or by the hub's limit, left that job at needs_owner for a quarter of an hour, while the
+        app had no sign-in to show. Now the job fails at once with the sign-in's own words, and its service's next word
+        is refused (server.py then ends its wait). timed_out goes with a sign-in that only waited for the owner."""
+        self.joined()
+        job = self.add_agent()[1]["job"]
+        self.helper_reports()
+        for how in ("its helper", "the hub's limit"):
+            with self.subTest(how=how):
+                status, started = self.ask_signin()
+                self.assertEqual(status, 200, started)
+                lid, path = started["login"]["id"], f"/server/mini/jobs/{job}"
+                prompt = {"kind": "signin", "purpose": "claude_login", "agent": "scout", "login": lid}
+                self.assertEqual(self.service(path, {"state": "needs_owner", "step": "sign_in",
+                                                     "detail": "Sign Scout in.", "prompt": prompt})[0], 200)
+                if how == "its helper":
+                    with hub.LOCK:
+                        hub.login_report("scout", lid, hub.login_input({"state": "failed",
+                                                                        "detail": "The code was not accepted."}))
+                    words, timed_out = "The code was not accepted.", False
+                else:                           # the owner did not finish it in time
+                    hub.q("UPDATE signin_jobs SET state='needs_owner' WHERE id=?", (lid,))
+                    with hub.LOCK:
+                        hub.expire_logins(hub.now() + hub.LOGIN_LIFE + 1)
+                    words = f"The sign-in was not finished in {hub.LOGIN_LIFE // 60} minutes. Start it again."
+                    timed_out = True
+                shown = self.servers()[1]["mini"]["job"]
+                self.assertEqual((shown["id"], shown["state"], shown["step"], shown["detail"], shown["timed_out"]),
+                                 (job, "failed", "sign_in", words, timed_out))
+                self.assertEqual(self.service(path, {"state": "running", "step": "sign_in"})[0], 409)
+                status, again = self.add_agent()            # Try again: the install's job again
+                self.assertEqual(status, 200, again)
+                job = again["job"]
+
+    def test_a_new_agent_on_a_linux_server_gets_no_name_too_long_for_its_os_user(self):
+        """On Linux an agent runs as its own OS user, fleet-<name>, of at most 32 characters, so its name has at most
+        26 (hub.AGENT_OS_USER, as a move and a manager's rename have it), while an agent's name may have 31
+        (AGENT_NAME). Add agent took a longer name there: team.json was committed, the install job failed at its
+        user, and that install that had stopped kept the agent from a rename. Now the name is refused before the
+        commit, with no job, and a name of 26 characters is taken."""
+        self.fresh_fleet()
+        self.joined("spare", "linux", source=NEW, user="fleet")
+        for name in ("a" * 27, "a" * 31):
+            status, refused = self.add_agent(server="spare", agent=name, runtime="codex")
+            self.assertEqual((status, refused.get("error")),
+                             (409, f"The name {hub.shown_name(name)} is too long for a user account of its own on "
+                                   f"spare: choose a name of at most 26 characters."), name)
+        self.assertEqual(list(self.origin_team()["agents"]), ["manager"])
+        self.assertEqual(hub.q("SELECT id FROM server_jobs"), [])
+        status, receipt = self.add_agent(server="spare", agent="a" * 26, runtime="codex")
+        self.assertEqual(status, 200, receipt)
+        self.assertEqual(self.origin_team()["agents"]["a" * 26]["machine"], "spare")
+
     def test_a_sign_in_of_the_other_runtime_is_refused_and_not_handed_back(self):
         """The owner can have started a sign-in on the Machines page. One for the runtime this job wants is that
         job's sign-in; one for the other runtime is refused, because the job waits for its own runtime."""
@@ -1913,6 +1968,73 @@ class ServerService(Servers):
         self.assertEqual(self.servers()[1]["mini"]["job"]["state"], "done")
         self.assertFalse((self.home / ".fleet" / "codex-login.log").exists())
         self.assertEqual(self.becomes(logins[0].argv)[0], "fleet-scout")
+
+    def test_a_codex_login_that_this_service_may_not_signal_still_ends_and_leaves_no_log(self):
+        """On Linux the login runs through sudo as the agent's own user, and this service may not signal it: its
+        terminate() raises PermissionError. That error took the place of the job's own end, a sign-in that was made
+        or its timeout, as "The server service failed", and the log with the link and the code stayed. Now the
+        agent's own user ends the login, as at the start of the step, and the job ends as its sign-in did."""
+        self.join_linux()
+
+        class Login:
+            def __init__(inner, argv, stdout=None, **_):
+                inner.argv = argv
+                __import__("os").write(stdout, b"https://auth.openai.com/codex/device\nEnter ABCD-12345\n")
+
+            def poll(inner):
+                return None             # sudo's child: it runs on as far as this service can tell
+
+            def terminate(inner):
+                raise PermissionError(1, "Operation not permitted")
+        svc = self.service(life=FakeLife(signed_in=False, after=10 ** 6))
+        svc.popen = lambda argv, **kw: Login(argv, **kw)
+        stop = 'cd "$HOME" && ' + self.mod.onboard.STOP_CODEX_LOGIN
+        real, signs_in = svc.post, []
+
+        def post(job_row, state, step, detail, prompt=None, quiet=False, timed_out=False):
+            if state == "needs_owner" and signs_in:
+                svc.life.signed_in = True       # the owner signs in with the link and the code
+            return real(job_row, state, step, detail, prompt=prompt, quiet=quiet, timed_out=timed_out)
+        svc.post = post
+        for signed, ends in ((False, ("failed", "sign_in", True)), (True, ("done", "sign_in", False))):
+            self.commands.clear()
+            signs_in[:] = [True] if signed else []
+            self.assertEqual(self.add_agent(runtime="codex")[0], 200)       # the second time: Try again
+            svc.loop(rounds=1)
+            shown = self.servers()[1]["mini"]["job"]
+            self.assertEqual((shown["state"], shown["step"], shown["timed_out"]), ends, shown)
+            self.assertNotIn("server service failed", shown["detail"] or "")
+            self.assertFalse((self.home / ".fleet" / "codex-login.log").exists())
+            self.assertEqual([user for argv, _cwd, user in self.commands if argv[-1:] == [stop]],
+                             ["fleet-scout", "fleet-scout"])       # at the start of the step, and at its end
+
+    def test_a_sign_in_that_failed_ends_the_services_wait_at_once(self):
+        """The service waits at the sign-in step for the owner's sign-in, at most 15 minutes, and takes no other job
+        of its server meanwhile. A sign-in of the hub that ended failed held it there all that time: the wait read
+        only the machine's reading. Now it also looks every SIGN_IN_JOB_LOOK seconds at whether the hub still has its
+        job open; the hub ended it with the sign-in's words (hub.sign_in_job_failed), so the wait ends at the next
+        look, and the job keeps the hub's words."""
+        self.join_linux()
+        svc = self.service(life=FakeLife(signed_in=False, after=10 ** 6))
+        job = self.add_agent()[1]["job"]
+        self.helper_reports()
+        real, ended = svc.sleep, []
+
+        def sleep(seconds):         # the agent's helper reports that the sign-in failed, while the service waits
+            row = hub.q1("SELECT id FROM signin_jobs WHERE agent='scout'")
+            if row and not ended and hub.q1("SELECT state FROM server_jobs WHERE id=?", (job,))["state"] == "needs_owner":
+                ended.append(svc.clock())
+                with hub.LOCK:
+                    hub.login_report("scout", row["id"], hub.login_input({"state": "failed",
+                                                                          "detail": "The code was not accepted."}))
+            real(seconds)
+        svc.sleep = sleep
+        svc.loop(rounds=1)
+        shown = self.servers()[1]["mini"]["job"]
+        self.assertEqual((shown["id"], shown["state"], shown["step"], shown["detail"], shown["timed_out"]),
+                         (job, "failed", "sign_in", "The code was not accepted.", False))
+        self.assertTrue(ended)
+        self.assertLess(svc.clock() - ended[0], self.mod.SIGN_IN_JOB_LOOK + self.mod.POLL + 5)
 
     def test_a_job_this_server_does_not_know_asks_for_an_update_in_his_words(self):
         """A job's kind is the hub's own id ("archive" here, which no server knows), never his word: a server too old

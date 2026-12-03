@@ -121,6 +121,8 @@ class PageStore(DrawsCase):
         self.assertEqual(hub.page_bytes(sha, len(html)), html)
 
     def test_agent_rename_remove_and_person_remove(self):
+        """A person's removal blanks their rows and shares; an agent's removal moves its artifacts to the agent above
+        it (a free name on a clash), ends its shares and the links of its reports, and keeps another agent's links."""
         with hub.transaction():
             p1 = hub.DB.execute(
                 "INSERT INTO pages(keeper,name,title,created,updated,current_version) VALUES('wes','board','W',1,1,1)"
@@ -155,11 +157,21 @@ class PageStore(DrawsCase):
         self.page("lena", f"board-{p1}")
         with hub.transaction():
             hub.DB.execute("INSERT INTO page_shares(page,agent,level,created) VALUES(?,'lena','open',1)", (p1,))
+            report = hub.DB.execute("INSERT INTO owner_reports(text,about,created,agent) VALUES('Done','',1,'wes')"
+                                    ).lastrowid
+            hub.DB.execute("INSERT INTO page_links(page,report,created) VALUES(?,?,1)", (p1, report))
+            other = hub.DB.execute("INSERT INTO owner_reports(text,about,created,agent) VALUES('Mine','',1,'lena')"
+                                   ).lastrowid
+            hub.DB.execute("INSERT INTO page_links(page,report,created) VALUES(?,?,1)", (p2, other))
             hub.remove_rows("wes", 20.0, above="lena")
         moved = hub.q1("SELECT keeper, name FROM pages WHERE id=?", (p1,))
         self.assertEqual((moved["keeper"], moved["name"]), ("lena", f"board-{p1}-2"))
         self.assertEqual(hub.q("SELECT * FROM page_shares WHERE agent='wes'"), [])
         self.assertEqual(hub.q("SELECT * FROM page_shares WHERE page=? AND agent IS NOT NULL", (p1,)), [])
+        # its reports go, and their ids are free for the next report: the artifact's link to one goes with it
+        # (the Vault area's read), or the artifact would stand under the next report that takes the id
+        self.assertEqual(hub.q("SELECT * FROM page_links WHERE report=?", (report,)), [])
+        self.assertEqual([r["page"] for r in hub.q("SELECT page FROM page_links WHERE report=?", (other,))], [p2])
 
     def team(self, **lines):
         """Agents of the test's team, each with the agent that it reports to (None: the manager's line)."""

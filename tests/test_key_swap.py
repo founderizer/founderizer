@@ -4469,8 +4469,7 @@ class Installer(unittest.TestCase):
         """The key swap and the vault program's source (keyed on a joined server, local on the hub's machine) come
         right after the vault, and an install goes on when either stops."""
         join, hub_sh = (Path(hubsetup.KIT, name).read_text() for name in ("join.sh", "hub.sh"))
-        self.assertIn('    vault_broker "/home/$WORKER/fleet-server"\n    vault_source "/home/$WORKER/fleet-server"\n'
-                      '    key_swap "/home/$WORKER/fleet-server"\n', join)
+        self.assertIn('    vault_broker "$ROOT_KIT"\n    vault_source "$ROOT_KIT"\n    key_swap "$ROOT_KIT"\n', join)
         for text, source in ((join, "keyed"), (hub_sh, "local")):
             self.assertIn('hubsetup.py" key-swap </dev/null \\\n        || say "the install goes on, and this', text)
             self.assertIn(f'hubsetup.py" vault-source --source {source} </dev/null \\\n        || say "the install '

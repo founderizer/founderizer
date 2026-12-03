@@ -1641,11 +1641,15 @@ host.
     that gives a hub that runs one server for all (`hubsetup.py one-server`) runs from root's own clone, and it clones
     the server service's checkout from the hub's own bare repository by its path, never over `git://`, which proves no
     server; only then is that checkout's origin the `git://` address.
-    **An installer that runs again** on a server runs root steps from the checkout of the service's own user: on the
-    hub's server the agents' users and their list, and where agents share it the vault, the key swap and the outgoing
-    gate (`hub.sh`); on a joined server also the firewall and the hardening (`join.sh`). If that user is broken into, root
-    runs that user's code, and on the hub's server it can read the vault's store. The second claim of a lost Mac
-    (`HUB-INSTALL.md`) is such a run. The check of a later update of the checkout is that user's program too.
+    **An installer that runs again** on a server runs its root steps from a copy of root's own, never from the
+    checkout of the service's own user (3 December 2026): `hub.sh` from the copy that it runs from, as its firewall
+    step did before, and `join.sh` from a clone that root makes from the hub in a folder of its own, which goes when the
+    line ends (`root_kit`). Until then root ran that user's `hubsetup.py` there (on the hub's server the agents' users
+    and their list, the vault, the key swap and the outgoing gate; on a joined server also the firewall and the
+    hardening), so a break-in of that user became root at the next run, such as the second claim of a lost Mac
+    (`HUB-INSTALL.md`). A joined server's clone of root comes from the hub with no check by a release key, as its
+    first checkout does (above). The check of a later update of the service's checkout is that user's program, and it
+    decides only what that user runs.
 
 29. **The hub's ports on a server that also runs agents.** The hub listens on its port (8765, or the port of `hub.sh
     --port`) and its git service on 9418, as the hub's user, and the connect gate on 127.0.0.1:8767, as its own user.

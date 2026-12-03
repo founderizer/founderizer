@@ -589,8 +589,10 @@ class Install(unittest.TestCase):
             return self.sshd if path.read_bytes() == ports.SSHD_AGENTS_TEXT.encode() else self.sshd_other
         if argv[:2] == ["systemctl", "try-reload-or-restart"]:
             return self.reload
-        if argv == ["sshd", "-T"]:
+        if argv == ports.SSHD_READ:      # a server with a Match block answers `sshd -T` only for a connection
             return self.sshd_reading or (0, self.sshd_settings, "")
+        if argv[:2] == ["sshd", "-T"]:
+            return 255, "", ""
         return 0, "", ""
 
     def install(self, **more):
@@ -688,7 +690,7 @@ class Install(unittest.TestCase):
         # a run that writes nothing still checks and reloads: sshd -T reads the files, not the running sshd, which a
         # reload that failed before left with the settings of before (the Door area's read of 4b1673182)
         self.assertEqual([argv for argv in self.calls if argv[0] == "sshd" or "try-reload-or-restart" in argv],
-                         [["sshd", "-t"], ["systemctl", "try-reload-or-restart", "ssh.service"], ["sshd", "-T"]])
+                         [["sshd", "-t"], ["systemctl", "try-reload-or-restart", "ssh.service"], ports.SSHD_READ])
         self.reload = (1, "", "Job for ssh.service failed because the control process exited with error code.\n")
         with self.assertRaisesRegex(ports.SSHRefused, "sshd did not take its settings again .*Job for ssh.service "
                                                       "failed.*may still let an agent user log in"):

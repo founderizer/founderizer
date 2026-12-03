@@ -876,6 +876,38 @@ class Devices(test_ui_api.OwnerAPI):
             self.assertEqual(status, 403, again)
             self.assertNotIn(OTHER, json.dumps(hub.TEAM))
 
+    def test_a_new_phone_takes_its_key_when_its_code_ends_during_the_save_or_its_name_has_old_wrong_codes(self):
+        """enroll_new_device checks the code (its time, the wrong codes of the address), commits the new device in
+        team.json (a git commit and its push, which can take long), and then gives the key (enroll_device). That
+        second step read the clock again, and counted the wrong codes of the device's name: a code whose time ended
+        during the commit, or a name whose earlier device had five wrong codes in the hour (a removal through git or a
+        restore takes none of its rows), got 403 or 429, with the device left in team.json and no key. Now the code
+        that was checked gives the key while it is unused, and the new device starts with no wrong code."""
+        real_now = hub.now
+        for case in ("the code's time ends during the save", "the name has the wrong codes of an earlier device"):
+            with self.subTest(case=case), self.team_saves({}):
+                later = [0.0]
+                made = self.new_code()[1]["code"]
+                saving = hub.save_integration
+
+                def slow(*args, **kwargs):
+                    answer = saving(*args, **kwargs)
+                    if case.startswith("the code's"):
+                        later[0] = hub.DEVICE_CODE_LIFE + 60     # the commit and its push outlast the code
+                    return answer
+                if case.startswith("the name"):
+                    for _ in range(hub.DEVICE_TRIES):
+                        hub.q("INSERT INTO owner_device_tries(device,ts) VALUES('iphone',?)", (real_now(),))
+                with patch.object(hub, "save_integration", slow), \
+                        patch.object(hub, "now", lambda: real_now() + later[0]):
+                    status, got = self.enroll(made)
+                self.assertEqual((status, got.get("device")), (200, "iphone"), got)
+                self.assertEqual(hub.TEAM["owner_devices"], {"iphone": {"label": "iPhone", "address": PHONE}})
+                self.assertEqual(self.call("/ui/mobile", source=PHONE, token=got["key"])[0], 200)
+                self.assertIsNone(hub.q1("SELECT 1 FROM owner_device_tries WHERE device='iphone'"))
+                self.assertEqual(self.enroll(made, source=OTHER)[0], 403)        # the code went with this phone
+                hub.q("DELETE FROM owner_device_tries")
+
     def test_a_second_phone_is_iphone_2(self):
         with self.team_saves({"iphone": {"label": "iPhone", "address": PHONE}}):
             status, got = self.enroll(self.new_code()[1]["code"], source=OTHER)

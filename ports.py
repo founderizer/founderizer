@@ -95,6 +95,9 @@ SUDOERS = "/etc/sudoers.d/founderizer-ports"
 AGENT_GROUP = "fleet-agents"            # hubsetup.AGENT_GROUP: every agent user of this server, and nobody else
 SSHD_DIR = "/etc/ssh/sshd_config.d"     # hubsetup.SSHD_DIR: sshd's own folder of files
 SSHD_AGENTS = SSHD_DIR + "/10-founderizer-agents.conf"
+# sshd's own reading of its settings, for one connection (hubsetup.SSHD_READ): with a Match block in sshd_config,
+# `sshd -T` with no connection can answer with no settings at all
+SSHD_READ = ["sshd", "-T", "-C", "user=root,host=localhost,addr=127.0.0.1"]
 SSHD_AGENTS_TEXT = ("# Founderizer: no agent user logs in by SSH on the hub's server (ports.py). An agent's user owns its\n"
                     "# home, so a key of its own in ~/.ssh would else let it log in, also when the rule of the hub's\n"
                     "# ports did not load and the port has no rule. Root's: `ports.py install` writes it.\n"
@@ -873,7 +876,7 @@ def sshd_words(code, out, err):
 def sshd_denies(run):
     """(True, "") when sshd's own reading of its settings (`sshd -T`) denies the agents' group, (False, "") when it
     does not, and (None, sshd's words) when it cannot say."""
-    code, out, err = run(["sshd", "-T"])
+    code, out, err = run(SSHD_READ)
     if code != 0:
         return None, sshd_words(code, out, err)
     for line in (out or "").lower().splitlines():

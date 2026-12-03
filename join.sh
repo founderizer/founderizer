@@ -54,6 +54,7 @@ PACKAGES="git tmux python3 curl ca-certificates ufw unattended-upgrades sudo tzd
 MAC_USER=""     # the user that will run a Mac's agents
 USER_PATH=""    # that user's PATH
 REBOOT_TIME=""  # FLEET_REBOOT_TIME: this server's own restart time (UTC, HH:MM) for the fleet patch policy, or none
+ROOT_KIT=""     # root's own clone of the fleet's code, which the steps that run as root run from (root_kit)
 ready=yes       # what the last step, verify, answered about this machine
 # Seconds that each apt-get waits for the package lock: a new server runs its first updates for about 9 minutes after
 # its first boot, and they hold it (hubsetup.py's APT_LOCK_WAIT).
@@ -79,7 +80,8 @@ apt_update() {
 # it is gone while that service is stopped: on Ubuntu 24.04, from a start of the server to its first SSH connection,
 # which is where a line that runs in the server's own console finds it. This makes the folder as the service makes
 # it, and only on a server that has sshd. hubsetup.py's sshd_folder does the same for the firewall and the hardening,
-# and hub.sh has the same function.
+# and hub.sh has the same function. The read names a connection (-C, as hubsetup.py's SSHD_READ): an sshd_config with
+# a Match block can else answer `sshd -T` with no settings at all, and the port is never a setting of a Match block.
 SSHD_RUN=/run/sshd
 sshd_folder() {
     command -v sshd >/dev/null 2>&1 || return 0
@@ -128,27 +130,28 @@ fail for a moment: run the line again."
     i=0
     while [ ! -d "/run/user/$uid" ] && [ "$i" -lt 30 ]; do sleep 1; i=$((i + 1)); done
     sshd_folder
-    ports=$(sshd -T 2>/dev/null | awk '$1 == "port" {print $2}' | sort -u)
+    ports=$(sshd -T -C user=root,host=localhost,addr=127.0.0.1 2>/dev/null | awk '$1 == "port" {print $2}' | sort -u)
     first=$(printf '%s\n' "$ports" | head -n 1)
     checkout "/home/$WORKER/fleet-server" as_worker
     printf '%s\n' "$code" | as_worker env FLEET_REPO_USED="$REPO" python3 "/home/$WORKER/fleet-server/server.py" join \
         --hub "$HUB" --kind linux --ssh-port "${first:-22}"
     hub_time
+    root_kit
     # The firewall and the hardening before the security updates: the first updates of a new server can wait about 9
     # minutes for apt's lock, and until the firewall step its SSH answered the whole internet (point 7 of the review of
     # 20 November 2026). The updates stay before the agents' steps: they end that first run of apt, whose lock the
     # vault's own install would wait for, and they write the update settings and the patch policy before the agents'
-    # steps, which can stop the join.
-    firewall "/home/$WORKER/fleet-server"
-    harden "/home/$WORKER/fleet-server"
+    # steps, which can stop the join. Each step that runs as root runs root's own clone (root_kit).
+    firewall "$ROOT_KIT"
+    harden "$ROOT_KIT"
     updates
     current "/home/$WORKER/fleet-server" as_worker
-    agent_helper "/home/$WORKER/fleet-server"
-    agent_users "/home/$WORKER/fleet-server"
-    vault_broker "/home/$WORKER/fleet-server"
-    vault_source "/home/$WORKER/fleet-server"
-    key_swap "/home/$WORKER/fleet-server"
-    egress "/home/$WORKER/fleet-server"
+    agent_helper "$ROOT_KIT"
+    agent_users "$ROOT_KIT"
+    vault_broker "$ROOT_KIT"
+    vault_source "$ROOT_KIT"
+    key_swap "$ROOT_KIT"
+    egress "$ROOT_KIT"
     if [ "${FLEET_VERIFY:-}" = caller ]; then
         # The app runs the checks itself right after the line, in the form it reads (verify --json): a minute saved.
         say "the app goes on from here, and it runs the checks itself"
@@ -294,12 +297,29 @@ clone() {       # $1: the folder; $2: how to run a command as the user of the se
     return 1
 }
 
+root_kit() {    # Root's own clone of the fleet's code, for the steps that run as root: the firewall, the hardening, the
+                # root helpers, the agents' users, the vault broker, its source, the key swap and the outgoing gate.
+                # Never the service's checkout: its user can change each file there, and a program of that user's that
+                # root ran, or a vault.py, release check or release key of it that root copied into its own folder,
+                # would give that user root at each later run of this line. Cloned by root from the hub, as `clone`
+                # takes the service's checkout (the address that works, then the hub's own port), into a folder that
+                # root alone can open, which goes when this script ends. It comes after the join, so its team.json
+                # names this machine.
+    root_folder=$(mktemp -d) || stop "Could not make a temporary file."
+    chmod 700 "$root_folder"
+    trap 'rm -rf "$root_folder"' EXIT INT TERM
+    ROOT_KIT="$root_folder/fleet-server"
+    clone "$ROOT_KIT" as_self "$REPO" || { [ "$REPO" != "$REPO_HTTP" ] && clone "$ROOT_KIT" as_self "$REPO_HTTP"; } \
+        || stop "Could not get the Founderizer repository from $REPO into a folder of root's own, for the steps that \
+run as root. Check the Tailscale access rules for the hub's ports 8765 and 9418, then run the line again."
+}
+
 current() {     # $1: the checkout; $2: how to run a command as the user of the service. The join put this machine in
                 # the fleet's team.json, so the checkout takes that commit before anything reads it.
     take "$1" "$2" || say "$1 could not take the hub's newest commit; it stays as it is"
 }
 
-agent_helper() { # $1: the checkout. The two root commands of this machine, and the sudoers file that says who may
+agent_helper() { # $1: root's clone. The two root commands of this machine, and the sudoers file that says who may
                  # run them. The server service installs the agents the owner adds later and has no root of its
                  # own, so this is how an agent gets a user, how `fleet.py verify` reads one, and how a release
                  # that changed vault.py reaches this machine's vault broker, which no checkout holds.
@@ -309,7 +329,7 @@ lines for them"
         || stop "The root helpers of this machine's agent users and its vault broker could not be put in place."
 }
 
-agent_users() { # $1: the checkout whose team.json names this fleet's agents. One OS user for each agent of this
+agent_users() { # $1: root's clone, whose team.json names this fleet's agents. One OS user for each agent of this
                 # machine, so that no agent's home is readable by another agent's user. A machine that has no agent
                 # yet makes none: each agent gets its own when it is added.
     name=$(as_worker python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("name") or "")' \
@@ -322,7 +342,7 @@ agent_users() { # $1: the checkout whose team.json names this fleet's agents. On
         || stop "The OS users of this machine's agents could not be made."
 }
 
-vault_broker() { # $1: the checkout. This machine's vault broker: its own user keeps the key of the store and the key
+vault_broker() { # $1: root's clone. This machine's vault broker: its own user keeps the key of the store and the key
                  # that opens sealed handovers, so that no agent of this machine can read either and no answer of it
                  # gives a login. It belongs to the machine and not to one agent, so it is installed now, before the
                  # machine has its first agent; the agents the owner adds later reach it through the group of their
@@ -333,7 +353,7 @@ vault_broker() { # $1: the checkout. This machine's vault broker: its own user k
         || stop "The vault of this machine could not be set up. Nothing of the owner's was read or changed."
 }
 
-vault_source() { # $1: the checkout. The source of this machine's vault program: the fleet's code on the hub's own
+vault_source() { # $1: root's clone. The source of this machine's vault program: the fleet's code on the hub's own
                  # port, with this server's key in a file of root's alone (vault.py configure --source keyed), so that a
                  # release that changed vault.py still reaches the broker once the hub serves git:// no more. The step
                  # is the installed vault program's own, which the owner's app also runs on a live server. An install
@@ -343,7 +363,7 @@ vault_source() { # $1: the checkout. The source of this machine's vault program:
         || say "the install goes on, and this machine's vault program keeps the source that it has."
 }
 
-key_swap() {     # $1: the checkout. The key swap (VAULT.md): an API key that an agent reads and that has a site stays
+key_swap() {     # $1: root's clone. The key swap (VAULT.md): an API key that an agent reads and that has a site stays
                  # out of the agents' sessions, and the vault's proxy puts it into each request to its site. The step
                  # is the installed vault program's own (vault.py configure --swap on), which the owner's app also
                  # runs on a live server. An install goes on when it stops: the line says why, and this machine then
@@ -353,7 +373,7 @@ key_swap() {     # $1: the checkout. The key swap (VAULT.md): an API key that an
         || say "the install goes on, and this machine gives each API key to a session as a value."
 }
 
-egress() {       # $1: the checkout. The outgoing gate: the kernel sends each connection and DNS question of an agent to
+egress() {       # $1: root's clone. The outgoing gate: the kernel sends each connection and DNS question of an agent to
                  # a gate that records where it connects, with no host refused. The step is the installed vault
                  # program's own (vault.py configure --egress on). An install goes on when it stops.
     say "this machine's outgoing gate: each agent's connections are recorded"
@@ -620,14 +640,14 @@ apt_daily() {   # apt's two daily services once, to their end: true when both en
     return 1
 }
 
-firewall() {    # $1: the checkout. Incoming traffic over the private network only, SSH included: this machine joined it
+firewall() {    # $1: root's clone. Incoming traffic over the private network only, SSH included: this machine joined it
                 # before this script, and SSH from anywhere else is closed (hubsetup.py firewall). An active firewall
                 # keeps its other rules and its defaults; one that was off keeps open the ports that answered before.
     python3 "$1/hubsetup.py" firewall </dev/null \
         || stop "The firewall of this machine could not be set: the line above says why. Run the line again."
 }
 
-harden() {      # $1: the checkout. SSH takes keys only with no X11 forwarding, npm takes no package version newer than
+harden() {      # $1: root's clone. SSH takes keys only with no X11 forwarding, npm takes no package version newer than
                 # seven days, Tailscale updates itself, the memory gets a swap file and one limit for all users'
                 # processes together, and the server restarts by itself after a kernel panic and when systemd stops
                 # (hubsetup.py harden). Each part checks first and says what

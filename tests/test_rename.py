@@ -855,6 +855,32 @@ class RenameService(ServerService):
         svc.loop(rounds=1)                                  # nothing more to do
         self.assertEqual(len(self.commands), 10)
 
+    def test_a_rename_that_stopped_between_its_move_and_its_mark_ends_at_its_next_try(self):
+        """The rename moves the checkout to the new name, then marks it as the new name's. A try that stopped between
+        the two (a stop of this service, a restart of the machine) left the folder of the new name with the old
+        name's mark, and each next try stopped at the checkout: "was not made by Founderizer". Now the next try marks
+        it as the new name's and ends the rename."""
+        self.join_by_script(self.code("mini", "linux")["code"], kind="linux")
+        svc = self.service()
+        self.renamed(svc, "codex")
+        home, real = self.homes / "fleet-scout", svc.mark
+
+        def mark(folder, agent, user=None):     # the service stops right after the move
+            svc.mark = real
+            raise RuntimeError("the service stopped")
+        svc.mark = mark
+        with patch("sys.stderr", new_callable=io.StringIO):
+            svc.loop(rounds=1)
+        self.assertEqual(self.servers()[1]["mini"]["job"]["state"], "failed")
+        self.assertFalse((home / "fleet-scout").exists())
+        self.assertEqual((home / "fleet-nova" / ".git" / "fleet-server").read_text(), "scout\n")
+        status, again = self.add_agent(agent="nova", runtime="codex")       # Try again: the rename's job again
+        self.assertEqual(status, 200, again)
+        svc.loop(rounds=1)
+        shown = self.servers()[1]["mini"]["job"]
+        self.assertEqual((shown["kind"], shown["state"], shown["step"]), ("rename", "done", "service"), shown)
+        self.assertEqual((home / "fleet-nova" / ".git" / "fleet-server").read_text(), "nova\n")
+
     def test_on_a_mac_the_checkout_and_the_launch_agent_move(self):
         self.join_by_script(self.code()["code"])
         svc = self.service(platform="darwin", answers={"launchctl print": (1, "", "not loaded")})

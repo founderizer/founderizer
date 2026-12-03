@@ -363,6 +363,36 @@ class PrepareRuntime(Base):
             "cd /home/fleet/fleet-pilot && exec /home/fleet/.local/bin/claude"))))
         self.assertIn("  User ubuntu\n", (Path(os.environ["FLEET_HOME"]) / "ssh" / "config").read_text())
 
+    def test_the_codex_link_is_openais_own_sign_in_page(self):
+        """codex_device_login sends the app the address of OpenAI's own sign-in page that codex prints, never another
+        address that codex prints before it (a notice, a page of its documents): the app refuses any other link
+        (unsafeLink), and the owner could not sign in."""
+        fake = self.seo(self.fake(), "/usr/local/bin/codex")
+        real = fake.dispatch
+
+        def noisy(script):              # codex prints another address before its sign-in page
+            code, out, err = real(script)
+            if "cat $HOME/.fleet-codex-login.log" in script and out:
+                out = "See https://developers.openai.com/codex/auth for the ways to sign in.\n" + out
+            return code, out, err
+        fake.dispatch = noisy
+        code, events = self.main(fake, agent="seo", runtime="codex")
+        self.assertEqual(code, 0, events[-1])
+        self.assertEqual(self.answers.urls, [{"url": "https://auth.openai.com/codex/device", "code": "WXYZ-12345",
+                                              "purpose": "codex_login"}])
+
+    def test_a_codex_login_that_gives_no_link_is_stopped_and_its_log_goes(self):
+        """A codex login that prints no link in its thirty seconds is stopped, and its log goes, as after a sign-in:
+        the wait for the link stood outside the step's try, so that login ran on and the log stayed."""
+        fake = self.seo(self.fake(), "/usr/local/bin/codex")
+        real = fake.dispatch
+        fake.dispatch = lambda script: (0, "", "") if "cat $HOME/.fleet-codex-login.log" in script else real(script)
+        code, events = self.main(fake, agent="seo", runtime="codex")
+        self.assertEqual((code, self.steps(events)["runtime_login"]), (1, "failed"))
+        self.assertIn("Codex gave no sign-in link.", events[-1]["summary"])
+        self.assertTrue(fake.server.login_cleaned, "the login is stopped and its log goes")
+        self.assertEqual(self.answers.urls, [])
+
     def test_no_sign_in_when_signed_in_and_an_unreadable_status_is_a_failure(self):
         fake = self.fake()
         fake.server.paths["claude"], fake.server.versions["claude"] = "/home/fleet/.local/bin/claude", "2.1.287 (Claude Code)"

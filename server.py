@@ -80,6 +80,7 @@ STEP_PORT_LINES = "step_port_lines"
 POLL = 5                        # seconds between looks for a job
 CHROME_SETTLES = 30             # seconds from Chrome's start to the reading that says whether it answers
 SIGN_IN_WAIT = 900              # seconds a sign-in may take
+SIGN_IN_JOB_LOOK = 30           # seconds between two looks, in that wait, at whether the hub still has the job open
 HELPER_WAIT = 120               # seconds for a new agent's own helper to reach the hub, before its sign-in can start
 PATH_ENV = os.pathsep.join([os.path.join(HOME, ".local", "bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin",
                             "/usr/sbin", "/sbin"])
@@ -1513,6 +1514,11 @@ class Service:
                                          f"again.", f"{self.short_of(was, user)} -> {self.short_of(agent, user)}: "
                                                     f"{err or out}")
             self.mark(folder, agent, user)
+        elif self.ours(folder, was, user) and not self.there(old, user):
+            # A try that stopped between its move and its mark (a stop of this service, a restart of the machine)
+            # left the old name's mark in the new folder, and each next try stopped there: "was not made by
+            # Founderizer". The folder is this agent's own checkout, which this job moved, so it takes the new mark.
+            self.mark(folder, agent, user)
         folder = self.checkout_step(job, agent, user)
         self.post(job, "running", "service", f"The service of {shown_name(was)} ends, and the service of "
                                              f"{shown_name(agent)} starts.")
@@ -1928,7 +1934,7 @@ class Service:
             self.sleep(10)
         self.post(job, "needs_owner", "sign_in", f"Sign {shown_name(agent)} in to {LABELS[runtime]} in Founderizer.",
                   prompt={"kind": "signin", "purpose": "claude_login", "agent": agent, "login": answer["login"]["id"]})
-        self.wait_signed_in(runtime, user)
+        self.wait_signed_in(runtime, user, job)
 
     def codex_sign_in(self, job, exe, user=None):
         """Codex's device sign-in: its link and code go to Fleet, then a wait for the sign-in. It runs as the
@@ -1960,21 +1966,39 @@ class Service:
                 raise StepFailed("sign_in", "Codex gave no sign-in link. Try again.")
             self.post(job, "needs_owner", "sign_in", "Sign in to Codex with this code.",
                       prompt={"kind": "open_url", "purpose": "codex_login", "url": url, "code": code})
-            self.wait_signed_in("codex", user)
+            self.wait_signed_in("codex", user, job)
         finally:
-            if login.poll() is None:
-                login.terminate()
+            # On Linux the login runs through sudo as the agent's own user, and this service may not signal it: its
+            # terminate() raised PermissionError, which took the place of the job's own end (a sign-in that was made,
+            # or its timeout) and left the log. The agent's user then ends it, as at the start.
             try:
-                os.remove(log)
-            except OSError:
-                pass
+                if login.poll() is None:
+                    with contextlib.suppress(OSError):
+                        login.terminate()
+                    if login.poll() is None:
+                        self.agent_sh(user, onboard.STOP_CODEX_LOGIN)
+            finally:
+                with contextlib.suppress(OSError):
+                    os.remove(log)
 
-    def wait_signed_in(self, runtime, user=None):
+    def wait_signed_in(self, runtime, user=None, job=None):
+        """The wait for the owner's sign-in, at most SIGN_IN_WAIT. With the job, also a look every SIGN_IN_JOB_LOOK
+        seconds at whether the hub still has it open: the hub ends it when its sign-in failed (hub.py
+        sign_in_job_failed), when the machine reported the sign-in (end_signed_in_waits), or when the owner removed the
+        server, and the wait then ends at once (Gone) and frees this service for its next job. A hub that does not
+        answer ends no wait."""
         life = self.agent_life(user)
         deadline = self.clock() + SIGN_IN_WAIT
+        look = self.clock() + SIGN_IN_JOB_LOOK
         while self.clock() < deadline:
             if life.runtime(runtime)["signed_in"] is True:
                 return
+            if job is not None and self.clock() >= look:
+                look = self.clock() + SIGN_IN_JOB_LOOK
+                status, answer = self.hub.call("GET", f"/server/{self.name}/jobs")
+                if status == 200 and job.get("id") not in [one.get("id") for one in answer.get("jobs") or []
+                                                           if isinstance(one, dict)]:
+                    raise Gone()
             self.sleep(2)           # the owner's sign-in shows as soon as it is made (live_changes)
         raise StepFailed("sign_in", f"{LABELS[runtime]} did not sign in within 15 minutes. Try again in Founderizer.",
                          timed_out=True)

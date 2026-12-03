@@ -1703,6 +1703,23 @@ class Restore(Fixture):
         proc.terminate()
         proc.wait(timeout=20)
 
+    def test_a_copy_restored_from_the_owners_other_computer_takes_it_as_the_owners_computer(self):
+        """The copy's team.json holds the owner's other computer as an owner device (a PC, a second Mac). When the
+        owner's Mac is gone and that computer claims the new hub, its address is the owner's there, and team.json
+        allows no device at a machine's address (validate_team): the restore stopped with 422, and the fleet could
+        not come back from its copy. Now that device leaves owner_devices; each other device stays, and
+        owner_devices goes when none is left, as when the owner removes the last one."""
+        copy = json.loads(json.dumps(OWNER))
+        copy["addresses"]["owner"] = "127.0.0.50"                  # the Mac that is gone
+        copy["owner_devices"] = {"pc": {"label": "PC", "address": hub.TEAM["addresses"]["owner"]},
+                                 "iphone": {"label": "iPhone", "address": "127.0.0.51"}}
+        team = json.loads(hub.restored_team({"config": {"team.json": json.dumps(copy).encode()}}, []))
+        self.assertEqual(team["addresses"]["owner"], hub.TEAM["addresses"]["owner"])
+        self.assertEqual(team["owner_devices"], {"iphone": {"label": "iPhone", "address": "127.0.0.51"}})
+        del copy["owner_devices"]["iphone"]
+        team = json.loads(hub.restored_team({"config": {"team.json": json.dumps(copy).encode()}}, []))
+        self.assertNotIn("owner_devices", team)
+
     def test_the_vault_store_of_the_hubs_own_server_is_this_machines_after_a_copy(self):
         """A copy pins the vault key of the broker that ran on its own hub's server. On another machine that broker
         is gone, and the pin would refuse this machine's broker for ever. So the copy's team reaches this hub with

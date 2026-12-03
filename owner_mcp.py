@@ -2739,8 +2739,10 @@ def private_address(text):
 def network_read():
     """The read of the network step (`join_network`): the port of the server's SSH, and the public keys of its SSH as
     `sshd -T` names them, or the files of SSH_KEYS when it names none; and then ON_NETWORK, whose exit status is the
-    read's."""
-    return ('c=$(sshd -T 2>/dev/null); printf "%s\\n" "$c" | grep "^port "; '
+    read's. The read names a connection (-C, as hubsetup.SSHD_READ): with a Match block in sshd_config, `sshd -T` with
+    no connection can answer with no settings at all."""
+    return ('c=$(sshd -T -C user=root,host=localhost,addr=127.0.0.1 2>/dev/null); '
+            'printf "%s\\n" "$c" | grep "^port "; '
             'k=$(printf "%s\\n" "$c" | sed -n "s/^hostkey //p"); '
             f'if [ -n "$k" ]; then for f in $k; do cat "$f.pub"; done; else cat {SSH_KEYS}; fi 2>/dev/null; '
             f'{ON_NETWORK}')

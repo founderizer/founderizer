@@ -3547,7 +3547,7 @@ def phone_signed(device, statement, signature, ask=True):
     return said
 
 
-def enroll_device(device, code, signing=None, kind="iphone", address=None):
+def enroll_device(device, code, signing=None, kind="iphone", address=None, code_id=None):
     """POST /ui/owner/enroll, from the device's own address: one unused code gives one key, once. The hub keeps only
     the SHA-256, and a new key replaces the device's old one. A lost answer burns the code: make another one. A phone's
     own signing key (device_signing) replaces its old one, which loses its certificate; an enrollment with none drops
@@ -3564,21 +3564,31 @@ def enroll_device(device, code, signing=None, kind="iphone", address=None):
     same steps). The handler reads the device from the address with no lock, so a device that the owner removed since
     then is refused here, under LOCK, where TEAM is current (apply_team): else Add device's code, which a removal
     leaves open, gave a removed device a key and rows. address: the calling address, for the words of that refusal.
-    A key ends the device's other open codes: its row's code gave one more key at that address."""
+    A key ends the device's other open codes: its row's code gave one more key at that address.
+
+    code_id: the row of the code for a new phone that enroll_new_device checked, against the clock and the count of
+    wrong codes, before its commit of team.json. That row, while it is unused, gives the key: the commit (a git commit
+    and its push) can take longer than the code's time, and a device that the commit added and that then got no key
+    stayed in team.json with none."""
     raw = re.sub(r"[^A-Z0-9]", "", code.upper()) if isinstance(code, str) else ""
     t0, key = now(), None
     with LOCK:
-        if q1("SELECT COUNT(*) n FROM owner_device_tries WHERE device=? AND ts>?",
-              (device, t0 - 3600))["n"] >= DEVICE_TRIES:
+        if code_id is None and q1("SELECT COUNT(*) n FROM owner_device_tries WHERE device=? AND ts>?",
+                                  (device, t0 - 3600))["n"] >= DEVICE_TRIES:
             raise Refusal(429, "too many wrong codes; wait an hour, or make a new code on the owner's Mac")
         with transaction():
             if device not in owner_devices():       # the owner removed it after the handler read the address
                 raise Refusal(403, code="not_owner_device", names={"address": address or device})
             label = owner_devices()[device]["label"]
-            row = DB.execute("SELECT id, device FROM owner_device_codes WHERE device IN (?,?) AND sha256=? AND "
-                             "used IS NULL AND expires>?",
-                             (device, NEW_DEVICE, hashlib.sha256(raw.encode()).hexdigest(), t0)).fetchone() \
-                if raw else None
+            digest = hashlib.sha256(raw.encode()).hexdigest()
+            if not raw:
+                row = None
+            elif code_id is not None:       # checked already, before the commit: its time may have ended since
+                row = DB.execute("SELECT id, device FROM owner_device_codes WHERE id=? AND device IN (?,?) AND "
+                                 "sha256=? AND used IS NULL", (code_id, device, NEW_DEVICE, digest)).fetchone()
+            else:
+                row = DB.execute("SELECT id, device FROM owner_device_codes WHERE device IN (?,?) AND sha256=? AND "
+                                 "used IS NULL AND expires>?", (device, NEW_DEVICE, digest, t0)).fetchone()
             if row:
                 key, added = secrets.token_urlsafe(32), row["device"] == NEW_DEVICE
                 DB.execute("DELETE FROM owner_device_codes WHERE device=? AND used IS NULL AND id<>?",
@@ -3637,9 +3647,12 @@ def enroll_new_device(address, code, signing=None, kind="iphone"):
     with transaction():         # the name is no device's now, so its rows lose its place before it has one again
         place_cleared(device)
     save_integration(None, change, f"Owner added the device {device} with a code")
-    q("UPDATE owner_device_codes SET device=? WHERE id=?", (device, row["id"]))
-    q("DELETE FROM owner_device_tries WHERE device=?", (tries,))
-    return enroll_device(device, code, signing, kind, address)
+    # The code is the new device's now, and the device starts with no wrong code: the count of an earlier device of
+    # the same name is not this one's (a removal through git or a restore takes no row of the hub's)
+    with transaction():
+        q("UPDATE owner_device_codes SET device=? WHERE id=?", (device, row["id"]))
+        q("DELETE FROM owner_device_tries WHERE device IN (?,?)", (tries, device))
+    return enroll_device(device, code, signing, kind, address, code_id=row["id"])
 
 
 def save_owner_device(body):
@@ -3679,6 +3692,26 @@ def save_owner_device(body):
             place_cleared(device)
             draws_forget(device)        # and what its app said that it draws
     return dict(result, device=device, deleted=bool(body.get("delete")))
+
+
+def devices_off_machines(team):
+    """In `team`, on its way to team.json: each owner device whose address is now a machine's leaves owner_devices,
+    which validate_team allows no other way ("a device has its own address"). The owner's other computer, a device
+    of owner_devices, is the owner's computer when a second claim (hubsetup.py cmd_claim) or a restore (restored_team)
+    gives the hub's owner its address: else either one stopped on that rule, and the owner of a lost Mac could reach
+    the hub from no computer of theirs. An empty owner_devices goes, as save_owner_device leaves it. Returns the
+    names of the devices that left."""
+    devices = team.get("owner_devices")
+    if not isinstance(devices, dict):
+        return []
+    machines = {ip for ip in (team.get("addresses") or {}).values() if isinstance(ip, str)}
+    gone = sorted(device for device, entry in devices.items()
+                  if isinstance(entry, dict) and entry.get("address") in machines)
+    for device in gone:
+        del devices[device]
+    if not devices:
+        team.pop("owner_devices", None)
+    return gone
 
 
 def device_rows(source):
@@ -93320,6 +93353,12 @@ def new_agent_refusal(team, server, agent, parent, account, spelling=None):
         return Refusal(409, f"The hub uses the name {agent} itself on its own server. Choose another name.")
     if fleet_own_name(agent):           # on each server: its install would fail, or make another service
         return Refusal(409, f"Founderizer uses the name {agent} itself on a server. Choose another name.")
+    # On Linux the agent's OS user is fleet-<name>, at most 32 characters (AGENT_OS_USER, as move_refusal has it).
+    # A longer name passed this check, its team.json was committed, its install then failed at its user, and that
+    # install that had stopped kept the agent from a rename.
+    if server_kind_of(team, server) != "mac" and not AGENT_OS_USER.fullmatch(f"fleet-{agent}"):
+        return Refusal(409, f"The name {spelling or shown_name(agent)} is too long for a user account of its own on "
+                            f"{server}: choose a name of at most 26 characters.")
     refused = placement_refusal(team, server, agent, here)     # one OS user for each agent
     if refused:
         return Refusal(409, refused)
@@ -95032,7 +95071,8 @@ def remove_rows(agent, t0, machine=None, above=None):
 
     The ids of its deleted rows are free again: SQLite gives a deleted newest id to the next row of its table, which
     then took what still named the id. So, first, the deliveries and the files of its reports to the owner let go of
-    them (GET /ui/state gives a report the newest delivery and the files that name its id); its lessons' ids stay taken
+    them (GET /ui/state gives a report the newest delivery and the files that name its id), and their links to
+    artifacts go (a report's `pages`); its lessons' ids stay taken
     (the lessons' floor, unused_id: the lesson search index, the starts that showed a lesson and its folds name it by
     its id); and the conversation windows that were told of its standing items forget them (standing_pull reads an
     item that a window was told of and that steers it no more by its id, and told the window that another agent's
@@ -95045,6 +95085,9 @@ def remove_rows(agent, t0, machine=None, above=None):
     for table in ("chat_out", "attachments"):
         DB.execute(f"UPDATE {table} SET report=NULL WHERE report IN (SELECT id FROM owner_reports WHERE agent=?)",
                    (agent,))
+    # artifacts stage 1: the links of its reports to artifacts go too, or an artifact would stand under the next report
+    # that takes a freed id (the Vault area's read of the hub piece); the artifacts themselves move (pages_move_keeper)
+    DB.execute("DELETE FROM page_links WHERE report IN (SELECT id FROM owner_reports WHERE agent=?)", (agent,))
     DB.execute("INSERT INTO kv(k,v) VALUES('row_floor:memories',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
                (str(unused_id("memories") - 1),))     # its lessons' ids are never given again
     DB.execute("INSERT INTO kv(k,v) VALUES('row_floor:standing',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
@@ -102723,6 +102766,9 @@ def restored_team(bundle, reset=None):
         ours = TEAM.get("addresses") or {}
         team["addresses"] = dict({m: ip for m, ip in (team.get("addresses") or {}).items()
                                   if m in ours or ip not in ours.values()}, **ours)
+        # A device of the copy at an address that is now a machine's (the owner's computer claimed this hub from the
+        # owner's other computer, a device of the copy) is that machine from now on
+        devices_off_machines(team)
         # A holding of the fleet's own servers (patch) on a machine that this fleet does not have under that name
         # goes: the owner's app records it again for the machines that it reads on this hub.
         named = {h for a in (team.get("agents") or {}).values() if isinstance(a, dict) and
@@ -103487,18 +103533,44 @@ def login_view(row, live=True):
             "timed_out": bool(row["timed_out"])}
 
 
+def sign_in_job_failed(lid, detail, timed_out=False, t0=None):
+    """A sign-in of the hub that ended failed (login_report, expire_logins) ends the server job that waits for it at
+    its sign-in step: an install or a preparation whose prompt names it (server.py claude_sign_in, a prompt of kind
+    signin), failed with the sign-in's own words. Until 3 December 2026 that job stayed at needs_owner for a quarter of
+    an hour after its sign-in had ended (a code that the provider refused, a login that stopped), while the app had no
+    sign-in to show; the server's service ends its wait when its job is no longer open (server.py wait_signed_in)."""
+    t0 = t0 or now()
+    for row in q("SELECT * FROM server_jobs WHERE state='needs_owner' AND step='sign_in' AND prompt IS NOT NULL"):
+        try:
+            prompt = json.loads(row["prompt"])
+        except ValueError:
+            continue
+        if not isinstance(prompt, dict) or prompt.get("kind") != "signin" or prompt.get("login") != lid:
+            continue
+        words = detail or "The sign-in did not finish. Try again."
+        q("UPDATE server_jobs SET state='failed', detail=?, prompt=NULL, timed_out=?, updated=? WHERE id=?",
+          (words, 1 if timed_out else None, t0, row["id"]))
+        log("hub", f"server {row['server']}: job {row['id']} ({row['kind']} {row['agent']}) failed with its sign-in "
+                   f"L-{lid}")
+        team_plan_job(row["id"], "failed", words)       # owner API 1.214: a plan's job, as a server's own report
+        if row["kind"] in ("install", "prepare"):
+            status_now(row["agent"])
+
+
 def expire_logins(t0=None):
     """Give up a sign-in that nobody finished, and forget its live part. Also drops a code that the machine never
-    came for, and a sign-in whose link this hub no longer has."""
+    came for, and a sign-in whose link this hub no longer has. Each one that ends here ends the server job that waits
+    for it too (sign_in_job_failed)."""
     t0 = t0 or now()
     for row in q(f"SELECT * FROM signin_jobs WHERE {LOGIN_OPEN} AND updated<?", (t0 - LOGIN_LIFE,)):
         # **One that waited for the owner and got nothing ended for no fault** (`timed_out`): the owner, 6 November
         # 2026, of "No code came back in 14 minutes." under the providers: "that orange message does not make sense
         # for the user! what is that?!". Starting again is the whole of what there is to do, and the provider is that.
+        words = f"The sign-in was not finished in {LOGIN_LIFE // 60} minutes. Start it again."
         q("UPDATE signin_jobs SET state='failed', detail=?, timed_out=?, updated=? WHERE id=?",
-          (f"The sign-in was not finished in {LOGIN_LIFE // 60} minutes. Start it again.",
-           1 if row["state"] == "needs_owner" else None, t0, row["id"]))
+          (words, 1 if row["state"] == "needs_owner" else None, t0, row["id"]))
         LIVE_LOGINS.pop(row["id"], None)
+        sign_in_job_failed(row["id"], words, row["state"] == "needs_owner", t0)
     # **A hub that restarted kept no link.** `needs_owner` is written with the link in the same breath, so a row in
     # that state with nothing live is one whose link went with a restart of this hub. A helper with signin_relink
     # waits out the restart with the provider's window open, and sends the link again at its next look (`send_link`,
@@ -103508,16 +103580,18 @@ def expire_logins(t0=None):
     # refusing the next sign-in, which is what the owner met on 21 October 2026.
     for row in q("SELECT * FROM signin_jobs WHERE state='needs_owner'"):
         if row["id"] not in LIVE_LOGINS and "signin_relink" not in helper_features(row["agent"]):
-            q("UPDATE signin_jobs SET state='failed', detail=?, updated=? WHERE id=?",
-              ("The hub restarted while this sign-in waited. Start it again.", t0, row["id"]))
+            words = "The hub restarted while this sign-in waited. Start it again."
+            q("UPDATE signin_jobs SET state='failed', detail=?, updated=? WHERE id=?", (words, t0, row["id"]))
+            sign_in_job_failed(row["id"], words, t0=t0)
     # **And a machine that restarted left no sign-in running.** A helper leaves `starting` within its own wait for
     # the provider's link, so a row that has stood there for twice as long is one whose helper went with it — an
     # update of that machine, most often. It is over too, instead of refusing the next sign-in for a quarter of an
     # hour while a window nobody reads waits on that machine.
     for row in q("SELECT * FROM signin_jobs WHERE state='starting' AND updated<?", (t0 - LOGIN_START_LIFE,)):
-        q("UPDATE signin_jobs SET state='failed', detail=?, updated=? WHERE id=?",
-          ("Its server did not get as far as the provider's page. Start the sign-in again.", t0, row["id"]))
+        words = "Its server did not get as far as the provider's page. Start the sign-in again."
+        q("UPDATE signin_jobs SET state='failed', detail=?, updated=? WHERE id=?", (words, t0, row["id"]))
         LIVE_LOGINS.pop(row["id"], None)
+        sign_in_job_failed(row["id"], words, t0=t0)
     for one, live in list(LIVE_LOGINS.items()):
         if live.get("code") and t0 - live.get("code_at", t0) > LOGIN_CODE_LIFE:
             live.pop("code", None)              # the machine never came for it: forget it rather than keep it
@@ -104064,6 +104138,8 @@ def login_report(agent, lid, update):
       (state, detail, 1 if update["timed_out"] else None, now(), lid))
     if state in ("done", "failed"):
         log("hub", f"{agent}: sign-in L-{lid} ({row['runtime']}) {state}")
+    if state == "failed":
+        sign_in_job_failed(lid, detail, update["timed_out"])
     if state == "done":
         signed_in_beside(agent)
         sign_in_resumes(agent, row["runtime"])

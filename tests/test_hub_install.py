@@ -1185,6 +1185,29 @@ class SecondClaim(unittest.TestCase):
         self.assertIn(f"the owner is the Mac at {NEW_MAC}, and the address from before is refused",
                       " ".join(self.said))
 
+    def test_the_owners_other_computer_that_claims_the_hub_is_its_owner_and_no_device_any_more(self):
+        """--reclaim from the owner's other computer, which team.json holds as an owner device (a PC, a second Mac):
+        its address becomes the owner's, and team.json allows no device at a machine's address (validate_team). The
+        claim stopped on that rule after its code was used, and the owner of a lost Mac reached the hub from none of
+        their computers. Now that device leaves owner_devices, the claim says so, and each other device stays."""
+        team = json.loads(Path(self.out).read_text())
+        team["owner_devices"] = {"pc": {"label": "PC", "address": NEW_MAC},
+                                 "iphone": {"label": "iPhone", "address": "100.90.7.7"}}
+        hubsetup.write_team(self.out, team)
+        hubsetup.commit_team(self.kit, "the owner's devices")
+        self.first = self.head()
+        thread = self.claim_in_a_thread()
+        status, text = self.post()
+        self.assertEqual(status, 200, text)
+        thread.join(30)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(self.error, [])
+        team = json.loads(Path(self.out).read_text())
+        self.assertEqual(team["addresses"], {"hub": LOOP, "owner": NEW_MAC})
+        self.assertEqual(team["owner_devices"], {"iphone": {"label": "iPhone", "address": "100.90.7.7"}})
+        self.assertEqual(self.started_on, [(NEW_MAC, "", True)])            # committed before the hub started
+        self.assertIn("the owner device pc has the address of the owner's computer now", " ".join(self.said))
+
     def test_the_hub_starts_again_when_no_mac_claims_in_time(self):
         before = signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGHUP), signal.getsignal(signal.SIGINT)
         with self.assertRaisesRegex(hubsetup.Stop, "no Mac claimed this hub"):
@@ -1689,6 +1712,41 @@ class AgentUsers(unittest.TestCase):
         self.assertNotIn("useradd", shell_function(KIT / "join.sh", "mac"),
                          "a Mac agent's service is a LaunchAgent of a desktop session, so a Mac keeps one user")
 
+    def test_the_hub_installer_marks_each_agents_checkout_as_the_server_service_reads_it(self):
+        """hub.sh clones each agent's checkout of the hub's own server itself. The server service of a hub whose own
+        server takes agents (one server for all) prepares another AI provider for an agent, renames it or moves it
+        back only in a checkout whose .git/fleet-server names it (server.py ours), as its own install marks one. The
+        manager of each such fleet had none, so each of those jobs stopped: "was not made by Founderizer". The step
+        marks a new checkout and one of an earlier run, as the agent's own user, and leaves a mark that is there. The
+        agents' list is root's run of the installer's own copy, with the hub's team.json as data."""
+        import server
+        tmp = Path(tempfile.mkdtemp(prefix="fleet-hub-agents-"))
+        self.addCleanup(shutil.rmtree, str(tmp), True)
+        (tmp / "run").mkdir()
+        body = (shell_function(SCRIPT, "agents").replace("/run/user/$uid", f"{tmp}/run")
+                .replace('folder="/home/$user/fleet-$agent"', f'folder="{tmp}/$user/fleet-$agent"') + "agents\n")
+        stubs = (f'RAN="{tmp / "ran"}"\nTMPDIR="{tmp}"\ntree=/root/fleet-kit\naddress=100.80.1.2\n'
+                 "repo_name=founderizer\nid() { echo 1000; }\nsleep() { :; }\n"
+                 # root's run of the list, which prints this machine's agents
+                 "python3() { printf 'ROOT: python3 %s\\n' \"$*\" >> \"$RAN\"; printf '%s\\n' \"$AGENTS\"; }\n"
+                 # each command as the agent's user: the mark runs for real, the runtime and the service are named
+                 "as_agent() { printf 'AS %s: %s\\n' \"$1\" \"$2\" >> \"$RAN\"; shift\n"
+                 "    case \"$1\" in python3|systemctl) ;; *) \"$@\" ;; esac; }\n"
+                 'fleet_clone() { mkdir -p "$2/.git"; }\ntake() { :; }\n')
+        marks = [tmp / f"fleet-{name}" / f"fleet-{name}" / ".git" / "fleet-server" for name in ("scout", "nova")]
+        marks[1].parent.mkdir(parents=True)                         # a checkout of an earlier run, with no mark
+        code, out = run_shell(body, extra=stubs + "AGENTS='scout claude fleet-scout\nnova codex fleet-nova'\n")
+        self.assertEqual(code, 0, out)
+        for name, mark in zip(("scout", "nova"), marks):
+            self.assertEqual(mark.read_text(), f"{name}\n")
+            self.assertTrue(server.Service.ours(None, str(mark.parent.parent), name), name)   # the service's read
+            self.assertIn(f"AS fleet-{name}: sh", (tmp / "ran").read_text())
+        self.assertIn("ROOT: python3 /root/fleet-kit/hubsetup.py agent-list --team /kit/team.json",
+                      (tmp / "ran").read_text())
+        marks[1].write_text("somebody\n")                           # a mark that is there stays as it is
+        code, out = run_shell(body, extra=stubs + "AGENTS='nova codex fleet-nova'\n")
+        self.assertEqual((code, marks[1].read_text()), (0, "somebody\n"), out)
+
 
 class FleetId(unittest.TestCase):
     """This fleet's own id (PRODUCT.md 4.2): sixteen hex characters in the hub's key store, made by the installer
@@ -2035,8 +2093,10 @@ class Firewall(unittest.TestCase):
             if script.startswith("ss -H"):
                 return 0, self.listening, ""
             if script.startswith("sshd -T"):
-                # Without its folder sshd stops before it prints a setting, and its words go to /dev/null.
-                return 0, self.ssh_ports if self.sshd_run.is_dir() else "", ""
+                # Without its folder sshd stops before it prints a setting, and its words go to /dev/null. This
+                # server's sshd_config has a Match block, so a read that names no connection prints none either.
+                read = self.sshd_run.is_dir() and script.startswith(hubsetup.SSHD_READ + " ")
+                return 0, self.ssh_ports if read else "", ""
             env = dict(os.environ, PATH=f"{self.tmp / 'bin'}:{os.environ['PATH']}", UFW_STATE=str(self.state))
             done = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=60, env=env)
             return done.returncode, done.stdout.strip(), done.stderr.strip()
@@ -2225,7 +2285,7 @@ class Firewall(unittest.TestCase):
     def test_both_installers_take_it_as_their_firewall_step_and_add_no_public_rule(self):
         join = shell_function(KIT / "join.sh", "firewall")
         self.assertIn('python3 "$1/hubsetup.py" firewall', join)
-        self.assertIn('firewall "/home/$WORKER/fleet-server"', shell_function(KIT / "join.sh", "linux"))
+        self.assertIn('firewall "$ROOT_KIT"', shell_function(KIT / "join.sh", "linux"))     # root's own clone
         self.assertIn('python3 "$tree/hubsetup.py" firewall', shell_function(SCRIPT, "firewall"))
         for script in (SCRIPT, KIT / "join.sh", KIT / "hubsetup.py"):
             self.assertNotRegex(script.read_text(), r"ufw allow [^\n]*/tcp",
@@ -2242,9 +2302,14 @@ class Firewall(unittest.TestCase):
         """`sshd -T` names no port while sshd's own folder is missing, and on Ubuntu 24.04 the folder is missing from a
         start of the server to its first SSH connection (measured on 14 November 2026). A join or a hub install that
         runs in the server's own console then read no port, and both scripts take 22 when the read gives none. Each
-        script now makes the folder first, as SSH's service makes it, and only on a server that has sshd."""
-        # sshd as measured: with no folder it stops, and prints no setting
-        sshd = 'sshd() { [ -d "$SSHD_RUN" ] && echo "port 2222"; }\n'
+        script now makes the folder first, as SSH's service makes it, and only on a server that has sshd. The read
+        names a connection, as hubsetup.SSHD_READ does: an sshd_config with a Match block answers a read with no
+        connection with no setting, and the scripts recorded port 22 for a server whose SSH has another port."""
+        # sshd as measured: with no folder it stops, and prints no setting; with a Match block it answers only a read
+        # that names a connection
+        sshd = ('sshd() { [ -d "$SSHD_RUN" ] && [ "$*" = %s ] && echo "port 2222"; }\n'
+                % shlex.quote(hubsetup.SSHD_READ[len("sshd "):]))
+        self.assertEqual(ports.SSHD_READ, hubsetup.SSHD_READ.split(), "the root step of the hub's ports reads alike")
         function = shell_function(SCRIPT, "sshd_folder")
         self.assertEqual(shell_function(KIT / "join.sh", "sshd_folder"), function, "the two copies differ")
         for script, reader in ((KIT / "join.sh", "linux"), (SCRIPT, "first_team")):
@@ -2576,7 +2641,7 @@ class Harden(unittest.TestCase):
         self.sshd_run = self.root / "run/sshd"      # sshd's own folder, there while SSH's service runs
         self.sshd_run.mkdir(parents=True)
         self.hardening = self.root / hubsetup.SSHD_HARDENING.lstrip("/")
-        self.ran, self.answers = [], {"sshd -T": (0, self.HARDENED, ""),
+        self.ran, self.answers = [], {hubsetup.SSHD_READ: (0, self.HARDENED, ""),
                                       "systemctl is-active ssh.service ssh.socket": (0, "active\ninactive", "")}
         self.checked = []       # the hardening's file as each `sshd -t` found it: its text, or None when not there
         self.refused = None     # which files sshd's check refuses: OWN_FILES, NEW_FILE, or none
@@ -2597,7 +2662,7 @@ class Harden(unittest.TestCase):
         if script.startswith("journalctl "):
             return self.journalctl(script)
         # sshd's own checks stop here first, whatever its files say (measured on Ubuntu 24.04 and 26.04)
-        if script in ("sshd -t", "sshd -T") and not self.sshd_run.is_dir():
+        if script in ("sshd -t", hubsetup.SSHD_READ) and not self.sshd_run.is_dir():
             if script == "sshd -t":
                 self.checked.append(self.hardening.read_text() if self.hardening.exists() else None)
             return 255, "", "Missing privilege separation directory: /run/sshd"
@@ -2634,7 +2699,7 @@ class Harden(unittest.TestCase):
         for setting in ("PasswordAuthentication no", "KbdInteractiveAuthentication no", "X11Forwarding no"):
             self.assertIn(setting + "\n", hubsetup.SSHD_TEXT)
         self.assertEqual(self.ran, ["systemctl is-active ssh.service ssh.socket", "sshd -t", "sshd -t",
-                                    "systemctl try-reload-or-restart ssh.service", "sshd -T",
+                                    "systemctl try-reload-or-restart ssh.service", hubsetup.SSHD_READ,
                                     "tailscale set --auto-update"])
         self.assertEqual(self.checked, [None, hubsetup.SSHD_TEXT], "sshd checks before the write, and the new file")
         # The bytes that the owner's devops repository pins for /etc/npmrc (trust-anchors.tsv of its workers)
@@ -2692,7 +2757,7 @@ class Harden(unittest.TestCase):
         self.assertEqual(lines[0], "SSH takes keys only, with no X11 forwarding")
         self.assertEqual(self.file(hubsetup.SSHD_HARDENING), hubsetup.SSHD_TEXT)
         self.assertEqual(self.ran[:5], ["systemctl is-active ssh.service ssh.socket", "sshd -t", "sshd -t",
-                                        "systemctl try-reload-or-restart ssh.service", "sshd -T"])
+                                        "systemctl try-reload-or-restart ssh.service", hubsetup.SSHD_READ])
         self.assertEqual(self.mode("/run/sshd"), 0o755, "the folder as SSH's service makes it")
         # The service stopped again after a run (one more update): the file is there, and sshd -T still answers.
         self.service_stopped()
@@ -2748,8 +2813,8 @@ class Harden(unittest.TestCase):
         self.assertFalse(self.hardening.exists(), "a new file goes again")
 
     def test_an_earlier_file_that_lets_passwords_in_is_said_and_not_hidden(self):
-        self.answers["sshd -T"] = (0, self.HARDENED.replace("passwordauthentication no", "passwordauthentication yes"),
-                                   "")
+        self.answers[hubsetup.SSHD_READ] = (0, self.HARDENED.replace("passwordauthentication no",
+                                                                     "passwordauthentication yes"), "")
         self.assertEqual(self.harden()[0], "SSH does not take keys only yet: an earlier file of sshd sets "
                                            "passwordauthentication")
 
@@ -2782,8 +2847,7 @@ class Harden(unittest.TestCase):
 
     def test_the_join_takes_it_after_its_firewall_as_the_one_hardening_command(self):
         join = shell_function(KIT / "join.sh", "linux")
-        self.assertLess(join.index('firewall "/home/$WORKER/fleet-server"'),
-                        join.index('harden "/home/$WORKER/fleet-server"'))
+        self.assertLess(join.index('firewall "$ROOT_KIT"'), join.index('harden "$ROOT_KIT"'))
         self.assertIn('python3 "$1/hubsetup.py" harden --user "$WORKER"', shell_function(KIT / "join.sh", "harden"))
         for script in (SCRIPT, KIT / "join.sh"):
             self.assertNotIn("10-fleet-hardening", script.read_text(), f"{script.name} writes sshd's file itself")
@@ -2883,7 +2947,7 @@ class Harden(unittest.TestCase):
     LOG = ("journalctl -b -q --no-pager -o json --output-fields=_PID,_UID,_COMM,MESSAGE _UID=0 _COMM=sshd "
            "_COMM=sshd-session")
     TODAY = ["systemctl is-active ssh.service ssh.socket", "sshd -t", "sshd -t",
-             "systemctl try-reload-or-restart ssh.service", "sshd -T", "tailscale set --auto-update"]
+             "systemctl try-reload-or-restart ssh.service", hubsetup.SSHD_READ, "tailscale set --auto-update"]
     HARDENS = "SSH takes keys only, with no X11 forwarding"
 
     @staticmethod
@@ -5677,7 +5741,9 @@ class CheckMode(unittest.TestCase):
         self.assertEqual((steps[steps.index(vault) - 1], steps[steps.index(vault) + 1]),
                          ("one OS user for each agent of this machine",
                           "the services fleet-hub, fleet-git and fleet-channels"))
-        self.assertIn("/home/fleet/founderizer/hubsetup.py vault --hub http://100.64.0.1:8765 --kit ", out)
+        # as root, from the copy that the installer runs, never from the hub user's checkout
+        self.assertIn(f"run: python3 {KIT}/hubsetup.py vault --hub http://100.64.0.1:8765 --kit {KIT}\n", out)
+        self.assertNotIn("/home/fleet/founderizer/hubsetup.py vault", out)
         self.assertIn("/home/fleet/fleet-server/hubsetup.py hub-server --team", out)
         self.assertIn("would run no join with a join code: the hub refuses a join from its own address", out)
         self.assertIn("     on this server or on a server of its own.", out)
@@ -5763,12 +5829,21 @@ class CheckMode(unittest.TestCase):
         self.assertEqual(code, 1, out)
         self.assertIn("could not be cloned from /home/fleet/fleet-pilot.git as a tree of the fleet", out)
         self.assertFalse([line for line in out.splitlines() if line.startswith(("RAN: mv", "RAN: python3"))], out)
-        code, out = run_shell(body, extra=stubs + "hub_shared=no\n")
-        self.assertEqual((code, out), (0, ""))
+        # A second run of the line, which does not give the word again (unfinished-setup.md U1): the hub's own
+        # team.json has it, so the step runs as in the first run, and the last words name this server too. It was left
+        # out, and a server service that the first run did not finish was never made.
+        code, out = run_shell(body + 'echo "hub_shared=$hub_shared"\n', extra=stubs + "hub_shared=no\n")
+        self.assertEqual(code, 0, out)
+        self.assertIn("Founderizer step 1: the server service of this server", out)
+        self.assertIn(f"RAN: python3 /home/fleet/fleet-server/hubsetup.py hub-server --team {team} --repo "
+                      "git://100.80.1.2/fleet-pilot.git", out)
+        self.assertTrue(out.strip().endswith("hub_shared=yes"), out)
         # A hub that is there and was installed without the word keeps its rule: the step says so, prints no step
         # and makes no clone and no service, and the install goes on. The last words then name each agent's own
-        # server, as for every hub without the word.
+        # server, as for every hub without the word. A run without the word says nothing of it.
         team.write_text(json.dumps(hubsetup.template(HUB_IP, owner="100.90.3.4")))
+        code, out = run_shell(body, extra=stubs + "hub_shared=no\n")
+        self.assertEqual((code, out), (0, ""))
         code, out = run_shell(body + 'echo "hub_shared=$hub_shared"\n', extra=stubs + "hub_shared=yes\n")
         self.assertEqual(code, 0, out)
         self.assertEqual([line for line in out.splitlines() if line.startswith("RAN: ")], [])
@@ -5786,25 +5861,29 @@ class CheckMode(unittest.TestCase):
         """A joined server gets its vault broker from its join (join.sh). The hub's own server joins nothing, so
         until 15 November 2026 an agent that the owner added there had no vault: the hub gives an agent its vault
         only when its server's broker reports (hub.py vault_grant, no_vault_store). With the word, the step runs
-        hubsetup.py's vault as root from the hub's checkout, with the hub's own address and port, before the services
-        and the first agent start, then the key swap and the outgoing gate: either one that stops says why, and the
-        install goes on. Without the word, and on a hub that was installed without it, it runs nothing."""
+        hubsetup.py's vault as root from the copy that the installer runs, never from the hub user's checkout (a
+        program or a vault.py there is that user's to change), with the hub's own address and port, before the
+        services and the first agent start, then the key swap and the outgoing gate: either one that stops says why,
+        and the install goes on. A second run without the word runs it too where the hub's team.json has the word.
+        Without the word, and on a hub that was installed without it, it runs nothing."""
         body = shell_function(SCRIPT, "hub_word") + shell_function(SCRIPT, "vault_broker") + "vault_broker\n"
         tmp = Path(tempfile.mkdtemp(prefix="fleet-hub-vault-step-"))
         self.addCleanup(shutil.rmtree, str(tmp), True)
         team = tmp / "team.json"
         stubs = ("as_user() { case \"$1 $2\" in 'python3 -c') \"$@\" ;; *) printf 'RAN: %s\\n' \"$*\" ;; esac; }\n"
                  "python3() { printf 'ROOT: python3 %s\\n' \"$*\"; }\n"
-                 f"address=100.80.1.2\nport=8765\nkit={tmp}\n")
+                 f"address=100.80.1.2\nport=8765\nkit={tmp}\ntree=/root/fleet-kit\n")
         team.write_text(json.dumps(hubsetup.template(HUB_IP, owner="100.90.3.4", shared=True)))
         # the read of the hub's own word needs the real python3, so the stub of root's python3 comes after it
         real = stubs.replace("'python3 -c') \"$@\"", f"'python3 -c') shift; {sys.executable} \"$@\"")
         code, out = run_shell(body, extra=real + "hub_shared=yes\n")
         self.assertEqual(code, 0, out)
-        steps = [f"ROOT: python3 {tmp}/hubsetup.py vault --hub http://100.80.1.2:8765 --kit {tmp}",
-                 f"ROOT: python3 {tmp}/hubsetup.py vault-source --source local",   # the vault program's source
-                 f"ROOT: python3 {tmp}/hubsetup.py key-swap",      # Part B of the key swap: on at the install
-                 f"ROOT: python3 {tmp}/hubsetup.py egress"]        # the outgoing gate: on at the install, records only
+        # root runs the installer's own copy, never the hub user's checkout ({tmp} here), whose vault.py root would
+        # install and whose programs root would run
+        steps = ["ROOT: python3 /root/fleet-kit/hubsetup.py vault --hub http://100.80.1.2:8765 --kit /root/fleet-kit",
+                 "ROOT: python3 /root/fleet-kit/hubsetup.py vault-source --source local",  # the vault program's source
+                 "ROOT: python3 /root/fleet-kit/hubsetup.py key-swap",     # Part B of the key swap: on at the install
+                 "ROOT: python3 /root/fleet-kit/hubsetup.py egress"]       # the outgoing gate: on, records only
         self.assertEqual([line for line in out.splitlines() if line.startswith(("RAN: ", "ROOT: "))], steps)
         self.assertIn("Founderizer step 1: this server's vault, kept by its own user", out)
         # a key swap or a gate that stops does not stop the install: the line says why, and the other step still runs
@@ -5820,9 +5899,13 @@ class CheckMode(unittest.TestCase):
             self.assertIn(f"the install goes on, and {words}", out)
             self.assertEqual([line for line in out.splitlines() if line.startswith("ROOT: ")],
                              [line for line in steps if not line.endswith(" " + step)])
+        # a second run of the line without the word: the hub's own team.json has it (unfinished-setup.md U1)
+        code, out = run_shell(body, extra=real + "hub_shared=no\n")
+        self.assertEqual(code, 0, out)
+        self.assertEqual([line for line in out.splitlines() if line.startswith(("RAN: ", "ROOT: "))], steps)
+        team.write_text(json.dumps(hubsetup.template(HUB_IP, owner="100.90.3.4")))
         code, out = run_shell(body, extra=real + "hub_shared=no\n")
         self.assertEqual((code, out), (0, ""))
-        team.write_text(json.dumps(hubsetup.template(HUB_IP, owner="100.90.3.4")))
         code, out = run_shell(body + 'echo "hub_shared=$hub_shared"\n', extra=real + "hub_shared=yes\n")
         self.assertEqual(code, 0, out)
         self.assertEqual([line for line in out.splitlines() if line.startswith(("RAN: ", "ROOT: "))], [])
@@ -5968,6 +6051,79 @@ class CheckMode(unittest.TestCase):
         out = self.run_check()
         self.assertIn(f"hubsetup.py kit-clone, which keeps root's own clone of the code in {hubsetup.ROOT_KIT}", out)
         self.assertEqual(len(re.findall(r"^Founderizer step \d+: ", out, re.M)), len(STEPS))
+
+    def test_a_second_run_of_the_line_stops_while_one_installs(self):
+        """Two runs of hub.sh at once on one server took apt's lock, the same clones, team.json, the services and the
+        firewall each in turn (unfinished-setup.md U4). A run holds the lock of INSTALL_LOCK, a file of root's alone in
+        /run, from before its first step to its end; a second run stops at once with words that say so, and runs no
+        step. A command as the hub's user or as an agent's user gets no descriptor of it, so nothing that it leaves
+        running keeps the lock. A plan, and a run that is not root (preflight stops it), take none. The stand-in of
+        flock is flock(2) itself, on the descriptor that the script opened."""
+        self.assertEqual(re.findall(r"(?m)^INSTALL_LOCK=(.*)$", SCRIPT.read_text()),
+                         ["/run/founderizer-hub-install.lock"])
+        self.assertLess(shell_function(SCRIPT, "main").index("    install_lock\n"),
+                        shell_function(SCRIPT, "main").index("    preflight\n"))
+        lock = self.tmp / "install.lock"
+        body = (shell_function(SCRIPT, "install_lock") + shell_function(SCRIPT, "as_user")
+                + shell_function(SCRIPT, "as_agent") + "install_lock\necho 'the first step'\n"
+                + "as_user true\nas_agent fleet-scout true\n")
+        stubs = (f"INSTALL_LOCK={lock}\nhome=/home/fleet\nid() {{ echo \"${{ID:-0}}\"; }}\n"
+                 f"flock() {{ {sys.executable} -c 'import fcntl, sys; fcntl.flock(int(sys.argv[-1]), "
+                 "fcntl.LOCK_EX | fcntl.LOCK_NB)' \"$@\"; }\n"
+                 "runuser() { if ( : >&8 ) 2>/dev/null; then echo 'AS: fd 8 open'; else echo 'AS: fd 8 closed'; fi; }\n")
+        code, out = run_shell(body, extra=stubs)
+        self.assertEqual(code, 0, out)
+        self.assertEqual([line for line in out.splitlines() if line.startswith(("the first", "AS: "))],
+                         ["the first step", "AS: fd 8 closed", "AS: fd 8 closed"])
+        self.assertEqual(lock.stat().st_mode & 0o777, 0o600)
+        with open(lock, "a") as held:                   # another run holds it now; the first run's lock went with it
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            code, out = run_shell(body, extra=stubs)
+            self.assertEqual(code, 1, out)
+            self.assertIn("another install or another second claim runs on this server now: let it end", out)
+            self.assertNotIn("the first step", out)
+            fcntl.flock(held, fcntl.LOCK_UN)
+        code, out = run_shell(body, extra=stubs)
+        self.assertEqual(code, 0, out)
+        lock.unlink()
+        for more in ("check=yes\n", "ID=1000\n"):          # a plan, and a run that is not root
+            code, out = run_shell(body, extra=stubs + more)
+            self.assertEqual((code, lock.exists()), (0, False), out)
+
+    def test_no_root_step_of_either_installer_runs_a_file_of_the_service_users_checkout(self):
+        """Root runs hubsetup.py only from a copy that root alone can change: hub.sh from the copy that it runs from
+        ($tree, as its firewall step), join.sh from a clone of root's own in a folder of root's alone (root_kit). The
+        hub's checkout and a joined server's service checkout are the service user's: a hubsetup.py there that root ran
+        gave that user root at the next run of the line, and so did a vault.py, a release check or a release key there
+        that root copied into its own folder. Bugs: a root step of hub.sh (the agents' list and users, the root
+        helpers, the vault broker, its source, the key swap, the outgoing gate) that runs "$kit/hubsetup.py", and a
+        root step of join.sh that gets the service's checkout as its $1. A command as that user (as_user, as_agent,
+        as_worker, or join.sh's runner "$2") runs its own checkout, as before."""
+        for script, tree in ((SCRIPT, "$tree"), (KIT / "join.sh", "$1")):
+            function, root_steps = None, set()
+            for line in script.read_text().splitlines():
+                starts = re.match(r"^([a-z_]+)\(\) *\{", line)
+                function = starts.group(1) if starts else function
+                for found in re.finditer(r'python3 "([^"]*)/hubsetup\.py" ([a-z-]+)', line):
+                    before = line[:found.start()]
+                    if any(word in before for word in ("as_user", "as_agent", "as_worker", '"$2"')):
+                        continue
+                    self.assertEqual(found.group(1), tree, f"{script.name} {function}: {line.strip()}")
+                    root_steps.add(function)
+            if script == SCRIPT:
+                self.assertLessEqual({"agents", "agent_helper", "agent_users", "vault_broker", "firewall", "harden"},
+                                     root_steps)
+                continue
+            self.assertEqual(root_steps, {"firewall", "harden", "agent_helper", "agent_users", "vault_broker",
+                                          "vault_source", "key_swap", "egress"})
+            linux = shell_function(script, "linux")
+            for step in root_steps:
+                self.assertEqual(re.findall(rf"^ +{step} (.*)$", linux, re.M), ['"$ROOT_KIT"'], step)
+            self.assertLess(linux.index("    root_kit\n"), linux.index('    firewall "$ROOT_KIT"\n'))
+            self.assertLess(linux.index("server.py\" join"), linux.index("    root_kit\n"))    # its team.json has us
+            root_kit = shell_function(script, "root_kit")
+            self.assertIn('clone "$ROOT_KIT" as_self "$REPO"', root_kit)       # cloned as root, from the hub
+            self.assertNotIn("fleet-server/", root_kit.replace('ROOT_KIT="$root_folder/fleet-server"', ""))
 
     def repository_step(self, before="", clone="exit 0", mark=True):
         """The step `repository` of hub.sh, run for real with stand-ins for python3 and chown: (exit status, what it
@@ -6287,7 +6443,8 @@ class NoProviderCredential(unittest.TestCase):
     def test_a_new_hub_says_that_no_agent_runs_on_it(self):
         """The agents step of a new hub finds none: it says where the manager goes, and installs nothing."""
         body = shell_function(SCRIPT, "agents") + "agents\n"
-        stubs = ("python3() { :; }\n"          # agent-list prints no agent
+        stubs = ("tree=/tree\n"
+                 "python3() { :; }\n"          # agent-list prints no agent
                  "mktemp() { printf '%s\\n' \"$TMPDIR/agent-list\"; : > \"$TMPDIR/agent-list\"; }\n"
                  "as_agent() { echo 'it installed an agent'; }\nid() { echo 1000; }\n")
         with tempfile.TemporaryDirectory() as tmp:

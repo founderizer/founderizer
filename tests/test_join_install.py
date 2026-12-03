@@ -24,8 +24,10 @@ KIT = Path(ROOT)
 SCRIPT = KIT / "join.sh"
 TEXT = SCRIPT.read_text()
 # The calls of the Linux join, in its order, as `Shape` runs it with a stand-in for each step and for the system.
-LINUX = ["reach", "checkout", "join", "hub_time", "firewall", "harden", "updates", "current", "agent_helper",
-         "agent_users", "vault_broker", "vault_source", "key_swap", "egress", "verify_step"]
+LINUX = ["reach", "checkout", "join", "hub_time", "root_kit", "firewall", "harden", "updates", "current",
+         "agent_helper", "agent_users", "vault_broker", "vault_source", "key_swap", "egress", "verify_step"]
+# The steps that run as root: each one runs root's own clone (root_kit), never the service's checkout.
+ROOT_STEPS = ("firewall", "harden", "agent_helper", "agent_users", "vault_broker", "vault_source", "key_swap", "egress")
 
 
 # The lines of join.sh that make REPO_GIT and REPO_HTTP from HUB and REPO, as the script runs them.
@@ -49,7 +51,9 @@ class Shape(unittest.TestCase):
         that first run of apt, whose lock the vault's own install would wait for), the outgoing gate after the vault
         broker, whose installed program switches it on, and the checks last. A line that the app runs carries
         FLEET_VERIFY=caller (InstallPlan.verifyLater, hub.sh's word) and leaves the checks to the app, which runs them
-        right after it: the self-test ran twice in each Add server (point 7 of the review of that day)."""
+        right after it: the self-test ran twice in each Add server (point 7 of the review of that day). Each step that
+        runs as root gets root's own clone, which comes after the join (root_kit); the service's checkout goes only to
+        the steps of the service's user."""
         tmp = Path(tempfile.mkdtemp(prefix="fleet-join-order-"))
         self.addCleanup(shutil.rmtree, str(tmp), True)
         (tmp / "os-release").write_text('ID=ubuntu\nVERSION_ID="24.04"\n')
@@ -58,18 +62,55 @@ class Shape(unittest.TestCase):
         (tools / "dpkg-query").write_text('#!/bin/sh\necho "install ok installed"\n')    # no function has its name
         (tools / "dpkg-query").chmod(0o755)
         stubs = (f'RAN="{ran}"\nPATH="{tools}:$PATH"\nREPO=x\nHUB=x\ncode=ABCD\nREBOOT_TIME=\nPACKAGES=git\n'
-                 + "".join(f'{step}() {{ echo {step} >> "$RAN"; }}\n' for step in LINUX if step != "join")
+                 + "".join(f'{step}() {{ echo {step} "$@" >> "$RAN"; }}\n' for step in LINUX
+                           if step not in ("join", "root_kit"))
+                 + 'root_kit() { echo root_kit >> "$RAN"; ROOT_KIT=/tmp/root-kit/fleet-server; }\n'
                  + 'as_worker() { case "$*" in *"server.py join"*) echo join >> "$RAN" ;; esac; cat > /dev/null; }\n'
                  'id() { echo 0; }\nsystemctl() { :; }\nuseradd() { :; }\npasswd() { :; }\nchmod() { :; }\n'
                  'gpasswd() { :; }\nloginctl() { :; }\nsleep() { :; }\nsshd() { echo "port 22"; }\n'
                  'sshd_folder() { :; }\n')
         body = shell_function(SCRIPT, "linux").replace("/etc/os-release", str(tmp / "os-release"))
+        given = dict({step: "/home/fleet/fleet-server as_worker" for step in ("checkout", "current", "verify_step")},
+                     **{step: "/tmp/root-kit/fleet-server" for step in ROOT_STEPS})
         for word, steps in (("", LINUX), ("caller", LINUX[:-1]), ("later", LINUX)):
             ran.unlink(missing_ok=True)
             code, out = run_shell(body + f"FLEET_VERIFY={word}\nlinux\n", extra=stubs)
             self.assertEqual(code, 0, out)
-            self.assertEqual(ran.read_text().splitlines(), steps, word or "a line run by hand")
+            self.assertEqual(ran.read_text().splitlines(), [" ".join(filter(None, (step, given.get(step))))
+                                                            for step in steps], word or "a line run by hand")
             self.assertEqual("the app goes on from here, and it runs the checks itself" in out, word == "caller", out)
+
+    def test_roots_own_clone_is_made_by_root_in_a_folder_of_roots_alone_that_goes_at_the_end(self):
+        """root_kit: the steps that run as root run a clone of root's own, never the service's checkout, which the
+        service's user can change (test_hub_install.CheckMode). Root makes it from the hub (as_self), with the address
+        that works and then the hub's own port, in a folder of mode 700 that goes when the script ends. A hub that
+        gives it from neither address stops the join with words that say so, and no folder stays. Bugs: a clone made
+        as the service's user, in a folder that others can open, or one that stays after the join."""
+        tmp = Path(tempfile.mkdtemp(prefix="fleet-join-root-kit-"))
+        self.addCleanup(shutil.rmtree, str(tmp), True)
+        git, http = "git://100.64.0.1/founderizer.git", "http://100.64.0.1:8765/code/founderizer.git"
+        # the clone: who makes it and from where, and the folder's mode; it gives the code from $WORKS alone
+        stubs = (f'TMPDIR="{tmp}"\nREPO_HTTP={http}\n'
+                 'clone() { echo "CLONE $1 $2 $3"; ls -ld "$(dirname "$1")" | cut -c1-10; [ "$3" = "$WORKS" ]; }\n')
+        call = 'root_kit\necho "kit=$ROOT_KIT"'
+        for repo, works, tried in ((git, git, [git]), (git, http, [git, http]), (http, http, [http])):
+            with self.subTest(repo=repo, works=works):
+                code, out = run_step("root_kit", call, stubs + f"REPO={repo}\nWORKS={works}\n")
+                self.assertEqual(code, 0, out)
+                kit = next(line[len("kit="):] for line in out.splitlines() if line.startswith("kit="))
+                self.assertEqual((Path(kit).name, Path(kit).parent.parent), ("fleet-server", tmp))
+                self.assertEqual([line for line in out.splitlines() if line.startswith(("CLONE ", "d"))],
+                                 [one for address in tried for one in (f"CLONE {kit} as_self {address}", "drwx------")])
+                self.assertEqual(list(tmp.iterdir()), [], "the folder goes when the script ends")
+        for repo, tried in ((git, [git, http]), (http, [http])):
+            with self.subTest(repo=repo, works=None):
+                code, out = run_step("root_kit", call, stubs + f"REPO={repo}\nWORKS=none\n")
+                self.assertEqual(code, 1, out)
+                self.assertIn(f"Could not get the Founderizer repository from {repo} into a folder of root's own",
+                              out)
+                self.assertEqual([line.split()[-1] for line in out.splitlines() if line.startswith("CLONE ")], tried)
+                self.assertNotIn("kit=", out)
+                self.assertEqual(list(tmp.iterdir()), [])
 
     def test_the_join_code_never_stands_in_an_argument(self):
         """The one-time code goes to server.py on standard input, and the script drops it from its environment."""

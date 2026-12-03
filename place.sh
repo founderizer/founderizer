@@ -169,7 +169,8 @@ main() {
     command -v curl >/dev/null 2>&1 || stop "curl is required."
     python3 -c 'import sys; sys.exit(sys.version_info < (3, 8))' 2>/dev/null \
         || stop "Python 3.8 or later is required: the place helper is a Python program."
-    sshd_conf=$(sshd -T 2>/dev/null || true)
+    # -C: with a Match block in sshd_config, `sshd -T` with no connection can answer with no settings at all
+    sshd_conf=$(sshd -T -C user=root,host=localhost,addr=127.0.0.1 2>/dev/null || true)
     reach
 
     work=$(mktemp -d)

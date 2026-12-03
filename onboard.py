@@ -735,21 +735,23 @@ class Onboarding:
 
     def codex_device_login(self, exe, signed_in):
         """Codex device sign-in with the command exe (a shell word): its link and code go to the app, then a wait of up
-        to 15 minutes for signed_in(). The code log is removed afterwards."""
+        to 15 minutes for signed_in(). The login is stopped and the code log is removed afterwards, also when no link
+        came. The link is OpenAI's own sign-in page (as server.py codex_sign_in reads it), never another address that
+        codex prints before it: the app refuses any other link (unsafeLink)."""
         self.must(as_worker("umask 077; %s; nohup %s login --device-auth > $HOME/.fleet-codex-login.log 2>&1 &"
                             % (STOP_CODEX_LOGIN, exe)), "Codex sign-in start")
-        url = code = ""
-        for _ in range(15):
-            text = ANSI_RE.sub("", self.root(as_worker("cat $HOME/.fleet-codex-login.log 2>/dev/null || true"))[1])
-            m_url = re.search(r"https://\S+", text)
-            m_code = re.search(r"\b[A-Z0-9]{4}-[A-Z0-9]{4,6}\b", text)
-            if m_url and m_code:
-                url, code = m_url.group(0), m_code.group(0)
-                break
-            self.sys.sleep(2)
-        if not url:
-            raise StepFailed("Codex gave no sign-in link.")
         try:
+            url = code = ""
+            for _ in range(15):
+                text = ANSI_RE.sub("", self.root(as_worker("cat $HOME/.fleet-codex-login.log 2>/dev/null || true"))[1])
+                m_url = re.search(r"https://auth\.openai\.com/\S+", text)
+                m_code = re.search(r"\b[A-Z0-9]{4}-[A-Z0-9]{4,6}\b", text)
+                if m_url and m_code:
+                    url, code = m_url.group(0), m_code.group(0)
+                    break
+                self.sys.sleep(2)
+            if not url:
+                raise StepFailed("Codex gave no sign-in link.")
             self.ch.prompt("open_url", {"url": url, "code": code, "purpose": "codex_login"})
             deadline = self.sys.now() + 900
             while self.sys.now() < deadline:

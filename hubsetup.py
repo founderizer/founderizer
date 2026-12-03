@@ -1031,6 +1031,11 @@ def firewall_script(kept=()):
 # next connection. On 24.04 the folder is also missing from a start of the server to its first SSH connection.
 # Measured on both systems on 14 November 2026.
 SSHD_RUN = "/run/sshd"
+# sshd's own reading of its settings, for one connection (-C): with a Match block in sshd_config, `sshd -T` with no
+# connection can answer with no settings at all, so the firewall took no SSH port of its own and the hardening read
+# its file as not taken. A port is never a setting of a Match block, so the connection changes no port that the read
+# names. hub.sh and join.sh read SSH's port with the same words.
+SSHD_READ = "sshd -T -C user=root,host=localhost,addr=127.0.0.1"
 
 
 def sshd_folder(root=""):
@@ -1097,7 +1102,7 @@ def firewall(check=False, run=None):
     _code, listening, _err = run("ss -H -ltnup 2>/dev/null")
     if not check:
         sshd_folder()       # without it `sshd -T` names no port, and SSH on a port of its own would stay open
-    _code, ports, _err = run("sshd -T 2>/dev/null | sed -n 's/^port //p'")
+    _code, ports, _err = run(f"{SSHD_READ} 2>/dev/null | sed -n 's/^port //p'")
     kept = public_listeners(listening, ssh_ports={"22", *(ports or "").split()})
     if check:
         say(f"  would let everything on tailscale0 in, deny other incoming traffic, remove the public SSH rule of an "
@@ -1530,7 +1535,7 @@ def harden_ssh(check, run, root=""):
                 put_file(path, before, 0o644, *((0, 0) if not root else ()))
             return f"SSH keeps its settings: sshd refused the new file ({one_line(err) or one_line(out)})"
     run("systemctl try-reload-or-restart ssh.service")      # a session that is open keeps going
-    code, out, _ = run("sshd -T")
+    code, out, _ = run(SSHD_READ)
     seen = dict(line.split(" ", 1) for line in out.lower().splitlines() if " " in line)
     still = [key for key, value in SSHD_WANTED.items() if seen.get(key) != value]
     if code != 0 or still:
@@ -4981,6 +4986,11 @@ def cmd_claim(args):
                                                                manager=named, shared=getattr(args, "shared", False),
                                                                shape=getattr(args, "shape_step", None))
         team.setdefault("addresses", {})["owner"] = owner
+        # The owner's other computer, a device of the team, that claims the hub now is the owner's computer, and
+        # no device any more: team.json allows no device at a machine's address (hub.devices_off_machines)
+        for device in hub.devices_off_machines(team):     # told: a terminal that is gone stops no claim
+            told(f"the owner device {device} has the address of the owner's computer now, so it is that computer, "
+                 f"and no owner device any more")
         kit = os.path.dirname(os.path.abspath(args.out))
         if named and manager_of(team) not in (None, named):     # a team.json that is this hub's own keeps its fleet
             say(f"this hub's manager has the name {manager_of(team)} already, so the name {named} is not used.")

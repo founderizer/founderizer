@@ -84,6 +84,10 @@ ROOT_KIT=/usr/local/lib/founderizer-kit
 # The pause of a second claim (ports.py PAUSE, the same path: test_ports holds the two equal). Root holds the lock of
 # this file, which only root can open, for the time of a claim with --reclaim (first_team).
 PAUSE_MARK=/run/founderizer-hub-pause
+# One run of this line at a time on a server (install_lock): two at once took apt's lock, the same clones, team.json,
+# the services and the firewall each in turn, and each said what the other did. A file in /run that only root can
+# open; the lock goes with the process that holds it, in every case, also with a kill.
+INSTALL_LOCK=/run/founderizer-hub-install.lock
 # The mark of a hub that this install makes: a file in root's own folder, which only root can write. The step of the
 # hub's user writes it when it makes that user itself, with a new home folder, and the step of the repository takes
 # it away, before this script runs anything as that user. While it is there, this script has run nothing as the
@@ -151,7 +155,9 @@ apt_update() {
 # own, so it is gone while that service is stopped: on Ubuntu 24.04, from a start of the server to its first SSH
 # connection, which is where a line that runs in the server's own console finds it. This makes the folder as the
 # service makes it, and only on a server that has sshd. hubsetup.py's sshd_folder does the same for the firewall and
-# the hardening, and join.sh has the same function.
+# the hardening, and join.sh has the same function. The read names a connection (-C, as hubsetup.py's SSHD_READ): an
+# sshd_config with a Match block can else answer `sshd -T` with no settings at all, and the port is never a setting of
+# a Match block, so the connection changes no port that it names.
 SSHD_RUN=/run/sshd
 sshd_folder() {
     command -v sshd >/dev/null 2>&1 || return 0
@@ -266,14 +272,15 @@ bare="$home/$repo_name.git"
 kit="$home/$repo_name"
 tree=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 
-as_user() {     # the command as the user of the services, from its home folder, with its user services reachable
+as_user() {     # the command as the user of the services, from its home folder, with its user services reachable.
+                # It gets no descriptor of the install's lock (8>&-), so nothing that it leaves running keeps the lock.
     if [ "$check" = yes ]; then
         printf 'Founderizer:   would run as %s: %s\n' "$HUB_USER" "$*"
         return 0
     fi
     # shellcheck disable=SC2016
     runuser -u "$HUB_USER" -- env HOME="$home" XDG_RUNTIME_DIR="/run/user/$(id -u "$HUB_USER")" \
-        PATH="$home/.local/bin:/usr/local/bin:/usr/bin:/bin" sh -c 'cd "$HOME" && exec "$@"' sh "$@"
+        PATH="$home/.local/bin:/usr/local/bin:/usr/bin:/bin" sh -c 'cd "$HOME" && exec "$@"' sh "$@" 8>&-
 }
 
 fleet_tree() {  # $1: a checkout; $2: a commit; the rest: how to run a command as its user. Whether that commit holds
@@ -317,7 +324,8 @@ take() {        # $1: a checkout; the rest: how to run a command as its user. Th
     "$@" git -C "$taking" merge -q --ff-only "$target" </dev/null
 }
 
-as_agent() {    # $1: an agent's own OS user; the rest: the command, as that user, from that user's own home
+as_agent() {    # $1: an agent's own OS user; the rest: the command, as that user, from that user's own home, with no
+                # descriptor of the install's lock (as_user)
     agent_as=$1
     shift
     if [ "$check" = yes ]; then
@@ -326,10 +334,24 @@ as_agent() {    # $1: an agent's own OS user; the rest: the command, as that use
     fi
     # shellcheck disable=SC2016
     runuser -u "$agent_as" -- env HOME="/home/$agent_as" XDG_RUNTIME_DIR="/run/user/$(id -u "$agent_as")" \
-        PATH="/home/$agent_as/.local/bin:/usr/local/bin:/usr/bin:/bin" sh -c 'cd "$HOME" && exec "$@"' sh "$@"
+        PATH="/home/$agent_as/.local/bin:/usr/local/bin:/usr/bin:/bin" sh -c 'cd "$HOME" && exec "$@"' sh "$@" 8>&-
 }
 
 # ---------------------------------------------------------------- the steps
+
+install_lock() {    # before the first step: this run holds the lock of INSTALL_LOCK until it ends (descriptor 8), and
+                    # a second run while it holds it stops at once, with words that say so. A plan takes no lock, and
+                    # a run that is not root leaves the words to preflight. Where flock is not there, or the file
+                    # cannot be made, nothing is held and the install goes on, as before the lock.
+    [ "$check" = no ] || return 0
+    [ "$(id -u)" = 0 ] || return 0
+    command -v flock >/dev/null 2>&1 || return 0
+    (umask 077 && : >> "$INSTALL_LOCK") 2>/dev/null || return 0
+    exec 8>>"$INSTALL_LOCK"
+    # a second claim (--reclaim) is a run of this line too, and takes the same lock
+    flock -n 8 || stop "another install or another second claim runs on this server now: let it end, then run the \
+line again."
+}
 
 preflight() {
     heading "this server and this copy of Founderizer"
@@ -762,7 +784,8 @@ the hub's port command then says that the claim pauses the hub"
         return 0
     fi
     sshd_folder
-    ports=$(sshd -T 2>/dev/null | awk '$1 == "port" {print $2}' | sort -u)     # the SSH port team.json records
+    # the SSH port team.json records (-C: a Match block of sshd_config then stops no read, SSHD_RUN)
+    ports=$(sshd -T -C user=root,host=localhost,addr=127.0.0.1 2>/dev/null | awk '$1 == "port" {print $2}' | sort -u)
     [ -n "$ports" ] || ports=22
     zone=""
     [ -z "$timezone" ] || zone="--timezone $timezone"
@@ -861,10 +884,11 @@ runuser -u $HUB_USER -- systemctl --user status fleet-hub"
 }
 
 agents() {      # each agent of this machine under its own OS user: its checkout, its runtime and its service, so
-                # that its runtime credential and its vault token are in a home no other agent can open
+                # that its runtime credential and its vault token are in a home no other agent can open. Root reads
+                # the list with the copy this script runs from, never with the hub user's checkout (agent_users).
     heading "each agent of this machine, under its own OS user"
     if [ "$check" = yes ]; then
-        plan "read this machine's agents: python3 $kit/hubsetup.py agent-list --team $kit/team.json"
+        plan "read this machine's agents: python3 $tree/hubsetup.py agent-list --team $kit/team.json"
         plan "for each agent, as its own user fleet-<agent>: clone git://$address/$repo_name.git on the \
 configuration ref into /home/fleet-<agent>/fleet-<agent>, install its runtime into that user's own ~/.local/bin, \
 write its service with fleet.py service <agent>, and enable and start it in that user's own systemd manager"
@@ -877,7 +901,7 @@ write its service with fleet.py service <agent>, and enable and start it in that
     list=$(mktemp) || stop "Could not make a temporary file."
     # shellcheck disable=SC2064
     trap "rm -f $list" EXIT INT TERM
-    python3 "$kit/hubsetup.py" agent-list --team "$kit/team.json" > "$list" \
+    python3 "$tree/hubsetup.py" agent-list --team "$kit/team.json" > "$list" \
         || stop "The agents of this machine could not be read from $kit/team.json."
     if [ ! -s "$list" ]; then
         rm -f "$list"
@@ -902,6 +926,12 @@ lingering: loginctl show-user $user -p Linger"
 the fleet. Check that fleet-git runs: runuser -u $HUB_USER -- systemctl --user status fleet-git. From the hub's last \
 step of the keyed configuration ref, git:// gives only the code."
         fi
+        # The mark of a checkout that Founderizer made (server.py mark and ours), as the agent's own user: the server
+        # service of a hub whose own server takes agents reads it before it prepares another AI provider for this
+        # agent, renames it or moves it back, and without it each of those jobs stopped on "was not made by
+        # Founderizer". A checkout of an earlier run gets it too; a mark that is there stays as it is.
+        as_agent "$user" sh -c '[ -e "$1" ] || printf "%s\n" "$2" > "$1"' sh "$folder/.git/fleet-server" "$agent" \
+            </dev/null || say "  $folder could not be marked as Founderizer's"
         as_agent "$user" python3 "$folder/hubsetup.py" runtime --runtime "$agent_runtime" </dev/null \
             || stop "$agent_runtime did not install for $agent. Install it as $user, then run the line again."
         as_agent "$user" python3 "$folder/fleet.py" service "$agent" >/dev/null </dev/null \
@@ -1045,10 +1075,13 @@ own that sets the value keeps it"
         || say "  the TCP setting of this hub did not finish: the line above says why"
 }
 
-agent_helper() { # the two root commands of this machine, and the sudoers file that says who may run them
+agent_helper() { # the two root commands of this machine, and the sudoers file that says who may run them. As root,
+                 # from the copy this script runs from, as the firewall does, and never the hub user's checkout: the
+                 # release check and the release keys that it copies into root's own folder are the ones that each
+                 # later update of the vault broker trusts.
     heading "the root helpers that make an agent's OS user and update this machine's vault broker"
     if [ "$check" = yes ]; then
-        plan "run: python3 $kit/hubsetup.py agent-helper --user $HUB_USER --repo git://$address/$repo_name.git"
+        plan "run: python3 $tree/hubsetup.py agent-helper --user $HUB_USER --repo git://$address/$repo_name.git"
         plan "write /usr/local/sbin/fleet-agent-user, the one root command that makes the OS user of one agent, \
 /usr/local/sbin/fleet-vault-program, which takes no argument and brings this machine's vault broker onto the \
 vault.py of the fleet's configuration ref, and /etc/sudoers.d/fleet-agents, which lets $HUB_USER run those two \
@@ -1059,34 +1092,43 @@ user of its own, so that fleet.py verify can read each agent (PRODUCT.md 4.1), a
 vault.py reach a vault broker on this machine, which no checkout holds"
         return 0
     fi
-    python3 "$kit/hubsetup.py" agent-helper --user "$HUB_USER" --repo "git://$address/$repo_name.git" \
+    python3 "$tree/hubsetup.py" agent-helper --user "$HUB_USER" --repo "git://$address/$repo_name.git" \
         || stop "the root helpers of this machine's agent users and its vault broker could not be put in place."
 }
 
-agent_users() {  # one OS user for each agent of this machine, so that no agent's home is readable by another's user
+agent_users() {  # one OS user for each agent of this machine, so that no agent's home is readable by another's user.
+                 # As root, from the copy this script runs from: of the hub's checkout it reads team.json alone, as
+                 # data that the hub's own rule checks (hubsetup.read_team).
     heading "one OS user for each agent of this machine"
     if [ "$check" = yes ]; then
-        plan "run: python3 $kit/hubsetup.py agent-users --team $kit/team.json"
+        plan "run: python3 $tree/hubsetup.py agent-users --team $kit/team.json"
         plan "make the user fleet-<agent> for each agent team.json gives this machine: a locked password, no sudo, \
 lingering on, the group fleet-agents, and the home /home/fleet-<agent> of mode 700 that belongs to it alone"
         plan "run each agent's session as that user, which the next steps install (PRODUCT.md 4.1)"
         return 0
     fi
-    python3 "$kit/hubsetup.py" agent-users --team "$kit/team.json" \
+    python3 "$tree/hubsetup.py" agent-users --team "$kit/team.json" \
         || stop "the OS users of this machine's agents could not be made."
 }
 
 hub_word() {    # true when this hub's own team.json has the owner's word for one server for all. A hub that is there
                 # keeps its rule (the word counts at a hub's first install): for one that was installed without the
-                # word, this says so one time, and the two steps of one server for all then do nothing.
-    [ "$hub_shared" = yes ] || return 1
-    [ "$check" = no ] || return 0
+                # word, this says so one time, and the two steps of one server for all then do nothing. A run
+                # without the word on a hub whose team.json has it (a second run of the line, which does not give the
+                # word again) takes it from there, so its vault broker and its server service are made again too. A
+                # plan, and a run that has no team.json yet, have the word of this run alone.
+    if [ "$check" = yes ] || [ ! -f "$kit/team.json" ]; then
+        [ "$hub_shared" = yes ]
+        return
+    fi
     # shellcheck disable=SC2016
     if as_user python3 -c 'import json, sys
 sys.exit(0 if (json.load(open(sys.argv[1])).get("hub") or {}).get("shared") is True else 1)' "$kit/team.json" \
             </dev/null; then
+        hub_shared=yes
         return 0
     fi
+    [ "$hub_shared" = yes ] || return 1
     say "this hub was installed without the word FLEET_HUB_SERVER=shared, so no new agent goes onto its own \
 server, and it gets no server service"
     hub_shared=no
@@ -1099,40 +1141,42 @@ vault_broker() { # only where the owner chose one server for all (FLEET_HUB_SERV
                  # that the owner adds here reach it through the group of their OS users, and the hub gives each one
                  # its vault when the broker has reported (hub.py default_access_sweep). Without it an agent here
                  # could use no login and no key. It comes before the first agent of this server starts, so that the
-                 # hub reads the broker's key before any agent's code ran here. As root, from the hub's checkout,
-                 # as the root helpers: that checkout is on the configuration ref, whose vault.py the broker's own
-                 # update takes (fleet-vault-program).
+                 # hub reads the broker's key before any agent's code ran here. As root, it runs the copy this
+                 # script runs from, as the firewall does, and never the hub user's checkout: that user can change
+                 # each file there, and a program of it that root ran, or a vault.py of it that root installed, would
+                 # give that user root. The broker's own update takes each later vault.py of the configuration ref,
+                 # checked with root's own copies of the release check and keys (fleet-vault-program).
     hub_word || return 0
     heading "this server's vault, kept by its own user: the agents that you add here use it"
     if [ "$check" = yes ]; then
-        plan "run: python3 $kit/hubsetup.py vault --hub http://$address:$port --kit $kit"
+        plan "run: python3 $tree/hubsetup.py vault --hub http://$address:$port --kit $tree"
         plan "make the user fleet-vault, install age, put the broker's program in a folder of root's, make its \
 handover key and the fleet's own store on this server, and start fleet-vault.service: the store's key and the \
 handover key belong to fleet-vault alone, and no agent of this server can read them"
         plan "read and change nothing of the owner's: no account, no token and no password"
-        plan "run: python3 $kit/hubsetup.py vault-source --source local, which makes this server's vault program \
+        plan "run: python3 $tree/hubsetup.py vault-source --source local, which makes this server's vault program \
 fetch a release from the repository that this hub serves, read as $HUB_USER. An install goes on when it stops"
-        plan "run: python3 $kit/hubsetup.py key-swap, which switches on the key swap of this server's vault: an API \
+        plan "run: python3 $tree/hubsetup.py key-swap, which switches on the key swap of this server's vault: an API \
 key that has a site stays out of the agents' sessions. An install goes on when it stops"
-        plan "run: python3 $kit/hubsetup.py egress, which switches on this server's outgoing gate: each connection \
+        plan "run: python3 $tree/hubsetup.py egress, which switches on this server's outgoing gate: each connection \
 and DNS question of an agent is recorded, and no host is refused. An install goes on when it stops"
         return 0
     fi
-    python3 "$kit/hubsetup.py" vault --hub "http://$address:$port" --kit "$kit" </dev/null \
+    python3 "$tree/hubsetup.py" vault --hub "http://$address:$port" --kit "$tree" </dev/null \
         || stop "The vault of this server could not be set up: the line above says why. Nothing of the owner's was \
 read or changed. Run the line again."
     # The source of the vault program (vault.py configure --source local): the repository that this hub serves, read
     # as the hub's user, so that a release reaches the broker once the hub serves git:// no more. The install goes on
     # when it stops, and the program then keeps the source that it has.
-    python3 "$kit/hubsetup.py" vault-source --source local </dev/null \
+    python3 "$tree/hubsetup.py" vault-source --source local </dev/null \
         || say "the install goes on, and this server's vault program keeps the source that it has."
     # The key swap (VAULT.md), from the installed vault program, as join.sh switches it on: the install goes on when
     # it stops, and this server then gives each API key to a session as a value.
-    python3 "$kit/hubsetup.py" key-swap </dev/null \
+    python3 "$tree/hubsetup.py" key-swap </dev/null \
         || say "the install goes on, and this server gives each API key to a session as a value."
     # The outgoing gate (vault.py configure --egress on), as join.sh switches it on: the install goes on when it
     # stops, and the agents of this server then connect with no record of their hosts.
-    python3 "$kit/hubsetup.py" egress </dev/null \
+    python3 "$tree/hubsetup.py" egress </dev/null \
         || say "the install goes on, and the agents of this server connect with no record of their hosts."
 }
 
@@ -1250,6 +1294,7 @@ done_text() {
 }
 
 main() {
+    install_lock
     preflight
     packages
     hub_user
