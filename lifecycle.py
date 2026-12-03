@@ -457,7 +457,11 @@ FEATURES = ["trigger_check", "agent_setup", "trigger_code", "screen_model", "age
             "web_mcp",
             # agent artifacts, stage 1 (piece 1, step A): it sends pages/<name>/ to the hub (fleet.collect_page,
             # send_page) and refuses the whole version when any path component is a symbolic link
-            "page_files"]
+            "page_files",
+            # W1 4 (designs/w1-own-work.md): a closed task start whose hub start says "knowledge": false, a run of a
+            # duty with a person, has no knowledge file in its system prompt (fleet.closed_task_command); the hub
+            # starts no such run on a helper without it (hub.W1_LOCKED)
+            "closed_no_knowledge"]
 # ---------------------------------------------------------------- the host list
 #
 # The host list of an agent whose Shell box is off and whose Web box is on (team.json "web_hosts"): the hosts on which
@@ -1623,10 +1627,18 @@ def mcp_address(value):
     return value
 
 
+# The endings of a name that only this machine or a private network resolves: mDNS on its link (.local), a cloud's
+# internal names (.internal, as *.ec2.internal), a home or company network (.lan, .home.arpa, .intranet, .corp). One
+# list for the hub's Find a server (hub.MCP_PRIVATE_HOSTS, which the app holds the same) and for mcp_remote
+LOCAL_NAME_ENDINGS = (".local", ".localhost", ".localdomain", ".internal", ".lan", ".home.arpa", ".intranet", ".corp")
+
+
 def mcp_remote(tool):
     """True for a catalog entry that a locked session of a person's work may load (b5-privacy.md, R7): a url server
     (mcp_address) over https on a host that is not this machine, its network or the tailnet by its name or its number.
-    So no localhost or .localhost name, no name of one label (a name of the local network or of MagicDNS), no .ts.net
+    So no localhost name or name with an ending of LOCAL_NAME_ENDINGS (a name that only this machine or a private
+    network resolves: a locked session that a stranger's text steers could reach a service there; its TLS certificate
+    is a second layer, not the rule), no name of one label (a name of the local network or of MagicDNS), no .ts.net
     or .beta.tailscale.net name (Tailscale's names, new and old, and `tailscale serve` behind them), no address that is
     not global (loopback, private, CGNAT 100.64.0.0/10, link-local, reserved), no host whose last label is a number or
     a hex number, which a browser and Node read as an IPv4 address (127.1, 2130706433, 0x7f000001) though Python does
@@ -1640,8 +1652,9 @@ def mcp_remote(tool):
         return False
     parts = urllib.parse.urlsplit(url)
     host = (parts.hostname or "").rstrip(".").lower()
-    if parts.scheme != "https" or not host or "%" in parts.netloc or host == "localhost" or \
-            host.endswith((".localhost", ".ts.net", ".beta.tailscale.net")):
+    endings = LOCAL_NAME_ENDINGS + (".ts.net", ".beta.tailscale.net")
+    if parts.scheme != "https" or not host or "%" in parts.netloc or host.endswith(endings) or \
+            host in {e.lstrip(".") for e in endings}:       # an ending itself too: localhost, home.arpa, ts.net
         return False
     try:
         return ipaddress.ip_address(host).is_global

@@ -3073,20 +3073,23 @@ class OwnWork(Base):
         self.assertEqual(manager("resume")[0], 200)                       # a pause of its own it resumes
         self.assertEqual(hub.duty_row(r["id"])["state"], "active")
 
-    def test_until_its_run_has_a_branch_of_its_own_the_watch_runs_no_duty_path(self):
-        """W1 4 (the readers' S4): before piece 3 gives such a run its own branch, neither its time nor the owner's
-        Run now takes the plain duty path, which opens a case and a task with the holder's whole access and the
-        words of its mechanism. The bug: a watch whose duty piece 2 wrote runs at 08:00 as any duty's does. Each
-        such run is one that did not start, with its reason on his row, and the rule stays active (a hold). And his
-        Run now of a stray watch runs nothing, as the tick does: the bug is run_trigger, which sends a rule's text
-        before any other check, so a watch that got a text would send it to people."""
+    def test_a_run_that_its_gates_hold_takes_no_duty_path_and_pauses_nothing(self):
+        """W1 4 (the readers' S4; piece 3: holds, not pauses): neither its time nor the owner's Run now takes the plain
+        duty path, which opens a case and a task with the holder's whole access and the words of its mechanism. Here
+        contacts.v2 and people.apart are off, so each run is one that did not start, with its gate's reason on his
+        row, and the rule stays active (a hold). The bugs: a watch whose duty piece 2 wrote runs at 08:00 as any
+        duty's does, or a held run pauses the rule, so it never runs again when the cause goes. And his Run now of a
+        stray watch runs nothing, as the tick does: the bug is run_trigger, which sends a rule's text before any other
+        check, so a watch that got a text would send it to people."""
         r = self.work()
         w = self.watches(r["id"])[0]
+        held = hub.w1_gate(hub.duty_row(r["id"]))
+        self.assertEqual(held, "Work for one person does not run in this fleet yet: it needs each person's chats kept "
+                               "apart.")         # plain words on his row, and no setting's key
         run = self.fire(w["id"])
-        self.assertEqual((run["state"], run["reason"], run["task"]), ("not_started", hub.W1_NOT_YET, None))
+        self.assertEqual((run["state"], run["reason"], run["task"]), ("not_started", held, None))
         code, data = self.act(w["id"], "run_now")
-        self.assertEqual((code, data["run"]["state"], data["run"]["reason"]), (200, "not_started", hub.W1_NOT_YET),
-                         data)
+        self.assertEqual((code, data["run"]["state"], data["run"]["reason"]), (200, "not_started", held), data)
         self.assertEqual([hub.q1(f"SELECT COUNT(*) n FROM {table}")["n"] for table in ("tasks", "duty_cases")], [0, 0])
         t = hub.trigger_row(w["id"])
         self.assertEqual(t["state"], "active")

@@ -1115,10 +1115,12 @@ class TaskStart(unittest.TestCase):
         helper.runs = lambda: {}
         return helper
 
-    def start_task(self, env=None, conf=CLAUDE, needs="none"):
+    def start_task(self, env=None, conf=CLAUDE, needs="none", extra=None):
         self.env = env or {}
-        self.helper(conf).handle({"id": 1, "kind": "task", "task": "T-7", "text": "Do it.",
-                                  "extra": {"needs": needs, "attempt": 1, "generation": GENERATION}})
+        payload = {"needs": needs, "attempt": 1, "generation": GENERATION}
+        if extra:
+            payload.update(extra)
+        self.helper(conf).handle({"id": 1, "kind": "task", "task": "T-7", "text": "Do it.", "extra": payload})
         (window, command), = self.starts[-1:]
         self.windows.discard(window)
         return command
@@ -1287,6 +1289,41 @@ class TaskStart(unittest.TestCase):
             helper.start("manager", "env FLEET_AGENT=agent claude")
         self.assertEqual([("sandbox-exec" in command) for _, command in self.starts[-2:]], [False, False])
         self.assertEqual((self.checks, self.signed), ([], []))
+
+    def test_an_open_mac_claude_browser_task_starts_outside_the_box_while_others_stay_in_it(self):
+        """Claude Code omits Claude in Chrome when CLAUDE_CODE_OAUTH_TOKEN is set and the Seatbelt box closes Chrome's
+        native host, so an open Mac Claude browser task starts outside the box (with --chrome and no sandbox-exec or
+        Keychain token extraction) while still removing symlinks left by an earlier boxed attempt. Every other task
+        stays in the box: non-browser Claude tasks, Codex browser tasks (no browser_tabs), closed/shell-off browser
+        tasks, and tasks with an MCP browser server. Bug: boxing Mac Claude browser tasks stops Chrome tools; un-boxing
+        closed or non-browser tasks weakens R21."""
+        chat = fleet.runner_folder("agent", "owner-chat")
+        log = fleet.runner_io.log_path("agent", "T-7", fleet.HOME)
+        fleet.runner_io.reset(chat)
+        os.makedirs(os.path.dirname(log), exist_ok=True)
+        os.symlink(chat, log)
+        claude_browser = dict(CLAUDE, can=["shell", "web", "browser"])
+        claude_shell_off = dict(CLAUDE, can=["web", "browser"])
+        codex_browser = dict(CODEX, can=["shell", "web", "browser"])
+        with patch.object(fleet, "MAC_BOX", True), patch.object(fleet.sys, "platform", "darwin"):
+            open_browser = self.start_task(conf=claude_browser, needs="browser")
+            self.assertNotIn(fleet.SANDBOX_EXEC, open_browser)
+            self.assertIn("--chrome", open_browser)
+            self.assertEqual(self.signed, [])
+            self.assertFalse(os.path.islink(log))
+            self.assertTrue(os.path.isdir(chat))
+            # Non-browser Claude task, Codex browser task, and shell-off Claude browser task stay boxed.
+            for conf, needs in ((claude_browser, "none"), (codex_browser, "browser")):
+                boxed = self.start_task(conf=conf, needs=needs)
+                self.assertIn(fleet.SANDBOX_EXEC, boxed, (conf["runtime"], needs))
+            with patch.object(fleet, "closed_program", lambda *a: None), \
+                    patch.object(fleet, "closed_task_command", lambda *a, **k: "env FLEET_TASK=T-7 claude --x"):
+                shell_off_browser = self.start_task(conf=claude_shell_off, needs="browser")
+                self.assertIn(fleet.SANDBOX_EXEC, shell_off_browser)
+                closed_browser = self.start_task(conf=claude_browser, needs="browser",
+                                                 extra={"shell_off": {"kind": "conversation"}})
+                self.assertIn(fleet.SANDBOX_EXEC, closed_browser)
+        self.assertEqual(self.signed, ["claude", "codex", "claude", "claude"])
 
     def test_a_mac_whose_box_fails_its_self_test_starts_no_task(self):
         """Fail closed: while the self-test fails, the start raises Refused with its cause and no window starts; the

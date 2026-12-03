@@ -293,7 +293,7 @@ class FakeGoogle:
         self.note("gmail_attachment", access, message_id, attachment_id)
         return b"%PDF-1.7 "
 
-    def mime_message(self, to, cc, bcc, subject, body, reply=None):
+    def mime_message(self, to, cc, bcc, subject, body, reply=None, message_id=None):
         self.note("mime_message", to, cc, bcc, subject, body, reply and reply["id"])
         return "raw-" + hashlib.sha256(json.dumps([to, cc, bcc, subject, body]).encode()).hexdigest()[:16]
 

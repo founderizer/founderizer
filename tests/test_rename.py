@@ -598,6 +598,9 @@ class Columns(unittest.TestCase):
     NOT_AGENT_KV = {
         "browser_step:": "a task: the mark of a browser step (hub.STEP_KEY, B5 piece 4)",
         "install_ended:": "a server: the mark of its install's end (hub.INSTALL_ENDED, F17 SP1)",
+        "w1_held:": "a duty with a person: its person was told of a hold (hub.W1_HELD)",
+        "w1_manager_held:": "a duty with a person: the manager was told of its runtime's hold (hub.W1_MANAGER_HELD)",
+        "w1_sent:": "an unknown outcome of a run of a duty with a person: the hub's looks in Sent for it",
         "check_fails:": "a wake-up rule", "check_lost:": "a run of a check", "check_running:": "a machine check",
         "check_after:": "a machine check", "check_probe:": "a machine check",
         "check_queued:": "a machine check", "chat_removed:": "a chat app account",

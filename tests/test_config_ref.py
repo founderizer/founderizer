@@ -529,8 +529,10 @@ class ConfigRef(OwnerAPI):
         the next start cannot find; a group whose end kit_group_end could not confirm keeps its row (Door's NIT of
         round 15) in a list beside the rows of the pushes after it, and each start ends them, so that no write waits
         for one or is refused (the reader's SHOULD of round 18); a push of this process that runs now is never ended as
-        one of before (Door's NIT of round 17). The bugs: a push that runs on with no row while the clone it pushes
-        from goes, a row that a new push writes over, and writes that one group of before blocks."""
+        one of before (Door's NIT of round 17); a refused signal (EPERM, as macOS gives for a group of zombies only)
+        lets ps decide whether the group lives. The bugs: a push that runs on with no row while the clone it pushes
+        from goes, a row that a new push writes over, writes that one group of before blocks, and a group of zombies
+        that reads as alive on a Mac, so that its row never goes."""
         real, seen = hub.kv_set, []
 
         def no_row(key, value):
@@ -547,6 +549,17 @@ class ConfigRef(OwnerAPI):
             time.sleep(0.05)
         self.assertFalse(hub.kit_group_alive(seen[0]))
         self.assertIsNone(hub.kv_get(hub.KIT_PUSH_GROUP))
+
+        def refused(pgid, sig):         # macOS's answer to signal 0 for a group of zombies only (EPERM), on any system
+            if sig == 0:
+                raise PermissionError("Operation not permitted")
+            return os.killpg(pgid, sig)
+        live = subprocess.Popen(["sleep", "30"], start_new_session=True)
+        self.addCleanup(live.wait)
+        self.addCleanup(live.kill)
+        with mock.patch.object(hub.os, "killpg", refused):
+            self.assertFalse(hub.kit_group_alive(seen[0]))          # a refused signal lets ps decide: nothing runs
+            self.assertTrue(hub.kit_group_alive(live.pid))          # a member that runs keeps its group alive
         with mock.patch.object(hub, "CODE_PUSH_LIMIT", 0.5), \
                 mock.patch.object(hub, "kit_group_end", lambda pgid, leader=None: False), \
                 self.assertRaises(subprocess.TimeoutExpired):       # a group whose member still runs (Door's NIT)

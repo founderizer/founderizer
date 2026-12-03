@@ -1615,7 +1615,19 @@ class TeamChanges(Remove):
         """Bug: an add card closes for good because its server had too little memory free for a minute. And the other
         way: a plan for a server that can never have the room, a 2 GB server that runs an agent already (a customer
         of 21 November 2026, whose one team server ran the manager), waits for ever, and nobody hears that the owner
-        must choose a bigger server or another one."""
+        must choose a bigger server or another one. And a plan with no server, or a step with no agent, is refused
+        as "There is no server None.", "There is no agent None." or "The plan changes the settings of None twice",
+        which do not say what is missing (the manager of a fleet, 2 December 2026); a list for the agent stopped the
+        tool with a TypeError."""
+        with self.assertRaisesRegex(hub.ToolError, r"There is no server \(none given\)\."):
+            self.plan([{"kind": "add", "names": ["nova"], "title": "Customer Support 2", "runtime": "codex",
+                        "profile": SECTIONS}])
+        for steps in ([{"kind": "remove"}], [{"kind": "settings"}, {"kind": "settings"}],
+                      [{"kind": "remove"}, {"kind": "settings"}]):
+            with self.assertRaisesRegex(hub.ToolError, r"There is no agent \(none given\)\.", msg=steps):
+                self.plan(steps)
+        with self.assertRaisesRegex(hub.ToolError, r"There is no agent \['scout'\]\."):
+            self.plan([{"kind": "remove", "agent": ["scout"]}, {"kind": "settings", "agent": ["scout"]}])
         self.add_plan()
         self.box2(free=1 << 29)
         hub.kv_set(hub.TEAM_PLAN_SWEEP, None)

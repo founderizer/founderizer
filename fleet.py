@@ -3925,7 +3925,8 @@ def closed_task_command(agent, conf, prompt, task, needs, attempt, generation, s
     task tools need none). closed: {runtime, version, built_ins} from
     the hub's start event (hub.closed_extra); without it, the first tested version and the Web box's tools. With
     web_hosts in it, the hosts of the agent's host list, and WebFetch among its built_ins: page reads on those hosts
-    only (CLOSED_PAGE_TOOL), at a version that passed the host list's live test, and at no other. Codex and
+    only (CLOSED_PAGE_TOOL), at a version that passed the host list's live test, and at no other. With "knowledge":
+    false in it (a run of a duty with a person, hub.w1_closed_start), no knowledge file in its start. Codex and
     the screen runner are refused: Fleet's own lockdown test shows that Codex cannot be held to a list of tools. task
     "conversation" is a conversation with the agent's own tools (conversation_work_command): its route is the
     conversation's, and attempt is its id. A locked start (locked_start, b5-privacy.md R7: a person's window or task
@@ -4020,9 +4021,12 @@ def closed_task_command(agent, conf, prompt, task, needs, attempt, generation, s
     # (Helper.step_browser_start; branch linux-browser-b5-step, 61568b772). This start adds no second check.
     # its rules, its profile and its knowledge files in its start, because it reads no file; no skill list, whose
     # SKILL.md it could not open either. A start without that text would tell it to read files: none is made. A
-    # browser step (R7b) gets the rules alone: it reads strangers' pages, so nothing of the agent's own work is in it
+    # browser step (R7b) gets the rules alone: it reads strangers' pages, so nothing of the agent's own work is in it.
+    # The hub's start of a run of a duty with a person says "knowledge": false (hub.w1_closed_start, helper feature
+    # closed_no_knowledge): its start has its rules and its profile, and no knowledge file
     bare = step_start(closed)
-    text = stable_text(agent, opening, rules, skills=False, knowledge=not bare, profile=not bare) \
+    knowledge = closed.get("knowledge") is not False and not bare
+    text = stable_text(agent, opening, rules, skills=False, knowledge=knowledge, profile=not bare) \
         if stable_start(conf, needs, opening, rules) else None
     if text is None:
         raise Refused("a session whose Shell box is off starts only with its rules, its profile and its knowledge "
@@ -10526,7 +10530,17 @@ class Helper:
                                 closed=extra.get("shell_off"),    # support plan F1: the hub's closed start
                                 browser=browser, minted=minted)
                         # on a Mac, in its own box (R21); the app-server runner runs the program of APP_SERVER_RUNTIME,
-                        # and a primary task there keeps the write limits of its workspace-write in the box
+                        # and a primary task there keeps the write limits of its workspace-write in the box.
+                        # Exception (the owner's yes of 2 December 2026): Claude Code leaves Claude in Chrome out of a
+                        # session with CLAUDE_CODE_OAUTH_TOKEN and the box closes Chrome's native host, so an open Mac
+                        # browser task of a runtime with browser_tabs starts outside the box until Chrome works in it;
+                        # any symlink left by an earlier boxed attempt still goes first.
+                        if needs == "browser" and not runner and not browser and not is_closed and \
+                                not shell_off(conf) and not shell_off(self.conf) and \
+                                runtime_fact(conf.get("runtime"), "browser_tabs"):
+                            if MAC_BOX:
+                                drop_window_links(self.agent, task)
+                            return started
                         return mac_task_box(self.agent, task, session, started,
                                             task_place(self.agent, extra.get("generation"), task),
                                             runtime=APP_SERVER_RUNTIME if runner else conf.get("runtime"),
