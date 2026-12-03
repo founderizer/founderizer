@@ -3018,6 +3018,9 @@ UI_FEATURES = ["direct_chat", "corrections", "thread_events", "task_controls", "
                "need_question_fold",  # the owner, 2 December 2026 ("Yes, closed fold inside Details"): an item's
                                     # `asked_questions` carries each asking agent's own words whole, behind a closed
                                     # fold inside Details instead of clipped into `details` (UI-API.md 1.427)
+               "need_proposal",     # the owner, 2 December 2026 ("Yes, build it (white only for hub-executed sends)"):
+                                    # proposal box (draft email executed by hub, or read-only change diff) behind
+                                    # X-Fleet-Draws: need_proposal (UI-API.md 1.429)
                "need_updates",      # the owner, 22 November 2026 ("Yes, as drawn" to the pictures of a card that the
                                     # agent updates after his Needs clarification): an item's `awaits`, `versions` and
                                     # `since`, and a close of the card that answers his message is a reply under it
@@ -3969,7 +3972,8 @@ APP_DRAWS = {"need_pictures": "pictures as the options of a Needs-you item",    
              # key, which step (c) of who reads the configuration waits for (CODE_APP_FEATURE)
              "machine_update_keyed": "a machine update that fetches the configuration with the agent's key",
              "need_steps": "steps on a Needs-you item",         # owner API 1.404: two or three questions, one card
-             "pages": "interactive artifacts that an agent keeps"}   # artifacts stage 1, piece 1 step A (dormant)
+             "pages": "interactive artifacts that an agent keeps",   # artifacts stage 1, piece 1 step A (dormant)
+             "need_proposal": "a proposal box on a Needs-you item"}  # owner API 1.429: draft email or change diff
 DRAWS_NAME = re.compile(r"[a-z_]{1,40}")
 DRAWS_NAMES_MOST = 16           # names in one header
 DRAWS_CHARS = 512               # characters of one header
@@ -5376,6 +5380,9 @@ def need_view(row, reads=None):
     later = row["later_until"] if "later_until" in keys else None
     view["later_until"] = float(later) if row["answer"] is None and later is not None and float(later) > now() else None
     view.pop("later_by", None)
+    # owner feature need_proposal (API 1.429): draft email (hub-executed) or read-only change diff
+    view["proposal"] = need_proposal_view(row)
+    view.pop("proposal_exec", None)
     # owner API 1.316 (need_updates): while the card waits for the manager's answer to his message, the time of that
     # message (need_talk_said, need_wait_sweep); null on every other item, also on one that closed while it waited.
     # The card's earlier versions, and the raise of the first one. The hub's own marks of the wait stay out.
@@ -12279,7 +12286,9 @@ def migrate(schema_stepped=False):
                       "passed": "TEXT", "answered_by": "TEXT",
                       # owner API 1.285: the ids of the pictures that came with the question, in the asker's order,
                       # as a JSON list (ask_my_requester pictures; attachments.question names the question back)
-                      "pictures": "TEXT"},
+                      "pictures": "TEXT",
+                      # owner API 1.429 (need_proposal): immutable proposal JSON attached by the asker
+                      "proposal": "TEXT"},
         # a CI wait (set_reminder ci): JSON {repo, commit, etag, runs, empty, failed, error, end, result}, and due
         # stays NULL until the runs end (ci_pass): the wait ends on GitHub's events and counts, never at a time
         # ci_open is 1 while the wait is open, and NULL after its end and for every reminder of a time. Its due is
@@ -12371,7 +12380,9 @@ def migrate(schema_stepped=False):
                   "question_quotes": "TEXT",
                   # owner API 1.428 (the owner's "Yes, build Later", 2 December 2026): Unix time until which the owner
                   # set this open card aside (later_until) and which hand set it (later_by; hub-only, popped in view)
-                  "later_until": "REAL", "later_by": "TEXT"},
+                  "later_until": "REAL", "later_by": "TEXT",
+                  # owner API 1.429 (need_proposal): proposal JSON (draft email or change diff) and hub send receipt
+                  "proposal": "TEXT", "proposal_exec": "TEXT"},
         # owner API 1.316: the hand of a message of the owner's under a card that the owner did not type (an AI
         # session's or a program's, request_hand), else null: the hub's ask and its second look say that such words are
         # not the owner's, as the line that told them did (NEED_TALK_NOT_HIS). The row keeps it when the talk moves to
@@ -18207,6 +18218,16 @@ def t_ask_my_requester(agent, a):
                         "nothing to go on with. Leave default out, and this task waits for the grant.")
     if len(assumed) > ASSUMED_TEXT:
         raise ToolError(f"Say in default, in {ASSUMED_TEXT} characters, the one thing you will go on with.")
+    # owner API 1.429 (need_proposal): immutable proposal attached to the question; refused with default or while apps
+    # do not draw it
+    prop_raw = a.get("proposal")
+    prop_json = None
+    if prop_raw is not None:
+        if not apps_draw(NEED_PROPOSAL):
+            raise ToolError(PROPOSAL_NOT_DRAWN)
+        if assumed:
+            raise ToolError("A question with a proposal waits for approval: leave default out.")
+        prop_json = json.dumps(need_proposal_given(prop_raw, agent))
     guard(agent, question, assumed)
     t = get_task(tid, owner=agent)
     if t["state"] in TERMINAL:
@@ -18251,8 +18272,9 @@ def t_ask_my_requester(agent, a):
     # once a wait had ended.
     with LOCK:
         open_under_lock(agent, tid)
-        qid = question_row("INSERT INTO questions(task,asker,requester,text,asked,access,access_level,pictures) "
-                           "VALUES(?,?,?,?,?,?,?,?)", (tid, agent, t["requester"], question, t0, rid, want, held),
+        qid = question_row("INSERT INTO questions(task,asker,requester,text,asked,access,access_level,pictures,proposal) "
+                           "VALUES(?,?,?,?,?,?,?,?,?)",
+                           (tid, agent, t["requester"], question, t0, rid, want, held, prop_json),
                            pictures, t0)
         q("UPDATE tasks SET state='input-required', waiting_on=? WHERE id=?", (f"Q-{qid}", tid))
         activity(tid, "ask_my_requester")
@@ -18261,6 +18283,7 @@ def t_ask_my_requester(agent, a):
              f"[hub] Question Q-{qid} from {agent} on {tref(tid)} ({t['title']}): {question} " +
              (access_route(agent, rid, t["requester"], want, apart=apart_reader(t["requester"], tid)) + " "
               if rid else "") +
+             need_proposal_summary(prop_json) +
              f"-- Answer with the fleet tool answer(question_id=\"Q-{qid}\", text=...)." + with_them, task=tid,
              extra=marked)
     return (f"Q-{qid} is with {t['requester']}, and {tref(tid)} is paused: the answer comes as a message in this "
@@ -21046,6 +21069,7 @@ def pass_notice(qu, t, by, up, reader, passed, note):
             (f", who adds: {full_stop(note)}" if note else ".") + f" It asks: {qu['text']} " +
             (access_route(qu["asker"], qu["access"], reader, qu["access_level"], restarter(t),
                           apart=apart_reader(reader, t["id"])) + " " if qu["access"] else "") +
+            need_proposal_summary(qu["proposal"] if "proposal" in qu.keys() else None) +
             f"-- {tref(t['id'])} waits for the answer. Answer with answer(question_id=\"Q-{qid}\", text=...)" +
             (f", or, when only the owner can settle it, take it to them with raise_needs_you(..., "
              f"question_id=\"Q-{qid}\"): their answer goes back to {qu['asker']} by itself." if manager else
@@ -26123,6 +26147,17 @@ def t_raise_needs_you(agent, a):
                                                                f"the owner device {blind.split('/', 1)[1]}") +
                 " does not draw them")
             raise ToolError(PICTURES_NOT_DRAWN)
+    # owner API 1.429 (need_proposal): manager's own proposal (when no asker question already carries one)
+    prop_arg = a.get("proposal")
+    mgr_proposal = None
+    if prop_arg is not None:
+        blind = app_not_drawing(NEED_PROPOSAL)
+        if blind:
+            log(agent, "raise_needs_you: proposal refused, " + ("the owner's computer" if blind == DRAWS_COMPUTER else
+                                                                f"the owner device {blind.split('/', 1)[1]}") +
+                " does not draw it")
+            raise ToolError(PROPOSAL_NOT_DRAWN)
+        mgr_proposal = need_proposal_given(prop_arg, agent)
     # owner API 1.404, before each other check too: an item takes steps only while each of the owner's apps draws them
     # (apps_draw), and steps take the place of options, recommended and what_to_do on a plain choice
     steps = None
@@ -26459,6 +26494,24 @@ def t_raise_needs_you(agent, a):
                             f"(withdraw_need), or in the place of one, with replaces.")
         qus = [need_question(agent, f"Q-{x}", ignore=old["id"] if old else None, reason=reason) for x in asked_ids]
         qu = qus[0] if qus else None
+        # owner API 1.429 (need_proposal): immutable proposal pulled straight from the asking agent's question
+        q_props = [(each, each["proposal"]) for each in qus if "proposal" in each.keys() and each["proposal"]]
+        if len(q_props) > 1:
+            raise ToolError("Only one proposal can stand on one card: raise a card for each question that carries one.")
+        if q_props and prop_arg is not None:
+            raise ToolError(f"Q-{q_props[0][0]['id']} already carries a proposal from {q_props[0][0]['asker']}: leave "
+                            f"proposal out so the owner sees their exact proposal.")
+        proposal_json = q_props[0][1] if q_props else (json.dumps(mgr_proposal) if mgr_proposal is not None else None)
+        if proposal_json is not None:
+            if not apps_draw(NEED_PROPOSAL):
+                raise ToolError(PROPOSAL_NOT_DRAWN)
+            if steps is not None or multi or give is not None or sign_in is not None or any(
+                    a.get(k) is not None for k in ("door_call", "door_host", "github_app", "add_device",
+                                                   "github_key", "key_swap_server")):
+                raise ToolError("A proposal stands on a plain choice card only (no steps, multi, Give, sign-in, or door card).")
+            parsed_prop = json.loads(proposal_json)
+            if parsed_prop.get("kind") == "draft" and parsed_prop.get("hub_exec") and not (options and len(json.loads(options)) >= 2):
+                raise ToolError("A draft email proposal needs at least two options (first option sends it, e.g. ['Send it', 'No']).")
         # the owner sees what goes on while they decide only in the manager's own details, and a refusal rings
         # nothing, where a second card rings twice for one decision (the validation of 25 November 2026, R2-M2)
         for each in qus:
@@ -26511,8 +26564,8 @@ def t_raise_needs_you(agent, a):
         nid = ins("INSERT INTO needs(id,title,why,todo,raised,by,options,question,door_call,door_host,github_app,"
                   "add_device,github_key,details,multi,door_script,door_task,door_task_id,key_swap_server,give_agent,"
                   "give_level,give_repos,give_resource,recommended,pictures,sign_in_agent,sign_in_runtime,"
-                  "sign_in_server,questions,step_list,question_quotes) "
-                  "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                  "sign_in_server,questions,step_list,question_quotes,proposal) "
+                  "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                   (unused_id("needs"), title, why, todo, t0, agent, options, qu["id"] if qu else None, door_call,
                    door_host, github_app, 1 if add_device else None, github_key, details or None,
                    1 if multi else None, door_script, door_task, asking["id"] if asking else None, key_swap_server,
@@ -26524,7 +26577,8 @@ def t_raise_needs_you(agent, a):
                    sign_in["server"] if sign_in else None,
                    json.dumps([each["id"] for each in qus]) if len(qus) > 1 else None,
                    need_step_list(steps) if steps else None,
-                   json.dumps(question_quotes, ensure_ascii=False) if question_quotes else None))
+                   json.dumps(question_quotes, ensure_ascii=False) if question_quotes else None,
+                   proposal_json))
         need_takes_pictures(nid, picture_files, t0, old)
         # owner feature asks: the ask that the agent named, else the ask of the item that this one replaces, else the
         # ask of the task whose question it carries to the owner
@@ -55932,6 +55986,224 @@ def question_picture(agent, row):
 # as a list); the indexes that the owner pressed go into step_chose, and `chose` keeps its one meaning, the options
 # that he ticked. The hub takes steps only while each of the owner's apps said that it draws them (apps_draw), and the
 # answer is one text with a line for each step answered, "<label>: <option or his words>", always with its label.
+NEED_PROPOSAL = "need_proposal"         # owner API 1.429: proposal box in APP_DRAWS and UI_FEATURES
+PROPOSAL_TEXT_MAX = 12000               # max chars for draft email body (and edited proposal_text)
+PROPOSAL_CHANGES_MAX = 12               # max diff rows in a `change` proposal
+PROPOSAL_NOT_DRAWN = ("The owner's apps do not draw a proposal box yet. Nothing was raised. Put the exact summary in "
+                      "details instead.")
+
+
+def need_proposal_given(raw, agent):
+    """Validate and normalize a `proposal` object for ask_my_requester / raise_needs_you (owner API 1.429).
+    - `draft`: hub-executed Gmail send (`account`, `to`, optional `cc`/`bcc`/`reply_to`/`attachments`, `subject`, `text`;
+      `hub_exec: True`). Refuses an account that is not connected for Gmail.
+    - `change`: read-only diff (`where` optional, `changes: [{name, old, new}]`; `hub_exec: False`)."""
+    if not isinstance(raw, dict):
+        raise ToolError("proposal must be an object with kind 'draft' or 'change'.")
+    kind = raw.get("kind")
+    if kind == "draft":
+        extra = sorted(set(raw) - {"kind", "account", "to", "cc", "bcc", "reply_to", "subject", "text", "attachments"})
+        if extra:
+            raise ToolError(f"proposal draft has unknown field {extra[0]}.")
+        account = str(raw.get("account") or "").strip().lower()
+        if not account or "@" not in account or any(c in account for c in "\r\n "):
+            raise ToolError("proposal draft requires account (the connected Gmail address to send from).")
+        saved, bad = google_saved()
+        entry = None if bad else google_entry(saved, account)
+        if not entry or GOOGLE_SCOPES["gmail"] not in google_scopes(entry):
+            raise ToolError(f"The Google account {account} is not connected for Gmail. Connect it first or use a plain card.")
+        raw_to = raw.get("to")
+        if isinstance(raw_to, str):
+            raw_to = [raw_to]
+        to, cc, bcc, subject, body, reply_to = gmail_parts(agent, {
+            "to": raw_to, "cc": raw.get("cc") or [], "bcc": raw.get("bcc") or [],
+            "subject": raw.get("subject"), "body": raw.get("text"), "reply_to": raw.get("reply_to")})
+        if not subject or len(subject) > 300:
+            raise ToolError("proposal draft requires subject (1 to 300 characters).")
+        if not body or not body.strip() or len(body) > PROPOSAL_TEXT_MAX:
+            raise ToolError(f"proposal draft requires text (1 to {PROPOSAL_TEXT_MAX} characters).")
+        if secret_hit(subject, body):
+            raise ToolError("A registered login cannot be sent in a proposal.")
+        att_ids = raw.get("attachments") or []
+        if not isinstance(att_ids, list) or len(att_ids) > 5 or any(
+                not isinstance(x, str) or not re.fullmatch(r"A-[1-9][0-9]*", x.strip()) for x in att_ids):
+            raise ToolError("proposal draft attachments must be at most 5 attachment IDs like ['A-12'].")
+        out = {"kind": "draft", "hub_exec": True, "account": account, "to": to, "subject": subject, "text": body}
+        if cc:
+            out["cc"] = cc
+        if bcc:
+            out["bcc"] = bcc
+        if reply_to:
+            out["reply_to"] = reply_to
+        if att_ids:
+            out["attachments"] = [x.strip() for x in att_ids]
+        return out
+    if kind == "change":
+        extra = sorted(set(raw) - {"kind", "where", "changes"})
+        if extra:
+            raise ToolError(f"proposal change has unknown field {extra[0]}.")
+        where = str(raw.get("where") or "").strip()
+        if len(where) > 140 or any(c in where for c in "\r\n"):
+            raise ToolError("proposal change where must be one line of at most 140 characters.")
+        items = raw.get("changes")
+        if not isinstance(items, list) or not 1 <= len(items) <= PROPOSAL_CHANGES_MAX:
+            raise ToolError(f"proposal change requires changes: a list of 1 to {PROPOSAL_CHANGES_MAX} items.")
+        cleaned, texts = [], [where] if where else []
+        for idx, item in enumerate(items, 1):
+            if not isinstance(item, dict) or set(item) - {"name", "old", "new"}:
+                raise ToolError(f"proposal change #{idx} must be {{name, old, new}}.")
+            name = str(item.get("name") or "").strip()
+            old_v = str(item.get("old") or "").strip()
+            new_v = str(item.get("new") or "").strip()
+            if not name or len(name) > 80 or any(c in name for c in "\r\n"):
+                raise ToolError(f"proposal change #{idx} requires name (1 to 80 characters, one line).")
+            if (not old_v and not new_v) or len(old_v) > 400 or len(new_v) > 400:
+                raise ToolError(f"proposal change #{idx} requires old or new (at most 400 characters each).")
+            cleaned.append({"name": name, "old": old_v, "new": new_v})
+            texts.extend([name, old_v, new_v])
+        guard(agent, *texts)
+        if secret_hit(*texts):
+            raise ToolError("A registered login cannot be sent in a proposal.")
+        out = {"kind": "change", "hub_exec": False, "changes": cleaned}
+        if where:
+            out["where"] = where
+        return out
+    raise ToolError("proposal kind must be 'draft' (hub-sent Gmail email) or 'change' (read-only diff).")
+
+
+def need_proposal_data(row):
+    """Parsed proposal dict from a needs/questions row, or None."""
+    if row is None or "proposal" not in row.keys() or not row["proposal"]:
+        return None
+    try:
+        got = json.loads(row["proposal"])
+        return got if isinstance(got, dict) else None
+    except (ValueError, TypeError):
+        return None
+
+
+def need_proposal_view(row):
+    """Owner-facing view of a card's proposal (owner API 1.429), including hub send receipt when sent."""
+    prop = need_proposal_data(row)
+    if prop is None:
+        return None
+    view = dict(prop)
+    if "proposal_exec" in row.keys() and row["proposal_exec"]:
+        try:
+            view["sent"] = json.loads(row["proposal_exec"])
+        except (ValueError, TypeError):
+            pass
+    return view
+
+
+def need_proposal_summary(prop_json):
+    """Short read-only summary appended to requester/pass_up notices when a question carries an immutable proposal."""
+    if not prop_json:
+        return ""
+    try:
+        p = json.loads(prop_json)
+    except (ValueError, TypeError):
+        return ""
+    if p.get("kind") == "draft":
+        return (f"Includes an immutable draft email proposal (from {p.get('account')} to {', '.join(p.get('to') or [])}, "
+                f"subject \"{clip(p.get('subject') or '', 80)}\"): raise_needs_you(question_id=...) attaches it verbatim "
+                f"and the hub sends it if the owner presses Send. ")
+    if p.get("kind") == "change":
+        where = f" on {p['where']}" if p.get("where") else ""
+        return (f"Includes an immutable change proposal ({len(p.get('changes') or [])} change(s){where}): "
+                f"raise_needs_you(question_id=...) attaches it verbatim. ")
+    return ""
+
+
+def need_proposal_press(need_id, request_id, db, hand, proposal_text):
+    """Before LOCK in phone_submit (owner API 1.429): executes a hub-executed `draft` email proposal once when the owner
+    presses option 0. Returns None if this card has no hub-executed draft, a (status, body) tuple on refusal/failure,
+    or a dict receipt on sent/unknown."""
+    with LOCK:
+        if db != kv_get("db_id"):
+            return None
+        if DB.execute("SELECT 1 FROM ui_requests WHERE request_id=?", (request_id,)).fetchone():
+            return None     # idempotent replay handled under LOCK without re-sending
+        need = DB.execute("SELECT * FROM needs WHERE id=?", (need_id,)).fetchone()
+        if not need or need["answer"] is not None:
+            return None
+        prop = need_proposal_data(need)
+        if not (prop and prop.get("kind") == "draft" and prop.get("hub_exec")):
+            return None
+        if hand not in ("app", "device"):
+            return (409, {"error": "Only Founderizer on the owner's computer or phone can send a draft email proposal."})
+        final_text = proposal_text if proposal_text is not None else prop["text"]
+        edited = proposal_text is not None and proposal_text != prop["text"]
+        cmd_key = f"need-proposal-{need_id}"
+        agent = need["by"]
+        existing = DB.execute("SELECT receipt FROM tool_commands WHERE tool='gmail_send' AND request_id=?",
+                              (cmd_key,)).fetchone()
+        if existing:
+            rec = json.loads(existing["receipt"] or "{}")
+            st = rec.get("state")
+            if st == "done":
+                return rec.get("proposal_sent") or {"state": "sent", "account": prop["account"], "to": prop["to"],
+                                                    "edited": edited, "text": final_text}
+            if st in ("sending", "unknown"):
+                return (409, {"error": "This draft email is already being sent or its outcome is unknown."})
+        fields = {"account": prop["account"], "to": prop["to"], "cc": prop.get("cc") or [],
+                  "bcc": prop.get("bcc") or [], "subject": prop["subject"], "body": final_text,
+                  "reply_to": prop.get("reply_to")}
+        digest = hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
+        with transaction():
+            DB.execute("INSERT OR REPLACE INTO tool_commands(agent, request_id, tool, digest, receipt, created) "
+                       "VALUES(?,?,?,?,?,?)",
+                       (agent, cmd_key, "gmail_send", digest, json.dumps({"state": "sending"}), now()))
+    # Outside LOCK: Google API call
+    try:
+        access = google_access(prop["account"], "gmail")
+        reply = google_call(google.gmail_message, access, prop["reply_to"]) if prop.get("reply_to") else None
+        mid = draft_message_id(cmd_key, prop["account"])
+        raw = google.mime_message(prop["to"], prop.get("cc") or [], prop.get("bcc") or [], prop["subject"],
+                                  final_text, reply, sender=prop["account"], message_id=mid)
+        got = google.gmail_send(access, raw, thread=reply["thread"] if reply else None)
+    except ToolError as e:
+        with LOCK, transaction():
+            DB.execute("UPDATE tool_commands SET receipt=? WHERE tool='gmail_send' AND request_id=?",
+                       (json.dumps({"state": "failed", "text": str(e)}), cmd_key))
+        return (502, {"error": f"Could not send email: {e}. The card is still open."})
+    except google.GoogleError as e:
+        why = google_why(e)
+        if e.unknown or (e.status or 0) >= 500:
+            sent = {"state": "unknown", "account": prop["account"], "to": prop["to"],
+                    "edited": edited, "text": final_text, "error": why}
+            with LOCK, transaction():
+                DB.execute("UPDATE tool_commands SET receipt=? WHERE tool='gmail_send' AND request_id=?",
+                           (json.dumps({"state": "unknown", "proposal_sent": sent}), cmd_key))
+            return sent
+        with LOCK, transaction():
+            DB.execute("UPDATE tool_commands SET receipt=? WHERE tool='gmail_send' AND request_id=?",
+                       (json.dumps({"state": "failed", "text": why}), cmd_key))
+        return (502, {"error": f"Could not send email: {why}. The card is still open."})
+    sent = {"state": "sent", "gmail_id": got.get("id"), "thread": got.get("thread"),
+            "account": prop["account"], "to": prop["to"], "edited": edited, "text": final_text}
+    with LOCK, transaction():
+        DB.execute("UPDATE tool_commands SET receipt=? WHERE tool='gmail_send' AND request_id=?",
+                   (json.dumps({"state": "done", "text": f"Sent from {prop['account']} to {', '.join(prop['to'])}",
+                                "proposal_sent": sent}), cmd_key))
+    return sent
+
+
+def need_proposal_note(sent):
+    """Hub note delivered to the manager/asker after a hub-executed draft proposal send."""
+    if not isinstance(sent, dict):
+        return ""
+    to = ", ".join(sent.get("to") or [])
+    if sent.get("state") == "unknown":
+        return (f" The hub attempted to send this email from {sent.get('account')} to {to}, but the outcome was "
+                f"unknown ({sent.get('error')}). Check Sent before sending anything again.")
+    gid = sent.get("gmail_id") or ""
+    edited = (f" The owner edited the body before sending; exact sent body:\n{clip(sent.get('text') or '', 2000)}"
+              if sent.get("edited") else "")
+    return (f" The hub already sent this email from {sent.get('account')} to {to}"
+            + (f" (Gmail ID {gid})" if gid else "") + f". Do not send it again.{edited}")
+
+
 NEED_STEPS = "need_steps"               # the name in APP_DRAWS and in UI_FEATURES
 STEPS_MOST = 3                          # questions of one card
 STEP_LABEL_CHARS = 20                   # a step's label: one or two words beside its mark
@@ -75481,7 +75753,11 @@ TOOLS = [
                                     f"you sent up with attach_file in the last hour, at most "
                                     f"{NEED_PICTURE_BYTES / 1e6:g} MB and {NEED_PICTURE_SIDE:,} pixels a side, by its "
                                     f"id, for example [\"A-41\", \"A-42\"]. Say in the question which picture is "
-                                    f"which. Your requester sees each one with read_attachment."}},
+                                    f"which. Your requester sees each one with read_attachment."},
+        # owner API 1.429; tools_for strips this while an app does not draw proposals
+        "proposal": {"type": "object",
+                     "description": "Card proposal (no default): {kind:'draft',account,to,subject,text} or "
+                                    "{kind:'change',changes}."}},
        ["task_id", "question"])),
     ("worker", "deliver_result", t_deliver_result,
      "Finish a task. Say what was done, where the output is, and how you checked it. Put your output files in "
@@ -76024,10 +76300,9 @@ TOOLS = [
                                                 "owner decides and why now; for a choice, the answer that you "
                                                 "recommend and why, with its numbers, and one thing that you did not "
                                                 "check, only when it can change the answer."},
-        "details": {"type": "string", "description": f"Behind Details on the owner's card: only the facts the owner "
-                    f"needs to choose, as short bullet lines or a small Markdown table (not long paragraphs), at most "
-                    f"{ADVICE_DETAILS_CHARS} characters, in plain words. Say each fact once; put the rest in the task. "
-                    f"With question_id the hub adds the asker's own words here: do not copy them."},
+        "details": {"type": "string", "description": f"Behind Details: only facts needed to choose, as short bullets "
+                    f"or a small Markdown table, max {ADVICE_DETAILS_CHARS} chars, plain words. Don't repeat facts or "
+                    f"copy the asker's words (hub folds them in)."},
         "multi": {"type": "boolean", "description": "True when the owner may tick several of the options: they send "
                   "the ones they ticked, and the words of those options, joined, are the answer."},
         "recommended": {"type": "string", "description": "The answer that you recommend, which the card marks. With "
@@ -76090,6 +76365,10 @@ TOOLS = [
                                     f"the answer reads right with no picture: \"Dark, the bottle\", never \"Option "
                                     f"1\". With pictures, one option is enough. Not on an item with needs_agent, "
                                     f"door_call, door_host, github_app, add_device, github_key or key_swap_server."},
+         # owner API 1.429; tools_for strips this while an app does not draw proposals
+         "proposal": {"type": "object",
+                      "description": "Proposal (omit if question_id has one): {kind:'draft',account,to,subject,text} "
+                                     "(hub sends 0) or {kind:'change',changes}."},
         # owner API 1.404; tools_for takes the field away while an app of the owner's does not draw steps. The words
         # say "question": "step" names the owner's own hand step in this tool
         "steps": {"type": "array", "minItems": 2, "maxItems": STEPS_MOST, "items": {"type": "object", "properties": {
@@ -78066,6 +78345,11 @@ def tools_for(agent, context=None, cut=True):
             return out
         tools = [dict(t, inputSchema=dict(t["inputSchema"], properties=unstepped(t["inputSchema"]["properties"])))
                  if t["name"] == "raise_needs_you" else t for t in tools]
+    # And the guard of a proposal box (owner API 1.429): strip `proposal` while any app does not draw it
+    if not apps_draw(NEED_PROPOSAL):
+        tools = [dict(t, inputSchema=dict(t["inputSchema"], properties={
+            k: v for k, v in t["inputSchema"]["properties"].items() if k != "proposal"}))
+            if t["name"] in ("ask_my_requester", "raise_needs_you") else t for t in tools]
     # A session one of whose tools takes pictures reads where a picture can go, in the words of attach_file and of
     # that tool: no other session reads of a field that it does not have.
     takes = [t["name"] for t in tools if t["name"] in PICTURE_TOOLS and "pictures" in t["inputSchema"]["properties"]]
@@ -109419,6 +109703,14 @@ def phone_submit(data, client, need_id=None, address=None, connection=None, sess
         return (400, {"error": "statement and signature are the owner's signed yes to the door call "
                                "of a Needs-you item"})
     choice = data.get("choice")         # owner feature need_options: the owner pressed one of the agent's buttons
+    proposal_text = data.get("proposal_text")  # owner feature need_proposal (API 1.429): edited draft email body
+    if proposal_text is not None:
+        if need_id is None or choice != 0 or not isinstance(proposal_text, str) or not proposal_text.strip() or \
+                len(proposal_text) > PROPOSAL_TEXT_MAX:
+            return (400, {"error": f"proposal_text is an edited draft body (1 to {PROPOSAL_TEXT_MAX} characters) "
+                                   f"when pressing option 0"})
+        if secret_hit(proposal_text):
+            return (422, refusal_words.answer("login_as_text"))
     ticked = data.get("choices")        # owner feature need_talk: the options he ticked, where they combine
     if ticked is not None:
         if need_id is None or choice is not None or data.get("answer") is not None:
@@ -109526,6 +109818,11 @@ def phone_submit(data, client, need_id=None, address=None, connection=None, sess
         if need_id is not None and choice == 0 and getattr(GIVE_TURN, "on", False) else None
     if isinstance(gave, tuple):
         return gave
+    # owner feature need_proposal (API 1.429): hub-executed draft Gmail send runs once before LOCK
+    proposal_sent = need_proposal_press(need_id, request_id, data.get("db"), hand, proposal_text) \
+        if need_id is not None and choice == 0 else None
+    if isinstance(proposal_sent, tuple):
+        return proposal_sent
     # owner feature message_skills, before LOCK: the skill to use, whose names git gives once for each revision of the
     # hub checkout, and the gifts, which commit before the message is written (message_gifts). Under LOCK the message is
     # written as before, with them, or its replay answers
@@ -109689,6 +109986,10 @@ def phone_submit(data, client, need_id=None, address=None, connection=None, sess
                     need_teams(part_there=False)
             except Refusal as e:
                 return (e.status, refusal_body(e))
+        if need is not None and proposal_text is not None:
+            prop = need_proposal_data(need)
+            if not (prop and prop.get("kind") == "draft" and prop.get("hub_exec")):
+                return (400, {"error": "proposal_text only applies to a draft email proposal"})
         if need is not None and not owner_force(hand) and choice is None and ticked is None and ran is None and \
                 not step_pressed and need_options(need):
             # the review of 20 November 2026, issue 4: a session's words closed card N-230, which had three options,
@@ -109798,9 +110099,13 @@ def phone_submit(data, client, need_id=None, address=None, connection=None, sess
                                               session=session, place=owner_place(device),
                                               mentions=mentions, unsure=unsure, skills=skills, ask=card,
                                               note=need_run_note(need, ran["status"], ran_output) if ran is not None
+                                              else need_proposal_note(proposal_sent) if proposal_sent is not None
                                               else team_answer_note(need, choice, stepped) or given or
                                               need_words_note(need, choice, ticked, value, hand, step_pressed),
                                               pictured=need_picture_note(need, choice, ticked), voice=voice)
+                if proposal_sent is not None and need is not None:
+                    DB.execute("UPDATE needs SET proposal_exec=? WHERE id=?",
+                               (json.dumps(proposal_sent), need["id"]))
                 if isinstance(pressed, dict):       # owner API 1.214: kept for the plan's steps after this transaction
                     team_plan_pressed_rows(need, pressed, created)
                 elif need is not None and choice is not None and team_card(need) and \

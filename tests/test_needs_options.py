@@ -38,7 +38,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 def load_tests(loader, _tests, _pattern):
     """Only this file's checks: the harness comes from OwnerAPI, its own tests stay in its own file."""
     suite = unittest.TestSuite()
-    for cls in (Options, Choice, Board, Talk, Steps, Later):
+    for cls in (Options, Choice, Board, Talk, Steps, Later, Proposal):
         suite.addTests(cls(name) for name in cls.__dict__ if name.startswith("test_"))
     return suite
 
@@ -1457,3 +1457,118 @@ class Later(NeedsCase):
                                                           "db": hub.kv_get("db_id"), "choice": 0})
         self.assertEqual(ans_code, 200, ans_body)
         self.assertEqual(self.set_later(1, t0 + 3600)[0], 409)
+
+
+class Proposal(NeedsCase):
+    """Owner feature `need_proposal` (API 1.429): proposal box gated behind X-Fleet-Draws, immutable through
+    ask_my_requester -> pass_up -> raise_needs_you, and hub-executed once-only Gmail send for `draft`."""
+
+    def draw_proposal(self):
+        code, body = self.request("/ui/state?head=1", headers={"Content-Type": "application/json",
+                                                               "X-Fleet-Client": "founderizer-swift/1/test",
+                                                               "X-Fleet-Draws": hub.NEED_PROPOSAL})
+        self.assertEqual(code, 200, body)
+        self.assertTrue(hub.apps_draw(hub.NEED_PROPOSAL))
+
+    def test_proposal_gating_immutability_and_default_refusal(self):
+        """tools_for hides proposal until apps declare need_proposal; ask_my_requester refuses proposal + default;
+        raise_needs_you pulls the asker's change proposal verbatim and refuses manager overrides."""
+        self.assertIn("need_proposal", hub.ui_features())
+        # Before X-Fleet-Draws: stripped from both tools
+        for role_agent, tool_name in (("manager", "raise_needs_you"), ("worker", "ask_my_requester")):
+            if role_agent not in hub.agents():
+                continue
+            spec = next((t for t in hub.tools_for(role_agent) if t["name"] == tool_name), None)
+            if spec:
+                self.assertNotIn("proposal", spec["inputSchema"]["properties"])
+        with self.assertRaisesRegex(hub.ToolError, "do not draw a proposal box"):
+            self.raise_item(options=["Apply it", "No"], recommended="Apply it",
+                            proposal={"kind": "change", "where": "Pricing page",
+                                      "changes": [{"name": "Pro plan", "old": "$29", "new": "$39"}]})
+        # After X-Fleet-Draws: exposed on tools
+        self.draw_proposal()
+        mgr_tool = next(t for t in hub.tools_for("manager") if t["name"] == "raise_needs_you")
+        self.assertIn("proposal", mgr_tool["inputSchema"]["properties"])
+        # Worker asks with proposal -> refused with default, stored immutably without default
+        with mock.patch.dict(hub.TEAM["agents"], {"scout": {"role": "worker", "runtime": "claude",
+                                                            "machine": "hub", "reports_to": "manager"}}):
+            w = "scout"
+            # Verify tools_for also exposes proposal on ask_my_requester once apps draw it
+            w_tool = next(t for t in hub.tools_for(w) if t["name"] == "ask_my_requester")
+            self.assertIn("proposal", w_tool["inputSchema"]["properties"])
+            tid = hub.ins("INSERT INTO tasks(title,details,owner,requester,state,attempt,created) VALUES(?,?,?,?,'working',1,?)",
+                          ("Update pricing", "Check pricing", w, "manager", hub.now()))
+            change = {"kind": "change", "where": "Acme /pricing",
+                      "changes": [{"name": "Pro plan", "old": "$29/mo", "new": "$39/mo"}]}
+            old_ctx = getattr(hub.CALL, "context", None)
+            hub.CALL.context = (hub.kv_get("db_id"), f"T-{tid}", "1")
+            try:
+                with self.assertRaisesRegex(hub.ToolError, "leave default out"):
+                    hub.t_ask_my_requester(w, {"task_id": f"T-{tid}", "question": "Approve pricing change?",
+                                               "default": "Keep $29", "proposal": change})
+                hub.t_ask_my_requester(w, {"task_id": f"T-{tid}", "question": "Approve pricing change?", "proposal": change})
+            finally:
+                hub.CALL.context = old_ctx
+            qid = hub.q1("SELECT id FROM questions ORDER BY id DESC LIMIT 1")["id"]
+            # Manager cannot override asker's proposal
+            with self.assertRaisesRegex(hub.ToolError, "already carries a proposal"):
+                self.raise_item(question_id=f"Q-{qid}", options=["Approve", "No"], recommended="Approve",
+                                proposal={"kind": "change", "changes": [{"name": "X", "old": "1", "new": "2"}]})
+            # Manager pulls asker's proposal verbatim (hub_exec is False for change)
+            self.raise_item(question_id=f"Q-{qid}", options=["Approve", "No"], recommended="Approve")
+        item = self.item(1)
+        self.assertEqual(item["proposal"]["kind"], "change")
+        self.assertFalse(item["proposal"]["hub_exec"])
+        self.assertEqual(item["proposal"]["where"], "Acme /pricing")
+        self.assertEqual(item["proposal"]["changes"][0]["new"], "$39/mo")
+
+    def test_draft_proposal_hub_executes_edited_gmail_send_once_and_screens_secrets(self):
+        """A draft proposal requires a connected Gmail account, refuses AI sessions and registered secrets, keeps the
+        card open on clean Gmail 4xx failure, sends edited body once on option 0, and never double-sends on replay."""
+        self.draw_proposal()
+        saved = {"accounts": {"support@shop.test": {"refresh_token": "rt", "scopes": [hub.GOOGLE_SCOPES["gmail"]]}}}
+        draft = {"kind": "draft", "account": "support@shop.test", "to": ["alice@example.com"],
+                 "subject": "Invoice update", "text": "Original draft body."}
+        with mock.patch.object(hub, "google_saved", return_value=(saved, None)):
+            self.raise_item(options=["Send it", "No"], recommended="Send it", proposal=draft)
+        item = self.item(1)
+        self.assertEqual(item["proposal"]["kind"], "draft")
+        self.assertTrue(item["proposal"]["hub_exec"])
+        # AI session refused
+        code, body = self.request("/ui/needs/1", {"request_id": str(uuid.uuid4()), "db": hub.kv_get("db_id"),
+                                                  "choice": 0}, headers=TOOL)
+        self.assertEqual(code, 409, body)
+        # Registered secret in edited proposal_text refused with 422
+        self.register("sk-secret-token-99999")
+        code, body = self.request("/ui/needs/1", {"request_id": str(uuid.uuid4()), "db": hub.kv_get("db_id"),
+                                                  "choice": 0, "proposal_text": "Key is sk-secret-token-99999"})
+        self.assertEqual(code, 422, body)
+        # Clean Google 4xx leaves card open with 502
+        with mock.patch.object(hub, "google_access", return_value="tok"), \
+             mock.patch.object(hub.google, "gmail_send",
+                               side_effect=hub.google.GoogleError("bad recipient", status=400, unknown=False)):
+            code, body = self.request("/ui/needs/1", {"request_id": str(uuid.uuid4()), "db": hub.kv_get("db_id"),
+                                                      "choice": 0})
+        self.assertEqual(code, 502, body)
+        self.assertIsNone(self.row(1)["answer"])
+        # Edited body sends once via google.gmail_send, closes card, and replay never sends twice
+        rid = str(uuid.uuid4())
+        with mock.patch.object(hub, "google_access", return_value="tok"), \
+             mock.patch.object(hub.google, "gmail_send", return_value={"id": "msg-42", "thread": "th-9"}) as send_mock:
+            code, body = self.request("/ui/needs/1", {"request_id": rid, "db": hub.kv_get("db_id"),
+                                                      "choice": 0, "proposal_text": "Edited final body."})
+            self.assertEqual(code, 200, body)
+            self.assertEqual(send_mock.call_count, 1)
+            # Replay same request_id returns 200 replayed without calling gmail_send again
+            code2, body2 = self.request("/ui/needs/1", {"request_id": rid, "db": hub.kv_get("db_id"),
+                                                        "choice": 0, "proposal_text": "Edited final body."})
+            self.assertEqual(code2, 200, body2)
+            self.assertTrue(body2.get("replayed"))
+            self.assertEqual(send_mock.call_count, 1)
+        done = self.item(1)
+        self.assertEqual(done["proposal"]["sent"]["gmail_id"], "msg-42")
+        self.assertTrue(done["proposal"]["sent"]["edited"])
+        self.assertEqual(done["proposal"]["sent"]["text"], "Edited final body.")
+        mgr_msg = hub.q1("SELECT text FROM events WHERE agent='manager' AND kind='say' ORDER BY id DESC LIMIT 1")["text"]
+        self.assertIn("Do not send it again.", mgr_msg)
+        self.assertIn("Edited final body.", mgr_msg)
