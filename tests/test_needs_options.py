@@ -38,7 +38,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 def load_tests(loader, _tests, _pattern):
     """Only this file's checks: the harness comes from OwnerAPI, its own tests stay in its own file."""
     suite = unittest.TestSuite()
-    for cls in (Options, Choice, Board, Talk, Steps):
+    for cls in (Options, Choice, Board, Talk, Steps, Later):
         suite.addTests(cls(name) for name in cls.__dict__ if name.startswith("test_"))
     return suite
 
@@ -1355,3 +1355,105 @@ class Steps(NeedsCase):
             said, offered = hub.door_answer_words(p["typed"]), hub.door_answer_words(p["option"])
             self.assertEqual((said, offered, bool(said) and said == offered),
                              (p["typed_words"], p["option_words"], p["same"]), p)
+
+
+class Later(NeedsCase):
+    """Owner feature `need_later` (API 1.428): setting an open card aside until a chosen time."""
+
+    def set_later(self, nid, until, headers=None, rid=None):
+        return self.request(f"/ui/needs/{nid}/later",
+                            {"request_id": rid or str(uuid.uuid4()), "db": hub.kv_get("db_id"), "until": until},
+                            headers=headers)
+
+    def test_later_hides_card_from_counts_and_wakes_once_at_due_time(self):
+        """A snoozed card drops out of owner_count, mobile counts, state_counts, and second-look reminders, notifies
+        the manager quietly once, and wakes exactly once when need_later_sweep passes its due time."""
+        self.raise_item(options=["Yes", "No"], recommended="Yes")
+        t0 = hub.now()
+        until = t0 + 3600
+        self.assertIn("need_later", hub.ui_features())
+        self.assertEqual(hub.owner_count(), 1)
+        rid = str(uuid.uuid4())
+        code, body = self.set_later(1, until, rid=rid)
+        self.assertEqual(code, 200, body)
+        self.assertAlmostEqual(body["later_until"], until, places=2)
+        # Idempotent replay returns the same receipt
+        code2, body2 = self.set_later(1, until, rid=rid)
+        self.assertEqual(code2, 200, body2)
+        self.assertTrue(body2.get("replayed"))
+        # Counts drop to 0 while the item stays open in needs[] with later_until (never later_by)
+        self.assertEqual(hub.owner_count(), 0)
+        m = hub.mobile_state(hub.kv_get("db_id"))
+        self.assertEqual(m["counts"]["needs_open"], 0)
+        self.assertEqual(len(m["needs"]), 1)
+        self.assertAlmostEqual(m["needs"][0]["later_until"], until, places=2)
+        self.assertNotIn("later_by", m["needs"][0])
+        sc = hub.q1("SELECT n FROM state_counts WHERE kind='needs_open' AND scope=''")
+        if sc is not None:
+            self.assertEqual(sc["n"], 0)
+        # Quiet message to manager only
+        mgr_ev = hub.q("SELECT text, extra FROM events WHERE agent='manager' AND kind='say' ORDER BY id DESC LIMIT 1")
+        self.assertEqual(len(mgr_ev), 1)
+        self.assertIn("aside until", mgr_ev[0]["text"])
+        self.assertTrue(json.loads(mgr_ev[0]["extra"] or "{}").get("quiet"))
+        # Second-look sweep skips the snoozed card even 2 days past raise while later_until is still in the future
+        hub.q("UPDATE needs SET later_until=? WHERE id=1", (t0 + 4 * 86400,))
+        hub.kv_set("need_look_sweep_at", 0)
+        before_says = hub.q1("SELECT COUNT(*) n FROM events WHERE agent='manager' AND kind='say'")["n"]
+        hub.need_look_sweep(t0 + 2 * 86400)
+        self.assertEqual(hub.q1("SELECT COUNT(*) n FROM events WHERE agent='manager' AND kind='say'")["n"], before_says)
+        # Wake sweep fires once at due time and restores counts + emits one notify
+        before_notifies = hub.q1("SELECT COUNT(*) n FROM events WHERE agent='owner' AND kind='notify'")["n"]
+        hub.need_later_sweep(t0 + 4 * 86400 + 1)
+        self.assertIsNone(self.item(1)["later_until"])
+        self.assertEqual(hub.owner_count(), 1)
+        self.assertEqual(hub.mobile_state(hub.kv_get("db_id"))["counts"]["needs_open"], 1)
+        self.assertEqual(hub.q1("SELECT COUNT(*) n FROM events WHERE agent='owner' AND kind='notify'")["n"],
+                         before_notifies + 1)
+        # Restart-safe: calling sweep again never notifies a second time
+        hub.need_later_sweep(t0 + 4 * 86400 + 60)
+        self.assertEqual(hub.q1("SELECT COUNT(*) n FROM events WHERE agent='owner' AND kind='notify'")["n"],
+                         before_notifies + 1)
+
+    def test_later_undo_discuss_pings_and_refusals(self):
+        """Undo clears snooze; AI sessions, past/far times, and answered cards are refused; DEVICE_NEED allows phones
+        and MANAGER_ADMIN blocks manager admin; send_ping skips snoozed cards; talk clears snooze."""
+        self.assertIsNotNone(hub.DEVICE_NEED.fullmatch("/ui/needs/42/later"))
+        self.assertIn("/ui/needs/{}/later", hub.MANAGER_OPS["owner"])
+        self.raise_item(options=["Yes", "No"], recommended="Yes")
+        t0 = hub.now()
+        # AI session refused
+        code, body = self.set_later(1, t0 + 3600, headers=TOOL)
+        self.assertEqual(code, 409, body)
+        # Past and >30d refused
+        self.assertEqual(self.set_later(1, t0 - 10)[0], 400)
+        self.assertEqual(self.set_later(1, t0 + 31 * 86400)[0], 400)
+        # Set then clear (undo)
+        self.assertEqual(self.set_later(1, t0 + 3600)[0], 200)
+        self.assertEqual(hub.owner_count(), 0)
+        code, body = self.set_later(1, None)
+        self.assertEqual(code, 200, body)
+        self.assertIsNone(body["later_until"])
+        self.assertEqual(hub.owner_count(), 1)
+        # Snoozed card skips queued phone ping in send_ping
+        with mock.patch.dict(hub.TEAM, {"owner_devices": {"phone-1": {"label": "Phone", "address": "100.64.0.9"}}}):
+            hub.q("INSERT INTO owner_device_push(device, token, environment, seal, updated) "
+                  "VALUES('phone-1', ?, 'production', ?, ?)",
+                  ("a" * 64, base64.b64encode(SEAL_KEY).decode(), t0))
+            self.assertEqual(self.set_later(1, t0 + 3600)[0], 200)
+            hub.ping_need(1)
+            with mock.patch.object(push, "send") as mocked:
+                self.assertTrue(hub.send_ping())
+                mocked.assert_not_called()
+        ping = hub.q1("SELECT state, error FROM pings WHERE kind='needs' AND item=1 ORDER BY id DESC LIMIT 1")
+        self.assertEqual(ping["state"], "skipped")
+        self.assertIn("later", ping["error"])
+        # Owner talk clears snooze
+        code, body = self.request("/ui/needs/1/talk", {"request_id": str(uuid.uuid4()), "db": hub.kv_get("db_id"), "text": "Why?"})
+        self.assertEqual(code, 200, body)
+        self.assertIsNone(self.item(1)["later_until"])
+        # Answered card refuses Later with 409
+        ans_code, ans_body = self.request("/ui/needs/1", {"request_id": str(uuid.uuid4()),
+                                                          "db": hub.kv_get("db_id"), "choice": 0})
+        self.assertEqual(ans_code, 200, ans_body)
+        self.assertEqual(self.set_later(1, t0 + 3600)[0], 409)

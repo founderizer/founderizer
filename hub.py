@@ -3022,6 +3022,8 @@ UI_FEATURES = ["direct_chat", "corrections", "thread_events", "task_controls", "
                                     # agent updates after his Needs clarification): an item's `awaits`, `versions` and
                                     # `since`, and a close of the card that answers his message is a reply under it
                                     # (UI-API.md 1.316)
+               "need_later",        # the owner, 2 December 2026 ("Yes, build Later and rename Not now to Skip"):
+                                    # POST /ui/needs/<id>/later and needs[].later_until (UI-API.md 1.428)
                "agent_tags",        # the owner, 20 November 2026 ("Name a helper", "Yes, as drawn", "Build tags
                                     # now"): POST /ui/messages takes `mentions`, the @ tags of a message, and
                                     # messages[].mentions of GET /ui/state gives them (UI-API.md 1.288)
@@ -3105,7 +3107,7 @@ DEVICE_FILE = re.compile(r"/ui/attachments/[^/]+")
 # /ui/needs/<id>/takeover) goes to the owner's Mac app only, which opens the tunnel to it. A prefix would give a device
 # each later route under /ui/needs with nobody having said so (test_access_refusals.DeviceRoutes), and a path as it
 # came (/ui/needs/12/%74akeover, which the router reads as the take-over) matches no entry here.
-DEVICE_NEED = re.compile(r"/ui/needs/[^/]+(?:/secret|/talk)?")
+DEVICE_NEED = re.compile(r"/ui/needs/[^/]+(?:/secret|/talk|/later)?")
 # Agent artifacts (stage 1, piece 1 step C, H16): exact routes under /ui/pages/ that an enrolled device may reach.
 # Never under /ui/wait/, /ui/tasks/, or /ui/mobile/, and never a broad prefix.
 DEVICE_PAGE = re.compile(
@@ -4246,7 +4248,8 @@ def owner_count():
     the cards that were left: "this sohuld be automatically reattempted or reviewed by the agents!". The apps read the
     same column (FleetCore's TaskOutcome.waitsOnOwner)."""
     with LOCK:
-        needs = read_row("SELECT COUNT(*) n FROM needs WHERE answer IS NULL")["n"]
+        needs = read_row("SELECT COUNT(*) n FROM needs WHERE answer IS NULL AND (later_until IS NULL OR later_until <= ?)",
+                         (now(),))["n"]
         tasks = {r["task"] for r in read_rows("SELECT task FROM outcomes WHERE state='unknown' AND resolved IS NULL "
                                               "AND checker='owner'")}
         tasks |= {r["task"] for r in read_rows("SELECT task FROM holds WHERE released IS NULL AND state='not_confirmed'")}
@@ -4525,6 +4528,9 @@ def send_ping():
             # (a close whose reason is the agent's reply to his message, made in the same moment, is that reply's own
             # end: it goes, t_withdraw_need, owner API 1.316)
             error = "the item was answered before the ping went"
+        elif row["kind"] == "needs" and "later_until" in need.keys() and need["later_until"] is not None and \
+                float(need["later_until"]) > now():
+            error = "the item was set aside for later before the ping went"
         elif row["error"] and now() >= row["created"] + PUSH_KEEP:
             state, error = "failed", row["error"]       # our side held it back, and its day ended (a hub that was down)
         else:
@@ -5366,6 +5372,10 @@ def need_view(row, reads=None):
     # owner feature voice_notes: the card takes a spoken answer (need_voice), read from the row, whose sign-in columns
     # the view leaves out
     view["voice"] = need_voice(row)
+    # owner feature need_later (API 1.428): future Unix time until which the owner set this card aside, else null
+    later = row["later_until"] if "later_until" in keys else None
+    view["later_until"] = float(later) if row["answer"] is None and later is not None and float(later) > now() else None
+    view.pop("later_by", None)
     # owner API 1.316 (need_updates): while the card waits for the manager's answer to his message, the time of that
     # message (need_talk_said, need_wait_sweep); null on every other item, also on one that closed while it waited.
     # The card's earlier versions, and the raise of the first one. The hub's own marks of the wait stay out.
@@ -6396,7 +6406,7 @@ def mobile_state(generation, at=None):
             "holds": [dict(r) for r in q("SELECT * FROM holds WHERE released IS NULL ORDER BY id")],
             "outcomes": [dict(r) for r in q("SELECT * FROM outcomes WHERE resolved IS NULL ORDER BY id")],
             "chat_apps": {"paused": chat_paused()},
-            "counts": {"tasks_open": len(tasks), "needs_open": len(needs),
+            "counts": {"tasks_open": len(tasks), "needs_open": sum(1 for n in needs if n.get("later_until") is None),
                        "messages": q1("SELECT COUNT(*) n FROM ui_requests")["n"],
                        "reports": q1("SELECT COUNT(*) n FROM owner_reports")["n"]}}
 
@@ -12358,7 +12368,10 @@ def migrate(schema_stepped=False):
                   # owner API 1.427 (the owner, 2 December 2026: "Yes, closed fold inside Details"): each asking
                   # agent's own words as JSON [{"agent": name, "text": words}], whole and unclipped, shown behind a
                   # closed fold inside Details instead of appended into details
-                  "question_quotes": "TEXT"},
+                  "question_quotes": "TEXT",
+                  # owner API 1.428 (the owner's "Yes, build Later", 2 December 2026): Unix time until which the owner
+                  # set this open card aside (later_until) and which hand set it (later_by; hub-only, popped in view)
+                  "later_until": "REAL", "later_by": "TEXT"},
         # owner API 1.316: the hand of a message of the owner's under a card that the owner did not type (an AI
         # session's or a program's, request_hand), else null: the hub's ask and its second look say that such words are
         # not the owner's, as the line that told them did (NEED_TALK_NOT_HIS). The row keeps it when the talk moves to
@@ -27000,8 +27013,8 @@ def need_talk_said(body, via=None, hand=None, session=None):
         DB.execute("INSERT INTO need_talk(need, ts, who, text, hand, session) VALUES(?,?,?,?,?,?)",
                    (need["id"], t0, "owner", body["text"], talk_hand, session if talk_hand else None))
         told = DB.execute(*event_row(need["by"], "say", filed, text, t0, "{}", about)).lastrowid
-        DB.execute("UPDATE needs SET awaits=?, awaits_told=?, awaits_asked=NULL WHERE id=?",
-                   (t0 if waits else None, told if waits else None, need["id"]))
+        DB.execute("UPDATE needs SET awaits=?, awaits_told=?, awaits_asked=NULL, later_until=NULL, later_by=NULL "
+                   "WHERE id=?", (t0 if waits else None, told if waits else None, need["id"]))
     return {"need": need["id"], "talk": need_talk(need["id"])}
 
 
@@ -27128,7 +27141,8 @@ def t_discuss_need(agent, a):
         with transaction():     # the reply ends the card's wait for it (owner API 1.316)
             talk = DB.execute("INSERT INTO need_talk(need, ts, who, text) VALUES(?,?,?,?)",
                               (nid, now(), agent, text)).lastrowid
-            DB.execute("UPDATE needs SET awaits=NULL, awaits_told=NULL, awaits_asked=NULL WHERE id=?", (nid,))
+            DB.execute("UPDATE needs SET awaits=NULL, awaits_told=NULL, awaits_asked=NULL, later_until=NULL, "
+                       "later_by=NULL WHERE id=?", (nid,))
         again = need_again(need)
     emit("owner", "notify", f"{shown_role(agent)} replied about: {need['title']}")
     ping_reply(talk)                    # his phone rings with the reply, which has no buttons (owner feature push)
@@ -27493,6 +27507,9 @@ def need_look_sweep(t0):
     except ValueError:
         looks = {}
     looks = looks if isinstance(looks, dict) else {}
+    # owner API 1.428 (need_later): a card the owner set aside for later waits until later_until (need_later_sweep)
+    rows = [r for r in rows if not ("later_until" in r.keys() and r["later_until"] is not None
+                                    and float(r["later_until"]) > t0)]
 
     def last(r):
         got = looks.get(str(r["id"]))
@@ -27531,6 +27548,74 @@ def need_look_sweep(t0):
     new = json.dumps(kept, sort_keys=True) if kept else None
     if new != stored:
         kv_set("need_looks", new)
+
+
+NEED_LATER_MAX = 30 * 86400     # owner API 1.428: at most 30 days ahead for Later
+NEED_LATER_HAND = ("Only Founderizer on the owner's computer or phone can set Later on a Needs-you item, "
+                   "never an AI session or a program.")
+NEEDS_LATER_DUE = ("SELECT * FROM needs WHERE answer IS NULL AND later_until IS NOT NULL AND later_until <= ? "
+                   "ORDER BY id")
+
+
+def need_later_set(body, hand=None):
+    """POST /ui/needs/<id>/later, under LOCK (owner feature need_later, API 1.428): sets an open card aside until
+    `until` (a future Unix epoch, at most NEED_LATER_MAX ahead), or clears the snooze when `until` is None. Sends one
+    QUIET_SAY to the manager only when snoozed (never waking paused workers), and wakes the badge worker."""
+    need = q1("SELECT * FROM needs WHERE id=?", (body["need"],))
+    if not need:
+        raise Refusal(404, code="request_unknown")
+    if need["answer"] is not None:
+        raise Refusal(409, code="request_answered")
+    t0 = now()
+    until = body["until"]
+    if until is not None and not (t0 < until <= t0 + NEED_LATER_MAX):
+        raise Refusal(400, "until must be a future time within 30 days, or null to bring the item back now")
+    with transaction():
+        if until is not None:
+            DB.execute("UPDATE needs SET later_until=?, later_by=? WHERE id=? AND answer IS NULL",
+                       (until, hand or "owner", need["id"]))
+        else:
+            DB.execute("UPDATE needs SET later_until=NULL, later_by=NULL WHERE id=? AND answer IS NULL",
+                       (need["id"],))
+    if until is not None:
+        mgr = manager_name()
+        if mgr and mgr in agents():
+            when = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(until))
+            emit(mgr, "say", f"[hub] The owner set N-{need['id']} ({clip(need['title'] or '', 80)}) aside until {when}. "
+                 f"Do not ask again before then; if the work changes or no longer needs them, update or withdraw the card.",
+                 extra=QUIET_SAY)
+    PING_WAKE.set()
+    return {"need": need["id"], "later_until": until}
+
+
+def need_later_sweep(t0):
+    """Wakes open Needs-you cards whose Later time has arrived (owner feature need_later, API 1.428): atomically clears
+    later_until so a restart never rings twice, resets need_looks to a fresh first window, notifies the owner, queues
+    one phone ping, and updates the badge."""
+    due = q(NEEDS_LATER_DUE, (t0,))
+    if not due:
+        return
+    woken = []
+    with transaction():
+        for r in due:
+            if DB.execute("UPDATE needs SET later_until=NULL, later_by=NULL WHERE id=? AND answer IS NULL "
+                          "AND later_until IS NOT NULL AND later_until <= ?", (r["id"], t0)).rowcount:
+                woken.append(r)
+    if not woken:
+        return
+    stored = kv_get("need_looks")
+    try:
+        looks = json.loads(stored or "{}")
+    except ValueError:
+        looks = {}
+    looks = looks if isinstance(looks, dict) else {}
+    for r in woken:
+        looks[str(r["id"])] = [t0, 0]
+    kv_set("need_looks", json.dumps(looks, sort_keys=True))
+    for r in woken:
+        emit("owner", "notify", f"{shown_role(r['by'])} needs you: {r['title']}")
+        ping_need(r["id"])
+    PING_WAKE.set()
 
 
 # ---------------------------------------------------------------- a hub line that nobody acts on is said again
@@ -83745,6 +83830,8 @@ def tick():
     step(goal_sweep, t0)
     # owner API 1.316: a card that waits for a manager that does not answer
     step(need_wait_sweep, t0, when=(NEEDS_AWAITING, ()))
+    # owner API 1.428: a card the owner set aside for later whose time arrived
+    step(need_later_sweep, t0, when=(NEEDS_LATER_DUE, (t0,)))
     step(need_look_sweep, t0)           # the owner, 17 November 2026: a second look at the open cards
     step(duty_sweep, t0)                # owner API 1.13: the duties that are not in order
     step(kpi_sweep, t0)                 # lanes/agent-kpis.md: once a day, a KPI with no value for two windows
@@ -107879,7 +107966,7 @@ def cursor_triggers():
                  ("header", "'door_grant_waits'", " WHERE @.k='door_grants'"),
                  reset(f" WHERE @.k IN ({resets})")])
     for table, field, condition in (("tasks", "tasks_open", f"@.state NOT IN {ENDED_STATES}"),
-                                    ("needs", "needs_open", "@.answer IS NULL")):
+                                    ("needs", "needs_open", "@.answer IS NULL AND @.later_until IS NULL")):
         for event, refs in (("insert", ["NEW"]), ("delete", ["OLD"]), ("update", ["OLD", "NEW"])):
             steps = []
             for ref in refs:
@@ -107889,7 +107976,7 @@ def cursor_triggers():
                     steps.append(f"INSERT INTO state_counts(kind,scope,n) SELECT '{field}', {scope}, {change} "
                                  f"WHERE {condition.replace('@', ref)} AND {scope} IS NOT NULL "
                                  "ON CONFLICT(kind,scope) DO UPDATE SET n=n+excluded.n;")
-            columns_of = "state,owner" if table == "tasks" else "answer"
+            columns_of = "state,owner" if table == "tasks" else "answer,later_until"
             clause = f"UPDATE OF {columns_of}" if event == "update" else event
             name = f"cursor_count_{table}_{event}"
             triggers[name] = f"CREATE TRIGGER {name} AFTER {clause} ON {table} BEGIN {' '.join(steps)} END"
@@ -107952,7 +108039,8 @@ def state_cursor_schema():
             DB.execute(f"INSERT INTO state_counts SELECT 'tasks_open','',count(*) FROM tasks WHERE {OPEN_TASK}")
             DB.execute(f"INSERT INTO state_counts SELECT 'tasks_open','agent:' || owner,count(*) FROM tasks "
                        f"WHERE owner IS NOT NULL AND {OPEN_TASK} GROUP BY owner")
-            DB.execute("INSERT INTO state_counts SELECT 'needs_open','',count(*) FROM needs WHERE answer IS NULL")
+            DB.execute("INSERT INTO state_counts SELECT 'needs_open','',count(*) FROM needs "
+                       "WHERE answer IS NULL AND later_until IS NULL")
         boot = CHANGE["boot"]
         if have != want or DB.execute("SELECT boot FROM state_cursor_meta").fetchone()[0] != boot:
             DB.execute("INSERT INTO state_changes(entity_kind,entity_key,op,updated_at) VALUES('reset','state','reset',?)",
@@ -108774,7 +108862,7 @@ MANAGER_OPS = {
         "/ui/goals/{}/state", "/ui/outcomes/{}", "/ui/attachments", "/ui/attachments/{}/keep",
         "GET /ui/tasks/{}/desktop",
         # Needs you: an answer to a card
-        "/ui/needs/{}", "/ui/needs/{}/talk", "/ui/needs/{}/secret", "/ui/needs/{}/takeover",
+        "/ui/needs/{}", "/ui/needs/{}/talk", "/ui/needs/{}/secret", "/ui/needs/{}/takeover", "/ui/needs/{}/later",
         # behaviour: a profile, an owner file, the owner's take-backs; a duty (the manager has change_duty)
         "/ui/profiles/{}", "/ui/knowledge", "/ui/standing/{}/end", "/ui/responsibilities/{}/state",
         "/ui/skills/remove", "/ui/notes/{}/restore", "/ui/memory/{}/{}/forget",
@@ -109065,6 +109153,21 @@ def need_talk_read(need_id, data):
     if not isinstance(text, str) or not text.strip() or len(text.strip()) > NEED_TALK_CHARS:
         raise ValueError(f"text is the owner's message, 1 to {NEED_TALK_CHARS} characters")
     return {"need": need_id, "text": text.strip()}
+
+
+def need_later_read(need_id, data):
+    """The body of POST /ui/needs/<id>/later (owner feature need_later, API 1.428), for need_later_set. ValueError."""
+    extra = sorted(set(data) - {"request_id", "db", "until"})
+    if extra:
+        raise ValueError(f"unknown field {extra[0]}")
+    if "until" not in data:
+        raise ValueError("until is required (a future Unix timestamp, or null to bring the item back now)")
+    until = data["until"]
+    if until is not None:
+        if isinstance(until, bool) or not isinstance(until, (int, float)) or until != until or abs(until) > 1e15:
+            raise ValueError("until must be a finite Unix timestamp or null")
+        until = float(until)
+    return {"need": need_id, "until": until}
 
 
 # the review of 20 November 2026, issue 4: what an answer of an AI session on the owner's Mac is to the agent that
@@ -115441,6 +115544,17 @@ class Handler(BaseHTTPRequestHandler):
         return self.ui_command(f"needs/{need_id}/talk", lambda data: need_talk_read(need_id, data),
                                lambda body: need_talk_said(body, hand=hand, session=session))
 
+    def ui_need_later(self, need_id):
+        """POST /ui/needs/<id>/later (owner feature need_later, owner API 1.428): sets an open card aside until a
+        future time, or clears it when `until` is null. Only the owner's own app or enrolled device may call it."""
+        def read(data):
+            owners_own_hand(self, NEED_LATER_HAND, "POST /ui/needs/<id>/later")
+            return need_later_read(need_id, data)
+        session = (self.headers.get("X-Fleet-Session") or "").strip() or None
+        hand = request_hand(self.headers.get("X-Fleet-Client", "").strip(), owner_device_at(self.client_address[0]),
+                            None, None, session)
+        return self.ui_command(f"needs/{need_id}/later", read, lambda body: need_later_set(body, hand=hand))
+
     def ui_need_secret(self, need_id):
         """POST /ui/needs/<id>/secret (owner feature secret_requests): the answer of one request_secret, from the app's
         secure form once the value is in the vault and registered: login, the reference of the secret that answers
@@ -119427,6 +119541,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.ui_need_secret(int(parts[2]))
         if len(parts) == 4 and parts[:2] == ["ui", "needs"] and parts[3] == "talk" and re.fullmatch(r"[1-9][0-9]{0,17}", parts[2]):
             return self.ui_need_talk(int(parts[2]))          # owner feature need_clarify
+        if len(parts) == 4 and parts[:2] == ["ui", "needs"] and parts[3] == "later" and re.fullmatch(r"[1-9][0-9]{0,17}", parts[2]):
+            return self.ui_need_later(int(parts[2]))         # owner feature need_later
         if len(parts) == 4 and parts[:2] == ["ui", "needs"] and parts[3] == "takeover" and \
                 re.fullmatch(r"[1-9][0-9]{0,17}", parts[2]):     # build plan 04, S6: Take over on a Linux server
             return self.ui_need_takeover(int(parts[2]))

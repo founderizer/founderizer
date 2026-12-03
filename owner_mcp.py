@@ -385,6 +385,9 @@ NOT_TOOLS = {
                         "it; connected apps are not in this release",
     "/ui/connect/{}/revoke": "the end of a connected app's connection; connected apps are not in this release",
     "/ui/connect/settings": "connected apps on or off; connected apps are not in this release",
+    "/ui/needs/{}/later": "Later on a Needs-you card in the owner's own app, which sets a card aside on the owner's "
+                          "screen until a chosen time; the hub refuses it from any AI session or program (owner "
+                          "feature need_later, UI-API.md 1.428)",
     "/ui/error-reports": "the owner's consent to send error reports to Founderizer's developers, which only the owner "
                          "gives, with the switch Settings › Help › Help improve Founderizer or the first page of the "
                          "setup in the app, and never an agent (the owner's "

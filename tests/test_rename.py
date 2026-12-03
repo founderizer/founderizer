@@ -589,6 +589,7 @@ class Columns(unittest.TestCase):
         ("page_rows", "made_by"): "the person id (people.id, NO_PERSON, or NULL) whose session wrote a row",
         ("page_record", "by"): "who wrote an artifact audit record entry: owner, keeper, or P-<id>",
         ("page_record", "made_by"): "the person id (people.id, NO_PERSON, or NULL) whose session wrote an entry",
+        ("needs", "later_by"): "which hand snoozed the card (request_hand: mac, iphone, api, etc.; owner API 1.428)",
     }
     WORDS = {"agent", "owner", "requester", "asker", "from_agent", "to_agent", "decided_by", "by", "sender", "recipient",
              "released_by", "paused_by", "created_by", "closed_by", "dropped_by", "name", "who", "machine", "target",
