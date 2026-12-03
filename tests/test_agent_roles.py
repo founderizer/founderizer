@@ -9,6 +9,7 @@ import json
 import os
 import unittest
 import uuid
+from unittest.mock import patch
 
 import hub
 import leftovers
@@ -62,13 +63,17 @@ class Roles(Capacity):
                                                                           "agent": "Nobody", "text": "Hello."}))
 
     def test_a_list_of_agents_takes_each_one_by_its_role(self):
-        # The fixture has no door, so the tool refuses; its record holds what the tool read: the agents' names.
-        text, error = self.call("manager", "door_gitops", {"request_id": str(uuid.uuid4()), "repo": "acme/gitops",
-                                                           "sync": "sync.yml", "agents": ["SEO Expert", "Deva"],
-                                                           "why": "The plan's step."})
+        # The fixture has no door, so the tool refuses, after it read the agents' names (the record of a refused call
+        # keeps no value of its arguments: hub.call_refused_args)
+        read = []
+        tools = [(r, n, (lambda fn: lambda agent, a: read.append(list(a["agents"])) or fn(agent, a))(fn)
+                  if n == "door_gitops" else fn, d, s) for r, n, fn, d, s in hub.TOOLS]
+        with patch.object(hub, "TOOLS", tools):
+            text, error = self.call("manager", "door_gitops", {"request_id": str(uuid.uuid4()), "repo": "acme/gitops",
+                                                               "sync": "sync.yml", "agents": ["SEO Expert", "Deva"],
+                                                               "why": "The plan's step."})
         self.assertTrue(error, text)
-        call = hub.q1("SELECT args FROM calls WHERE name='door_gitops' ORDER BY id DESC LIMIT 1")
-        self.assertEqual(json.loads(call["args"])["agents"], ["seo", "deva"])
+        self.assertEqual(read, [["seo", "deva"]])
 
     def test_a_replay_of_one_request_with_the_other_name_is_the_same_command(self):
         rid = str(uuid.uuid4())

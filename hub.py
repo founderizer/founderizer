@@ -8868,17 +8868,20 @@ def tref(task_id):
     return f"T-{task_id}"
 
 
+PARSE_QUOTE = 40       # characters of a value that is no id, which parse_task's and parse_id's refusals quote
+
+
 def parse_task(value):
     m = re.search(r"\d+", str(value))
     if not m:
-        raise ToolError(f"'{value}' is not a task id. Use the form T-7.")
+        raise ToolError(f"'{clip(str(value), PARSE_QUOTE)}' is not a task id. Use the form T-7.")
     return int(m.group(0))
 
 
 def parse_id(value, what):
     m = re.search(r"\d+", str(value))
     if not m:
-        raise ToolError(f"'{value}' is not a {what} id.")
+        raise ToolError(f"'{clip(str(value), PARSE_QUOTE)}' is not a {what} id.")
     return int(m.group(0))
 
 
@@ -39262,8 +39265,9 @@ def t_repo_pull_request(agent, a):
 
 
 def call_record_args(name, args):
-    """What the calls record keeps of one call's arguments: all of them, but of the door's repository calls only the
-    paths and the sizes, never a file's text or a pull request's body (person access plan, section 3)."""
+    """What the calls record keeps of one done call's arguments: all of them, but of the door's repository calls only
+    the paths and the sizes, never a file's text or a pull request's body (person access plan, section 3). A refused
+    call keeps their names and sizes only (call_refused_args)."""
     if name == "repo_change":
         changes = [{"path": clip(str(c.get("path") or ""), 300),
                     "kind": "edit" if "edit" in c else "delete" if c.get("delete") else "content",
@@ -52448,23 +52452,34 @@ def pages_person_rows(pid):
     DB.execute("UPDATE page_versions SET made_by=? WHERE made_by=?", (NO_PERSON, pid))
 
 
-def pages_move_keeper(agent, above):
-    """Inside remove_rows' transaction (design section 3, H9): transfer a deleted agent's artifacts to the agent above
-    it in the reporting line (else the manager), disambiguating any colliding folder name with -<id>."""
+def pages_move_keeper(agent, above, t0):
+    """Inside remove_rows' transaction (design section 3, H9): a deleted agent's artifacts go to the agent above it,
+    or to the manager when no agent of the team has that name (a reporting line that names an agent that is gone). No
+    artifact keeps the name of an agent that is gone: once free_name frees the name, a new agent of it would keep them,
+    read the owner's rows, and name, share and end them. A name that the receiver keeps already takes -<id> (then
+    -<id>-2 and on, while that is taken too), so the UNIQUE index of a keeper's names never fails the whole removal;
+    the receiver's own share grants on them go, as it keeps them now. With no agent to receive them (a team with no
+    manager), each one ends under the deleted agent's spent name (spent_name), which no agent can have."""
     in_transaction("pages_move_keeper")
-    if not above or above == agent:
-        return
     owned = DB.execute("SELECT id, name FROM pages WHERE keeper=? ORDER BY id", (agent,)).fetchall()
     if not owned:
         return
-    taken = {r["name"] for r in DB.execute("SELECT name FROM pages WHERE keeper=?", (above,)).fetchall()}
+    team = agents()
+    receiver = next((n for n in (above, manager_name()) if n and n != agent and n in team), None)
+    if receiver is None:
+        DB.execute("UPDATE pages SET keeper=?, ended=COALESCE(ended, ?) WHERE keeper=?",
+                   (spent_name(agent, t0), t0, agent))
+        return
+    taken = {r["name"] for r in DB.execute("SELECT name FROM pages WHERE keeper=?", (receiver,)).fetchall()}
     for r in owned:
-        new_name = r["name"]
-        if new_name in taken:
-            suffix = f"-{r['id']}"
-            new_name = new_name[:64 - len(suffix)] + suffix
+        new_name, more = r["name"], 1
+        while new_name in taken:
+            suffix = f"-{r['id']}" + (f"-{more}" if more > 1 else "")
+            new_name = r["name"][:64 - len(suffix)] + suffix
+            more += 1
         taken.add(new_name)
-        DB.execute("UPDATE pages SET keeper=?, name=? WHERE id=?", (above, new_name, r["id"]))
+        DB.execute("UPDATE pages SET keeper=?, name=? WHERE id=?", (receiver, new_name, r["id"]))
+        DB.execute("DELETE FROM page_shares WHERE page=? AND agent=?", (r["id"], receiver))
 
 
 # ---------------------------------------------------------------- agent artifacts: tools and helper route (step B)
@@ -52981,6 +52996,12 @@ def t_write_page(agent, a):
     with LOCK:
         if str(kv_get("db_id") or "") != db:
             raise ToolError("Hub generation changed; call write_page again.")
+        # security read 1, S5: the owner deleted the agent while its helper sent the files. Its removal moved what it
+        # kept then (pages_move_keeper); a new artifact now would keep the name that free_name frees for a new agent.
+        # A call of the agent's own request meets TeamLock first (Left); this is the second wall, for a thread with no
+        # CALL.agent. It comes first, as the session checks below read the agent's team entry.
+        if agent not in agents():
+            raise ToolError("You are no longer in the fleet: nothing was saved.")
         page_session_check(agent)
         ctx = getattr(CALL, "context", None)
         role = role_of(agent)
@@ -61918,7 +61939,8 @@ def memory_removed_rows(pid):
     writes = "name IN ('remember','write_notes','forget') AND task IN (SELECT task FROM task_labels WHERE label=?)"
     removed_receipts_rows(writes, (pid,))           # while their calls' arguments are there
     for c in DB.execute(f"SELECT agent, args FROM calls WHERE {writes} AND ok=0 AND name='write_notes'",
-                        (pid,)).fetchall():         # a refusal that showed their notes (notes_moved)
+                        (pid,)).fetchall():         # a refusal that showed their notes (notes_moved), whose record
+                                                    # keeps its request id and no other value (call_refused_args)
         try:
             rid = wakeups.request_ref(json.loads(c["args"]).get("request_id"))
         except (ValueError, AttributeError, TypeError):
@@ -78508,8 +78530,11 @@ def stale_instructions(name, extra):
     Almost always the agent is not inventing: it is following words that were written when the tool took that
     field -- its profile, a knowledge file, a task, its own notes. Those words are seeded or the owner's, so no
     release ever corrects them, and the agent has no way to know they are older than the tool. So the refusal
-    says which field, where the current contract is, and that what sent it there may be out of date."""
-    fields = ", ".join(extra)
+    says which field, where the current contract is, and that what sent it there may be out of date. A name is what
+    the caller sent, so each one is clipped to REFUSED_ARG_NAME characters and at most REFUSED_ARG_NAMES are named:
+    the words of a refusal go back to the session and into its records."""
+    fields = ", ".join(clip(f, REFUSED_ARG_NAME) for f in extra[:REFUSED_ARG_NAMES]) + \
+        (f" and {len(extra) - REFUSED_ARG_NAMES} more" if len(extra) > REFUSED_ARG_NAMES else "")
     return (f"{name} does not take {fields}. "
             f"{'These fields are' if len(extra) > 1 else 'This field is'} not part of it: the call was refused and "
             f"nothing happened. If you were told to pass {'them' if len(extra) > 1 else 'it'}, those instructions "
@@ -78545,10 +78570,136 @@ def tool_reads_ahead(name, args):
 # new session reads before it repeats a send (outward_done), and a removal finds the record of a standing item by the
 # start of its answer (removed_standing_rows). The history keeps 600 characters of a call (history_call), and a
 # removal finds a read of a person's words by the head of their conversation (removed_other_work_rows): a head that
-# the cut removed is in no record, and neither are the words after it. A refusal keeps all its words. The cut is
+# the cut removed is in no record, and neither are the words after it. A refusal keeps its first REFUSED_DETAIL
+# characters (call_tool), which hold the head of a conversation that it showed. The cut is
 # cut_whole's: leak_scan reads calls and finds a login only whole, so a login that the owner registers after the call
 # must not stay there in part (F14, the validator's finding N1).
 CALLS_KEPT_WHOLE = OUTWARD_TOOLS + ("keep_instruction", "set_target", "end_standing")
+REFUSED_ARG_NAMES, REFUSED_ARG_NAME = 50, 64       # call_refused_args: the names that it keeps, and each name's length
+REFUSED_ID_TOOLS = ("write_notes",)     # the tools whose refused record keeps its request id (call_refused_args)
+REFUSED_DETAIL = 800                    # characters of a refusal's words that its record keeps (call_tool)
+
+
+def call_refused_args(name, args):
+    """What the record of a refused call keeps of its arguments, for every tool alike: each name, with the size of its
+    value in characters (a list or an object counts as its JSON), and never a value. The hub did not do that call, and
+    a program that runs locked can make one by mistake with a file's text in it: the record keeps the tool, the refusal
+    and the time, not what the caller sent (Door's read of a locked program, round 3 part 3, 2 December 2026).
+
+    The one value that stays is the request id of a tool of REFUSED_ID_TOOLS, when the rule takes it
+    (wakeups.request_ref: 8 to 64 letters, digits, '.', '_', ':' and '-', so no sentence and no file's text): the
+    removal of a person finds by it the receipt in which a refused write_notes kept the notes that it showed
+    (memory_removed_rows, keep_refusal), and tool_commands keeps that same id with the receipt. A name is what the
+    caller sent too, so each one is clipped and at most REFUSED_ARG_NAMES stay. A login in what stays makes it
+    "[blocked]", as in the record of a done call."""
+    shape = {}
+    for k, v in list(args.items())[:REFUSED_ARG_NAMES]:
+        rid = wakeups.request_ref(v) if k == "request_id" and name in REFUSED_ID_TOOLS else None
+        size = len(v) if isinstance(v, str) else len(json.dumps(v, ensure_ascii=False, default=str))
+        shape[clip(k, REFUSED_ARG_NAME)] = rid or f"[{size} characters]"
+    if len(args) > REFUSED_ARG_NAMES:
+        shape["[more]"] = f"[{len(args) - REFUSED_ARG_NAMES} names]"
+    text = json.dumps(shape)
+    return "[blocked]" if secret_hit(text) else text
+
+
+# The sweep of the refused calls of before (refused_args_sweep): a hub of an older release kept a refused call's
+# arguments whole, and its words whole. Each start of this hub marks the newest call of that moment (kv
+# REFUSED_ARGS_UNTIL, settle_refused_until): a row of an older hub is always at or below it, for an older hub writes
+# only before this one starts, also after a rollback, and a refused row that this hub writes has the new form already.
+# The sweep runs on the tick, one batch at a pass, while its cursor (kv REFUSED_ARGS_SWEPT, the last id that a batch
+# read) is below the mark. Its due check compares the two values and reads no row of calls, and a batch reads at most
+# REFUSED_ARGS_IDS ids of calls and none past the mark. A stop in the middle goes on from the cursor at the next start.
+# Both values are in the records, so a restore of a copy of before puts back the old rows and a cursor of the same
+# moment, and the start after it marks its newest call.
+REFUSED_ARGS_SWEPT = "refused_args_swept"
+REFUSED_ARGS_UNTIL = "refused_args_until"
+REFUSED_ARGS_IDS = 500          # ids of calls that one batch reads at most (its commit adds to HISTORY_STEP)
+REFUSED_ARGS_DUE = ("SELECT 1 FROM kv u WHERE u.k=? AND CAST(u.v AS INTEGER) > "
+                    "IFNULL((SELECT CAST(c.v AS INTEGER) FROM kv c WHERE c.k=?), 0)")
+REFUSED_ARG_SIZE = re.compile(r"\[[0-9]+ (?:characters|names)\]")
+
+
+def settle_refused_until():
+    """At the start, before the hub answers: the newest call of now is the mark up to which the sweep of the refused
+    calls of before reads (REFUSED_ARGS_UNTIL). An error is logged, and the start goes on."""
+    try:
+        top = read_rows("SELECT MAX(id) m FROM calls")[0]["m"] or 0
+        with area("quiet"), transaction():
+            DB.execute("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                       (REFUSED_ARGS_UNTIL, str(top)))
+    except Exception as e:      # a start step never stops the start (main): the hub starts, and says why
+        print_fault()
+        with contextlib.suppress(sqlite3.Error):
+            log("hub", f"the refused calls of before were not marked for their sweep at this start, and the next "
+                       f"start tries again: {type(e).__name__}: {e}")
+
+
+def refused_args_again(name, text):
+    """The arguments of a refused call's record as call_refused_args keeps them: the text as it is when it has that
+    form already (refused_args_form, and "[blocked]"), so that a second pass changes nothing; "{}" for a text that is
+    no JSON object; else the names and sizes of its arguments, with the request id by the same rule."""
+    if text == "[blocked]":
+        return text
+    try:
+        args = json.loads(text)
+    except (TypeError, ValueError, RecursionError):
+        return "{}"
+    if not isinstance(args, dict):
+        return "{}"
+    return text if refused_args_form(name, args) else call_refused_args(name, args)
+
+
+def refused_args_form(name, args):
+    """Whether these arguments of a refused call of tool `name` hold no value: each one a size, or the request id of
+    a tool of REFUSED_ID_TOOLS that the rule takes, under a name of call_refused_args's length at most."""
+    return len(args) <= REFUSED_ARG_NAMES + 1 and all(
+        len(k) <= REFUSED_ARG_NAME + 3 and isinstance(v, str) and
+        bool(REFUSED_ARG_SIZE.fullmatch(v) or
+             k == "request_id" and name in REFUSED_ID_TOOLS and wakeups.request_ref(v) == v)
+        for k, v in args.items())
+
+
+def refused_args_batch(end=None):
+    """One batch of the sweep (refused_args_sweep), in one transaction: the refused calls among the next
+    REFUSED_ARGS_IDS ids after the cursor, never past the start's mark (REFUSED_ARGS_UNTIL): each one's arguments as
+    call_refused_args keeps them (refused_args_again), and its words cut to REFUSED_DETAIL characters, as call_tool
+    cuts them (a refusal of before could quote a whole value; the head of a conversation that it showed stays at its
+    start). No row after `end` (a time.monotonic(), HISTORY_STEP seconds from now by default) but the first. The cursor
+    moves in the same write, to the last id that it read. Its writes are quiet: no app reads again for them. True when
+    calls are left before the mark."""
+    end = time.monotonic() + HISTORY_STEP if end is None else end
+    with area("quiet"), transaction():
+        last, until = (int(r["v"]) if r and str(r["v"]).isdigit() else 0
+                       for r in (read_row("SELECT v FROM kv WHERE k=?", (k,))
+                                 for k in (REFUSED_ARGS_SWEPT, REFUSED_ARGS_UNTIL)))
+        if last >= until:
+            return False
+        upto = min(last + REFUSED_ARGS_IDS, until)
+        ids = [r["id"] for r in DB.execute("SELECT id FROM calls WHERE id>? AND id<=? AND ok=0 ORDER BY id",
+                                           (last, upto)).fetchall()]
+        for n, cid in enumerate(ids):
+            if n and time.monotonic() >= end:
+                upto = cid - 1          # this call and the rest go to the next batch
+                break
+            old = DB.execute("SELECT name, args, detail FROM calls WHERE id=?", (cid,)).fetchone()
+            args = refused_args_again(old["name"], old["args"])
+            detail = cut_whole(old["detail"], REFUSED_DETAIL) if isinstance(old["detail"], str) else old["detail"]
+            if (args, detail) != (old["args"], old["detail"]):
+                DB.execute("UPDATE calls SET args=?, detail=? WHERE id=?", (args, detail, cid))
+        DB.execute("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                   (REFUSED_ARGS_SWEPT, str(upto)))
+    return upto < until
+
+
+def refused_args_sweep():
+    """The tick's step of the sweep of the refused calls of before: one batch (refused_args_batch) at a pass. The
+    step's own read (its `when`, REFUSED_ARGS_DUE) compares the cursor with the start's mark with no LOCK, so that the
+    step takes no LOCK while the sweep is done; this read repeats it under the step's LOCK, so that the step writes
+    nothing when it finds none (the rule of the tick's steps). Neither one reads a row of calls."""
+    if not read_row(REFUSED_ARGS_DUE + " LIMIT 1", (REFUSED_ARGS_UNTIL, REFUSED_ARGS_SWEPT)):
+        return
+    refused_args_batch()
 
 
 def call_record(agent, tid, attempt, name, ok, args, detail, window, own=None, mark=None):
@@ -78743,9 +78894,11 @@ def call_tool(agent, name, args, context=None):
         # it holds no login that was registered when the call came (leak_scan reads log.what as it reads the rest).
         said = mask_secrets(hidden_gone(str(e), agent, name))
         log(agent, f"{name} refused: {said}")
-        call_record(agent, tid, attempt, name, 0,
-                    "[blocked]" if secret_hit(json.dumps(args)) else call_record_args(name, args), said, window, own,
-                    mark)
+        # of its arguments, their names and sizes only (call_refused_args): also a tool that the session has not. Of
+        # its words, the first REFUSED_DETAIL characters: a refusal can quote what the caller sent, and its readers
+        # find it by its start (the head "[conversation C-<n>] " of one that showed a conversation: person_remove)
+        call_record(agent, tid, attempt, name, 0, call_refused_args(name, args), cut_whole(said, REFUSED_DETAIL),
+                    window, own, mark)
         return said, True
     finally:
         CALL.context = CALL.folder = CALL.mcp = None
@@ -84144,6 +84297,8 @@ def tick():
     step(page_sweep, t0)                # artifacts stage 1: prune old versions over budget and unreferenced files
     step(blob_sweep, t0)                # R15: the stored files that no row names any more
     step(raw_sweep, t0)                 # F14-3: the raw records of the tasks that ended RAW_KEEP ago
+    # one time: a refused call of before keeps the names and sizes of its arguments only (call_refused_args)
+    step(refused_args_sweep, when=(REFUSED_ARGS_DUE, (REFUSED_ARGS_UNTIL, REFUSED_ARGS_SWEPT)))
     step(action_runs_sweep, t0)         # D143: the run hashes of customers' words, ACTION_RUNS_DAYS after their call
     step(release_sweep, t0)             # owner feature releases: the automatic poll, when the owner opted in
     step(teams_sweep, t0)               # Founderizer for Teams: the package of the code that runs (design 2, 3.5)
@@ -94802,7 +94957,8 @@ AGENT_REMOVAL = {
     ("acts", "agent"): "delete",
     # P2 piece 2: each person's choice of how it sends their emails, which no new agent of its name takes
     ("mail_choices", "agent"): "delete",
-    # artifacts stage 1 (H9): a deleted agent's artifacts move to the agent above it; its share grants are deleted
+    # artifacts stage 1 (H9): a deleted agent's artifacts move to the agent above it, else to the manager, else they
+    # end under its spent name (pages_move_keeper); its share grants are deleted
     ("pages", "keeper"): "move", ("page_shares", "agent"): "delete"}
 REMOVAL_WHERE = {
     ("triggers", "agent"): "state='deleted'",       # remove_rows has put each of its rules in that state
@@ -94917,8 +95073,9 @@ def remove_rows(agent, t0, machine=None, above=None):
         history_drop_row(h)
     # P1 T1: the presses of its acts, which hold a person's request ids, before the acts go in the loop below
     DB.execute("DELETE FROM act_presses WHERE act IN (SELECT id FROM acts WHERE agent=?)", (agent,))
-    # artifacts stage 1 (H9): move the deleted agent's artifacts to the agent above it in the reporting line
-    pages_move_keeper(agent, above or (agents().get(agent) or {}).get("reports_to") or manager_name())
+    # artifacts stage 1 (H9): the deleted agent's artifacts go to the agent above it, else to the manager, else they
+    # end under its spent name (pages_move_keeper)
+    pages_move_keeper(agent, above or (agents().get(agent) or {}).get("reports_to"), t0)
     for table, column in REMOVED_OWN:
         DB.execute(f"DELETE FROM {table} WHERE {column}=?", (agent,))
     history_streams_back()
@@ -123241,6 +123398,7 @@ def main():
     error_reports_started(restored)     # W15: this start in the error report's health, and an early one after a fault
     settle_task_numbers()
     settle_attachment_numbers()     # a number that an older hub set free (the log), before the hub answers
+    settle_refused_until()      # the newest call of now: the sweep of the refused calls of before reads up to it
     settle_people_names()
     settle_narrowed_rows()      # person access plan, section 5: the marks of rows of before, before the hub answers
     settle_key_takes()          # once: the takes of clarified key cards that the first build of H2 left wrong

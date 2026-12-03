@@ -148,12 +148,46 @@ class PageStore(DrawsCase):
         ver = hub.q1("SELECT made_by FROM page_versions WHERE page=?", (p1,))
         self.assertEqual(ver["made_by"], hub.NO_PERSON)
 
-        # Removing agent 'wes' (reports_to 'lena') moves p1 to 'lena' with disambiguated name and deletes wes's share
+        # Removing agent 'wes' (reports_to 'lena') moves p1 to 'lena' and deletes wes's share. Lena keeps p1's name and
+        # its -<id> form already, so the move finds a free name and the UNIQUE index of a keeper's names does not fail
+        # the whole removal (security read 1, S5); lena's own share of p1 goes, as lena keeps it now.
+        self.team(wes="lena", lena=None)
+        self.page("lena", f"board-{p1}")
         with hub.transaction():
+            hub.DB.execute("INSERT INTO page_shares(page,agent,level,created) VALUES(?,'lena','open',1)", (p1,))
             hub.remove_rows("wes", 20.0, above="lena")
         moved = hub.q1("SELECT keeper, name FROM pages WHERE id=?", (p1,))
-        self.assertEqual((moved["keeper"], moved["name"]), ("lena", f"board-{p1}"))
+        self.assertEqual((moved["keeper"], moved["name"]), ("lena", f"board-{p1}-2"))
         self.assertEqual(hub.q("SELECT * FROM page_shares WHERE agent='wes'"), [])
+        self.assertEqual(hub.q("SELECT * FROM page_shares WHERE page=? AND agent IS NOT NULL", (p1,)), [])
+
+    def team(self, **lines):
+        """Agents of the test's team, each with the agent that it reports to (None: the manager's line)."""
+        for name, up in lines.items():
+            hub.TEAM["agents"][name] = dict({"role": "worker", "runtime": "claude"},
+                                            **({"reports_to": up} if up else {}))
+            self.addCleanup(hub.TEAM["agents"].pop, name, None)
+
+    def page(self, keeper, name):
+        with hub.transaction():
+            return hub.DB.execute("INSERT INTO pages(keeper,name,title,created,updated,current_version) "
+                                  "VALUES(?,?,'T',1,1,1)", (keeper, name)).lastrowid
+
+    def test_a_removed_agents_artifacts_never_stay_under_a_name_that_is_gone(self):
+        """Security read 1, S5: a reporting line that names an agent that is gone gives the artifacts to the manager,
+        and with no agent to receive them they end under a name that no agent can have. Else a new agent that takes
+        the freed name (free_name) would keep them: read the owner's rows, and name, share and end them."""
+        self.team(wes="gone")
+        first = self.page("wes", "board")
+        with hub.transaction():
+            hub.remove_rows("wes", 20.0, above="gone")
+        self.assertEqual(hub.q1("SELECT keeper FROM pages WHERE id=?", (first,))["keeper"], hub.manager_name())
+        second = self.page("wes", "plan")
+        with patch.object(hub, "manager_name", return_value="nobody"), hub.transaction():
+            hub.remove_rows("wes", 30.0, above="gone")
+        row = hub.q1("SELECT keeper, ended FROM pages WHERE id=?", (second,))
+        self.assertEqual((row["keeper"], row["ended"]), (hub.spent_name("wes", 30.0), 30.0))
+        self.assertIsNone(hub.AGENT_NAME.fullmatch(row["keeper"]))
 
     def test_restore_accepts_streamed_page_members_and_refuses_bad_ones(self):
         # Make a real backup first and confirm it writes no pages/ member yet (H4 release 1)

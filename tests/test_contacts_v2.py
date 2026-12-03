@@ -2291,28 +2291,137 @@ class Conversations(Base):
             kept = tuple(hub.q1("SELECT args, detail FROM calls ORDER BY id DESC LIMIT 1"))
             self.assertEqual(kept, ("{}", hub.REMOVED_WORDS) if gone else ('{"text": "Hi"}', detail), (heads, detail))
 
-    def test_a_calls_record_keeps_the_start_of_a_reads_answer_and_a_send_or_a_standing_item_whole(self):
+    def test_a_calls_record_keeps_a_reads_answer_start_a_send_whole_and_no_value_of_a_refused_call(self):
         """F14 piece 7: the record of a done call keeps the first GOOGLE_CALL_KEEP characters of a read's answer, so
         that the owner's database and their copy of it do not grow with each read (with the whole answers, `calls`
         was 157 of the 446 MiB of the owner's hub database). What left the building stays whole, because a new session reads it
         before it repeats a send (outward_done), and so does the answer about a standing item, which a removal finds by
-        its start (removed_standing_rows). Each answer here is the tool's own, with a long end added."""
+        its start (removed_standing_rows). Each answer here is the tool's own, with a long end added. A done call keeps
+        its arguments. A refused call keeps of them only each name and the size of its value, also for a tool that the
+        session has not (Door's read of a locked program, round 3 part 3): a program that runs locked can call by
+        mistake with a file's text in it. Of a tool that is not write_notes, its request id is a size too. The names
+        are what the caller sent as well: a 10,000-character name and 500 names leave short refusal words, and a
+        record with clipped names, at most REFUSED_ARG_NAMES of them, and the first REFUSED_DETAIL characters of the
+        words. The bug: the hub keeps a refused call's file text in its records, or its words carry the names whole."""
         end = "\n" + "w " * hub.GOOGLE_CALL_KEEP
         longer = [(r, n, (lambda fn: lambda agent, a: fn(agent, a) + end)(fn)
                    if n in ("read_messages", "message_contact", "keep_instruction") else fn, d, s)
                   for r, n, fn, d, s in hub.TOOLS]
         self.person("Kim", "manager", KIM, app="discord")
-        _, here = self.normal_task(title="Plan the refunds")
+        tid, here = self.normal_task(title="Plan the refunds")
+        sent = str(uuid.uuid4())
         with patch.object(hub, "TOOLS", longer):
             said = {"read_messages": self.ok("read_messages", here),
                     "message_contact": self.ok("message_contact", here, person="Kim", text="May I refund Ana?",
-                                               request_id=str(uuid.uuid4())),
+                                               request_id=sent),
                     "keep_instruction": self.ok("keep_instruction", here, words="Refunds wait for Kim", scope="agent")}
         kept = {r["name"]: r["detail"] for r in hub.q("SELECT name, detail FROM calls WHERE ok=1 ORDER BY id")}
         self.assertEqual(kept["read_messages"], said["read_messages"][:hub.GOOGLE_CALL_KEEP])
         for name in ("message_contact", "keep_instruction"):
             self.assertGreater(len(said[name]), hub.GOOGLE_CALL_KEEP)
             self.assertEqual(kept[name], said[name], name)
+        args = lambda ok, name: [json.loads(r["args"]) for r in hub.q("SELECT args FROM calls WHERE ok=? AND name=? "
+                                                                      "ORDER BY id", (ok, name))]
+        self.assertEqual(args(1, "message_contact"), [{"person": "Kim", "text": "May I refund Ana?", "request_id": sent,
+                                                       "task_id": hub.tref(tid)}])
+        file = "mango: the text of a file. " * (hub.CONVERSATION_TEXT_MAX // 20)
+        self.assertTrue(self.tool("message_contact", here, person="Kim", text=file, request_id=str(uuid.uuid4()))[1])
+        self.assertTrue(self.tool("save_file", here, path="notes/plan.md", content=file, lines=[file, 3])[1])
+        self.assertEqual(args(0, "message_contact"), [{"person": "[3 characters]", "text": f"[{len(file)} characters]",
+                                                       "request_id": "[36 characters]",
+                                                       "task_id": f"[{len(hub.tref(tid))} characters]"}])
+        self.assertEqual(args(0, "save_file"), [{"path": "[13 characters]", "content": f"[{len(file)} characters]",
+                                                 "lines": f"[{len(json.dumps([file, 3]))} characters]"}])
+        self.assertEqual(hub.q("SELECT 1 FROM calls WHERE ok=0 AND args LIKE '%mango%'"), [])
+        # fields that the tool does not take: one long name, and 500 names
+        one, refused = self.tool("message_contact", here, person="Kim", text="Hi", **{"k" * 10000: 1})
+        self.assertTrue(refused, one[:300])
+        many, refused = self.tool("message_contact", here, person="Kim", text="Hi",
+                                  **{f"field{n:03}": n for n in range(500)})
+        self.assertTrue(refused, many[:300])
+        self.assertIn("message_contact does not take ", one)
+        self.assertNotIn("k" * (hub.REFUSED_ARG_NAME + 1), one)
+        self.assertLess(len(one), 1500)
+        self.assertIn("field048, field049 and 450 more.", many)
+        self.assertNotIn("field050", many)
+        self.assertLess(len(many), 2000)
+        rows = hub.q("SELECT args, detail FROM calls WHERE ok=0 AND name='message_contact' ORDER BY id DESC LIMIT 2")
+        self.assertEqual([r["detail"] for r in rows], [hub.cut_whole(w, hub.REFUSED_DETAIL) for w in (many, one)])
+        self.assertLessEqual(len(rows[0]["detail"]), hub.REFUSED_DETAIL)
+        shapes = [json.loads(r["args"]) for r in rows]
+        self.assertEqual((len(shapes[0]), shapes[0]["[more]"]), (hub.REFUSED_ARG_NAMES + 1, "[453 names]"))
+        self.assertEqual(sorted(k for k in shapes[1] if len(k) > hub.REFUSED_ARG_NAME + 3), [])
+        self.assertIn("[1 characters]", shapes[1].values())
+
+    def test_the_refused_calls_of_before_lose_their_argument_values_and_a_done_call_keeps_its_own(self):
+        """The sweep of the records that a hub of an older release kept (refused_args_sweep), up to the newest call at
+        the hub's start (settle_refused_until): each refused call keeps the names and sizes of its arguments, and the
+        request id of a write_notes by the same rule (a UUID in lower case), which the removal of a person reads
+        (memory_removed_rows); another tool's request id is a size. A text that is no JSON object becomes "{}", and
+        "[blocked]" stays. Its words are cut to REFUSED_DETAIL characters, and the head of a conversation stays at
+        their start (person_remove). A done call keeps its arguments and its words. A batch whose time is over after
+        its first row goes on from the next row, so each one rewrites one row, and at the end all are rewritten. The
+        due check reads no row of calls, and a row after the start's mark is left alone until the next start (an
+        older hub writes only before this one starts). A second pass changes nothing. The bug: a refused call's file
+        text of before stays in the records, a batch skips the row after its stop, the sweep reads the whole table
+        under the lock at each pass, or a second pass reads its own sizes as values."""
+        file, rid = "mango: the text of a file. " * 200, str(uuid.uuid4())
+        quoted = f"[conversation C-5] '{file}' is not a task id."
+        before = {"long": ("message_contact", 0, json.dumps({"path": "notes/plan.md", "content": file}), quoted),
+                  "notes": ("write_notes", 0, json.dumps({"request_id": rid.upper(), "text": "mango",
+                                                          "task_id": "T-1"}), "Refused."),
+                  "other": ("message_contact", 0, json.dumps({"request_id": rid, "text": "mango"}), "Refused."),
+                  "torn": ("message_contact", 0, '{"text": "mango', "Refused."),
+                  "blocked": ("message_contact", 0, "[blocked]", "Refused."),
+                  "done": ("message_contact", 1, json.dumps({"text": "mango sent", "request_id": rid}), quoted)}
+        for name, ok, args, said in before.values():
+            hub.call_record("studio", None, None, name, ok, args, said, None)
+        ids = dict(zip(before, reversed([r["id"] for r in hub.q("SELECT id FROM calls ORDER BY id DESC LIMIT 6")])))
+        kept = lambda: {k: tuple(hub.q1("SELECT args, detail FROM calls WHERE id=?", (cid,))) for k, cid in ids.items()}
+        due = lambda: hub.read_row(hub.REFUSED_ARGS_DUE + " LIMIT 1", (hub.REFUSED_ARGS_UNTIL, hub.REFUSED_ARGS_SWEPT))
+        hub.kv_set(hub.REFUSED_ARGS_SWEPT, None)            # the records of a hub before the sweep
+        hub.settle_refused_until()                          # this hub's start
+        refused, batches = hub.q1("SELECT COUNT(*) n FROM calls WHERE ok=0")["n"], 1
+        with hub.LOCK:
+            while hub.refused_args_batch(end=0):            # its time is over after its first row
+                batches += 1
+        self.assertEqual(batches, refused)
+        self.assertIsNone(due())                            # the tick's step rests
+        swept = kept()
+        self.assertEqual(swept, {
+            "long": (json.dumps({"path": "[13 characters]", "content": f"[{len(file)} characters]"}),
+                     hub.cut_whole(quoted, hub.REFUSED_DETAIL)),
+            "notes": (json.dumps({"request_id": rid, "text": "[5 characters]", "task_id": "[3 characters]"}),
+                      "Refused."),
+            "other": (json.dumps({"request_id": "[36 characters]", "text": "[5 characters]"}), "Refused."),
+            "torn": ("{}", "Refused."), "blocked": ("[blocked]", "Refused."),
+            "done": before["done"][2:]})
+        self.assertTrue(swept["long"][1].startswith("[conversation C-5] 'mango"))
+        self.assertLessEqual(len(swept["long"][1]), hub.REFUSED_DETAIL)
+        # a refused row after the start's mark, as an older hub writes it before a later start of this one
+        hub.call_record("studio", None, None, "message_contact", 0, json.dumps({"text": "mango again"}), "Refused.",
+                        None)
+        late = hub.q1("SELECT MAX(id) m FROM calls")["m"]
+        self.assertIsNone(due())
+        with hub.LOCK:
+            hub.refused_args_sweep()
+        self.assertEqual(hub.q1("SELECT args FROM calls WHERE id=?", (late,))["args"],
+                         json.dumps({"text": "mango again"}))       # left alone until the next start
+        plan = " ".join(r["detail"] for r in hub.q("EXPLAIN QUERY PLAN " + hub.REFUSED_ARGS_DUE + " LIMIT 1",
+                                                   (hub.REFUSED_ARGS_UNTIL, hub.REFUSED_ARGS_SWEPT)))
+        self.assertNotIn("calls", plan)                     # the due check reads the two marks, never calls
+        hub.settle_refused_until()                          # the next start
+        self.assertIsNotNone(due())
+        with hub.LOCK:
+            while hub.refused_args_batch():
+                pass
+        self.assertEqual(hub.q1("SELECT args FROM calls WHERE id=?", (late,))["args"],
+                         json.dumps({"text": "[11 characters]"}))
+        hub.kv_set(hub.REFUSED_ARGS_SWEPT, None)            # a second pass
+        with hub.LOCK:
+            while hub.refused_args_batch():
+                pass
+        self.assertEqual(kept(), swept)
 
     def test_a_windows_read_reads_the_records_under_its_lock_only(self):
         """A conversation's own read marks its messages read under the lock and masks them after it: a read of the

@@ -217,6 +217,39 @@ class McpApiTest(unittest.TestCase):
         self.assertEqual((got["server"], got["version"], got["tools"], got["note"]), ("public", "2", [], None))
         self.assertIsNone(self.s.requests[0]["headers"].get("Authorization"))
 
+    def test_a_check_reads_an_event_stream_with_priming_and_notification_events_before_the_reply(self):
+        def answer(handler, req):
+            sent = json.loads(req["body"] or b"{}")
+            method = sent.get("method")
+            if method == "notifications/initialized":
+                payload = b": ok\r\nid: 0\r\ndata:\r\n\r\n"
+            elif method == "initialize":
+                payload = (
+                    b"id: 1\r\ndata:\r\n\r\n"
+                    b"event: ping\r\ndata: keepalive\r\n\r\n"
+                    b"event: message\r\n"
+                    b'data: {"jsonrpc":"2.0","method":"notifications/message","params":{"data":"ready"}}\r\n\r\n'
+                    b"event: message\r\n"
+                    b'data: {"jsonrpc":"2.0",\r\n'
+                    b'data: "id":1,"result":{"serverInfo":{"name":"streamed","version":"3"}}}\r\n\r\n'
+                )
+            else:
+                payload = (
+                    b"event: message\r\n"
+                    b'data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":1}}\r\n\r\n'
+                    b"event: message\r\n"
+                    b'data: {"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"crm_search"}]}}\r\n\r\n'
+                )
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.send_header("Content-Length", str(len(payload)))
+            handler.end_headers()
+            handler.wfile.write(payload)
+
+        self.s.on("POST", "/mcp", answer)
+        got = mcp.check(self.s.url + "/mcp")
+        self.assertEqual(got, {"server": "streamed", "version": "3", "tools": ["crm_search"], "note": None})
+
     def test_a_server_that_wants_its_session_header_gives_its_reason_as_a_note(self):
         def answer(handler, req):
             sent = json.loads(req["body"] or b"{}")

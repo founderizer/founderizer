@@ -109,7 +109,58 @@ def _open(method, url, access=None, data=None, headers=None):
         raise McpError(LOST, unknown=True) from None
 
 
-def _json(method, url, access=None, body=None, form=None, headers=None):
+def _sse_answer(raw, expect_id=None):
+    """One JSON-RPC object from a Streamable HTTP text/event-stream answer, or {} when the stream carries no message
+    event (such as the answer to a notification). A server may send priming events, comments or notifications before
+    the response to this call, so each SSE event is parsed on its own."""
+    messages, event, data, bad = [], b"message", [], False
+
+    def flush():
+        nonlocal event, data, bad
+        payload = b"\n".join(data).strip()
+        if event == b"message" and payload:
+            try:
+                parsed = json.loads(payload)
+            except ValueError:
+                bad = True
+            else:
+                if isinstance(parsed, dict):
+                    messages.append(parsed)
+                else:
+                    bad = True
+        event, data = b"message", []
+
+    for line in raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n").split(b"\n"):
+        if not line:
+            flush()
+            continue
+        if line.startswith(b":"):
+            continue
+        field, sep, value = line.partition(b":")
+        if not sep:
+            continue
+        if value.startswith(b" "):
+            value = value[1:]
+        if field == b"event":
+            event = value
+        elif field == b"data":
+            data.append(value)
+    flush()
+    if expect_id is not None:
+        for msg in messages:
+            if msg.get("id") == expect_id:
+                return msg
+    for msg in reversed(messages):
+        if "method" not in msg:
+            return msg
+    if messages:
+        return messages[-1]
+    if bad:
+        raise McpError("the MCP server gave no JSON answer")
+    return {}
+
+
+def _json(method, url, access=None, body=None, form=None, headers=None, expect_id=None):
     """(the JSON answer, the answer's headers). body: a JSON request body; form: form fields, in which a client secret
     goes and nowhere else. The headers come as the message object of the answer, whose get() does not look at the case
     of a name: a server may send Mcp-Session-Id in any case."""
@@ -127,8 +178,8 @@ def _json(method, url, access=None, body=None, form=None, headers=None):
         got = r.headers
     if len(raw) > PAGE_MAX:
         raise McpError("the answer of the MCP server is too large")
-    if "text/event-stream" in kind:         # streamable HTTP: the answer of one request comes as one event
-        raw = b"".join(line.split(b":", 1)[1].strip() for line in raw.splitlines() if line.startswith(b"data:"))
+    if "text/event-stream" in kind:         # streamable HTTP: parse each SSE event on its own
+        return _sse_answer(raw, expect_id=expect_id), got
     try:
         answer = json.loads(raw) if raw.strip() else {}
     except ValueError:
@@ -297,7 +348,7 @@ def _rpc(url, access, method, params=None, number=None, session=None, version=VE
     headers = {"Accept": "application/json, text/event-stream", "MCP-Protocol-Version": version}
     if session:
         headers["Mcp-Session-Id"] = session
-    answer, got = _json("POST", url, access=access, body=body, headers=headers)
+    answer, got = _json("POST", url, access=access, body=body, headers=headers, expect_id=number)
     error = answer.get("error")
     if isinstance(error, dict):
         words = " ".join(str(error.get("message") or "").split())[:200]

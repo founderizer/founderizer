@@ -284,6 +284,29 @@ class PageTools(DrawsCase):
         self.assertEqual(hub.q1("SELECT COUNT(*) n FROM page_rows WHERE page=1 AND list='flags'")["n"], 0)
         self.assertEqual(hub.q1("SELECT COUNT(*) n FROM page_record WHERE page=1 AND list='flags'")["n"], 0)
 
+    def test_write_page_saves_nothing_for_an_agent_deleted_while_its_helper_sends(self):
+        """Security read 1, S5: the owner deletes an agent while write_page waits for its helper's files. Its removal
+        moved what it kept then; a new artifact saved after it would keep the name that free_name frees, and a new
+        agent of that name would keep it: read the owner's rows, and name, share and end it. The call of the agent's
+        own request meets TeamLock first (Left); this thread has no CALL.agent, so it holds the tool's own second
+        wall: a refusal in words and no row, also when the session checks stop reading the agent's team entry (today
+        they raise KeyError for an agent that left)."""
+        self.open_pages()
+        _, ctx = self.make_task("wes")
+        real = hub.page_write
+
+        def deleted_meanwhile(data):
+            hub.TEAM["agents"].pop("wes", None)
+            return real(data)
+
+        with patch.object(hub, "page_write", deleted_meanwhile):
+            (text, refused), code, _ = self.write_via_helper("wes", ctx, "board", {"index.html": "<h1>B</h1>"},
+                                                              title="B")
+        self.assertEqual(code, 200)
+        self.assertTrue(refused, text)
+        self.assertIn("no longer in the fleet", text)
+        self.assertEqual(hub.q("SELECT * FROM pages WHERE keeper='wes'"), [])
+
     def test_page_data_typed_checks_revisions_audit_pruning_and_call_record(self):
         """page_data enforces typed values, 8 KiB/4 MiB/1 MiB limits, revision conflicts, keeper-only agent lists,
         guard(), per-writer record pruning, and keeps no row value in calls."""
