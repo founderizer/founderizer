@@ -118,9 +118,12 @@ class Rule(Base):
     def test_each_reason_of_a_wait(self):
         helper_reports("studio", hub.CONVERSATION_TASKS, hub.NARROWED_THREADS)
         self.assertIsNone(hub.scope_refusal("studio"))
+        # owner API 1.429: a narrowed window runs on the agent's own runtime when that runtime has a locked form, so the
+        # fleet's closed runtime (another one here) makes a Claude agent wait no more; an agent whose own runtime has no
+        # locked form waits (vps, a Codex agent, below)
         real = hub.setting
         with patch.object(hub, "setting", lambda name: "codex" if name == "conversations.closed_runtime" else real(name)):
-            self.assertIn("cannot run a locked conversation", hub.scope_refusal("studio"))
+            self.assertIsNone(hub.scope_refusal("studio"))
         hub.TEAM["agents"]["studio"]["can"] = []          # Shell off: closed for everybody, not narrowed
         self.narrow(self.pat["id"], {f"repo:{REPO}": "write"})
         self.assertEqual(hub.conversation_mode(self.row(self.pat["id"]), "studio"), "closed")

@@ -442,6 +442,10 @@ FEATURES = ["trigger_check", "agent_setup", "trigger_code", "screen_model", "age
             # a removed person's windows close, and the runtime's own files of their sessions go (the event `forget`
             # of the hub's person_remove: forget_valid, fleet.Helper.forget)
             "forget_sessions",
+            # a closed session of a runtime of CLOSED_APP_SERVER starts in its locked form (fleet.locked_codex_command,
+            # locked_runner.py): a helper without it runs no such session, so the hub gives that agent's closed
+            # sessions the fleet's closed runtime (hub.closed_runtime_of)
+            "codex_locked",
             # a task in the screen runner takes the parts of the rules that the hub names for it (hub.stable_extra,
             # FLEET_RULES of screen_runner.py): its thread has them after RULES.md as its developer instructions
             "runner_rules",
@@ -484,6 +488,22 @@ WEB_HOSTS_FORM = (f"a list of 1 to {WEB_HOSTS_MOST} different hosts, each a host
 # starts none at another (closed_task_command). A version joins only in a release whose live test passed at it.
 # 2.1.308 was not on that Mac, so it is not here.
 HOST_LIST_VERSIONS = ("2.1.312", "2.1.311")
+# AUTONOMY.md P10: an agent's closed sessions run on its own runtime when that runtime's entry has closed_versions (its
+# own account), else on the fleet's closed runtime (conversations.closed_runtime), whose default is CLOSED_DEFAULT:
+# the first runtime whose lockdown test passed (27 October 2026). CLOSED_WITH_EXTRAS: the runtimes whose closed form
+# also loads the web search of the Web box, a host list and the agent's catalog servers (fleet.closed_task_command);
+# Codex's locked form loads the Fleet server alone (fleet.locked_codex_task), so the hub gives its closed starts none
+# of them (hub.closed_extra).
+CLOSED_DEFAULT = "claude"
+CLOSED_WITH_EXTRAS = ("claude",)
+# The runtimes whose closed form is their own app-server under locked_runner.py (fleet.locked_codex_command), never
+# their terminal UI, which adds tools of its own to every thread.
+CLOSED_APP_SERVER = ("codex",)
+# The runtimes whose owner chat of an agent with its Shell box off is locked too (Claude Code: --tools "", the closed
+# chat's allow list). A Shell box goes off only on such a runtime (hub.save_agent_settings, runtime_switch,
+# owner_boxes): Codex's owner chat is its terminal UI with its shell, the user's own CODEX_HOME and that user's MCP
+# servers, so its Shell box stays on until a locked owner chat of Codex is built and proved (codex-lock-plan.md).
+CLOSED_OWNER_CHAT = ("claude",)
 # The versions of Claude Code at which a closed task session with the runtime's task list passed its live test
 # (test_conversation_lockdown.ClosedTask, with FLEET_LIVE_LOCKDOWN=1; fleet.CLOSED_PLAN_TOOLS): on the owner's Mac,
 # 20 November 2026, the model was offered the four task tools beside the tools of the session's list and nothing
@@ -3888,13 +3908,13 @@ START_LEFT_OUT = ("hub",)
 # each session there with status 2. The check compiles each of them, and each file that it imports that the import step
 # did not load (hook_clean.py's hidden.py), with this machine's Python, and runs none of them: a hook runs at each tool
 # call and a runner for a whole task, and their code reads and writes the machine. The helper starts the two hooks
-# (fleet.clean_hook, fleet.hosts_hook), the three runners of a session (fleet.acp_command, fleet.session_command), the
-# chat bridge (fleet.cmd_service), the door's `ops` command (fleet.ensure_ops) and `lifecycle.py mcp-start`
-# (fleet.program_start); the server service starts `fleet.py` in an agent's checkout of the same release (its key, its
-# service, a pinned install) and home_reading.py as each agent's user. test_signed_code reads fleet.py and server.py and
-# fails for a file that one of them starts by its path and that is in neither list.
+# (fleet.clean_hook, fleet.hosts_hook), the runners of a session (fleet.acp_command, fleet.session_command,
+# fleet.locked_codex_command), the chat bridge (fleet.cmd_service), the door's `ops` command (fleet.ensure_ops) and
+# `lifecycle.py mcp-start` (fleet.program_start); the server service starts `fleet.py` in an agent's checkout of the
+# same release (its key, its service, a pinned install) and home_reading.py as each agent's user. test_signed_code reads
+# fleet.py and server.py and fails for a file that one of them starts by its path and that is in neither list.
 START_FILES = {"helper": ("acp_runner.py", "channels.py", "claude_runner.py", "hook_clean.py", "hook_hosts.py",
-                          "lifecycle.py", "ops.py", "screen_runner.py", "tool_proxy.py"),
+                          "lifecycle.py", "locked_runner.py", "ops.py", "screen_runner.py", "tool_proxy.py"),
                "server": ("fleet.py", "home_reading.py")}
 # Each file that a program names by its path and does not start, and why, for that test.
 START_NOT_STARTED = {"vault.py": "read and hashed, never started: the vault broker runs a root-owned copy of its own, "

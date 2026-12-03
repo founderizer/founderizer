@@ -464,12 +464,37 @@ The vault protects the value of each secret. The design gives these results:
 
 ## The owner's signatures
 
-- The central vault reads eight kinds of statement that the owner key signs: `pin` and `unpin` (the key of a
+- The central vault reads nine kinds of statement that the owner key signs: `pin` and `unpin` (the key of a
   machine), `recovery` (the key of the backup, which a vault with the list of the owner's devices refuses), `grant` and
-  `ungrant` (a secret for an agent on a machine), `pool`
+  `ungrant` (a secret for an agent on a machine), `model_grant` (a model account's key for an agent on a machine,
+  below), `pool`
   and `unpool` (a secret that the fleet manager can give to an agent on any machine), and `replace` (a new value
   under a reference that the vault holds, for one sealed copy) (`vault.py`, `Sources/FleetCore/OwnerKey.swift`).
   Three more are about the list of the owner's devices: `client-add`, `client-end` and `client-first` (`vault.py`).
+- **The typed grant of a model account's key** (`model_grant`, 1 December 2026). Where the hub names the key of an
+  agent's model account (the agent's setup: Try again, and the grant of Add agent), the key's reference comes only
+  from the hub, and the owner sees no key name before the press. A hub that is broken into could name any secret
+  there, and one press would give it to that agent's server. So the app signs `model_grant` there and never `grant`:
+  the fields of a grant and `site`, the provider's site from the app's own table, never text from the hub. The central
+  vault keeps it as a grant, with the same record and signer, only when:
+  1. `site` is one of its `MODEL_SITES`, the sites of `lifecycle.KEY_PROVIDERS`;
+  2. it holds a value of the secret, and the address that the owner's secure form saved with that value has the origin
+     `site` (scheme, host and port): the vault's own record of the value, which no hub writes;
+  3. the value is no login saved with a user name or an authenticator seed (`login_shaped`; openrouter.ai,
+     opencode.ai and ollama.com take a saved sign-in), and it does not move money (`MONEY_KEYS`);
+  4. the owner did not give the secret to the door, and the statement does not name the door's machine.
+
+  The hub also names the account's provider, so a broken hub chooses which provider's site the app signs. So the worst
+  that it gets from such a press is a key that the owner saved for one of the model providers' sites, not only a key
+  of the same provider, and never a login saved with a user name or an authenticator seed; a login saved with neither
+  has a key's shape, and the vault cannot tell it apart (it keeps no item type). **What stays open:** such a login
+  without a user name or a seed, and a key saved for such a site that is no model key (an OpenRouter provisioning key,
+  a provider's admin key), pass too, until a `"use": "model"` stamp of the value or a refusal of known management
+  shapes lands. The owner's own grants, where they choose the key on its own row,
+  stay `grant` (`vault.py` `check_model_grant`, `Sources/Founderizer/GrantSigning.swift`). An agent on the owner's own
+  model server gets no `model_grant`: its key has no provider site, so the app signs its grant only in Add agent, for
+  the key that the form made in that flow. The PC still signs a plain `grant` on its Try again (U5f) until the
+  Windows area's port of `model_grant` lands, so the hole stays open there until then.
 - Each statement is the canonical JSON text of exactly its own fields, and it names the fleet and a time. The
   signature is ECDSA over SHA-256 of the statement's bytes (`vault.py`, `Sources/FleetCore/OwnerKey.swift`).
 - The central vault checks each statement itself, with the owner's public key. It refuses a statement of another
@@ -532,12 +557,13 @@ The vault protects the value of each secret. The design gives these results:
   - **The recovery key ends with the list.** The vault takes no `recovery` statement and makes no backup, the copy of
     the fleet carries no store of the vault (`hub.py` `central_backup`), and the hub keeps no new copy of the recovery
     code for a phone. Copies from before, on the Mac, in iCloud and in Time Machine, still open with the old code.
-- **No statement from ahead.** The central vault keeps no pin, unpin, recovery, grant, ungrant, pool or unpool
-  statement of the owner's, and none about the list of their devices, that is dated more than one day after its own
-  clock, and the record before it stays (`vault.py` `not_ahead`). A replace statement is not checked so (limit 24). The
-  app dates no grant, ungrant, pool, unpool or replace statement more than 23 hours after the Mac's clock: a later time
-  of a clock that ran ahead once is not followed (`Sources/FleetCore/OwnerKey.swift` `GrantClock`). A statement from ahead would stay its
-  record's newest until its time, so no statement dated right could end it (choice C50).
+- **No statement from ahead.** The central vault keeps no pin, unpin, recovery, grant, model_grant, ungrant, pool or
+  unpool statement of the owner's, and none about the list of their devices, that is dated more than one day after its
+  own clock, and the record before it stays (`vault.py` `not_ahead`). A replace statement is not checked so (limit
+  24). The app dates no grant, ungrant, pool, unpool or replace statement more than 23 hours after the Mac's clock: a
+  later time of a clock that ran ahead once is not followed (`Sources/FleetCore/OwnerKey.swift` `GrantClock`). A
+  statement from ahead would stay its record's newest until its time, so no statement dated right could end it
+  (choice C50).
 - **Each signed grant and pooled secret has its standing at the hub.** `GET /ui/vault` says beside each grant that the
   owner signed, and each secret that the owner signed into the pool, whether the hub's own records still hold it,
   while the hub's reading of the central vault is fresh and was made after each grant, ungrant, pool and unpool

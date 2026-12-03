@@ -1039,6 +1039,23 @@ BROWSER_ADMIN = "/usr/local/lib/fleet-vault/browser-ports.py"
 BROWSER_ROWS = "/etc/fleet-browser/ports"
 BROWSER_GROUP = "fleet-browsers"
 BROWSER_PINS = "/sys/fs/bpf/founderizer-browser"
+# the SHA-256 of the code whose guard runs now: load_browser_guard writes it, guard_of_this_code reads it
+BROWSER_LOADED = "/run/fleet-browser-guard.loaded"
+
+
+def code_at_import():
+    """The SHA-256 of this file, read once as it is imported: the code that runs, also where a release puts a new copy
+    in its place while it runs (a browser start's load on the copy before must not record the new one). None where it
+    cannot be read: then no record says this code, and each check loads the guard again."""
+    import hashlib
+    try:
+        with open(os.path.abspath(__file__), "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        return None
+
+
+OWN_CODE = code_at_import()
 BROWSER_DROPIN = UNITS + "/fleet-browser-ports.service.d/uid.conf"
 BROWSER_ACTIONS = ("keep", "fresh", "mark", "vnc-password", "vnc-cancel", "purge")
 
@@ -1520,15 +1537,39 @@ def browser_setup(agent):
             run("systemctl", "start", f"fleet-browser-uploads@{agent[6:]}.socket")
         if os.path.isfile(BROWSER_ROWS):
             run("systemctl", "reload-or-restart", "fleet-browser-ports.service")
+    guard_of_this_code()
 
 
-def load_browser_guard():
+def load_browser_guard(loaded=BROWSER_LOADED):
     with open("/run/fleet-browser-guard.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if not os.path.ismount("/sys/fs/bpf"):
             subprocess.run(["mount", "-t", "bpf", "-o", "nosuid,nodev,noexec", "bpf", "/sys/fs/bpf"], check=True)
         rows, steps, kept = browser_assignments(BROWSER_ROWS)
         browser_guard(rows, steps=steps, kept=kept)
+        # only a load that passed says so; a record that cannot be written costs one more load, never this start
+        if OWN_CODE:
+            with contextlib.suppress(OSError, Refused):
+                put(loaded, (OWN_CODE + "\n").encode(), 0o644)
+
+
+def guard_of_this_code(loaded=BROWSER_LOADED):
+    """**The guard that runs is this code's.** Each release puts root's copy of this file in place (the agent
+    helper's `--browser`, hubsetup.browser_runtime_script) and runs browser-setup from it, which reloads
+    fleet-browser-ports.service only where a unit file changed. Nothing else loads the new copy's guard until the next
+    browser start, nftables event or owner's root sweep, so the kernel guard of the code before goes on until then,
+    without what this code holds (a step port's rule, for one), and a flush of the ruleset then stops each agent's
+    browser steps. So where the ports file is there and the guard that runs is not of this code by load_browser_guard's
+    own record (none after a boot, or one that failed), it loads now; a load that fails raises, and the next browser
+    start loads it again. The record is in /run: a copy from before it wrote none, so the first release with it loads
+    once."""
+    try:
+        with open(loaded, encoding="ascii") as f:
+            ran = f.read().strip()
+    except (OSError, UnicodeDecodeError):
+        ran = ""
+    if os.path.isfile(BROWSER_ROWS) and (OWN_CODE is None or ran != OWN_CODE):
+        load_browser_guard(loaded)
 
 
 def browser_proof(screen=False):

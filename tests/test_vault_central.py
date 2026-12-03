@@ -149,6 +149,12 @@ def pooled(ref, at, kind="pool"):
     return canon({"v": 1, "kind": kind, "fleet": FLEET, "login": ref, "at": at})
 
 
+def model_grant(ref, site, at, agent="vps", machine="vps"):
+    """A model_grant statement, canonical: a grant of a model account's key that names its provider's site."""
+    return canon({"v": 1, "kind": "model_grant", "fleet": FLEET, "login": ref, "agent": agent, "machine": machine,
+                  "site": site, "at": at})
+
+
 def halves(signature):
     return vault.der_signature(base64.b64decode(signature))
 
@@ -1139,6 +1145,111 @@ class CentralVault(CentralFixture, unittest.TestCase):
             kind = json.loads(bad)["kind"]
             self.assertIn(f"not a valid {kind} statement", self.refused(kind, statement=bad,
                                                                            signature=owner_sign(bad)), bad)
+
+    # ---- the typed model-key grant (model_grant)
+    GROK = "https://api.x.ai"
+    GROK_SID, ROUTER_SID = "d4e5f6a7-2b3c-4d4e-8f5a-6b7c8d9e0f1a", "e5f6a7b8-3c4d-4e5f-9a6b-7c8d9e0f1a2b"
+    GROK_REF, ROUTER_REF = "bws://" + GROK_SID, "bws://" + ROUTER_SID
+
+    def model_key(self, ref, url, password="fake-model-key-only-central-20261201", title="GROK_API_KEY"):
+        """An API key that the owner saved with its site, as the app's key page saves it (ModelProvider.keySite)."""
+        value = {"password": password} if url is None else {"password": password, "url": url}
+        return self.intake(value=value, ref=ref, title=title, item="api_key")
+
+    def test_the_model_sites_are_the_sites_of_lifecycles_key_providers(self):
+        """The central vault's copy of the providers' sites (MODEL_SITES), which it runs alone, and the vector of the
+        apps' signers (app/vectors/owner-model-grant.json), which holds the Mac's table to them. Bugs: a provider joins
+        lifecycle.KEY_PROVIDERS and the vault refuses every model_grant of its key, or a site leaves and stays here;
+        the vector is not made again, so an app signs a site that the vault refuses."""
+        import lifecycle
+        self.assertEqual(vault.MODEL_SITES, tuple(p["site"] for p in lifecycle.KEY_PROVIDERS.values()))
+        if os.path.isdir(os.path.join(leftovers.ROOT, "app")):           # a published clone has no app folder
+            with open(os.path.join(leftovers.ROOT, "app", "vectors", "owner-model-grant.json"), encoding="ascii") as f:
+                held = json.load(f)
+            self.assertEqual([(c["provider"], c["fields"]["site"]) for c in held["cases"]],
+                             [(name, p["site"]) for name, p in lifecycle.KEY_PROVIDERS.items()])
+            for case in held["cases"]:
+                self.assertEqual(canon(case["fields"]), case["statement"])
+                self.assertTrue(vault.owner_signed({"owner_keys": [held["public_key"]]}, case["statement"],
+                                                   case["signature"]))
+
+    def test_a_model_grant_is_kept_as_a_grant_for_a_key_saved_for_its_providers_site(self):
+        """The typed model-key grant (1 December 2026): the owner's app signs model_grant where the hub names the key
+        of an agent's account, and the vault keeps it as the record of a grant, with its signer, when the key's own
+        saved site is the statement's. Bugs: a model_grant keeps no record, so seal never gives the agent its key; its
+        signer is not kept; or a retry of it is refused."""
+        self.model_key(self.GROK_REF, self.GROK + "/v1")       # a path of the site's: its origin is the site
+        self.signed("pin", PIN_1, SIG_PIN_1)
+        statement = model_grant(self.GROK_REF, self.GROK, T1)
+        self.assertEqual(self.granted(statement), {"ok": True, "kind": "model_grant", "login": self.GROK_REF,
+                                                   "agent": "vps", "machine": "vps", "saved": "new"})
+        self.assertEqual(self.state()["grants"], {self.GROK_REF: {"vps": {"machine": "vps", "at": T1}}})
+        signer = json.loads(self.beside("signers.json").read_text())["grants"][self.GROK_REF]["vps"]
+        self.assertEqual((signer["by"], signer["at"]), (hashed(OWNER_C), T1))
+        self.assertEqual(self.ask("seal", login=self.GROK_REF, machine="vps")["recipient"], R1)
+        self.assertEqual(self.granted(statement)["saved"], "same")                  # a retry
+        older = model_grant(self.GROK_REF, self.GROK, T0)
+        self.assertIn("as new or newer", self.refused("model_grant", statement=older, signature=owner_sign(older)))
+        self.granted(grant(self.GROK_REF, "vps", None, T2, kind="ungrant"))         # the owner's ungrant ends it
+        self.assertIn("has signed no grant of this secret", self.refused("seal", login=self.GROK_REF, machine="vps"))
+        # the kind is in the signed bytes: a grant is no model_grant, and a model_grant no grant
+        plain = grant(self.GROK_REF, "vps", "vps", T3)
+        self.assertIn("not a valid model_grant statement",
+                      self.refused("model_grant", statement=plain, signature=owner_sign(plain)))
+        typed = model_grant(self.GROK_REF, self.GROK, T3)
+        self.assertIn("not a valid grant statement",
+                      self.refused("grant", statement=typed, signature=owner_sign(typed)))
+        for bad in (canon(dict(json.loads(typed), site=7)), canon({k: v for k, v in json.loads(typed).items()
+                                                                  if k != "site"})):
+            self.assertIn("not a valid model_grant statement",
+                          self.refused("model_grant", statement=bad, signature=owner_sign(bad)))
+
+    def test_a_model_grant_gives_no_secret_but_a_key_of_its_providers_site(self):
+        """The typed model-key grant: a hub that is broken into names any secret as an account's key, and the owner's
+        app signs model_grant for it. The vault keeps none for a site that is no model provider's, a reference with no
+        value, a value saved for another site or with none, a sign-in login, a key that moves money, the door's
+        machine, or a key that the owner gave the door. Bug: one of these checks is gone, and one press of Try again
+        gives that agent's server the secret."""
+        def refused(ref, site=self.GROK, at=T1):
+            statement = model_grant(ref, site, at)
+            return self.refused("model_grant", statement=statement, signature=owner_sign(statement))
+        self.signed("pin", PIN_1, SIG_PIN_1)
+        # a site that is no model provider's, also for a key saved for that very site
+        self.model_key(KEY_REF, "https://api.stripe.com", title="PAYMENTS_KEY")
+        self.assertIn("is not a model provider's", refused(KEY_REF, site="https://api.stripe.com"))
+        # a reference that holds no value yet: a later intake could put any key under it
+        self.assertIn("holds no value of this secret yet", refused(self.GROK_REF))
+        # a value saved for another site, for none, or for the site with another scheme or port
+        self.model_key(self.ROUTER_REF, "https://openrouter.ai", title="OPENROUTER_API_KEY")
+        self.assertIn("not saved for the site of this model_grant", refused(self.ROUTER_REF))
+        self.assertIn("not saved for the site of this model_grant", refused(KEY_REF))
+        self.intake()                                                           # a login of example.org
+        self.assertIn("not saved for the site of this model_grant", refused(REF))
+        # the owner's sign-in at a model site that takes one (a user name and a seed): a login, never a key
+        signin = "bws://b8c9d0e1-6f7a-4b8c-8d9e-0f1a2b3c4d5e"
+        self.intake(value=dict(LOGIN, url="https://openrouter.ai"), ref=signin, title="openrouter.ai · owner")
+        self.assertIn("is a sign-in login, not a key", refused(signin, site="https://openrouter.ai"))
+        for n, url in enumerate((None, "http://api.x.ai", "https://api.x.ai:8443", "https://eu.api.x.ai")):
+            ref = f"bws://f6a7b8c9-4d5e-4f6a-8b7c-8d9e0f1a2b3{n}"
+            self.model_key(ref, url, title=f"GROK_API_KEY_{n}")
+            self.assertIn("not saved for the site of this model_grant", refused(ref), url)
+        # a key that moves money, saved for a model site: its value says so, never its name
+        tail = "4eC39HqLyjWDarjtT1zdp7dc"
+        money = "bws://a7b8c9d0-5e6f-4a7b-9c8d-9e0f1a2b3c4d"
+        self.model_key(money, self.GROK, password="sk_" + "live_" + tail, title="GROK_API_KEY_M")
+        self.assertIn("moves money", refused(money))
+        # a key for the door's machine: the door's grants are the owner's own
+        self.model_key(self.GROK_REF, self.GROK)
+        statement = model_grant(self.GROK_REF, self.GROK, T1, agent="door", machine="door")
+        self.assertIn("never to the door", self.refused("model_grant", statement=statement,
+                                                        signature=owner_sign(statement)))
+        # a key that the owner gave the door
+        self.granted(grant(self.GROK_REF, "door", "door", T1))
+        self.assertIn("gave this secret to the door", refused(self.GROK_REF, at=T2))
+        # nothing of these is a grant now, and no copy of them goes to the agent's server
+        self.assertEqual(self.ask("status")["grants"], [{"login": self.GROK_REF, "agent": "door", "machine": "door"}])
+        for ref in (KEY_REF, self.ROUTER_REF, REF, signin, money, self.GROK_REF):
+            self.assertIn("has signed no grant of this secret", self.refused("seal", login=ref, machine="vps"))
 
     def test_a_sealed_copy_that_holds_a_value_in_plain_is_not_given(self):
         self.intake()

@@ -174,7 +174,7 @@ CALLER_KEY = re.compile(r"[A-Za-z0-9_-]{43}")          # an agent key (owner API
 # The central vault's own operations, beside status: a central vault serves only these, and a machine's broker none.
 CENTRAL_OPERATIONS = ("intake", "pin", "unpin", "recovery", "grant", "ungrant", "pool", "unpool", "default_pool",
                       "seal", "inventory", "export", "remove", "key_addresses", "hub_key", "client-add", "client-end",
-                      "make", "scan_tags")
+                      "make", "scan_tags", "model_grant")
 # The keys that the central vault keeps for the hub (hub_key; UI-API.md 1.202): the key of its Google file, which the
 # hub seals so that a copy of the hub user's files does not open it, and its scan key (SCAN_KEY), with which the hub's
 # search reads the tags of the values (scan_tag), so that a copy of its records with their tags opens nothing.
@@ -288,6 +288,11 @@ STATEMENTS = {"pin": {"v", "kind", "fleet", "machine", "recipient", "at"},
               "pool": {"v", "kind", "fleet", "login", "at"},
               "unpool": {"v", "kind", "fleet", "login", "at"},
               "default_pool": {"v", "kind", "fleet", "login", "at"},
+              # model_grant: a grant of a model account's key to an agent, which the owner's app signs where the hub
+              # names the key (the agent's setup). It holds the site of the account's provider, from the app's own
+              # table, and the vault keeps it as a grant only for a key whose own saved site is that one
+              # (check_model_grant).
+              "model_grant": {"v", "kind", "fleet", "login", "agent", "machine", "site", "at"},
               # replace: the owner puts a new value under a reference that the vault holds. sha256 is of the sealed
               # copy that his app made, so the statement is about that one copy and no other (intake).
               "replace": {"v", "kind", "fleet", "login", "sha256", "at"},
@@ -325,6 +330,11 @@ DOOR_ENVELOPE = "door_envelope"
 DOOR_PROVIDERS = ("backblaze", "cloudflare", "github", "hetzner", "aws", "azure", "tailscale")
 DOOR_TARGET = re.compile(r"(?:db:[a-z0-9][a-z0-9-]{0,39}|app:[a-z][a-z0-9-]{0,23}:[A-Z][A-Z0-9_]{0,63}|(?:"
                          + "|".join(DOOR_PROVIDERS) + r"):[A-Za-z0-9][A-Za-z0-9._-]{0,63})")
+# The sites of the model providers' keys (lifecycle.KEY_PROVIDERS, the "site" of each one): the only sites that a
+# model_grant names. A copy, because the central vault runs this file alone: test_vault_central holds it equal to
+# lifecycle's.
+MODEL_SITES = ("https://generativelanguage.googleapis.com", "https://api.x.ai", "https://opencode.ai",
+               "https://openrouter.ai", "https://ollama.com")
 COPY_MAX = 16384            # characters of one sealed copy that the owner gives, as the hub's DEPOSIT_COPY_MAX
 CENTRAL_LINE = 65536        # bytes of one request line to the central vault: an intake carries a sealed copy
 # The central vault's own user. Not a fleet-* name: the hub's user may put any fleet-* user into the agents' group
@@ -5535,7 +5545,8 @@ def signed_statement(conf, req, kind, keys, whose="the owner"):
     fields = STATEMENTS[kind] | ({"save"} if kind == "client-add" and said.get("os") == "iphone" else set())
     if set(said) != fields or said["kind"] != kind or type(said["v"]) is not int or said["v"] != 1 \
             or type(said["at"]) is not int or said["at"] < 0 or not isinstance(said["fleet"], str) \
-            or not all(isinstance(said.get(k, ""), str) for k in ("machine", "recipient", "login", "agent", "sha256")) \
+            or not all(isinstance(said.get(k, ""), str)
+                       for k in ("machine", "recipient", "login", "agent", "sha256", "site")) \
             or ("sha256" in said and not re.fullmatch(r"[0-9a-f]{64}", said["sha256"])) \
             or ("machine" in said and not MACHINE.fullmatch(said["machine"])) \
             or ("recipient" in said and not RECIPIENT.fullmatch(said["recipient"])) \
@@ -5707,11 +5718,12 @@ def new_file(path, text):
 #
 # The state keeps what the owner signed and the statement's own time, and no signer. So this vault keeps, in a file of
 # its own, who signed each record that is in force and when it took the statement, by its own clock: after the end of a
-# device, the app shows what that device gave. The kinds that have it: pin, unpin, grant, ungrant, pool, unpool,
-# default_pool and replace; client-add and client-end keep the same two in the list itself. `recovery` has none: a vault
-# with a list takes none and makes no backup (central_signed, export). A pool record that this vault ended itself (a key
-# that moves money came into a pooled secret, intake) keeps the signer of the pool statement before it: that record
-# then names who pooled the secret, not who ended it, and only this vault's log says that it left the pool.
+# device, the app shows what that device gave. The kinds that have it: pin, unpin, grant, ungrant, model_grant (as a
+# grant), pool, unpool, default_pool and replace; client-add and client-end keep the same two in the list itself.
+# `recovery` has none: a vault with a list takes none and makes no backup (central_signed, export). A pool record that
+# this vault ended itself (a key that moves money came into a pooled secret, intake) keeps the signer of the pool
+# statement before it: that record then names who pooled the secret, not who ended it, and only this vault's log says
+# that it left the pool.
 
 def beside(conf, name):
     """A file of the central vault's own folder, which its state is in."""
@@ -5753,7 +5765,7 @@ def keep_signer(conf, kind, said, by):
     signer is not known until a statement of that record is taken again."""
     signers = held_signers(conf)
     record = {"at": said["at"], "by": by, "when": int(time.time())}
-    if kind in ("grant", "ungrant"):
+    if kind in ("grant", "ungrant", "model_grant"):
         signers["grants"].setdefault(said["login"], {})[said["agent"]] = record
     elif kind in ("pool", "unpool", "default_pool"):
         signers["pool"][said["login"]] = record
@@ -6294,6 +6306,9 @@ def central_signed(conf, req, kind):
     lets seal lock that secret at all, and the recovery key is what export locks the store's key to. Who signed each
     record that this keeps, and when by this vault's clock, is kept beside it (keep_signer).
 
+    A model_grant is kept as a grant, with the same record and the same rules, once its own checks pass
+    (check_model_grant): its answer says model_grant.
+
     A vault with a list of the owner's devices takes no recovery key (F17, K6's end): after the loss of all devices
     the way back is at the server's console, and no key that an ended device signed opens a copy of the store."""
     if kind == "recovery" and held_clients(conf) is not None:
@@ -6301,7 +6316,9 @@ def central_signed(conf, req, kind):
     said, by = signed_statement(conf, req, kind, decision_keys(conf))
     not_ahead(said, kind)           # package 4 and C50: no statement of these kinds kept from the future
     state = central_state(conf)
-    if kind in ("grant", "ungrant"):
+    if kind in ("grant", "ungrant", "model_grant"):
+        if kind == "model_grant":
+            check_model_grant(conf, state, said)
         held = state["grants"].setdefault(said["login"], {})
         new, old = {"machine": said.get("machine"), "at": said["at"]}, held.get(said["agent"])
         was = old is not None and old["machine"] is not None
@@ -6335,8 +6352,8 @@ def central_signed(conf, req, kind):
             keep_signer(conf, kind, said, by)
         if kind == "recovery":
             state["recovery"] = new
-        elif kind in ("grant", "ungrant"):
-            if kind == "grant":
+        elif kind in ("grant", "ungrant", "model_grant"):
+            if kind == "grant":             # a model_grant never goes to the door (check_model_grant)
                 keep_door_grant(conf, said, req)
             state["grants"][said["login"]][said["agent"]] = new
         elif kind in ("pool", "unpool", "default_pool"):
@@ -6352,6 +6369,42 @@ def central_signed(conf, req, kind):
     answer = {"ok": True, "kind": kind, "saved": saved}
     answer.update({k: said[k] for k in ("machine", "recipient", "login", "agent") if k in said})
     return answer
+
+
+def check_model_grant(conf, state, said):
+    """Refused unless the vault may keep this model_grant as a grant (the typed model-key grant, 1 December 2026). The
+    hub names the key of a model account, and a hub that is broken into can name any secret there. So the vault reads
+    the truth that no hub writes, the value that it holds: its site must be one of MODEL_SITES, the address that the
+    owner's secure form saved with the value must have that origin, the value is no sign-in login (login_shaped), it
+    moves no money, and the owner gave it to no door. The hub also names the account's provider, so such a hub chooses
+    which provider's site the app signs: the bound is a key that the owner saved for one of the model providers'
+    sites, not only a key of the same provider, and never a login saved with a user name or an authenticator seed; a
+    login saved with neither has a key's shape, and the vault cannot tell it apart (it keeps no item type: intake's
+    "login" or "api_key" is the hub's word). That login, and a key saved for such a site that is no model key (an
+    OpenRouter provisioning key, a provider's admin key), also pass, until a "use": "model" stamp of the value or a
+    refusal of known management shapes lands. A model_grant never names the door's machine either: the door's grants
+    are the owner's own, which keep_door_grant records."""
+    if said["site"] not in MODEL_SITES:
+        raise Refused("the site of this model_grant is not a model provider's, so it is not kept")
+    if said["machine"] == DOOR_MACHINE:     # the door's grants are the owner's own (keep_door_grant)
+        raise Refused("a model_grant gives a key to an agent's server, never to the door")
+    held = LocalStore(conf).opened().get(SECRET_REF.fullmatch(said["login"]).group(1).lower())
+    if held is None:
+        raise Refused("this vault holds no value of this secret yet, so no model_grant is kept for it")
+    try:
+        value = json.loads(held.get("value") or "")
+    except (ValueError, TypeError):
+        value = None
+    url = value.get("url") if isinstance(value, dict) else None
+    where = origin(url) if isinstance(url, str) else None
+    if where is None or where[2] != said["site"]:
+        raise Refused("this secret was not saved for the site of this model_grant, so it is not kept")
+    if login_shaped(held.get("value")):     # openrouter.ai, opencode.ai and ollama.com take a saved sign-in
+        raise Refused("this secret is a sign-in login, not a key, so no model_grant gives it")
+    if moves_money(held):
+        raise Refused("this secret moves money, so only the owner's own grant gives it")
+    if any(x.get("machine") == DOOR_MACHINE for x in state["grants"].get(said["login"], {}).values()):
+        raise Refused("the owner gave this secret to the door, so only their own grant gives it")
 
 
 def moves_money(item):
@@ -6812,7 +6865,7 @@ def central(conf, req):
         return central_status(conf)
     if op == "intake":
         return intake(conf, req)
-    if op in ("pin", "unpin", "recovery", "grant", "ungrant", "pool", "unpool", "default_pool"):
+    if op in ("pin", "unpin", "recovery", "grant", "ungrant", "pool", "unpool", "default_pool", "model_grant"):
         return central_signed(conf, req, op)
     if op == "client-add":
         return client_add(conf, req)

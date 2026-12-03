@@ -97,7 +97,7 @@ def setUpModule():
 def load_tests(loader, _tests, _pattern):
     """Only the cases that each class of this file defines itself: the hub classes get their server from OwnerAPI."""
     suite = unittest.TestSuite()
-    for cls in (Helper, Catalog, UrlLines, Lists, Tools, Cases, Reports, Questions, Times):
+    for cls in (Helper, Catalog, UrlLines, Lists, Tools, CodexClosed, Cases, Reports, Questions, Times):
         suite.addTests(cls(name) for name in cls.__dict__ if name.startswith("test_"))
     return suite
 
@@ -1553,6 +1553,224 @@ class Tools(Fleet):
             self.assertTrue(error, text)
             self.assertIn(refusal, text)
             self.assertIsNone(hub.q1("SELECT id FROM tasks WHERE source_conversation=?", (where,)))
+
+class CodexClosed(Fleet):
+    """AUTONOMY.md P10 with Codex's locked form (owner API 1.429): an agent's closed sessions run on its own runtime
+    when that runtime has closed_versions, else on the fleet's closed runtime. Each gate that a locked Codex opens,
+    for Codex and for Claude Code, and each one broken: with no closed version of Codex (today's table) every answer
+    is the one of before."""
+    LOCKED = "0.171.0"
+
+    def locked(self, helper=True):
+        """The release that gives Codex its locked form: its entry's closed version, the hub's list of them, and with
+        helper a helper of the Codex agent that starts that form (codex_locked)."""
+        for p in (patch.dict(lifecycle.RUNTIMES["codex"], conversation=True, closed_versions=(self.LOCKED,)),
+                  patch.object(hub, "CLOSED_RUNTIMES", ("claude", "codex"))):
+            p.start()
+            self.addCleanup(p.stop)
+        if helper:
+            helper_reports("cx", *FEATURES, hub.CODEX_LOCKED)
+
+    def settings_write(self, agent, can):
+        with patch.object(hub, "team_view", lambda rev: (json.loads(json.dumps(hub.TEAM)), "s" * 64, None)), \
+                patch.object(hub, "kit_revision", lambda fresh=False: "r" * 40), \
+                patch.object(hub, "validate_team", lambda team, **_: None), \
+                patch.object(hub, "commit_kit_file", lambda *a, **k: "c" * 40), \
+                patch.object(hub, "apply_team", lambda team: hub.__dict__.__setitem__("TEAM", team)), \
+                patch.object(hub, "request_update", lambda *a: "requested"):
+            return hub.save_agent_settings(agent, {"base_sha256": "s" * 64, "can": can})
+
+    def test_with_no_locked_codex_every_closed_answer_is_the_one_of_before(self):
+        """Chat and files' first condition: a Codex agent's closed sessions run on the fleet's closed runtime, at its
+        version, and a fleet that set both settings keeps them (here 2.1.308, the default before 20 November 2026)."""
+        claude = lifecycle.runtime_fact("claude", "closed_versions")
+        self.assertEqual(hub.closed_runtimes(), ("claude",))
+        self.assertEqual((hub.closed_runtime_of("cx"), hub.closed_runtime_of("desk")), ("claude", "claude"))
+        self.assertEqual(hub.closed_version_of("claude"), claude[0])
+        hub.TEAM["settings"].update({"conversations.closed_runtime": "claude", "conversations.closed_version": "2.1.308"})
+        self.assertEqual(hub.closed_extra("desk")["shell_off"]["version"], "2.1.308")
+        self.assertEqual(hub.closed_extra("desk")["shell_off"]["runtime"], "claude")
+        self.assertEqual(hub.closed_runtime_of("cx"), "claude")
+        with self.assertRaisesRegex(hub.Refusal, "cannot be held to a fixed list of tools"):
+            self.settings_write("cx", ["web"])
+
+    def test_the_default_closed_runtime_stays_claude_whatever_the_tables_order(self):
+        """Codex is the table's first entry: with its locked form, the list of closed runtimes still begins with the
+        fleet's default, which conversations.closed_runtime and closed_version take when the owner chose none."""
+        self.locked()
+        self.assertEqual(list(lifecycle.RUNTIMES)[0], "codex")
+        self.assertEqual(hub.closed_runtimes(), ("claude", "codex"))
+        self.assertEqual(hub.closed_runtimes()[0], lifecycle.CLOSED_DEFAULT)
+
+    def test_a_codex_agent_runs_its_closed_sessions_on_codex_and_a_claude_agent_on_claude(self):
+        """closed_runtime_of and closed_version_of, for each runtime; a Grok agent's closed conversation still goes to
+        the fleet's closed runtime (a known hole until Grok's own lockdown test passes)."""
+        self.locked()
+        self.assertEqual((hub.closed_runtime_of("cx"), hub.closed_version_of("codex")), ("codex", self.LOCKED))
+        self.assertEqual((hub.closed_runtime_of("desk"), hub.closed_version_of("claude")),
+                         ("claude", lifecycle.runtime_fact("claude", "closed_versions")[0]))
+        hub.TEAM["agents"]["gx"] = dict(hub.TEAM["agents"]["ops"], runtime="grok")
+        self.assertEqual(hub.closed_runtime_of("gx"), "claude")
+        # an owner's version of the fleet's closed runtime that is no version of it is not used
+        hub.TEAM["settings"].update({"conversations.closed_runtime": "codex",
+                                     "conversations.closed_version": lifecycle.runtime_fact("claude",
+                                                                                            "closed_versions")[0]})
+        self.assertEqual(hub.closed_version_of("codex"), self.LOCKED)
+
+    def test_the_shell_box_of_a_codex_agent_stays_on_while_its_owner_chat_has_no_locked_form(self):
+        """M1 of the validation: a Shell-off agent's owner chat must be locked too, and Codex's is its terminal UI with
+        its shell and the user's own CODEX_HOME. So the gate of save_agent_settings, the switch and the page's
+        stays_on keep Codex's Shell box on with its locked form, and open it for a runtime whose owner chat is locked
+        (lifecycle.CLOSED_OWNER_CHAT: Claude Code; the patch below stands for a locked owner chat of Codex)."""
+        self.locked()
+        self.assertEqual(hub.owner_boxes(hub.TEAM, hub.TEAM["agents"]["cx"])["stays_on"], ["shell"])
+        with self.assertRaisesRegex(hub.Refusal, "cannot be held to a fixed list of tools"):
+            self.settings_write("cx", ["web"])
+        self.assertEqual(self.settings_write("ops", ["web"])["changed"][0]["after"], ["web"])
+        with patch.object(lifecycle, "CLOSED_OWNER_CHAT", ("claude", "codex")):
+            self.assertEqual(hub.owner_boxes(hub.TEAM, hub.TEAM["agents"]["cx"])["stays_on"], [])
+            self.assertEqual(self.settings_write("cx", ["web"])["changed"][0]["after"], ["web"])
+
+    def test_a_codex_agent_whose_helper_cannot_start_the_locked_form_keeps_the_fleets_closed_runtime(self):
+        """A release reaches each helper in its own time. A helper without codex_locked would refuse a locked Codex
+        start: the agent's closed sessions keep the fleet's closed runtime, and its Shell box does not go off."""
+        self.locked(helper=False)
+        self.assertEqual(hub.closed_runtime_of("cx"), "claude")
+        with patch.object(lifecycle, "CLOSED_OWNER_CHAT", ("claude", "codex")), \
+                self.assertRaisesRegex(hub.Refusal, "Update Founderizer on its server first"):
+            self.settings_write("cx", ["web"])          # with a locked owner chat of Codex, the helper's feature decides
+        helper_reports("cx", *FEATURES, hub.CODEX_LOCKED)
+        self.assertEqual(hub.closed_runtime_of("cx"), "codex")
+
+    def test_a_codex_agent_on_the_owners_own_model_keeps_the_fleets_closed_runtime(self):
+        """The locked form runs on Codex's own provider with the agent's sign-in: an agent whose model is the owner's
+        own (the local model flag, or a model server account) keeps the fleet's closed runtime, a known hole."""
+        self.locked()
+        hub.TEAM["agents"]["cx"]["start"] = CODEX_FULL.replace("{prompt}", "--oss {prompt}")
+        self.assertEqual(hub.closed_runtime_of("cx"), "claude")
+        hub.TEAM["agents"]["cx"]["start"] = CODEX_FULL
+        hub.TEAM["accounts"] = {"spark": {"kind": "server", "provider": "own", "title": "Spark",
+                                          "address": "http://127.0.0.1:9/v1"}}
+        hub.TEAM["agents"]["cx"]["account"] = "spark"
+        self.assertEqual(hub.closed_runtime_of("cx"), "claude")
+        del hub.TEAM["agents"]["cx"]["account"]
+        self.assertEqual(hub.closed_runtime_of("cx"), "codex")
+
+    def test_a_switch_of_a_shell_off_agent_to_codex_is_no_capability_gap_once_codex_is_locked(self):
+        team = json.loads(json.dumps(hub.TEAM))
+        team["agents"]["ops"]["can"] = ["web"]                  # Shell off, on Claude Code
+        self.assertIn("capability_not_supported", hub.runtime_switch("ops", team)["missing"])
+        self.locked()                       # Codex's owner chat has no locked form: still a gap (M1 of the validation)
+        self.assertIn("capability_not_supported", hub.runtime_switch("ops", team)["missing"])
+        with patch.object(lifecycle, "CLOSED_OWNER_CHAT", ("claude", "codex")):
+            self.assertNotIn("capability_not_supported", hub.runtime_switch("ops", team)["missing"])
+
+    def test_closed_extra_gives_a_codex_start_codex_and_the_fleet_server_alone(self):
+        """A Codex agent whose Shell box is off: its own runtime and version, no web search, no server and no host
+        list, which its locked form has none of (the helper refuses a start that names one). A Claude agent keeps its
+        Web box's search, its servers and its host list, at the fleet's version."""
+        self.locked()
+        helper_reports("cx", *FEATURES, hub.CODEX_LOCKED)
+        # a server that the owner gave (no grant row of the manager's), which a Claude agent's closed start lists
+        hub.TEAM["mcp"]["helpdesk"] = HELPDESK
+        hub.TEAM["agents"]["cx"].update(can=["web"], tools=["helpdesk"], web_hosts=["docs.example.com"])
+        self.assertEqual(hub.closed_extra("cx"), {"shell_off": {"runtime": "codex", "version": self.LOCKED,
+                                                                "built_ins": [], "servers": []}})
+        hub.TEAM["agents"]["desk"].update(web_hosts=["docs.example.com"], tools=["helpdesk"])
+        desk = hub.closed_extra("desk")["shell_off"]
+        self.assertEqual((desk["runtime"], desk["web_hosts"], desk["servers"]),
+                         ("claude", ["docs.example.com"], ["helpdesk"]))
+        self.assertIn(hub.WEB_SEARCH, desk["built_ins"])
+
+    def test_a_shell_off_agent_on_an_unlocked_owner_chat_has_no_chat(self):
+        """Chat and files on round 2b: a worker whose Shell box is off on a runtime whose owner chat is not locked (a
+        team.json written by hand) gets no chat from the hub: direct_chat false, no chat event, and on a phone a 409
+        with the Mac's own words, which name no runtime (the coordinator: the cause is the Shell box, and the owner's
+        screen shows no runtime words). A Claude agent's Shell-off chat and a Codex agent's Shell-on chat stay."""
+        self.assertFalse(hub.owner_chat(dict(hub.TEAM["agents"]["cx"], can=["web"])))
+        self.assertFalse(hub.owner_chat(dict(hub.TEAM["agents"]["cx"], can=[])))
+        self.assertTrue(hub.owner_chat(hub.TEAM["agents"]["cx"]))
+        self.assertTrue(hub.owner_chat(dict(hub.TEAM["agents"]["ops"], can=["web"])))
+        self.locked()                           # Codex's closed form does not lock its owner chat
+        self.assertFalse(hub.owner_chat(dict(hub.TEAM["agents"]["cx"], can=["web"])))
+        self.assertIsNone(hub.chat_unavailable("cx"))
+        hub.TEAM["agents"]["cx"]["can"] = ["web"]       # a team.json written by hand
+        self.assertEqual(hub.chat_unavailable("cx"),
+                         (409, {"error": "Direct chat is unavailable for this agent. Send a task to Manager."}))
+
+    def test_a_message_to_an_agent_with_no_chat_and_no_linked_task_is_refused(self):
+        """Chat and files on round 2c: an agent message to a Shell-off worker on a runtime whose chat is not locked,
+        which no linked task takes, would become a chat event that its helper refuses at each poll: it would wait for
+        ever and its sender would never hear. The hub refuses it with words for the sending agent; a Claude agent's
+        Shell-off chat still takes one."""
+        hub.TEAM["agents"]["cx"]["can"] = ["web"]       # a team.json written by hand
+        ops_task, ops = self.task("ops")
+        text, error = hub.call_tool("ops", "message_agent", {"agent": "cx", "text": "Which store is it?",
+                                                            "task_id": ops[1], "request_id": str(uuid.uuid4())}, ops)
+        self.assertTrue(error, text)
+        self.assertIn("cx has no session that takes this message now", text)
+        self.assertEqual(hub.q1("SELECT COUNT(*) n FROM agent_messages")["n"], 0)
+        # the validator's V2 (delivers_to_chat always true): a task of cx's that ops requested from its own task (a
+        # subtask: ops gives subtasks, linked_tasks) takes the message, so it goes through to that task and is not refused
+        with hub.transaction():
+            linked = hub.admit_task("ops", {"owner": "cx", "title": "Work of cx for ops", "details": "",
+                                            "done_when": "The test ends.", "needs": "none", "goal": None,
+                                            "goal_id": None, "parent": ops_task, "follows": None, "case_id": None,
+                                            "why": "The test."})
+        text, error = hub.call_tool("ops", "message_agent", {"agent": "cx", "text": "Which store is it?",
+                                                            "task_id": ops[1], "request_id": str(uuid.uuid4())}, ops)
+        self.assertFalse(error, text)
+        self.assertEqual(hub.q1("SELECT e.task FROM agent_messages m JOIN events e ON e.id=m.event_id")["task"],
+                         linked)
+        text, error = hub.call_tool("ops", "message_agent", {"agent": "desk", "text": "Which store is it?",
+                                                            "task_id": ops[1], "request_id": str(uuid.uuid4())}, ops)
+        self.assertFalse(error, text)
+
+    def test_an_entry_of_a_team_being_written_decides_its_own_closed_runtime(self):
+        """The NIT of Chat and files: closed_runtime_of_entry reads the entry itself (its runtime, its start), with a
+        name only for its helper's feature; an entry with no name and Codex's local model flag gets the fleet's
+        closed runtime."""
+        self.locked()
+        entry = dict(hub.TEAM["agents"]["cx"], start=CODEX_FULL.replace("{prompt}", "--oss {prompt}"))
+        self.assertEqual(hub.closed_runtime_of_entry(entry), "claude")
+        self.assertEqual(hub.closed_runtime_of_entry(dict(entry, start=CODEX_FULL)), "codex")
+        helper_reports("cx", *FEATURES)                 # a helper without the locked form
+        self.assertEqual(hub.closed_runtime_of_entry(dict(entry, start=CODEX_FULL), "cx"), "claude")
+        helper_reports("cx", *FEATURES, hub.CODEX_LOCKED)
+        self.assertEqual(hub.closed_runtime_of_entry(dict(entry, start=CODEX_FULL), "cx"), "codex")
+        self.assertEqual(hub.closed_runtime_of_entry(dict(entry, runtime="claude"), "cx"), "claude")
+
+    def test_the_web_and_browser_boxes_of_a_closed_codex_agent_say_that_they_do_nothing(self):
+        """S2 of the validation: a closed session of Codex has no web search and no browser, so a Shell-off Codex
+        entry's Web and Browser boxes are idle ("Does nothing for this agent now."), never on and working; a Claude
+        agent's stay working."""
+        self.locked()
+        team = json.loads(json.dumps(hub.TEAM))
+        team["servers"] = {"cx": {"kind": "mac"}, "box": {"kind": "mac"}}
+        team["agents"]["cx"]["can"] = ["web", "browser"]
+        team["agents"]["desk"]["can"] = ["web", "browser"]
+        self.assertEqual(hub.owner_boxes(team, team["agents"]["cx"], "cx")["idle"], ["web", "browser"])
+        self.assertEqual(hub.owner_boxes(team, team["agents"]["desk"], "desk")["idle"], [])
+
+    def test_a_host_list_stays_claude_codes_and_says_why_to_a_codex_agent(self):
+        self.locked()
+        cx = dict(hub.TEAM["agents"]["cx"], can=["web"])
+        self.assertEqual(hub.web_hosts_refusal(cx), "runs on Codex, whose closed sessions have no web tool, so there "
+                                                    "is nothing for a host list to limit")
+        self.assertIsNone(hub.web_hosts_refusal(dict(hub.TEAM["agents"]["desk"], can=["web"])))
+
+    def test_a_codex_agents_narrowed_window_waits_for_nothing_once_codex_is_locked(self):
+        """scope_refusal: a narrowed window runs on the agent's own account. Codex with no locked form: it waits
+        with the reason; with it, none, as a Claude agent's."""
+        for name in ("cx", "desk"):
+            helper_reports(name, *FEATURES, hub.NARROWED_THREADS)
+        self.assertIn("cannot run a locked conversation", hub.scope_refusal("cx"))
+        self.assertIsNone(hub.scope_refusal("desk"))
+        self.locked(helper=False)
+        helper_reports("cx", *FEATURES, hub.NARROWED_THREADS, hub.CODEX_LOCKED)
+        self.assertIsNone(hub.scope_refusal("cx"))
+        self.assertIsNone(hub.scope_refusal("desk"))
+
 
 class Cases(Fleet):
     """F2 and F5: a duty's pinned line check, one case and one session for each line."""

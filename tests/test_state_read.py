@@ -333,8 +333,10 @@ class StateCase(OwnerAPI):
             "leo": {"role": "lead", "runtime": "codex", "machine": "w1", "can": ["shell"], "title": "Developer",
                     "reports_to": "manager"},
             "ivy": {"role": "worker", "runtime": "claude", "machine": "w1", "can": [], "active": False},
-            "oli": {"role": "worker", "runtime": "codex", "machine": "w1", "can": [], "start": "codex --oss {prompt}",
-                    "reports_to": "leo"},
+            # Its Shell box on: a Codex worker with its Shell box off has no owner chat (hub.owner_chat), and this one
+            # has a chat that is not ready.
+            "oli": {"role": "worker", "runtime": "codex", "machine": "w1", "can": ["shell"],
+                    "start": "codex --oss {prompt}", "reports_to": "leo"},
             "kai": {"role": "worker", "runtime": "claude", "machine": "w1", "can": []},
             "zoe": {"role": "worker", "runtime": "claude", "machine": "w1", "can": []},
             "eve": {"role": "worker", "runtime": "claude", "machine": "w1", "can": []}})     # no row, no reading

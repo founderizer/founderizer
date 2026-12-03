@@ -174,6 +174,20 @@ class Routes(OwnerAPI):
         self.assertEqual(self.mcp("/mcp/solo", "127.0.0.9")[1].get("auth"), "credential_required")
 
     # ---- session credentials
+    def test_an_agents_route_serves_no_mcp_resource(self):
+        """Codex adds three MCP resource tools to each session with an MCP server (fleet.CODEX_BUILT_INS), and a locked
+        Codex session keeps them because they reach only the Fleet server: they must find no resource there. An empty
+        list of resources and of templates, and no resources/read at all, on an agent's session route."""
+        self.register("alpha")
+        t = self.task("alpha")
+        token = self.credential("alpha", BOX, kind="task", task=f"T-{t}", attempt=1)[1]["token"]
+        route = f"/mcp/alpha/test-generation/T-{t}/1"
+        ask = lambda method, **params: self.call(route, {"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
+                                                 source=BOX, token=token)[1]
+        self.assertEqual(ask("resources/list")["result"], {"resources": []})
+        self.assertEqual(ask("resources/templates/list")["result"], {"resourceTemplates": []})
+        self.assertEqual(ask("resources/read", uri="file:///etc/hosts")["error"]["code"], -32601)
+
     def test_a_session_credential_works_only_on_its_own_route(self):
         self.register("alpha", "beta")
         t = self.task("alpha")

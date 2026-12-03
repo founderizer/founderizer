@@ -1208,7 +1208,9 @@ CHAT_PROOF_POLLS = 25
 
 # The runners of the sessions that a helper starts (runner_io): every window of an agent's work runs one of them, and
 # the helper reaches its session only through the window's control folder, never through its terminal.
-RUNNER_SCRIPTS = ("claude_runner.py", "screen_runner.py", "acp_runner.py")
+# locked_runner.py: a locked Codex session (locked_codex_command), which no release starts while Codex lists no closed
+# version; it takes its lines through runner_io before one does (the flip of the locked Codex form)
+RUNNER_SCRIPTS = ("claude_runner.py", "screen_runner.py", "acp_runner.py", "locked_runner.py")
 
 
 def runner_folder(agent, window):
@@ -1409,7 +1411,7 @@ DENY = ["Read(~/.fleet/**)", "Edit(~/.fleet/**)", "Bash(*.fleet/*)"] + UNSEEN_TO
 CHROME_TOOLS = "mcp__claude-in-chrome__*"      # the tools that Claude Code's --chrome adds to a browser task
 # The files of this checkout that no worker session edits: Fleet's code, the rules, the owner's files, and the agents'
 # skills, which an agent changes with write_skill only (design v4 D1).
-PROTECTED = ("fleet.py", "hook_clean.py", "hook_hosts.py", "tool_proxy.py", "hidden.py", "lifecycle.py", "onboard.py", "vault.py", "acp_runner.py", "claude_runner.py", "runner_io.py", "acp_programs.py", "prices/**", "pins.py", "prices.py", "screen_runner.py", "desktop.py", "FleetWorker.swift", "worker_install.py", "install-worker.sh", "Install Fleet Worker.command", "hub.py", "wakeups.py", "usage.py", "threads.py", "selftest.py", "test_logins.py", "tests/test_logins.py", "verify.py", "verify_case.py", "pilot.py", "publish.py", "publish/**", "team.json", "RULES.md", "rules/**", "CLAUDE.md", "AGENTS.md", "profiles/**", "skills/**")
+PROTECTED = ("fleet.py", "hook_clean.py", "hook_hosts.py", "tool_proxy.py", "hidden.py", "lifecycle.py", "onboard.py", "vault.py", "acp_runner.py", "claude_runner.py", "runner_io.py", "acp_programs.py", "prices/**", "pins.py", "prices.py", "screen_runner.py", "locked_runner.py", "desktop.py", "FleetWorker.swift", "worker_install.py", "install-worker.sh", "Install Fleet Worker.command", "hub.py", "wakeups.py", "usage.py", "threads.py", "selftest.py", "test_logins.py", "tests/test_logins.py", "verify.py", "verify_case.py", "pilot.py", "publish.py", "publish/**", "team.json", "RULES.md", "rules/**", "CLAUDE.md", "AGENTS.md", "profiles/**", "skills/**")
 # No Claude session that a helper starts loads a setting source of its machine (--setting-sources ''). A Mac keeps one
 # desktop user for its agents (PRODUCT.md P2), so that person's own CLAUDE.md, rules, skills, agents, plugins and hooks
 # would steer every agent there unseen, and an agent could write them to steer its own later sessions; and the
@@ -3955,6 +3957,9 @@ def closed_task_command(agent, conf, prompt, task, needs, attempt, generation, s
         raise Refused("a locked session of a person's work has no page fetch, no browser task and no screen")
     step = step_browser_tools(browser) if locked and browser is not None else None
     runtime, version = closed_start(conf, closed)
+    if runtime in lifecycle.CLOSED_APP_SERVER:
+        return locked_codex_task(agent, conf, prompt, task, needs, attempt, generation, session, token, env, opening,
+                                 rules, closed, version)
     hosts = closed.get("web_hosts")
     if hosts is not None:           # the host list: a start that this helper cannot hold to its hosts starts nothing
         try:
@@ -4051,6 +4056,33 @@ def closed_task_command(agent, conf, prompt, task, needs, attempt, generation, s
     # in claude_runner.py, whose first turn is the helper's line, as an open task's (session_command)
     window = runner_window(task, attempt)
     return claude_runner_words(agent, window, None, signal_text(window)) + " " + shlex.join(words + args)
+
+
+def locked_codex_task(agent, conf, prompt, task, needs, attempt, generation, session, token, env, opening, rules,
+                      closed, version):
+    """closed_task_command on Codex: the locked form (locked_codex_command) of a task session whose Shell box is off.
+    Its system text is the stable text of an ACP program's start ("system": the rules, the profile and the knowledge
+    files, then the repositories' line), and its task is its first turn. Its records go to ~/.fleet/screen-<session>
+    .jsonl, as a runner's. It has the Fleet server alone: no web search, no host list, no browser and no catalog
+    server, which no lockdown test of Codex covers (the hub gives a Codex closed start none: hub.closed_extra). A start
+    that names a built-in tool or a host list is refused; a server that it names is left out, and the helper says so."""
+    if closed.get("web_hosts") is not None or closed.get("built_ins"):
+        raise Refused("a locked Codex session has no web search and no host list: only Claude Code's closed form has "
+                      "them")
+    if needs == "browser":
+        raise Refused("a locked Codex session has no browser task")
+    if closed.get("servers"):
+        print(time.strftime("%H:%M:%S"), f"the MCP servers {', '.join(map(str, closed['servers']))[:200]} are left out "
+                                         f"of {task}: a locked Codex session loads the Fleet server alone", flush=True)
+    # "knowledge": false (a run of a duty with a person, Needs-you's W1): no knowledge file in the start
+    text = stable_text(agent, "system", rules, skills=False, knowledge=closed.get("knowledge") is not False) \
+        if stable_start(conf, needs, opening, rules) else None
+    if text is None:
+        raise Refused("a session whose Shell box is off starts only with its rules, its profile and its knowledge "
+                      "files in its start, and this start has not got them")
+    return locked_codex_command(agent, conf, task, f"{HUB}/mcp/{agent}/{generation}/{task}/{attempt}", token,
+                                text + github_text(dict(env or {}), []), prompt, version,
+                                records=os.path.join(HOME, f"screen-{session}.jsonl"))
 
 
 def mint_tokens(agent, task, attempt, env, closed=None, held=None):
@@ -4489,6 +4521,30 @@ def chat_words(agent, generation, claude):
          if claude else [])
 
 
+def chat_lock_refusal(conf):
+    """Why this agent has no owner chat here, or None: a worker or a lead whose Shell box is off on a runtime whose
+    owner chat is not locked (lifecycle.CLOSED_OWNER_CHAT). A team.json written by hand, or from before the Shell box,
+    can hold such an entry. The hub gives it no chat (hub.owner_chat) and keeps the file: a rule of validate_team would
+    refuse each later write of the owner's team.json, stop changes to the vault's pool of secrets and put a line on the
+    owner's board. Its chat would have its runtime's shell, the user's own configuration and MCP servers, so this helper
+    starts none, and closes one that runs (keep_chat, handle)."""
+    if shell_off(conf) and (conf or {}).get("runtime") not in lifecycle.CLOSED_OWNER_CHAT:
+        return (f"{runtime_fact(conf.get('runtime'), 'label', conf.get('runtime'))}'s owner chat cannot be held to a "
+                f"fixed list of tools, so an agent whose Shell box is off has no owner chat on it")
+    return None
+
+
+def close_unlocked_chat(helper):
+    """True after the owner chat window of an agent with no owner chat here (chat_lock_refusal) is closed, or when none
+    runs; False for an agent whose chat may run."""
+    if not chat_lock_refusal(helper.conf):
+        return False
+    if "owner-chat" in helper.look_sure():
+        tmux("kill-window", "-t", f"={helper.session}:=owner-chat", check=True)
+        helper.say_chat(f"its window is closed: {chat_lock_refusal(helper.conf)}")
+    return True
+
+
 def chat_command(agent, conf, generation, token=None, marker=None, resume=None, recap=None, env=None, rules=None):
     """A separate discussion session: no task tools, login jobs, browser or write sandbox. token: its session
     credential (owner API 1.12). For Codex: marker names the runner's record file, where it writes the thread's id
@@ -4514,6 +4570,8 @@ def chat_command(agent, conf, generation, token=None, marker=None, resume=None, 
     if not runtime_fact(conf.get("runtime"), "owner_chat"):
         raise Refused(f"a {runtime_fact(conf.get('runtime'), 'label', conf.get('runtime'))} agent has no direct chat "
                       f"yet: its tools cannot be limited to discussion")
+    if chat_lock_refusal(conf):
+        raise Refused(chat_lock_refusal(conf))
     with open(os.path.join(KIT, "profiles", agent + ".md"), encoding="utf-8") as file:
         profile = file.read()
     prompt = chat_instructions(agent, conf)
@@ -4699,22 +4757,30 @@ def install_closed(version):
             os.remove(part)
 
 
-def install_thread(version, install):
-    print(time.strftime("%H:%M:%S"), f"Claude Code {version} is not on this machine: the helper installs it from the "
-                                     f"vendor for closed conversations", flush=True)
+def install_thread(version, install, runtime=lifecycle.CLOSED_DEFAULT):
+    codex = runtime in lifecycle.CLOSED_APP_SERVER
+    label = closed_label(f"codex-{version}" if codex else version)
+    print(time.strftime("%H:%M:%S"), f"{label} is not on this machine: the helper installs it from the vendor for "
+                                     f"closed sessions", flush=True)
     try:
-        install_closed(version)
-        print(time.strftime("%H:%M:%S"), f"Claude Code {version} is installed for closed conversations", flush=True)
+        (install_closed_codex if codex else install_closed)(version)
+        print(time.strftime("%H:%M:%S"), f"{label} is installed for closed sessions", flush=True)
     except Exception as e:
         install["error"] = str(e)[:200] if isinstance(e, Refused) else f"{type(e).__name__}: {str(e)[:160]}"
-        print(time.strftime("%H:%M:%S"), f"Claude Code {version} was not installed: {install['error']}", flush=True)
+        print(time.strftime("%H:%M:%S"), f"{label} was not installed: {install['error']}", flush=True)
 
 
 def closed_installing():
-    """The version whose install runs now, else None: a closed conversation waits for it (Helper.handle)."""
+    """The key of the install that runs now, else None: a closed conversation waits for it (Helper.handle). A Claude
+    Code install has its version as its key, a Codex install codex-<version> (closed_codex_program)."""
     with CLOSED_INSTALLS_LOCK:
         items = list(CLOSED_INSTALLS.items())
     return next((v for v, install in items if install["thread"].is_alive()), None)
+
+
+def closed_label(key):
+    """The program and the version of an install key of CLOSED_INSTALLS, as a person reads them."""
+    return f"Codex {key[len('codex-'):]}" if key.startswith("codex-") else f"Claude Code {key}"
 
 
 def closed_program(runtime, version):
@@ -4725,7 +4791,9 @@ def closed_program(runtime, version):
 
     A machine without that version gets it from the vendor (install_closed) in a thread of its own, and meanwhile the
     conversation waits (Installing). A failed install is the reason for the next start, and the start after it tries
-    the install again."""
+    the install again. Codex has a locked form of its own (closed_codex_program, locked_codex_command)."""
+    if runtime in lifecycle.CLOSED_APP_SERVER and runtime_fact(runtime, "conversation"):
+        return closed_codex_program(version)
     if runtime != "claude" or not runtime_fact(runtime, "conversation"):
         raise Refused(f"closed conversations run on Claude Code here: {runtime} cannot be locked to the conversation tools")
     if not isinstance(version, str) or not RUNTIME_VERSION.fullmatch(version):
@@ -4756,6 +4824,298 @@ def closed_program(runtime, version):
                       f"on this machine: {err}")
     raise Installing(f"Claude Code {version}, the version that closed conversations run at, is being installed on "
                      f"this machine")
+
+
+# ---------------------------------------------------------------- the locked Codex form (CHAT-APPS.md 7.2, P10)
+#
+# A closed session of Codex (a closed conversation, or a task of an agent whose Shell box is off) runs the pinned Codex
+# in its app-server under locked_runner.py, never in Codex's terminal UI: the terminal UI adds its own `codex_tui`
+# tools to every thread (create_thread, send_message_to_thread, create_worktree and nine more, Codex 0.171), and no
+# option takes them away. Read on 30 November 2026 with Codex 0.171.0 against the stand-ins of
+# test_conversation_lockdown (~/dev/.setup4-q/runtimes/codex-lock-plan.md): three things gave a Codex session more
+# than its start options said, and each has its answer here.
+# - The model catalog gives each model tools of its own: code mode (`exec`, which reaches every other tool),
+#   apply_patch, sub-agents, tool_search and experimental tools. No feature option takes them away. So the session
+#   gets a catalog of its own (model_catalog_json), made from the pinned program's bundled catalog with each such
+#   field cleared (CODEX_CATALOG_CLEARED). With a catalog file Codex fetches no remote catalog.
+# - Codex reads AGENTS.md and AGENTS.override.md of its CODEX_HOME at each turn, and the user's config.toml there can
+#   add MCP servers, hooks and instruction files. So the session gets a CODEX_HOME of its own, which holds links to
+#   the agent's own auth.json and auth.lock only (locked_codex_home): Codex writes a refreshed sign-in through the
+#   link into the agent's own file, and takes the agent's own lock for it. An empty home trusts no project, so no
+#   project config.toml loads either.
+# - The terminal UI's own tools: the app-server has none of them.
+# What stays: Codex's three MCP resource tools, which Codex adds whenever an MCP server is configured. They reach only
+# the Fleet server, which serves no resources (hub.py's MCP route: an empty resources/list and no resources/read).
+CODEX_BUILT_INS = ("list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource")
+# The features off in a locked Codex session, which its runner confirms in Codex's own feature list before any thread
+# (locked_runner.check_features): each one that gives a tool, a hook, a plugin, a skill, a memory or an app.
+CODEX_LOCKED_OFF = ("shell_tool", "unified_exec", "apps", "browser_use", "browser_use_external", "computer_use",
+                    "view_image", "multi_agent", "multi_agent_v2", "goals", "sleep_tool", "tool_suggest", "code_mode",
+                    "code_mode_host", "code_mode_only", "chronicle", "memories", "plugins", "remote_plugin", "hooks",
+                    "image_generation", "in_app_browser", "skill_search", "skill_mcp_dependency_install",
+                    "workspace_dependencies", "default_mode_request_user_input", "standalone_web_search",
+                    "request_permissions_tool", "send_message_to_user_async", "agent_message_board",
+                    "agent_message_board_mcp", "artifact", "enable_mcp_apps")
+# Codex 0.171 gives unified_exec as on in its own feature list whatever its option says. Its shell tool is gone all the
+# same, by shell_tool off and the catalog's shell_type "disabled": the probe e-app-calls of 30 November 2026 (its own
+# client, not this runner) called exec_command and got "unsupported call". The live call proof through
+# locked_runner.py (Door's MUST 2) is still to come, before a release lists a Codex version. So its runner confirms
+# each other feature of CODEX_LOCKED_OFF, and not this one.
+CODEX_REPORTED_ON = ("unified_exec",)
+# The fields of a model of the catalog by which the model brings a tool or an instruction of its own, and their locked
+# values.
+CODEX_CATALOG_CLEARED = {"tool_mode": None, "shell_type": "disabled", "apply_patch_tool_type": None,
+                         "experimental_supported_tools": [], "multi_agent_version": None, "supports_search_tool": False,
+                         "include_apps_usage_instructions": False, "include_plugin_usage_instructions": False,
+                         "include_skills_usage_instructions": False, "node_repl_disabled": True}
+# Each field of a model of the bundled catalog of Codex 0.171.0. A catalog with another field is refused: a later
+# version can bring a tool by a field that nobody cleared, and its own lockdown test adds that version's fields here.
+CODEX_CATALOG_FIELDS = frozenset((
+    "additional_speed_tiers", "apply_patch_tool_type", "availability_nux", "base_instructions", "comp_hash",
+    "context_window", "default_reasoning_level", "default_reasoning_summary", "default_service_tier",
+    "default_verbosity", "description", "display_name", "effective_context_window_percent",
+    "experimental_supported_tools", "include_apps_usage_instructions", "include_plugin_usage_instructions",
+    "include_skills_usage_instructions", "input_modalities", "max_context_window", "model_messages", "model_specialty",
+    "multi_agent_reasoning_effort", "multi_agent_version", "node_repl_auto_review_required", "node_repl_disabled",
+    "priority", "service_tiers", "shell_type", "slug", "support_verbosity", "supported_in_api",
+    "supported_reasoning_levels", "supports_experimental_context", "supports_image_detail_original",
+    "supports_reasoning_effort_updates", "supports_search_tool", "tool_mode", "truncation_policy", "upgrade",
+    "use_responses_lite", "visibility", "web_search_tool_type"))
+# Where the vendor's installer (onboard.CODEX_INSTALLER) keeps each release, <version>-<target>/bin/codex, and where
+# the release's files are, with codex-package_SHA256SUMS, by which that installer checks each package.
+CODEX_RELEASES = "https://github.com/openai/codex/releases/download"
+CODEX_PACKAGE_MEMBER = "bin/codex"
+
+
+def codex_home_dir():
+    """The agent's own CODEX_HOME."""
+    return os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex")
+
+
+def codex_target():
+    """This machine's target in the vendor's own words, as its installer finds it: aarch64 or x86_64, apple-darwin or
+    unknown-linux-musl (an x86_64 process under Rosetta takes the aarch64 file)."""
+    system, machine = os.uname().sysname, os.uname().machine
+    arch = {"x86_64": "x86_64", "amd64": "x86_64", "arm64": "aarch64", "aarch64": "aarch64"}.get(machine)
+    if system == "Darwin" and arch:
+        translated = subprocess.run(["sysctl", "-n", "sysctl.proc_translated"], capture_output=True, text=True)
+        return f"{'aarch64' if translated.stdout.strip() == '1' else arch}-apple-darwin"
+    if system == "Linux" and arch:
+        return f"{arch}-unknown-linux-musl"
+    raise Refused(f"Codex has no file for {system} on {machine}")
+
+
+def install_closed_codex(version):
+    """Codex <version> into KEPT_RUNTIMES from the vendor's release, as its installer downloads it: this target's
+    package, held to the SHA-256 that the release's codex-package_SHA256SUMS names, and of it the program alone. The
+    installer's next steps (its release folder, the `codex` link) never run, so the agent's own Codex stays at its
+    version. The file appears whole or not at all; raises on any failure."""
+    asset = f"codex-package-{codex_target()}.tar.gz"
+    base = f"{CODEX_RELEASES}/rust-v{version}"
+    with urllib.request.urlopen(urllib.request.Request(f"{base}/codex-package_SHA256SUMS",
+                                                       headers={"User-Agent": OUTSIDE_AGENT}), timeout=60) as r:
+        sums = r.read(1 << 16).decode("utf-8", "replace")
+    checksum = next((parts[0] for parts in (line.split() for line in sums.splitlines())
+                     if len(parts) == 2 and parts[1].lstrip("*") == asset), None)
+    if not isinstance(checksum, str) or not re.fullmatch(r"[0-9a-f]{64}", checksum):
+        raise Refused(f"the vendor's checksums of Codex {version} name no package for {codex_target()}")
+    os.makedirs(KEPT_RUNTIMES, mode=0o700, exist_ok=True)
+    for left in glob.glob(os.path.join(KEPT_RUNTIMES, f".codex-{version}.*.part*")):
+        pid = left.split(".part")[0].rsplit(".", 1)[-1]
+        if pid.isdigit() and int(pid) != os.getpid() and process_gone(int(pid)):
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(left)
+    part = os.path.join(KEPT_RUNTIMES, f".codex-{version}.{os.getpid()}.part")
+    program, digest = part + "-program", hashlib.sha256()
+    try:
+        with urllib.request.urlopen(urllib.request.Request(f"{base}/{asset}", headers={"User-Agent": OUTSIDE_AGENT}),
+                                    timeout=60) as r, \
+                open(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f:
+            for block in iter(lambda: r.read(1 << 20), b""):
+                digest.update(block)
+                f.write(block)
+        if digest.hexdigest() != checksum:
+            raise Refused(f"the download of Codex {version} does not match the vendor's checksum")
+        with tarfile.open(part, "r:gz") as package:
+            member = next((m for m in package.getmembers()
+                           if os.path.normpath(m.name) == CODEX_PACKAGE_MEMBER and m.isreg()), None)
+            if member is None:
+                raise Refused(f"the package of Codex {version} holds no {CODEX_PACKAGE_MEMBER}")
+            with package.extractfile(member) as source, \
+                    open(os.open(program, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o700), "wb") as f:
+                shutil.copyfileobj(source, f, 1 << 20)
+        os.replace(program, os.path.join(KEPT_RUNTIMES, f"codex-{version}"))
+    finally:
+        for path in (part, program):
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(path)
+
+
+def closed_codex_program(version):
+    """The pinned Codex of a locked session (closed_program): only a version of closed_versions, from the helper's
+    kept file, else a hard link to the installer's own release folder, else the vendor's release in a thread of its
+    own (install_closed_codex), while the session waits (Installing). Never a `codex` of PATH."""
+    tested = runtime_fact("codex", "closed_versions") or ()
+    if version not in tested:
+        raise Refused(f"Codex {version} did not pass the lockdown test, so no closed session runs on it")
+    kept = os.path.join(KEPT_RUNTIMES, f"codex-{version}")
+    try:
+        vendor = os.path.join(codex_home_dir(), "packages", "standalone", "releases", f"{version}-{codex_target()}",
+                              "bin", "codex")
+    except Refused:
+        vendor = None
+    if not os.path.isfile(kept) and vendor and os.path.isfile(vendor) and not os.path.islink(vendor):
+        os.makedirs(KEPT_RUNTIMES, mode=0o700, exist_ok=True)
+        with contextlib.suppress(OSError):          # another file system: the download below
+            os.link(vendor, kept)
+    if os.path.isfile(kept) and os.access(kept, os.X_OK):
+        return kept
+    key = f"codex-{version}"
+    install = CLOSED_INSTALLS.get(key)
+    if install and install["error"]:
+        CLOSED_INSTALLS.pop(key)
+        raise Refused(f"Codex {version}, the version that closed sessions run at, could not be installed on this "
+                      f"machine: {install['error']}")
+    if not (install and install["thread"].is_alive()):
+        install = {"error": None}
+        install["thread"] = threading.Thread(target=install_thread, args=(version, install, "codex"), daemon=True,
+                                             name=f"install-codex-{version}")
+        CLOSED_INSTALLS[key] = install
+        install["thread"].start()
+    raise Installing(f"Codex {version}, the version that closed sessions run at, is being installed on this machine")
+
+
+def locked_catalog_problem(models):
+    """Why a model catalog is no locked one, or None: each model a dict with a slug, no field that the lockdown test
+    did not see (CODEX_CATALOG_FIELDS), and each field of CODEX_CATALOG_CLEARED at its locked value."""
+    if not isinstance(models, list) or not models:
+        return "it has no model"
+    for model in models:
+        if not isinstance(model, dict) or not isinstance(model.get("slug"), str):
+            return "a model has no name"
+        unknown = sorted(set(model) - CODEX_CATALOG_FIELDS)
+        if unknown:
+            return f"its model {model['slug'][:60]} has fields that the lockdown test did not see: {', '.join(unknown)}"
+        if any(model.get(key) != value for key, value in CODEX_CATALOG_CLEARED.items()):
+            return f"its model {model['slug'][:60]} brings a tool of its own"
+    return None
+
+
+def locked_codex_catalog(program, version):
+    """The path of the locked model catalog of a pinned Codex (model_catalog_json): its own bundled catalog, which it
+    gives with no network and no sign-in, with each field of CODEX_CATALOG_CLEARED at its locked value. Kept beside
+    the program, and checked again at each start, because the agent's own sessions can write that folder."""
+    path = os.path.join(KEPT_RUNTIMES, f"codex-{version}.catalog.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            kept = json.load(f)
+        if not locked_catalog_problem(kept.get("models")):
+            return path
+    except (OSError, ValueError, AttributeError):
+        pass
+    with tempfile.TemporaryDirectory() as scratch:
+        read = subprocess.run([program, "debug", "models", "--bundled"], capture_output=True, text=True, timeout=120,
+                              stdin=subprocess.DEVNULL, cwd=scratch,
+                              env={"HOME": scratch, "CODEX_HOME": scratch, "PATH": "/usr/bin:/bin"})
+    try:
+        models = json.loads(read.stdout)["models"]
+    except (ValueError, KeyError, TypeError):
+        raise Refused(f"Codex {version} gave no catalog of its models") from None
+    problem = locked_catalog_problem([dict(m, **CODEX_CATALOG_CLEARED) if isinstance(m, dict) else m for m in models])
+    if problem:
+        raise Refused(f"the model catalog of Codex {version} cannot be locked: {problem}")
+    os.makedirs(KEPT_RUNTIMES, mode=0o700, exist_ok=True)
+    part = f"{path}.{os.getpid()}.part"
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(part)
+    write_private(part, json.dumps({"models": [dict(m, **CODEX_CATALOG_CLEARED) for m in models]}))
+    os.replace(part, path)
+    return path
+
+
+def locked_codex_model(catalog, model):
+    """The model of a locked session: the agent's own when the locked catalog has it, else the catalog's first listed
+    model (its lowest priority), as Codex itself picks a default."""
+    with open(catalog, encoding="utf-8") as f:
+        models = json.load(f)["models"]
+    if model and any(m["slug"] == model for m in models):
+        return model
+    listed = [m for m in models if m.get("visibility") == "list"] or models
+    return min(listed, key=lambda m: m.get("priority") if isinstance(m.get("priority"), int) else 1 << 30)["slug"]
+
+
+def locked_codex_home(agent, window):
+    """A new CODEX_HOME for one locked session, in SESSIONS (mode 700): a link to the agent's own auth.json and one to
+    its auth.lock, and nothing else of the machine (its start writes its text there too). The sweep of the session
+    files removes it once no window names it (Helper.sweep_sessions), and Helper.forget with its window's other
+    files. Its thread is ephemeral, so no conversation stays in it. Codex 0.171 keeps a linked auth.json a link when
+    it writes a refreshed sign-in, and writes through it into the agent's own file. Refused when the agent's Codex
+    keeps its sign-in in no file (a keyring), because the session would then have no account."""
+    own = codex_home_dir()
+    auth = os.path.join(own, "auth.json")
+    if not os.path.isfile(auth):
+        raise Refused("Codex keeps no sign-in file on this machine (auth.json), so a locked Codex session has no "
+                      "account here: sign Codex in on this machine")
+    os.makedirs(SESSIONS, mode=0o700, exist_ok=True)
+    home = os.path.join(SESSIONS, f"{agent}.{window}.{secrets.token_hex(8)}.codex")
+    os.mkdir(home, 0o700)
+    os.symlink(auth, os.path.join(home, "auth.json"))
+    os.symlink(os.path.join(own, "auth.lock"), os.path.join(home, "auth.lock"))
+    return home
+
+
+def codex_locked_options(catalog, instructions, url, tools=None):
+    """The options of a locked Codex app-server: its catalog, its system text (the file `instructions`) as the only
+    instructions, none of Codex's own blocks, the Fleet server alone with its credential from FLEET_SESSION_TOKEN and
+    its tools approved (tools: the Fleet tools that it may call, or None for each tool that the hub serves), no web
+    search, no project file, no skill, no memory, no question, and each feature of CODEX_LOCKED_OFF off."""
+    options = ["check_for_update_on_startup=false", 'web_search="disabled"', "notify=[]", "project_doc_max_bytes=0",
+               "include_permissions_instructions=false", "include_apps_instructions=false",
+               "include_collaboration_mode_instructions=false", "include_environment_context=false",
+               'developer_instructions=""', 'cli_auth_credentials_store="file"',
+               f"model_catalog_json={json.dumps(catalog)}", f"model_instructions_file={json.dumps(instructions)}",
+               "mcp_servers.fleet.url=" + json.dumps(url), CODEX_BEARER_OPTION,
+               'mcp_servers.fleet.default_tools_approval_mode="approve"']
+    if tools is not None:
+        options.append("mcp_servers.fleet.enabled_tools=" + json.dumps(list(tools)))
+    words = [w for option in options for w in ("-c", option)] + CODEX_UNATTENDED
+    return words + [w for name in CODEX_LOCKED_OFF for w in ("--disable", name)]
+
+
+def locked_codex_command(agent, conf, window, url, token, instructions, first, version, records=None, tools=None,
+                         folder=None):
+    """The window command of a locked Codex session (codex-runner-start.md): locked_runner.py with its start in a
+    mode-600 file, which it removes, and the credential in the window's env file. window: its window, the hub's key.
+    instructions: the whole system text, exactly as given. first: the first turn's text, or None to wait for the
+    helper's first line. records: the record file of a task's session, or None. tools: the Fleet tools that it may
+    call, or None. folder: the thread's working folder. The agent's own model and effort when that model is in the
+    locked catalog, else the catalog's default. Raises Refused, or Installing while the pinned Codex downloads."""
+    if not token or not instructions:
+        raise Refused("a locked session needs its credential and its text")
+    program = closed_codex_program(version)
+    catalog = locked_codex_catalog(program, version)
+    own = conf.get("runtime") in lifecycle.CLOSED_APP_SERVER       # the agent's own model, on its own runtime
+    model = locked_codex_model(catalog, conf.get("model") if own else None)
+    home = locked_codex_home(agent, window)
+    text = os.path.join(home, "instructions.md")      # in its home, which stays while a window names it
+    write_private(text, instructions)
+    start = {"program": program, "off": [f for f in CODEX_LOCKED_OFF if f not in CODEX_REPORTED_ON],
+             "cwd": folder or KIT, "model": model,
+             "effort": conf.get("effort") if own and model == conf.get("model") else None,
+             "first": first or None, "records": records,
+             "options": codex_locked_options(catalog, text, url, tools)}
+    runner = shlex.join([sys.executable, os.path.join(KIT, "locked_runner.py"), "--home", home, "--start",
+                         session_file(agent, window, "json", json.dumps(start))])
+    return (f"cd {shlex.quote(folder)} && " if folder else "") + token_prefix(agent, window, token) + runner
+
+
+def locked_runner_window(command):
+    """True for a window command that runs locked_runner.py (Helper.start marks such a window)."""
+    try:
+        words = launch_words(command)
+    except ValueError:
+        return False
+    return len(words) >= 2 and os.path.basename(words[1]) == "locked_runner.py"
 
 
 # ---------------------------------------------------------------- the pinned programs (AI providers spec, 3.9)
@@ -5181,7 +5541,25 @@ def conversation_command(agent, conf, generation, conversation, url, token, prom
     runtime and version (AUTONOMY.md P10, which the hub gives with contacts.v2): the runtime and the version of every
     closed conversation, whatever this agent's own runtime is (closed_program), with its updater off, and with the
     agent's own model only when that runtime is the agent's. Without them, the agent's own runtime: one whose entry
-    does not carry "conversation" is refused with the reason that entry gives (lifecycle.RUNTIMES)."""
+    does not carry "conversation" is refused with the reason that entry gives (lifecycle.RUNTIMES).
+
+    A closed conversation on Codex is its locked form (locked_codex_command), with the conversation's tools as its
+    allow list, the hub's prompt as its only text and no first turn: the helper's signal starts each one."""
+    if (runtime or conf.get("runtime")) in lifecycle.CLOSED_APP_SERVER and runtime_fact("codex", "conversation"):
+        if runtime is None:
+            version = (runtime_fact("codex", "closed_versions") or (None,))[0]
+        if not CONVERSATION_ID.fullmatch(str(conversation)):
+            raise Refused("a conversation id is a number")
+        address = urllib.parse.urlsplit(url or "")
+        if address.scheme not in ("http", "https") or \
+                address.path != f"/mcp/{agent}/{generation}/conversation/{conversation}":
+            raise Refused("the MCP address is not this conversation's")
+        if not token or not prompt:
+            raise Refused("a conversation session needs its credential and its prompt")
+        closed_codex_program(version)           # before its folder: a session that waits leaves nothing behind
+        return locked_codex_command(agent, conf, f"C-{conversation}", url, token, prompt, None, version,
+                                    tools=NARROWED_TOOLS if narrowed_mode(mode) else CONVERSATION_TOOLS,
+                                    folder=conversation_folder(conversation))
     if runtime is None:
         if not runtime_fact(conf.get("runtime"), "conversation"):
             raise Refused(runtime_fact(conf.get("runtime"), "conversation_why") or
@@ -8899,7 +9277,10 @@ class Helper:
                 if name.startswith(self.agent + ".") and name not in used and tok_win not in windows:
                     with contextlib.suppress(OSError):
                         if tok_win or time.time() - os.lstat(path).st_mtime > 60:
-                            os.remove(path)
+                            if name.endswith(".codex") and stat.S_ISDIR(os.lstat(path).st_mode):
+                                forget_path(SESSIONS, name)     # a locked Codex session's home (locked_codex_home)
+                            else:
+                                os.remove(path)
         # the session logs and runner folders of tasks and conversations that ended (sweep_runners). A start makes
         # its window's folder new on that window's worker just before its window starts (Helper.start): a sweep that
         # comes between keeps it, as one of the newest RUNNER_KEEP_MOST folders (at most TASK_WORKER_LIMIT task starts
@@ -9183,6 +9564,7 @@ class Helper:
             runner_io.reset(runner_folder(self.agent, name))
             if callable(command):               # a task's command reads team.json of the checkout (integration_env)
                 command = command()
+            locked = locked_runner_window(command)      # a locked Codex session runs in locked_runner.py
             # A runner takes its first line at once and keeps it until its program can take it, but a program whose
             # first prompt waits for the fleet's tools (first_line_due). What the session watch read under this name
             # was the closed window's.
@@ -9219,10 +9601,12 @@ class Helper:
                     tmux("set-option", "-w", "-t", f"={self.session}:={name}", "@fleet_account", account)
                 if needs:               # every task window says what it runs; runner() and task_windows() rely on it
                     tmux("set-option", "-w", "-t", f"={self.session}:={name}", "@fleet_needs", needs, check=True)
+                if locked:              # before @fleet_session: the record reader takes it as a runner's window
+                    tmux("set-option", "-w", "-t", f"={self.session}:={name}", "@fleet_runner", "locked", check=True)
                 if session and not standing:    # after @fleet_needs: the record reader takes a window with a session
                     tmux("set-option", "-w", "-t", f"={self.session}:={name}", "@fleet_session", session, check=True)
             finally:
-                if needs and session and app_server_task(self.conf, needs):
+                if needs and session and (app_server_task(self.conf, needs) or locked):
                     # The runner started. It can end at once, also before its window has these options, and then no
                     # look at the windows finds it. So the helper keeps that it started this attempt (handle starts
                     # it one time only), and gives the record reader the session from what it knows: the reader
@@ -10200,6 +10584,8 @@ class Helper:
         """Start the owner chat window of this generation: for his message (handle), or before any message when the
         hub wants it running (keep_chat). Raises Refused when it may not start now."""
         window, runtime = "owner-chat", self.conf.get("runtime")
+        if chat_lock_refusal(self.conf):        # before a credential or the hub's opening is asked for
+            raise Refused(chat_lock_refusal(self.conf))
         # Never a second chat window, and this look comes before the credential: a new credential revokes the one of
         # the chat that runs. A close that tmux did not answer (kill-window gives 124 and raises nothing) leaves the
         # window there, and every caller closes before it starts.
@@ -10255,6 +10641,8 @@ class Helper:
         can take it. Called before the poll's events, so that "ready" is about the session that runs now. The poll
         also gives the hub's contract of the chat's tool list (tools), which a start keeps in its record."""
         if not self.worker or not isinstance(chat, dict):
+            return
+        if close_unlocked_chat(self):       # a chat with its runtime's shell never stays open, warm or not
             return
         window = "owner-chat"
         self.chat_served = chat.get("tools")
@@ -10360,6 +10748,8 @@ class Helper:
                 raise Refused("invalid owner chat event")
             window = "owner-chat"
             expected = f"{extra['generation']}:1"
+            if close_unlocked_chat(self):
+                raise Refused(chat_lock_refusal(self.conf))
             if self.other_runtime_windows():         # the hub holds chats until the old runtime's chat is closed
                 raise Refused("the owner chat of the previous runtime is still open")
             if window in self.look_sure():
@@ -10394,7 +10784,7 @@ class Helper:
                     if installing and (self.conversation_modes or {}).get(cid) != "tools":
                         # AUTONOMY.md P10: no start and no new credential while its runtime downloads; the hub holds the
                         # message, and the first poll after the install starts the window
-                        raise Installing(f"{window} waits for Claude Code {installing}, which this helper installs")
+                        raise Installing(f"{window} waits for {closed_label(installing)}, which this helper installs")
                     if (self.conversation_modes or {}).get(cid) == "tools":
                         programs_wait(self.agent)       # its MCP programs install first: no start, no credential yet
                     if not self.conversation_may_start(window, newest_ev):
@@ -11549,18 +11939,19 @@ class Helper:
         their seq, and the hub's turn-end check could type "continue" into a session that still worked. The scan
         then changes no feed and tries again at its next interval."""
         r = tmux("list-windows", "-t", f"={self.session}:", "-F",
-                 "#{window_name}\t#{@fleet_attempt}\t#{@fleet_session}\t#{@fleet_needs}")
+                 "#{window_name}\t#{@fleet_attempt}\t#{@fleet_session}\t#{@fleet_needs}\t#{@fleet_runner}")
         if unread(r):
             raise Silent(f"tmux gave no list of the task windows of {self.session} "
                          f"({' '.join(CONTROL.sub(' ', r.stderr).split())[:120]}); no record feed was closed")
         found = []
         for line in r.stdout.splitlines() if r.returncode == 0 else []:
-            name, attempt, session, needs = (line.split("\t") + ["", "", ""])[:4]
+            name, attempt, session, needs, runner = (line.split("\t") + ["", "", "", ""])[:5]
             generation, _, number = attempt.rpartition(":")
             if (re.fullmatch(r"T-\d+", name) or CONVERSATION_WINDOW.fullmatch(name)) and \
                     re.fullmatch(r"[0-9a-f-]{36}", session) and number.isdigit():
                 found.append((name, generation, int(number), session,
-                              "codex_app" if app_server_task(self.conf, needs) else None, needs))
+                              "codex_app" if app_server_task(self.conf, needs) or runner == "locked" else None,
+                              needs))
         return found
 
     def manager_windows(self):

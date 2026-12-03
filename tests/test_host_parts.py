@@ -3785,6 +3785,46 @@ class FleetMachine(HostCase):
         os.remove(self.tmp + "/etc/ops-root/fleet")     # a business's host can keep its firewall in nftables.conf
         self.assertEqual(ROOT.check_args("restart", ["nftables"]), ["nftables.service"])
 
+    def test_the_fleet_helper_form_loads_the_guard_of_root_s_copy_until_its_record_says_so(self):
+        """The door's fleet-helper form puts root's copy of the browser guard's code in place from the verified
+        release. Bugs: nothing loads that copy, so the kernel guard of the code before goes on (with no step port's
+        rule, for one) until the next browser start, and a flush of the ruleset stops each agent's browser steps; a
+        retry after a load that failed sees no change of the copy and loads nothing; a load that fails is passed over.
+        A guard whose record names the copy, and a machine with no browser ports, load nothing."""
+        guard = "/usr/local/lib/fleet-vault/browser-ports.py"
+        os.makedirs(self.tmp + "/usr/local/lib/fleet-vault", exist_ok=True)
+        os.makedirs(self.tmp + "/etc/fleet-browser", exist_ok=True)
+        self.put("/etc/ops-root/fleet-kit", "")
+        self.put("/usr/local/lib/fleet-vault/release-floor", "a" * 40 + "\n")
+        self.put("/etc/fleet-browser/ports", "fleet-ada 9300 5910\n")
+        self.put("/run/fleet-browser-guard.loaded", hashlib.sha256(b"old guard\n").hexdigest() + "\n")
+        loads, fails = [], []
+
+        def upgrade():
+            self.put(guard, "new guard\n")
+            return "Fleet's browser helper is current"
+
+        def run(argv, stdin=None, timeout=900, env=None):
+            loads.append(argv)
+            if fails:
+                return 1, "could not install browser connection rules"
+            self.put("/run/fleet-browser-guard.loaded", hashlib.sha256(b"new guard\n").hexdigest() + "\n")
+            return 0, ""
+        load = ["/usr/bin/python3", "-I", guard, "browser-guard"]
+        with patch.object(ROOT, "upgrade_browser_helper", upgrade), patch.object(ROOT, "run", run):
+            fails.append(True)
+            with self.assertRaisesRegex(ROOT.Failed, "is current; the browser guard did not load from it: could not"):
+                self.call("fleet-helper")
+            fails.clear()
+            # the retry: the copy is as the failed call left it, and the record still names the code before
+            self.assertTrue(self.call("fleet-helper").endswith("the browser guard loaded from root's copy"))
+            self.assertEqual(loads, [load, load])
+            self.assertEqual(self.call("fleet-helper"), "Fleet's browser helper is current")   # the record says so
+            os.remove(self.tmp + "/etc/fleet-browser/ports")
+            self.put("/run/fleet-browser-guard.loaded", "0" * 64 + "\n")
+            self.assertEqual(self.call("fleet-helper"), "Fleet's browser helper is current")   # no browser ports
+        self.assertEqual(loads, [load, load])
+
     def test_fleet_agent_subids_repair_disjoint_and_check_agent_subuid_catches_overlaps(self):
         """R06: provisioning repairs overlapping `/etc/subuid` and `/etc/subgid` ranges to strictly disjoint
         `[100000 + i*65536, 100000 + (i+1)*65536)` spans, and `server.check_agent_subuid` catches any overlap. The

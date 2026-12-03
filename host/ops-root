@@ -741,10 +741,30 @@ def install_verified_browser_helper():
 
 @form("fleet-helper", help="Fleet's root helper, from this machine's signed checkout")
 def do_fleet_helper(req, data):
-    """Keep the original service user and vault source when a fleet machine updates its browser helper."""
+    """Keep the original service user and vault source when a fleet machine updates its browser helper. Then, where the
+    machine has browser ports and the guard that runs is not of root's copy of the guard's code by that code's own
+    record (ports.BROWSER_LOADED: the SHA-256 of the code whose load passed), the copy's `browser-guard` loads it, as
+    the unit's reload does where its drop-in is in place (on a unit of before it, a reload loads only the table). The
+    record and not this call's write decides, so a retry after a load that failed loads again. Root's copy also comes
+    from the agent helper's `--browser` at each verified release, whose browser-setup loads it itself
+    (ports.guard_of_this_code), and from the owner's root sweep, which reloads the unit after its pass."""
     if not fleet_machine() or not os.path.isfile(P("/usr/local/lib/fleet-vault/release-floor")):
         raise Refused("this host names no Fleet checkout at a verified vault release")
-    return upgrade_browser_helper()
+    said = upgrade_browser_helper()
+    guard = "/usr/local/lib/fleet-vault/browser-ports.py"
+    if not os.path.isfile(P("/etc/fleet-browser/ports")):
+        return said
+    try:
+        with open(P(guard), "rb") as f:
+            code = hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        return said
+    if read("/run/fleet-browser-guard.loaded").strip() == code:
+        return said
+    status, out = run(["/usr/bin/python3", "-I", guard, "browser-guard"])
+    if status != 0:
+        raise Failed(f"{said}; the browser guard did not load from it: {out.strip() or f'status {status}'}")
+    return said + "\nthe browser guard loaded from root's copy"
 
 
 @form("journal-vacuum", help=f"journalctl --vacuum-size={VACUUM}")

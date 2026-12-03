@@ -8,7 +8,9 @@ and only when its variable asks for it.
 The holder runs against a /proc and the kernel's two socket tables in a folder of the test. Each process that holds a
 listener is a real child of the test (sleep), so a signal really ends it, and the folder loses that process and its
 listener when it is gone, as the kernel does. Every name, UID and address is made up."""
+import ast
 import fcntl
+import inspect
 import ipaddress
 import json
 import os
@@ -288,6 +290,69 @@ class Rule(unittest.TestCase):
         self.assertEqual(ports.kernel(run, lambda user: {"root": 0, "fleet": 1100}.get(user)),
                          (1, {"hub": [0, 1100], "git": [0, 1100], "gate": [0]}))
         self.assertEqual(ports.kernel(lambda argv, input=None, timeout=120: (1, "", "No such file"), uid), (None, {}))
+
+
+    def test_browser_setup_loads_the_guard_of_its_own_code_once_after_a_release(self):
+        """Each release puts root's copy of ports.py in place and runs browser-setup from it. Bugs: nothing loads that
+        copy's guard until the next browser start, so the kernel guard of the code before goes on (with no step
+        port's rule) and a flush of the ruleset stops each agent's browser steps; each browser-setup of the release
+        loads it again; a load that failed is taken as done; a server with no browser ports gets a guard."""
+        with tempfile.TemporaryDirectory() as folder:
+            rows, loaded = os.path.join(folder, "ports"), os.path.join(folder, "loaded")
+            Path(rows).write_text("fleet-alpha 9300 5910\n")
+            real_open, guards = open, []
+
+            def locked(path, *args, **kwargs):
+                return real_open(os.path.join(folder, "lock") if path == "/run/fleet-browser-guard.lock" else path,
+                                 *args, **kwargs)
+
+            def put(path, data, mode):
+                if full:
+                    raise OSError(28, "No space left on device")
+                Path(path).write_bytes(data)
+
+            def guard(rows, **kwargs):
+                if fail:
+                    raise ports.Refused("could not install browser connection rules")
+                guards.append(rows)
+            fail = full = False
+            with patch.object(ports, "BROWSER_ROWS", rows), patch("builtins.open", locked), \
+                    patch.object(ports.os.path, "ismount", lambda path: True), \
+                    patch.object(ports, "browser_assignments", lambda path: ([(2001, 9300, 5910)], {}, ())), \
+                    patch.object(ports, "browser_guard", guard), patch.object(ports, "put", put):
+                # a copy from before wrote no record; a release puts a newer copy in place while this one loads: the
+                # record names the code that ran, as it was imported, never the file's bytes of now
+                newer = os.path.join(folder, "browser-ports.py")
+                Path(newer).write_text("# a newer copy\n")
+                with patch.object(ports, "__file__", newer):
+                    ports.guard_of_this_code(loaded)
+                self.assertEqual((len(guards), Path(loaded).read_text()), (1, ports.OWN_CODE + "\n"))
+                ports.guard_of_this_code(loaded)                # the next agent's browser-setup of the same release
+                self.assertEqual(len(guards), 1)
+                Path(loaded).write_text("0" * 64 + "\n")      # the guard of the code before runs
+                fail = True
+                with self.assertRaises(ports.Refused):
+                    ports.guard_of_this_code(loaded)
+                self.assertEqual(Path(loaded).read_text(), "0" * 64 + "\n")
+                fail = False
+                ports.guard_of_this_code(loaded)
+                self.assertEqual((len(guards), Path(loaded).read_text()), (2, ports.OWN_CODE + "\n"))
+                os.remove(loaded)
+                full = True                                     # a record that cannot be written: the load stands
+                ports.guard_of_this_code(loaded)                # and raises nothing, so no browser start fails on it
+                self.assertEqual((len(guards), os.path.exists(loaded)), (3, False))
+                ports.guard_of_this_code(loaded)                # with no record, the next check loads again
+                self.assertEqual(len(guards), 4)
+                full = False
+                Path(loaded).write_text(ports.OWN_CODE + "\n")
+                os.remove(rows)
+                os.remove(loaded)
+                ports.guard_of_this_code(loaded)                # no browser ports on this server
+                self.assertEqual(len(guards), 4)
+        # browser-setup runs it on each pass, also where no unit file changed (the release's own case): a statement of
+        # its own body, not of a branch
+        body = ast.parse(inspect.getsource(ports.browser_setup)).body[0].body
+        self.assertIn("guard_of_this_code()", [ast.unparse(step) for step in body])
 
 
 class Holder(unittest.TestCase):

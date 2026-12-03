@@ -197,13 +197,13 @@ class FakeCentral:
                 return {"ok": True, "v": 2, "kind": op, "machine": said["machine"], "saved": "removed"}
             self.recovery = said["recipient"]
             return {"ok": True, "v": 2, "kind": op, "recipient": said["recipient"], "saved": "new"}
-        if op in ("grant", "ungrant", "pool", "unpool"):
+        if op in ("grant", "ungrant", "pool", "unpool", "model_grant"):
             said = json.loads(r["statement"])
             if said["kind"] != op:
                 return self.no("this statement is not of this kind")
-            if op in ("grant", "ungrant"):
+            if op in ("grant", "ungrant", "model_grant"):
                 self.grants = [g for g in self.grants if (g["login"], g["agent"]) != (said["login"], said["agent"])]
-                if op == "grant":
+                if op in ("grant", "model_grant"):
                     self.grants.append({"login": said["login"], "agent": said["agent"], "machine": said["machine"]})
             else:
                 self.pool = sorted(set(self.pool) - {said["login"]} | ({said["login"]} if op == "pool" else set()))
@@ -637,6 +637,13 @@ class Central(WithCentral, OwnerAPI):
 
     # ---- POST /ui/vault/grant: the owner's signed grants (DevOps plan V1)
     def test_a_signed_grant_or_pool_statement_passes_through_as_it_came(self):
+        """The hub carries each statement of a grant to the central vault byte for byte, and a model_grant (UI-API.md
+        1.430) as a grant: the vault's op of its own kind, and the hub's record of a grant that it heard
+        (GRANTS_HEARD), which a card's Give reads. Bugs: the route refuses the typed grant, so an agent on a model key
+        never gets its key; it reaches the vault as a plain grant, whose check of the key's site it then misses."""
+        heard = patch.dict(hub.GRANTS_HEARD, clear=True)
+        heard.start()
+        self.addCleanup(heard.stop)
         fleet = hub.fleet_id()
         said = statement(kind="grant", fleet=fleet, login=LOGIN_B, agent="studio", machine="studio")
         code, receipt = self.signed("/ui/vault/grant", said)
@@ -654,6 +661,16 @@ class Central(WithCentral, OwnerAPI):
         # R06: the ungrant ends the agent's placeholder on its machine at once, as a take-back by grant_access does
         ended = hub.q("SELECT agent, extra FROM events WHERE kind='swap_ungrant'")
         self.assertEqual([(e["agent"], json.loads(e["extra"])) for e in ended], [("studio", {"login": LOGIN_B})])
+        typed = statement(kind="model_grant", fleet=fleet, login=LOGIN_A, agent="vps", machine="vps",
+                          site="https://api.x.ai")
+        code, receipt = self.signed("/ui/vault/grant", typed)
+        self.assertEqual((code, {k: receipt.get(k) for k in ("kind", "login", "agent", "machine", "saved")}),
+                         (200, {"kind": "model_grant", "login": LOGIN_A, "agent": "vps", "machine": "vps",
+                                "saved": "new"}), receipt)
+        sent = self.vault.ops("model_grant")[-1]
+        self.assertEqual((sent["statement"], sent["signature"]), (typed, SIGNATURE))
+        self.assertEqual(hub.GRANTS_HEARD[(LOGIN_A.lower(), "vps")][0], "vps")
+        self.assertEqual(self.signed("/ui/vault/pin", typed)[0], 400)
         for other in (statement(kind="pin", fleet=fleet, machine="vps", recipient=STORE_A),
                       statement(kind="recovery", fleet=fleet, recipient=RECOVERY), "not json"):
             self.assertEqual(self.signed("/ui/vault/grant", other)[0], 400)            # each route takes its own kinds

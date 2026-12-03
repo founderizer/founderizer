@@ -2100,7 +2100,13 @@ def runtime_form(form):
 
 def owner_chat(a):
     """True when the owner can talk to this agent in its own chat window: the manager always, and every other agent
-    whose runtime has an owner chat (lifecycle.RUNTIMES "owner_chat")."""
+    whose runtime has an owner chat (lifecycle.RUNTIMES "owner_chat"), but a worker or a lead whose Shell box is off on
+    a runtime whose owner chat is not locked (lifecycle.CLOSED_OWNER_CHAT): its chat would have its runtime's shell,
+    so the hub makes no chat event for it and the apps show it as an agent with no chat (fleet.chat_command refuses
+    such a start too). A team.json written by hand, or from before the Shell box, can hold such an entry."""
+    if a.get("role") in ("worker", "lead") and isinstance(a.get("can"), list) and "shell" not in a["can"] and \
+            a.get("runtime") not in lifecycle.CLOSED_OWNER_CHAT:
+        return False
     return a.get("role") == "manager" or bool(runtime_fact(a.get("runtime"), "owner_chat"))
 
 
@@ -31303,7 +31309,8 @@ CENTRAL_SIGNATURE = re.compile(r"[A-Za-z0-9+/]{8,200}={0,2}")      # base64 of a
 
 CENTRAL_KINDS = ("pin", "unpin", "recovery", "grant", "ungrant", "pool", "unpool",     # the owner's signed statements
                  "client-add", "client-end",            # and those of the list of their devices (F17, P1)
-                 "default_pool")        # owner feature pool_default: the app's pool for the default (vault.py)
+                 "default_pool",        # owner feature pool_default: the app's pool for the default (vault.py)
+                 "model_grant")         # the typed grant of a model account's key, which the hub records as a grant
 
 
 def statement_kind(statement):
@@ -31335,9 +31342,12 @@ def central_statement(body):
 
     A grant, an ungrant, a pool or an unpool counts while it is on its way to the vault (CENTRAL signing), and the
     hub's time when its call ended stays (signed_at), also for a call that failed: vault_view gives no `standing` of
-    a status that the timers read before that time, because such a status can miss the statement (choice C50)."""
+    a status that the timers read before that time, because such a status can miss the statement (choice C50).
+
+    A model_grant (the typed grant of a model account's key, which the vault keeps as a grant) is a grant here too:
+    the hub's own record of it (GRANTS_HEARD) is a grant's."""
     kind = statement_kind(body["statement"])
-    grants = kind in ("grant", "ungrant", "pool", "unpool", "default_pool")
+    grants = kind in ("grant", "ungrant", "pool", "unpool", "default_pool", "model_grant")
     if grants:
         with CENTRAL_LOCK:
             CENTRAL["signing"] += 1
@@ -31348,11 +31358,11 @@ def central_statement(body):
             with CENTRAL_LOCK:
                 CENTRAL.update(signing=CENTRAL["signing"] - 1, signed_at=now())
     machine = answer.get("machine")
-    if kind in ("grant", "ungrant") and answer.get("saved") != "same":      # the same statement again signs nothing new
+    if kind in ("grant", "ungrant", "model_grant") and answer.get("saved") != "same":      # the same again: nothing new
         with CENTRAL_LOCK:
             heard = (str(answer.get("login")).lower(), str(answer.get("agent")))
             GRANTS_HEARD.pop(heard, None)
-            if kind == "grant":
+            if kind in ("grant", "model_grant"):
                 GRANTS_HEARD[heard] = (machine, now())
     if kind == "ungrant" and answer.get("saved") != "same":
         # the owner took a grant back in the app: the agent's placeholder ends at once on its machine, as at a take-back
@@ -33404,11 +33414,19 @@ def task_skills(t):
 
 
 def chat_unavailable(recipient):
-    """The refusal of a chat message to a worker or a lead whose runtime has no owner chat, or None (phone_submit)."""
+    """The refusal of a chat message to a worker or a lead whose runtime has no owner chat, or None (phone_submit).
+    For an agent whose runtime has an owner chat but whose Shell box is off on a runtime whose owner chat is not locked
+    (owner_chat), the cause is the Shell box, not the runtime: the phone gets the Mac's own words for it (FleetView's
+    "Direct chat is unavailable for this agent. Send a task to Manager."), which name no runtime."""
     a = agents()[recipient]
     if a.get("role") in ("worker", "lead") and not owner_chat(a):
+        if runtime_fact(a.get("runtime"), "owner_chat"):
+            return (409, {"error": CHAT_UNAVAILABLE_SHELL_OFF})
         return (409, {"error": f"direct chat with a {runtime_label(a.get('runtime'))} agent is not available yet"})
     return None
+
+
+CHAT_UNAVAILABLE_SHELL_OFF = "Direct chat is unavailable for this agent. Send a task to Manager."
 
 
 def message_gifts(request_id, client, hand, recipient, gives, db, files, about, device):
@@ -36395,6 +36413,16 @@ def agent_limit(agent, to, parent, t0):
             f"once either of you works: a progress note, a question, a result, a task or a step of a case.")
 
 
+def delivers_to_chat(to, parent, linked):
+    """True when agent_delivery would put a new message to `to` into its chat window: no linked task takes it, `to` is
+    no manager, and it answers no message of an open task of `to`'s own."""
+    if role_of(to) == "manager" or (linked and narrowed_task(linked[0]) is None):
+        return False
+    task = parent["sender_task"] if parent and parent["sender"] == to else None
+    return not (task and narrowed_task(task) is None and
+                q1(f"SELECT 1 FROM tasks WHERE id=? AND owner=? AND {OPEN_TASK}", (task, to)))
+
+
 def message_landing(am):
     """What message_agent answers: the message's id, the session it went to, and whether that session runs now (its
     window is in its helper's newest list and the helper is online). Read from the stored event, so a repeat of the
@@ -36512,6 +36540,12 @@ def t_message_agent(agent, a):
             # answer keeps its own route (agent_delivery). Read before the transaction, as its reads commit.
             linked = None if parent and parent["sender"] == to and parent["sender_task"] else \
                 linked_choice(agent, tid, to, to_task)
+            if not owner_chat(agents().get(to) or {}) and delivers_to_chat(to, parent, linked):
+                # its chat would have its runtime's shell, so it has none (owner_chat): this message would wait for ever
+                label = runtime_label(agents()[to].get("runtime"))
+                raise ToolError(f"Refused: {to} has no session that takes this message now: its Shell box is off on "
+                                f"{label}, whose chat cannot be held to a fixed list of tools, so it runs no chat. "
+                                f"Write to it about a task of its that your task is linked to, or go on without it.")
             with transaction():
                 n = DB.execute("INSERT INTO agent_messages(sender,sender_task,recipient,text,in_reply_to,created,"
                                "request_id,depth,waits) VALUES(?,?,?,?,?,?,?,?,?)",
@@ -38430,7 +38464,7 @@ def scope_refusal(agent):
     # (a pair whose agent has its Shell box off, or whose fleet has contacts.v2 off, is closed for everybody, not
     # narrowed: conversation_mode never says "narrowed" for it, and person_agent_view gives it no wait reason)
     runtime = a.get("runtime")
-    if not runtime_fact(runtime, "conversation") or runtime != setting("conversations.closed_runtime"):
+    if closed_runtime_of(agent) != runtime:        # its own runtime has no locked form: another account would run it
         return (f"{display} runs on {runtime_fact(runtime, 'label', runtime)}, which cannot run a locked conversation "
                 f"on its own account yet.")
     st = read_row("SELECT data FROM machine_status WHERE agent=?", (agent,))
@@ -39281,7 +39315,7 @@ def conversation_refusal(agent, person=None, grants=PERSON_OWN):
     if not contact_reach(agent, person):        # DevOps D5, support plan F1
         return f"{agent_display(agent)} cannot chat now."
     if not contacts_v2():
-        return None if runtime_fact(a.get("runtime"), "conversation") else f"{agent_display(agent)} cannot chat now."
+        return None if closed_runtime_of(agent) == a.get("runtime") else f"{agent_display(agent)} cannot chat now."
     if person is not None and conversation_works(person, agent) and (
             person_scope(person["id"], agent) if grants is PERSON_OWN else grants) is not None:
         # person access plan, section 6: a narrowed pair runs locked, so it asks for a runtime that can be locked on
@@ -40536,8 +40570,9 @@ def conversation_start(agent, cid):
         # only), at the closed runtime's pinned version, which scope_ready made sure is the agent's own runtime, so it
         # runs on the agent's own account. Its system prompt is the same for every narrowed window of the agent, and
         # its brief comes with the first read_messages, as a conversation with tools has it.
+        runtime = closed_runtime_of(agent)
         return dict(out, prompt=NARROWED_RULES.format(agent=agent), closed=True, mode=mode, tools=list(SCOPE_TOOLS),
-                    runtime=setting("conversations.closed_runtime"), version=setting("conversations.closed_version"))
+                    runtime=runtime, version=closed_version_of(runtime))
     if works:           # plan P9.2: with its rules and its profile first, as a task session of this helper starts
         opening = stable_opening(agent, "none")
         # R7: the locked form, as a Shell-off task session starts (fleet.closed_task_command), on the conversation's
@@ -40545,9 +40580,9 @@ def conversation_start(agent, cid):
         return dict(out, prompt=conversation_work_prompt(agent, conv, person, opening, locked=locked), closed=False,
                     mode=mode, tools=list(CONVERSATION_WORK_TOOLS), **stable_extra(agent, opening),
                     **(locked_extra(agent) if locked else closed_extra(agent)))
+    runtime = closed_runtime_of(agent)
     return dict(out, prompt=conversation_prompt(agent, conv, person), closed=True, mode="closed",
-                tools=list(CONVERSATION_CLOSED_TOOLS), runtime=setting("conversations.closed_runtime"),
-                version=setting("conversations.closed_version"))
+                tools=list(CONVERSATION_CLOSED_TOOLS), runtime=runtime, version=closed_version_of(runtime))
 
 
 def conversation_need(agent, conv, person, kind, title, text, todo, t0):
@@ -40793,7 +40828,7 @@ def person_agent_view(agent, person=None, grants=PERSON_OWN):
         why = "The manager agent never talks with other people."
     elif not agent_active(agent):
         why = f"{agent_display(agent)} is still in setup."
-    elif not contacts_v2() and not runtime_fact(a.get("runtime"), "conversation"):
+    elif not contacts_v2() and closed_runtime_of(agent) != a.get("runtime"):     # a lock of its own runtime, its helper's
         why = (f"{agent_display(agent)} runs on {a.get('runtime')}, and a session of that runtime cannot be locked "
                f"down to a conversation yet, so other people never reach it.")
     elif not contact_reach(agent, person):      # DevOps D5, support plan F1
@@ -42102,8 +42137,68 @@ def closed_versions(runtime):
     return tuple(runtime_fact(runtime, "closed_versions") or ()) if runtime_fact(runtime, "conversation") else ()
 
 
-CLOSED_RUNTIMES = tuple(name for name in runtimes_with("conversation") if closed_versions(name))
+# The fleet's default closed runtime first (lifecycle.CLOSED_DEFAULT), whatever the order of the runtime table: the
+# default of conversations.closed_runtime and conversations.closed_version stays the one of before Codex's locked form.
+def closed_runtimes():
+    """Each runtime with a locked form, the fleet's default first (lifecycle.CLOSED_DEFAULT)."""
+    return tuple(sorted((name for name in runtimes_with("conversation") if closed_versions(name)),
+                        key=lambda name: name != lifecycle.CLOSED_DEFAULT))
+
+
+CLOSED_RUNTIMES = closed_runtimes()
+CODEX_LOCKED = "codex_locked"       # the helper feature of the locked app-server form (lifecycle.FEATURES)
 CLOSED_TESTED = closed_versions(CLOSED_RUNTIMES[0])[0]     # the first of the list: closed_version's default
+
+
+def closed_runtime_of(agent):
+    """The runtime of this agent's closed sessions (a closed conversation, a narrowed window, a task whose Shell box is
+    off): its own runtime when that runtime passed the lockdown test, so that the session runs on the agent's own
+    account, else the fleet's closed runtime (conversations.closed_runtime). An agent whose runtime has no locked form
+    yet (Grok, OpenCode: a known hole until their own lockdown test passes) still runs its closed conversations there,
+    and so does an agent whose runtime's locked form is its app-server (lifecycle.CLOSED_APP_SERVER) while its helper
+    does not report CODEX_LOCKED (an older helper cannot start that form), or whose model is the owner's own (a model
+    server account or the runtime's local model flag, usage.local_model): that form reads no configuration of the
+    agent and runs on the runtime's own provider, so it would run on another account, or on none. A known hole until a
+    locked form of a local provider is proved (owner API 1.429).
+    read_row only: safe inside a transaction."""
+    a = agents().get(agent) or {}
+    own = a.get("runtime")
+    if closed_versions(own) and (own not in lifecycle.CLOSED_APP_SERVER or (
+            CODEX_LOCKED in helper_features_read(agent) and not local_model(a, team_read().get("accounts")))):
+        return own
+    return setting("conversations.closed_runtime")
+
+
+def closed_runtime_of_entry(a, name=None):
+    """closed_runtime_of for a team entry that may not be in the hub's team yet (owner_boxes reads a team being
+    written): the entry's own runtime when that runtime has a locked form, its model is no local one and, for an
+    entry with a name, its helper starts that form; else the fleet's closed runtime. The entry itself decides its
+    runtime and its start, never the hub's copy of it."""
+    own = a.get("runtime")
+    if closed_versions(own) and (own not in lifecycle.CLOSED_APP_SERVER or (
+            (name is None or CODEX_LOCKED in helper_features_read(name)) and
+            not local_model(a, team_read().get("accounts")))):
+        return own
+    return setting("conversations.closed_runtime")
+
+
+def helper_features_read(agent):
+    """helper_features with read_row: safe inside a transaction (closed_runtime_of runs in admit_task's)."""
+    row = read_row("SELECT data FROM machine_status WHERE agent=?", (agent,))
+    try:
+        return (json.loads(row["data"]).get("features") or []) if row else []
+    except (TypeError, ValueError, AttributeError):
+        return []
+
+
+def closed_version_of(runtime):
+    """The version of a runtime's closed sessions: the owner's conversations.closed_version for the fleet's closed
+    runtime, as before; for another runtime, or a version that is not this runtime's, the first version of it that
+    passed the lockdown test."""
+    chosen = setting("conversations.closed_version")
+    if runtime == setting("conversations.closed_runtime") and chosen in closed_versions(runtime):
+        return chosen
+    return closed_versions(runtime)[0]
 
 
 def closed_runtime_check(value):
@@ -77286,6 +77381,10 @@ def closed_extra(owner, responsibility=None, record=None, task=None, trigger_id=
     alone (no profile and no knowledge file of the agent's: it reads strangers' pages), and "browser_step": true, by
     which its helper gives it a Chrome of its own, while the agent's own parts hold (step_owner_refusal).
 
+    The runtime is the agent's own when it has a locked form (closed_runtime_of). A runtime whose closed form loads the
+    Fleet server alone (not in lifecycle.CLOSED_WITH_EXTRAS: Codex) gets no built-in tool, no server and no host list:
+    its helper refuses a start that names one (fleet.locked_codex_task).
+
     A run of a duty with a person (W1 4, condition 1) is always locked, whatever the agent's boxes, in its own form
     (before the locked form of a person's task, which its label would else give it): trigger_id and conversation are
     its task's trigger_id and source_conversation (both writers of a start event have them: admit_task's arguments and
@@ -77310,9 +77409,13 @@ def closed_extra(owner, responsibility=None, record=None, task=None, trigger_id=
     row = read_row("SELECT tools, servers FROM responsibilities WHERE id=?", (responsibility,)) if responsibility \
         else None
     named = duty_tools(row["tools"]) if row else None
-    allowed = SHELL_OFF_BUILT_INS if "web" in (agents()[owner].get("can") or []) else ()
+    runtime = closed_runtime_of(owner)
+    extras = runtime in lifecycle.CLOSED_WITH_EXTRAS
+    allowed = SHELL_OFF_BUILT_INS if extras and "web" in (agents()[owner].get("can") or []) else ()
     listed = duty_tools(row["servers"]) if row else (question_servers(owner) if record else None)
-    if listed is None:
+    if not extras:
+        listed = []
+    elif listed is None:
         # No duty list: an explicit one, each of the agent's servers that needs no session token and that the owner
         # gave or set the level of (owner_gave), because a helper with no list loads each such server, and one that
         # the manager gave by the default alone must not reach a session that reads strangers' text (the Door area's
@@ -77333,11 +77436,13 @@ def closed_extra(owner, responsibility=None, record=None, task=None, trigger_id=
 
 
 def closed_program_of(owner):
-    """{"runtime", "version"} of a closed session of `owner` (closed_extra, w1_closed_start): the settings of closed
-    sessions. The one place that a runtime's own locked form (the Setup area's closed_runtime_of, such as Codex's)
-    changes for both, and the only reading of whether the agent's helper runs that form (its feature, which names the
-    version) for a run of work for one person (w1_runtime_held)."""
-    return {"runtime": setting("conversations.closed_runtime"), "version": setting("conversations.closed_version")}
+    """{"runtime", "version"} of a closed session of `owner` (closed_extra, w1_closed_start): the runtime of its closed
+    sessions (closed_runtime_of: its own runtime when that runtime has a locked form that its helper starts, else the
+    fleet's closed runtime) at that runtime's closed version (closed_version_of). The one place that a runtime's own
+    locked form changes for both, and the only reading of whether the agent's helper runs that form for a run of work
+    for one person (w1_runtime_held). read_row only: safe inside a transaction."""
+    runtime = closed_runtime_of(owner)
+    return {"runtime": runtime, "version": closed_version_of(runtime)}
 
 
 def owner_gave(agent, tool):
@@ -77463,6 +77568,10 @@ def web_hosts_refusal(a):
     if not closed_versions(a.get("runtime")):
         return (f"runs on {runtime_label(a.get('runtime'))}, which cannot be held to a fixed list of tools, so no "
                 f"session of it can be held to a list of hosts")
+    if a.get("runtime") not in lifecycle.CLOSED_WITH_EXTRAS:
+        # Codex's locked form: the Fleet server alone, and no web tool (fleet.locked_codex_task)
+        return (f"runs on {runtime_label(a.get('runtime'))}, whose closed sessions have no web tool, so there is "
+                f"nothing for a host list to limit")
     if not isinstance(a.get("can"), list) or "shell" in a["can"]:
         return "has its Shell box on: its shell reaches every host, so a host list would limit nothing"
     if "web" not in a["can"]:
@@ -80936,10 +81045,14 @@ def save_agent_settings(agent, body):
             and "shell" not in new["can"] and a.get("role") in ("worker", "lead"):
         # support plan F1: Shell off is real only where a session can be held to a fixed list of tools, and only on a
         # helper that starts it so (helper feature shell_box)
+        if closed_versions(a.get("runtime")) and a.get("runtime") not in lifecycle.CLOSED_OWNER_CHAT:
+            raise Refusal(409, f"{shown_role(agent)} runs on {runtime_label(a.get('runtime'))}, whose owner chat cannot "
+                               f"be held to a fixed list of tools yet, so its Shell box stays on.")
         if not closed_versions(a.get("runtime")):
             raise Refusal(409, f"{shown_role(agent)} runs on {runtime_label(a.get('runtime'))}, which cannot be held "
                                f"to a fixed list of tools, so its Shell box stays on.")
-        if SHELL_BOX not in helper_features(agent):
+        if SHELL_BOX not in helper_features(agent) or (a.get("runtime") in lifecycle.CLOSED_APP_SERVER and
+                                                       CODEX_LOCKED not in helper_features(agent)):
             raise Refusal(409, f"{shown_role(agent)} cannot turn its Shell box off yet. Update Founderizer on its "
                                f"server first.")
     # The host list: only for an agent whose sessions can be held to it, with the boxes as this write leaves them,
@@ -81294,7 +81407,7 @@ def runtime_switch(name, team=None):
                                                    else set()) - linux:
         missing.append("capability_not_supported")
     elif a.get("role") in ("worker", "lead") and isinstance(a.get("can"), list) and "shell" not in a["can"] and \
-            not closed_versions(to):
+            (not closed_versions(to) or to not in lifecycle.CLOSED_OWNER_CHAT):
         missing.append("capability_not_supported")     # support plan F1: a Shell box that is off stays real
     pending = settings_pending(name)
     if pending:                         # the last change is not loaded yet: its readings would be the old runtime's
@@ -89121,8 +89234,10 @@ def owner_boxes(team, a, name=None):
     its done mark after the release's clear of the old ones): before that, the default gives the browser at its next
     passes or waits for the agent's setup, so the box never shows off and then goes on by itself, and the box that he
     took off stays on his page. `name`: the agent's name, found in `team` when it is not given. `idle`: the boxes of `offered` that do nothing for it now. `stays_on`: Shell, where no
-    box turns it off: for a runtime with no closed version, whose Shell off save_agent_settings refuses, and for the
-    manager, whose sessions have the shell and the web whatever its boxes say (the app shows no Capabilities for it)."""
+    box turns it off: for a runtime with no closed version or whose owner chat has no locked form
+    (lifecycle.CLOSED_OWNER_CHAT), whose Shell off save_agent_settings refuses, and for the manager, whose sessions have
+    the shell and the web whatever its boxes say (the app shows no Capabilities for it). A closed agent whose closed form
+    has no web search and no browser (not lifecycle.CLOSED_WITH_EXTRAS) has its Web and Browser boxes in `idle`."""
     can, runtime = a.get("can"), a.get("runtime")
     runs = RUNTIME_CAN.get(runtime, set())
     on = list(can) if isinstance(can, list) else [c for c in ("shell", "web") if c in runs]
@@ -89145,7 +89260,13 @@ def owner_boxes(team, a, name=None):
     offered = [c for c in CAPABILITIES if shows[c] or c in on]
     worker = a.get("role") in ("worker", "lead")
     # A worker's list without the shell reads off, and goes on again; the manager's shell is on whatever it says.
-    stays = "shell" in offered and ("shell" in on or not worker) and not (worker and closed_versions(runtime))
+    # (and for a runtime whose owner chat has no locked form: lifecycle.CLOSED_OWNER_CHAT)
+    stays = "shell" in offered and ("shell" in on or not worker) and \
+        not (worker and closed_versions(runtime) and runtime in lifecycle.CLOSED_OWNER_CHAT)
+    # A closed agent whose closed form has no web search and no browser (not lifecycle.CLOSED_WITH_EXTRAS): its Web and
+    # Browser boxes do nothing, and the page says so; never a box that shows on and working while no session uses it
+    if closed and worker and closed_runtime_of_entry(a, name) not in lifecycle.CLOSED_WITH_EXTRAS:
+        does = dict(does, web=False, browser=False)
     return {"on": [c for c in CAPABILITIES if c in on], "offered": offered,
             "idle": [c for c in offered if not does[c]], "stays_on": ["shell"] if stays else []}
 
@@ -102924,13 +103045,13 @@ def waits_for_sign_in(t):
 
 
 def conversation_runtime(agent, conversation):
-    """The runtime that a conversation of this agent runs on (conversation_refusal): a closed one on the runtime that
-    conversations.closed_runtime names, every other one (with tools, narrowed, or from before contacts.v2) on the
+    """The runtime that a conversation of this agent runs on (conversation_refusal): a closed one on the runtime of
+    its closed sessions (closed_runtime_of), every other one (with tools, narrowed, or from before contacts.v2) on the
     agent's own."""
     row = q1("SELECT person FROM conversations WHERE id=?", (conversation,)) if conversation else None
     person = q1("SELECT * FROM people WHERE id=?", (row["person"],)) if row else None
     if person is not None and conversation_mode(person, agent) == "closed":
-        return setting("conversations.closed_runtime")
+        return closed_runtime_of(agent)
     return (agents().get(agent) or {}).get("runtime")
 
 
@@ -115607,15 +115728,16 @@ class Handler(BaseHTTPRequestHandler):
 
     def ui_vault_grant(self):
         """POST /ui/vault/grant (owner feature signed_grants): the owner's signed grant of a secret to an agent on its
-        machine, or its end, or a secret into the grantable pool or out of it, with its signature, as they came, to
-        the central vault (central_statement). The vault seals a copy only for what the owner signed this way."""
+        machine (grant, or model_grant for a model account's key: UI-API.md 1.430), or its end, or a secret into the
+        grantable pool or out of it, with its signature, as they came, to the central vault (central_statement). The
+        vault seals a copy only for what the owner signed this way."""
         def read(data):
             extra = sorted(set(data) - {"request_id", "db", "statement", "signature"})
             if extra:
                 raise ValueError(f"unknown field {extra[0]}")
             if pool_statement_refusal(data):        # the AI providers build: an account's key goes into no pool
                 raise pool_statement_refusal(data)
-            return self.signed_statement(data, ("grant", "ungrant", "pool", "unpool", "default_pool"))
+            return self.signed_statement(data, ("grant", "ungrant", "pool", "unpool", "default_pool", "model_grant"))
         return self.ui_command("vault/grant", read, self.signed_receipt, outside=central_statement)
 
     def ui_vault_recovery(self):

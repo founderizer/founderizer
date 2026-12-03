@@ -2636,8 +2636,20 @@ class Conversations(Base):
         nora = hub.q1("SELECT id FROM people WHERE name='Nora'")["id"]
         self.assertEqual(self.handle(nora, handle="34600555333@s.whatsapp.net")[0], 200)
         self.wrote(text="Hi", account="whatsapp-vps", sender="34600555333@s.whatsapp.net")
-        start = hub.conversation_start("vps", self.conversation()["id"])
+        conversation = self.conversation()["id"]
+        start = hub.conversation_start("vps", conversation)
         self.assertEqual((start["closed"], start["runtime"], start["version"]), (True, "claude", hub.CLOSED_TESTED))
+        self.assertEqual(hub.conversation_runtime("vps", conversation), "claude")
+        # owner API 1.429 (X19 and X20 of the validation): with Codex's locked form and a helper that starts it, the
+        # same closed conversation runs on Codex, at its tested version, on the agent's own account
+        from test_release_turns import helper_reports
+        with patch.dict(lifecycle.RUNTIMES["codex"], conversation=True, closed_versions=("0.171.0",)), \
+                patch.object(hub, "CLOSED_RUNTIMES", ("claude", "codex")):
+            self.assertEqual(hub.conversation_runtime("vps", conversation), "claude")       # its helper: older
+            helper_reports("vps", *hub.helper_features("vps"), hub.CODEX_LOCKED)
+            start = hub.conversation_start("vps", conversation)
+            self.assertEqual((start["runtime"], start["version"]), ("codex", "0.171.0"))
+            self.assertEqual(hub.conversation_runtime("vps", conversation), "codex")
 
     def test_a_closed_conversation_runs_only_at_a_version_that_passed_the_lockdown_test(self):
         """AUTONOMY.md decision 35: the versions are the release's data, beside the closed-capable fact, and the
@@ -2707,6 +2719,17 @@ class SwitchOff(Base):
         self.assertIsNone(polled["conversation_modes"])
         self.assertEqual([r["role"] for r in hub.people_roles()], list(hub.PERSON_ROLES))
         self.assertEqual(hub.conversation_refusal("vps"), "VPS cannot chat now.")      # Codex holds none yet
+        # owner API 1.429: with Codex's locked form, a Codex agent chats only on its own runtime and account, so not
+        # with a helper that cannot start that form, and not on the owner's own model (its local model flag)
+        with patch.dict(lifecycle.RUNTIMES["codex"], conversation=True, closed_versions=("0.171.0",)), \
+                patch.object(hub, "CLOSED_RUNTIMES", ("claude", "codex")):
+            self.assertEqual(hub.conversation_refusal("vps"), "VPS cannot chat now.")
+            from test_release_turns import helper_reports
+            helper_reports("vps", *hub.helper_features("vps"), hub.CODEX_LOCKED)
+            self.assertIsNone(hub.conversation_refusal("vps"))
+            start = hub.TEAM["agents"]["vps"].get("start") or "codex {prompt}"
+            hub.TEAM["agents"]["vps"]["start"] = start.replace("{prompt}", "--oss {prompt}")
+            self.assertEqual(hub.conversation_refusal("vps"), "VPS cannot chat now.")
 
 
 class SwitchOn(Base):
