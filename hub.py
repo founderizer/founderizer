@@ -44264,7 +44264,10 @@ def own_work_command_rows(person, agent, t0, ends, word="/stop"):
 
 def own_work_list(person, agent):
     """The first read of a conversation's session (3.3, "List"): the person's W1 duties with this agent, so that the
-    agent can offer a stop of one; "" when they have none. Reads only."""
+    agent can offer a stop of one; "" when they have none. It names the agent's own_work only where its reply has it
+    (own_work_for; elsewhere the hub refuses the field), and /stop only where the hub reads it (own_work_on; elsewhere
+    it reaches the agent as words). With W1 off, it says that none of the work runs now (w1_gate holds each run).
+    Reads only."""
     rows = own_work_duties(person["id"], agent)
     if not rows:
         return ""
@@ -44275,9 +44278,11 @@ def own_work_list(person, agent):
         lines.append(f"- {rref(d['started'])}: {json.dumps(work['what'], ensure_ascii=False)}, "
                      f"{'every day' if days is None else ', '.join(days)} at {work['when']['time']} {work['zone']}"
                      + (" (paused)" if d["duty_state"] == "paused" else ""))
+    stop = ('To offer a stop of one, reply with own_work {"duty": "R-<id>", "stop": true}; they can also send /stop.'
+            if own_work_for(agent) else "They can stop one with /stop; you cannot offer a stop." if own_work_on()
+            else "None of it runs now, and you cannot offer a stop of one.")
     return (f"\n\nWork that you do by yourself for {' '.join(person['name'].split())}, which they started with a "
-            f"press in the Founderizer app. To offer a stop of one, reply with own_work "
-            f"{{\"duty\": \"R-<id>\", \"stop\": true}}; they can also send /stop.\n" + "\n".join(lines))
+            f"press in the Founderizer app. {stop}\n" + "\n".join(lines))
 
 
 def own_work_waiting_rows(conv, t0):
@@ -57650,7 +57655,8 @@ def w1_manager_held_rows(r, t0):
 def w1_gate(r):
     """Why a run of duty r, a duty with a person, cannot start now (W1 3.1, section 4), in plain words for the owner's
     row and the agent, never for the person, or None. The duty is active; the fleet keeps people's chats apart and
-    runs them with the agents' tools (people.apart and contacts.v2); the agent's locked form is ready
+    runs them with the agents' tools (people.apart and contacts.v2); W1 itself is on (own_work_on: its seams, and
+    what W1 piece 4 adds); the agent's locked form is ready
     (w1_locked_refusal); its person has an active app link, reaches the agent (person_reaches), and their chat can open
     work: it runs with the agent's tools (conversation_works), no list narrows it, the agent can chat now
     (conversation_refusal), the conversation is there and not paused, and the owner did not pause all chats. read_row
@@ -57665,6 +57671,8 @@ def w1_gate(r):
         return "Its person is no longer on the People list."
     if not contacts_v2() or not people_apart():
         return "Work for one person does not run in this fleet yet: it needs each person's chats kept apart."
+    if not own_work_on():           # W1's own switch: its seams, and what W1 piece 4 adds to it
+        return "Work for one person does not run in this fleet yet."
     why = w1_locked_refusal(r["agent"])
     if why:
         return why
@@ -57731,19 +57739,21 @@ def w1_wake_decision(t, r, manual, t0, due):
     """(state, reason, admission, tell) of one run of the watch t of duty r, a duty with a person (W1 4), in the place
     of wake_decision's path. Each refusal is a hold: the rule is never paused, so a run that its gates held starts
     at its next time once they pass (an agent in setup and then active). tell: the person reads one line of the hold
-    (w1_held_rows); not for a run that waits for the last one, which the owner's row says. No case, no duty_block.
+    (w1_held_rows); not for a run that waits for the last one, which the owner's row says, and none while W1 is off
+    (own_work_on): a hold gives a person no W1 words before the owner's yes to them (a run that was in flight when W1
+    went off still ends with its line at its next start, w1_run_end: piece 3b's known hole). No case, no duty_block.
     An unknown outcome of the last run waits for the hub's own looks in Sent (w1_sent_sweep), which settle it within
     W1_SENT_PASSES of the tick, so a daily run is not held by it."""
-    org = wake_org()
+    org, on = wake_org(), own_work_on()
     valid, why = wakeups.still_valid(org, trigger_view(t, t0))
     if not valid:
-        return "not_started", why, None, True
+        return "not_started", why, None, on
     route, why = wakeups.wake_route(org, t["agent"])
     if route is None or route["kind"] != "task":
-        return "not_started", why or f"{agent_name(t['agent'])} has no line that requests its work.", None, True
+        return "not_started", why or f"{agent_name(t['agent'])} has no line that requests its work.", None, on
     why = w1_gate(r)
     if why:
-        return "not_started", why, None, True
+        return "not_started", why, None, on
     last, _ = wake_last(t)
     if last and last["open"]:
         return "not_started", f"{last['ref']} is still open.", None, False
