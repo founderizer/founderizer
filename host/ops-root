@@ -79,7 +79,9 @@ LAYOUT = {}                                 # ci_layout's answer, found once in 
 RELEASE_FILE = ETC + "/release"             # the release revision this file came from: self-update's floor
 STATE = "/var/lib/ops-root"
 BACKUPS = "/var/lib/ops-backups"            # the one folder for the agent's own copies that the box writes, root's only
-LOCK_FILE = "/run/ops-root.lock"
+LOCKS = "/run/ops-root-locks"               # root's folder of this host's locks (0700): no other user opens one
+DEPLOY_LOCKS = "/run/app-release-locks"     # app-release's folder of deploy locks (0700), as app-release makes it
+LOCK_FILE = LOCKS + "/host.lock"
 SELF = "/usr/local/sbin/ops-root"
 LIB = "/usr/local/lib/ops-root"
 INVENTORY = LIB + "/inventory"
@@ -217,6 +219,33 @@ class Failed(Exception):
 
 def P(path):
     return ROOT + path
+
+
+def lock_file(path):
+    """One of this host's locks (LOCK_FILE, LOOK_LOCK, LOOK_GATE), open to read and write, in root's folder of locks.
+    flock takes an exclusive lock on a descriptor that is only open to read, so a lock that another user can open lets
+    that user hold every write form of this file, the door's included, for ever: the locks were files of /run that
+    sudo's umask made 0644, and an agent with a shell could run `flock /run/ops-root.lock sleep infinity`. So their
+    folder is root's alone, made 0700 and made so again, at a new path, because a chmod takes back no descriptor that a
+    user holds already; no link is followed, and the file is 0600. A process of the old code that waits on the old
+    file when this release comes runs when that file's holder lets it go, maybe hours later and beside a write of the
+    new code: the door's own lock of a host is in the door's process and ends with its ssh call, not with the process
+    on the host; a reboot ends it (a written limit)."""
+    folder = P(LOCKS)
+    os.makedirs(os.path.dirname(folder) or "/", exist_ok=True)
+    with contextlib.suppress(FileExistsError):
+        os.mkdir(folder, 0o700)
+    at = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        info = os.fstat(at)
+        if info.st_uid != os.geteuid():
+            raise Refused(f"{LOCKS} is not root's own folder: no form takes this host's lock")
+        if stat.S_IMODE(info.st_mode) != 0o700:
+            os.fchmod(at, 0o700)
+        fd = os.open(os.path.basename(path), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=at)
+    finally:
+        os.close(at)
+    return os.fdopen(fd, "r+b", buffering=0)
 
 
 def run(argv, stdin=None, timeout=900, env=None):
@@ -1500,8 +1529,8 @@ LOOK_DEPTH = 48
 LOOK_LONG = 1024
 LOOK_HOME = 400             # dot entries of one home
 LOOK_CONTAINERS = 200       # containers whose logs one look reads
-LOOK_LOCK = "/run/ops-root.look.lock"       # a look holds it shared; a write of a file here (replace) takes it alone
-LOOK_GATE = "/run/ops-root.look.gate"       # a write takes it before it waits, so looks that overlap do not hold it up
+LOOK_LOCK = LOCKS + "/look.lock"            # a look holds it shared; a write of a file here (replace) takes it alone
+LOOK_GATE = LOCKS + "/look.gate"            # a write takes it before it waits, so looks that overlap do not hold it up
 LOOK_RUN = "/run/ops-root-look"             # each running look's script, and its mark
 LOOK_UNIT = "ops-root-look-"
 LOOK_STATE = "look"                         # under STATE: what the box's own test said, for this version and boot
@@ -1516,7 +1545,7 @@ LOOK_KEYS = tuple(p for p in HIDDEN if p not in ("/var/www", "/srv", "/opt", "/h
     "/var/lib/ubuntu-advantage", "/etc/postfix/sasl_passwd", "/etc/postfix/sasl_passwd.db", "/etc/mysql/debian.cnf",
     "/etc/redis", "/etc/gitlab-runner", "/etc/rclone", "/etc/borgmatic", "/etc/borgmatic.d", "/etc/pgbackrest",
     "/etc/pgbackrest.conf", "/var/lib/letsencrypt",
-    ETC, STATE, BACKUPS, "/var/lib/ops-agent", CI_STATE, LOCK_FILE, LOOK_LOCK, LOOK_GATE,
+    ETC, STATE, BACKUPS, "/var/lib/ops-agent", CI_STATE, LOCKS, DEPLOY_LOCKS,
     "/var/lib/mongodb", "/var/lib/clickhouse", "/var/lib/elasticsearch", "/var/lib/opensearch", "/var/lib/rabbitmq",
     "/var/lib/grafana", "/var/lib/influxdb", "/var/lib/cassandra", "/var/lib/pgsql", "/var/lib/etcd",
     "/run/docker", "/var/lib/containers", "/var/snap/docker", "/var/lib/rancher", "/etc/rancher", "/var/lib/kubelet",
@@ -2094,6 +2123,11 @@ def _apply_look_fewer(paths, whole, fuse_roots=()):
 def look_deny(fuse_roots=()):
     """{"paths", "whole", "units", "docker", "logs", "containers", "inodes"}: what one look does not read, made for
     that look."""
+    # app-release makes its folder of deploy locks at its first deploy since boot, and systemd hides no path that is
+    # not there when the look starts ("-"): a look could open a lock that a deploy made after it started, and hold it
+    os.makedirs(os.path.dirname(P(DEPLOY_LOCKS)) or "/", exist_ok=True)
+    with contextlib.suppress(FileExistsError):
+        os.mkdir(P(DEPLOY_LOCKS), 0o700)
     docker, logs, containers = look_docker()
     own_hidden = []
     for p in hidden_paths():
@@ -3080,8 +3114,7 @@ def look_lock(shared, wait=None):
     while it waits and while it runs, so that looks that overlap cannot keep it waiting for longer than one of them
     runs; a look only passes the gate. wait: the seconds that a look waits for a write that runs before it is
     refused, so that a long write leaves no look hanging with no word."""
-    os.makedirs(os.path.dirname(P(LOOK_LOCK)) or "/", exist_ok=True)
-    with open(P(LOOK_GATE), "a") as gate, open(P(LOOK_LOCK), "a") as lock:
+    with lock_file(LOOK_GATE) as gate, lock_file(LOOK_LOCK) as lock:
         if shared and wait is not None:
             end = time.monotonic() + wait
             for held in (gate, lock):
@@ -3141,8 +3174,7 @@ def look_away(seconds):
     """For the rollback timer's restore, which puts files back as new files: the looks' lock, alone, when it comes
     within `seconds`, and no lock after that. The restore never waits for a form that writes, which can be the very
     script that the countdown guards and which keeps looks out by itself; a look ends within its own limit."""
-    os.makedirs(os.path.dirname(P(LOOK_LOCK)) or "/", exist_ok=True)
-    with open(P(LOOK_GATE), "a") as gate, open(P(LOOK_LOCK), "a") as lock:
+    with lock_file(LOOK_GATE) as gate, lock_file(LOOK_LOCK) as lock:
         end = time.monotonic() + seconds
         for held in (gate, lock):
             while True:
@@ -3270,7 +3302,7 @@ r '{target}' a-symlink-s-target
 r '{link}' a-secret-symlink
 r '{hard}' a-secret-hardlink
 r /etc/shadow shadow
-r /run/ops-root.lock the-host-lock
+r /run/ops-root-locks/host.lock the-host-lock
 if [ "${LOOK_FUSE:-}" = 1 ]; then
     case "$(cat '{scrub}' 2>/dev/null)" in
         *"[REDACTED BY OPS-ROOT]"*) ;;
@@ -4600,8 +4632,7 @@ def at_boot():
     back. While a countdown runs it takes no lock, so a start of the unit then waits for nothing."""
     if not countdown_lost():
         return
-    os.makedirs(os.path.dirname(P(LOCK_FILE)) or "/", exist_ok=True)
-    with open(P(LOCK_FILE), "a") as lock:
+    with lock_file(LOCK_FILE) as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if countdown_lost():
             whole = fire()
@@ -5093,8 +5124,7 @@ def call(req, data=None):
         raise Refused(f"{op} takes nothing on stdin")
     if not f["write"]:
         return f["run"](req, data)
-    os.makedirs(os.path.dirname(P(LOCK_FILE)) or "/", exist_ok=True)
-    with open(P(LOCK_FILE), "a") as lock:
+    with lock_file(LOCK_FILE) as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)         # a second write on this host waits here
         if op in LOOK_WRITERS:      # no look runs beside a form that runs a program of another's making
             with look_writes():

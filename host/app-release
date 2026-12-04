@@ -355,11 +355,38 @@ def last_answer():
     return f" (its last answer: {why})" if why else ""
 
 
+DEPLOY_LOCKS = "/run/app-release-locks"     # root's folder of the apps' deploy locks (0700): no other user opens one
+
+
 @contextlib.contextmanager
 def locked(app):
-    with open(P(f"/run/{app}-deploy.lock"), "a") as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
+    """One deploy or rollback of an app at a time. flock takes an exclusive lock on a descriptor that is only open to
+    read, so a lock that another user can open lets that user hold every deploy of the app for ever: the old
+    /run/<app>-deploy.lock was 0644 under sudo's umask, and the app's own user (after a break-in) or another app's job
+    could hold it, so that no fix of the app could deploy. So the lock is in a folder of root's alone, made 0700 and
+    made so again, at a new path, because a chmod takes back no descriptor that a user holds already; no link is
+    followed, and the file is 0600. Only root's own deploys wait on it. A deploy of the old code that waits on the old
+    file when this release comes runs when that file's holder lets it go, maybe after a newer deploy; a reboot ends it
+    (a written limit)."""
+    folder = P(DEPLOY_LOCKS)
+    os.makedirs(os.path.dirname(folder), exist_ok=True)
+    with contextlib.suppress(FileExistsError):
+        os.mkdir(folder, 0o700)
+    at = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        info = os.fstat(at)
+        if info.st_uid != os.geteuid():
+            raise Refused(f"{DEPLOY_LOCKS} is not root's own folder: no deploy takes its lock")
+        if stat.S_IMODE(info.st_mode) != 0o700:
+            os.fchmod(at, 0o700)
+        fd = os.open(f"{app}-deploy.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=at)
+    finally:
+        os.close(at)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
         yield
+    finally:
+        os.close(fd)
 
 
 def deploy(app, artifact, checksum, sha):
@@ -373,9 +400,9 @@ def deploy(app, artifact, checksum, sha):
         seen[path] = inside(path, home)
         if seen[path] is None:
             raise Refused(f"{path} is not a regular file of {user}'s own home")
-    if sha in blocked(tree):
-        raise Refused(f"{sha} is on a blocklist of {app}")
     with locked(app):
+        if sha in blocked(tree):        # read after the wait: a release that was blocked while it waited stays out
+            raise Refused(f"{sha} is on a blocklist of {app}")
         incoming = f"{tree}/artifacts/incoming"
         copy_in(checksum, f"{incoming}/{sha}.sha256", seen[checksum])
         with open(P(f"{incoming}/{sha}.sha256")) as f:
@@ -427,6 +454,8 @@ def rollback(app):
         before, now_running = where(f"{tree}/previous"), where(f"{tree}/current")
         if not before or not os.path.isdir(P(before)):
             raise Refused(f"{app} has no previous release")
+        if os.path.basename(before) in blocked(tree):     # no rollback goes to a release that a blocklist names
+            raise Refused(f"{os.path.basename(before)} is on a blocklist of {app}: no rollback goes to it")
         point(f"{tree}/current", before)
         if now_running:
             point(f"{tree}/previous", now_running)

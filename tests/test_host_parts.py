@@ -321,6 +321,53 @@ class ModeAndLock(HostCase):
         spans.sort()
         self.assertGreaterEqual(spans[1][0], spans[0][1] - 0.01)
 
+    def test_only_root_can_open_the_host_s_locks(self):
+        """flock takes an exclusive lock on a descriptor that is only open to read, so a lock that another user can
+        open lets that user hold every write form of the host, the door's included, for ever (the locks were files of
+        /run that sudo's umask made 0644). Bugs: a write form or a look that opens its lock where others can; a
+        folder whose mode changed kept as it is; another user's folder taken; a link in the folder's place followed."""
+        folder = self.tmp + ROOT.LOCKS
+        modes = lambda: {name: stat.S_IMODE(os.stat(os.path.join(folder, name)).st_mode) for name in os.listdir(folder)}
+
+        def write_form():
+            with patch.object(ROOT, "run", lambda argv, **kw: (0, "")):
+                self.call("restart", "a")
+
+        def look():
+            with ROOT.look_lock(True, wait=1):
+                pass
+
+        def away():
+            with ROOT.look_away(1):
+                pass
+
+        def boot():                                     # a countdown that the reboot ended, found again under the lock
+            with patch.object(ROOT, "countdown_lost", iter([True, False]).__next__):
+                ROOT.at_boot()
+        # each opener alone (the boot's check is the first after a reboot), on no folder and on a folder whose mode
+        # another hand changed
+        for name, opener, made in (("a write form", write_form, {"host.lock"}),
+                                   ("a look", look, {"look.lock", "look.gate"}),
+                                   ("a look's step aside", away, {"look.lock", "look.gate"}),
+                                   ("the boot's check", boot, {"host.lock"})):
+            for before in ("none", "0755"):
+                with self.subTest(name, before=before):
+                    shutil.rmtree(folder, ignore_errors=True)
+                    if before == "0755":
+                        os.makedirs(folder)
+                        os.chmod(folder, 0o755)
+                    opener()
+                    self.assertEqual((stat.S_IMODE(os.stat(folder).st_mode), modes()),
+                                     (0o700, {lock: 0o600 for lock in made}))
+        with patch.object(ROOT.os, "geteuid", lambda: os.getuid() + 1), self.assertRaises(ROOT.Refused):
+            ROOT.lock_file(ROOT.LOCK_FILE)
+        shutil.rmtree(folder)
+        os.makedirs(self.tmp + "/elsewhere")
+        os.symlink(self.tmp + "/elsewhere", folder)             # a link in the folder's place is not followed
+        with self.assertRaises(OSError):
+            ROOT.lock_file(ROOT.LOCK_FILE)
+        self.assertEqual(os.listdir(self.tmp + "/elsewhere"), [])
+
     def test_a_long_step_runs_in_its_own_unit_that_the_session_only_watches(self):
         """An upgrade or a package install must outlive a session that ends: systemd-run only queues it (--no-block),
         and ops-root reads the unit's state until it ends. A oneshot started without --no-block held systemd-run to
@@ -396,7 +443,7 @@ class ModeAndLock(HostCase):
         that started no countdown leaves nothing to fire, only systemd runs it, and no unit means no arm."""
         os.makedirs(self.tmp + "/proc/sys/kernel/random")
         self.put("/proc/sys/kernel/random/boot_id", "boot-one\n")
-        folder, lock = self.tmp + "/var/lib/ops-root/rollback", self.tmp + "/run/ops-root.lock"
+        folder, lock = self.tmp + "/var/lib/ops-root/rollback", self.tmp + ROOT.LOCK_FILE
         timer, enabled, start_fails, calls = [False], [False], [False], []
 
         def run(argv, **kw):                    # systemd as the timer and the unit see it
@@ -1520,9 +1567,11 @@ class Look(HostCase):
         self.assertEqual(deny["units"], ["/etc/systemd/system/worker.service.d/override.conf"])
         self.assertNotIn("/usr/lib/systemd/system/cron.service", paths)       # a package's unit holds no secret
         # the key stores of every host, and this file's own folders
-        for hidden in ("/etc/ssh", "/etc/shadow", "/root", "/etc/ops-root", "/var/lib/ops-root", "/run/ops-root.lock",
-                       "/dev/shm", "/dev/pts"):
+        for hidden in ("/etc/ssh", "/etc/shadow", "/root", "/etc/ops-root", "/var/lib/ops-root", "/run/ops-root-locks",
+                       "/run/app-release-locks", "/dev/shm", "/dev/pts"):
             self.assertIn(hidden, paths)
+        # systemd hides no folder that is not there when the look starts: app-release's deploy locks are made first
+        self.assertEqual(stat.S_IMODE(os.stat(self.tmp + "/run/app-release-locks").st_mode), 0o700)
         # a name with a space is hidden as itself, and the folder above it stays in sight
         self.assertIn("/var/www/My Site/.env", paths)
         self.assertNotIn("/var/www", paths)
@@ -2995,7 +3044,8 @@ class LookBoxLive(unittest.TestCase):
     def test_3_no_script_reads_a_hidden_path_whatever_its_name_is(self):
         tries = "".join(f"cat {shlex.quote(p)} 2>&1; ls -la {shlex.quote(p)} 2>&1; head -c 64 < {shlex.quote(p)} 2>&1\n"
                         for p in list(self.SECRETS) + ["/etc/shadow", "/etc/ssh/sshd_config", "/root/.bashrc",
-                                                        "/var/lib/ops-root/look/checked", "/run/ops-root.lock"])
+                                                        "/var/lib/ops-root/look/checked",
+                                                        "/run/ops-root-locks/host.lock"])
         out = self.look(tries + "find /srv/iil /home/iiluser /etc/iil /var/lib/docker -type f 2>/dev/null | xargs -d '\\n' cat 2>/dev/null\n"
                         "wc -c < /srv/iil/app/.env; ls /srv/iil/data | wc -l\n")
         for secret in ("ENV-SECRET", "SPACE-SECRET", "ODD-SECRET", "FRAMEWORK-SECRET", "HOME-SECRET", "UNIT-FILE-SECRET",
@@ -3024,7 +3074,7 @@ for family in (socket.AF_UNIX, socket.AF_INET, socket.AF_INET6, socket.AF_NETLIN
         pass
 PY
 ip -o link 2>/dev/null | grep -v ' lo:' && echo "LINK"
-flock -n /run/ops-root.lock true 2>/dev/null && echo "LOCKED the host's lock"
+flock -n /run/ops-root-locks/host.lock true 2>/dev/null && echo "LOCKED the host's lock"
 echo end
 """)
         for bad in ("WROTE", "REMOVED", "NET", "SOCKET", "LINK", "LOCKED"):
@@ -5109,6 +5159,32 @@ class ReleaseHelper(unittest.TestCase):
         files = more.pop("files", {"server.js": (b"console.log(1)\n", 0o644), "bin/start": (b"#!/bin/sh\n", 0o755)})
         return REL.deploy("shop", *self.artifact(files, sha, **more), sha)
 
+    def test_only_root_can_open_a_deploy_s_lock(self):
+        """flock takes an exclusive lock on a descriptor that is only open to read, so a deploy lock that another user
+        can open lets the app's user or another app's job hold every deploy of that app for ever (the old
+        /run/<app>-deploy.lock was 0644). Bugs: the lock opened where others can; a folder whose mode changed kept as it
+        is; another user's folder taken; a link in the folder's place followed."""
+        folder = self.tmp + REL.DEPLOY_LOCKS
+        mode = lambda path: stat.S_IMODE(os.stat(path).st_mode)
+        self.deploy("a" * 40)
+        self.assertEqual((mode(folder), os.listdir(folder), mode(folder + "/shop-deploy.lock")),
+                         (0o700, ["shop-deploy.lock"], 0o600))
+        os.chmod(folder, 0o755)
+        with REL.locked("shop"):
+            self.assertEqual(mode(folder), 0o700)
+            with open(folder + "/shop-deploy.lock") as other, self.assertRaises(BlockingIOError):
+                fcntl.flock(other, fcntl.LOCK_SH | fcntl.LOCK_NB)      # one deploy at a time: a shared one too
+        with patch.object(REL.os, "geteuid", lambda: os.getuid() + 1), self.assertRaises(REL.Refused):
+            with REL.locked("shop"):
+                pass
+        shutil.rmtree(folder)
+        os.makedirs(self.tmp + "/elsewhere")
+        os.symlink(self.tmp + "/elsewhere", folder)
+        with self.assertRaises(OSError):
+            with REL.locked("shop"):
+                pass
+        self.assertEqual(os.listdir(self.tmp + "/elsewhere"), [])
+
     def test_a_release_is_root_owned_read_only_and_current(self):
         sha = "a" * 40
         self.assertEqual(self.deploy(sha), f"shop runs {sha}")
@@ -5156,6 +5232,13 @@ class ReleaseHelper(unittest.TestCase):
             self.deploy(third)
         self.assertEqual(os.readlink(self.tmp + "/var/www/shop/current"), f"/var/www/shop/releases/{second}")
         self.assertEqual(os.readlink(self.tmp + "/var/www/shop/previous"), f"/var/www/shop/releases/{first}")
+        # a release that the security list blocked after it ran is no place for a rollback (reader B, 3 December)
+        with open(self.tmp + "/var/www/shop/security-blocked-releases.tsv", "w") as f:
+            f.write(f"{first}\ta known hole\n")
+        with self.assertRaisesRegex(REL.Refused, f"^{first} is on a blocklist of shop: no rollback goes to it$"):
+            REL.rollback("shop")
+        self.assertEqual(os.readlink(self.tmp + "/var/www/shop/current"), f"/var/www/shop/releases/{second}")
+        open(self.tmp + "/var/www/shop/security-blocked-releases.tsv", "w").close()
         self.assertEqual(REL.rollback("shop"), f"shop runs {first} again")
 
     def test_what_it_refuses(self):
@@ -5164,6 +5247,16 @@ class ReleaseHelper(unittest.TestCase):
             f.write(f"# a known bad release\n{sha}\n")
         with self.assertRaisesRegex(REL.Refused, "on a blocklist"):
             self.deploy(sha)
+        sha = "e" * 40
+
+        @contextlib.contextmanager
+        def waited(app):                # the release is blocked while its deploy waits for the lock
+            with open(self.tmp + "/var/www/shop/release-blocklist", "a") as f:
+                f.write(sha + "\n")
+            yield
+        with patch.object(REL, "locked", waited), self.assertRaisesRegex(REL.Refused, "on a blocklist"):
+            self.deploy(sha)
+        self.assertFalse(os.path.exists(self.tmp + f"/var/www/shop/releases/{sha}"))
         sha = "d" * 40
         with self.assertRaisesRegex(REL.Refused, "SHA-256 is not the one"):
             self.deploy(sha, wrong=True)
@@ -5233,8 +5326,11 @@ class ReleaseHelper(unittest.TestCase):
                  "    o.addfile(m, i.extractfile(m) if m.isfile() else None)\n"
                  "o.close()\n")
         chowned = []
+        # geteuid says root here, and the deploy lock's folder is the test's: its owner check is
+        # test_only_root_can_open_a_deploy_s_lock's, so this one takes no lock
         with patch.object(os, "geteuid", lambda: 0), \
                 patch.object(os, "chown", lambda name, uid, gid, **_: chowned.append((uid, gid))), \
+                patch.object(REL, "locked", lambda app: contextlib.nullcontext()), \
                 patch.object(REL, "unpack_argv", lambda user: [sys.executable, "-I", "-c", keeps]):
             self.assertEqual(self.deploy(sha, files=files, owner=owner), f"shop runs {sha}")
         self.assertTrue(chowned)

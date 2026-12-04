@@ -21,6 +21,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -300,11 +301,7 @@ class Rule(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             rows, loaded = os.path.join(folder, "ports"), os.path.join(folder, "loaded")
             Path(rows).write_text("fleet-alpha 9300 5910\n")
-            real_open, guards = open, []
-
-            def locked(path, *args, **kwargs):
-                return real_open(os.path.join(folder, "lock") if path == "/run/fleet-browser-guard.lock" else path,
-                                 *args, **kwargs)
+            guards = []
 
             def put(path, data, mode):
                 if full:
@@ -316,7 +313,8 @@ class Rule(unittest.TestCase):
                     raise ports.Refused("could not install browser connection rules")
                 guards.append(rows)
             fail = full = False
-            with patch.object(ports, "BROWSER_ROWS", rows), patch("builtins.open", locked), \
+            with patch.object(ports, "BROWSER_ROWS", rows), \
+                    patch.object(ports, "BROWSER_LOCKS", os.path.join(folder, "locks")), \
                     patch.object(ports.os.path, "ismount", lambda path: True), \
                     patch.object(ports, "browser_assignments", lambda path: ([(2001, 9300, 5910)], {}, ())), \
                     patch.object(ports, "browser_guard", guard), patch.object(ports, "put", put):
@@ -353,6 +351,79 @@ class Rule(unittest.TestCase):
         # its own body, not of a branch
         body = ast.parse(inspect.getsource(ports.browser_setup)).body[0].body
         self.assertIn("guard_of_this_code()", [ast.unparse(step) for step in body])
+
+    def test_only_root_holds_the_browser_guards_lock_and_its_wait_ends(self):
+        """A load of the browser guard and a browser's removal take one lock. Bugs: a lock file that another user can
+        open (the old /run/fleet-browser-guard.lock was 0644, and flock locks a descriptor open only to read), so an
+        agent with a shell could hold every load and every removal for ever; a folder whose mode changed kept as it is,
+        or another user's folder taken; a link in the folder's place followed; a lock taken shared; no wait, or a wait
+        with no end, so a browser start or the guard's unit hangs."""
+        with tempfile.TemporaryDirectory() as folder:
+            locks = os.path.join(folder, "locks")
+            with patch.object(ports, "BROWSER_LOCKS", locks):
+                with ports.guard_lock():
+                    pass
+                self.assertEqual((stat.S_IMODE(os.stat(locks).st_mode), stat.S_IMODE(os.stat(locks + "/lock").st_mode)),
+                                 (0o700, 0o600))
+                os.chmod(locks, 0o755)
+                with ports.guard_lock():
+                    self.assertEqual(stat.S_IMODE(os.stat(locks).st_mode), 0o700)
+                # one holder at a time: a second one, a shared one too, does not get in (a lock taken shared lets two
+                # loads write the table at once)
+                with ports.guard_lock():
+                    with open(locks + "/lock") as other, self.assertRaises(BlockingIOError):
+                        fcntl.flock(other, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                # the wait is a wait: a lock that comes free within it is taken (no wait, or a wait of 0, fails a load
+                # that a boot's second start overlapped)
+                held = os.open(locks + "/lock", os.O_RDONLY)
+                fcntl.flock(held, fcntl.LOCK_EX)
+                freed = threading.Timer(0.5, os.close, [held])
+                freed.start()
+                start = time.monotonic()
+                with ports.guard_lock():
+                    self.assertGreater(time.monotonic() - start, 0.3)
+                    # the install lock is another file of the same folder: a held guard lock does not hold an install
+                    with ports.install_lock(wait=0):
+                        pass
+                freed.join()
+                # and the install lock's own default wait is a wait too
+                held = os.open(locks + "/install.lock", os.O_RDONLY)
+                fcntl.flock(held, fcntl.LOCK_EX)
+                freed = threading.Timer(0.5, os.close, [held])
+                freed.start()
+                start = time.monotonic()
+                with ports.install_lock():
+                    self.assertGreater(time.monotonic() - start, 0.3)
+                freed.join()
+                self.assertEqual(stat.S_IMODE(os.stat(locks + "/install.lock").st_mode), 0o600)
+                with patch.object(ports.os, "geteuid", lambda: os.getuid() + 1), self.assertRaises(ports.Refused):
+                    with ports.guard_lock():
+                        pass
+                # a holder of a descriptor open only to read: the wait ends with words, and neither a load nor a
+                # removal runs a step
+                with open(locks + "/lock") as held:
+                    fcntl.flock(held, fcntl.LOCK_EX)
+                    start = time.monotonic()
+                    with self.assertRaises(ports.Refused):
+                        with ports.guard_lock(wait=0.3):
+                            pass
+                    self.assertLess(time.monotonic() - start, 5)
+                    steps = []
+                    with patch.object(ports, "BROWSER_LOCK_WAIT", 0.3), \
+                            patch.object(ports, "browser_guard", lambda *args, **kwargs: steps.append("guard")), \
+                            patch.object(ports, "member", lambda name, group: group == ports.BROWSER_GROUP), \
+                            patch.object(ports, "browser_uid", lambda agent: 2001), \
+                            patch.object(ports, "browser_unit_files", lambda agent: []), \
+                            patch.object(ports.subprocess, "run", lambda argv, **kwargs: steps.append(argv[0])):
+                        for call in (lambda: ports.load_browser_guard(os.path.join(folder, "loaded")),
+                                     lambda: ports.browser_remove("fleet-alpha")):
+                            with self.assertRaises(ports.Refused):
+                                call()
+                    self.assertEqual(steps, [])
+            os.symlink(locks, locks + "-link")          # a link in the folder's place is not followed
+            with patch.object(ports, "BROWSER_LOCKS", locks + "-link"), self.assertRaises(OSError):
+                with ports.guard_lock():
+                    pass
 
 
 class Holder(unittest.TestCase):

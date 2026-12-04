@@ -633,7 +633,7 @@ class Reads(StateCase):
         self.assertFalse(hub.q("SELECT id FROM needs") or hub.q("SELECT id FROM goals") or
                          hub.q("SELECT id FROM responsibilities"))
         _, seen = self.traced(self.state_bytes)
-        words = ("FROM need_talk", "FROM tasks WHERE step", "FROM session_tokens st JOIN", "FROM duty_cases",
+        words = ("FROM need_talk", "FROM tasks WHERE step", "FROM goal_token_sums", "FROM duty_cases",
                  "FROM triggers t", "FROM trigger_runs", "FROM duty_joins", "fleet_id")
         self.assertEqual([s for s in seen if any(w in s for w in words)], [])
         self.assertTrue([s for s in seen if "FROM goals" in s])
@@ -708,9 +708,9 @@ class Reads(StateCase):
         """One read for the tokens of all the goals, where each goal read its own; a goal reads them once for itself."""
         self.fill()
         _, seen = self.traced(self.state_bytes)
-        self.assertEqual(sum("FROM session_tokens st JOIN" in s for s in seen), 1)
+        self.assertEqual(sum("FROM goal_token_sums" in s for s in seen), 1)        # the sums that the hub keeps
         _, before = self.traced(lambda: self.run_with(each_part_alone(), self.state_bytes))
-        self.assertEqual(sum("FROM session_tokens st JOIN" in s for s in before), 3)
+        self.assertEqual(sum("FROM goal_token_sums" in s for s in before), 3)
         state = json.loads(self.state_bytes())
         self.assertEqual([(g["tokens_used"], g["tokens_measured_at"]) for g in state["goals"]],
                          [(4321, T0 - 840), (5321, T0 - 830), (None, None)])   # the second counts the first's session

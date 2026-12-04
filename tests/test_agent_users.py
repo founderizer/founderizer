@@ -148,6 +148,12 @@ class Helper(unittest.TestCase):
                                            '[ "$1" != -o ] || cp "$7" "$8"\n[ "$1" != -C ] || echo blob\n')
         for one in (repair, setup, *(self.stubs / name for name in ("git", "flock", "install", "systemctl"))):
             one.chmod(0o755)
+        (self.stubs / "flock").write_text(f'#!/bin/sh\nprintf "%s\\n" "flock $*" >> {self.log}\n')    # its words
+        # root's install lock: in ports.BROWSER_LOCKS, the folder made 0700 before the lock's file is opened in it
+        shell = hubsetup.helper_script()
+        self.assertEqual(len(re.findall(re.escape(ports.BROWSER_LOCKS) + r"/install\.lock", shell)), 4)
+        self.assertEqual(len(re.findall(r"chmod 0700 /run/fleet-browser-guard\n *exec 8>>/run/fleet-browser-guard/"
+                                        r"install\.lock\n", shell)), 2)
         subuid.write_text("")
         rows.write_text("".join(f"{agent} 93{n:02d} 59{n + 10}\n" for n, agent in enumerate(browsers)))
         floor.write_text("0" * 40 + "\n")
@@ -157,7 +163,7 @@ class Helper(unittest.TestCase):
                          ("/usr/bin/python3 -I /usr/local/lib/fleet-vault/browser-ports.py browser-setup", setup),
                          ("[ -w /etc/subuid ]", f"[ -w {subuid} ]"), ("/etc/fleet-browser/ports", rows),
                          ("/usr/local/lib/fleet-vault/release-floor", floor),
-                         ("/run/fleet-browser-install.lock", self.tmp / "lock"),
+                         ("/run/fleet-browser-guard", self.tmp / "locks"),
                          ("/usr/local/lib/fleet-browser-releases", self.tmp / "releases"),
                          ("/usr/local/lib/fleet-browser", self.tmp / "lib"),
                          ("/usr/local/lib/fleet-vault/browser-ports.py", self.tmp / "admin.py")):
@@ -171,6 +177,31 @@ class Helper(unittest.TestCase):
                          ["setup fleet-writer", "repair fleet-browser-writer fleet-browsers made",
                           "setup fleet-writer", "repair fleet-browser-writer fleet-browsers",
                           f"setup {long}", f"repair fbr-{'a' * 26} fleet-browsers made"])
+        # the install lock is root's alone (Door's lock fix of 3 December 2026: the old 0644 file let any user hold
+        # every install for ever), and a wait for it ends with words before anything changes
+        locks = self.tmp / "locks"                     # chmod is a stub here: the script's own calls are measured
+        self.assertTrue({f"chmod 0700 {locks}", f"chmod 0600 {locks / 'install.lock'}", "flock -w 90 -x 8"}
+                        <= set(self.lines()))
+        self.assertTrue((locks / "install.lock").is_file())             # the lock that it opened is this one
+        (self.stubs / "flock").write_text(f'#!/bin/sh\nprintf "%s\\n" "flock $*" >> {self.log}\nexit 1\n')
+        admin = self.tmp / "admin.py"                   # the vault's removal of a browser user, under the lock
+        admin.write_text(f"import sys\nopen({str(self.log)!r}, 'a').write('admin ' + ' '.join(sys.argv[1:]) + '\\n')\n")
+        for argument, words in (("--browser=fleet-writer", "for 90 s: nothing was changed"),
+                                ("--remove-browser=fleet-writer", "for 90 s: nothing was changed"),
+                                ("--remove=fleet-writer", "for 90 s: fleet-writer is not removed")):
+            before = self.lines()
+            code, said = self.run_helper(argument)
+            added = self.lines()[len(before):]          # only the lock's own folder and file modes, before the wait
+            self.assertEqual((code, [line for line in added if not line.startswith(("id ", "chmod ", "flock "))]),
+                             (75, []), said)
+            self.assertIn(words, said)
+            self.assertIn("flock -w 90 -x 8", added)
+        (self.stubs / "flock").write_text(f'#!/bin/sh\nprintf "%s\\n" "flock $*" >> {self.log}\n')
+        before = self.lines()
+        code, said = self.run_helper("--remove=fleet-writer")
+        added = self.lines()[len(before):]
+        self.assertEqual(code, 0, said)
+        self.assertLess(added.index("flock -w 90 -x 8"), added.index("admin browser-remove fleet-writer"))
 
     def test_it_needs_root_and_does_nothing_without_it(self):
         code, said = self.run_helper("fleet-writer", root=False)
@@ -399,23 +430,20 @@ class InPlace(unittest.TestCase):
             helper, rights = base / "fleet-agent-user", base / "fleet-agents"
             helper.write_text("old helper")
             rights.write_text(f"worker ALL=(root) NOPASSWD: {helper}\n")
-            real_open = open
-
-            def locked(path, *args, **kwargs):
-                return real_open(base / "lock" if path == "/run/fleet-browser-install.lock" else path, *args, **kwargs)
 
             def put(path, data, mode):
                 Path(path).write_bytes(data)
                 Path(path).chmod(mode)
             with patch.object(hubsetup, "HELPER", str(helper)), patch.object(hubsetup, "SUDOERS", str(rights)), \
-                    patch.object(hubsetup, "VAULT_LIB", str(base)), patch("builtins.open", locked), \
+                    patch.object(hubsetup, "VAULT_LIB", str(base)), patch.object(ports, "BROWSER_LOCKS", str(base / "locks")), \
                     patch.object(hubsetup.subprocess, "run") as run, patch.object(ports, "put", side_effect=put):
                 hubsetup.upgrade_browser_helper()
             self.assertIn("--browser=", helper.read_text())
             self.assertIn("worker ALL=(%fleet-browsers)", rights.read_text())
             self.assertEqual((base / "browser-ports.py").read_bytes(), (KIT / "ports.py").read_bytes())
             self.assertEqual(sorted(p.name for p in base.iterdir()), ["browser-ports.py", "fleet-agent-user",
-                                                                       "fleet-agents", "lock"])
+                                                                       "fleet-agents", "locks"])
+            self.assertEqual(stat.S_IMODE((base / "locks" / "install.lock").stat().st_mode), 0o600)
             self.assertEqual(run.call_args_list[0].args[0], ["/usr/sbin/visudo", "-cqf", "-"])
 
     def test_a_file_from_another_version_is_written_again(self):

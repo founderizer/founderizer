@@ -59,6 +59,7 @@ import ssl
 import stat
 import subprocess
 import sys
+import time
 import urllib.parse
 
 VERSION = 1
@@ -70,6 +71,9 @@ K8S_NAMESPACE = re.compile(r"[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?")
 SALT = re.compile(r"[0-9a-f]{32}")
 RAW = re.compile(r"[A-Za-z0-9_./:@%+=,~-]+")      # a value that every reader of an env file reads as it stands
 CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+# seconds that a write waits for the lock of its env file's folder: another user who can open that folder (most are
+# 0755) can hold its lock, as flock takes an exclusive lock on a descriptor that is only open to read
+ENV_LOCK_WAIT = 60
 REQUEST_MAX = 65536             # bytes of one request line
 VALUE_MAX = 32768               # characters of one value
 FILE_MAX = 1 << 20              # bytes of an env file
@@ -324,7 +328,16 @@ def env_place(conf, name, place, var, value, salt):
     except OSError:
         raise Refused(f"the folder of {path} cannot be opened") from None
     try:
-        fcntl.flock(folder, fcntl.LOCK_EX)          # one writer of this folder's env files at a time
+        end = time.monotonic() + ENV_LOCK_WAIT      # one writer of this folder's env files at a time
+        while True:
+            try:
+                fcntl.flock(folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= end:
+                    raise Refused(f"another program held the folder of {path} for {ENV_LOCK_WAIT} s: nothing was "
+                                  f"written") from None
+                time.sleep(0.2)
         text, info = opened(path)
         lines = text.splitlines(keepends=True)
         if var is None:                             # a check of the place alone

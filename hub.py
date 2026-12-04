@@ -1306,7 +1306,8 @@ TOPIC_TRIGGERS = (
 # It is in the transaction too, so a transaction whose writes were all undone counts none.
 CHANGED_ROW = ""
 WIRED = {"db": None, "errors": ()}
-CURSOR_TABLES = ("state_changes", "state_cursor_meta", "state_counts")     # the owner-state journal (cursor_triggers)
+# the owner-state journal and what its triggers keep (cursor_triggers)
+CURSOR_TABLES = ("state_changes", "state_cursor_meta", "state_counts", "goal_token_sums", "limit_ends")
 
 
 def sql_name(name):
@@ -6447,8 +6448,17 @@ def mobile_state(generation, at=None):
             "outcomes": [dict(r) for r in q("SELECT * FROM outcomes WHERE resolved IS NULL ORDER BY id")],
             "chat_apps": {"paused": chat_paused()},
             "counts": {"tasks_open": len(tasks), "needs_open": sum(1 for n in needs if n.get("later_until") is None),
-                       "messages": q1("SELECT COUNT(*) n FROM ui_requests")["n"],
-                       "reports": q1("SELECT COUNT(*) n FROM owner_reports")["n"]}}
+                       **row_counts()}}
+
+
+def row_counts():
+    """{"messages": every message's row, "reports": every report's row}: the phone's counts (mobile_counts). The
+    triggers' counts (state_counts) while this process installed them (cursor_on), else a COUNT(*), which reads every
+    row of its table."""
+    if cursor_on():
+        return dict(q("SELECT kind, n FROM state_counts WHERE scope='' AND kind IN ('messages','reports')"))
+    return {"messages": q1("SELECT COUNT(*) n FROM ui_requests")["n"],
+            "reports": q1("SELECT COUNT(*) n FROM owner_reports")["n"]}
 
 
 def ask_names(heads):
@@ -8014,7 +8024,7 @@ def browser_active(owner, alive=None):
     windowed = [r["id"] for r in rows if tref(r["id"]) in alive]
     if windowed:
         return windowed[0]
-    if read_row(f"SELECT 1 FROM agent_limits WHERE agent=? AND {AGENT_HOLD_SQL}", (owner,)):     # its own route's
+    if read_row(f"SELECT 1 FROM agent_limits WHERE +agent=? AND {AGENT_HOLD_SQL}", (owner,)):     # its own route's
         return rows[0]["id"]
     free = [r["id"] for r in rows if not (r["state"] == "input-required" and str(r["waiting_on"] or "").startswith("N-"))]
     return free[0] if free else rows[0]["id"]
@@ -13835,7 +13845,7 @@ def allowance_start_text(agent, task_id):
     if route is None or (want == "primary" and local_model(agents().get(agent) or {}, team_read().get("accounts"))):
         return ""              # a local model has no account allowance to pace against
     _, runtime, reading = route
-    lim = read_row(f"SELECT * FROM agent_limits WHERE agent=? AND ended IS NULL AND {LIMIT_ROUTE_SQL}=? "
+    lim = read_row(f"SELECT * FROM agent_limits WHERE +agent=? AND ended IS NULL AND {LIMIT_ROUTE_SQL}=? "
                    f"ORDER BY id DESC LIMIT 1", (agent, want))     # the hold of this task's own route
     state = account_state(reading, [lim] if lim else [], now())
     if state["state"] == "limited":
@@ -14463,7 +14473,10 @@ def browser_poll_sets(query):
 # reported it (a row from before the route column has none). Only in a statement whose FROM is agent_limits itself.
 LIMIT_ROUTE_SQL = ("COALESCE(route, CASE WHEN (SELECT needs FROM tasks WHERE tasks.id=agent_limits.task)='screen' "
                    "THEN 'screen' ELSE 'primary' END)")
-# An open hold of the agent's own route: the hold that holds all of the agent's work (active_limit).
+# An open hold of the agent's own route: the hold that holds all of the agent's work (active_limit). A read of the open
+# holds of one agent names it `+agent=?`: the `+` keeps SQLite on the index of the open holds of every agent
+# (state_limit_open), and off the index of every hold that the agent ever had (agent_limit_agent), which each phone frame
+# of the agent and each pass of the timers read whole (R24's audit, 3 December 2026).
 AGENT_HOLD_SQL = f"ended IS NULL AND {LIMIT_ROUTE_SQL}='primary'"
 
 
@@ -14479,7 +14492,7 @@ def active_limit(agent, route="primary"):
     """The open usage-limit hold of one route of this agent, the newest, or None. The primary route's hold is the
     agent's own: it holds all of its work, and the apps show it as the agent's limit. A screen route's hold holds only
     the agent's screen tasks (needs_limit)."""
-    return db_read_one(f"SELECT * FROM agent_limits WHERE agent=? AND ended IS NULL AND {LIMIT_ROUTE_SQL}=? ORDER BY "
+    return db_read_one(f"SELECT * FROM agent_limits WHERE +agent=? AND ended IS NULL AND {LIMIT_ROUTE_SQL}=? ORDER BY "
                        f"id DESC LIMIT 1", (agent, route))
 
 
@@ -14639,18 +14652,61 @@ WAIT_BEGAN = {"Q": ("questions", "asked"), "N": ("needs", "raised"), "CM": ("con
               "P": ("prompts", "created")}
 
 
-LIMIT_READ = (f"SELECT *, {LIMIT_ROUTE_SQL} AS held_route FROM agent_limits WHERE ended IS NULL OR id IN "
-              f"(SELECT MAX(id) FROM agent_limits WHERE ended IS NOT NULL GROUP BY agent, {LIMIT_ROUTE_SQL}) "
+# The open holds and the newest hold that ended of each (agent, route). LIMIT_ENDS_LIVE reads every hold that ever ended;
+# LIMIT_READ reads the open ones through the index state_limit_open and the newest ended ones by the ids that the hub
+# keeps (limit_ends, limit_end_triggers), so that the read of a delta reads no hold that its fleet ever had (R24's audit,
+# 3 December 2026: twice for each task that a delta changed, 67 times the SQLite steps at 25,000 tasks as at 250).
+LIMIT_ENDS_LIVE = f"SELECT MAX(id) FROM agent_limits WHERE ended IS NOT NULL GROUP BY agent, {LIMIT_ROUTE_SQL}"
+LIMIT_READ_LIVE = (f"SELECT *, {LIMIT_ROUTE_SQL} AS held_route FROM agent_limits WHERE ended IS NULL OR id IN "
+                   f"({LIMIT_ENDS_LIVE}) ORDER BY id DESC")
+LIMIT_READ = (f"SELECT *, {LIMIT_ROUTE_SQL} AS held_route FROM agent_limits WHERE ended IS NULL UNION ALL "
+              f"SELECT *, {LIMIT_ROUTE_SQL} AS held_route FROM agent_limits WHERE id IN (SELECT id FROM limit_ends) "
               f"ORDER BY id DESC")
+
+
+def limit_end_triggers():
+    """The triggers that keep limit_ends equal to LIMIT_ENDS_LIVE: the id of the newest hold that ended of each agent
+    and route. A hold that ends, or comes to another agent or route, takes the place of an older kept one of its agent
+    and route; a kept one that leaves (another agent or route, no end any more, its delete) gives its place to the
+    newest other hold of its old agent and route that ended (agent_limit_agent: the holds of one agent). Each step reads
+    the kept ids, one for each agent and route, and only the give of a kept one reads the holds of its agent: the give
+    starts from OLD's kept row (CROSS JOIN keeps that order), because SQLite tested `OLD.id IN (kept ids)` once for each
+    hold of the agent, at each end of an open hold too (R24's validation, 3 December 2026: 4.9 times the SQLite steps at
+    25,000 tasks as at 250 for an agent with a hold for each 100 tasks). A known limit: the route of a row from before
+    the route column comes from its task's needs (LIMIT_ROUTE_SQL), and no trigger follows a later change of those
+    needs."""
+    def route(ref):
+        return LIMIT_ROUTE_SQL.replace("agent_limits.task", f"{ref}.task").replace("COALESCE(route",
+                                                                                   f"COALESCE({ref}.route")
+
+    def kept_of(ref, compare):
+        """The kept ids of ref's agent and route below or above its id: from the kept ids (CROSS JOIN keeps that
+        order), not from every hold of the agent."""
+        return (f"SELECT l.id FROM limit_ends k CROSS JOIN agent_limits l ON l.id=k.id WHERE l.agent={ref}.agent AND "
+                f"{route('l')}={route(ref)} AND l.id{compare}{ref}.id")
+
+    take = (f"DELETE FROM limit_ends WHERE NEW.ended IS NOT NULL AND id IN ({kept_of('NEW', '<')}); "
+            f"INSERT OR IGNORE INTO limit_ends(id) SELECT NEW.id WHERE NEW.ended IS NOT NULL AND NOT EXISTS "
+            f"({kept_of('NEW', '>')});")
+    give = (f"INSERT OR IGNORE INTO limit_ends(id) SELECT MAX(l.id) FROM limit_ends k CROSS JOIN agent_limits l WHERE "
+            f"k.id=OLD.id AND l.agent=OLD.agent AND l.ended IS NOT NULL AND l.id<>OLD.id AND "
+            f"{route('l')}={route('OLD')} GROUP BY l.agent; "
+            f"DELETE FROM limit_ends WHERE id=OLD.id;")
+    bodies = {"insert": ("AFTER INSERT ON agent_limits WHEN NEW.ended IS NOT NULL", take),
+              "update": ("AFTER UPDATE OF ended, agent, route, task ON agent_limits", give + " " + take),
+              "delete": ("AFTER DELETE ON agent_limits", give)}
+    return {f"cursor_limit_ends_{name}": f"CREATE TRIGGER cursor_limit_ends_{name} {when} BEGIN {body} END"
+            for name, (when, body) in bodies.items()}
 
 
 def limit_reads(read):
     """({(agent, route): its newest open limit}, {(agent, route): when its newest limit that ended ended}) in one read
     of agent_limits (LIMIT_READ), with `read` (q, or read_rows outside the lock): the agents' views and task_since take
     both from the one read of the state (AgentReads). The route is the hold's (limit_route): only the primary route's
-    hold is the agent's own (active_limit)."""
+    hold is the agent's own (active_limit). The kept ids of the newest ended holds only while this process installed
+    their triggers (cursor_on)."""
     limits, ends = {}, {}
-    for r in read(LIMIT_READ):
+    for r in read(LIMIT_READ if cursor_on() else LIMIT_READ_LIVE):
         key = (r["agent"], r["held_route"])
         if r["ended"] is None:
             limits.setdefault(key, r)
@@ -14684,7 +14740,7 @@ def held_task_limit(t, held, task=True, usage=NOT_READ):
     return limit_view(lim, task)
 
 
-def task_since(parks, reads=None, task_id=None):
+def task_since(parks, reads=None, task_id=None, limits=None):
     """Owner API 1.237: by task, since when each open task is in the state that the owner's apps show for it, in the
     order of the mark that the Mac app draws on its row: a hold that is not released, since it was set; a usage limit
     of its agent that holds it (task_limit), since it began (or since the task was made, when that was later); a
@@ -14698,8 +14754,8 @@ def task_since(parks, reads=None, task_id=None):
     hub gave to the task, a reminder fired or a park that a turn ended, a hold released, and the end of a usage limit
     of its agent. The apps say it on a task's row in the card of its job ("2 h ago"; the owner, 19 November 2026:
     "show its name too and the time it's been in that state"). reads: the state's AgentReads, whose one read of
-    agent_limits gives the limits (limit_reads), else None for a read of its own. read_rows: it is read inside the
-    state's own hold of the lock."""
+    agent_limits gives the limits (limit_reads), else None for a read of its own; limits: limit_reads' answer that a
+    delta read once for all of its tasks (cursor_task). read_rows: it is read inside the state's own hold of the lock."""
     rows = read_rows(f"SELECT id, owner, needs, state, created, started, waiting_on, stalled_since, nudge_level, "
                      f"nudged_at, missing_since FROM tasks WHERE {OPEN_TASK}" + (" AND id=?" if task_id is not None else ""),
                      (task_id,) if task_id is not None else ())
@@ -14720,7 +14776,8 @@ def task_since(parks, reads=None, task_id=None):
     marks = ",".join("?" * len(ids))
     held = {h["task"]: h["t"] for h in read_rows(f"SELECT task, MAX(created) AS t FROM holds WHERE state<>'released' "
                                                  f"AND task IN ({marks}) GROUP BY task", ids)}
-    open_limits, unlimited = (reads.held, reads.held_ends) if reads is not None else limit_reads(read_rows)
+    open_limits, unlimited = (reads.held, reads.held_ends) if reads is not None else \
+        limits if limits is not None else limit_reads(read_rows)
     # the routes whose hold holds a task (needs_limit): the agent's own, and for a screen task also its screen route's
     def routes(r):
         screen = (r["owner"], "screen")         # needs_route: only where a screen hold has a row, from the state's read
@@ -14857,10 +14914,13 @@ def task_turns(task_id=None):
     A task whose attempt has no turn yet (its session starts) is not here, and neither is a task of a helper that sends
     no turn records: nothing is known of them, and an app goes on by the task's state. The apps showed each task in
     state working as work: on the first fleet, on 13 November 2026, 19 tasks were in that state, 12 of them parked on
-    a reminder, and one had work that ran. read_rows: it is read inside the state's own hold of the lock."""
+    a reminder, and one had work that ran. read_rows: it is read inside the state's own hold of the lock. The words of
+    the index task_open (OLDER_OPEN), which holds the tasks that have not ended: without them each snapshot read every
+    task (R24's audit, 3 December 2026)."""
     out = {}
     for r in read_rows("SELECT a.task, a.turn FROM attempts a JOIN tasks t ON t.id=a.task AND t.attempt=a.attempt "
-                       "WHERE t.state='working' AND a.turn IS NOT NULL" + (" AND t.id=?" if task_id is not None else ""),
+                       f"WHERE t.state='working' AND t.{OLDER_OPEN} AND a.turn IS NOT NULL"
+                       + (" AND t.id=?" if task_id is not None else ""),
                        (task_id,) if task_id is not None else ()):
         try:
             state = json.loads(r["turn"])
@@ -14935,7 +14995,7 @@ def turn_ended_after(agent, ended=None, reads=None, stops=None):
     stop = (reads.stops if reads is not None else stops if stops is not None else chat_stops_newest(agent)).get(agent)
     stopped = stop["asked"] if stop and chat_stop_over(stop) else None
     if not ended and stopped is None or (
-            read_row(f"SELECT 1 FROM agent_limits WHERE agent=? AND {AGENT_HOLD_SQL} LIMIT 1", (agent,))
+            read_row(f"SELECT 1 FROM agent_limits WHERE +agent=? AND {AGENT_HOLD_SQL} LIMIT 1", (agent,))
             if reads is None else agent in reads.limits):     # its own limit: its chat runs on its own route
         return None
     row = read_row("SELECT MAX(u.created) AS created FROM ui_requests u JOIN events e ON e.id=u.event_id "
@@ -46569,8 +46629,25 @@ def slot_fill():
         out)
 
 
+# A goal's measured tokens: the sum of the totals of its sessions, each pair (agent, session id) once, which a session
+# record of a task of the goal and of that agent names (DISTINCT), and the newest report time of them. This is the read
+# of every goal from the rows themselves; it reads every session record of every task (thread_session_of), so the
+# state reads the sums that the hub keeps (goal_token_sums, goal_token_triggers), and this read fills them at a start
+# that installs their triggers (state_cursor_schema).
+GOAL_TOKENS_LIVE = ("SELECT s.goal_id goal, SUM(st.total) total, COUNT(*) n, MAX(st.reported) at FROM session_tokens st "
+                    "JOIN (SELECT DISTINCT t.goal_id, t.owner, json_extract(te.data, '$.session_id') sid FROM tasks t "
+                    "JOIN thread_events te ON te.task=t.id AND te.type='session' WHERE t.goal_id IS NOT NULL) s "
+                    "ON st.agent=s.owner AND st.session_id=s.sid GROUP BY s.goal_id")
+
+
 def goal_tokens(goal_id):
-    """(measured tokens of the goal's task sessions, newest report time), or (None, None) before any report."""
+    """(measured tokens of the goal's task sessions, newest report time), or (None, None) before any report. From the
+    kept sum (goal_token_sums) while this process installed its triggers (cursor_on): the goal delta of each stream read
+    every session record of every task, and every task with a step, 101 times as many SQLite steps at 25,000 tasks as at
+    250 (R24's audit, 3 December 2026)."""
+    if cursor_on():
+        row = q1("SELECT total, at FROM goal_token_sums WHERE goal=?", (goal_id,))
+        return (int(row["total"]), row["at"]) if row else (None, None)
     row = q1("SELECT SUM(st.total) total, MAX(st.reported) at FROM session_tokens st JOIN "
              "(SELECT DISTINCT t.owner, json_extract(te.data, '$.session_id') sid FROM tasks t "
              "JOIN thread_events te ON te.task=t.id AND te.type='session' WHERE t.goal_id=?) s "
@@ -46580,13 +46657,105 @@ def goal_tokens(goal_id):
 
 def all_goal_tokens():
     """goal_tokens of every goal, in one read: {goal: (tokens, newest report time)}, and no entry for a goal before
-    any report. Each read of goal_tokens reads every session event of every task (its index), so the Mac app's read of
-    every goal every 3 seconds (GET /ui/state) read them once for each goal, under the hub's lock (11 November 2026)."""
-    rows = q("SELECT s.goal_id goal, SUM(st.total) total, MAX(st.reported) at FROM session_tokens st JOIN "
-             "(SELECT DISTINCT t.goal_id, t.owner, json_extract(te.data, '$.session_id') sid FROM tasks t "
-             "JOIN thread_events te ON te.task=t.id AND te.type='session' WHERE t.goal_id IS NOT NULL) s "
-             "ON st.agent=s.owner AND st.session_id=s.sid GROUP BY s.goal_id")
+    any report. Each read of goal_tokens read every session event of every task (its index), so the Mac app's read of
+    every goal every 3 seconds (GET /ui/state) read them once for each goal, under the hub's lock (11 November 2026).
+    From the kept sums while their triggers are this process's (cursor_on), as goal_tokens."""
+    rows = q("SELECT goal, total, at FROM goal_token_sums" if cursor_on() else GOAL_TOKENS_LIVE)
     return {r["goal"]: (int(r["total"]), r["at"]) for r in rows if r["total"] is not None}
+
+
+def goal_token_triggers():
+    """The triggers that keep goal_token_sums equal to GOAL_TOKENS_LIVE, one row for each goal with a measured session:
+    `total`, `n` (its pairs that have a reading) and `at`. A pair (agent, session) joins a goal when a session record of
+    a task of the goal and agent first names it, or the task takes the goal or the agent later (a session record can
+    come before or after the session's first reading, and a rename moves tasks.owner and session_tokens.agent one table
+    at a time); it leaves when no such record names it any more. A reading adds what its total grew by. Each step reads
+    the records of one session (thread_session_of) or of one task (its UNIQUE index), never every goal task. Known
+    limits, which no write of the hub makes (R24's readers, 3 December 2026): no step lowers `at`, so it stays the
+    newest time that it was after the pair that gave it left the goal (a reading's delete, a task that moves to another
+    goal or agent, a session record that moves or goes) and after a reading's `reported` went back (the hub's is the
+    time of its reading); a session id that a record's JSON gives as a number matches no reading here (a CAST would take
+    the index away), as in the hub's other joins of session records (each runtime writes a string); and no trigger
+    follows tasks.needs or reads a row's time. The hub deletes no session record, reading or task, moves no task to
+    another goal, and moves tasks.owner and session_tokens.agent together (rename_rows). To keep `at` exact when a pair
+    leaves, a trigger would read every pair of the goal again."""
+    sid = "json_extract({}.data, '$.session_id')"
+    upsert = " ON CONFLICT(goal) DO UPDATE SET total=total+excluded.total, n=n+excluded.n, at=MAX(at, excluded.at)"
+
+    def pair_in(goal, agent, session, but=""):
+        """Whether a session record of a task of `goal` and of `agent` names `session`; `but` leaves one out."""
+        return (f"EXISTS (SELECT 1 FROM thread_events e JOIN tasks o ON o.id=e.task WHERE e.type='session' AND "
+                f"{sid.format('e')}={session} AND o.goal_id={goal} AND o.owner={agent}{but})")
+
+    def goals_of(agent, session):
+        """The goals whose pairs hold (agent, session)."""
+        return (f"SELECT t.goal_id FROM thread_events e JOIN tasks t ON t.id=e.task WHERE e.type='session' AND "
+                f"{sid.format('e')}={session} AND t.owner={agent} AND t.goal_id IS NOT NULL")
+
+    def record_in(ref, but):
+        """A session record `ref` (NEW) joins the goal of its task: its reading is added when no other record named
+        the pair."""
+        return (f"INSERT INTO goal_token_sums(goal,total,n,at) SELECT t.goal_id, st.total, 1, st.reported FROM tasks t "
+                f"JOIN session_tokens st ON st.agent=t.owner AND st.session_id={sid.format(ref)} WHERE "
+                f"{ref}.type='session' AND t.id={ref}.task AND t.goal_id IS NOT NULL AND NOT "
+                f"{pair_in('t.goal_id', 't.owner', sid.format(ref), but)}{upsert};")
+
+    def record_out(ref, but):
+        """A session record `ref` (OLD) leaves: its reading is taken off when no other record names the pair."""
+        goals = (f"SELECT t.goal_id FROM tasks t JOIN session_tokens st ON st.agent=t.owner AND "
+                 f"st.session_id={sid.format(ref)} WHERE {ref}.type='session' AND t.id={ref}.task AND "
+                 f"t.goal_id IS NOT NULL AND NOT {pair_in('t.goal_id', 't.owner', sid.format(ref), but)}")
+        return (f"UPDATE goal_token_sums SET total=total-(SELECT st.total FROM tasks t JOIN session_tokens st ON "
+                f"st.agent=t.owner AND st.session_id={sid.format(ref)} WHERE t.id={ref}.task), n=n-1 WHERE goal IN "
+                f"({goals}); DELETE FROM goal_token_sums WHERE n<=0 AND goal=(SELECT goal_id FROM tasks WHERE "
+                f"id={ref}.task);")
+
+    def task_sessions(task, goal, agent, but=""):
+        """The session ids of a task's records whose pair (agent, session) no other record of `goal` names."""
+        return (f"SELECT {sid.format('r')} FROM thread_events r WHERE r.task={task} AND r.type='session' AND NOT "
+                f"{pair_in(goal, agent, sid.format('r'), but)}")
+
+    def task_out(task):
+        """A task with OLD's goal and agent left that goal (another goal or agent, or its delete)."""
+        gone = f"st.agent=OLD.owner AND st.session_id IN ({task_sessions(task, 'OLD.goal_id', 'OLD.owner')})"
+        return (f"UPDATE goal_token_sums SET total=total-(SELECT COALESCE(SUM(st.total), 0) FROM session_tokens st "
+                f"WHERE {gone}), n=n-(SELECT COUNT(*) FROM session_tokens st WHERE {gone}) WHERE goal=OLD.goal_id; "
+                f"DELETE FROM goal_token_sums WHERE n<=0 AND goal=OLD.goal_id;")
+
+    pair_old, pair_new = goals_of("OLD.agent", "OLD.session_id"), goals_of("NEW.agent", "NEW.session_id")
+    reading_out = (f"UPDATE goal_token_sums SET total=total-OLD.total, n=n-1 WHERE goal IN ({pair_old}); "
+                   f"DELETE FROM goal_token_sums WHERE n<=0 AND goal IN ({pair_old});")
+    reading_in = (f"INSERT INTO goal_token_sums(goal,total,n,at) SELECT DISTINCT t.goal_id, NEW.total, 1, NEW.reported "
+                  f"FROM thread_events e JOIN tasks t ON t.id=e.task WHERE e.type='session' AND "
+                  f"{sid.format('e')}=NEW.session_id AND t.owner=NEW.agent AND t.goal_id IS NOT NULL{upsert};")
+    task_in = (f"INSERT INTO goal_token_sums(goal,total,n,at) SELECT NEW.goal_id, s, c, m FROM (SELECT "
+               f"SUM(st.total) s, COUNT(*) c, MAX(st.reported) m FROM session_tokens st WHERE NEW.goal_id IS NOT NULL "
+               f"AND st.agent=NEW.owner AND st.session_id IN "
+               f"({task_sessions('NEW.id', 'NEW.goal_id', 'NEW.owner', ' AND o.id<>NEW.id')})) WHERE c>0{upsert};")
+    moved = "(OLD.goal_id IS NOT NEW.goal_id OR OLD.owner IS NOT NEW.owner)"
+    bodies = {
+        "record_insert": ("AFTER INSERT ON thread_events WHEN NEW.type='session'",
+                          record_in("NEW", " AND e.id<>NEW.id")),
+        "record_delete": ("AFTER DELETE ON thread_events WHEN OLD.type='session'", record_out("OLD", "")),
+        "record_update": ("AFTER UPDATE OF task, type, data ON thread_events WHEN OLD.type='session' OR "
+                          "NEW.type='session'", record_out("OLD", " AND e.id<>OLD.id") + " " +
+                          record_in("NEW", " AND e.id<>NEW.id")),
+        "task_update": (f"AFTER UPDATE OF goal_id, owner ON tasks WHEN {moved} AND (OLD.goal_id IS NOT NULL OR "
+                        "NEW.goal_id IS NOT NULL)", task_out("NEW.id") + " " + task_in),
+        "task_delete": ("AFTER DELETE ON tasks WHEN OLD.goal_id IS NOT NULL", task_out("OLD.id")),
+        # (a new task of a goal whose id names records already: those of a deleted task with the same id)
+        "task_insert": ("AFTER INSERT ON tasks WHEN NEW.goal_id IS NOT NULL", task_in),
+        "reading_insert": ("AFTER INSERT ON session_tokens", reading_in),
+        "reading_update": ("AFTER UPDATE OF total, reported ON session_tokens WHEN OLD.agent IS NEW.agent AND "
+                           "OLD.session_id IS NEW.session_id AND (OLD.total IS NOT NEW.total OR OLD.reported IS NOT "
+                           "NEW.reported)",
+                           f"UPDATE goal_token_sums SET total=total+NEW.total-OLD.total, at=MAX(at, NEW.reported) "
+                           f"WHERE goal IN ({pair_new});"),
+        "reading_moved": ("AFTER UPDATE OF agent, session_id ON session_tokens WHEN OLD.agent IS NOT NEW.agent OR "
+                          "OLD.session_id IS NOT NEW.session_id", reading_out + " " + reading_in),
+        "reading_delete": ("AFTER DELETE ON session_tokens", reading_out)}
+    return {f"cursor_goal_tokens_{name}": f"CREATE TRIGGER cursor_goal_tokens_{name} {when} BEGIN {body} END"
+            for name, (when, body) in bodies.items()}
 
 
 def budget_use(g):
@@ -58010,7 +58179,7 @@ def w1_sent_sweep(t0):
     lives in this process; after a start of the hub it goes on from the pass of the outcome's last look, by the looks
     that its kv row keeps (reader A's S-a and R3-M1 of piece 3): the next look comes the whole gap after the start, so
     a miss counts as late only after its full wait, and frequent releases delay the settle by at most one gap."""
-    marks = ",".join("?" * len(TERMINAL))
+    marks = ",".join("?" * len(TERMINAL))       # the unknown outcomes of the checker by the index state_outcome_checker
     rows = q(f"SELECT o.id FROM outcomes o JOIN tasks t ON t.id=o.task WHERE o.state='unknown' AND o.checker=? AND "
              f"t.state IN ({marks}) ORDER BY o.id", (W1_CHECKER, *TERMINAL))
     passes = W1_SENT["passes"]
@@ -84072,7 +84241,9 @@ def manager_flag_update(t0):
         if pending:
             # Its helper told it the line twice, at two idle points, and it took neither (C5's untaken report).
             untaken = float(kv_get(f"untaken:{mgr}:manager") or 0)
-            read = q1("SELECT MAX(read_at) m FROM events WHERE agent=?", (mgr,))["m"] or 0
+            # its newest read: one entry of the index state_event_read, which its words name (read_at IS NOT NULL);
+            # without them each pass read every event of the manager (R24's audit, 3 December 2026)
+            read = q1("SELECT MAX(read_at) m FROM events WHERE agent=? AND read_at IS NOT NULL", (mgr,))["m"] or 0
             # a sign-in of its runtime that ended done after that report starts its session again, whose line is new
             runtime = (agents().get(mgr) or {}).get("runtime")
             if untaken >= pending and untaken > max(read, limit_ended(mgr), switch_ended(mgr)) and \
@@ -86616,8 +86787,11 @@ RESERVED_AGENT_NAMES = ("owner", "hub")
 # The OS user an agent keeps on a Linux server after a rename (team.json "user"): the fleet-<name> of the name it
 # had when it was installed, at most 32 characters, as hubsetup.agent_user makes one.
 AGENT_OS_USER = re.compile(r"fleet-[a-z][a-z0-9-]{1,25}")
-SSH_USER = re.compile(r"^[A-Za-z_][A-Za-z0-9._-]{0,31}$")
-REVISION = re.compile(r"^[0-9a-f]{7,40}$")
+# \Z here too (Door's `$` triage of 3 December 2026): with .match, "root\n" and "<commit>\n" passed validate_status,
+# validate_team and ui_team_reload. No caller needs a final newline: git_kit strips its output, and the helper's
+# reports, ui_team_access and the join strip or check their values with fullmatch first.
+SSH_USER = re.compile(r"^[A-Za-z_][A-Za-z0-9._-]{0,31}\Z")
+REVISION = re.compile(r"^[0-9a-f]{7,40}\Z")
 _revision_cache = {"at": 0.0, "value": None, "folder": None}       # kit_revision's last reading, and of which checkout
 _revision_turn = threading.Lock()       # kit_revision's count of readings begun and kept; held for no read
 
@@ -108456,9 +108630,13 @@ def cursor_triggers():
     # A usage reading comes every 30 seconds in the area `activity`: its agent's row, read at the next frame.
     watch("agent_usage", [ident("agents", "name")],
           when={"update": "OLD.data IS NOT NEW.data OR OLD.name IS NOT NEW.name"})
-    # A hold of a usage limit: its agent's row, and each open task of the agent, whose `limit` and `since` it sets.
+    # A hold of a usage limit: its agent's row, and each open task of the agent, whose `limit` and `since` it sets. In
+    # the order of their ids, which SQLite reads from the index of the open tasks of an agent (task_owner_open): without
+    # an order it took the index of every task of the agent (task_owner_state), at each write of a hold (R24's Scale
+    # test, 3 December 2026: 75 times the SQLite steps at 25,000 tasks as at 250).
     watch("agent_limits", [ident("agents", "agent"), ident("tasks", "task"),
-                           ("tasks", "id", f" FROM tasks WHERE owner=@.agent AND state NOT IN {ENDED_STATES}")])
+                           ("tasks", "id", f" FROM tasks WHERE owner=@.agent AND state NOT IN {ENDED_STATES} "
+                                           "ORDER BY id")])
     # account_problem: the turns and the machine checks of every agent on one account. The mark names the agent whose
     # turn or check it was, and cursor_delta adds the agents that share its account (team.json, not SQLite).
     watch("machine_checks", [ident("accounts", "agent")])
@@ -108524,6 +108702,16 @@ def cursor_triggers():
             clause = f"UPDATE OF {columns_of}" if event == "update" else event
             name = f"cursor_count_{table}_{event}"
             triggers[name] = f"CREATE TRIGGER {name} AFTER {clause} ON {table} BEGIN {' '.join(steps)} END"
+    # The phone's counts of all the messages and all the reports (mobile_counts, mobile_state): a COUNT(*) of each read
+    # every row of its table in each phone frame (R24's audit, 3 December 2026). An insert and a delete move them.
+    for table, field in (("ui_requests", "messages"), ("owner_reports", "reports")):
+        for event, change in (("insert", 1), ("delete", -1)):
+            name = f"cursor_count_{table}_{event}"
+            triggers[name] = (f"CREATE TRIGGER {name} AFTER {event} ON {table} BEGIN INSERT INTO "
+                              f"state_counts(kind,scope,n) VALUES('{field}','',{change}) "
+                              "ON CONFLICT(kind,scope) DO UPDATE SET n=n+excluded.n; END")
+    triggers.update(goal_token_triggers())
+    triggers.update(limit_end_triggers())
     return triggers
 
 
@@ -108560,10 +108748,39 @@ def state_cursor_schema():
                 ("state_need_secret", "needs(id) WHERE secret IS NOT NULL AND json_valid(secret)"),
                 ("state_goal_event", "goals(event_id) WHERE event_id IS NOT NULL"),
                 ("state_about_id", f"ui_requests(({CURSOR_ABOUT_ID})) WHERE about IS NOT NULL"),
-                ("state_job_link", "tasks(job) WHERE job IS NOT NULL")):
+                ("state_job_link", "tasks(job) WHERE job IS NOT NULL"),
+                # R24's audit (3 December 2026), the reads of each frame and of each 5-second pass of the timers that
+                # read the whole history. Each index is partial on a term of those reads, or on a table with no other
+                # index of its column; state_event_read holds each event that was read, most of `events` (one entry more
+                # at each read mark). A comparison of the plans of each SQL text of hub.py that plans as written (2,723;
+                # 589 more texts are parts of a statement or take words at run time, and R24's validation planned 186 of
+                # those with IN lists of 3 and 40 values) with and without them found no read that it moves onto a
+                # longer path. CREATE INDEX IF NOT EXISTS keeps an index whose words a later release changes: such a
+                # change gives the index a new name, and drops the old one here. The reads: the parts of a step of a
+                # plan (step_parts, open_step_parts, all_step_parts), a goal's plan and spends (goal_view), the open
+                # usage-limit holds (LIMIT_READ, end_limits) and the ended ones that no pass resumed yet (end_limits),
+                # the newest read time of an agent's events (manager_flag_update: every event of the manager at each
+                # pass while a message waits) and the unknown outcomes of one checker (w1_sent_sweep).
+                ("state_task_step", "tasks(step, id) WHERE step IS NOT NULL"),
+                ("state_goal_steps", "goal_steps(goal, n)"),
+                ("state_goal_spends", "spends(goal)"),
+                # (in the order of their ids, which an agent's newest open hold and the delta's read of the holds
+                # take with no sort: active_limit, LIMIT_READ)
+                ("state_limit_open", "agent_limits(ended, id) WHERE ended IS NULL"),
+                ("state_limit_unresumed", "agent_limits(id) WHERE ended IS NOT NULL AND resumed IS NULL"),
+                ("state_event_read", "events(agent, read_at) WHERE read_at IS NOT NULL"),
+                # (and the runs of each event: SQLite takes state_event_read for the wake-ups that the manager read
+                # since its session began (save_provenance), and then reads the runs of each of those events here,
+                # in place of every run of every wake-up rule)
+                ("state_run_event", "trigger_runs(event_id) WHERE event_id IS NOT NULL"),
+                ("state_outcome_checker", "outcomes(checker, id) WHERE state='unknown'")):
             DB.execute(f"CREATE INDEX IF NOT EXISTS {name} ON {clause}")
         DB.execute("CREATE TABLE IF NOT EXISTS state_counts(kind TEXT,scope TEXT,n INTEGER NOT NULL,"
                    "PRIMARY KEY(kind,scope)) WITHOUT ROWID")
+        # What the triggers keep for reads that would read the whole history (goal_token_triggers, limit_end_triggers)
+        DB.execute("CREATE TABLE IF NOT EXISTS goal_token_sums(goal INTEGER PRIMARY KEY, total INTEGER NOT NULL, "
+                   "n INTEGER NOT NULL, at REAL)")
+        DB.execute("CREATE TABLE IF NOT EXISTS limit_ends(id INTEGER PRIMARY KEY)")
         want = cursor_triggers()
         want["cursor_ended"] = ("CREATE TRIGGER cursor_ended AFTER INSERT ON state_changes "
                                 "WHEN NEW.entity_kind='ended' BEGIN UPDATE state_cursor_meta SET ended_seq=NEW.seq; END")
@@ -108579,12 +108796,21 @@ def state_cursor_schema():
             if have.get(name) != sql:
                 DB.execute(sql)
         if have != want:
+            # Once, at a start whose triggers are new here: records of before them, of a hub that took them away (an
+            # older release), or a restored copy of either. Each later write moves what they keep.
             DB.execute("DELETE FROM state_counts")
             DB.execute(f"INSERT INTO state_counts SELECT 'tasks_open','',count(*) FROM tasks WHERE {OPEN_TASK}")
             DB.execute(f"INSERT INTO state_counts SELECT 'tasks_open','agent:' || owner,count(*) FROM tasks "
                        f"WHERE owner IS NOT NULL AND {OPEN_TASK} GROUP BY owner")
             DB.execute("INSERT INTO state_counts SELECT 'needs_open','',count(*) FROM needs "
                        "WHERE answer IS NULL AND later_until IS NULL")
+            DB.execute("INSERT INTO state_counts SELECT 'messages','',count(*) FROM ui_requests")
+            DB.execute("INSERT INTO state_counts SELECT 'reports','',count(*) FROM owner_reports")
+            DB.execute("DELETE FROM goal_token_sums")
+            DB.execute(f"INSERT INTO goal_token_sums(goal,total,n,at) SELECT goal, total, n, at FROM "
+                       f"({GOAL_TOKENS_LIVE}) WHERE total IS NOT NULL")
+            DB.execute("DELETE FROM limit_ends")
+            DB.execute(f"INSERT INTO limit_ends(id) {LIMIT_ENDS_LIVE}")
         boot = CHANGE["boot"]
         if have != want or DB.execute("SELECT boot FROM state_cursor_meta").fetchone()[0] != boot:
             DB.execute("INSERT INTO state_changes(entity_kind,entity_key,op,updated_at) VALUES('reset','state','reset',?)",
@@ -108634,18 +108860,20 @@ def cursor_seq():
     return read_row("SELECT MAX(seq) AS seq FROM state_changes")["seq"] if cursor_on() else 0
 
 
-def cursor_task(row, mobile):
+def cursor_task(row, mobile, limits=None):
+    """limits: limit_reads' (open holds, ends) of this delta, which it reads once for all of its tasks."""
     tid = row["id"]
+    limits = limits or limit_reads(read_rows)
     task = {k: row[k] for k in MOBILE_HEAD} if mobile else dict(row)
     task["title"] = owner_task_title(row)       # W1 4: a run's card name, as the whole state gives it
-    task["limit"] = held_task_limit(row, limit_reads(read_rows)[0], task=not mobile)
+    task["limit"] = held_task_limit(row, limits[0], task=not mobile)
     parks = {}
     if row["live_path"] and row["live_path"].startswith(PARKED_PATH) and row["state"] not in TERMINAL:
         park = parked(tid)
         if park:
             parks[tid] = task["parked_until"] = park["due"]
     if not mobile:
-        since = task_since(parks, task_id=tid)
+        since = task_since(parks, task_id=tid, limits=limits)
         if tid in since:
             task["since"] = since[tid]
         task["from_conversation"] = conversation_opened(tid, lambda i: row if i == tid else read_row(
@@ -108658,8 +108886,9 @@ def cursor_task(row, mobile):
     return task
 
 
-def cursor_value(kind, key, task_before, befores, mobile):
-    """The row as it belongs to this snapshot shape. None removes a deleted or out-of-window row."""
+def cursor_value(kind, key, task_before, befores, mobile, limits=None):
+    """The row as it belongs to this snapshot shape. None removes a deleted or out-of-window row. limits: a function
+    that gives limit_reads' answer of this delta, read at its first call (cursor_delta)."""
     if kind == "agents":
         config = agents().get(key)
         return agent_view(key, config) if config else None
@@ -108690,7 +108919,8 @@ def cursor_value(kind, key, task_before, befores, mobile):
         return None
     if kind == "tasks":
         closed = row["state"] is None or row["state"] in TERMINAL
-        return None if closed and (mobile or row["id"] < task_before) else cursor_task(row, mobile)
+        return None if closed and (mobile or row["id"] < task_before) else \
+            cursor_task(row, mobile, limits() if limits else None)
     if kind == "needs":
         if row["answer"] is not None and (mobile or 0 <= row["id"] < befores.get(kind, 0)):
             return None
@@ -108720,9 +108950,7 @@ def cursor_mobile_fields(keys, names, at):
     for name in sorted(names & agents().keys()):
         counted = read_row("SELECT n FROM state_counts WHERE kind='tasks_open' AND scope=?", ("agent:" + name,))
         heads.append(mobile_agent(name, agents()[name], open_count=counted[0] if counted else 0))
-    counts = dict(read_rows("SELECT kind,n FROM state_counts WHERE scope=''"))
-    counts.update(messages=read_row("SELECT COUNT(*) FROM ui_requests")[0],
-                  reports=read_row("SELECT COUNT(*) FROM owner_reports")[0])
+    counts = dict(read_rows("SELECT kind,n FROM state_counts WHERE scope=''"))     # messages and reports too
     fields = {"mobile_agents": heads, "mobile_counts": counts}
     def page_patch(table, where, cap, touched, render):
         order = [r[0] for r in reversed(read_rows(
@@ -108836,10 +109064,16 @@ def cursor_delta(query):
             changes.append(dict(kind="header", key="owner_asks", value=owner_asks_rows(at)))
         # Machines have their own owner-only route. Only the public agent row belongs in this response.
         keys = {("agents" if k in ("machines", "chat_agent") else k, key) for k, key in keys if k not in ("mobile_agent", "ended", "answered", "asks", "header", "accounts", "task_window")}
+        delta_limits = []   # the usage-limit holds of this delta: one read for all of its tasks
+
+        def limits():
+            if not delta_limits:
+                delta_limits.append(limit_reads(read_rows))
+            return delta_limits[0]
         for kind, key in sorted(keys):
             if mobile and kind in ("agents", "goals", "responsibilities", "permissions", "steers", "notes"):
                 continue
-            value = cursor_value(kind, key, before, befores, mobile)
+            value = cursor_value(kind, key, before, befores, mobile, limits)
             item = dict(kind=kind, key=key)
             if value is None:
                 answer["tombstones"].append(item)

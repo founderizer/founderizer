@@ -658,8 +658,12 @@ u=${1#*=}
 x=${u#fleet-}
 b=fleet-browser-$x
 [ "${#b}" -le 32 ] || b=fbr-$x
-exec 8>/run/fleet-browser-install.lock
-flock -x 8
+# root's lock (ports.install_lock); the wait ends before the hub's call of this helper does (120 s, server.py)
+mkdir -p /run/fleet-browser-guard
+chmod 0700 /run/fleet-browser-guard
+exec 8>>/run/fleet-browser-guard/install.lock
+chmod 0600 /run/fleet-browser-guard/install.lock
+flock -w 90 -x 8 || { echo "fleet-agent-user: another browser install or removal held the install lock for 90 s: nothing was changed" >&2; exit 75; }
 if [ "${1%%=*}" = --remove-browser ]; then
   admin=/usr/local/lib/fleet-vault/browser-ports.py
   [ -f "$admin" ] || admin=/usr/local/lib/fleet-browser/ports.py
@@ -739,8 +743,12 @@ def helper_script():
             "u=${1#--remove=}\n"
             'if [ "$u" != "$1" ]; then\n'
             'if [ -f /usr/local/lib/fleet-vault/browser-ports.py ]; then\n'
-            '  exec 8>/run/fleet-browser-install.lock\n'
-            '  flock -x 8\n'
+            '  mkdir -p /run/fleet-browser-guard\n'
+            '  chmod 0700 /run/fleet-browser-guard\n'
+            '  exec 8>>/run/fleet-browser-guard/install.lock\n'
+            '  chmod 0600 /run/fleet-browser-guard/install.lock\n'
+            '  flock -w 90 -x 8 || { echo "fleet-agent-user: another browser install or removal held the install lock'
+            ' for 90 s: $u is not removed" >&2; exit 75; }\n'
             '  /usr/bin/python3 -I /usr/local/lib/fleet-vault/browser-ports.py browser-remove "$u"\n'
             'fi\n'
             "%(remove)s\n"
@@ -843,8 +851,7 @@ def sudoers_text(service_user):
 def upgrade_browser_helper():
     """The root sweep upgrades only the agent helper, browser guard and its service permissions."""
     import ports
-    with open("/run/fleet-browser-install.lock", "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with ports.install_lock():          # root's own folder, a wait that ends (Door's lock fix of 3 December 2026)
         # Keep the service account of the original installation. It can differ from 'fleet'.
         sudoers = pathlib.Path(SUDOERS).read_text(encoding="utf-8")
         users = re.findall(r"^([a-z_][a-z0-9_-]{0,31}) ALL=\(root\) NOPASSWD: " + re.escape(HELPER) + "$",

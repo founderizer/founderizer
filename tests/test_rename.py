@@ -536,6 +536,23 @@ class Rename(Servers):
                 hub.validate_team(bad)
         self.assertIsNone(hub.AGENT_NAME.match("scout\n"))
         self.assertTrue(hub.AGENT_NAME.match("scout"))
+        # The same `$` in the SSH user and the revision rules (Door's triage of 3 December 2026), through their callers
+        machine = "vps"                                        # the fixture's machine with an access entry
+        for user in ("root\n", "root"):
+            team = json.loads(json.dumps(hub.TEAM))
+            team["access"] = {machine: {"ssh_user": user}}
+            if user == "root":
+                hub.validate_team(team)
+                continue
+            with self.assertRaisesRegex(ValueError, "invalid ssh_user", msg=user):
+                hub.validate_team(team)
+        for good, bad, said in (({"revision": "a" * 40}, {"revision": "a" * 40 + "\n"}, "revision must be a commit id"),
+                                ({"access": {"user": "root"}}, {"access": {"user": "root\n"}}, "access.user must be"),
+                                ({"agents": {"scout": {"user": "fleet-scout"}}},
+                                 {"agents": {"scout": {"user": "fleet-scout\n"}}}, "agents")):
+            hub.validate_status(good)
+            with self.assertRaisesRegex(ValueError, said, msg=bad):
+                hub.validate_status(bad)
 
 
 class Columns(unittest.TestCase):

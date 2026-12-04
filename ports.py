@@ -1044,6 +1044,71 @@ BROWSER_GROUP = "fleet-browsers"
 BROWSER_PINS = "/sys/fs/bpf/founderizer-browser"
 # the SHA-256 of the code whose guard runs now: load_browser_guard writes it, guard_of_this_code reads it
 BROWSER_LOADED = "/run/fleet-browser-guard.loaded"
+# root's folder of the browser's locks (0700), the guard's and the install lock: no other user opens a file in it
+BROWSER_LOCKS = "/run/fleet-browser-guard"
+BROWSER_LOCK_WAIT = 300     # seconds that root waits for another load or removal before it refuses
+
+
+def guard_lock(folder=None, wait=None):
+    """**One guard load or browser removal at a time, and only root can hold the lock** (root_lock). Its limits: a
+    browser start whose unit has a shorter start limit (systemd's 90 s) fails at that limit, with no words; a hold of
+    the old /run/fleet-browser-guard.lock that a user took before this release stays until a reboot (the new code
+    never takes it), and a load of the old code that waits on it runs when the holder lets it go: it loads the old
+    guard after the new one and records the old code, so the old guard runs until the next load of this code (a
+    browser start's browser-check, a start or reload of the ports unit, or browser-setup); a stuck old reload of the
+    browser ports unit (oneshot, no time limit) makes the new code's reload wait behind it too (a written limit)."""
+    return root_lock("lock", BROWSER_LOCK_WAIT if wait is None else wait,
+                     "another load or removal held the browser guard's lock for {wait} s: nothing was loaded; the "
+                     "next browser start tries again", folder)
+
+
+def install_lock(folder=None, wait=None):
+    """**One browser install, removal or helper upgrade at a time** (root_lock), taken before guard_lock, never after
+    it: the helper's shell (hubsetup.browser_runtime_script and the --remove= path, with a wait of 90 s that ends
+    before the hub's call of the helper does) and the root sweep's upgrade take it. The old
+    /run/fleet-browser-install.lock was 0644, so any user of the host could hold every install for ever.
+    Its limit: the Mac's and the PC's removal step only waits on the old path until their twin run moves it (their
+    vectors are one file): a user who holds that file makes the step say lock-busy after 60 s, and the step's wait for
+    a pending install passes at once (the removal itself takes this lock in the helper)."""
+    return root_lock("install.lock", BROWSER_LOCK_WAIT if wait is None else wait,
+                     "another browser install or removal held the install lock for {wait} s: nothing was changed",
+                     folder)
+
+
+@contextlib.contextmanager
+def root_lock(name, wait, busy, folder=None):
+    """A lock that only root can hold, with a wait that ends. flock takes an exclusive lock on a descriptor that is
+    only open to read, so a lock file that another user can read lets that user hold it for ever (the old locks in
+    /run were 0644 under root's umask: an agent with a shell could run `flock <it> sleep infinity`). The lock is in a
+    folder of root's alone, made 0700 and made so again, with a new path, because a chmod takes back no descriptor
+    that a user holds already. Root's wait has a limit: after it the call refuses with `busy`, so a browser start, a
+    unit or an install fails with words and never hangs."""
+    folder = folder or BROWSER_LOCKS
+    with contextlib.suppress(FileExistsError):
+        os.mkdir(folder, 0o700)
+    at = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        info = os.fstat(at)
+        if info.st_uid != os.geteuid():
+            raise Refused(f"{folder} is not root's own folder: nothing takes a lock in it")
+        if stat.S_IMODE(info.st_mode) != 0o700:
+            os.fchmod(at, 0o700)
+        fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=at)
+    finally:
+        os.close(at)
+    try:
+        end = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= end:
+                    raise Refused(busy.format(wait=wait)) from None
+                time.sleep(0.2)
+        yield
+    finally:
+        os.close(fd)
 
 
 def code_at_import():
@@ -1544,8 +1609,7 @@ def browser_setup(agent):
 
 
 def load_browser_guard(loaded=BROWSER_LOADED):
-    with open("/run/fleet-browser-guard.lock", "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with guard_lock():
         if not os.path.ismount("/sys/fs/bpf"):
             subprocess.run(["mount", "-t", "bpf", "-o", "nosuid,nodev,noexec", "bpf", "/sys/fs/bpf"], check=True)
         rows, steps, kept = browser_assignments(BROWSER_ROWS)
@@ -1636,8 +1700,7 @@ def browser_remove(agent):
         if path.startswith(UNITS + "/") and os.path.exists(path):
             subprocess.run(["systemctl", "stop", os.path.basename(path)], check=True)
     if uid is not None:
-        with open("/run/fleet-browser-guard.lock", "w") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        with guard_lock():
             if os.path.isfile(BROWSER_ROWS):
                 rows, steps, kept = browser_assignments(BROWSER_ROWS)
                 browser_guard([(None if owner == uid else owner, cdp, vnc) for owner, cdp, vnc in rows],
