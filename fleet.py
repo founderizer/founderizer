@@ -610,7 +610,7 @@ def session_env(agent, conf, kind, place=None, closed=False, attempt=None, windo
     attempt: the attempt of a task session, so that a later one gets its clones' facts (attempt_note). window: the
     task's window (T-<id>), whose GitHub tokens the helper renews from a file of SESSIONS (tokens_file)."""
     if closed or shell_off(conf):
-        return integration_env(agent, conf, {}, closed=True) if kind == "task" else {}
+        return integration_env(agent, conf, {}, closed=True, window=window) if kind == "task" else {}
     keys = read_env(agent, conf, kind)
     later = dict({"attempt": attempt} if attempt else {}, **({"window": window} if window else {}))
     return dict(keys, **(integration_env(agent, conf, keys, place, **later) if kind == "task" else {}))
@@ -1822,12 +1822,13 @@ def integration_env(agent, conf, keys=None, place=None, closed=False, attempt=No
     no repository or GitHub token. attempt: a later attempt of the task gets, for each clone that the task has, a
     snapshot ref and one line of facts in FLEET_GITHUB_NOTE (attempt_note). window: the task's window (T-<id>): its
     tokens also go into a file of SESSIONS, which FLEET_GIT_TOKENS_FILE names and the helper renews before they end
-    (tokens_file, Helper.renew_tokens)."""
+    (tokens_file, Helper.renew_tokens); the hub reads the task in the request, and a run of work for one person gets
+    nothing (hub.helper_integrations)."""
     mine = checkout_conf(agent)
     if conf.get("role") not in ("worker", "lead") or not (mine.get("tools") or (mine.get("repos") and not closed)):
         return {}
     try:
-        code, data = http("POST", f"/helper/integrations/{agent}", {}, timeout=90)
+        code, data = http("POST", f"/helper/integrations/{agent}", {"task": window} if window else {}, timeout=90)
     except (OSError, ValueError):
         code, data = 0, {}
     if code != 200 or not isinstance(data, dict) or not isinstance(data.get("repos"), dict):
@@ -4040,8 +4041,9 @@ def closed_task_command(agent, conf, prompt, task, needs, attempt, generation, s
     if text is None:
         raise Refused("a session whose Shell box is off starts only with its rules, its profile and its knowledge "
                       "files in its start, and this start has not got them")
-    # a step's system text names no server, repository or token of the agent's (R7b)
-    if not bare:
+    # a step's system text names no server, repository or token of the agent's (R7b), and neither does a run's of work
+    # for one person ("knowledge": false): no FLEET_GITHUB_NOTE line of a repository or a tool (Hub core's NIT N2)
+    if knowledge:
         text += github_text(values, tools + ([WEB_SERVER] if paged else []))
     first = ["--append-system-prompt-file", session_file(agent, task, "md", text)]
     words = ["env", f"FLEET_ATTEMPT={attempt}", f"FLEET_GENERATION={generation}", f"FLEET_HUB={HUB}",
@@ -4085,8 +4087,10 @@ def locked_codex_task(agent, conf, prompt, task, needs, attempt, generation, ses
     if closed.get("servers"):
         print(time.strftime("%H:%M:%S"), f"the MCP servers {', '.join(map(str, closed['servers']))[:200]} are left out "
                                          f"of {task}: a locked Codex session loads the Fleet server alone", flush=True)
-    # "knowledge": false (a run of a duty with a person, Needs-you's W1): no knowledge file in the start
-    text = stable_text(agent, "system", rules, skills=False, knowledge=closed.get("knowledge") is not False) \
+    # "knowledge": false (a run of a duty with a person, Needs-you's W1): no knowledge file in the start, and no
+    # FLEET_GITHUB_NOTE line of a repository (Hub core's NIT N2), as closed_task_command's Claude form
+    knowledge = closed.get("knowledge") is not False
+    text = stable_text(agent, "system", rules, skills=False, knowledge=knowledge) \
         if stable_start(conf, needs, opening, rules) else None
     if text is None:
         raise Refused("a session whose Shell box is off starts only with its rules, its profile and its knowledge "
@@ -4098,7 +4102,7 @@ def locked_codex_task(agent, conf, prompt, task, needs, attempt, generation, ses
     # 1 on the flip)
     return locked_codex_command(agent, conf, runner_window(task, attempt),
                                 f"{HUB}/mcp/{agent}/{generation}/{task}/{attempt}", token,
-                                text + github_text(dict(env or {}), []), prompt, version,
+                                text + (github_text(dict(env or {}), []) if knowledge else ""), prompt, version,
                                 records=os.path.join(HOME, f"screen-{session}.jsonl"),
                                 # the Web box's search, named by the hub's start and held to the agent's own boxes,
                                 # as Claude's closed form takes only the built-in tools of its boxes (Door's SHOULD)
