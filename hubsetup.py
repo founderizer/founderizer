@@ -651,7 +651,13 @@ def browser_runtime_script():
     browser-setup makes (ports.browser_account: `fleet-browser-<agent>`, or `fbr-<agent>` past 32 bytes) then gets
     the sub-id repair of an agent user (_SUBID_REPAIR_PY, as user_script runs it): useradd's own pick of its sub-ids,
     the lowest free gap, can be a range that root's record still holds for another agent this boot, so `made` has
-    that pick checked as a new range in the run that made the user."""
+    that pick checked as a new range in the run that made the user. The copy holds every module that its fleet.py
+    imports at its start: the browser's units and browser-control run that fleet.py (`python3 -Es`, its folder first on
+    the path), so a module that the list leaves out stops each of them at import (R18's runner_io, until 3 December
+    2026). A release before R18 has no runner_io.py, and its fleet.py imports none, so the copy takes it only where the
+    release's tree has it (`git ls-tree`, whose read error stops the install). The copy's `.files` names its list: a
+    folder of another list (an earlier helper's, which a root step had not yet replaced when the floor moved) is made
+    again, never kept because it is there."""
     return r"""PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 u=${1#*=}
@@ -674,19 +680,27 @@ base=/usr/local/lib/fleet-browser-releases
 lib=/usr/local/lib/fleet-browser
 rev=$(cat /usr/local/lib/fleet-vault/release-floor)
 printf '%s' "$rev" | grep -qxE '[0-9a-f]{40,64}' || exit 4
+files="fleet.py threads.py usage.py acp_programs.py runner_io.py lifecycle.py desktop.py onboard.py ports.py"
 install -d -m 755 "$base"
-if [ ! -d "$base/$rev" ]; then
+if [ "$(cat "$base/$rev/.files" 2>/dev/null || :)" != "$files" ]; then
   tmp=$(mktemp -d "$base/.install-XXXXXX")
-  trap 'rm -rf -- "$tmp"' EXIT
-  for f in fleet.py threads.py usage.py acp_programs.py lifecycle.py desktop.py onboard.py ports.py; do
+  trap 'rm -rf -- "$tmp" "$tmp.old"' EXIT
+  has_runner_io=$(env -i PATH="$PATH" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_REPLACE_OBJECTS=1 \
+    git -C /usr/local/lib/fleet-vault/source.git ls-tree --name-only "$rev" -- runner_io.py)
+  for f in $files; do
+    if [ "$f" = runner_io.py ] && [ -z "$has_runner_io" ]; then
+      continue
+    fi
     env -i PATH="$PATH" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_REPLACE_OBJECTS=1 \
       git -C /usr/local/lib/fleet-vault/source.git cat-file blob "$rev:$f" > "$tmp/$f"
     test -s "$tmp/$f"
     chmod 644 "$tmp/$f"
   done
   printf '{"agents":{},"hub":""}\n' > "$tmp/team.json"
-  chmod 644 "$tmp/team.json"
+  printf '%s\n' "$files" > "$tmp/.files"
+  chmod 644 "$tmp/team.json" "$tmp/.files"
   chmod 755 "$tmp"
+  [ ! -e "$base/$rev" ] || mv -T "$base/$rev" "$tmp.old"
   mv -T "$tmp" "$base/$rev"
 fi
 last=$(readlink "$lib" || :)

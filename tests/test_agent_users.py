@@ -9,6 +9,7 @@ The per-user readings of `fleet.py verify` are in test_verify.AgentUsers, and th
 test_servers.ServerService. A real Ubuntu with systemd is the only place the users themselves are made; the lane's
 note says what that run proved.
 """
+import ast
 import os
 from pathlib import Path
 import re
@@ -129,16 +130,9 @@ class Helper(unittest.TestCase):
                           f"repair fleet-writer {hubsetup.AGENT_GROUP} made",
                           f"repair fleet-writer {hubsetup.AGENT_GROUP}"])
 
-    def test_the_browser_user_that_browser_setup_made_gets_the_sub_id_repair_of_an_agent_user(self):
-        """R05 with R06: browser-setup's useradd makes the agent's browser user (ports.browser_account:
-        `fleet-browser-<agent>`, `fbr-<agent>` past 32 bytes) with useradd's own pick of sub-ids, the lowest free gap,
-        which can be a range that root's record holds for another agent this boot. So after browser-setup the helper
-        runs the repair of an agent user for it, with `made` in the run that made it. Believable bugs: no repair, and
-        the browser user shares host UIDs with a moved agent's user namespace; a repair of the agent's user or of the
-        short name of a long agent's browser user; or `made` on each run, which checks a kept range again."""
-        long = "fleet-" + "a" * 26                      # the longest agent user that the helper takes
-        browsers = {agent: ports.browser_account(agent) for agent in ("fleet-writer", long)}
-        self.assertEqual(browsers[long], "fbr-" + "a" * 26)
+    def browser_branch(self, browsers):
+        """The helper's `--browser=` branch, with each of its paths in self.tmp: browser-setup and the sub-id repair
+        write what they get to the log, git gives "blob" for each file of the release, and the floor is all zeros."""
         repair, setup, subuid, rows, floor = (self.tmp / name for name in ("repair", "setup", "subuid", "rows", "floor"))
         repair.write_text(f'#!/bin/sh\nprintf "%s\\n" "repair $*" >> {self.log}\n')
         cases = "".join(f'  {agent}) printf "%s\\n" {browser} >> {self.there};;\n' for agent, browser in browsers.items())
@@ -170,6 +164,18 @@ class Helper(unittest.TestCase):
             self.assertIn(old, text)
             text = text.replace(old, str(new))
         self.script.write_text(text)
+
+    def test_the_browser_user_that_browser_setup_made_gets_the_sub_id_repair_of_an_agent_user(self):
+        """R05 with R06: browser-setup's useradd makes the agent's browser user (ports.browser_account:
+        `fleet-browser-<agent>`, `fbr-<agent>` past 32 bytes) with useradd's own pick of sub-ids, the lowest free gap,
+        which can be a range that root's record holds for another agent this boot. So after browser-setup the helper
+        runs the repair of an agent user for it, with `made` in the run that made it. Believable bugs: no repair, and
+        the browser user shares host UIDs with a moved agent's user namespace; a repair of the agent's user or of the
+        short name of a long agent's browser user; or `made` on each run, which checks a kept range again."""
+        long = "fleet-" + "a" * 26                      # the longest agent user that the helper takes
+        browsers = {agent: ports.browser_account(agent) for agent in ("fleet-writer", long)}
+        self.assertEqual(browsers[long], "fbr-" + "a" * 26)
+        self.browser_branch(browsers)
         for agent in ("fleet-writer", "fleet-writer", long):
             code, said = self.run_helper("--browser=" + agent)
             self.assertEqual(code, 0, said)
@@ -202,6 +208,61 @@ class Helper(unittest.TestCase):
         added = self.lines()[len(before):]
         self.assertEqual(code, 0, said)
         self.assertLess(added.index("flock -w 90 -x 8"), added.index("admin browser-remove fleet-writer"))
+
+    def test_the_browser_copy_of_a_release_before_runner_io_installs_and_a_folder_of_another_list_is_made_again(self):
+        """A release before R18 (1 December 2026) has no runner_io.py, and its fleet.py imports none: its copy is made
+        without it, and the install goes on. A folder of another list (`.files`), as an earlier helper made it before
+        a root step replaced that helper, is made again, never kept because it is there; a folder of this list stays,
+        and no folder of a run is left. Believable bugs: runner_io.py asked of every release, so the install of such a
+        floor stops (the helper runs with `set -eu`); a folder kept because it is there, or because it has a list, so
+        the browser's units of that floor stop at import until the floor moves again; a folder made again at each
+        install, whose copy is gone for a moment each time."""
+        self.browser_branch({"fleet-writer": "fleet-browser-writer"})
+        git, releases = self.stubs / "git", self.tmp / "releases"
+        folder = releases / ("0" * 40)
+        git.write_text('#!/bin/sh\ncase "$*" in *ls-tree*) exit 0;; *:runner_io.py) exit 1;; esac\necho blob\n')  # none
+        code, said = self.run_helper("--browser=fleet-writer")
+        self.assertEqual(code, 0, said)
+        self.assertEqual((folder / "fleet.py").read_text(), "blob\n")
+        self.assertFalse((folder / "runner_io.py").exists())
+        listed = (folder / ".files").read_text()
+        (folder / ".files").write_text(listed.replace(" runner_io.py", ""))     # an earlier helper's list
+        git.write_text('#!/bin/sh\necho blob\n')                                # the floor's release has runner_io.py
+        code, said = self.run_helper("--browser=fleet-writer")
+        self.assertEqual(code, 0, said)
+        self.assertEqual((folder / "runner_io.py").read_text(), "blob\n")
+        (folder / "kept").write_text("")
+        code, said = self.run_helper("--browser=fleet-writer")
+        self.assertEqual(code, 0, said)
+        self.assertTrue((folder / "kept").exists())
+        self.assertEqual(os.listdir(releases), ["0" * 40])
+        self.assertEqual(os.readlink(self.tmp / "lib"), str(folder))
+
+    def test_the_browser_copy_holds_every_module_that_its_fleet_py_imports_at_start(self):
+        """The browser install copies a fixed list of the release's files (`files=`, browser_runtime_script), and the
+        agent's browser units and browser-control run fleet.py from that copy. A module that fleet.py, or a file that
+        it imports, imports at its start and that the list leaves out stops each of them at import: no browser and no
+        screen for any agent of that server. Believable bug: a new import at the top of one of them and no word in
+        the list (R18's runner_io, until 3 December 2026)."""
+        listed = re.search(r'\nfiles="([a-z_. ]+)"\n', hubsetup.browser_runtime_script()).group(1).split()
+        local = {path.stem for path in Path(ROOT).glob("*.py")}
+        needed, todo = set(), ["fleet"]
+        while todo:
+            name = todo.pop()
+            if name in needed:
+                continue
+            needed.add(name)
+            nodes = list(ast.parse((Path(ROOT) / f"{name}.py").read_text()).body)
+            while nodes:                                # the module's own statements, not its functions' bodies
+                node = nodes.pop()
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                    continue
+                if isinstance(node, ast.Import):
+                    todo += [alias.name.split(".")[0] for alias in node.names if alias.name.split(".")[0] in local]
+                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module.split(".")[0] in local:
+                    todo.append(node.module.split(".")[0])
+                nodes += ast.iter_child_nodes(node)
+        self.assertLessEqual({f"{name}.py" for name in needed}, set(listed))
 
     def test_it_needs_root_and_does_nothing_without_it(self):
         code, said = self.run_helper("fleet-writer", root=False)
