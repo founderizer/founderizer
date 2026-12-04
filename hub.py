@@ -102116,7 +102116,8 @@ def door_renames(members):
 def door_peer_policy(src):
     """GET /door/peer-policy: the limits on access for the configured door (door_policy_facts), with each server grant
     that resource_grants records and team.json does not give any more as ended (null), and the agents' renames
-    (door_renames). This route supplies no caller identity, host address or key."""
+    (door_renames). This route supplies no caller identity and no host key, and an agent's address here can only end a
+    caller of root's file."""
     door = TEAM.get("door") or {}
     if not door.get("address") or src != door["address"]:
         raise Refusal(403, "this is the door's route")
@@ -102131,7 +102132,11 @@ def door_peer_policy(src):
     # the owner renamed keeps the OS user of its first name, so fleet-<name> alone does not name it
     users = {name: a["user"] for name, a in (TEAM.get("agents") or {}).items()
              if isinstance(a, dict) and isinstance(a.get("user"), str)}
-    return dict(policy, renamed=door_renames(servers), users=users)
+    # where each agent runs: the door ends the caller of an agent that runs elsewhere now, or beside another agent
+    places = TEAM.get("addresses") or {}
+    addresses = {name: places[a["machine"]] for name, a in (TEAM.get("agents") or {}).items()
+                 if a.get("machine") in places}
+    return dict(policy, renamed=door_renames(servers), users=users, addresses=addresses)
 
 
 def door_approvals(src):

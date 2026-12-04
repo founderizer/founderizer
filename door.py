@@ -4238,6 +4238,7 @@ def peer_access(base, peers, users, policy):
     until the owner's Mac writes the file again: a rename is no removal, so it ends none of its access."""
     policy = policy if isinstance(policy, dict) and policy.get("hub") == base.get("hub") else {}
     renamed = policy.get("renamed") if isinstance(policy.get("renamed"), dict) else {}
+    places = policy.get("addresses") if isinstance(policy.get("addresses"), dict) else {}
     holds = policy.get("holds") or {}
     hosts = {}
     never = (base.get("never") or {}).get("hosts") or []
@@ -4263,23 +4264,33 @@ def peer_access(base, peers, users, policy):
         agents[name] = entry
         # The name whose limits count: the entry's own, or the name now of an agent that the owner renamed.
         who = renamed.get(name) if name not in policy.get("servers", {}) and isinstance(renamed.get(name), str) else name
-        own = {"fleet-" + name, "fleet-" + who}
         # An agent made under one name and renamed since keeps its first OS user, which is not fleet-<name> (2 December
-        # 2026: each business operator box of the fleet). Root's file can name it (the entry's "user", which the
-        # owner's Mac read on the box): that user is the agent's own, and gains a business host as fleet-<name> does.
+        # 2026: each business operator box of the fleet). Root's file can pin it (the entry's "user", which the owner's
+        # Mac read on the box): that user alone is then the agent's own, it gains a business host as fleet-<name> does,
+        # and no `users` or `renamed` of the hub gives the entry to another user of a box that the door read.
         pinned = entry.get("user")
         if isinstance(pinned, str) and AGENT_OS_USER.fullmatch(pinned):
-            own.add(pinned)
-        # The OS user that team.json gives the agent (the hub's `users`): only a user of that shape (AGENT_OS_USER)
-        # counts, and it only keeps the address that root's file gives the agent; it never gains a business host
-        # (below), so a hub still cannot widen access.
-        os_users = policy.get("users") if isinstance(policy.get("users"), dict) else {}
-        kept = own | {u for u in (os_users.get(name), os_users.get(who))
-                      if isinstance(u, str) and AGENT_OS_USER.fullmatch(u)}
+            own = kept = {pinned}
+        else:
+            own = {"fleet-" + name, "fleet-" + who}
+            # The OS user that team.json gives the agent (the hub's `users`): only a user of that shape (AGENT_OS_USER)
+            # counts, and it only keeps the address that root's file gives the agent; it never gains a business host
+            # (below), so it cannot widen access.
+            os_users = policy.get("users") if isinstance(policy.get("users"), dict) else {}
+            kept = own | {u for u in (os_users.get(name), os_users.get(who))
+                          if isinstance(u, str) and AGENT_OS_USER.fullmatch(u)}
         old = entry.get("servers") or {}
         allowed = {n: level for n, level in old.items() if n in hosts}
         business, address = entry.get("business"), entry.get("address")
-        if business and business != "fleet" and address:
+        # No caller for an agent that the owner removed, or that the hub has at another address now, with or without a
+        # reading of its box: a new agent there can have the same OS user, and got its databases, accounts and targets.
+        # Nor at the address of two agents, where the door cannot tell the caller (a holder of before keeps its entry).
+        place = places.get(who)
+        if "servers" in policy and who not in policy["servers"] or address and (
+                place and place != address or list(places.values()).count(address) > 1):
+            entry.pop("address", None)
+            allowed = {}
+        elif business and business != "fleet" and address:
             tag = "tag:operator-" + business
             boxes = [(addr, tags) for _, addr, tags in peers if tag in tags and "tag:door" not in tags]
             if (len(boxes) != 1 or boxes[0][0] != address or
@@ -4341,7 +4352,7 @@ def reconcile_peers(door):
     end = time.monotonic() + PEER_SWEEP_BUDGET
     for name, address, tags in peers:
         if time.monotonic() >= end:
-            break       # a box not read this round gains no business host, and keeps what root's file gives it
+            break       # a box not read this round gains no business host, and keeps its other access
         host = hosts.get(name) or {}
         if address not in candidates or host.get("address") != address or "tag:door" in tags or not any(
                 tag.startswith("tag:operator-") for tag in tags):

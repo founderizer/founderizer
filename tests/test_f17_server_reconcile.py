@@ -272,6 +272,30 @@ class DoorPolicy(unittest.TestCase):
         base["agents"]["ops"]["servers"] = {"web": "fix"}
         view = door.peer_access(base, peers, {box: "fleet-stranger"}, policy)
         self.assertEqual((view["agents"]["ops"].get("address"), view["agents"]["ops"]["servers"]), (None, {}))
+        # The pin is the agent's one user, whatever the hub says. An agent that the owner removed, or that runs at
+        # another address now, has no caller, also when the door did not read its box: a new agent with its install
+        # name on that box has the same OS user, and got its databases, accounts and commit targets.
+        stolen = dict(policy, servers={"kim": {}}, renamed={"ops": "kim"},
+                      users={"ops": "fleet-kim", "kim": "fleet-kim"})
+        removed = dict(policy, servers={"shop-devops": {"web": "fix"}}, users={"shop-devops": "fleet-shop-devops"})
+        moved = dict(policy, addresses={"ops": "100.64.0.9"})
+        shared = dict(policy, addresses={"ops": box, "kim": box})
+        mine = {box: "fleet-shop-devops"}
+        for said, words, users in (("another agent's user", stolen, {box: "fleet-kim"}),
+                                   ("fleet-<name> beside a pin", policy, {box: "fleet-ops"}),
+                                   ("removed", removed, mine), ("removed, its box not read", removed, {}),
+                                   ("moved", moved, mine), ("moved, its old box not read", moved, {}),
+                                   ("another agent on its server", shared, {})):
+            view = door.peer_access(base, peers, users, words)
+            self.assertEqual((view["agents"]["ops"].get("address"), view["agents"]["ops"]["servers"]), (None, {}), said)
+        for said, words, users in (("before the first policy", {}, mine),
+                                   ("at the hub's address", dict(policy, addresses={"ops": box, "kim": web}), {})):
+            view = door.peer_access(base, peers, users, words)
+            self.assertEqual(view["agents"]["ops"].get("address"), box, said)
+        holder = dict(base, agents={"ops": {"address": box, "business": "fleet"}})
+        for words in (removed, moved, shared):
+            self.assertNotIn("address", door.peer_access(holder, peers, {}, words)["agents"]["ops"],
+                             "a holder of the fleet's own servers")
         base["agents"]["ops"]["servers"] = {}
         for user in ("root", "fleet-", "fleet-Ops"):
             policy["users"] = {"ops": user}
@@ -282,9 +306,15 @@ class DoorPolicy(unittest.TestCase):
         # the name now: the box keeps its caller and root's servers.
         base["agents"] = {"first": {"address": box, "business": "shop", "servers": {"web": "fix"}}}
         policy.update(servers={"ops": {"web": "fix"}}, renamed={"first": "ops"}, users={"ops": "fleet-shop-devops"})
-        view = door.peer_access(base, peers, {box: "fleet-shop-devops"}, policy)
-        self.assertEqual((view["agents"]["first"].get("address"), view["agents"]["first"]["servers"]),
-                         (box, {"web": "fix"}))
+        pinned = {"agents": {"first": dict(base["agents"]["first"], user="fleet-shop-devops", servers={})}}
+        for said, file, words in (("the hub's user", base, policy),
+                                  ("root's pin", dict(base, **pinned), {k: policy[k] for k in policy if k != "users"})):
+            view = door.peer_access(file, peers, {box: "fleet-shop-devops"}, words)
+            self.assertEqual((view["agents"]["first"].get("address"), view["agents"]["first"]["servers"]),
+                             (box, {"web": "fix"}), said)
+            for place, kept in ((box, box), ("100.64.0.9", None)):
+                view = door.peer_access(file, peers, {box: "fleet-shop-devops"}, dict(words, addresses={"ops": place}))
+                self.assertEqual(view["agents"]["first"].get("address"), kept, "the address of the agent's name now")
 
     def test_a_renamed_agent_keeps_its_access_and_a_removed_one_loses_it(self):
         """rename_agent leaves the old name in root's file until the owner's Mac writes it again. A bug here: the door

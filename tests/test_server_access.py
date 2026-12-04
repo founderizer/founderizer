@@ -179,6 +179,7 @@ class ServerKind(Access):
             self.assertEqual(policy["servers"]["vps"], {"mac-studio": "read", "web-1": None})
             self.assertEqual(policy["renamed"], {"first": "vps", "mid": "vps"})
             self.assertEqual(policy["users"], {"vps": "fleet-first"})
+            self.assertEqual(policy["addresses"]["lead"], "127.0.0.9", "the address of the server lead-box")
         # The Access page shows nothing new: the app gives a server by its business tag (plan C5, "Yes, by business")
         view = self.request("/ui/resources?db=test-generation", source=OWNER)[1]
         self.assertNotIn("server", [k["kind"] for k in view["kinds"]])

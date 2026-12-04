@@ -312,6 +312,7 @@ class ModeAndLock(HostCase):
             time.sleep(0.3)
             spans.append((t0, time.monotonic()))
             return 0, ""
+        ROOT.lock_file(ROOT.LOCK_FILE).close()      # macOS can refuse two threads that make one file at the same time
         with patch.object(ROOT, "run", slow):
             threads = [threading.Thread(target=self.call, args=("restart", unit)) for unit in ("a", "b")]
             for t in threads:
