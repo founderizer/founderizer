@@ -3766,7 +3766,8 @@ class PhoneRecoveryCopy(Devices):
         return self.call("/ui/owner/devices/iphone/recovery", body, **({"source": source} if source else {}))
 
     def test_the_phone_takes_its_copy_once_and_the_hub_keeps_only_the_time(self):
-        """The phone opens its sealed box once and the hub keeps only the time. A late POST of the box that the phone
+        """The phone opens its sealed box once and the hub keeps only the time: no receipt keeps the box either, also
+        none that a hub of before 5 December 2026 wrote. A late POST of the box that the phone
         opened never deletes a box that the Mac sealed after it (owner API 1.436), and a phone of before keeps its
         receipt's body, so its repeat after the release gets its first answer."""
         for wrong in ({"recovery_key": self.KEY, "recovery_binding": self.BINDING},       # the signing key again
@@ -3832,6 +3833,11 @@ class PhoneRecoveryCopy(Devices):
         again = self.call("/ui/owner/devices/iphone/recovery/held", dict(held, request_id=str(uuid.uuid4())),
                           token=got["key"], source=PHONE)
         self.assertEqual((again[0], again[1].get("sealed")), (409, False), again)
+        hub.q("INSERT INTO ui_controls(request_id,route,body,client,created,result) VALUES('old',?,?,'mac',1,'{}')",
+              ("owner/devices/iphone/recovery", json.dumps({"sealed": self.SEALED})))
+        self.assertEqual(hub.migrate(), [])
+        self.assertFalse([r["route"] for r in hub.q("SELECT route, body, result FROM ui_controls")
+                          if self.SEALED in r["body"] + r["result"] or newer in r["body"] + r["result"]])
         status, got = self.enroll_with()                                   # an older build: no recovery key
         self.assertEqual(status, 200, got)
         self.assertEqual((self.phone()["recovery_key"], self.phone()["recovery"]), (None, None))

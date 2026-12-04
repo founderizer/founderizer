@@ -12723,6 +12723,9 @@ def migrate(schema_stepped=False):
              "linked_at IS NOT NULL", problems)
     # and version 1's values were recorded at their own time, so an old link's next run is no first run after it
     sql_step("UPDATE kpi_points SET recorded=at WHERE recorded IS NULL", problems)
+    # the recovery box of a phone (owner feature recovery_copy) that a receipt kept before its digest took its place
+    sql_step("UPDATE ui_controls SET body='{}' WHERE route GLOB 'owner/devices/*/recovery' AND body GLOB '{\"sealed\":*'",
+             problems)
     for statement in [
         "CREATE UNIQUE INDEX IF NOT EXISTS owner_reply_identity ON owner_reports(agent,in_reply_to) WHERE in_reply_to IS NOT NULL",
         "CREATE INDEX IF NOT EXISTS owner_report_turn ON owner_reports(turn) WHERE turn IS NOT NULL",
@@ -113193,9 +113196,13 @@ class Handler(BaseHTTPRequestHandler):
                 raw = b""
             if not 65 + 12 + 16 < len(raw) <= 1024:
                 raise ValueError("sealed is the sealed copy of the recovery code, in base64")
-            return {"sealed": sealed}
+            if secret_hit(sealed):          # command_run reads the body for a login, and the body has no box
+                raise Refusal(422, code="login_as_text")
+            boxes.append(sealed)
+            return {"sealed_sha256": hashlib.sha256(sealed.encode()).hexdigest()}
+        boxes = []                          # the receipt keeps the box's digest alone, and a repeat sends the same box
         return self.ui_command(f"owner/devices/{device}/recovery", read,
-                               lambda body: save_recovery_copy(device, body["sealed"]))
+                               lambda body: save_recovery_copy(device, boxes[0]))
 
     def ui_owner_device_recovery_read(self, device, query):
         """GET /ui/owner/devices/<device>/recovery (owner feature recovery_copy): the sealed copy that waits for that
