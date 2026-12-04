@@ -71908,11 +71908,12 @@ def standing_new_rows(agent, fields, by_task, t0):
     return item
 
 
-def standing_end_rows(r, actor, asked_by, why, t0, by_task=None):
+def standing_end_rows(r, actor, asked_by, why, t0, by_task=None, ref=None):
     """Inside a transaction: item `r` ends. actor is the agent that ended it, or 'owner' for the owner's own end and for
     a person he blocked or removed; asked_by, who asked: 'owner', 'P-<id>' or an agent (AUTONOMY.md P3: the hub records
-    who asked). Its line to the owner, for an item that a person gave (standing_said), and a message to each running
-    session that it steered go with it."""
+    who asked). ref: the message that the end named (M-<n> or CM-<n>), which the log keeps: the hub cannot read whether
+    that message asks for this end, and a later look must find it. Its line to the owner, for an item that a person gave
+    (standing_said), and a message to each running session that it steered go with it."""
     in_transaction("standing_end_rows")
     DB.execute("UPDATE standing SET ended=?, ended_by=?, ended_why=? WHERE id=? AND ended IS NULL",
                (t0, asked_by, why, r["id"]))
@@ -71921,7 +71922,7 @@ def standing_end_rows(r, actor, asked_by, why, t0, by_task=None):
         DB.execute("INSERT INTO owner_reports(text,about,created,agent,in_reply_to) VALUES(?,?,?,?,NULL)",
                    (said, f"standing {iref(r['id'])} of {r['agent']}", t0, manager_name()))
     standing_news_rows(r, lambda reader, apart: standing_end_say(r, why), actor, by_task, t0)
-    log_row(actor, f"ended {iref(r['id'])}, as {asked_by} asked: {why or '-'}")
+    log_row(actor, f"ended {iref(r['id'])}, as {asked_by} asked{f' in {ref}' if ref else ''}: {why or '-'}")
 
 
 def standing_person_rows(pid, why, t0, kept_agents=None):
@@ -74004,9 +74005,11 @@ def t_end_standing(agent, a):
     asked_by = ("owner" if said else agent) if kpi else \
         standing_source(agent, a.get("asked_by"), ending="own" if standing_own(agent, r) else True)[1] \
         if a.get("asked_by") not in (None, "") else agent
+    named = SOURCE_REF.match(str(a.get("asked_by") or ""))      # checked above: the message that this end named
     t0, reads = now(), save_provenance(agent)[1] if kpi else None    # it commits: before
     with transaction():
-        standing_end_rows(r, agent, asked_by, why, t0, task)
+        standing_end_rows(r, agent, asked_by, why, t0, task,
+                          f"{named.group(1).upper()}-{named.group(2)}" if named else None)
         if kpi:
             kpi_change_row(item, agent, f"ended: {why}", t0, reads, None, said)
     standing_seen_here(agent, task, item)

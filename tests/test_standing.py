@@ -652,6 +652,9 @@ class Provenance(Base):
         text, error = self.chat("end_standing", id="I-1", why="The owner asked", asked_by=f"M-{stop}")
         self.assertFalse(error, text)
         self.assertEqual((self.item(1)["ended_by"], self.item(1)["ended_why"]), ("owner", "The owner asked"))
+        # the record names the message: the hub cannot read whether it asks for this end (Door, 4 December 2026)
+        self.assertTrue(hub.q1("SELECT 1 FROM log WHERE agent='hand' AND what=?",
+                               (f"ended I-1, as owner asked in M-{stop}: The owner asked",)))
         # an item of its own (I-2, kept with no source): the chat ends it on its own word, and no refusal sends it to
         # the owner for a yes
         for asked in ("AM-1", f"M-{self.session_says('hand', 'That answer is done.')}"):
