@@ -3433,7 +3433,19 @@ FOLLOW_KEPT = (
     # session's work. The rest of .claude/ goes: the helper writes nothing there, and a session's CLAUDE.md, rules,
     # agents, commands, skills or settings there would steer the next session.
     "/.claude/worktrees/",
+    # the folder of the agent's artifacts: write_page collects pages/<name>/ from the checkout when the agent calls it
+    # (fleet.collect_page), and a later task or a duty changes an artifact in place. A session's work, as outputs/ is,
+    # but only what a version of an artifact can hold by its name, type and place stays there (_prune_pages): a session
+    # that works there reads the rest (a CLAUDE.md, a .claude/ folder, a link). Only the folder at the top: a pages/
+    # folder anywhere else goes as every other file does.
+    "/pages/",
 )
+# The rules of an artifact's files: the helper's collect_page (fleet.py) reads them, and the follow keeps in pages/
+# only what they let through (_prune_pages). The hub keeps its own copy, for its own checks of a version's files.
+PAGE_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+PAGE_DEPTH = 6                          # names below pages/<name>/, the file name included
+PAGE_SEGMENT = re.compile(r"(?!(?i:agents\.md)\Z)[A-Za-z0-9_-][A-Za-z0-9._-]{0,119}")
+PAGE_EXTENSIONS = frozenset(("html", "css", "js", "json", "csv", "txt", "png", "jpg", "webp", "woff2", "svg"))
 # In FOLLOW_DIR: the one folder of the compiled files of the helper and of each program that it starts (fleet.PYCACHE),
 # which each follow empties: a compiled file that a session puts beside a source of the checkout, with the source's
 # time and size in its header, would run in place of the source, and a restore keeps a source that did not change.
@@ -3601,16 +3613,124 @@ class BareFault(str):
     (follow_hub_commit); a fault of the work tree, or a refusal, is a plain str."""
 
 
+class PagesLeft(str):
+    """_restore's reason when only an entry of pages/ stayed that the cleanup could not remove (_prune_pages): the
+    tracked files are the hub's commit, so the follow keeps its record, floor and the session's .git first, and says
+    this reason last."""
+
+
 class NoAnswer(str):
     """A follow's reason when no address of the hub's code answered, a fetch or a listing: the hub's restart or the
     network, a try for later and never a refusal of the commit (server.Service.update keeps the target's try)."""
+
+
+def _git_quoted(path):
+    """`path` as git writes a path with core.quotePath=true, as _restore tells each path: as it is, or in double quotes
+    with C escapes when it holds a control byte, a byte above 0x7e, a double quote or a backslash. So a name that a
+    session made with a newline in it is one line of the follow's, as it is in git's own lines."""
+    raw = os.fsencode(path)
+    if all(0x20 <= b < 0x7f and b not in b'"\\' for b in raw):
+        return path
+    letters = {7: "a", 8: "b", 9: "t", 10: "n", 11: "v", 12: "f", 13: "r", 0x22: '"', 0x5c: "\\"}
+    return '"' + "".join(f"\\{letters[b]}" if b in letters else chr(b) if 0x20 <= b < 0x7f else f"\\{b:03o}"
+                         for b in raw) + '"'
+
+
+# _prune_pages's program, which the follow's `run` starts as the user whose checkout it is, as each git step: a server's
+# service may not open an agent's home at all (server.Service.as_agent). argv: the checkout, then the page rules as JSON
+# (PAGE_NAME, PAGE_SEGMENT, PAGE_EXTENSIONS, PAGE_DEPTH). It prints {"removed": [path], "why": None or why} as JSON.
+PRUNE_PAGES = r"""
+import json, os, re, stat, subprocess, sys, uuid
+
+kit, (name_rule, segment_rule, extensions, depth_max) = sys.argv[1], json.loads(sys.argv[2])
+PAGE_NAME, PAGE_SEGMENT, extensions = re.compile(name_rule), re.compile(segment_rule), set(extensions)
+flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+removed, bin_name, kit_fd, bin_fd, why = [], ".fleet-pages-removed-" + uuid.uuid4().hex, None, None, None
+
+def fault(e, path):
+    return (e.strerror or type(e).__name__) + ": " + repr(path)
+
+def walk(parent, prefix, depth):            # an entry that stays is the first why, and the walk goes on, as git clean
+    global bin_fd, why
+    for entry in sorted(os.listdir(parent)):
+        path = prefix + "/" + entry
+        try:
+            st = os.lstat(entry, dir_fd=parent)
+            if not stat.S_ISDIR(st.st_mode):
+                if (depth < 0 or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or
+                        not PAGE_SEGMENT.fullmatch(entry) or "." not in entry or
+                        entry.rsplit(".", 1)[1] not in extensions):
+                    os.unlink(entry, dir_fd=parent)
+                    removed.append(path)
+            elif PAGE_NAME.fullmatch(entry) if depth < 0 else depth + 1 < depth_max and PAGE_SEGMENT.fullmatch(entry):
+                fd = os.open(entry, flags, dir_fd=parent)
+                try:
+                    walk(fd, path, depth + 1)
+                finally:
+                    os.close(fd)
+            else:
+                if bin_fd is None:
+                    os.mkdir(bin_name, 0o700, dir_fd=kit_fd)
+                    bin_fd = os.open(bin_name, flags, dir_fd=kit_fd)
+                os.rename(entry, str(len(removed)), src_dir_fd=parent, dst_dir_fd=bin_fd)
+                removed.append(path + "/")
+        except OSError as e:
+            why = why or fault(e, path)
+
+try:
+    kit_fd = os.open(kit, flags)
+    try:
+        pages = os.open("pages", flags, dir_fd=kit_fd)
+    except FileNotFoundError:
+        pages = None
+    if pages is not None:
+        try:
+            walk(pages, "pages", -1)
+        finally:
+            os.close(pages)
+except OSError as e:
+    why = why or fault(e, e.filename)
+finally:
+    if bin_fd is not None:
+        os.close(bin_fd)
+        done = subprocess.run(["/bin/rm", "-rf", "--", os.path.join(kit, bin_name)], capture_output=True, timeout=240)
+        if done.returncode != 0 and not why:
+            why = "rm could not remove the folders that were taken out of pages/: " + repr(done.stderr[-200:])
+print(json.dumps({"removed": removed, "why": why}))
+"""
+
+
+def _prune_pages(kit, run):
+    """([path], why) of the entries under pages/ of checkout `kit` that no version of an artifact can hold by their
+    name, type or place, removed: at the top each entry but a real folder whose name is a PAGE_NAME, and below one each
+    link, each file that is not a regular one or has another name too (a hard link: a later version would carry what
+    another program writes to that file), each name that is no PAGE_SEGMENT or, of a file, has no extension of
+    PAGE_EXTENSIONS, and each folder at PAGE_DEPTH. (A file over the size, a file past the count and two names that
+    differ only in case stay: collect_page refuses that version, and none of them is a name or a type that steers a
+    session.) Each path is relative to `kit`, a folder's with a / at its end. Its program (PRUNE_PAGES) runs through
+    `run`, as the checkout's user. It opens each folder by its fd and follows no link (a link goes as a link), so
+    nothing outside pages/ is read or removed. Its walk goes no deeper than PAGE_DEPTH, and a folder that goes is moved
+    out of pages/ by its fd, whole, into one new folder at the top of `kit` that `rm -rf` removes at any depth: a tree
+    of any depth takes no recursion and no fd for each level. `why` is None, or why an entry stayed."""
+    rules = json.dumps([PAGE_NAME.pattern, PAGE_SEGMENT.pattern, sorted(PAGE_EXTENSIONS), PAGE_DEPTH])
+    code, out, err = run([sys.executable, "-I", "-c", PRUNE_PAGES, kit, rules], timeout=300)
+    try:
+        answer = json.loads(out or "")
+        removed, why = answer["removed"], answer["why"]
+    except (TypeError, ValueError, KeyError):
+        return [], f"its program gave no answer (exit {code}): {(err or '').strip()[-200:]!r}"
+    if not (isinstance(removed, list) and all(isinstance(path, str) for path in removed) and
+            (why is None or isinstance(why, str))):
+        return [], "its program gave an answer of another shape"
+    return removed, why
 
 
 def _restore(kit, bare, base, commit, run, tell):
     """Set the tracked tree of checkout `kit`, outputs/ apart, to exactly `commit`'s, from the helper's own bare
     repository and its own index, never the checkout's .git, and remove every other file and folder but outputs/ and
     FOLLOW_KEPT, ignored ones and other repositories too: a session's own, and each one that `base` (the commit that
-    the checkout held) has and `commit` does not. Each path where the checkout differed from `base` is told as one line:
+    the checkout held) has and `commit` does not. In pages/, of FOLLOW_KEPT, only what a version of an artifact can
+    hold stays (_prune_pages). Each path where the checkout differed from `base` is told as one line:
     the path in git's quoting, never its content; the hub's own changes from `base` to `commit` are not told path by
     path. Every untracked file goes, and each .gitattributes is set to base's, before the other files are compared, so
     that no attribute of a session's hides a change. None, or why the files could not be set: a BareFault when git
@@ -3650,6 +3770,10 @@ def _restore(kit, bare, base, commit, run, tell):
         code, _, err = git(*args) if due else (0, "", "")
         if code != 0:
             return f"the checkout's own files could not be taken away before the comparison: {err[-200:]}"
+    # before the comparison too: a .gitattributes there is a dot name. When an entry stays, the tracked files are set
+    # all the same, and the follow then says why it failed.
+    pruned, pruned_why = _prune_pages(kit, run)
+    extra += map(_git_quoted, pruned)
     if changed or extra:
         code, _, err = git("read-tree", base)
         if code != 0:
@@ -3677,6 +3801,8 @@ def _restore(kit, bare, base, commit, run, tell):
         tell(line)
     if len(lines) > FOLLOW_SAID:
         tell(f"and {len(lines) - FOLLOW_SAID} more paths")
+    if pruned_why:
+        return PagesLeft(f"the checkout's own files in pages/ could not be taken away: {pruned_why[-200:]}")
     return None
 
 
@@ -3856,8 +3982,8 @@ def _follow_hub_commit(kit, commit, addresses, run, floor, starts, place, tell):
         (start_problem(bare, commit, starts, _hardened(run, local=True), head=check, floor=floor) if starts else None)
     if problem:
         return problem, False
-    problem = _restore(kit, bare, base, commit, hard, tell)
-    if problem:
+    problem = left = _restore(kit, bare, base, commit, hard, tell)
+    if problem and not isinstance(problem, PagesLeft):
         return problem, isinstance(problem, BareFault)
     # the files are the hub's commit now: skill_rows reads it, the next follow starts from it, the floor follows
     _FOLLOWED[os.path.abspath(kit)] = (bare, commit)
@@ -3872,7 +3998,7 @@ def _follow_hub_commit(kit, commit, addresses, run, floor, starts, place, tell):
             tell(due)
         elif due:
             _pack_later(bare, hard, tell)
-    return None, False
+    return left or None, False
 
 
 def pack_due(bare, run):

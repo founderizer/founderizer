@@ -4829,7 +4829,12 @@ def ask_fresh(door, base, access, keep):
 def fetch_approvals(door):
     """The owner's signed yeses that the hub carries (GET /door/approvals, answered to the door's address only). The
     hub can hold one back, and nothing more: the door checks each signature itself and keeps only the good ones."""
-    access = door.access()
+    # Root's file, and not the view that the tailnet's peers limit it to (Door.access): the modes are kept by root's
+    # names and host keys, as keep_modes keeps them. The view holds no business server before peer_sweep's first round,
+    # after a new policy of the hub, or after a round with no Tailscale read, and settle_modes against it ended each
+    # signed Full access of a business server at each start of the door, which came back at Auto with a new floor (R22,
+    # the owner's fleet, December 2026). A call still meets the peers of now: Door.call and full_access read access().
+    access = door.configured_access()
     hub = access.get("hub") or {}
     if not hub.get("address") or not access.get("owner_keys"):
         return 0

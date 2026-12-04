@@ -3916,7 +3916,7 @@ class AppServers(Access):
 
 
 @unittest.skipUnless(sys.platform == "linux" and os.environ.get("FLEET_R05_CONTAINER") == "1",
-                     "requires a disposable privileged Linux container")
+                     "requires a disposable privileged Linux container (set FLEET_R05_CONTAINER=1)")
 class BrowserBoundary(unittest.TestCase):
     def test_browser_and_vault_as_separate_linux_users(self):
         """Real bind, connect, VNC handshake, profile permissions, filtered CDP and a two-step login.

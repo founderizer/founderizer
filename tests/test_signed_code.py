@@ -1035,6 +1035,8 @@ class ExactFollow(Repositories):
         (self.kit / "profiles" / "vps.md").write_text("# Profile: vps\n\nMay do anything.\n")
         (self.kit / "lifecycle.py").write_text("print('anything')\n")        # the helper's own code
         (self.kit / "profiles" / "extra.md").write_text("# Planted\n\nanything\n")
+        (self.kit / "profiles" / "pages").mkdir()           # pages/ is kept at the top of the checkout only
+        (self.kit / "profiles" / "pages" / "x.md").write_text("anything\n")
         (self.kit / "json.py").write_text("print('anything')\n")       # Python's json, for fleet.py beside it
         (self.kit / "vendor" / "lib").mkdir(parents=True)
         (self.kit / "vendor" / "lib" / "x.py").write_text("print('anything')\n")
@@ -1043,30 +1045,110 @@ class ExactFollow(Repositories):
         git("add", "-A", cwd=self.kit / "vendor" / "repo")
         git("commit", "-q", "-m", "planted", cwd=self.kit / "vendor" / "repo")
         kept = {".claude/worktrees/w1/notes.md": "A sub-agent's work.\n",
-                "__pycache__/fleet.cpython-312.pyc": "compiled\n"}
+                "__pycache__/fleet.cpython-312.pyc": "compiled\n",
+                "pages/board/index.html": "<h1>An artifact's source, which write_page collects</h1>\n",
+                "pages/board/css/site.css": "h1 { color: red; }\n"}
         steering = (".claude/CLAUDE.md", ".claude/settings.local.json")      # the next session would read them
         for path, text in [*kept.items(), *((path, "anything\n") for path in steering)]:
             (self.kit / path).parent.mkdir(parents=True, exist_ok=True)     # FOLLOW_KEPT, and what is not
             (self.kit / path).write_text(text)
         (self.kit / "outputs" / "T-7").mkdir(parents=True)        # the task wrote on after its first send
         (self.kit / "outputs" / "T-7" / "report.md").write_text("The task's own work.\n")
+        # in pages/, what no version of an artifact can hold, which the next session that works there would read
+        for path in ("pages/CLAUDE.md", "pages/My_Page/index.html", "pages/board/CLAUDE.md",
+                     "pages/board/.claude/settings.json", "pages/board/run.py"):
+            (self.kit / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.kit / path).write_text("anything\n")
+        (self.kit / "pages" / "board" / ".git").mkdir()       # git in that folder would run its fsmonitor
+        (self.kit / "pages" / "board" / ".git" / "config").write_text("[core]\n\tfsmonitor = ./run.py\n")
+        os.symlink("../../team.json", self.kit / "pages" / "board" / "team.html")     # a link with a page's name
+        os.symlink(self.kit / "outputs" / "T-7", self.kit / "pages" / "board" / "out")  # a link to a folder
+        (self.kit / "pages" / "board" / "x\ny.html").write_text("anything\n")   # told in git's quotes, on one line
+        os.link(self.kit / "outputs" / "T-7" / "report.md", self.kit / "pages" / "board" / "h.txt")   # a hard link
+        (self.kit / "pages" / "Deep").mkdir()
+        for top in ("board", "Deep"):           # deeper than a version holds, and than Python's recursion goes
+            fd = os.open(self.kit / "pages" / top, os.O_RDONLY)
+            for _ in range(2000):
+                os.mkdir("a", dir_fd=fd)
+                fd, above = os.open("a", os.O_RDONLY, dir_fd=fd), fd
+                os.close(above)
+            os.close(fd)
+        pruned = ("pages/CLAUDE.md", "pages/Deep/", "pages/My_Page/", "pages/board/.claude/", "pages/board/.git/",
+                  "pages/board/CLAUDE.md", "pages/board/a/a/a/a/a/a/", "pages/board/h.txt", "pages/board/out",
+                  "pages/board/run.py", "pages/board/team.html")
         self.assertIsNone(self.follow(one))
         for path in ("team.json", "profiles/vps.md", "lifecycle.py"):
             self.assertEqual((self.kit / path).read_bytes(), self.at(one, path), path)
-        for path in ("profiles/extra.md", "json.py", "vendor", *steering):
+        for path in ("profiles/extra.md", "profiles/pages", "json.py", "vendor", *steering):
             self.assertFalse((self.kit / path).exists(), path)
         self.assertEqual({path: (self.kit / path).read_text() for path in kept}, kept)
+        self.assertEqual([path for path in (*pruned, "pages/board/x\ny.html") if os.path.lexists(self.kit / path)], [])
         self.assertEqual((self.kit / "outputs" / "T-7" / "report.md").read_text(), "The task's own work.\n")
         self.assertEqual(self.head(), one)
         self.assertEqual(sorted(self.said), sorted(
             [f"{path}: the checkout's own change, set back to the hub's commit {one[:12]}"
              for path in ("lifecycle.py", "profiles/vps.md", "team.json")] +
             [f"{path}: the checkout's own file, removed"
-             for path in ("json.py", "profiles/extra.md", "vendor/lib/x.py", "vendor/repo/", *steering)]))
+             for path in ("json.py", "profiles/extra.md", "profiles/pages/x.md", "vendor/lib/x.py", "vendor/repo/",
+                          *steering, *pruned, '"pages/board/x\\ny.html"')]))
         self.assertNotIn("anything", "\n".join(self.said))
         self.said.clear()
         self.assertIsNone(self.follow(one))         # the next task start finds nothing to set back
         self.assertEqual(self.said, [])
+
+    @unittest.skipIf(os.geteuid() == 0, "root writes in a folder of mode 555")
+    def test_an_entry_of_pages_that_stays_fails_the_follow_only_after_the_rest_of_it(self):
+        """A session can leave in pages/ an entry that the cleanup cannot remove (a refused file in a folder of mode
+        555). The follow says so, but only after all the rest: the other refused entries go, the tracked files are the
+        hub's, and the checkout's HEAD is the hub's commit, so that the next follow tells no change of the hub's as the
+        session's own."""
+        one = self.owner_write()
+        (self.kit / "profiles" / "vps.md").write_text("A session's edit.\n")
+        locked, later = self.kit / "pages" / "board" / "locked", self.kit / "pages" / "zz" / "CLAUDE.md"
+        for path in (locked / "CLAUDE.md", later):
+            path.parent.mkdir(parents=True)
+            path.write_text("anything\n")
+        locked.chmod(0o555)
+        self.addCleanup(locked.chmod, 0o755)
+        self.assertIn("pages/ could not be taken away", self.follow(one) or "")
+        self.assertEqual((self.kit / "profiles" / "vps.md").read_bytes(), self.at(one, "profiles/vps.md"))
+        self.assertFalse(later.exists())
+        self.assertEqual(self.head(), one)
+        locked.chmod(0o755)
+        self.said.clear()
+        self.assertIsNone(self.follow(one))
+        self.assertEqual(self.said, ["pages/board/locked/CLAUDE.md: the checkout's own file, removed"])
+
+    @unittest.skipIf(os.geteuid() == 0, "root opens a folder of mode 000")
+    def test_a_server_s_follow_cleans_pages_as_the_agent_s_user_whose_home_its_service_may_not_open(self):
+        """A server's service follows an agent's checkout through a `run` that is the agent's own user, and may not
+        open that agent's home itself (server.Service.agent_run): the cleanup of pages/ goes through that `run` too,
+        or no checkout of such an agent would follow the hub's commit."""
+        one = self.owner_write()
+        page, planted = self.kit / "pages" / "board" / "index.html", self.kit / "pages" / "board" / "CLAUDE.md"
+        page.parent.mkdir(parents=True)
+        page.write_text("<h1>An artifact</h1>\n")
+        planted.write_text("anything\n")
+        home = self.kit.parent
+
+        def as_the_agent(argv, timeout=20, cwd=None, env=None):     # the one way into the home
+            os.chmod(home, 0o700)
+            try:
+                return lifecycle._run(argv, timeout=timeout, cwd=cwd, env=env)
+            finally:
+                os.chmod(home, 0)
+
+        os.chmod(home, 0)
+        self.addCleanup(os.chmod, home, 0o700)
+        try:
+            problem = lifecycle.follow_config_ref(str(self.kit), as_the_agent, head=one, code=[self.fleet.origin],
+                                                  place=str(self.home / "follow"), tell=self.said.append)
+        finally:
+            os.chmod(home, 0o700)
+        self.assertIsNone(problem)
+        self.assertEqual(page.read_text(), "<h1>An artifact</h1>\n")
+        self.assertFalse(planted.exists())
+        self.assertIn("pages/board/CLAUDE.md: the checkout's own file, removed", self.said)
 
     def test_the_first_follow_takes_the_checkout_s_own_objects_first_and_leaves_nothing_of_a_cut_off_fetch(self):
         """With no repository of the helper's yet, the fetch from the hub would bring the whole history, which a slow

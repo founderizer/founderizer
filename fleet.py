@@ -7840,15 +7840,16 @@ def collect_outputs(kit, ref, blobs=False):
 # When an agent writes an artifact (write_page), the hub asks this helper for the files of pages/<name>/ in its
 # checkout. Unlike collect_outputs (which skips bad entries), a symbolic link or non-regular file anywhere in the path
 # refuses the whole version so no file outside pages/<name>/ can ever be read. The name and extension rules match
-# app/vectors/page-box.json.
-PAGE_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+# app/vectors/page-box.json. They are lifecycle's: the follow at each task start keeps in pages/ only what they let
+# through (lifecycle._prune_pages).
+PAGE_NAME = lifecycle.PAGE_NAME
 PAGE_FILES = 100
 PAGE_FILE_MAX = 8 * 1024 * 1024
 PAGE_TOTAL_MAX = 24 * 1024 * 1024
-PAGE_DEPTH = 6                          # path segments below pages/<name>/, the file name included
+PAGE_DEPTH = lifecycle.PAGE_DEPTH
 PAGE_PATH_MAX = 200                     # longest relative path inside pages/<name>/ (page-box.json names.longest)
-PAGE_SEGMENT = re.compile(r"(?!(?i:agents\.md)\Z)[A-Za-z0-9_-][A-Za-z0-9._-]{0,119}")
-PAGE_EXTENSIONS = frozenset(("html", "css", "js", "json", "csv", "txt", "png", "jpg", "webp", "woff2", "svg"))
+PAGE_SEGMENT = lifecycle.PAGE_SEGMENT
+PAGE_EXTENSIONS = lifecycle.PAGE_EXTENSIONS
 PAGE_BAD_NAME = ("its name must use ASCII letters, digits, . _ -, not start with ., be at most 200 characters, "
                  "not be AGENTS.md, and use an allowed extension")
 
