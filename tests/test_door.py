@@ -30,6 +30,7 @@ import posixpath
 import pwd
 import re
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -41,6 +42,7 @@ import time
 import unittest
 import urllib.error
 import urllib.parse
+import urllib.request
 from http.server import ThreadingHTTPServer
 from unittest.mock import patch
 
@@ -766,6 +768,79 @@ class CallerGone(DoorCase):
                 patch.object(door, "vault_sweep", lambda door_: None):
             door.serve(self.door, "127.0.0.1", 18766)
         self.assertEqual(made, [("the door's", ("127.0.0.1", 18766), door.Handler), "served"])
+
+    def test_a_stop_drains_an_open_request_before_the_door_ends(self):
+        """A release restart sends SIGTERM while /record or a call can be in flight: serve() installs a SIGTERM stop
+        handler, closes the socket, and drains open requests before returning, while keeping ThreadingMixIn's
+        daemon_threads=False join behavior intact."""
+        for daemon_mode in (True, False):
+            entered, release, finished, got = threading.Event(), threading.Event(), threading.Event(), []
+
+            class SlowHandler(TestHandler):
+                def do_GET(self):
+                    entered.set()
+                    release.wait(5)
+                    self.answer(200, {"ok": True})
+                    finished.set()
+
+            SlowHandler.door = self.door
+            server = door.DoorServer(("127.0.0.1", 0), SlowHandler)
+            server.daemon_threads = daemon_mode
+            serving = threading.Thread(target=server.serve_forever, daemon=True)
+            serving.start()
+
+            def ask():
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with opener.open(f"http://127.0.0.1:{server.server_port}/ping", timeout=5) as r:
+                    got.append((r.status, json.loads(r.read())))
+
+            client = threading.Thread(target=ask)
+            client.start()
+            try:
+                self.assertTrue(entered.wait(5))
+                server._BaseServer__shutdown_request = True
+                serving.join(5)
+                self.assertFalse(serving.is_alive())
+                threading.Timer(0.05, release.set).start()
+                server.server_close()
+                if daemon_mode:
+                    server.drain(timeout=5.0)
+                self.assertTrue(finished.is_set(), f"daemon_threads={daemon_mode} did not wait for open request")
+            finally:
+                release.set()
+                server._BaseServer__shutdown_request = True
+                serving.join(5)
+                server.server_close()
+                client.join(5)
+            self.assertEqual(got, [(200, {"ok": True})])
+
+        # serve() wires SIGTERM to flip _BaseServer__shutdown_request, calls server_close then drain, and restores SIGTERM
+        prior = signal.getsignal(signal.SIGTERM)
+        events, flagged = [], []
+
+        class FakeServer:
+            def __init__(self, address, handler):
+                self._BaseServer__shutdown_request = False
+
+            def serve_forever(self):
+                events.append("serve_forever")
+                handler = signal.getsignal(signal.SIGTERM)
+                handler(signal.SIGTERM, None)
+                flagged.append(self._BaseServer__shutdown_request)
+
+            def server_close(self):
+                events.append("server_close")
+
+            def drain(self):
+                events.append("drain")
+
+        with patch.object(door, "DoorServer", FakeServer), \
+                patch.object(door, "vault_sweep", lambda door_: None), \
+                patch.object(door, "host_sweep", lambda door_: None), \
+                patch.object(door, "peer_sweep", lambda door_: None):
+            door.serve(self.door, "127.0.0.1", 18766)
+        self.assertEqual((events, flagged), (["serve_forever", "server_close", "drain"], [True]))
+        self.assertIs(signal.getsignal(signal.SIGTERM), prior)
 
 
 class Callers(Served):
@@ -2509,6 +2584,74 @@ class Order(DoorCase):
         self.assertEqual([e["n"] for e in entries], [1, 2, 3])
         self.assertNotIn("secret-looking-bytes", slurp(self.root + door.RECORD_FILE, "r"))
         self.assertEqual(door.Record().last, 3)
+
+    def test_a_large_record_reads_its_last_and_tail_without_scanning_from_byte_zero(self):
+        """Scanning a 64 MB record.jsonl from byte 0 on every start and every /record poll widened each release restart
+        into a ~1.5 s outage window. Record.__init__ and Record.after(n) seek to the tail / target line, tolerate UTF-8
+        and broken lines, and read only a bounded window instead of the whole file."""
+        path = self.root + door.RECORD_FILE
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        raw_lines = []
+        for i in range(1, 61):
+            raw_lines.append((json.dumps({"n": i, "ts": float(i), "caller": "ops-one", "target": "web-1",
+                                          "action": "uptime", "kind": "rule", "outcome": "done",
+                                          "why": f"café — ñ #{i} " + ("x" * 200)},
+                                         sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8"))
+            if i == 30:
+                raw_lines.append(b"not-json-broken-middle-line\n")
+                raw_lines.append(b'{"n": 99, "bad": "\xff"}\n')
+        # a > RECORD_CHUNK (512 B) truncated trailing block forces _read_last() across multiple chunks with carry
+        raw_lines.append(b'{"n": -1}\n{"n": 61, "truncated": "' + (b"z" * 700))
+        with open(path, "wb") as f:
+            f.writelines(raw_lines)
+        size = os.path.getsize(path)
+        self.assertGreater(size, 12000)
+
+        real_open = open
+        counted = []
+
+        class CountingFile:
+            def __init__(self, f):
+                self._f = f
+
+            def read(self, n=-1):
+                data = self._f.read(n)
+                counted.append(len(data))
+                return data
+
+            def readline(self, n=-1):
+                data = self._f.readline(n)
+                counted.append(len(data))
+                return data
+
+            def __iter__(self):
+                for line in self._f:
+                    counted.append(len(line))
+                    yield line
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return self._f.__exit__(*a)
+
+            def __getattr__(self, name):
+                return getattr(self._f, name)
+
+        with patch.object(door, "RECORD_CHUNK", 512), \
+                patch("builtins.open", lambda p, *a, **kw: CountingFile(real_open(p, *a, **kw))):
+            counted.clear()
+            rec = door.Record()
+            self.assertEqual(rec.last, 60)
+            self.assertLess(sum(counted), size // 4)
+            counted.clear()
+            tail = rec.after(59)
+            self.assertEqual([e["n"] for e in tail], [60])
+            self.assertLess(sum(counted), size // 4)
+            for after_n, expected in ((0, [1, 2, 3]), (1, [2, 3, 4]), (29, [30, 31, 32]), (30, [31, 32, 33]),
+                                      (58, [59, 60]), (60, []), (999, [])):
+                self.assertEqual([e["n"] for e in rec.after(after_n, limit=3)], expected, after_n)
+            self.assertEqual(rec.after(0, limit=0), [])
 
     def test_a_caller_s_own_words_are_cut_in_its_line_of_the_record(self):
         """The target and the action of a refused call are the caller's own, as long as a request's body, and a

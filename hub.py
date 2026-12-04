@@ -100085,13 +100085,15 @@ DOOR_WAIT = 30                  # seconds one call to the door may take
 DOOR_READ_EVERY = 60            # seconds between two reads of the door's record
 DOOR_PAGE = 500
 DOOR_COPY_WAIT = DEPOSIT_WAIT   # seconds a sealed copy waits for the door before it goes; the next pass seals it again
-DOOR = {"read_at": 0.0, "error": None}      # what the record timer last saw, in this process only
+DOOR = {"read_at": 0.0, "error": None, "misses": 0}      # what the record timer last saw, in this process only
 # A door that does not answer (the design of 28 November 2026, "told again", row 1; door_down_told): the record of
 # told_mark is in kv, so that a restart of the hub keeps its count and makes no new first tell. door_sweep's reading is
 # its own read of the door, one each DOOR_READ_EVERY, and door_modes_untaken counts the same reads: the first line
 # again comes after about an hour of them, and the gap stops growing at about 7 days (TOLD_START and TOLD_MOST count a
-# Mac's readings, one each 300 s).
+# Mac's readings, one each 300 s). The first tell waits for DOOR_DOWN_MISSES failed reads in a row (two minutes), so a
+# release restart of fleet-door.service does not page the owner.
 DOOR_DOWN_KEY = "door_down_told"
+DOOR_DOWN_MISSES = 2
 DOOR_TOLD_START = 3600 // DOOR_READ_EVERY           # 60 reads
 DOOR_TOLD_MOST = 7 * 86400 // DOOR_READ_EVERY       # 10,080 reads
 # What the line asks the manager to name in its card or task, which then holds the count: "the door" alone is in every
@@ -100099,7 +100101,8 @@ DOOR_TOLD_MOST = 7 * 86400 // DOOR_READ_EVERY       # 10,080 reads
 DOOR_DOWN = "the door does not answer"
 DOOR_DOWN_NAMES = (DOOR_DOWN, DOOR_DOWN.capitalize())
 DOOR_DOWN_LINE = ("[hub] The door does not answer: no host read and no write happens, and no new GitHub token is "
-                  f"made. Raise Needs-you for the owner, and name \"{DOOR_DOWN}\" in it, so that the hub sees it.")
+                  "made. The door runs as a Linux service on its server (not on a Mac or in the Founderizer app). "
+                  f"Raise Needs-you for the owner, and name \"{DOOR_DOWN}\" in it, so that the hub sees it.")
 DOOR_APPROVAL_DAYS = 7          # the days a signed yes is served to the door (door.APPROVAL_DAYS refuses older ones)
 
 
@@ -101732,7 +101735,7 @@ def door_sweep(t0=None):
         return None
     if conf is None:
         if not (TEAM.get("door") or {}).get("address"):
-            DOOR["read_at"] = t0
+            DOOR.update(read_at=t0, error=None, misses=0)
             with LOCK:      # a door that left: a new door that does not answer gets its loud first tell
                 if kv_get(DOOR_DOWN_KEY) is not None:
                     kv_set(DOOR_DOWN_KEY, None)
@@ -101745,9 +101748,13 @@ def door_sweep(t0=None):
     if status != 200 or not isinstance(answer, dict):
         if DOOR["error"] is None:
             DOOR["error"] = t0
-        door_down_told(True, t0)
+            DOOR["misses"] = 1
+        else:
+            DOOR["misses"] = DOOR.get("misses", 0) + 1
+        door_down_told(True, t0, DOOR["misses"])
         return None
     DOOR["error"] = None
+    DOOR["misses"] = 0
     door_down_told(False, t0)
     rows = [e for e in answer.get("entries") or [] if isinstance(e, dict) and isinstance(e.get("n"), int)]
     newest, again = answer.get("last"), next((e for e in rows if e["n"] == last), None) if last else None
@@ -101780,14 +101787,15 @@ def door_sweep(t0=None):
     return len(rows)
 
 
-def door_down_told(down, t0):
+def door_down_told(down, t0, misses=DOOR_DOWN_MISSES):
     """door_sweep's word to the manager of a door that does not answer, at each read of it. door_sweep runs outside
-    LOCK (door_timer), so this takes LOCK for the record's reads and writes. The first read that finds the door down
-    tells the manager, loud, as before, with the record of told_mark in the same transaction: in kv, so a restart of
-    the hub keeps the count and tells nothing new. While the door stays down and the manager has not acted on it, each
-    further read counts, and the line comes again, quiet (told_again): an open card or task of the manager's that
-    names DOOR_DOWN holds the count, and no card of the hub's own door kinds does. The first read that the door
-    answers says that it is back and ends the record."""
+    LOCK (door_timer), so this takes LOCK for the record's reads and writes. The first tell waits for DOOR_DOWN_MISSES
+    failed reads in a row (so a release restart of fleet-door.service does not page the owner), then tells the manager,
+    loud, with the record of told_mark in the same transaction: in kv, so a restart of the hub keeps the count and
+    tells nothing new. While the door stays down and the manager has not acted on it, each further read counts, and
+    the line comes again, quiet (told_again): an open card or task of the manager's that names DOOR_DOWN holds the
+    count, and no card of the hub's own door kinds does. The first read that the door answers says that it is back
+    (only if it had been told down) and ends the record."""
     with LOCK:
         record = told_record(DOOR_DOWN_KEY)
         if not down:
@@ -101797,6 +101805,8 @@ def door_down_told(down, t0):
                     event_rows([(manager_name(), "say", None, "[hub] The door answers again.", None)], t0)
             return
         if record is None or record["fault"] != "down":
+            if misses < DOOR_DOWN_MISSES:
+                return
             with transaction():
                 told_mark(DOOR_DOWN_KEY, "down", t0, t0, start=DOOR_TOLD_START)
                 event_rows([(manager_name(), "say", None, DOOR_DOWN_LINE, None)], t0)

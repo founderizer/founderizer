@@ -1213,7 +1213,7 @@ class DoorTokens(Access):
             {"n": 2, "ts": 2.0, "caller": "vps", "target": "web-1", "action": "install", "kind": "own",
              "outcome": "done", "why": "vps's own call, which it answers for: the host form install",
              "task": "T-41; and words that are no task's code"}], "last": 2})
-        hub.DOOR.update(read_at=0.0, error=None)
+        hub.DOOR.update(read_at=0.0, error=None, misses=0)
         self.assertEqual(hub.door_sweep(t0=100.0), 2)
         self.assertEqual(StubDoor.calls[-1][1:3], ("/record?after=0", "Bearer record-secret"))
         self.assertEqual(hub.q1("SELECT COUNT(*) n FROM door_record")["n"], 2)
@@ -1235,15 +1235,26 @@ class DoorTokens(Access):
         def reads(count, every=100.0):
             for _ in range(count):
                 hub.door_sweep(t0=hub.DOOR["read_at"] + every)
+        # a single failed read (a release restart of fleet-door.service) says nothing and sends no "answers again"
         hub.door_sweep(t0=200.0)
+        self.assertEqual((told(), hub.kv_get(hub.DOOR_DOWN_KEY)), ([], None))
+        StubDoor.answers["/record"] = (200, {"entries": [], "last": 2})
         hub.door_sweep(t0=300.0)
+        self.assertEqual((said(), hub.DOOR["error"]), ([], None))
+        # two failed reads in a row tell the manager once, loud, and name the Linux server (not a Mac)
+        StubDoor.answers["/record"] = (503, {})
+        hub.door_sweep(t0=400.0)
+        self.assertEqual((told(), hub.kv_get(hub.DOOR_DOWN_KEY)), ([], None))
+        hub.door_sweep(t0=500.0)
+        hub.door_sweep(t0=600.0)
         self.assertEqual(told(), [(hub.DOOR_DOWN_LINE, {})])                # once, loud
         self.assertIn('name "the door does not answer" in it', hub.DOOR_DOWN_LINE)
-        hub.DOOR.update(read_at=0.0, error=None)                            # a restart of the hub
-        hub.door_sweep(t0=400.0)
+        self.assertIn("Linux service on its server (not on a Mac", hub.DOOR_DOWN_LINE)
+        hub.DOOR.update(read_at=0.0, error=None, misses=0)                  # a restart of the hub
+        hub.door_sweep(t0=700.0)
         self.assertEqual(len(told()), 1)                                    # no new first tell
         record = json.loads(hub.kv_get(hub.DOOR_DOWN_KEY))
-        self.assertEqual((record["fault"], record["first"], record["seen"]), ("down", 200.0, 2))
+        self.assertEqual((record["fault"], record["first"], record["seen"]), ("down", 500.0, 2))
         reads(hub.DOOR_TOLD_START - 3)
         self.assertEqual(again(), [])                                       # not after 12 reads of a Mac's pace
         reads(1)                                                            # 60 reads: about an hour
@@ -1303,6 +1314,8 @@ class DoorTokens(Access):
         self.assertIsNone(hub.kv_get(hub.DOOR_DOWN_KEY))                    # the next stop is news again
         StubDoor.answers["/record"] = (503, {})
         reads(1)
+        self.assertEqual(len(told()), 1)                                    # one failed read after recovery stays quiet
+        reads(1)
         self.assertEqual(len(told()), 2)
         # a door that left team.json takes its record along: a new door that does not answer is news, loud
         team = self.origin_team()
@@ -1312,6 +1325,8 @@ class DoorTokens(Access):
         self.assertIsNone(hub.kv_get(hub.DOOR_DOWN_KEY))
         team["door"] = door
         self.write_team(team)
+        reads(1)
+        self.assertEqual(len(told()), 2)
         reads(1)
         self.assertEqual((len(told()), told()[-1]), (3, (hub.DOOR_DOWN_LINE, {})))
 
@@ -1326,7 +1341,7 @@ class DoorTokens(Access):
                          "outcome": "done", "why": "a rule call"}, **more)
         made = {"target": "github:acme", "action": "repo-new", "why": "a new private repository"}
         StubDoor.answers["/record"] = (200, {"entries": [line(1, 1.0), line(2, 2.0)], "last": 2})
-        hub.DOOR.update(read_at=0.0, error=None)
+        hub.DOOR.update(read_at=0.0, error=None, misses=0)
         self.assertEqual(hub.door_sweep(t0=100.0), 2)
         StubDoor.answers["/record"] = (200, {"entries": [], "last": 1})        # built again, after its first call
         self.assertEqual(hub.door_sweep(t0=200.0), 0)
@@ -1401,7 +1416,7 @@ class DoorTokens(Access):
              "outcome": "done", "why": "a new private repository", "made": "acme/newapp"},
             {"n": 2, "ts": 2.0, "caller": "vps", "target": "github:acme", "action": "repo-new", "kind": "rule",
              "outcome": "done", "why": "x", "made": "not a name"}], "last": 2})
-        hub.DOOR.update(read_at=0.0, error=None)
+        hub.DOOR.update(read_at=0.0, error=None, misses=0)
         self.assertEqual(hub.door_sweep(t0=100.0), 2)
         self.assertEqual([r["made"] for r in hub.q("SELECT made FROM door_record ORDER BY n")], ["acme/newapp", None])
         team = self.origin_team()

@@ -62,6 +62,7 @@ import platform
 import re
 import secrets
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -244,7 +245,9 @@ TOOL_MAX = 128 * 1024 * 1024    # bytes of one archive of a pinned program
 REBOOT_BACK = 900           # seconds a reboot-class call holds its business while the host comes back
 BODY_MAX = 512 * 1024
 RECORD_PAGE = 500
+RECORD_CHUNK = 65536        # bytes per tail chunk or binary-search window in Record (avoids scanning the whole file)
 RECORD_TEXT = 300           # characters of one field of a record line: a caller's own words are cut to it
+DRAIN_WAIT = 5.0            # seconds serve() waits for open requests after SIGTERM before the process ends
 # Bytes that the door reads of one host's answer. ops-read cuts its own at 256 KiB of text and ops-root at 64 KiB, so
 # no form needs more, and a host that writes more is stopped.
 HOST_OUT_MAX = 2 * 1024 * 1024
@@ -1411,17 +1414,62 @@ def store_answer(docs, kind, store, namespace):
 
 # ---------------------------------------------------------------- the record
 
+def _record_line(raw):
+    """One valid numbered entry from record.jsonl, or None for a blank or broken line."""
+    try:
+        e = json.loads(raw)
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if isinstance(e, dict) and type(e.get("n")) is int and e["n"] > 0:
+        return e
+    return None
+
+
+def _record_line_at(f, pos, limit):
+    """First valid entry starting in [pos, limit) of an open binary record file: (line_start_offset, n) or
+    (limit, None). When pos > 0, skips the partial line containing pos so the returned offset is always a line start."""
+    f.seek(pos)
+    if pos > 0:
+        f.readline()
+    while True:
+        off = f.tell()
+        if off >= limit:
+            return limit, None
+        raw = f.readline()
+        if not raw:
+            return limit, None
+        e = _record_line(raw)
+        if e is not None:
+            return off, e["n"]
+
+
 class Record:
     """One numbered line for each call, never a value, a token or the content. The hub reads it after a number."""
 
     def __init__(self, path=RECORD_FILE):
         self.path, self.lock = path, threading.Lock()
-        self.last = 0
+        self.last = self._read_last()
+
+    def _read_last(self):
+        """Read the highest sequence number from the tail of record.jsonl without scanning the whole file."""
         with contextlib.suppress(OSError):
-            with open(P(path), "rb") as f:
-                for line in f:
-                    with contextlib.suppress(ValueError):
-                        self.last = max(self.last, json.loads(line)["n"])
+            with open(P(self.path), "rb") as f:
+                f.seek(0, os.SEEK_END)
+                pos = f.tell()
+                carry = b""
+                while pos > 0:
+                    start = max(0, pos - RECORD_CHUNK)
+                    f.seek(start)
+                    buf = f.read(pos - start) + carry
+                    pos = start
+                    lines = buf.split(b"\n")
+                    carry = lines.pop(0) if pos > 0 else b""
+                    for raw in reversed(lines):
+                        if raw:
+                            e = _record_line(raw)
+                            if e is not None:
+                                return max(0, e["n"])
+        return 0
 
     def add(self, **entry):
         # A field can hold a caller's own words (the target and the action of a call that the door refuses), as long
@@ -1438,16 +1486,31 @@ class Record:
             return self.last
 
     def after(self, n, limit=RECORD_PAGE):
+        if limit <= 0:
+            return []
         out = []
         with contextlib.suppress(OSError):
-            with open(P(self.path), encoding="utf-8") as f:
-                for line in f:
-                    with contextlib.suppress(ValueError):
-                        e = json.loads(line)
-                        if e["n"] > n:
-                            out.append(e)
-                            if len(out) >= limit:
+            with open(P(self.path), "rb") as f:
+                size = os.fstat(f.fileno()).st_size
+                lo = 0
+                if n > 0 and size > RECORD_CHUNK:
+                    hi = size
+                    while hi - lo > RECORD_CHUNK:
+                        mid = (lo + hi) // 2
+                        off, mid_n = _record_line_at(f, mid, hi)
+                        if mid_n is None or mid_n > n:
+                            hi = mid
+                        else:
+                            if off <= lo or off >= hi:
                                 break
+                            lo = off
+                f.seek(lo)
+                for raw in f:
+                    e = _record_line(raw)
+                    if e is not None and e["n"] > n:
+                        out.append(e)
+                        if len(out) >= limit:
+                            break
         return out
 
 
@@ -4125,6 +4188,51 @@ class DoorServer(ThreadingHTTPServer):
     as the hub's server did 630 times in 30 days (hub.HubServer), and such lines hide the errors that are the door's
     own. Every other error prints as before, also a connection that a provider reset in the door's own work: that one
     passes through a route (do_GET, do_POST)."""
+    def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True):
+        self._active = {}
+        self._active_cond = threading.Condition()
+        super().__init__(server_address, RequestHandlerClass, bind_and_activate)
+
+    def serve_forever(self, poll_interval=0.1):
+        return super().serve_forever(poll_interval)
+
+    def process_request(self, request, client_address):
+        with self._active_cond:
+            self._active[request] = "accepted"
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            with self._active_cond:
+                if self._active.get(request) == "accepted":
+                    del self._active[request]
+                    self._active_cond.notify_all()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        with self._active_cond:
+            taken = self._active.get(request) == "accepted"
+            if taken:
+                self._active[request] = "taken"
+        if not taken:
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            with self._active_cond:
+                self._active.pop(request, None)
+                self._active_cond.notify_all()
+
+    def drain(self, timeout=DRAIN_WAIT):
+        """Wait up to `timeout` seconds for already-accepted requests to finish before the process ends."""
+        deadline = time.monotonic() + timeout
+        with self._active_cond:
+            while self._active:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return
+                self._active_cond.wait(timeout=left)
+
     def handle_error(self, request, client_address):
         _, error, where = sys.exc_info()
         if isinstance(error, CallerGone):
@@ -4140,10 +4248,25 @@ def serve(door=None, address=None, port=None):
     door.manage_peers = True
     Handler.door = door
     httpd = DoorServer((address or door.conf.get("address"), port or door.conf.get("port", DOOR_PORT)), Handler)
-    threading.Thread(target=vault_sweep, args=(door,), daemon=True).start()
-    threading.Thread(target=host_sweep, args=(door,), daemon=True).start()
-    threading.Thread(target=peer_sweep, args=(door,), daemon=True).start()
-    httpd.serve_forever()
+    prev = None
+    try:
+        if threading.current_thread() is threading.main_thread():
+            def on_stop(signum, frame):
+                httpd._BaseServer__shutdown_request = True
+            prev = signal.signal(signal.SIGTERM, on_stop)
+        threading.Thread(target=vault_sweep, args=(door,), daemon=True).start()
+        threading.Thread(target=host_sweep, args=(door,), daemon=True).start()
+        threading.Thread(target=peer_sweep, args=(door,), daemon=True).start()
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if prev is not None:
+            signal.signal(signal.SIGTERM, prev)
+        if hasattr(httpd, "server_close"):
+            httpd.server_close()
+        if hasattr(httpd, "drain"):
+            httpd.drain()
 
 
 def git_raw(code, *args):
