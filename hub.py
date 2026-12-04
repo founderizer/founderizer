@@ -100136,10 +100136,27 @@ def mcp_access(name):
         held = MCP["tokens"].get(name)
         if held and held["refresh_sha256"] == print_name and held["expires_at"] - now() > MCP_REFRESH:
             return held["access_token"], held["expires_at"]
+    def taken(field):
+        """Another call's refresh or the owner took the place of this connection while its server answered."""
+        saved, bad = mcp_saved()
+        return not bad and (mcp_connection(saved, name) or {}).get(field) != entry.get(field)
+
+    def address():
+        return ((TEAM.get("mcp") or {}).get(name) or {}).get("url")
+    asked = address()
+
+    def again():
+        """The access of the connection that took the place, never for the address that the caller knows no more."""
+        access = mcp_access(name)
+        if address() != asked:
+            raise Refusal(409, MCP_UNCONNECTED)
+        return access
     try:
         got = mcp.refresh(entry["token_endpoint"], entry["client_id"], entry.get("client_secret"),
                           entry["refresh_token"], resource=entry.get("resource"))
     except mcp.McpError as e:
+        if taken("refresh_token"):      # the server refused a token that the hub keeps no more: it says nothing of now
+            return again()
         if e.why == "token_form":       # the hub refused what the server gave, and a new Connect gets the same
             with MCP_LOCK:
                 MCP["problems"][name] = mcp.TOKEN_FORM_SAYS
@@ -100153,12 +100170,15 @@ def mcp_access(name):
         changed()
         log("owner", f"the MCP server {name} refused the saved access: {mcp_why(e)}")
         raise Refusal(502, f"the MCP server {name} refused the saved access: {mcp_why(e)}") from None
+    if taken("connected_at"):           # this access is of the account that the owner left
+        return again()
     if got["refresh_token"] != entry["refresh_token"]:      # a server that rotates its refresh token
         if not LOCK._is_owned():
             google_vault_ask()
         with LOCK:
             saved, bad = mcp_saved()
-            if not bad and mcp_connection(saved, name):
+            kept = None if bad else mcp_connection(saved, name)
+            if kept and kept.get("connected_at") == entry.get("connected_at"):
                 servers = dict(saved["servers"])
                 servers[name] = dict(servers[name], refresh_token=got["refresh_token"])
                 try:
@@ -100741,6 +100761,16 @@ def mcp_renew_sweep(t0):
                        (f"mcp_renew:{name}", json.dumps({"event": event, "connected_at": since}, sort_keys=True)))
 
 
+def mcp_forget(name):
+    """The owner ended this server's connection: what the hub holds of it in memory goes, and a sign-in that its server
+    still answers writes nothing (ui_mcp_finish)."""
+    with MCP_LOCK:
+        for part in ("tokens", "ended", "kinds", "finishing"):
+            MCP.setdefault(part, {}).pop(name, None)
+        if MCP["problems"].pop(name, None) is not None:
+            changed()
+
+
 def save_mcp(body, _vault=None):
     """One owner change of team.json "mcp": a new server, a changed one, or a delete, which also takes the server from
     every agent that had it. A delete, and a change of a server's url or auth, end the owner's connection of it."""
@@ -100797,18 +100827,14 @@ def save_mcp(body, _vault=None):
         # Connect whose address changed while it ran).
         moved = not deleting and old is not None and any(old.get(k) != (entry or {}).get(k) for k in ("url", "auth"))
         if deleting or moved:
-            saved, bad = mcp_saved()
-            if not bad and name in (saved.get("servers") or {}):
-                try:
-                    mcp_store(dict(saved, servers={k: v for k, v in saved["servers"].items() if k != name}))
-                except GoogleKeyError:
-                    raise google_file_refusal(refusal_words.words("google_file_key")) from None
-            with MCP_LOCK:
-                MCP["tokens"].pop(name, None)
-                MCP.setdefault("ended", {}).pop(name, None)       # a new Connect or no server: no end
-                MCP.setdefault("kinds", {}).pop(name, None)       # and no token's kind of before (the Connect keeps its own)
-                if MCP["problems"].pop(name, None) is not None:
-                    changed()
+            with LOCK:          # a Connect's finish and a rotated token write this file too
+                saved, bad = mcp_saved()
+                if not bad and name in (saved.get("servers") or {}):
+                    try:
+                        mcp_store(dict(saved, servers={k: v for k, v in saved["servers"].items() if k != name}))
+                    except GoogleKeyError:
+                        raise google_file_refusal(refusal_words.words("google_file_key")) from None
+                mcp_forget(name)
         emit(manager_name(), "say", f"[hub] The owner {what}. An agent gets it in its next task session." +
              (team_no_holder_for(f"tool:{name}") if first else ""))
     return dict(result, name=name, deleted=deleting, server=None if deleting else entry)
@@ -117503,6 +117529,31 @@ class Handler(BaseHTTPRequestHandler):
             raise refusal_words.Coded("mcp_url_replaced", server=name)
         return name
 
+    @staticmethod
+    def mcp_writable():
+        """(the saved MCP file, True when what it held went with its key), or the Refusal when a Connect could not keep
+        its connection there: a write would lose the other servers of a file that the hub cannot read."""
+        saved, bad = mcp_saved()
+        lost = mcp_lost(bad)
+        if bad and not lost:
+            raise Refusal(409, bad)
+        unready = google_key_ready()
+        if unready:
+            raise google_file_refusal(unready)
+        return saved, lost
+
+    @staticmethod
+    def mcp_connects(name, url=None):
+        """The server of team.json that a Connect signs in to. A Refusal when the owner changed it since: its sign-in,
+        or its address (`url`, the one that the Connect started with: its code is for that server)."""
+        entry = (TEAM.get("mcp") or {}).get(name)
+        if not isinstance(entry, dict) or entry.get("auth") != "oauth":
+            raise Refusal(409, f"the MCP server {name} is not an oauth server any more")
+        if url is not None and entry.get("url") != url:
+            raise Refusal(409, f"the address of the MCP server {name} changed after this Connect started. "
+                               f"Start Connect again.")
+        return entry
+
     def ui_mcp_connect(self):
         """POST /ui/mcp/connect: a new pending Connect of one server, which takes the place of the earlier one. The hub
         finds the server's OAuth endpoints and registers itself as a client when the server offers it; the app opens
@@ -117529,15 +117580,15 @@ class Handler(BaseHTTPRequestHandler):
                     "client_sha256": client and made["client"]["client_secret"] and
                     hashlib.sha256(made["client"]["client_secret"].encode()).hexdigest()}
 
-        def act(body, _vault=None):
-            _saved, bad = mcp_saved()
-            if bad and not mcp_lost(bad):
-                raise Refusal(409, bad)
-            unready = google_key_ready()
-            if unready:
-                raise google_file_refusal(unready)
+        def outside(body):
+            """The server's answers, which hold no LOCK (a server that does not answer would stop every other request
+            of the hub): its endpoints, and the hub's client there."""
+            google_vault_ask()
+            self.mcp_writable()         # the finish could not keep it: said before the owner signs in
             name = body["name"]
-            entry = (TEAM.get("mcp") or {})[name]
+            entry = self.mcp_connects(name)
+            with MCP_LOCK:          # the newest Connect counts, also when an older one's server answers after it
+                MCP["turn"] = made["turn"] = MCP.get("turn", 0) + 1
             try:
                 found = mcp.discover(entry["url"])
             except mcp.McpError as e:      # why no_oauth: the app saves such a found server with no sign-in
@@ -117553,18 +117604,25 @@ class Handler(BaseHTTPRequestHandler):
                                           scopes=found["scopes"], grants=found.get("grants") or ())
                 except mcp.McpError as e:
                     raise Refusal(502, f"the MCP server {name} refused a new client: {mcp_why(e)}") from None
+            return entry["url"], found, client
+
+        def act(body, answers):
+            name, (url, found, client) = body["name"], answers
+            self.mcp_connects(name, url)        # as it is now: the owner can have changed it since
             verifier, challenge = mcp.pkce()
             state, ends = secrets.token_urlsafe(32), now() + MCP_PENDING
             with MCP_LOCK:
+                if MCP["turn"] != made["turn"]:
+                    raise Refusal(409, code="connect_stale")
                 MCP["pending"] = {"name": name, "state": state, "verifier": verifier, "client": client,
-                                  "redirect_uri": body["redirect_uri"], "found": found, "url": entry["url"],
+                                  "redirect_uri": body["redirect_uri"], "found": found, "url": url,
                                   "expires_at": ends}
             log("owner", f"started a Connect of the MCP server {name}")
             return {"name": name, "state": state, "expires_at": ends, "scopes": found["scopes"],
                     "url": mcp.consent_url(found["authorization_endpoint"], client["client_id"], body["redirect_uri"],
                                            state, challenge, scopes=found["scopes"],
-                                           resource=found["resource"] or entry["url"])}
-        return self.ui_command("mcp/connect", read, act, outside=lambda _body: google_vault_ask())
+                                           resource=found["resource"] or url)}
+        return self.ui_command("mcp/connect", read, act, outside=outside)
 
     def ui_mcp_finish(self):
         """POST /ui/mcp/finish: the code of the pending Connect for the server's refresh token, which the hub keeps in
@@ -117582,30 +117640,23 @@ class Handler(BaseHTTPRequestHandler):
             return {"state_sha256": hashlib.sha256(state.encode()).hexdigest(),
                     "code_sha256": hashlib.sha256(code.encode()).hexdigest()}
 
-        def act(body, _vault=None):
-            saved, bad = mcp_saved()
-            lost = mcp_lost(bad)
-            if bad and not lost:    # a write would lose the other servers of a file that the hub cannot read
-                raise Refusal(409, bad)
-            unready = google_key_ready()
-            if unready:
-                raise google_file_refusal(unready)
+        def outside(body):
+            """The server's answers, which hold no LOCK, as ui_mcp_connect's: the pending Connect, the exchange of its
+            code, and what the server is."""
+            google_vault_ask()
+            self.mcp_writable()
             with MCP_LOCK:
                 p = MCP["pending"]
                 if not p or p["expires_at"] < now() or not hmac.compare_digest(p["state"], made["state"]):
                     raise Refusal(409, code="connect_stale")
                 MCP["pending"] = None
+                MCP.setdefault("finishing", {})[p["name"]] = p["state"]     # until a newer one, or a Disconnect
             name, found, client = p["name"], p["found"], p["client"]
-            entry = (TEAM.get("mcp") or {}).get(name)
-            if not isinstance(entry, dict) or entry.get("auth") != "oauth":
-                raise Refusal(409, f"the MCP server {name} is not an oauth server any more")
-            if entry.get("url") != p.get("url"):    # the owner changed the address: this code is for the old server
-                raise Refusal(409, f"the address of the MCP server {name} changed after this Connect started. "
-                                   f"Start Connect again.")
+            self.mcp_connects(name, p["url"])
             try:
                 got = mcp.exchange(found["token_endpoint"], client["client_id"], client.get("client_secret"),
                                    made["code"], p["verifier"], p["redirect_uri"],
-                                   resource=found["resource"] or entry["url"])
+                                   resource=found["resource"] or p["url"])
             except mcp.McpError as e:
                 if e.why == "token_form":       # the hub refused what the server gave: a new Connect gets the same
                     log("owner", f"the MCP server {name} gave a Connect an access token of another form")
@@ -117614,11 +117665,21 @@ class Handler(BaseHTTPRequestHandler):
                 raise Refusal(502, f"the MCP server {name} refused: {mcp_why(e)}. Start Connect again.") from None
             about = {}
             try:                    # what the server is and gives, for the owner's page; never a reason to refuse
-                about = mcp.check(entry["url"], got["access_token"])
+                about = mcp.check(p["url"], got["access_token"])
             except mcp.McpError as e:
-                log("owner", f"the MCP server {name} is connected; its check failed: {mcp_why(e)}")
+                log("owner", f"the MCP server {name} took the sign-in; its check failed: {mcp_why(e)}")
             if about.get("note"):
-                log("owner", f"the MCP server {name} is connected; it listed no tools: {about['note']}")
+                log("owner", f"the MCP server {name} took the sign-in; it listed no tools: {about['note']}")
+            return p, got, about
+
+        def act(body, done):
+            p, got, about = done
+            name, found, client = p["name"], p["found"], p["client"]
+            entry = self.mcp_connects(name, p["url"])       # as it is now: the owner can have changed it since
+            with MCP_LOCK:
+                if MCP["finishing"].get(name) != p["state"]:        # or disconnected it, or signed in again
+                    raise Refusal(409, code="connect_stale")
+            saved, lost = self.mcp_writable()
             servers = {} if lost else dict(saved.get("servers") or {})
             replaced = not lost and mcp_connection(saved, name) is not None
             servers[name] = {"client_id": client["client_id"], "client_secret": client.get("client_secret"),
@@ -117629,9 +117690,6 @@ class Handler(BaseHTTPRequestHandler):
                              "server": about.get("server"), "tools": list(about.get("tools") or [])}
             if not got["refresh_token"]:    # this server keeps no refresh token: its access token is the connection
                 servers[name].update(access_token=got["access_token"], access_expires_at=int(got["expires_at"]))
-            unready = google_key_ready()
-            if unready:
-                raise google_file_refusal(unready)
             if lost:
                 mcp_set_aside()
                 saved = {}
@@ -117655,7 +117713,7 @@ class Handler(BaseHTTPRequestHandler):
             return {"name": name, "connected": True, "replaced": replaced, "scopes": servers[name]["scopes"],
                     "server": about.get("server"), "tools": list(about.get("tools") or []),
                     "access_ends": servers[name].get("access_expires_at")}
-        return self.ui_command("mcp/finish", read, act, outside=lambda _body: google_vault_ask())
+        return self.ui_command("mcp/finish", read, act, outside=outside)
 
     def ui_mcp_disconnect(self):
         """POST /ui/mcp/disconnect: remove one server's saved connection. The server itself and the grants in team.json
@@ -117677,12 +117735,7 @@ class Handler(BaseHTTPRequestHandler):
                     mcp_store(dict(saved, servers={k: v for k, v in saved["servers"].items() if k != name}))
                 except GoogleKeyError:
                     raise google_file_refusal(refusal_words.words("google_file_key")) from None
-            with MCP_LOCK:
-                MCP["tokens"].pop(name, None)
-                MCP.setdefault("ended", {}).pop(name, None)       # a new Connect or no server: no end
-                MCP.setdefault("kinds", {}).pop(name, None)       # and no token's kind of before (the Connect keeps its own)
-                if MCP["problems"].pop(name, None) is not None:
-                    changed()
+            mcp_forget(name)
             log("owner", f"disconnected the MCP server {name}")
             return {"name": name, "connected": False}
         return self.ui_command("mcp/disconnect", read, act, outside=lambda _body: google_vault_ask())

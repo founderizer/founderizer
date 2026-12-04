@@ -5,7 +5,9 @@ python3 -m unittest -v test_mcp_api
 
 import hashlib
 import json
+import time
 import unittest
+from unittest.mock import patch
 import urllib.parse
 
 import mcp
@@ -48,6 +50,23 @@ class McpApiTest(unittest.TestCase):
             for secret in SECRETS:
                 self.assertNotIn(secret, text)
         return caught.exception
+
+    def test_an_answer_that_never_ends_is_lost_after_its_time(self):
+        """A server that sends a byte now and then keeps no thread of the hub: each byte starts a new TIMEOUT."""
+        def endless(handler, _req):
+            handler.send_response(200)
+            handler.send_header("Transfer-Encoding", "chunked")
+            handler.end_headers()
+            handler.wfile.write(b"2\r\n{}\r\n0\r\n")
+            for _ in range(100):            # ten seconds, so that a hub with no limit fails this test and not its run
+                handler.wfile.write(b"a: b\r\n")
+                time.sleep(0.1)
+            handler.wfile.write(b"\r\n")
+
+        self.s.on("POST", "/oauth/token", endless)
+        with patch.object(mcp, "ANSWER", 0.5):
+            lost = self.refused(mcp.refresh, self.s.url + "/oauth/token", CLIENT, SECRET, REFRESH)
+        self.assertEqual((str(lost), lost.unknown), (mcp.LOST, True))
 
     # ---- the addresses that the hub takes
     def test_only_https_and_the_loopback_address_are_taken(self):

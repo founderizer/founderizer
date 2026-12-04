@@ -690,6 +690,83 @@ class HubSide(OwnerAPI):
         self.assertEqual(hub.mcp_saved(), ({"servers": {}}, None))
         self.assertIs(self.view()["tools"]["crm"]["connected"], False)
 
+    def test_a_connect_asks_its_server_with_no_lock_and_then_reads_the_state_again(self):
+        """A server that does not answer stops no other request of the hub. What the owner changed while it answered
+        counts: a new address, and a Disconnect."""
+        self.oauth()
+        self.crm()
+        asked, real = [], mcp._json
+
+        def ask(*a, **kw):
+            asked.append(hub.LOCK._is_owned())
+            return real(*a, **kw)
+
+        with patch.object(mcp, "_json", ask):
+            code, done = self.connect_server()
+        self.assertEqual((code, done["connected"], set(asked)), (200, True, {False}), done)
+
+        def disconnect():
+            return self.post("/ui/mcp/disconnect", name="crm")
+
+        def move():
+            hub.TEAM["mcp"] = {"crm": dict(hub.TEAM["mcp"]["crm"], url="https://b.example.org/mcp")}
+            return 200, None
+
+        def start():
+            return self.post("/ui/mcp/connect", name="crm", redirect_uri="http://127.0.0.1:53111/")
+        disconnect()                    # so the next one ends a sign-in that has no connection yet
+        for at, change, words, stays in (("exchange", disconnect, hub.MCP_STALE, False),
+                                         ("exchange", self.connect_server, hub.MCP_STALE, True),
+                                         ("discover", start, hub.MCP_STALE, True),
+                                         ("exchange", move, "changed after this Connect", True)):
+            with self.subTest(at=at, change=change.__name__):
+                real, codes = getattr(mcp, at), []
+
+                def answer(*a, **kw):
+                    if not codes:
+                        codes.append(0)
+                        codes[0] = change()[0]
+                    return real(*a, **kw)
+
+                with patch.object(mcp, at, answer):
+                    code, data = self.connect_server()
+                self.assertEqual((codes, code, words in data["error"]), ([200], 409, True), data)
+                self.assertIs(hub.mcp_connection(hub.mcp_saved()[0], "crm") is not None, stays)
+
+    def test_a_refresh_that_a_new_sign_in_overtook_gives_and_marks_nothing_of_the_old_one(self):
+        """A session asks for a token while the owner signs in again. The old account's access went to that session, or
+        the server's refusal of the old token marked the new connection as ended."""
+        self.oauth()
+        self.crm()
+        self.connect_server()
+        real = mcp.refresh
+        for number, refused in enumerate((mcp.McpError("refused", status=400, reason="invalid_grant"), None)):
+            def refresh(*a, **kw):
+                saved = hub.mcp_saved()[0]
+                if saved["servers"]["crm"]["connected_at"] != number:       # the old one's: the owner signs in now
+                    new = dict(saved["servers"]["crm"], connected_at=number, refresh_token=f"mcp-NEWER-TOKEN-{number}")
+                    hub.mcp_store({"servers": {"crm": new}})
+                    if refused:
+                        raise refused
+                    return dict(real(*a, **kw), access_token="mcp-OLD-ACCOUNT", refresh_token="mcp-OLD-ROTATED")
+                return dict(real(*a, **kw), refresh_token=a[3])
+
+            hub.MCP["tokens"].clear()
+            with self.subTest(refused=bool(refused)), patch.object(mcp, "refresh", refresh):
+                self.assertEqual(hub.mcp_access("crm")[0], ACCESS)
+                self.assertEqual(hub.mcp_saved()[0]["servers"]["crm"]["refresh_token"], f"mcp-NEWER-TOKEN-{number}")
+                self.assertEqual((hub.MCP["problems"], hub.MCP.get("ended")), ({}, {}))
+
+        # the owner moved the server too: its new token never goes to the address that this caller holds
+        def moved(*a, **kw):
+            hub.TEAM["mcp"] = {"crm": dict(hub.TEAM["mcp"]["crm"], url="https://b.example.org/mcp")}
+            return refresh(*a, **kw)
+        saved = hub.mcp_saved()[0]["servers"]["crm"]
+        hub.mcp_store({"servers": {"crm": dict(saved, connected_at=9)}})
+        hub.MCP["tokens"].clear()
+        with patch.object(mcp, "refresh", moved), self.assertRaises(hub.Refusal):
+            hub.mcp_access("crm")
+
     def test_a_connect_needs_a_server_of_team_json_with_oauth_and_a_loopback_address(self):
         self.oauth()
         self.crm(KEYED, name="shop")

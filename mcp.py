@@ -11,6 +11,7 @@ MCP server.
 import base64
 import hashlib
 import http.client
+import io
 import json
 import re
 import secrets
@@ -19,7 +20,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-TIMEOUT = 20                        # seconds for one call
+TIMEOUT = 20                        # seconds for one wait of a call: the connection, or the next bytes of the answer
+ANSWER = 60                         # seconds for one whole answer, its trailers too
 AGENT = "founderizer-hub"
 VERSION = "2025-06-18"              # the MCP protocol version that the hub asks for
 PAGE_MAX = 256 * 1024               # the largest answer that the hub reads
@@ -46,7 +48,53 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-OPENER = urllib.request.build_opener(NoRedirect, urllib.request.ProxyHandler({}))
+class Ending(io.RawIOBase):
+    """The bytes of one answer from its socket, until `ends`: a server that sends a byte now and then, or trailers
+    without end, keeps no thread of the hub. TIMEOUT alone is the limit of one wait, and each byte starts a new one."""
+    def __init__(self, sock, raw, ends):
+        super().__init__()
+        self.sock, self.raw, self.ends = sock, raw, ends
+
+    def readable(self):
+        return True
+
+    def readinto(self, into):
+        left = self.ends - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("the answer took too long")
+        self.sock.settimeout(min(TIMEOUT, left))
+        return self.raw.readinto(into)
+
+    def close(self):
+        self.raw.close()
+        super().close()
+
+
+class Answer(http.client.HTTPResponse):
+    def __init__(self, sock, *args, **kwargs):
+        super().__init__(sock, *args, **kwargs)
+        self.fp = io.BufferedReader(Ending(sock, self.fp.detach(), time.monotonic() + ANSWER))
+
+
+class Ends:
+    """A urllib handler whose answers end (Answer)."""
+    def do_open(self, http_class, req, **args):
+        def connection(host, **more):
+            made = http_class(host, **more)
+            made.response_class = Answer
+            return made
+        return super().do_open(connection, req, **args)
+
+
+class Http(Ends, urllib.request.HTTPHandler):
+    pass
+
+
+class Https(Ends, urllib.request.HTTPSHandler):
+    pass
+
+
+OPENER = urllib.request.build_opener(NoRedirect, urllib.request.ProxyHandler({}), Http, Https)
 
 
 def address(value, host=None):
