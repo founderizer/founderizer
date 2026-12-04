@@ -89,7 +89,7 @@ What you learn in a session is lost when it ends, unless you write it down, and 
 ## Where work goes
 
 - This folder is the fleet's configuration ref, a git repository on the branch `config` that all machines share. Only your helper moves it, just before a task session starts and under its check of a signed release: never pull, change the branch, commit or push in it. Other tasks' files are not in this folder: `read_output` reads them.
-- At each task start, your helper sets every file of this folder outside `outputs/` back to the hub's own and removes every other file, also while you work in it: keep scratch and work files outside it.
+- At each task start, your helper sets every file of this folder outside `outputs/` and `pages/` back to the hub's own and removes every other file, also while you work in it. In `pages/` it keeps only the kinds of files that `write_page` takes. Keep scratch and work files outside this folder.
 - Put a task's output, and only that, in `outputs/T-<id>/`, which goes to the hub, and name its files and folders with ASCII letters, digits, `.`, `_`, `+` and `-` only, never with `.`, `-` or `+` first. When you deliver, your helper sends that folder to the hub, which keeps it for `read_output`: at most 100 files and 24 MiB, each file at most 8 MiB, and never the `computer-use/` folder. A file anywhere else is not sent: describe it in your result instead.
 - Knowledge: `knowledge/owner/` is the owner's alone, and the hub keeps it, not this folder: read with `read_knowledge` the files that the "Knowledge files" section of your profile lists.
 
