@@ -9250,7 +9250,7 @@ class Helper:
         port = browser_port()
         if port and cdp_browser_close(port):    # Chrome's own end needs no bus
             end = time.monotonic() + BROWSER_CLOSE_WAIT
-            while time.monotonic() < end and not done(state()):
+            while time.monotonic() < end and not done(now := state()) and now != "activating":   # its restart waits
                 time.sleep(0.25)
         if not done(state()):
             systemctl_user("stop", unit, timeout=30)
@@ -16362,7 +16362,7 @@ def cmd_browser_run(args):
     def gone():
         # Nothing names a screen that ended (screen_shown). Its key stays: the mark of the key file says that no start
         # of the unit came since the helper named the Chrome's pages (screen_key_mark, Helper.browser_pages_mine), also
-        # after a Chrome that ended with no crash, whose pages the task's next attempt gets back. A key with no display
+        # after a stop of the unit, whose pages the task's next attempt gets back. A key with no display
         # file opens nothing: no program reads a display's number from it any more.
         with contextlib.suppress(OSError):
             os.remove(shown)

@@ -1531,7 +1531,9 @@ MemorySwapMax=0
                                     # that it began in (the browser's home), and each clean stop was then a failed one
                                     + "ExecStopPost=+/usr/sbin/runuser -u fleet-vault -- /usr/bin/env -C / "
                                     + f"/usr/bin/find {directory}/uploads -mindepth 1 -delete\n"
-                                    + "Restart=on-failure\nRestartSec=2\nTimeoutStopSec=10\nMemoryMax=1G\n"
+                                    # always: Chrome ends well when its last page closes, which the owner can do in
+                                    # a take-over, and the task still needs it
+                                    + "Restart=always\nRestartSec=2\nTimeoutStopSec=10\nMemoryMax=1G\n"
                                     + "OOMScoreAdjust=900\n", 0o644),
         f"{UNITS}/{vnc_unit}": (base.replace("StartLimitBurst=3", "StartLimitBurst=0\n" + f"BindsTo={browser_unit}\nAfter={browser_unit}")
                                + f"ExecStart={python} vnc-run\nExecStartPost={python} browser-ready --screen\n"

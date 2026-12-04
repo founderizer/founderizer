@@ -3699,8 +3699,8 @@ def takeover_frames(cdp, targets):
 def takeover_close(cdp, targets):
     """Close each of `targets` by the browser process (Target.closeTarget), so that no frame of a renderer that gave no
     frame tree stays for the agent's scripts. The address of each that still shows after TAKEOVER_READ seconds. An empty
-    page stays or comes first: the close of a frame closes its page, Chrome ends with its last page, and nothing starts
-    it again while the task runs."""
+    page stays or comes first: the close of a frame closes its page, and Chrome ends with its last page, so that the
+    task loses the sign-ins of that session."""
     if not any(t.get("type") == "page" and t.get("url") == "about:blank" and t.get("targetId") not in targets
                for t in cdp.call("Target.getTargets")["targetInfos"]):
         cdp.call("Target.createTarget", {"url": "about:blank", "background": True})

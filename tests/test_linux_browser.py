@@ -272,7 +272,7 @@ class BrowserUnit(unittest.TestCase):
 
     def test_the_unit_holds_one_place_restarts_twice_and_is_never_enabled(self):
         text = ports.browser_unit_files("fleet-ivy")[ports.UNITS + "/fleet-browser@ivy.service"][0]
-        for line in ("MemoryMax=1G", "MemorySwapMax=0", "OOMScoreAdjust=900", "Restart=on-failure",
+        for line in ("MemoryMax=1G", "MemorySwapMax=0", "OOMScoreAdjust=900", "Restart=always",
                      "StartLimitBurst=3", "StartLimitIntervalSec=infinity",
                      "ExecStart=/usr/bin/python3 -Es /usr/local/lib/fleet-browser/fleet.py browser-run",
                      "ExecStartPost=/usr/bin/python3 -Es /usr/local/lib/fleet-browser/fleet.py browser-ready"):
@@ -1148,6 +1148,8 @@ class BrowserCloseAndWaits(unittest.TestCase):
 
     def test_a_close_that_chrome_did_not_take_stops_the_unit(self):
         for took, states, stopped, closed in ((True, ["active", "inactive"], False, True),
+                                              # systemd would start it again: the stop comes before that start
+                                              (True, ["active", "active", "activating", "activating", "inactive"], True, True),
                                               (False, ["active", "active", "inactive"], True, True),
                                               (False, ["active"] * 9, True, False),
                                               (False, ["no bus"], False, True),     # no user manager: no unit
