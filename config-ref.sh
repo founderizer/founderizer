@@ -44,7 +44,10 @@ git rev-parse --git-dir >/dev/null 2>&1 || stop "$kit is not a git checkout"
 git fetch -q origin || stop "could not fetch origin"
 
 head=$(git rev-parse HEAD)
-branch=$(git symbolic-ref --short --quiet HEAD || echo "")
+# In full, and cut after refs/heads/: the fetch above brings in a tag of origin, and with a tag `config` --short gives
+# "heads/config" (lifecycle.checkout_branch).
+branch=$(git symbolic-ref --quiet HEAD || echo "")
+branch=${branch#refs/heads/}
 
 if git rev-parse --verify --quiet "refs/remotes/origin/$CONFIG_BRANCH" >/dev/null; then
     say "origin has $CONFIG_BRANCH at $(git rev-parse --short "origin/$CONFIG_BRANCH")"
@@ -90,7 +93,8 @@ if [ "$check" = yes ]; then
 fi
 
 now=$(git rev-parse HEAD)
-on=$(git symbolic-ref --short --quiet HEAD || echo "")
+on=$(git symbolic-ref --quiet HEAD || echo "")
+on=${on#refs/heads/}
 [ "$on" = "$CONFIG_BRANCH" ] || stop "the checkout is on ${on:-no branch}, not $CONFIG_BRANCH"
 [ "$now" = "$head" ] || say "the checkout moved from $(git rev-parse --short "$head") to $(git rev-parse --short "$now")"
 say "on $CONFIG_BRANCH at $(git rev-parse --short HEAD); the code branch stays at $(git rev-parse --short "origin/$CODE_BRANCH")"

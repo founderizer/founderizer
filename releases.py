@@ -1503,8 +1503,11 @@ class Update:
         manifest = self.manifest
         if manifest["hold"]:
             return self.answer(KEPT, "hold", f"release {manifest['version']} is held: no fleet takes it", "hold")
-        code, branch, _ = self.git("symbolic-ref", "--short", "--quiet", "HEAD", timeout=60)
-        if code != 0 or branch != self.branch:
+        # In full: with a tag of the branch's name in the checkout (a plain fetch of origin brings one in), --short
+        # gives "heads/<branch>", and every release would stop here.
+        code, branch, _ = self.git("symbolic-ref", "--quiet", "HEAD", timeout=60)
+        branch = branch[len("refs/heads/"):] if code == 0 and branch.startswith("refs/heads/") else ""
+        if branch != self.branch:
             return self.answer(KEPT, "branch", f"this checkout is on {branch or 'no branch'}, not the configuration "
                                                f"ref {self.branch}, so a release cannot be merged into it", "branch")
         if self.git("status", "--porcelain", "--untracked-files=no", timeout=60)[1]:
@@ -1807,7 +1810,10 @@ class Update:
         for left in range(PUSH_TRIES - 1, -1, -1):
             if self.pushing:
                 self.pushing({"commit": merged, "base": base, "ref": self.branch})
-            code, _, err = self.run(["git", "-C", self.clone, "push", "-q", self.origin, f"HEAD:{self.branch}"])
+            # By its full name, as ref_now reads it: with a tag of the same name in origin, git refuses a push to the
+            # short name ("matches more than one"), and every release would end rolled back.
+            code, _, err = self.run(["git", "-C", self.clone, "push", "-q", self.origin,
+                                     f"HEAD:refs/heads/{self.branch}"])
             if code == 0:
                 break
             # The push is the step that leaves this machine, so what it did is read from the ref and not from
@@ -1849,7 +1855,7 @@ class Update:
         """The configuration ref's own tip in the repository this fleet pushes to, or None when it cannot be
         read. The ref is read, never the text git printed: "non-fast-forward" is English from a program whose
         wording is not ours to depend on, and the ref itself says the same thing exactly."""
-        if self.run(["git", "-C", self.clone, "fetch", "-q", self.origin, f"+{self.branch}:{MOVED}"],
+        if self.run(["git", "-C", self.clone, "fetch", "-q", self.origin, f"+refs/heads/{self.branch}:{MOVED}"],
                     timeout=READ_WAIT)[0] != 0:
             return None
         code, tip, _ = self.clone_git("rev-parse", MOVED)

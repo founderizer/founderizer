@@ -352,6 +352,12 @@ TICK = 15                   # seconds between idle checks
 RESTART_GRACE = 120         # seconds this process may live on after it asked for its own restart
 CONFIG_BRANCH = "config"    # the configuration ref that the fleet runs: the hub writes it, and new code reaches it
                             # only as a signed release (RULES.md "Where work goes")
+# Each fetch of that ref names it in full. git takes a short name by its own rules, where refs/config and a tag of the
+# same name come before the branch: a fetch of "+config:refs/heads/config" from a source that holds a tag `config` took
+# the tag's commit (measured with git 2.53, 3 December 2026). The full name takes only the branch while it exists; with
+# none, which only a writer of the branch or a fault causes, git takes a look-alike (refs/tags/refs/heads/config).
+# vault.py's program keeps its own copy of this form.
+CONFIG_REFSPEC = f"+refs/heads/{CONFIG_BRANCH}:refs/heads/{CONFIG_BRANCH}"
 BRANCH_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,100}")
 # An agent's own skills (runtime gaps, design v4 D): skills/<agent>/<name>/SKILL.md on the configuration ref, and a few
 # small files beside it, which the hub writes for that agent and nothing else writes. A script among them is no Fleet
@@ -2655,10 +2661,13 @@ def _run(argv, timeout=20, cwd=None, env=None):
 
 
 def checkout_branch(kit, run=None):
-    """The branch that this checkout is on, or None when it is detached."""
-    code, out, _ = (run or _run)(["git", "-C", kit, "symbolic-ref", "--short", "--quiet", "HEAD"])
+    """The branch that this checkout is on, or None when it is detached. Read in full and cut after refs/heads/: with
+    a tag of the branch's name in the checkout, which a plain fetch of origin brings in, --short gives
+    "heads/<branch>"."""
+    code, out, _ = (run or _run)(["git", "-C", kit, "symbolic-ref", "--quiet", "HEAD"])
     out = out.strip()
-    return out if code == 0 and BRANCH_NAME.fullmatch(out) else None
+    name = out[len("refs/heads/"):] if out.startswith("refs/heads/") else ""
+    return name if code == 0 and BRANCH_NAME.fullmatch(name) else None
 
 
 SKILLS_CHARS = 6000         # the most that the list of an agent's skills adds to a session's start; the rest are counted
@@ -3299,7 +3308,7 @@ def keyed_git(args, key_file, caller, hub, url, run=None, timeout=3600):
     `Authorization: Bearer <key>` and `X-Fleet-Caller: <caller>` (one of HUB_CALLER: "agent <name>", "server",
     "owner" or "join"). Its one form:
 
-        keyed_git(["--git-dir", folder, "fetch", "-q", url, "+config:refs/heads/config"], key_file, caller, hub, url)
+        keyed_git(["--git-dir", folder, "fetch", "-q", url, CONFIG_REFSPEC], key_file, caller, hub, url)
 
     folder: a bare repository of the caller's own (keyed_folder, and its config holds BARE_CONFIG alone, core.bare
     true); then `fetch` or `ls-remote` with their flags of KEYED_FLAGS, the address `url` exactly, and refspecs. hub:
@@ -3495,13 +3504,14 @@ def code_addresses(hub):
 
 
 def fetch_config(folder, url, run=None):
-    """(exit status, output, error words) of the one fetch of the hub's configuration ref, `config` alone, into the
-    helper's own bare repository `folder`, from `url` as the command line names it (code_addresses), never from a
-    remote of a config. The repository is the same user's as a session's, so its config is read first, as hostile:
-    one that holds more than git's own few settings (BARE_CONFIG, core.bare true) stops the fetch with status 2 before
-    git fetches, because a remote.<url>.url, an insteadOf or a protocol.<name>.allow there is more than settings of a
-    later command can undo. Then hardened_git's settings and environment, and address_settings on git's command line.
-    It sends no key yet: Setup's keyed fetch (keyed_git) takes this one call's place, in the same form."""
+    """(exit status, output, error words) of the one fetch of the hub's configuration ref, by its full name alone
+    (CONFIG_REFSPEC), into the helper's own bare repository `folder`, from `url` as the command line names it
+    (code_addresses), never from a remote of a config. The repository is the same user's as a session's, so its config
+    is read first, as hostile: one that holds more than git's own few settings (BARE_CONFIG, core.bare true) stops the
+    fetch with status 2 before git fetches, because a remote.<url>.url, an insteadOf or a protocol.<name>.allow there is
+    more than settings of a later command can undo. Then hardened_git's settings and environment, and address_settings
+    on git's command line. It sends no key yet: Setup's keyed fetch (keyed_git) takes this one call's place, in the same
+    form."""
     run = run or _run
     argv, env = hardened_git(["--git-dir", folder, "config", "--local", "--list", "-z"])
     code, out, _ = run(argv, timeout=30, env=env)
@@ -3511,7 +3521,7 @@ def fetch_config(folder, url, run=None):
         return 2, "", (f"{folder} is no bare repository of git's own few settings" +
                        (f" (it sets {', '.join(other[:3])})" if other else "") + ", so git does not fetch into it")
     argv, env = hardened_git([*address_settings(url), "--git-dir", folder, "fetch", "-q", "--no-tags",
-                              "--no-write-fetch-head", url, f"+{CONFIG_BRANCH}:refs/heads/{CONFIG_BRANCH}"])
+                              "--no-write-fetch-head", url, CONFIG_REFSPEC])
     return run(argv, timeout=120, env=env)
 
 
@@ -3842,18 +3852,18 @@ def follow_hub_commit(kit, commit, code, run=None, floor=None, starts=None, plac
     hears what changed.
 
     The fetch goes into the helper's own bare repository (follow_folder), from the hub's own address (`code`, the
-    addresses of code_addresses, the first that answers), `config` alone (fetch_config). The fetched ref must hold
-    `commit` in its history, else the follow stops with words: a commit that a force push dropped, or one that the hub
-    holds on another branch. The move is checked as every move is (may_take, and the release's start check with
+    addresses of code_addresses, the first that answers), the configuration ref alone (fetch_config). The fetched ref
+    must hold `commit` in its history, else the follow stops with words: a commit that a force push dropped, or one that
+    the hub holds on another branch. The move is checked as every move is (may_take, and the release's start check with
     `starts`, as take's), from a base that the hub's ref holds: the hub's commit that the last follow took
     (FOLLOWED_REF), or the checkout's HEAD when there is no such record or the HEAD is newer than it, and never newer
-    than `commit`, else this user's release floor; a base whose release is older than the floor is checked from the floor. A checkout's HEAD that is
-    not the base is one line to `tell`. A `commit` older than the base moves back to it too, and `tell` hears
-    that it is older. Then the checkout's whole tracked tree but outputs/ is set to exactly `commit`'s, every other
-    file and folder goes but outputs/ and FOLLOW_KEPT, and each path that differed from the base is one line to `tell`
-    (_restore): a session's edit or commit of team.json, a profile, the rules, knowledge or the helper's own code lasts
-    at most until the next follow. outputs/ is a task's work and stays as it is. Each git runs through hardened_git
-    (_hardened).
+    than `commit`, else this user's release floor; a base whose release is older than the floor is checked from the
+    floor. A checkout's HEAD that is not the base is one line to `tell`. A `commit` older than the base moves back to it
+    too, and `tell` hears that it is older. Then the checkout's whole tracked tree but outputs/ is set to exactly
+    `commit`'s, every other file and folder goes but outputs/ and FOLLOW_KEPT, and each path that differed from the base
+    is one line to `tell` (_restore): a session's edit or commit of team.json, a profile, the rules, knowledge or the
+    helper's own code lasts at most until the next follow. outputs/ is a task's work and stays as it is. Each git runs
+    through hardened_git (_hardened).
 
     A try that fails in a step of the helper's own repository (follow_folder, a restore's git, or a fetch that failed
     while the hub lists its ref: a lock or a pack that a killed fetch or a session left) makes that repository again
@@ -4094,7 +4104,8 @@ def follow_config_ref(kit, run=None, floor=None, starts=None, head=None, code=No
         here = git("rev-parse", "--verify", "--quiet", "refs/heads/" + CONFIG_BRANCH)[0] == 0
         keep_floor(kit, floor, run)
         # one commit, checked and then checked out, as take() does
-        commit = _commit(kit, run, CONFIG_BRANCH if here else "origin/" + CONFIG_BRANCH)
+        # the branch by its full name: a tag `config`, which a plain fetch brings in, comes before it as `config`
+        commit = _commit(kit, run, "refs/heads/" + CONFIG_BRANCH if here else "origin/" + CONFIG_BRANCH)
         problem = may_take(kit, commit, run, floor) if commit else "the ref is not a commit of this checkout"
         if problem:
             return f"the checkout did not move onto {CONFIG_BRANCH}: {problem}"

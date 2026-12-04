@@ -776,6 +776,18 @@ class VaultProgram(unittest.TestCase):
         self.assertEqual(self.program.read_text(encoding="utf-8"), "# the vault, two\n")
         self.assertEqual(self.floor.read_text().strip(), self.released)        # the floor follows it
 
+    def test_a_tag_named_like_the_configuration_ref_chooses_no_release(self):
+        """The fetch names the configuration ref in full. By git's short-name rules a tag `config` comes before the
+        branch, so a fetch of "+config:refs/heads/config" took the tag's commit (measured with git 2.53, 3 December
+        2026), and a tag in the hub's repository could choose a signed release that the hub's ref does not name."""
+        chosen = self.git("rev-parse", "refs/heads/" + lifecycle.CONFIG_BRANCH)
+        self.release("# the vault, three\n")              # signed, but not the release that the ref names
+        self.git("update-ref", "refs/tags/" + lifecycle.CONFIG_BRANCH, "refs/heads/" + lifecycle.CONFIG_BRANCH)
+        self.git("branch", "-f", lifecycle.CONFIG_BRANCH, chosen)
+        code, said = self.run_it()
+        self.assertEqual(code, 0, said)
+        self.assertEqual(self.program.read_text(encoding="utf-8"), "# the vault, two\n")
+
     def test_a_release_that_no_pinned_key_signed_installs_nothing(self):
         self.release("# forged\n", seed=self.OTHER_SEED)
         code, said = self.run_it()
@@ -996,7 +1008,8 @@ class VaultProgram(unittest.TestCase):
         installed from a checkout that a user of the machine can write, so this is the narrower of the two."""
         text = hubsetup.vault_program_script(REPO)
         branch = lifecycle.CONFIG_BRANCH
-        self.assertIn(f'fetch -q --no-tags "$repo" {shlex.quote("+%s:refs/heads/%s" % (branch, branch))}', text)
+        # vault.py's own copy of the refspec is lifecycle's, the branch by its full name
+        self.assertIn(f'fetch -q --no-tags "$repo" {shlex.quote(lifecycle.CONFIG_REFSPEC)}', text)
         self.assertIn(f"repo={shlex.quote(REPO)}", text)
         self.assertIn(f"cat-file blob {shlex.quote('refs/heads/' + branch)}:release.json", text)
         self.assertIn('cat-file blob "$revision:vault.py"', text)          # the signed revision's (plan 0.3)
@@ -1103,7 +1116,7 @@ class VaultProgram(unittest.TestCase):
                          if one.startswith("setsid -w runuser -u fleet -- git-upload-pack")])
         self.assertTrue([one for one in self.lines() if one.startswith("runuser -u fleet -- git-upload-pack")])
         texts = [self.script(source=one) for one in (source, {"kind": "keyed", "url": self.URL}, None)]
-        tails = {text.split(" +config:refs/heads/config 9>&-\n", 1)[1] for text in texts}
+        tails = {text.split(" +refs/heads/config:refs/heads/config 9>&-\n", 1)[1] for text in texts}
         heads = {text.split("\nset -eu\n", 1)[0] for text in texts}
         self.assertEqual((len(tails), len(heads)), (1, 1), "a form with a check or a header of its own")
         self.release("# forged\n", seed=self.OTHER_SEED)

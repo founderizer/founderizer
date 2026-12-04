@@ -721,7 +721,10 @@ class ManagerSwitch(OwnerAPI):
 
     def test_a_later_commit_that_only_origin_has_closes_an_update(self):
         """A worker can run a later commit than the requested one, which a task of its own pushed and no hub step
-        fetched: the hub fetches it to see that it contains the requested commit, at most each FETCH_EVERY seconds."""
+        fetched: the hub fetches it to see that it contains the requested commit, at most each FETCH_EVERY seconds. A
+        tag of the checkout's branch name changes nothing: with it, `symbolic-ref --short HEAD` gives "heads/main", and
+        the fetch asked for refs/heads/heads/main, which fails with no words."""
+        git("update-ref", "refs/tags/main", "HEAD", cwd=self.kit)
         target = git("rev-parse", "HEAD", cwd=self.kit)
         worker = self.root / "worker"
         git("clone", "-q", str(self.root / "origin.git"), str(worker))

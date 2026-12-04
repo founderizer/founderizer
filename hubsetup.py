@@ -4223,7 +4223,8 @@ def repository(tree, bare, kit):
         code, _, err = git("clone", "-q", "-b", hub.CONFIG_BRANCH, bare, kit)
         if code != 0:
             raise Stop(f"could not make the hub's checkout {kit}: {err}")
-    on = git("symbolic-ref", "--short", "--quiet", "HEAD", folder=kit)[1]
+    on = git("symbolic-ref", "--quiet", "HEAD", folder=kit)[1]           # in full: lifecycle.checkout_branch says why
+    on = on[len("refs/heads/"):] if on.startswith("refs/heads/") else ""
     if on != hub.CONFIG_BRANCH:
         raise Stop(f"the hub's checkout {kit} is on {on or 'no branch'}, not the configuration ref "
                    f"{hub.CONFIG_BRANCH}. Put it on that ref with: sh {kit}/config-ref.sh {kit}")

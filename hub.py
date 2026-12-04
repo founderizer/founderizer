@@ -47819,7 +47819,8 @@ def fetch_soon():
         folder = os.path.dirname(os.path.abspath(team))     # from the same reading, never kit_dir()'s fallback:
         # the thread fetches into this checkout, whatever comes meanwhile
         code, url, _ = git_kit("remote", "get-url", "origin", folder=folder)
-        on, head, _ = git_kit("symbolic-ref", "--short", "--quiet", "HEAD", folder=folder)
+        on, head, _ = git_kit("symbolic-ref", "--quiet", "HEAD", folder=folder)     # in full, as checkout_branch
+        head = head[len("refs/heads/"):] if head.startswith("refs/heads/") else ""
         branch = head if on == 0 and BRANCH_NAME.match(head) else CODE_BRANCH
 
         def run():
@@ -86986,7 +86987,8 @@ def config_branch():
                 return name
         except (OSError, ValueError):
             pass
-    code, out, _ = git_kit("symbolic-ref", "--short", "--quiet", "HEAD")
+    code, out, _ = git_kit("symbolic-ref", "--quiet", "HEAD")          # in full: lifecycle.checkout_branch says why
+    out = out[len("refs/heads/"):] if out.startswith("refs/heads/") else ""
     return out if code == 0 and BRANCH_NAME.match(out) else None
 
 

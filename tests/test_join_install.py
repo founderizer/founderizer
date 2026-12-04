@@ -83,33 +83,64 @@ class Shape(unittest.TestCase):
     def test_roots_own_clone_is_made_by_root_in_a_folder_of_roots_alone_that_goes_at_the_end(self):
         """root_kit: the steps that run as root run a clone of root's own, never the service's checkout, which the
         service's user can change (test_hub_install.CheckMode). Root makes it from the hub (as_self), with the address
-        that works and then the hub's own port, in a folder of mode 700 that goes when the script ends. A hub that
-        gives it from neither address stops the join with words that say so, and no folder stays. Bugs: a clone made
-        as the service's user, in a folder that others can open, or one that stays after the join."""
+        that works and then the hub's own port, in a new folder of mode 700 that stays for the root steps and goes
+        when the script ends. A hub that gives it from neither address stops the join with words that say so, and no
+        folder stays. Bugs: a clone made as the service's user, in a folder that others can open, in a folder of a
+        fixed name, in one that goes before the root steps, or in one that stays after the join."""
         tmp = Path(tempfile.mkdtemp(prefix="fleet-join-root-kit-"))
         self.addCleanup(shutil.rmtree, str(tmp), True)
+        # root_kit's folder is in tmp, or where a plain `mktemp -d` of this machine makes a folder with tmp as TMPDIR.
+        # That is tmp on Linux, where root_kit runs. The mktemp of macOS takes its own temporary folder before TMPDIR
+        # (_CS_DARWIN_USER_TEMP_DIR, man mktemp, measured on macOS 27, 3 December 2026): before this change, this test
+        # failed on each run on a Mac.
+        made = subprocess.run(["sh", "-c", f'export TMPDIR="{tmp}"\nfolder=$(mktemp -d) && rmdir "$folder" && '
+                                           'dirname "$folder"'],
+                              capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL, check=True)
+        places = {tmp, Path(made.stdout.strip())}
         git, http = "git://100.64.0.1/founderizer.git", "http://100.64.0.1:8765/code/founderizer.git"
         # the clone: who makes it and from where, and the folder's mode; it gives the code from $WORKS alone
-        stubs = (f'TMPDIR="{tmp}"\nREPO_HTTP={http}\n'
-                 'clone() { echo "CLONE $1 $2 $3"; ls -ld "$(dirname "$1")" | cut -c1-10; [ "$3" = "$WORKS" ]; }\n')
-        call = 'root_kit\necho "kit=$ROOT_KIT"'
+        stubs = (f'export TMPDIR="{tmp}"\nREPO_HTTP={http}\n'
+                 'clone() { echo "CLONE $1 $2 $3"; ls -ld "$(dirname "$1")" | cut -c1-10; [ "$3" = "$WORKS" ] && '
+                 'mkdir "$1"; }\n')
+        call = 'root_kit\necho "kit=$ROOT_KIT"\n[ -d "$ROOT_KIT" ] && echo "the clone stays for the root steps"'
+
+        def folders(out):
+            """The folder of each clone of a run, from the stub's lines (their last two words are $2 and $3). A folder
+            that stays on a Mac is not in tmp: the test removes it at its end, and only one in a place of `places`
+            (normpath: a ".." in the path never makes a place's own parent a folder to remove)."""
+            found = [Path(os.path.normpath(line[len("CLONE "):].rsplit(" ", 2)[0])).parent
+                     for line in out.splitlines() if line.startswith("CLONE ")]
+            for folder in found:
+                if folder.parent in places:
+                    self.addCleanup(shutil.rmtree, str(folder), True)
+            return found
+        kits = set()
         for repo, works, tried in ((git, git, [git]), (git, http, [git, http]), (http, http, [http])):
             with self.subTest(repo=repo, works=works):
                 code, out = run_step("root_kit", call, stubs + f"REPO={repo}\nWORKS={works}\n")
+                made_here = folders(out)
                 self.assertEqual(code, 0, out)
                 kit = next(line[len("kit="):] for line in out.splitlines() if line.startswith("kit="))
-                self.assertEqual((Path(kit).name, Path(kit).parent.parent), ("fleet-server", tmp))
+                self.assertEqual(Path(kit).name, "fleet-server")
+                self.assertIn(Path(kit).parent.parent, places)
+                self.assertNotIn(Path(kit).parent, kits, "a new folder for each run")
+                kits.add(Path(kit).parent)
+                self.assertIn("the clone stays for the root steps", out)
                 self.assertEqual([line for line in out.splitlines() if line.startswith(("CLONE ", "d"))],
                                  [one for address in tried for one in (f"CLONE {kit} as_self {address}", "drwx------")])
-                self.assertEqual(list(tmp.iterdir()), [], "the folder goes when the script ends")
+                self.assertEqual([folder.exists() for folder in made_here], [False] * len(tried),
+                                 "the folder goes when the script ends")
+                self.assertEqual(list(tmp.iterdir()), [])
         for repo, tried in ((git, [git, http]), (http, [http])):
             with self.subTest(repo=repo, works=None):
                 code, out = run_step("root_kit", call, stubs + f"REPO={repo}\nWORKS=none\n")
+                made_here = folders(out)
                 self.assertEqual(code, 1, out)
                 self.assertIn(f"Could not get the Founderizer repository from {repo} into a folder of root's own",
                               out)
                 self.assertEqual([line.split()[-1] for line in out.splitlines() if line.startswith("CLONE ")], tried)
                 self.assertNotIn("kit=", out)
+                self.assertEqual([folder.exists() for folder in made_here], [False] * len(tried))
                 self.assertEqual(list(tmp.iterdir()), [])
 
     def test_the_join_code_never_stands_in_an_argument(self):

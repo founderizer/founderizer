@@ -14222,8 +14222,11 @@ def program_text(source, sudoers=PROGRAM_SUDOERS, lib=os.path.dirname(INSTALLED)
     """The text of /usr/local/sbin/fleet-vault-program for one source (the section above): {"kind": "git", "repo":
     address}, {"kind": "keyed", "url": the hub's code}, or {"kind": "local", "repo": real path, "user": the hub's
     user}. Only "\\n" ends a line. The other words are the places of this machine (hubsetup's, which its tests move)."""
+    # The refspec names the branch in full, as lifecycle.CONFIG_REFSPEC does: by git's short-name rules a tag or a
+    # refs/<branch> of the same name in the source would take the branch's place. It takes only the branch while the
+    # branch exists (with none, which only a writer of the branch or a fault causes, git takes a look-alike).
     places = {"sudoers": sudoers, "lib": lib, "conf": conf, "program": lib + "/vault.py", "source": git_source,
-              "path": path, "refspec": shlex.quote(f"+{branch}:refs/heads/{branch}"),
+              "path": path, "refspec": shlex.quote(f"+refs/heads/{branch}:refs/heads/{branch}"),
               "local": shlex.quote(f"refs/heads/{branch}"), "settle": settle, "check": shlex.quote(check),
               "floor": floor, "lock": lock, "limit": PROGRAM_FETCH_LIMIT}
     kind = source.get("kind")

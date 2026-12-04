@@ -207,6 +207,17 @@ class ConfigRef(OwnerAPI):
         self.assertEqual(self.ref(hub.CODE_BRANCH), self.seeded)
         self.assertEqual(self.ref(hub.CONFIG_BRANCH), self.seeded)
 
+    def test_a_tag_named_like_the_configuration_ref_leaves_the_checkout_on_its_branch(self):
+        """A plain fetch of origin brings in a tag `config`, and then `git symbolic-ref --short HEAD` gives
+        "heads/config". checkout_branch reads the name in full and cuts it, so the helper, the server service and the
+        verify step still see the configuration ref (the config refspec piece's readers, measured with git 2.53,
+        3 December 2026)."""
+        git("update-ref", "refs/tags/" + hub.CONFIG_BRANCH, "HEAD", cwd=self.kit)
+        self.assertEqual(lifecycle.checkout_branch(str(self.kit)), hub.CONFIG_BRANCH)
+        self.assertEqual(hub.config_branch(), hub.CONFIG_BRANCH)
+        with mock.patch.dict(os.environ, {"GIT_DIR": str(self.kit / ".git")}):   # config_branch's git, not its file
+            self.assertEqual(hub.config_branch(), hub.CONFIG_BRANCH)
+
     def test_a_detached_checkout_has_no_configuration_ref(self):
         git("checkout", "-q", "--detach", "HEAD", cwd=self.kit)
         self.assertIsNone(hub.config_branch())
@@ -957,7 +968,7 @@ class Migration(unittest.TestCase):
         return git("rev-parse", name, cwd=self.root / "origin.git")
 
     def branch_of(self, where):
-        return git("symbolic-ref", "--short", "HEAD", cwd=where)
+        return git("symbolic-ref", "HEAD", cwd=where).removeprefix("refs/heads/")
 
     def test_check_says_what_it_would_do_and_changes_nothing(self):
         code, said = self.run_script("--check")
@@ -988,7 +999,13 @@ class Migration(unittest.TestCase):
         self.assertEqual(code, 0, said)
         self.assertEqual(self.branch_of(self.machine), hub.CONFIG_BRANCH)
         self.assertEqual(git("rev-parse", "HEAD", cwd=self.machine), self.before)
-        self.assertEqual(self.run_script(where=self.machine)[0], 0)     # and again changes nothing
+        self.assertEqual(self.run_script(where=self.machine)[0], 0)     # and again changes nothing,
+        # also with a tag of the ref's name in origin, which the script's fetch brings in: with --short the script read
+        # "heads/config" and stopped at `git branch -f` of the branch that it stands on (the config refspec piece)
+        git("update-ref", "refs/tags/" + hub.CONFIG_BRANCH, self.before, cwd=self.root / "origin.git")
+        code, said = self.run_script(where=self.machine)
+        self.assertEqual(code, 0, said)
+        self.assertEqual(self.branch_of(self.machine), hub.CONFIG_BRANCH)
 
     def test_the_owner_writes_before_during_and_after_the_migration(self):
         first = self.write_team(can=["shell", "web"])                   # the pilot's one-branch shape
@@ -1075,6 +1092,7 @@ esac
 # The proxy variables that keyed_git must keep from git, written out here and not read from lifecycle
 PROXIES = ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY")
 URL = "http://100.64.0.2:8765/code/fleet.git"
+SPEC = "+refs/heads/config:refs/heads/config"     # lifecycle.CONFIG_REFSPEC, in full
 
 
 class StandInGit:
@@ -1121,7 +1139,7 @@ class KeyedGit(unittest.TestCase):
     def keyed(self, args=None, key=True, hub=HUB, url=URL, caller="agent vps", **env):
         if key:
             self.git.key.write_text(self.KEY + "\n")
-        args = ["--git-dir", str(self.git.bare), "fetch", "-q", URL, "+config:refs/heads/config"] if args is None \
+        args = ["--git-dir", str(self.git.bare), "fetch", "-q", URL, SPEC] if args is None \
             else args
         with mock.patch.dict(os.environ, dict(self.git.env, **env)):
             return lifecycle.keyed_git(args, str(self.git.key), caller, hub, url=url)
@@ -1189,11 +1207,11 @@ class KeyedGit(unittest.TestCase):
         shared.chmod(0o777)
         inner = shared / "bare.git"
         inner.mkdir(mode=0o700)
-        code, _, said = self.keyed(args=["--git-dir", str(inner), "fetch", "-q", URL, "+config:refs/heads/config"])
+        code, _, said = self.keyed(args=["--git-dir", str(inner), "fetch", "-q", URL, SPEC])
         self.assertEqual(code, 2, said)
         self.assertIn("is not root's or this user's alone", said)
         shared.chmod(0o1777)                    # sticky, as /tmp: only a file's owner moves it
-        self.assertEqual(self.keyed(args=["--git-dir", str(inner), "fetch", "-q", URL, "+config:refs/heads/config"])[0],
+        self.assertEqual(self.keyed(args=["--git-dir", str(inner), "fetch", "-q", URL, SPEC])[0],
                          0)
         self.assertEqual(len(self.git.fetches()), 1)
 
@@ -1221,7 +1239,7 @@ class KeyedGit(unittest.TestCase):
         runs = self.git.runs()
         self.assertFalse([argv for argv, _ in runs if any(self.KEY in a for a in argv)], runs)
         argv, env = self.git.fetches()[-1]
-        self.assertEqual(argv, ["--git-dir", str(self.git.bare), "fetch", "-q", URL, "+config:refs/heads/config"])
+        self.assertEqual(argv, ["--git-dir", str(self.git.bare), "fetch", "-q", URL, SPEC])
         pairs = [(env[f"GIT_CONFIG_KEY_{n}"], env[f"GIT_CONFIG_VALUE_{n}"])
                  for n in range(int(env["GIT_CONFIG_COUNT"]))]
         # hardened_git's settings (HardenedGit holds their list), then the key's, for exactly the fetched address
@@ -1257,7 +1275,7 @@ class KeyedGit(unittest.TestCase):
         git started, which holds the key in its environment too (git-remote-http; the coordinator's validator, CA-S2).
         A bug that stopped git alone left them running with the key, one more at each round of each machine."""
         self.git.key.write_text(self.KEY + "\n")
-        args = ["--git-dir", str(self.git.bare), "fetch", "-q", URL, "+config:refs/heads/config"]
+        args = ["--git-dir", str(self.git.bare), "fetch", "-q", URL, SPEC]
         with mock.patch.dict(os.environ, dict(self.git.env, STAND_IN="hangs")):
             code, _, said = lifecycle.keyed_git(args, str(self.git.key), "agent vps", self.HUB, URL, timeout=2)
         self.assertEqual(code, 1)
@@ -1496,7 +1514,7 @@ class KeyedGitWithRealGit(unittest.TestCase):
 
     def fetch(self, folder, **env):
         with mock.patch.dict(os.environ, env):
-            return lifecycle.keyed_git(["--git-dir", folder, "fetch", "-q", self.url, "+config:refs/heads/config"],
+            return lifecycle.keyed_git(["--git-dir", folder, "fetch", "-q", self.url, SPEC],
                                        str(self.key_file), "owner", self.place, url=self.url)
 
     def head(self, folder):
@@ -1509,7 +1527,7 @@ class KeyedGitWithRealGit(unittest.TestCase):
         """Release's call (autopublish, and its follow of the ref): a fresh bare repository of tempfile.mkdtemp and
         `git init --bare`, the address on the command line, the owner key."""
         folder = self.bare()
-        code, _, said = lifecycle.keyed_git(["--git-dir", folder, "fetch", "-q", self.url, "+config:refs/heads/config"],
+        code, _, said = lifecycle.keyed_git(["--git-dir", folder, "fetch", "-q", self.url, SPEC],
                                             str(self.key_file), "owner", self.place, url=self.url)
         self.assertEqual(code, 0, said)
         self.assertEqual(self.head(folder), self.config)
@@ -1530,7 +1548,7 @@ class KeyedGitWithRealGit(unittest.TestCase):
                 with open(Path(folder) / "config", "a", encoding="utf-8") as f:
                     f.write(f'[remote "{self.url}"]\n\tproxy = http://127.0.0.1:{proxy.port}\n')
             return done
-        code, _, said = lifecycle.keyed_git(["--git-dir", folder, "fetch", "-q", self.url, "+config:refs/heads/config"],
+        code, _, said = lifecycle.keyed_git(["--git-dir", folder, "fetch", "-q", self.url, SPEC],
                                             str(self.key_file), "owner", self.place, url=self.url, run=run)
         self.assertEqual(code, 0, said)
         self.assertNotIn(self.KEY.encode(), proxy.got)

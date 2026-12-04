@@ -360,8 +360,11 @@ class Repository(unittest.TestCase):
         self.assertEqual(self.git("remote", "get-url", "origin", folder=self.kit), self.bare)
 
     def test_a_second_run_changes_nothing(self):
+        """Also with a tag of the configuration ref's name in the checkout (a clone or a fetch of a bare repository
+        that holds one brings it in): with --short its check read "heads/config" and stopped."""
         self.make()
         (Path(self.kit) / "team.json").write_text("the owner's own change\n")
+        self.git("update-ref", "refs/tags/" + hub.CONFIG_BRANCH, "HEAD", folder=self.kit)
         self.make()
         self.assertEqual((Path(self.kit) / "team.json").read_text(), "the owner's own change\n")
         self.assertEqual(self.git("rev-parse", "HEAD", folder=self.kit), self.commit)

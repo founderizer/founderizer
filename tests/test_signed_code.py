@@ -1561,6 +1561,20 @@ class HelperFetch(unittest.TestCase):
         self.assertEqual(self.reached, [])
         self.assertNotEqual(code, 0)
 
+    def test_a_tag_or_a_ref_named_like_the_configuration_ref_does_not_take_its_place(self):
+        """fetch_config names the branch in full (lifecycle.CONFIG_REFSPEC). By git's short-name rules refs/config and
+        a tag `config` come before refs/heads/config, so with the short form the follow took the other ref's commit
+        (measured with git 2.53, 3 December 2026), where the hub's ref names another."""
+        branch = "refs/heads/" + lifecycle.CONFIG_BRANCH
+        chosen = git("--git-dir", self.origin, "rev-parse", branch)
+        other = git("--git-dir", self.origin, "commit-tree", "-p", chosen, "-m", "other",
+                    git("--git-dir", self.origin, "rev-parse", branch + "^{tree}"))
+        for name in ("refs/tags/" + lifecycle.CONFIG_BRANCH, "refs/" + lifecycle.CONFIG_BRANCH):
+            git("--git-dir", self.origin, "update-ref", name, other)
+            self.assertEqual(lifecycle.fetch_config(str(self.bare), self.origin)[0], 0, name)
+            self.assertEqual(git("--git-dir", str(self.bare), "rev-parse", branch), chosen, name)
+            git("--git-dir", self.origin, "update-ref", "-d", name)
+
     def test_a_planted_proxy_hook_and_remote_in_its_config_are_not_used(self):
         planted(self.bare, self.marker)
         # no setting of a later command takes back a remote's url: this one sends the fetch to another host
@@ -1584,7 +1598,7 @@ class HelperFetch(unittest.TestCase):
             f.write(f"[protocol \"ext\"]\n\tallow = always\n"
                     f"[remote \"{self.away}\"]\n\turl = ext::sh -c touch% {self.marker}\n")
         argv, env = lifecycle.hardened_git(["--git-dir", str(self.bare), "fetch", "-q", self.away,
-                                            f"+{lifecycle.CONFIG_BRANCH}:refs/heads/{lifecycle.CONFIG_BRANCH}"])
+                                            lifecycle.CONFIG_REFSPEC])
         done = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
         self.assertFalse(self.marker.exists())
         self.assertIn("transport 'ext' not allowed", done.stderr)

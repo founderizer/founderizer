@@ -1195,6 +1195,22 @@ class Updates(Repositories):
         self.assertEqual(self.ref("main"), self.seeded)              # the code branch of origin is not touched
         self.assertIn("Blue, and the owner's own.", (self.kit / "knowledge/owner/brand.md").read_text())
 
+    def test_a_tag_named_like_the_configuration_ref_in_origin_stops_no_release(self):
+        """The branch check, the push and the reading of the ref after it name the configuration ref in full. With a
+        tag `config` in origin, `git push origin HEAD:config` stopped with "dst refspec config matches more than one",
+        and once a plain fetch of origin (each write of the hub, each follow) brought the tag into the checkout,
+        `symbolic-ref --short HEAD` gave "heads/config" and the release stopped at its branch check: each release
+        ended rolled back or kept while the tag was there (both readers of the config refspec piece, measured with
+        git 2.53, 3 December 2026)."""
+        tag = "refs/tags/" + hub.CONFIG_BRANCH
+        git("update-ref", tag, self.seeded, cwd=self.origin)
+        git("fetch", "-q", "origin", cwd=self.kit)                  # as the hub's own fetches do: the tag comes in
+        self.assertEqual(git("rev-parse", tag, cwd=self.kit), self.seeded)
+        answer = self.update(self.publish(self.code(2)))
+        self.assertEqual((answer["state"], answer["step"]), (releases.DONE, "follow"), answer["says"])
+        self.assertEqual(self.ref("refs/heads/" + hub.CONFIG_BRANCH), answer["reached"])
+        self.assertEqual(self.ref(tag), self.seeded)
+
     def test_the_run_starts_the_self_test_once(self):
         """selftest.py waits for the hub's timers, about a minute, and `fleet.py verify` ran it a second time in the
         same clone: the owner waited two minutes on Updates for each release, and wrote "seems stuck" (14 November
@@ -1612,7 +1628,9 @@ class Updates(Repositories):
     def test_a_push_that_landed_and_then_failed_is_not_reported_as_a_roll_back(self):
         """Rule 9 of RULES.md, read for a program: the push is the step that leaves this machine, so what it did
         is read from the ref. A hook or a connection that fails after the ref moved would otherwise have the
-        fleet say it kept its revision while every machine of it follows the new one."""
+        fleet say it kept its revision while every machine of it follows the new one. A tag `config` in origin takes
+        no part in that reading (ref_now fetches the branch by its full name; with the short name it read the tag)."""
+        git("update-ref", "refs/tags/" + hub.CONFIG_BRANCH, self.seeded, cwd=self.origin)
         released = self.publish(self.code(2))
         inner = self.runner()
 
@@ -1623,7 +1641,7 @@ class Updates(Repositories):
             return answer
         answer = self.update(released, run=run)
         self.assertEqual((answer["state"], answer["step"]), (releases.DONE, "follow"), answer["says"])
-        self.assertEqual(self.ref(hub.CONFIG_BRANCH), answer["reached"])
+        self.assertEqual(self.ref("refs/heads/" + hub.CONFIG_BRANCH), answer["reached"])     # not the tag
         self.assertEqual(self.head(), answer["reached"])
         self.assertEqual((self.kit / "hub.py").read_text(), "# the hub\nVERSION = 2\n")
 
