@@ -1493,6 +1493,8 @@ class Conversations(Base):
                     "VALUES('Studio asks you, for Ana (customer)','Does the refund go to Calle Zafiro 7?','Answer "
                     "here, and Studio tells Ana.',?,'studio','question',?,?,?,?)", (t0, cid, answer, t0, by))
         told = hub.ins(hub.EVENT, ("owner", "notify", None, "Needs you: Studio asks you, for Ana (customer)", t0, "{}"))
+        back = hub.ins(hub.EVENT, ("owner", "notify", None, "Studio needs you: Studio asks you, for Ana (customer)",
+                                   t0 + 3600, "{}"))            # the item came back from Later (need_later_sweep)
         hub.history_catch_up(60)            # the history has the parts, the lines and both rows of each message
         gone = dict(self.command(), id=ana, delete=True)
         gone.pop("text")
@@ -1620,6 +1622,8 @@ class Conversations(Base):
                           (hub.REMOVED_NEED, hub.REMOVED_WORDS, hub.REMOVED_WORDS, hub.REMOVED_WORDS, f"P-{ana}")])
         self.assertEqual(hub.q1("SELECT text FROM events WHERE id=?", (told,))["text"],
                          f"Needs you: {hub.REMOVED_NEED}")
+        self.assertEqual(hub.q1("SELECT text FROM events WHERE id=?", (back,))["text"],
+                         f"Studio needs you: {hub.REMOVED_NEED}")
         # her task's two questions read the same now, and that is no circle for the manager
         self.assertEqual([one for one in hub.circles(hub.now()) if one[0].startswith("question:")], [])
         # her number in the chat app, her name and the owner's note leave the records of the messages that came in

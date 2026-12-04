@@ -28749,11 +28749,23 @@ NEEDS_LATER_DUE = ("SELECT * FROM needs WHERE answer IS NULL AND later_until IS 
                    "ORDER BY id")
 
 
+def need_aside(need):
+    """The words of open card `need` that the owner set aside until a time (need_later_set), or "", for a list that the
+    manager reads: its session may not have the message that the hub sent when the owner did it. They hold back no item
+    of its own beside another agent's card."""
+    if (need["later_until"] or 0) <= now():
+        return ""
+    until = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(need["later_until"]))
+    own = ": ask again before then only when the facts change" if need["by"] == manager_name() else ""
+    return f" (the owner set it aside until {until}{own})"
+
+
 def need_later_set(body, hand=None):
     """POST /ui/needs/<id>/later, under LOCK (owner feature need_later, API 1.428): sets an open card aside until
     `until` (a future Unix epoch, at most NEED_LATER_MAX ahead), or clears the snooze when `until` is None. Sends one
-    QUIET_SAY to the manager only when snoozed (never waking paused workers), and wakes the badge worker. No word of a
-    card that took a person's question to the owner goes to the manager (need_marked, B5's way up)."""
+    QUIET_SAY to the manager only when snoozed (never waking paused workers), and wakes the badge worker. The message is
+    only for a card that the manager raised itself, and for none whose title can name a person: a conversation's, or one
+    that took a person's question to the owner (need_marked, B5's way up)."""
     need = q1("SELECT * FROM needs WHERE id=?", (body["need"],))
     if not need:
         raise Refusal(404, code="request_unknown")
@@ -28770,13 +28782,12 @@ def need_later_set(body, hand=None):
         else:
             DB.execute("UPDATE needs SET later_until=NULL, later_by=NULL WHERE id=? AND answer IS NULL",
                        (need["id"],))
-    if until is not None and not need_marked(need):
-        mgr = manager_name()
-        if mgr and mgr in agents():
-            when = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(until))
-            emit(mgr, "say", f"[hub] The owner set N-{need['id']} ({clip(need['title'] or '', 80)}) aside until {when}. "
-                 f"Do not ask again before then; if the work changes or no longer needs them, update or withdraw the card.",
-                 extra=QUIET_SAY)
+    mgr = manager_name()
+    if until is not None and mgr in agents() and need["by"] == mgr and not need["conversation"] and not need_marked(need):
+        when = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(until))
+        emit(mgr, "say", f"[hub] The owner set N-{need['id']} ({clip(need['title'] or '', 80)}) aside until {when}. "
+             f"Do not ask again before then; if the work changes or no longer needs them, update or withdraw the card.",
+             extra=QUIET_SAY)
     PING_WAKE.set()
     return {"need": need["id"], "later_until": until}
 
@@ -42396,11 +42407,11 @@ def links_gone_rows(person=None, link=None):
 
 def join_items_gone_rows(ids):
     """Inside the caller's transaction: the join items `ids` go whole, each with the owner's notice of it ("Needs you:
-    <title>", written in the moment that it was raised) and its pings, so that no row keeps the name of the person
-    that its title names (decision D69); and the answer of each (its ui_requests row and its event, the owner's own,
-    which hold the hub's word and no word of the owner's), so that no read gives an answer of an item that is gone. An
-    id of no join item is passed over. The items' ids never come back: the floor of needs is raised first, as each
-    delete of an item raises it (unused_id)."""
+    <title>", written in the moment that it was raised), the notices of its returns from Later (need_later_sweep's) and
+    its pings, so that no row keeps the name of the person that its title names (decision D69); and the answer of each
+    (its ui_requests row and its event, the owner's own, which hold the hub's word and no word of the owner's), so that
+    no read gives an answer of an item that is gone. An id of no join item is passed over. The items' ids never come
+    back: the floor of needs is raised first, as each delete of an item raises it (unused_id)."""
     in_transaction("join_items_gone_rows")
     items = [n for n in (DB.execute("SELECT id, title, raised FROM needs WHERE id=? AND kind=?", (nid, JOIN_KIND))
                          .fetchone() for nid in ids) if n is not None]
@@ -42410,6 +42421,9 @@ def join_items_gone_rows(ids):
     for n in items:
         DB.execute("DELETE FROM events WHERE agent='owner' AND kind='notify' AND text=? AND created>=? AND created<?",
                    (f"Needs you: {n['title']}", n["raised"] or 0, (n["raised"] or 0) + 60))
+        back = f" needs you: {n['title']}"
+        DB.execute("DELETE FROM events WHERE agent='owner' AND kind='notify' AND created>=? AND substr(text, ?)=?",
+                   (n["raised"] or 0, -len(back), back))
         DB.execute("DELETE FROM pings WHERE kind='needs' AND item=?", (n["id"],))
         DB.execute("DELETE FROM events WHERE agent='owner' AND id IN (SELECT event_id FROM ui_requests WHERE need_id=? "
                    "AND kind='answer')", (n["id"],))
@@ -43345,7 +43359,7 @@ def removed_needs_rows(convs):
     the reason was their question in the agent's words, the line of what to do named them, and a deputy's answer was
     their own message (conversation_decided). The owner's own answer stays as he gave it. The owner's notice of each
     item, open or answered ("Needs you: <title>", written in the moment that the item was raised), loses the title
-    too."""
+    too, and so does the notice of each return from Later (need_later_sweep's)."""
     in_transaction("removed_needs_rows")
     marks = ",".join("?" * len(convs))
     for n in DB.execute(f"SELECT id, title, raised, answer, answered_by FROM needs WHERE conversation IN ({marks}) "
@@ -43353,6 +43367,10 @@ def removed_needs_rows(convs):
         DB.execute("UPDATE events SET text=? WHERE agent='owner' AND kind='notify' AND text=? AND created>=? AND "
                    "created<?", (f"Needs you: {REMOVED_NEED}", f"Needs you: {n['title']}", n["raised"] or 0,
                                  (n["raised"] or 0) + 60))
+        back = f" needs you: {n['title']}"
+        DB.execute("UPDATE events SET text=substr(text, 1, length(text)-?) || ? WHERE agent='owner' AND kind='notify' "
+                   "AND created>=? AND substr(text, ?)=?",
+                   (len(back), f" needs you: {REMOVED_NEED}", n["raised"] or 0, -len(back), back))
         if n["answer"] is None:
             continue
         DB.execute("UPDATE needs SET title=?, why=?, todo=CASE WHEN todo IS NULL THEN NULL ELSE ? END WHERE id=?",
@@ -77383,7 +77401,8 @@ def resume_lines(t0):
         # so the manager raises its own when its work needs the same (t_request_secret)
         out.append("With the owner: " + ", ".join(f"N-{r['id']} {clip(r['title'], 60)}"
                                                   + (f" (asked by {r['by']})" if r["by"] != manager_name() else "")
-                                                  for r in needs[:RESUME_ROWS])
+                                                  + need_aside(r) for r in needs[:RESUME_ROWS])
+                   + (f" and {len(needs) - RESUME_ROWS} more (see_team)" if len(needs) > RESUME_ROWS else "")
                    + ". Do not raise your own again: an item asked by another agent is answered to that agent alone.")
     decided = q("SELECT ts, what FROM log WHERE agent=? ORDER BY id DESC LIMIT ?", (manager_name(), RESUME_ROWS * 2))
     if decided:
@@ -81055,7 +81074,8 @@ def overview_text(scope):
     if scope != OWNER_VIEW:     # a join item is the owner's own (decision D9), as in resume_lines: its title names a person
         rows = [r for r in rows if r["kind"] != JOIN_KIND and not need_marked(r)]   # and B5's way up's card
     for r in rows:
-        state = f'answered: "{r["answer"]}"' if r["answer"] is not None else "open"
+        state = f'answered: "{r["answer"]}"' if r["answer"] is not None else \
+            "open" + (need_aside(r) if scope != OWNER_VIEW else "")
         out.append(f"  N-{r['id']} {r['title']}" +
                    (f" (for {need_questions_said(need_question_ids(r))})" if r["question"] else "") + f" -- {state}")
     if not rows:

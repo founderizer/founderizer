@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import time
 import unittest
 import urllib.error
 import urllib.parse
@@ -1434,6 +1435,11 @@ class Later(NeedsCase):
         self.assertEqual(len(mgr_ev), 1)
         self.assertIn("aside until", mgr_ev[0]["text"])
         self.assertTrue(json.loads(mgr_ev[0]["extra"] or "{}").get("quiet"))
+        # A manager session that starts now, or one that forgot the message, reads it in its lists, until the time
+        when = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(until))
+        for said in (hub.manager_resume_text(), hub.call_tool("manager", "see_team", {})[0]):
+            self.assertIn(f"aside until {when}: ask again before then only when the facts change)", said)
+        self.assertNotIn("aside until", hub.overview_text(hub.OWNER_VIEW))      # the owner's own board says nothing new
         # Second-look sweep skips the snoozed card even 2 days past raise while later_until is still in the future
         hub.q("UPDATE needs SET later_until=? WHERE id=1", (t0 + 4 * 86400,))
         hub.kv_set("need_look_sweep_at", 0)
@@ -1444,6 +1450,8 @@ class Later(NeedsCase):
         before_notifies = hub.q1("SELECT COUNT(*) n FROM events WHERE agent='owner' AND kind='notify'")["n"]
         hub.need_later_sweep(t0 + 4 * 86400 + 1)
         self.assertIsNone(self.item(1)["later_until"])
+        self.assertIn("With the owner: N-1 ", hub.manager_resume_text())
+        self.assertNotIn("aside until", hub.manager_resume_text())
         self.assertEqual(hub.owner_count(), 1)
         self.assertEqual(hub.mobile_state(hub.kv_get("db_id"))["counts"]["needs_open"], 1)
         self.assertEqual(hub.q1("SELECT COUNT(*) n FROM events WHERE agent='owner' AND kind='notify'")["n"],
@@ -1495,6 +1503,17 @@ class Later(NeedsCase):
                                                           "db": hub.kv_get("db_id"), "choice": 0})
         self.assertEqual(ans_code, 200, ans_body)
         self.assertEqual(self.set_later(1, t0 + 3600)[0], 409)
+        # The hub tells the manager of its own cards only: another agent's holds back no item of the manager's own, and
+        # its title can name a person (a join item, or a conversation's card, which the manager's own can be too)
+        hub.q("INSERT INTO needs(id,title,why,todo,raised,by,kind,conversation) VALUES(2,'Manager asks you, for Mia',"
+              "'','',?,'manager','question',7)", (t0,))
+        hub.q("INSERT INTO needs(id,title,why,todo,raised,by) VALUES(3,'A login for Ivy','','',?,'ivy')", (t0,))
+        self.assertEqual(self.set_later(2, t0 + 3600)[0], 200)
+        self.assertEqual(self.set_later(3, t0 + 3600)[0], 200)
+        self.assertFalse(hub.q("SELECT id FROM events WHERE agent='manager' AND (text LIKE '%N-2%' OR text LIKE "
+                               "'%N-3%')"))
+        when = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(t0 + 3600))
+        self.assertIn(f"A login for Ivy (asked by ivy) (the owner set it aside until {when})", hub.manager_resume_text())
 
 
 class Proposal(NeedsCase):
