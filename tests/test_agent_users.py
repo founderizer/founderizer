@@ -210,27 +210,40 @@ class Helper(unittest.TestCase):
         self.assertLess(added.index("flock -w 90 -x 8"), added.index("admin browser-remove fleet-writer"))
 
     def test_the_browser_copy_of_a_release_before_runner_io_installs_and_a_folder_of_another_list_is_made_again(self):
-        """A release before R18 (1 December 2026) has no runner_io.py, and its fleet.py imports none: its copy is made
-        without it, and the install goes on. A folder of another list (`.files`), as an earlier helper made it before
-        a root step replaced that helper, is made again, never kept because it is there; a folder of this list stays,
-        and no folder of a run is left. Believable bugs: runner_io.py asked of every release, so the install of such a
-        floor stops (the helper runs with `set -eu`); a folder kept because it is there, or because it has a list, so
-        the browser's units of that floor stop at import until the floor moves again; a folder made again at each
-        install, whose copy is gone for a moment each time."""
+        """A release before R18 (1 December 2026) has no runner_io.py, and its fleet.py imports none; a release before
+        the move of the MCP address rules (4 December 2026) has no remote_mcp.py, and its lifecycle.py imports none:
+        its copy is made without them, and the install goes on. A folder of another list (`.files`), as an earlier
+        helper made it before a root step replaced that helper, is made again, never kept because it is there; a folder
+        of this list stays, and no folder of a run is left. Believable bugs: runner_io.py or remote_mcp.py asked of
+        every release, so the install of such a floor stops (the helper runs with `set -eu`), or not copied where the
+        release has it, or the one file's presence read for the other (a release of 1 to 4 December 2026 has
+        runner_io.py and no remote_mcp.py); a folder kept because it is there, or because it has a list, so the
+        browser's units of that floor stop at import until the floor moves again; a folder made again at each install,
+        whose copy is gone for a moment each time."""
         self.browser_branch({"fleet-writer": "fleet-browser-writer"})
         git, releases = self.stubs / "git", self.tmp / "releases"
         folder = releases / ("0" * 40)
-        git.write_text('#!/bin/sh\ncase "$*" in *ls-tree*) exit 0;; *:runner_io.py) exit 1;; esac\necho blob\n')  # none
+        git.write_text('#!/bin/sh\ncase "$*" in *ls-tree*) exit 0;; *:runner_io.py|*:remote_mcp.py) exit 1;; esac\n'
+                       'echo blob\n')                                                    # the release has neither
         code, said = self.run_helper("--browser=fleet-writer")
         self.assertEqual(code, 0, said)
         self.assertEqual((folder / "fleet.py").read_text(), "blob\n")
         self.assertFalse((folder / "runner_io.py").exists())
+        self.assertFalse((folder / "remote_mcp.py").exists())
         listed = (folder / ".files").read_text()
         (folder / ".files").write_text(listed.replace(" runner_io.py", ""))     # an earlier helper's list
-        git.write_text('#!/bin/sh\necho blob\n')                                # the floor's release has runner_io.py
+        git.write_text('#!/bin/sh\ncase "$*" in *ls-tree*runner_io.py*) echo runner_io.py;; *ls-tree*) exit 0;;\n'
+                       '*:remote_mcp.py) exit 1;; esac\necho blob\n')        # a release of 1 to 4 December 2026
         code, said = self.run_helper("--browser=fleet-writer")
         self.assertEqual(code, 0, said)
         self.assertEqual((folder / "runner_io.py").read_text(), "blob\n")
+        self.assertFalse((folder / "remote_mcp.py").exists())
+        (folder / ".files").write_text(listed.replace(" remote_mcp.py", ""))    # the list of a helper of that time
+        git.write_text('#!/bin/sh\necho blob\n')                                # the floor's release has both
+        code, said = self.run_helper("--browser=fleet-writer")
+        self.assertEqual(code, 0, said)
+        self.assertEqual((folder / "runner_io.py").read_text(), "blob\n")
+        self.assertEqual((folder / "remote_mcp.py").read_text(), "blob\n")
         (folder / "kept").write_text("")
         code, said = self.run_helper("--browser=fleet-writer")
         self.assertEqual(code, 0, said)

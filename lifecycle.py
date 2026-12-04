@@ -15,7 +15,6 @@ import fcntl
 import glob
 import hashlib
 import http.client
-import ipaddress
 import json
 import math
 import os
@@ -38,6 +37,23 @@ import urllib.request
 import uuid
 
 import onboard      # the vendors' installers, which the runtime updates run (update_runtime)
+# The address rules of an MCP server (mcp_address, LOCAL_NAME_ENDINGS, mcp_remote) are in remote_mcp.py, which
+# imports the standard library only, so that the direct-API runner of closed sessions can load the same one copy from
+# verified bytes (Door's Amendment 3 to (b), 4 December 2026). Each caller keeps its lifecycle.<name>.
+# A missing remote_mcp.py alone leaves the three names out, and gives them no value: the browser copy of a release
+# (hubsetup.browser_runtime_script) is a fixed list of files that the root helper fleet-agent-user writes, and only a
+# root step replaces that helper (the join line, the Mac's or the PC's browser step, the door's fleet-helper form),
+# never a release. A helper written between 984f092adf (3 December 2026, which copies runner_io.py) and this move
+# copies no remote_mcp.py, and the server records its install as a success. Its fleet.py loads this module and reads
+# none of the three names, so its browser units start; each use of a name fails closed (the hub stops at its load,
+# MCP_PRIVATE_HOSTS; a locked start, tool_proxy and mcp_server raise). A helper older than 984f092adf copies no
+# runner_io.py, which fleet.py imports at its start, so its units stop with or without this guard, until a root step
+# writes the helper again. Every other fault of the import stops the load (Door's M2 on the move).
+try:
+    from remote_mcp import LOCAL_NAME_ENDINGS, mcp_address, mcp_remote  # noqa: F401 (callers read them here)
+except ModuleNotFoundError as e:
+    if e.name != "remote_mcp":
+        raise
 
 REPORT_EVERY = 300          # seconds between status reports when nothing changes
 RETRY_MAX = 30              # seconds at most between the tries of a status report that did not reach the hub
@@ -1728,64 +1744,6 @@ def mcp_left_out(tool, runtime=None, bearer=None):
     if mcp_replaced(bearer, runtime):
         return "its access token or key holds text that a session would replace with one of its own variables"
     return None
-
-
-def mcp_address(value):
-    """One url server's address, or None: https anywhere, http on 127.0.0.1 only, with a host, no user part and no
-    fragment, at most 300 characters, and no backslash: Python reads https://a.example\\b.example/ with the
-    backslash in its host, where a runtime's own url reader (Node, WHATWG) reads it as a slash and connects to
-    a.example, so the two would name two hosts (the coordinator's validator, 26 November 2026: hub.kept_app reads
-    the host). ASCII only, for the same reason: a host in Unicode (fullwidth letters) matches no host of
-    hub.KEPT_APP_HOSTS, where IDNA connects to the real one (the Door area's read); an IDN host goes in its xn-- form."""
-    if not isinstance(value, str) or not 1 <= len(value) <= 300 or value.strip() != value or \
-            any(c.isspace() for c in value) or "\\" in value or not value.isascii():
-        return None
-    try:
-        parts = urllib.parse.urlsplit(value)
-    except ValueError:
-        return None
-    if parts.scheme == "http" and parts.hostname not in ("127.0.0.1", "localhost"):
-        return None
-    if parts.scheme not in ("https", "http") or not parts.hostname or parts.username or parts.password or parts.fragment:
-        return None
-    return value
-
-
-# The endings of a name that only this machine or a private network resolves: mDNS on its link (.local), a cloud's
-# internal names (.internal, as *.ec2.internal), a home or company network (.lan, .home.arpa, .intranet, .corp). One
-# list for the hub's Find a server (hub.MCP_PRIVATE_HOSTS, which the app holds the same) and for mcp_remote
-LOCAL_NAME_ENDINGS = (".local", ".localhost", ".localdomain", ".internal", ".lan", ".home.arpa", ".intranet", ".corp")
-
-
-def mcp_remote(tool):
-    """True for a catalog entry that a locked session of a person's work may load (b5-privacy.md, R7): a url server
-    (mcp_address) over https on a host that is not this machine, its network or the tailnet by its name or its number.
-    So no localhost name or name with an ending of LOCAL_NAME_ENDINGS (a name that only this machine or a private
-    network resolves: a locked session that a stranger's text steers could reach a service there; its TLS certificate
-    is a second layer, not the rule), no name of one label (a name of the local network or of MagicDNS), no .ts.net
-    or .beta.tailscale.net name (Tailscale's names, new and old, and `tailscale serve` behind them), no address that is
-    not global (loopback, private, CGNAT 100.64.0.0/10, link-local, reserved), no host whose last label is a number or
-    a hex number, which a browser and Node read as an IPv4 address (127.1, 2130706433, 0x7f000001) though Python does
-    not, and no "%" in the address's host part, which Python keeps and Node decodes (127.0.0.%31, ts%2enet). A program
-    server (command, package) runs as the agent's user beside the agent's other sessions, and so does a server on
-    this machine's own address. The one rule of the hub (hub.remote_servers) and the helper
-    (fleet.closed_task_command). A public name that its DNS gives a local address (as localtest.me) cannot be seen
-    here: what stops it there is that the server must show a valid TLS certificate for that name."""
-    url = tool.get("url") if isinstance(tool, dict) and not ({"command", "package"} & set(tool)) else None
-    if not mcp_address(url):
-        return False
-    parts = urllib.parse.urlsplit(url)
-    host = (parts.hostname or "").rstrip(".").lower()
-    endings = LOCAL_NAME_ENDINGS + (".ts.net", ".beta.tailscale.net")
-    if parts.scheme != "https" or not host or "%" in parts.netloc or host.endswith(endings) or \
-            host in {e.lstrip(".") for e in endings}:       # an ending itself too: localhost, home.arpa, ts.net
-        return False
-    try:
-        return ipaddress.ip_address(host).is_global
-    except ValueError:
-        pass
-    last = host.rsplit(".", 1)[-1]
-    return "." in host and not re.fullmatch(r"[0-9]+|0x[0-9a-f]*", last)
 
 
 def setting_name(name):

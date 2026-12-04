@@ -48,7 +48,7 @@ SEED = bytes(range(160, 192))           # this file's release key: the real one 
 OTHER_SEED = bytes(range(192, 224))     # a key that is not the fleet's
 KEY = releases.public_key(SEED)
 OTHER_KEY = releases.public_key(OTHER_SEED)
-CODE = ("lifecycle.py", "onboard.py", "releases.py")        # what `lifecycle.py may-take` runs with, from this checkout
+CODE = ("lifecycle.py", "onboard.py", "releases.py", "remote_mcp.py")      # what `lifecycle.py may-take` runs with
 TEAM = {"hub": {"machine": "hub", "port": 8765},
         "addresses": {"owner": "127.0.0.1", "hub": "127.0.0.2", "vps": "127.0.0.3"},
         "agents": {"manager": {"role": "manager", "runtime": "claude", "machine": "hub", "can": []},
@@ -683,7 +683,7 @@ class StartCheckCommand(unittest.TestCase):
     def setUp(self):
         self.tree = Path(tempfile.mkdtemp(prefix="fleet-start-tree-"))
         self.addCleanup(shutil.rmtree, str(self.tree), True)
-        for name in ("lifecycle.py", "onboard.py"):
+        for name in ("lifecycle.py", "onboard.py", "remote_mcp.py"):
             shutil.copy(KIT / name, self.tree / name)
 
     def check(self, files):

@@ -931,7 +931,7 @@ class Migration(unittest.TestCase):
         (seed / "team.json").write_text(json.dumps(TEAM, indent=2) + "\n")
         (seed / "profiles/vps.md").write_text(PROFILE)
         (seed / "hub.py").write_text("# the hub\nVERSION = 1\n")
-        for name in ("lifecycle.py", "onboard.py", "releases.py"):      # the one check of every move (plan 0.1)
+        for name in ("lifecycle.py", "onboard.py", "releases.py", "remote_mcp.py"):     # the one check of every move
             shutil.copy(SCRIPT.parent / name, seed / name)
         git("init", "-q", str(seed))
         git("add", "-A", cwd=seed)

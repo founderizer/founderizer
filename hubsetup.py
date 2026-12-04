@@ -654,10 +654,14 @@ def browser_runtime_script():
     that pick checked as a new range in the run that made the user. The copy holds every module that its fleet.py
     imports at its start: the browser's units and browser-control run that fleet.py (`python3 -Es`, its folder first on
     the path), so a module that the list leaves out stops each of them at import (R18's runner_io, until 3 December
-    2026). A release before R18 has no runner_io.py, and its fleet.py imports none, so the copy takes it only where the
-    release's tree has it (`git ls-tree`, whose read error stops the install). The copy's `.files` names its list: a
-    folder of another list (an earlier helper's, which a root step had not yet replaced when the floor moved) is made
-    again, never kept because it is there."""
+    2026). A release before R18 has no runner_io.py, and its fleet.py imports none; a release before the move of the
+    MCP address rules (4 December 2026) has no remote_mcp.py, and its lifecycle.py imports none. So the copy takes each
+    of the two only where the release's tree has it (`git ls-tree`, whose read error stops the install). The copy's
+    `.files` names its list: a folder of another list (an earlier helper's, which a root step had not yet replaced
+    when the floor moved) is made again, never kept because it is there. Only a root step writes this helper (the join
+    line, the Mac's or the PC's browser step, the door's fleet-helper form), never a release, and the server records
+    the install of an older helper's copy as a success: a helper from before the move copies no remote_mcp.py, and
+    lifecycle.py's guarded import lets that copy start with no address rules, which fail closed at each use."""
     return r"""PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 u=${1#*=}
@@ -680,15 +684,20 @@ base=/usr/local/lib/fleet-browser-releases
 lib=/usr/local/lib/fleet-browser
 rev=$(cat /usr/local/lib/fleet-vault/release-floor)
 printf '%s' "$rev" | grep -qxE '[0-9a-f]{40,64}' || exit 4
-files="fleet.py threads.py usage.py acp_programs.py runner_io.py lifecycle.py desktop.py onboard.py ports.py"
+files="fleet.py threads.py usage.py acp_programs.py runner_io.py lifecycle.py remote_mcp.py desktop.py onboard.py ports.py"
 install -d -m 755 "$base"
 if [ "$(cat "$base/$rev/.files" 2>/dev/null || :)" != "$files" ]; then
   tmp=$(mktemp -d "$base/.install-XXXXXX")
   trap 'rm -rf -- "$tmp" "$tmp.old"' EXIT
   has_runner_io=$(env -i PATH="$PATH" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_REPLACE_OBJECTS=1 \
     git -C /usr/local/lib/fleet-vault/source.git ls-tree --name-only "$rev" -- runner_io.py)
+  has_remote_mcp=$(env -i PATH="$PATH" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_REPLACE_OBJECTS=1 \
+    git -C /usr/local/lib/fleet-vault/source.git ls-tree --name-only "$rev" -- remote_mcp.py)
   for f in $files; do
     if [ "$f" = runner_io.py ] && [ -z "$has_runner_io" ]; then
+      continue
+    fi
+    if [ "$f" = remote_mcp.py ] && [ -z "$has_remote_mcp" ]; then
       continue
     fi
     env -i PATH="$PATH" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_REPLACE_OBJECTS=1 \

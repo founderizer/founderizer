@@ -52,7 +52,7 @@ class Prices(unittest.TestCase):
         self.assertIsNone(lifecycle.price_file(str(tmp / "folder.json")))
         # and lifecycle imports with each of them: `lifecycle.py may-take` runs at each move of a checkout
         kit = Path(lifecycle.__file__).resolve().parent
-        for name in ("lifecycle.py", "onboard.py"):
+        for name in ("lifecycle.py", "onboard.py", "remote_mcp.py"):
             shutil.copy(kit / name, tmp / name)
         said = lambda: subprocess.run(
             [sys.executable, "-c", "import lifecycle; print([lifecycle.RUNTIMES[n]['token_weights'] is None "

@@ -196,7 +196,7 @@ class Start(test_shell_box.Helper):
         from http.server import ThreadingHTTPServer
         from test_tool_proxy import Page, exchange, serving
 
-        for name in ("tool_proxy.py", "lifecycle.py"):
+        for name in ("tool_proxy.py", "lifecycle.py", "remote_mcp.py"):
             (self.kit / name).symlink_to(Path(ROOT, name))
         api = ThreadingHTTPServer(("127.0.0.1", 0), Page)
         api.hits = []
