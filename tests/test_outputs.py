@@ -115,9 +115,14 @@ class HelperFiles(unittest.TestCase):
                          "outputs/T-7/1/2/3/4/5/deep.md": "x", "outputs/T-7/1/2/3/4/5/6/deeper.md": "x"})
         os.symlink(str(self.kit / "outputs/T-7/ok.md"), str(self.kit / "outputs/T-7/link.md"))
         os.symlink(str(self.kit / "outputs/T-7/1"), str(self.kit / "outputs/T-7/linked"))
+        # a hard link: a second name of a file outside the task's folder, which the helper may read where the session
+        # cannot (the Vault area's NIT 11)
+        write(self.kit, {"elsewhere.md": "not the task's"})
+        os.link(str(self.kit / "elsewhere.md"), str(self.kit / "outputs/T-7/hard.md"))
         files, skipped = self.collect()
         self.assertEqual(files, ["outputs/T-7/ok.md", "outputs/T-7/1/2/3/4/5/deep.md"])
         self.assertEqual(skipped, {"outputs/T-7/a b.md": fleet.OUTPUT_BAD_NAME, "outputs/T-7/-n": fleet.OUTPUT_BAD_NAME,
+                                   "outputs/T-7/hard.md": "a hard link: send a copy (cp)",
                                    "outputs/T-7/link.md": "not a regular file", "outputs/T-7/linked/": "a symbolic link",
                                    "outputs/T-7/1/2/3/4/5/6/": "deeper than 6 names"})
 

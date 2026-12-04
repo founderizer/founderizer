@@ -173,7 +173,7 @@ class PageStore(DrawsCase):
         self.assertEqual(hub.page_bytes(sha, len(html)), html)
 
     def test_agent_rename_remove_and_person_remove(self):
-        """A person's removal blanks their rows and shares; an agent's removal moves its artifacts to the agent above
+        """A person's removal takes their rows and shares; an agent's removal moves its artifacts to the agent above
         it (a free name on a clash), ends its shares and the links of its reports, and keeps another agent's links."""
         with hub.transaction():
             p1 = hub.DB.execute(
@@ -191,16 +191,23 @@ class PageStore(DrawsCase):
                            "VALUES(?,'notes','k1','secret','P-'||?,'app',?,1,1)", (p1, pid, pid))
             hub.DB.execute("INSERT INTO page_record(page,list,key,op,value,by,hand,made_by,at,revision) "
                            "VALUES(?,'notes','k1','set','secret','P-'||?,'app',?,1,1)", (p1, pid, pid))
+            # the keeper's write in a session that Pat's words drove: what Pat said, which the removal clears
+            hub.DB.execute("INSERT INTO page_rows(page,list,key,value,by,hand,made_by,updated,revision) "
+                           "VALUES(?,'notes','k2','\"order 7 sent\"','agent:wes',NULL,?,1,2)", (p1, pid))
+            hub.DB.execute("INSERT INTO page_record(page,list,key,op,value,by,hand,made_by,at,revision) "
+                           "VALUES(?,'notes','k2','put','\"order 7 sent\"','agent:wes',NULL,?,1,2)", (p1, pid))
 
-        # Removing person clears shares and blanks rows/record/made_by
+        # Removing Pat clears the shares, and takes the rows and the record that Pat wrote and those that a session of
+        # the keeper wrote while Pat's words drove it, their keys too: the bug that this catches is a removed customer's
+        # words left in a page row after the removal cleared every other record of that person's sessions (the readers
+        # of the page rule, 3 December 2026). The version keeps Pat's id, which keeps other people's sessions out of it
+        # and which names nobody any more.
         hub.person_remove(pid, 10.0)
         self.assertEqual(hub.q("SELECT * FROM page_shares WHERE person=?", (pid,)), [])
-        row = hub.q1("SELECT value, by, made_by FROM page_rows WHERE page=?", (p1,))
-        self.assertEqual((row["value"], row["by"], row["made_by"]), ("", f"P-{hub.NO_PERSON}", hub.NO_PERSON))
-        rec = hub.q1("SELECT value, by, made_by FROM page_record WHERE page=?", (p1,))
-        self.assertEqual((rec["value"], rec["by"], rec["made_by"]), ("", f"P-{hub.NO_PERSON}", hub.NO_PERSON))
+        for table in ("page_rows", "page_record"):
+            self.assertEqual(hub.q(f"SELECT * FROM {table} WHERE page=?", (p1,)), [])
         ver = hub.q1("SELECT made_by FROM page_versions WHERE page=?", (p1,))
-        self.assertEqual(ver["made_by"], hub.NO_PERSON)
+        self.assertEqual((ver["made_by"], hub.page_made_by_words(pid)), (pid, "a removed person"))
 
         # Removing agent 'wes' (reports_to 'lena') moves p1 to 'lena' and deletes wes's share. Lena keeps p1's name and
         # its -<id> form already, so the move finds a free name and the UNIQUE index of a keeper's names does not fail

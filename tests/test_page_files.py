@@ -70,7 +70,8 @@ class PageFiles(unittest.TestCase):
         self.assertEqual(base64.b64decode(files[0]["data"]), b"\x89PNG\r\n\x1a\n")
 
     def test_symlink_anywhere_in_path_refuses_whole_version(self):
-        """A symlink at kit, pages/, pages/<name>, a subfolder, or any file must refuse the whole version."""
+        """A symlink at kit, pages/, pages/<name>, a subfolder, or any file, or a hard link, must refuse the whole
+        version."""
         outside = self.root / "secret.html"
         outside.write_text("secret", encoding="utf-8")
         outside_dir = self.root / "outside-dir"
@@ -83,6 +84,14 @@ class PageFiles(unittest.TestCase):
         files, err = fleet.collect_page(str(self.kit), "p1")
         self.assertEqual(files, [])
         self.assertIn("symbolic link", err)
+
+        # 1b. A hard link: a second name of a file outside pages/<name>, which the helper may read where the session
+        # cannot (the Vault area's NIT 11), also refuses the whole version
+        write(self.kit, {"pages/ph/index.html": "ok"})
+        os.link(str(outside), str(self.kit / "pages/ph/leak.html"))
+        files, err = fleet.collect_page(str(self.kit), "ph")
+        self.assertEqual(files, [])
+        self.assertIn("leak.html is a hard link", err)
 
         # 2. Symlinked subfolder inside pages/<name>
         write(self.kit, {"pages/p2/index.html": "ok"})

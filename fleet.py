@@ -7824,7 +7824,15 @@ def collect_outputs(kit, ref, blobs=False):
                 digest, size = hashlib.sha256(), 0
                 try:
                     with os.fdopen(os.open(full, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)), "rb") as f:
-                        if blobs:
+                        fst = os.fstat(f.fileno())
+                        if (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino):
+                            data, why = b"", "it was replaced while it was read"
+                        elif max(st.st_nlink, fst.st_nlink) > 1:
+                            # a second name of a file that may stand outside the session's box, which the helper
+                            # can read and the session cannot, or whose later writes by another program each later
+                            # delivery would carry (the Vault area's read, NIT 11; the gate's ruling): never sent
+                            data, why = b"", "a hard link: send a copy (cp)"
+                        elif blobs:
                             for piece in iter(lambda: f.read(1024 * 1024), b""):
                                 digest.update(piece)
                                 size += len(piece)
@@ -7894,7 +7902,8 @@ def _open_dir_nofollow(parent_fd, segment, label):
 def collect_page(kit, name):
     """([{path, data}], error) of pages/<name>/ in `kit`: regular files in name order, each relative to pages/<name>/
     with base64 bytes, or ([], reason) when anything in the path or folder fails the rules. A symbolic link anywhere
-    from `kit` down through `pages/`, `<name>/`, or any child folder or file refuses the whole version."""
+    from `kit` down through `pages/`, `<name>/`, or any child folder or file refuses the whole version, and so does a
+    file with a second name (a hard link)."""
     if not isinstance(name, str) or not PAGE_NAME.fullmatch(name):
         return [], "invalid page folder name"
     if not isinstance(kit, str) or not kit:
@@ -7907,6 +7916,9 @@ def collect_page(kit, name):
     try:
         kit_fd = os.open(kit, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
         pages_fd = _open_dir_nofollow(kit_fd, "pages", "pages")
+        # on a disk that ignores the case of letters, pages/Board opens for "board": take only the name as it is
+        if name not in os.listdir(pages_fd):
+            return [], f"pages/{name} does not exist"
         root_fd = _open_dir_nofollow(pages_fd, name, f"pages/{name}")
         expected_root = os.path.join(kit_real, "pages", name)
         if os.path.realpath(os.path.join(kit, "pages", name)) != expected_root:
@@ -7926,9 +7938,11 @@ def collect_page(kit, name):
                     raise ValueError(f"{rel} is a symbolic link")
                 if stat.S_ISDIR(st.st_mode):
                     if not PAGE_SEGMENT.fullmatch(entry):
-                        raise ValueError(f"{rel}: {PAGE_BAD_NAME}")
+                        # no name of a folder in these words: it can be the first part of a key with a "/" in it,
+                        # which the hub's search of them finds only whole (the readers of the page rule, rounds 4-5)
+                        raise ValueError(f"a folder in pages/{name}: {PAGE_BAD_NAME}")
                     if depth + 1 >= PAGE_DEPTH:
-                        raise ValueError(f"{rel}: deeper than {PAGE_DEPTH} names")
+                        raise ValueError(f"a folder in pages/{name} is deeper than {PAGE_DEPTH} names")
                     sub_fd = _open_dir_nofollow(dir_fd, entry, rel)
                     try:
                         walk(sub_fd, rel, depth + 1)
@@ -7961,6 +7975,12 @@ def collect_page(kit, name):
                     fst = os.fstat(fd)
                     if not stat.S_ISREG(fst.st_mode):
                         raise ValueError(f"{rel} is not a regular file")
+                    if (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino):
+                        raise ValueError(f"{rel} was replaced while it was read")
+                    if max(st.st_nlink, fst.st_nlink) > 1:
+                        # as in collect_outputs: a second name of a file outside the box, which a later version would
+                        # carry again
+                        raise ValueError(f"{rel} is a hard link: send a copy (cp)")
                     with os.fdopen(fd, "rb") as f:
                         fd = None
                         data = f.read(PAGE_FILE_MAX + 1)
