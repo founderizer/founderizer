@@ -8673,21 +8673,23 @@ def swap_io(call, wait, *args):
         return None, wait
 
 
-def swap_pump(client, site, inbound, outbound, up, wake):
+def swap_pump(client, site, inbound, outbound, up, wake, stays):
     """swap_scrub_both's loop, the one owner of both connections' I/O: the client's bytes (`up`, the request's body
-    first) go to the site, the site's to the answer's reader (`inbound`), and the reader's to the client (`outbound`).
-    A TLS socket keeps bytes that it decrypted, which select does not see, so each step reads until the socket says
-    that it waits; a write that waits is tried again with the same bytes, as OpenSSL needs. It ends when the reader's
-    answer went whole (the request's other direction ends with it), when the client is gone, or when no byte moved in
-    SWAP_SCRUB_IDLE seconds. It waits with the system's own selector (epoll on Linux), not select.select: this
-    process can have more than 1024 open files, and select takes no descriptor from 1024 on."""
+    first) go to the site, the site's to the answer's reader (`inbound`), and the reader's to the client (`outbound`). A
+    TLS socket keeps bytes that it decrypted, which select does not see, so each step reads until the socket says that
+    it waits; a write that waits is tried again with the same bytes, as OpenSSL needs. It ends when the reader's answer
+    went whole (the request's other direction ends with it), when the client is gone, or when no byte moved in
+    SWAP_SCRUB_IDLE seconds; with `stays`, that last end comes only once the client said its end, or while the site
+    takes nothing of a full `up`, so a silent stream stays and a client that went away leaves nothing. It waits with the
+    system's own selector (epoll on Linux), not select.select: this process can have more than 1024 open files, and
+    select takes no descriptor from 1024 on."""
     for sock in (client, site):
         sock.setblocking(False)
     with selectors.DefaultSelector() as look:
-        swap_pump_steps(client, site, inbound, outbound, up, wake, look)
+        swap_pump_steps(client, site, inbound, outbound, up, wake, look, stays)
 
 
-def swap_pump_steps(client, site, inbound, outbound, up, wake, look):
+def swap_pump_steps(client, site, inbound, outbound, up, wake, look, stays):
     """swap_pump's loop, with its selector (`look`)."""
     moved = time.monotonic()
     client_open = site_open = True
@@ -8706,7 +8708,7 @@ def swap_pump_steps(client, site, inbound, outbound, up, wake, look):
                 up += data
                 busy, moved = True, time.monotonic()
             else:
-                client_open, busy = False, True
+                client_open, busy, moved = False, True, time.monotonic()
         if to_site is None and up:
             to_site = bytes(up[:65536])
         if to_site is not None:
@@ -8768,25 +8770,28 @@ def swap_pump_steps(client, site, inbound, outbound, up, wake, look):
                 look.modify(side, events)
             else:
                 look.register(side, events)
-        ready = look.select(1)
+        waits = stays and client_open and len(up) < SWAP_PIPE_ROOM      # a full `up`: the client's end is not seen
+        ready = look.select(None if waits else 1)
         if any(key.fd == wake for key, _events in ready):
             try:
                 while os.read(wake, 4096):
                     pass
             except BlockingIOError:
                 pass
-        if not ready and time.monotonic() - moved >= SWAP_SCRUB_IDLE:
+        if not ready and not waits and time.monotonic() - moved >= SWAP_SCRUB_IDLE:
             return
 
 
 def swap_scrub_both(client, site, method, pairs, first=b""):
-    """Pass the request's body up and the answer down, through swap_relay_down, which puts each echoed byte of the
-    key back as its placeholder. This thread alone reads and writes both TLS connections (swap_pump), so no TLS state
-    has two threads in it at one time: OpenSSL's SSL object is not safe for that, nor is Python's SSLSocket, whose
-    shutdown drops the TLS layer under another thread's read. The answer's reader has a thread of its own and sees
-    each direction as a SwapPipe. Both sockets are non-blocking here, and nothing else uses them while it runs. When
-    no byte moved in SWAP_SCRUB_IDLE seconds, both connections end. Whatever ends it, a fault too: both sockets are
-    shut at the socket, below TLS, and the reader's thread is joined before this returns."""
+    """Pass the request's body up and the answer down, through swap_relay_down, which puts each echoed byte of the key
+    back as its placeholder. With no `pairs` (no key, or one too short to look for) the answer goes down as it came,
+    with no reader, and a silent connection stays open while its client is there. This thread alone reads and writes
+    both TLS connections (swap_pump), so no TLS state has two threads in it at one time: OpenSSL's SSL object is not
+    safe for that, nor is Python's SSLSocket, whose shutdown drops the TLS layer under another thread's read. The
+    answer's reader has a thread of its own and sees each direction as a SwapPipe. Both sockets are non-blocking here,
+    and nothing else uses them while it runs. When no byte of a request with a key moved in SWAP_SCRUB_IDLE seconds,
+    both connections end. Whatever ends it, a fault too: both sockets are shut at the socket, below TLS, and the
+    reader's thread is joined before this returns."""
     wake_r, wake_w = os.pipe()
     os.set_blocking(wake_r, False)
     os.set_blocking(wake_w, False)
@@ -8796,7 +8801,8 @@ def swap_scrub_both(client, site, method, pairs, first=b""):
             os.write(wake_w, b"\0")
         except OSError:
             pass                            # the pipe is full: the pump wakes for the bytes in it
-    inbound, outbound = SwapPipe(wake), SwapPipe(wake)
+    inbound = SwapPipe(wake)
+    outbound = SwapPipe(wake) if pairs else inbound
 
     def down():
         try:
@@ -8807,8 +8813,9 @@ def swap_scrub_both(client, site, method, pairs, first=b""):
             outbound.shutdown()
     reader = threading.Thread(target=down, name="swap-scrub", daemon=True)
     try:
-        reader.start()
-        swap_pump(client, site, inbound, outbound, bytearray(first), wake_r)
+        if pairs:
+            reader.start()
+        swap_pump(client, site, inbound, outbound, bytearray(first), wake_r, stays=not pairs)
     finally:
         inbound.close()
         outbound.close()
@@ -8839,17 +8846,10 @@ def swap_relay(source, target):
         pass
 
 
-def swap_both(client, site, first=b""):
-    """Pass the bytes of both directions until both ended. first: bytes of the client that came with its request
-    head."""
-    def up():
-        try:
-            if first:
-                site.sendall(first)
-        except (OSError, ValueError):
-            return
-        swap_relay(client, site)
-    back = threading.Thread(target=up, daemon=True)
+def swap_both(client, site):
+    """Pass the bytes of both directions of a tunnel until both ended. Plain sockets only: each has two threads here,
+    and a TLS connection takes one (swap_scrub_both)."""
+    back = threading.Thread(target=swap_relay, args=(client, site), daemon=True)
     back.start()
     swap_relay(site, client)
     for sock in (client, site):         # the answer ended: the other direction ends with it
@@ -9400,10 +9400,7 @@ class SwapProxy:
                         log(f"swap: uid {uid} to {where}: the key of one placeholder in a {method.decode()} request")
                     client.settimeout(None)
                     site.settimeout(None)
-                    if scrub_pairs:
-                        swap_scrub_both(client, site, method, scrub_pairs, rest)
-                    else:
-                        swap_both(client, site, rest)
+                    swap_scrub_both(client, site, method, scrub_pairs, rest)
         finally:
             try:
                 client.close()
@@ -14137,7 +14134,21 @@ PROGRAM_REST = (
     ' program" >&2; exit 4; }\n'
     'revision=$(python3 -I -S -c %(check)s %(lib)s "$manifest") || exit 6\n'
     "floor=$(cat %(floor)s 2>/dev/null || true)\n"
-    'if [ -n "$floor" ] && ! git -C %(source)s merge-base --is-ancestor "$floor" "$revision" 2>/dev/null\n'
+    "# An install writes the first floor of a new fleet, with a mark beside it (hubsetup.first_floor). No key signed\n"
+    "# that commit, and a release does not have to descend from it: it must only not be older.\n"
+    "older() {\n"
+    '    if [ "$floor" = "$(cat %(floor)s.first 2>/dev/null || true)" ]; then\n'
+    '        [ "$floor" != "$revision" ] &&'
+    ' git -C %(source)s merge-base --is-ancestor "$revision" "$floor" 2>/dev/null\n'
+    "    else\n"
+    '        ! git -C %(source)s merge-base --is-ancestor "$floor" "$revision" 2>/dev/null\n'
+    "    fi\n"
+    "}\n"
+    "took() {\n"
+    "    printf '%%s\\n' \"$revision\" > %(floor)s\n"
+    "    rm -f %(floor)s.first\n"
+    "}\n"
+    'if [ -n "$floor" ] && older\n'
     "then\n"
     '    echo "fleet-vault-program: release $revision does not come after the release this broker took'
     ' ($floor)" >&2\n'
@@ -14166,7 +14177,7 @@ PROGRAM_REST = (
     "        sleep %(settle)d\n"
     "    fi\n"
     "    if up; then\n"
-    "        printf '%%s\\n' \"$revision\" > %(floor)s\n"
+    "        took\n"
     '        echo "fleet-vault-program: the broker already runs this vault.py ($want)"\n'
     "        exit 0\n"
     "    fi\n"
@@ -14180,7 +14191,7 @@ PROGRAM_REST = (
     "systemctl restart fleet-vault || true\n"
     "sleep %(settle)d\n"
     "if up; then\n"
-    "    printf '%%s\\n' \"$revision\" > %(floor)s\n"
+    "    took\n"
     '    echo "fleet-vault-program: the broker runs the vault.py of the configuration ref ($want)"\n'
     "    exit 0\n"
     "fi\n"

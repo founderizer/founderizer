@@ -3846,7 +3846,12 @@ class FleetMachine(HostCase):
         os.makedirs(self.tmp + "/usr/local/lib/fleet-vault", exist_ok=True)
         os.makedirs(self.tmp + "/etc/fleet-browser", exist_ok=True)
         self.put("/etc/ops-root/fleet-kit", "")
-        self.put("/usr/local/lib/fleet-vault/release-floor", "a" * 40 + "\n")
+        floor = "/usr/local/lib/fleet-vault/release-floor"
+        self.put(floor, "a" * 40 + "\n")
+        self.put(floor + ".first", "a" * 40 + "\n")        # a new fleet's first floor: no key signed it
+        with self.assertRaisesRegex(ROOT.Refused, "names no Fleet checkout at a verified vault release"):
+            self.call("fleet-helper")
+        os.remove(self.tmp + floor + ".first")
         self.put("/etc/fleet-browser/ports", "fleet-ada 9300 5910\n")
         self.put("/run/fleet-browser-guard.loaded", hashlib.sha256(b"old guard\n").hexdigest() + "\n")
         loads, fails = [], []

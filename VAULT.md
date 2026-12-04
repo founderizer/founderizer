@@ -864,9 +864,10 @@ server that joined before, it is off until root switches it on.
   the client, so the site uses no transfer coding but `chunked`. It passes none of an answer that it cannot read
   whole: another content coding, a transfer coding other than `chunked` alone, a compressed body that does not decode
   or is larger, a head that is cut; the client then gets the proxy's own `502`, or an answer that ends early. One
-  thread reads and writes both TLS connections of such a request, so no TLS state has two threads in it; it waits
-  with epoll, which takes any file descriptor (select takes none from 1024 on). An answer whose bytes do not move for
-  300 seconds ends (`swap_pump`, `SWAP_SCRUB_IDLE`).
+  thread reads and writes both TLS connections of each request to a key's site, with a key or with none, so no TLS
+  state has two threads in it; it waits with epoll, which takes any file descriptor (select takes none from 1024 on).
+  An answer whose bytes do not move for 300 seconds ends (`swap_pump`, `SWAP_SCRUB_IDLE`); with no key in its request,
+  only when its client is gone too.
 - **One CA for each site.** The proxy makes one CA for each site. X.509 name constraints limit it to that one host
   name: a program that checks the constraints refuses a certificate that this CA signs for a name under it, for
   another name or for an IP address (`vault.py`). The helper writes two CA files for an agent: the system's list of
@@ -1116,8 +1117,10 @@ host.
 - A root step brings each Linux broker to the `vault.py` of the release. The server's own service starts it, and it
   installs the new program only when root-owned copies of the release check accept the release's signature, and
   only a release that comes after the floor of the releases that this broker took (`server.py`, `hubsetup.py`). A
-  limit: a server with no floor yet takes any signed release at its first update. The program that its install put
-  in place serves until then.
+  limit: a server whose broker took no release yet takes any signed release at its first update that is not older than
+  its install. The program that its install put in place serves until then. In a new fleet, that install also writes
+  the first floor: the commit that it installed, which the browser install reads. No key signed that commit, so a mark
+  beside the floor says so, and root's own maintenance does not run from it.
 - Where that root step fetches the release from is its source (`vault.py configure --source`). On a joined server it
   is the fleet's code on the hub's own port, fetched with this server's key. The step copies the key to a file that
   only root can read (`/etc/fleet-vault/server.key`). The key is in no argument and in no other file, and the request

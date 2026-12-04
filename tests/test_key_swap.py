@@ -1024,9 +1024,46 @@ class Proxy(unittest.TestCase):
                 self.assertIs(proxy.reads_users(), good)
 
     def test_a_request_with_no_placeholder_passes_with_no_question_for_a_key(self):
-        self.assertEqual(self.get("Authorization: Bearer my-own-token")[0], "HTTP/1.1 200 OK")
-        self.assertEqual(self.site.got[-1]["headers"]["Authorization"], "Bearer my-own-token")
+        """And each of its TLS connections has one thread, as those of a request with a key: two threads in one TLS
+        state ended the process of every agent's proxy, and one that ended the connection let the other send the rest of
+        the body as clear text (4 December 2026)."""
+        threads = {}
+
+        def seen(name):
+            call = getattr(ssl.SSLSocket, name)
+
+            def use(sock, *args, **kwargs):
+                threads.setdefault(sock, set()).add(threading.get_ident())
+                return call(sock, *args, **kwargs)
+            return patch.object(ssl.SSLSocket, name, use)
+        with seen("recv"), seen("send"), seen("shutdown"):
+            status, _, body = self.get("Authorization: Bearer my-own-token", method="POST", body="a body")
+        self.assertEqual((status, body), ("HTTP/1.1 200 OK", "it works\n"))
+        self.assertEqual((self.site.got[-1]["headers"]["Authorization"], self.site.got[-1]["body"]),
+                         ("Bearer my-own-token", "a body"))
         self.assertEqual(self.swaps(), [])
+        self.assertEqual({len(used) for used in threads.values()}, {1})
+        # a silent site ends it only after its client went away: an event stream stays, and nothing of a killed program
+        # does (it held two sockets, and one of the user's places, until the machine started again)
+        self.site.reply = lambda tls, got: (time.sleep(1.5), tls.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"
+                                                                         b"Connection: close\r\n\r\nok"))
+        self.addCleanup(setattr, self.site, "reply", None)
+        with patch.object(vault, "SWAP_SCRUB_IDLE", 0):
+            self.assertEqual(self.get("Authorization: Bearer my-own-token")[2], "ok")
+            hold = self.site.hold = threading.Event()
+            self.addCleanup(setattr, self.site, "hold", None)
+            self.addCleanup(hold.set)
+            s, _ = self.connect(HOST)
+            context = ssl.create_default_context(cafile=str(self.dir / "public" / (HOST + ".pem")))
+            with context.wrap_socket(s, server_hostname=HOST) as tls:
+                tls.sendall(head("GET /v1/events HTTP/1.1", "Host: " + HOST) + b"\r\n\r\n")
+                deadline = time.monotonic() + 10
+                while "/v1/events" not in self.site.got[-1]["line"] and time.monotonic() < deadline:
+                    time.sleep(0.05)
+            self.assertIn("/v1/events", self.site.got[-1]["line"])
+            while self.proxy.open and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertEqual(self.proxy.open, {})
 
     def test_another_host_is_a_tunnel_that_the_proxy_does_not_read(self):
         """The client sees the site's own certificate, not one of the proxy's, and the site gets the placeholder."""
@@ -4486,6 +4523,15 @@ class Installer(unittest.TestCase):
         self.assertEqual(stopped.exception.code, 1)
         self.assertIn("the key swap is not switched on: " + reason, out.getvalue())
         self.assertNotIn("install stopped", out.getvalue())
+
+    def test_the_source_step_also_gives_a_new_fleets_server_the_code_of_its_browsers(self):
+        """Also when the source step stops: with no first floor, no agent there gets a browser before a release."""
+        with patch.object(hubsetup, "vault_source_install", side_effect=[hubsetup.Stop("no key"), "there"]), \
+                patch.object(hubsetup, "say"), patch.object(hubsetup, "first_floor") as floor, \
+                patch.object(hubsetup.platform, "system", return_value="Linux"):
+            self.assertRaises(SystemExit, hubsetup.main, ["vault-source", "--source", "keyed"])
+            hubsetup.main(["vault-source", "--source", "keyed", "--check"])
+        floor.assert_called_once_with(hubsetup.KIT)
 
     def test_the_vault_step_without_the_option_is_as_it_was_and_keeps_the_part(self):
         self.assertEqual(hubsetup.vault_config("http://100.80.1.2:8765", before=dict(self.BROKER, swap=self.PART))["swap"],

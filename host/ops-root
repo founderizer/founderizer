@@ -739,7 +739,8 @@ def do_tailscale(req, data):
 
 
 def upgrade_browser_helper():
-    """Install from the commit already checked by the vault's root updater. No service checkout is an input."""
+    """Install from the floor: the commit that the vault's root updater checked, or the one that root's install of a new
+    fleet wrote (hubsetup.first_floor). No service checkout is an input."""
     lock_dir = P("/run/fleet-vault-program")
     os.makedirs(lock_dir, mode=0o700, exist_ok=True)
     with open(os.path.join(lock_dir, "lock"), "a") as lock:
@@ -777,7 +778,8 @@ def do_fleet_helper(req, data):
     record and not this call's write decides, so a retry after a load that failed loads again. Root's copy also comes
     from the agent helper's `--browser` at each verified release, whose browser-setup loads it itself
     (ports.guard_of_this_code), and from the owner's root sweep, which reloads the unit after its pass."""
-    if not fleet_machine() or not os.path.isfile(P("/usr/local/lib/fleet-vault/release-floor")):
+    floor = read("/usr/local/lib/fleet-vault/release-floor")        # a first floor is marked: no key signed it
+    if not fleet_machine() or not floor or floor == read("/usr/local/lib/fleet-vault/release-floor.first"):
         raise Refused("this host names no Fleet checkout at a verified vault release")
     said = upgrade_browser_helper()
     guard = "/usr/local/lib/fleet-vault/browser-ports.py"
@@ -5186,8 +5188,14 @@ def trusted_tree(path):
 # predate this release. Never move it under a running installer or a vault operation.
 hub_kit = Path("/usr/local/lib/founderizer-kit")
 kit = hub_kit
+
+def marked(path):
+    # the first floor of a new fleet (hubsetup.first_floor): its install wrote it, and no key signed it
+    first = path.with_name(path.name + ".first")
+    return first.is_file() and first.read_text() == path.read_text()
+
 release = next((p for p in (Path("/usr/local/lib/fleet-vault/release-floor"), Path("/etc/ops-root/release"))
-                if p.is_file() and trusted_path(p)), None)
+                if p.is_file() and trusted_path(p) and not marked(p)), None)
 if release is not None:
     revision = release.read_text().strip()
     if not re.fullmatch("[0-9a-f]{40}", revision):

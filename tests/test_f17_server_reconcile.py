@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -69,6 +70,21 @@ class SSHBaseline(unittest.TestCase):
             self.assertTrue(Path(env["RELOADED"]).exists())
             self.assertEqual(path.read_text(), hubsetup.SSHD_TEXT)
 
+    def test_roots_maintenance_runs_no_code_of_a_first_floor_that_no_key_signed(self):
+        """A new fleet's install writes the first floor with a mark beside it (hubsetup.first_floor). Root's timer must
+        wait for a signed release, also where that file holds an older one (/etc/ops-root/release)."""
+        with tempfile.TemporaryDirectory() as root:
+            text = door_targets.OPS_ROOT.MACHINE_REPAIR.replace('Path("/', f'Path("{root}/')
+            text = text.replace("return info", "return True or info")           # no root owns this test's files
+            for name, held in (("usr/local/lib/fleet-vault/release-floor", "a"),
+                               ("usr/local/lib/fleet-vault/release-floor.first", "a"), ("etc/ops-root/release", "b")):
+                Path(root, name).parent.mkdir(parents=True, exist_ok=True)
+                Path(root, name).write_text(held * 40 + "\n")
+            text = text.replace("if release is not None:", "print(release.name)\nsys.exit()\nif True:")
+            run = lambda: subprocess.check_output([sys.executable, "-c", text], text=True)
+            self.assertEqual(run(), "release\n")
+            Path(root, "usr/local/lib/fleet-vault/release-floor").write_text("c" * 40 + "\n")       # a signed one
+            self.assertEqual(run(), "release-floor\n")
 
     def test_a_hub_repairs_only_system_npm_and_missing_packages(self):
         with tempfile.TemporaryDirectory() as root, contextlib.ExitStack() as stack:

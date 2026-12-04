@@ -1098,8 +1098,9 @@ class Later(HubService, Servers):
                      swap=lambda run: (parts.append(("swap",)), "made")[1],
                      gate=lambda run: (parts.append(("egress",)), "made")[1],
                      source_step=lambda kind, run: (parts.append(("source", kind)), "made")[1])
-        helper = patch.object(hubsetup, "agent_helper", lambda **given: parts.append(
-            ("helper", given["service_user"], given["repo"], given["kit"])))
+        helper = patch.multiple(hubsetup, agent_helper=lambda **given: parts.append(
+            ("helper", given["service_user"], given["repo"], given["kit"])),
+            first_floor=lambda kit, run: parts.append(("floor", kit)))
         quiet = patch.object(hubsetup, "say", lambda *_a: None)
         with helper, quiet:
             (checkout / "team.json").write_text(json.dumps(hubsetup.template(HUB, owner=OWNER, placed=False)))
@@ -1117,6 +1118,7 @@ class Later(HubService, Servers):
         self.assertEqual(parts, [("ports",), ("helper", "fleet", repo, "/usr/local/lib/founderizer-kit"),
                                  ("vault", "/usr/local/lib/founderizer-kit", f"http://{HUB}:8765"),
                                  ("swap",), ("egress",), ("source", "local"),       # the vault program's source
+                                 ("floor", "/usr/local/lib/founderizer-kit"),       # after it: a signed release wins
                                  ("known", str(home / ".fleet" / "pilot.db"), "hub"), ("run",), ("run",)])
         as_user = (f"runuser -u fleet -- env HOME={home} XDG_RUNTIME_DIR=/run/user/1000 "
                    f"PATH={home}/.local/bin:/usr/local/bin:/usr/bin:/bin ")

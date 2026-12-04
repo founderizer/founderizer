@@ -215,7 +215,7 @@ CENTRAL_LOCK = "/run/fleet-vault-central-install.lock"
 RELEASE_CHECK = VAULT_LIB + "/releases.py"          # this checkout's releases.py, the one check of a release
 RELEASE_KEYS = VAULT_LIB + "/release-key.pub"       # the release keys that this machine pinned
 EARLY_KEYS = VAULT_LIB + "/early-key.pub"           # and the early ones: a fleet that takes releases early took one
-VAULT_FLOOR = VAULT_LIB + "/release-floor"          # the newest release whose vault.py the broker took
+VAULT_FLOOR = VAULT_LIB + "/release-floor"          # the newest release whose vault.py the broker took (first_floor)
 VAULT_LOCK = "/run/fleet-vault-program"             # vault.PROGRAM_LOCK: the folder of the program's lock
 RESERVED_USERS = (VAULT_USER, CENTRAL_USER)         # this machine's own users, which never become an agent's
 # The check itself, run by root as python3 -I -S with the root-owned copy first on its path: the revision of a
@@ -2569,6 +2569,79 @@ def vault_install(kit=None, hub_address=None, user=VAULT_USER, group=AGENT_GROUP
     return {"state": "made", "store": store, "recipient": after["recipient"], "active": True}
 
 
+def first_floor(kit, lib=None, source=None, lock=None, git=None, run=None):
+    """The first floor of the releases that this machine's broker took (VAULT_FLOOR), on a fleet that has taken none.
+
+    The vault program writes the floor from a signed release alone, and a new fleet has no release.json: its hub runs
+    the newest published code, and takes its first release when a newer one comes. The browser install reads its code
+    at the floor (browser_runtime_script, and the browser step of the owner's app), so until then no server of a new
+    fleet got a browser (found on 2 December 2026). So an install writes the first floor, after the vault program's own
+    first run (so a signed release wins), and nothing else does: the commit of the fleet's code ref that this run
+    installs from, where
+
+    - there is no floor;
+    - `kit` is the tree that this run of root runs from, with no change in it, and root's own: git refuses one of
+      another user;
+    - that tree differs from that commit in the owner's data alone (lifecycle.data_move). So the code at the floor is
+      code that root runs in this same run, and the floor opens no way to root for any other;
+    - the broker is up on that commit's vault.py, as the vault program asks before it writes a floor.
+
+    No key signed this commit, so a mark beside the floor names it too (VAULT_FLOOR + ".first", written first). While
+    the two are equal, the vault program takes each signed release that is not older: a fleet from a copy with a commit
+    of its own has a first floor that no release descends from. Root's own maintenance (host/ops-root) takes no marked
+    floor, and runs code that a key signed alone. The vault program removes the mark with its first signed floor.
+
+    Root's own repository takes the commit too, because the browser install reads it there. All of it is under the
+    vault program's lock: a run of that program may write the floor, and it removes git's lock files there. An install
+    goes on when this cannot end: the floor then comes with the next release, as before. Returns the commit, or None."""
+    lib, source, lock, git = lib or VAULT_LIB, source or VAULT_SOURCE, lock or VAULT_LOCK, git or git_root
+    floor, kit, run = os.path.join(lib, os.path.basename(VAULT_FLOOR)), os.path.realpath(kit), run or _shell
+
+    def read(*args, cwd=source):
+        code, out, err = git(*args, cwd=cwd)
+        if code != 0:
+            raise OSError(err[-200:] or f"git {args[0]} ended with {code}")
+        return out
+    old = os.umask(0o077)
+    try:
+        os.makedirs(lock, exist_ok=True)
+        with open(os.path.join(lock, "lock"), "a", encoding="utf-8") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            if os.path.lexists(floor):
+                return None
+            head = read("rev-parse", "HEAD", cwd=kit)
+            commit = read("merge-base", head, f"refs/remotes/origin/{hub.CODE_BRANCH}", cwd=kit)
+            if read("status", "--porcelain", "--untracked-files=no", cwd=kit):
+                raise OSError("this install's tree has changes that no commit holds")
+            # HEAD, which holds the commit: a fetch by a commit's id needs a ref of it. A fetch from a shallow tree ends
+            # well and writes no ref, so the third step asks for the commit.
+            read("init", "-q", "--bare", source, cwd=None)
+            read("fetch", "-q", "--no-tags", kit, "+HEAD:refs/fleet/installed")
+            read("merge-base", "--is-ancestor", commit, head)
+            changed = lifecycle.changed_paths(source, lambda argv, timeout: git(*argv[1:]), commit, head)
+            if changed is None or not all(lifecycle.data_move(path, mode) for path, mode in changed):
+                raise OSError("this install's tree is not the fleet's own code")
+            for look in (1, 2):
+                now = kv(run(vault_reading())[1])
+                restarts = now.get("restarts") not in (None, "", "0", "unknown")
+                if look == 1 and restarts and now.get("active") == "active":
+                    # restarts of weeks ago count until a reset: one reset and a second look, as in the vault program
+                    run(f"systemctl reset-failed fleet-vault >/dev/null 2>&1 || true\nsleep {VAULT_SETTLE}\n")
+                else:
+                    break
+            if now.get("active") != "active" or restarts or read("rev-parse", f"{commit}:vault.py") != \
+                    read("hash-object", "--no-filters", os.path.join(lib, "vault.py")):
+                raise OSError("the vault is not up on this install's program")
+            for path in (floor + ".first", floor):
+                vault.write_root_file(path, commit.encode() + b"\n", 0o600, os.getuid(), os.getgid())
+            return commit
+    except (Stop, OSError, subprocess.TimeoutExpired, UnicodeDecodeError) as e:
+        say(f"  the browsers of this server's agents come with the fleet's next release: {str(e).rstrip('. ')}")
+        return None
+    finally:
+        os.umask(old)
+
+
 def json_line(text):
     """The last line of `text` that is one JSON object, or None."""
     for line in reversed((text or "").strip().splitlines()):
@@ -3056,6 +3129,7 @@ def one_server(hub_user="fleet", kit=None, run=None, account=None, vault=None, k
     except (Stop, subprocess.TimeoutExpired, OSError) as e:
         say(f"this server's vault program keeps its source: {str(e).rstrip('. ')}. The step goes on, and the program "
             f"keeps the source that it has.")
+    first_floor(kit, run=run)
     had = (known or server_known)(os.path.join(info["home"], ".fleet", "pilot.db"), name)
     as_user = ("runuser -u %(u)s -- env HOME=%(home)s XDG_RUNTIME_DIR=/run/user/%(uid)d "
                "PATH=%(home)s/.local/bin:/usr/local/bin:/usr/bin:/bin " % {
@@ -3141,7 +3215,8 @@ def git_root(*args, cwd=None, timeout=releases.GIT_WAIT):
     try:
         r = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "transfer.fsckObjects=true", *args],
                            cwd=cwd, capture_output=True, text=True, timeout=timeout,
-                           env={"PATH": ROOT_PATH, "GIT_TERMINAL_PROMPT": "0", "HOME": "/nonexistent"})
+                           env={"PATH": ROOT_PATH, "GIT_TERMINAL_PROMPT": "0", "HOME": "/nonexistent",
+                                "GIT_NO_REPLACE_OBJECTS": "1"})
     except (OSError, subprocess.TimeoutExpired) as e:
         return 1, "", str(e)
     return r.returncode, r.stdout.strip(), r.stderr.strip()
@@ -5251,6 +5326,9 @@ def cmd_vault_source(args):
     except Stop as e:
         say(f"this machine's vault program keeps its source: {e}")
         raise SystemExit(1) from None
+    finally:
+        if not args.check:
+            first_floor(KIT)
 
 
 def cmd_egress(args):

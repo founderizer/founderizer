@@ -7,6 +7,7 @@ machine reaches it through one group, and a machine whose agent user changed is 
 """
 import base64
 import contextlib
+import fcntl
 import hashlib
 import io
 import json
@@ -825,6 +826,105 @@ class VaultProgram(unittest.TestCase):
         self.assertIn("does not come after the release this broker took", said)
         self.assertEqual(self.program.read_text(encoding="utf-8"), "# the vault, one\n")
         self.assertEqual(self.changes(), [])
+
+    # ---- the first floor, before the fleet's first release (hubsetup.first_floor)
+
+    def first_floor(self, active="active", program="# the vault, two\n", restarts="0", after="0", git=None, change="",
+                    **files):
+        """Root's step at the install of a server of a new fleet: root's clone of the hub's repository, whose code ref
+        is the installer's commit and whose configuration ref has `files` on it, and the broker on `program`, which is
+        that commit's vault.py."""
+        self.git("checkout", "-q", "--detach", self.released)
+        self.git("branch", "-f", "main", self.released)
+        for name, text in files.items():
+            (self.repo / name.replace("_", ".")).write_text(text, encoding="utf-8")
+        self.git("add", "-A")
+        self.git("commit", "-q", "--allow-empty", "-m", "the owner's team")
+        self.git("branch", "-f", lifecycle.CONFIG_BRANCH, "HEAD")
+        self.program.write_text(program, encoding="utf-8")
+        kit = self.tmp / "kit"
+        shutil.rmtree(kit, True)
+        subprocess.run(["git", "clone", "-q", "-b", lifecycle.CONFIG_BRANCH, str(self.repo), str(kit)], check=True)
+        (kit / "hub.py").write_text((kit / "hub.py").read_text(encoding="utf-8") + change, encoding="utf-8")
+        resets = []
+
+        def run(script):
+            if active == "no answer":
+                raise subprocess.TimeoutExpired(script, 120)
+            if "reset-failed" in script:
+                resets.append(script)
+            return 0, f"active={active}\nrestarts={after if resets else restarts}\n", ""
+        with patch.object(hubsetup, "say", lambda text: None):
+            return hubsetup.first_floor(str(kit), lib=str(self.lib), source=str(self.tmp / "source.git"),
+                                        lock=str(self.tmp / "program-lock"), git=git, run=run)
+
+    def test_a_new_fleets_server_has_code_for_its_browsers_and_still_takes_the_first_release(self):
+        """Before the first release nothing wrote the floor, so no server of a new fleet got a browser. All of it is under
+        the vault program's lock: a run of that program removes git's lock files in root's clone."""
+        locked = []
+
+        def git(*args, cwd=None):
+            with open(self.tmp / "program-lock" / "lock", "a") as other:
+                try:
+                    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked.append(False)
+                except OSError:
+                    locked.append(True)
+            return hubsetup.git_root(*args, cwd=cwd)
+        self.assertEqual(self.first_floor(git=git, team_json="{}\n"), self.released)
+        self.assertEqual(set(locked), {True})
+        floor = self.floor.read_text(encoding="utf-8")
+        self.assertEqual(floor, self.released + "\n")
+        read = subprocess.run(["git", "-C", str(self.tmp / "source.git"), "cat-file", "blob", f"{floor.strip()}:hub.py"],
+                              capture_output=True, text=True)         # as the browser install reads each file
+        self.assertIn("# the hub of", read.stdout, read.stderr)
+        first = self.release("# the vault, three\n")
+        code, said = self.run_it()
+        self.assertEqual(code, 0, said)
+        self.assertEqual(self.program.read_text(encoding="utf-8"), "# the vault, three\n")
+        self.assertEqual(self.floor.read_text(encoding="utf-8").strip(), first)
+
+    def test_the_first_floor_names_only_code_that_root_and_the_broker_run_now(self):
+        """Else a hub could name code that root never ran, or a floor could name code that the server does not have."""
+        kit = os.path.realpath(self.tmp / "kit")
+        another_user = lambda *args, cwd=None: \
+            (128, "", "dubious ownership") if cwd == kit else hubsetup.git_root(*args, cwd=cwd)
+        for why, given in (("code that no release brought", {"hub_py": "# other\n"}),
+                           ("code that no commit holds", {"change": "# mine\n"}),
+                           ("a tree that git refuses", {"git": another_user}),
+                           ("the broker is not up", {"active": "failed"}),
+                           ("systemd does not answer", {"active": "no answer"}),
+                           ("the broker starts again and again", {"restarts": "5", "after": "2"}),
+                           ("the broker runs another program", {"program": "# the vault, one\n"})):
+            with self.subTest(why):
+                self.assertIsNone(self.first_floor(**given))
+                self.assertFalse(self.floor.exists())
+        self.floor.write_text("a" * 40 + "\n", encoding="utf-8")       # a floor that is there never changes here
+        self.assertIsNone(self.first_floor(team_json="{}\n"))
+        self.assertEqual(self.floor.read_text(encoding="utf-8"), "a" * 40 + "\n")
+
+    def test_a_first_floor_that_no_release_descends_from_stops_no_release_but_an_older_one(self):
+        """A fleet can be installed from a copy with a commit of its own (HUB-INSTALL.md). Its servers must take each
+        signed release after that, the one of their install too, and never one from before it. The first signed release
+        takes the mark away: root's own maintenance runs no code of a marked floor."""
+        older = self.git("rev-parse", lifecycle.CONFIG_BRANCH)
+        self.released = self.release("# the vault, three\n")
+        its_own, mark = self.git("rev-parse", lifecycle.CONFIG_BRANCH), Path(str(self.floor) + ".first")
+        for config, code in ((its_own, 0), (older, 7)):
+            self.assertEqual(self.first_floor(program="# the vault, three\n", restarts="5"), self.released)  # old restarts
+            self.git("branch", "-f", lifecycle.CONFIG_BRANCH, config)
+            self.assertEqual(self.run_it()[0], code)
+            self.assertEqual(mark.exists(), code == 7)
+            if code == 0:
+                self.floor.unlink()
+        self.git("checkout", "-q", "--orphan", "published")
+        first = self.release("# the vault, four\n")
+        code, said = self.run_it()
+        self.assertEqual(code, 0, said)
+        self.assertEqual((self.floor.read_text(encoding="utf-8").strip(), mark.exists()), (first, False))
+        self.git("checkout", "-q", "--orphan", "fork")          # the floor is a signed one now: each release descends
+        self.release("# the vault, five\n")
+        self.assertEqual(self.run_it()[0], 7)
 
     # ---- what it decides
 
