@@ -4179,12 +4179,23 @@ def save_recovery_copy(device, sealed):
     return {"device": device, "sealed": True}
 
 
-def recovery_held(device):
+def recovery_held(device, digest=None):
     """POST /ui/owner/devices/<device>/recovery/held, from that phone: it opened its copy and keeps it on that phone
-    alone, so the hub deletes the sealed box and keeps only the time."""
-    if not q1("SELECT 1 FROM owner_device_recovery WHERE device=? AND sealed IS NOT NULL", (device,)):
-        raise Refusal(409, "the hub holds no sealed copy for this device")
-    q("UPDATE owner_device_recovery SET sealed=NULL, held=? WHERE device=?", (now(), device))
+    alone, so the hub deletes the sealed box and keeps only the time. With `digest` (`sealed_sha256`, owner API 1.436:
+    the SHA-256 of the box that the phone opened, as its GET gave it), only that box: a late POST must not delete a box
+    that the Mac sealed again in the meantime, or the phone keeps the old code and the hub no box (Hub core's reader B
+    of the iPhone store's T10, 3 December 2026). No app sends it yet (4 December 2026). Another box is a 409 with
+    "sealed": true, and no box a 409 with "sealed": false: after either the phone reads the box again.
+    A POST with no digest (a phone of before) deletes the box that is there, as before. Under LOCK (ui_command), so
+    the Mac's save of a new box (save_recovery_copy) comes before the read or after the delete; the delete names the
+    box that it read all the same."""
+    row = q1("SELECT sealed FROM owner_device_recovery WHERE device=?", (device,))
+    if not row or row["sealed"] is None:
+        raise Conflict("the hub holds no sealed copy for this device", sealed=False)
+    if digest is not None and not hmac.compare_digest(hashlib.sha256(row["sealed"].encode()).hexdigest(), digest):
+        raise Conflict("the hub holds another sealed copy for this device: read it again", sealed=True)
+    q("UPDATE owner_device_recovery SET sealed=NULL, held=? WHERE device=? AND sealed=?",
+      (now(), device, row["sealed"]))
     log("owner", f"the owner device {device} holds its copy of the recovery code")
     return {"device": device, "held": True}
 
@@ -113202,11 +113213,18 @@ class Handler(BaseHTTPRequestHandler):
     def ui_owner_device_recovery_held(self, device):
         """POST /ui/owner/devices/<device>/recovery/held (owner feature recovery_copy): that phone holds the code."""
         def read(data):
-            self.only(data, ())
+            self.only(data, ("sealed_sha256",))
             if owner_device_at(self.client_address[0]) != device:
                 raise Refusal(403, "a phone says this of its own copy, from its own address")
-            return {"device": device}
-        return self.ui_command(f"owner/devices/{device}/recovery/held", read, lambda body: recovery_held(device))
+            if "sealed_sha256" not in data:     # a phone of before: its receipt's body as before 1.436, so that a
+                return {"device": device}       # request_id that it sends again after this release gets its answer
+            digest = data["sealed_sha256"]      # null too is refused: it would delete whatever box the hub holds
+            if not (isinstance(digest, str) and HEX64.fullmatch(digest)):
+                raise ValueError("sealed_sha256 is the SHA-256 of the box that the phone opened: 64 lower-case hex "
+                                 "characters")
+            return {"device": device, "sealed_sha256": digest}
+        return self.ui_command(f"owner/devices/{device}/recovery/held", read,
+                               lambda body: recovery_held(device, body.get("sealed_sha256")))
 
     def ui_owner_device_push(self, device):
         """POST /ui/owner/devices/<device>/push (owner feature push): the phone's push token, from that phone itself,

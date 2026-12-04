@@ -3766,6 +3766,9 @@ class PhoneRecoveryCopy(Devices):
         return self.call("/ui/owner/devices/iphone/recovery", body, **({"source": source} if source else {}))
 
     def test_the_phone_takes_its_copy_once_and_the_hub_keeps_only_the_time(self):
+        """The phone opens its sealed box once and the hub keeps only the time. A late POST of the box that the phone
+        opened never deletes a box that the Mac sealed after it (owner API 1.436), and a phone of before keeps its
+        receipt's body, so its repeat after the release gets its first answer."""
         for wrong in ({"recovery_key": self.KEY, "recovery_binding": self.BINDING},       # the signing key again
                       {"recovery_key": "AAAA", "recovery_binding": self.BINDING},
                       {"recovery_key": self.RECOVERY}):
@@ -3787,9 +3790,39 @@ class PhoneRecoveryCopy(Devices):
         self.assertEqual((status, answer["sealed"]), (200, self.SEALED), answer)
         held = {"request_id": str(uuid.uuid4()), "db": "test-generation"}
         self.assertEqual(self.call("/ui/owner/devices/iphone/recovery/held", held)[0], 403)   # from the phone alone
-        status, answer = self.call("/ui/owner/devices/iphone/recovery/held", dict(held, request_id=str(uuid.uuid4())),
+
+        def tell(box=None, **more):
+            """The phone's POST that it holds the code, of the box that it opened (owner API 1.436), or of none."""
+            digest = {} if box is None else {"sealed_sha256": hashlib.sha256(box.encode()).hexdigest()}
+            return self.call("/ui/owner/devices/iphone/recovery/held", dict(
+                held, request_id=str(uuid.uuid4()), **digest, **more), token=got["key"], source=PHONE)
+
+        # The Mac seals again before a POST of the old box comes: it deletes nothing, and the phone reads the new box
+        # (with no digest it deletes the new box, which no phone opened, and the hub says held)
+        newer = base64.b64encode(b"\x04" + b"\x67" * 64 + b"\x77" * 12 + b"\x88" * 42).decode()
+        self.assertEqual(self.box(sealed=newer)[0], 200)
+        status, answer = tell(self.SEALED)
+        self.assertEqual((status, answer.get("sealed"), answer.get("code")), (409, True, None), answer)
+        self.assertEqual(hub.q1("SELECT sealed FROM owner_device_recovery WHERE device='iphone'")["sealed"], newer)
+        self.assertEqual(self.phone()["recovery"], {"sealed": True, "held": None})     # the Mac sees no copy held
+        for wrong in ("AB" * 32, "ab" * 31, None, 7):           # null would delete whatever box the hub holds
+            self.assertEqual(tell(sealed_sha256=wrong)[0], 400, wrong)
+        self.assertEqual(hub.q1("SELECT sealed FROM owner_device_recovery WHERE device='iphone'")["sealed"], newer)
+        self.assertEqual(self.call("/ui/owner/devices/iphone/recovery?db=test-generation", token=got["key"],
+                                   source=PHONE)[1]["sealed"], newer)
+        status, answer = tell(newer)
+        self.assertEqual((status, answer.get("held")), (200, True), answer)
+        first = self.phone()["recovery"]
+        status, answer = tell(newer)                                    # no box any more
+        self.assertEqual((status, answer.get("sealed"), answer.get("code")), (409, False, None), answer)
+        self.assertEqual(self.phone()["recovery"], first)               # and the time of the hold stays
+        self.assertEqual(self.box()[0], 200)                            # a phone of before names no box, as before
+        before = str(uuid.uuid4())
+        status, answer = self.call("/ui/owner/devices/iphone/recovery/held", dict(held, request_id=before),
                                    token=got["key"], source=PHONE)
         self.assertEqual((status, answer.get("held")), (200, True), answer)
+        self.assertEqual(hub.q1("SELECT body FROM ui_controls WHERE request_id=?", (before,))["body"],
+                         json.dumps({"device": "iphone"}))             # its receipt's body of before 1.436
         copy = self.phone()["recovery"]
         self.assertEqual(copy["sealed"], False)
         self.assertIsNotNone(copy["held"])
@@ -3798,7 +3831,7 @@ class PhoneRecoveryCopy(Devices):
         self.assertEqual(hub.q1("SELECT sealed FROM owner_device_recovery WHERE device='iphone'")["sealed"], None)
         again = self.call("/ui/owner/devices/iphone/recovery/held", dict(held, request_id=str(uuid.uuid4())),
                           token=got["key"], source=PHONE)
-        self.assertEqual(again[0], 409, again)
+        self.assertEqual((again[0], again[1].get("sealed")), (409, False), again)
         status, got = self.enroll_with()                                   # an older build: no recovery key
         self.assertEqual(status, 200, got)
         self.assertEqual((self.phone()["recovery_key"], self.phone()["recovery"]), (None, None))
