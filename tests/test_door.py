@@ -282,6 +282,22 @@ class Access(DoorCase):
                 door.validate_access(dict(data, agents=dict(data["agents"], **{"dev-one": dict(
                     {"github": {"one-org/ops": "write"}}, **more)})))
 
+    def test_an_agent_s_os_user_in_root_s_file_is_one_of_the_shape_fleet_name(self):
+        """The owner's Mac names a renamed operator's OS user in root's file ("user"), and peer_access takes it as the
+        agent's own. A bug here: a file with "root" there passed, or an older Mac's file was refused because it cleared
+        the address and kept the user, and every later write of the owner with it."""
+        data = json.loads(json.dumps(ACCESS))
+        data["agents"]["ops-one"]["user"] = "fleet-old-ops"
+        data["agents"]["ops-two"]["user"] = "fleet-old-ops"     # another box: the door tells callers apart by address
+        data["agents"]["dev-one"] = {"github": {"one-org/ops": "write"}, "user": "fleet-old-dev"}
+        door.validate_access(data)
+        data["agents"]["ops-one"].pop("address")
+        door.validate_access(data)
+        for user in ("root", "fleet-BAD", "", 123, None):
+            with self.subTest(user=user), self.assertRaisesRegex(ValueError, "agent ops-two: its user"):
+                door.validate_access(dict(data, agents=dict(data["agents"], **{"ops-two": dict(
+                    data["agents"]["ops-two"], user=user)})))
+
     def test_an_address_outside_the_private_network_and_fix_across_businesses_are_refused(self):
         data = json.loads(json.dumps(ACCESS))
         data["agents"]["ops-two"]["address"] = "8.8.8.8"

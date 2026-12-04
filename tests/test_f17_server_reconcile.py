@@ -239,7 +239,9 @@ class DoorPolicy(unittest.TestCase):
 
     def test_an_operator_box_whose_os_user_is_not_fleet_name_keeps_its_caller(self):
         """An agent renamed since its install keeps the OS user of its first name. A bug here: the door dropped the
-        address of every operator box whose user was not fleet-<name>, and the door knew none of them (R22)."""
+        address of every operator box whose user was not fleet-<name>, and the door knew none of them (R22); or the
+        user that root's file names for the agent gained no business host, so a new server reached a renamed operator
+        only at the owner's Mac's next door round; or the hub's user alone gained one."""
         box, web = "100.64.0.2", "100.64.0.3"
         base = {"hub": {"address": "100.64.0.1"},
                 "hosts": {"box": {"business": "fleet", "address": box, "host_key": "pinned-box", "mode": "rule-only"},
@@ -260,8 +262,20 @@ class DoorPolicy(unittest.TestCase):
         self.assertEqual((view["agents"]["ops"].get("address"), view["agents"]["ops"]["servers"]), (box, {}))
         view = door.peer_access(base, peers, {box: "fleet-ops"}, policy)
         self.assertEqual(view["agents"]["ops"]["servers"], {"web": "fix"}, "fleet-<name> still widens as before")
+        # Root's file names the box's OS user (the entry's "user", which the owner's Mac read there): it widens as
+        # fleet-<name> does, with no user from the hub; another user on the box still ends the caller and its servers.
+        del policy["users"]
+        base["agents"]["ops"]["user"] = "fleet-shop-devops"
+        view = door.peer_access(base, peers, {box: "fleet-shop-devops"}, policy)
+        self.assertEqual((view["agents"]["ops"].get("address"), view["agents"]["ops"]["servers"]),
+                         (box, {"web": "fix"}))
+        base["agents"]["ops"]["servers"] = {"web": "fix"}
+        view = door.peer_access(base, peers, {box: "fleet-stranger"}, policy)
+        self.assertEqual((view["agents"]["ops"].get("address"), view["agents"]["ops"]["servers"]), (None, {}))
+        base["agents"]["ops"]["servers"] = {}
         for user in ("root", "fleet-", "fleet-Ops"):
             policy["users"] = {"ops": user}
+            base["agents"]["ops"]["user"] = user
             self.assertNotIn("address", door.peer_access(base, peers, {box: user}, policy)["agents"]["ops"],
                              f"only a user of the shape fleet-<name> counts, not {user!r}")
         # Root's file still names the agent by its old name (the hub's `renamed`), and the hub gives the user under

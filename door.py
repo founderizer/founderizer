@@ -820,6 +820,11 @@ def validate_access(data):
             if address in seen:
                 raise ValueError(f"{name} and {seen[address]} share the address {address}: the door refuses it")
             seen[address] = name
+        # The agent's OS user on its box, as the owner's Mac read it there: peer_access takes it as the agent's own. It
+        # needs no address, because an older Mac clears the address and keeps a field that it does not know, and two
+        # agents on two boxes can have the same user, because the door tells callers apart by address.
+        if "user" in a and not (isinstance(a["user"], str) and AGENT_OS_USER.fullmatch(a["user"])):
+            raise ValueError(f"agent {name}: its user is its OS user on its box, fleet-<a name>")
         # An agent that only gets its GitHub tokens from the door, through the hub (plan 13, item 4), names no
         # business: it has no address, no server, no provider and no repository of its own forms here.
         tokens_only = address is None and not any(a.get(k) for k in ("servers", "providers", "repos", "databases"))
@@ -4259,10 +4264,15 @@ def peer_access(base, peers, users, policy):
         # The name whose limits count: the entry's own, or the name now of an agent that the owner renamed.
         who = renamed.get(name) if name not in policy.get("servers", {}) and isinstance(renamed.get(name), str) else name
         own = {"fleet-" + name, "fleet-" + who}
-        # The OS user that team.json gives the agent (the hub's `users`): an agent made under one name and renamed
-        # since keeps its first OS user, which is not fleet-<name> (2 December 2026: each business operator box of the fleet).
-        # Only a user of that shape (AGENT_OS_USER) counts, and it only keeps the address that root's file gives the
-        # agent; it never gains a business host (below), so a hub still cannot widen access.
+        # An agent made under one name and renamed since keeps its first OS user, which is not fleet-<name> (2 December
+        # 2026: each business operator box of the fleet). Root's file can name it (the entry's "user", which the
+        # owner's Mac read on the box): that user is the agent's own, and gains a business host as fleet-<name> does.
+        pinned = entry.get("user")
+        if isinstance(pinned, str) and AGENT_OS_USER.fullmatch(pinned):
+            own.add(pinned)
+        # The OS user that team.json gives the agent (the hub's `users`): only a user of that shape (AGENT_OS_USER)
+        # counts, and it only keeps the address that root's file gives the agent; it never gains a business host
+        # (below), so a hub still cannot widen access.
         os_users = policy.get("users") if isinstance(policy.get("users"), dict) else {}
         kept = own | {u for u in (os_users.get(name), os_users.get(who))
                       if isinstance(u, str) and AGENT_OS_USER.fullmatch(u)}
