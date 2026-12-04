@@ -16328,7 +16328,7 @@ def cmd_browser_run(args):
     profile = browser_profile()
     os.makedirs(profile, mode=0o700, exist_ok=True)
     os.chmod(profile, 0o700)
-    drop_session_files(profile, os.path.join(run, "keep-session"))
+    new = drop_session_files(profile, os.path.join(run, "keep-session"))
     port = browser_port(agent)
     if not port:
         sys.exit("this agent has no DevTools port in /etc/fleet-browser/ports")
@@ -16396,7 +16396,8 @@ def cmd_browser_run(args):
                                    f"--remote-debugging-port={port}", "--no-first-run", "--no-default-browser-check",
                                    "--password-store=basic", "--disable-back-forward-cache", "--hide-crash-restore-bubble",
                                    f"--window-size={BROWSER_SCREEN.replace('x', ',')}", "--window-position=0,0",
-                                   "about:blank"], env=env, stdin=subprocess.DEVNULL)
+                                   # none beside the pages that come back: it came back too, with one more at each wait
+                                   *(["about:blank"] if new else [])], env=env, stdin=subprocess.DEVNULL)
         while chrome.poll() is None and not listening_inodes(port, os.getuid()):
             time.sleep(0.1)  # systemd's browser-ready step bounds the start
     code = chrome.wait()
@@ -16512,6 +16513,11 @@ def cmd_browser_control(args):
     run = browser_folder()
     os.makedirs(run, mode=0o700, exist_ok=True)
     key = os.path.join(run, "screen-key")
+
+    def write(name, text):      # in place of what an earlier start left: this folder stays, and write_private makes new
+        with contextlib.suppress(FileNotFoundError):                    # files alone
+            os.unlink(os.path.join(run, name))
+        write_private(os.path.join(run, name), text)
     if args.action == "mark":
         if os.path.exists(key):
             mark = os.stat(key)
@@ -16524,7 +16530,7 @@ def cmd_browser_control(args):
             os.unlink(os.path.join(run, VNC_PASSWORD))
     elif args.action == "vnc-password":
         password = "".join(secrets.choice(VNC_LETTERS) for _ in range(8))
-        write_private(os.path.join(run, VNC_PASSWORD), password + "\n")
+        write(VNC_PASSWORD, password + "\n")
         print(password)
     elif args.action in ("fresh", "keep"):
         lang, zone = json.loads(sys.stdin.buffer.readline(256))
@@ -16533,13 +16539,12 @@ def cmd_browser_control(args):
         if zone is not None and (not re.fullmatch(r"[a-zA-Z0-9_+-]+(?:/[a-zA-Z0-9_+-]+){0,2}", zone)
                                  or not os.path.isfile(os.path.join("/usr/share/zoneinfo", zone))):
             raise Refused("invalid browser time zone")
-        write_private(os.path.join(run, "locale"), json.dumps([lang, zone]))
-        flag = os.path.join(run, "keep-session")
+        write("locale", json.dumps([lang, zone]))
         if args.action == "keep":
-            write_private(flag, "")
+            write("keep-session", "")
         else:
             with contextlib.suppress(FileNotFoundError):
-                os.unlink(flag)
+                os.unlink(os.path.join(run, "keep-session"))
             trim_browser_caches()
 
 

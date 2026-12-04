@@ -1589,11 +1589,12 @@ host.
     restore opens them again. The broker then protects the whole site of each cookie that was added or changed since
     the take-over began, HttpOnly cookies included, the whole site of each page and frame that Chrome showed when the
     take-over began, and the origin and the whole site of each page and frame that the new Chrome shows and of each
-    tab that the broker opens again, before it opens one. A tab that Chrome's own restore opens after that read is
+    tab that the last close of Chrome showed. A tab that Chrome's own restore opens after that read is
     protected only through those sites. So an origin that keeps the owner's session only in its own web storage
-    (`localStorage`, IndexedDB), and whose site got no new or changed cookie, gets a mark only where its site is that
-    of a page or frame that Chrome showed when the take-over began, or of a page, frame or reopened tab of the new
-    Chrome; otherwise it stays open to the agent's scripts, unless an earlier mark holds it. If the owner takes over
+    (`localStorage`, `sessionStorage`, IndexedDB), and whose site got no new or changed cookie, gets a mark only where
+    its site is that of a page or frame that Chrome showed when the take-over began, or of a page, frame or restored
+    tab of the new Chrome; otherwise it stays open to the agent's scripts, unless an earlier mark holds it. If the
+    owner takes over
     again before the broker read the end of the last take-over, the new take-over keeps that end, also if it fails,
     and the broker's next read takes each end that it keeps, each against the cookies, tabs and Chrome of its own
     start. After the agent ran its own script on a site, and in a browser of more than one tab, a take-over still

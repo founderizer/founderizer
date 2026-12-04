@@ -1366,10 +1366,12 @@ class SigninCdp:
         return end if self.limit is None else min(end, self.limit)
 
     @staticmethod
-    def version(port, end):
-        """Chrome's /json/version, by HTTP on a socket of its own and before `end`, at most 64 KiB."""
+    def version(port, end, name="version"):
+        """Chrome's /json/version, by HTTP on a socket of its own and before `end`, at most 64 KiB. /json/list gives its
+        pages, the one in front first, at most 1 MiB."""
+        most = 1 << (16 if name == "version" else 20)
         with socket.create_connection(("127.0.0.1", port), timeout=max(0.1, end - time.monotonic())) as sock:
-            sock.sendall(f"GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode())
+            sock.sendall(f"GET /json/{name} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode())
             said, length = b"", None
             while length is None or len(said.partition(b"\r\n\r\n")[2]) < length:
                 left = end - time.monotonic()
@@ -1380,10 +1382,10 @@ class SigninCdp:
                 if not part:
                     break
                 said += part
-                if len(said) > 1 << 16:
-                    raise ValueError("an answer above 64 KiB")
+                if len(said) > most:
+                    raise ValueError("an answer above its limit")
                 head, cut, _ = said.partition(b"\r\n\r\n")
-                found = re.search(rb"(?im)^content-length:[ \t]*([0-9]{1,6})[ \t]*\r?$", head) if cut else None
+                found = re.search(rb"(?im)^content-length:[ \t]*([0-9]{1,7})[ \t]*\r?$", head) if cut else None
                 length = int(found.group(1)) if found else length
         head, cut, body = said.partition(b"\r\n\r\n")
         if not cut or not re.match(rb"HTTP/1\.[01] 200 ", head):
@@ -3696,7 +3698,12 @@ def takeover_frames(cdp, targets):
 
 def takeover_close(cdp, targets):
     """Close each of `targets` by the browser process (Target.closeTarget), so that no frame of a renderer that gave no
-    frame tree stays for the agent's scripts. The address of each that still shows after TAKEOVER_READ seconds."""
+    frame tree stays for the agent's scripts. The address of each that still shows after TAKEOVER_READ seconds. An empty
+    page stays or comes first: the close of a frame closes its page, Chrome ends with its last page, and nothing starts
+    it again while the task runs."""
+    if not any(t.get("type") == "page" and t.get("url") == "about:blank" and t.get("targetId") not in targets
+               for t in cdp.call("Target.getTargets")["targetInfos"]):
+        cdp.call("Target.createTarget", {"url": "about:blank", "background": True})
     for tid in targets:
         with contextlib.suppress(Refused):
             cdp.call("Target.closeTarget", {"targetId": tid})
@@ -3801,7 +3808,7 @@ def takeover_return(conf, user, cdp, tabs=()):
     """The end of the last take-over on the agent's Chrome `cdp`, before any agent client can run a script in what the
     owner left there (BrowserProxies.returned), and of each earlier one that its lease keeps unread (takeover_unread),
     also where that take-over failed: each against its own start (takeover_end). `tabs`: the address of each tab that
-    the broker keeps to reopen (BrowserProxies.tab_urls). The lease goes only after a whole read, so that the agent's
+    the last close of its Chrome showed (BrowserProxies.tab_urls). The lease goes only after a whole read, so that the agent's
     next connection reads again what is left."""
     path = takeover_lease(conf, user)
     try:
@@ -3828,7 +3835,7 @@ def takeover_end(conf, user, cdp, lease, tabs):
         if lease.get("browser") != cdp.browser:
             # Chrome started again before this end was read (it crashed, or its unit stopped): the take-over's pages
             # are gone, or Chrome's own restore brings them back. Each page and frame that this Chrome shows and each
-            # tab that the broker reopens protects its origin and its site; each page and frame where the take-over
+            # tab of the last close protects its origin and its site; each page and frame where the take-over
             # began protects its site (a sign-in there can keep its token in localStorage, with no cookie of that
             # site); each cookie that came or changed since the take-over began protects its whole site, HttpOnly too.
             urls = [t.get("url") for t in infos if t.get("type") in ("page", "iframe")] + list(tabs)
@@ -4024,7 +4031,8 @@ class BrowserProxies:
         return os.path.join(folder, "saved"), os.path.join(folder, "resume")
 
     def tab_urls(self, user):
-        """The address of each tab that the broker keeps for the agent's next Chrome (tab_files)."""
+        """The address of each tab that the last close of the agent's Chrome showed (tab_files), for the end of a
+        take-over: the next Chrome brings them back."""
         urls = []
         for path in self.tab_files(user):
             if os.path.exists(path):
@@ -4091,18 +4099,43 @@ class BrowserProxies:
         with self.lock:
             if self.contexts.get(user) == cdp.browser:
                 return
-            _, resume = self.tab_files(user)
-            urls = []
-            if os.path.exists(resume):
-                urls = json.loads(read_private(resume, "browser tabs"))["urls"]
-                os.unlink(resume)
+            # Chrome itself brings a task's pages back (fleet.Helper.browser_start's `keep`): the broker opens no copy of
+            # them beside those. The list was for the end of a take-over (returned), which is read by now.
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(self.tab_files(user)[1])
             staging = os.path.join(BROWSER_RUN, user.removeprefix("fleet-"), "staging")
             cdp.call("Browser.setDownloadBehavior", {"behavior": "allow", "downloadPath": staging})
             pages = [t for t in cdp.call("Target.getTargets")["targetInfos"] if t.get("type") == "page"]
-            for url in urls or ([] if pages else ["about:blank"]):
-                if browser_web_url(url):
-                    cdp.call("Target.createTarget", {"url": url})
             self.contexts[user] = cdp.browser
+        try:
+            self.load(cdp, pages)       # not under the lock that every agent's browser needs
+        except BaseException:           # the next connection goes on with the pages that are left
+            with self.lock:
+                self.contexts.pop(user, None)
+            raise
+
+    @staticmethod
+    def load(cdp, pages):
+        """Each page of a Chrome that just started takes the agent's commands, in 20 s at most. Chrome loads some of the
+        pages that it brings back, and each other one answers nothing until it was in front: the page that the close
+        left in front comes last. Where no page came back, Chrome shows its own new tab, which the agent does not reach:
+        an empty page takes its place."""
+        end, ids = time.monotonic() + 20, [t["targetId"] for t in pages]
+        if all(t.get("url") == "chrome://newtab/" for t in pages):
+            cdp.call("Target.createTarget", {"url": "about:blank"})
+            method = "Target.closeTarget"
+        elif len(ids) > 1:
+            method = "Target.activateTarget"
+            with contextlib.suppress(OSError, ValueError):
+                ids = [t["id"] for t in reversed(cdp.version(cdp.port, end, "list")) if t.get("type") == "page"]
+        else:
+            return
+        for tid in ids:
+            if time.monotonic() > end:
+                raise Refused("the pages of the agent's browser did not load in time")
+            with contextlib.suppress(Refused):              # a page that closed meanwhile
+                cdp.call(method, {"targetId": tid})
+        cdp.call("Target.getTargets")                       # it raises where a take-over ended this connection
 
     def connection(self, conf, user, uid, sock, peer):
         with sock:

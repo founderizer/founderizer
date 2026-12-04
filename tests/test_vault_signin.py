@@ -133,18 +133,21 @@ class Pages(FakeCdp):
 
 class Chrome(Pages):
     """Pages as one run of the agent's Chrome: `browser` is its id, which each start of Chrome makes new, and `jar` its
-    cookies. `opened` gets the address of each tab that Target.createTarget opens, with the broker's mark as it was then
-    (`marks()` reads it), and `sent` each message that the broker sends with no answer (Browser.close)."""
-    def __init__(self, browser, urls, jar=(), marks=frozenset, frames=(), children=()):
+    cookies. `sent` gets each message that the broker sends with no answer (Browser.close)."""
+    def __init__(self, browser, urls, jar=(), frames=(), children=()):
         super().__init__(urls, next(iter(urls), None), frames, children)
-        self.browser, self.jar, self.marks, self.opened, self.sent, self.last = browser, list(jar), marks, [], [], 0
+        self.browser, self.jar, self.sent, self.last, self.port, self.timeout = browser, list(jar), [], 0, 9300, 10
+
+    def end(self, seconds):
+        return seconds
+
+    def version(self, port, end, name):
+        return []
 
     def call(self, method, params=None, session=None):
         if method == "Storage.getCookies":
             self.calls.append((method, params or {}, session))
             return {"cookies": self.jar}
-        if method == "Target.createTarget":
-            self.opened.append((params["url"], self.marks()))
         return super().call(method, params, session)
 
     def send(self, message):
@@ -953,10 +956,10 @@ class BrokerFill(unittest.TestCase):
             self.assertFalse(os.path.exists(vault.takeover_lease(conf, "fleet-alpha")))
 
     def test_a_close_of_the_agents_browser_reads_the_end_of_a_take_over_first(self):
-        """The helper closes the agent's Chrome at a wait or at a task's end (browser_close), and the broker saves its
-        tabs to open them again in the next Chrome. Code of the agent's OS user can ask for that close itself, and
+        """The helper closes the agent's Chrome at a wait or at a task's end (browser_close), and the next Chrome brings
+        its tabs back. Code of the agent's OS user can ask for that close itself, and
         start Chrome again, before its first connection after a take-over: the close reads the end of the take-over on
-        the Chrome that still shows it, before it saves a tab or closes Chrome, and the tabs open again protected. Bug:
+        the Chrome that still shows it, before it saves a tab or closes Chrome, and the tabs come back protected. Bug:
         the owner signs in by hand, with a session cookie that is HttpOnly, and ends on app.example.com; the agent
         closes its Chrome, starts it again, and runs its scripts there and in the card field of that page with the
         owner's session."""
@@ -973,7 +976,7 @@ class BrokerFill(unittest.TestCase):
             vault.keep_file(path, {"pid": os.getpid(), "start": "never", "until": 0, "ready": True, "target": "T1",
                                    "origins": {"T1": "https://example.com", "T2": "https://docs.example"},
                                    "cookies": [], "browser": "old"}, "take-over reservation")
-            old = Chrome("old", {"T1": "https://app.example.com/account", "T2": "https://docs.example/"}, jar, marks,
+            old = Chrome("old", {"T1": "https://app.example.com/account", "T2": "https://docs.example/"}, jar,
                          frames={"I1": ("https://js.pay.example/card", "T1")},
                          children={"T1": ["https://secure.example.com/card"]})
             broker = vault.BrowserProxies()
@@ -981,12 +984,10 @@ class BrokerFill(unittest.TestCase):
             self.assertEqual(old.sent, ["Browser.close"])
             self.assertFalse(os.path.exists(path))
             broker.pages("fleet-beta", {"keep": True, "task": task})
-            new = Chrome("new", {}, jar, marks)
+            new = Chrome("new", {"R1": "https://app.example.com/account", "R2": "https://docs.example/"}, jar)
             broker.context(new, "fleet-beta", conf)
-            self.assertEqual([url for url, _ in new.opened],
-                             ["https://app.example.com/account", "https://docs.example/"])
             for origin in ("https://app.example.com", "https://secure.example.com", "https://js.pay.example"):
-                self.assertTrue(vault.origin_signed(origin, new.opened[0][1]), origin)
+                self.assertTrue(vault.origin_signed(origin, marks()), origin)
             self.assertFalse(vault.origin_signed("https://docs.example", marks()))
 
     def test_a_chrome_that_starts_again_before_the_end_of_a_take_over_is_read_protects_what_the_owner_left(self):
@@ -994,8 +995,8 @@ class BrokerFill(unittest.TestCase):
         end of a take-over: the next Chrome no longer shows what the owner left, or Chrome's own restore brings it
         back. So at the first use of a Chrome other than the take-over's, the broker protects the site of each cookie
         that came or changed since the take-over began, HttpOnly ones too, the site of each page where the take-over
-        began, and the origin and the site of each page that this Chrome shows and of each tab that the broker opens
-        again, before it opens one; a cookie that did not change protects nothing, and an origin of another site with
+        began, and the origin and the site of each page that this Chrome shows and of each tab of the last close, which
+        Chrome's restore can open later; a cookie that did not change protects nothing, and an origin of another site with
         no cookie stays open (VAULT.md item 26). Bug: the owner signs in by hand, with an HttpOnly session cookie of
         example.com, or on signin.store.example with a token that its pages keep in localStorage; the agent starts its
         Chrome again, and its scripts run on app.example.com or www.store.example with the owner's session."""
@@ -1017,14 +1018,13 @@ class BrokerFill(unittest.TestCase):
             broker = vault.BrowserProxies()
             vault.keep_file(broker.tab_files("fleet-beta")[1], {"task": ["db", "T-1"], "urls": tabs}, "browser tabs")
             # the unit started again with no close; Chrome's own restore brought back a tab
-            new = Chrome("new", {"R1": "https://mail.example.org/inbox"}, jar, marks)
+            new = Chrome("new", {"R1": "https://mail.example.org/inbox"}, jar)
             broker.context(new, "fleet-beta", conf)
-            self.assertEqual([url for url, _ in new.opened], tabs)
             self.assertFalse(os.path.exists(path))
             for origin in ("https://app.example.com", "https://www.example.com", "https://login.idp.example",
                            "https://portal.example.net", "https://secure.portal.example.net",
                            "https://mail.example.org", "https://www.store.example"):
-                self.assertTrue(vault.origin_signed(origin, new.opened[0][1]), origin)
+                self.assertTrue(vault.origin_signed(origin, marks()), origin)
             for origin in ("https://news.example", "https://app.web.example"):
                 self.assertFalse(vault.origin_signed(origin, marks()), origin)
 
@@ -1102,7 +1102,7 @@ class BrokerFill(unittest.TestCase):
             # on app.example.com; the viewer dropped, and the owner takes over that Chrome again
             ended("https://login.example.com", "a")
             chrome[0] = Chrome("a", {"T1": "https://app.example.com/home"},
-                               [{"name": "pref", "domain": ".example.com", "path": "/", "value": "owner"}], marks)
+                               [{"name": "pref", "domain": ".example.com", "path": "/", "value": "owner"}])
             self.assertTrue(take_over("v1"))
             vault.handle(conf, json.dumps({"v": vault.PROTOCOL, "op": "browser_clear", "clear": {"login": "L1"}}), 8001)
             self.assertFalse(os.path.exists(path))
@@ -1167,7 +1167,7 @@ class BrokerFill(unittest.TestCase):
             boot[0] = "boot-2"
             restarted = {"socket": conf["socket"], "store": conf["store"]}
             marks = lambda: vault.browser_mark(restarted, "fleet-beta")
-            new = Chrome("b", {"T5": "about:blank"}, chrome.jar, marks)
+            new = Chrome("b", {"T5": "about:blank"}, chrome.jar)
             vault.BrowserProxies().context(new, "fleet-beta", restarted)
             for origin in ("https://app.example.com", "https://www.store.example"):
                 self.assertTrue(vault.origin_signed(origin, marks()), origin)
@@ -1234,40 +1234,41 @@ class BrokerFill(unittest.TestCase):
             vault.browser_records(conf, "fleet-alpha")
             self.assertFalse(vault.browser_mark(conf, "fleet-alpha"))
 
-    def test_a_clean_close_restores_only_that_tasks_web_tabs_once(self):
+    def test_a_waits_end_shows_each_page_of_the_task_once(self):
+        """Chrome brings the task's pages back itself. The broker opened its own list of them too, so each wait doubled
+        the pages, until Chrome had no memory left (found on a test server on 4 December 2026)."""
         class Tabs:
-            browser, last = "new", 7
-
-            def __init__(self):
-                self.tabs = [{"type": "page", "url": "https://docs.example/page"},
-                             {"type": "page", "url": ORIGIN + "/login"},
-                             {"type": "page", "url": "file:///test"}]
-                self.opened = []
+            browser, last, port, timeout, end = "new", 7, 9300, 10, float
+            tabs, opened = [{"type": "page", "url": "https://docs.example/page", "targetId": "P1"}], []
 
             def call(self, method, params=None):
-                if method == "Target.getTargets":
-                    return {"targetInfos": self.tabs}
                 if method == "Target.createTarget":
-                    assert "browserContextId" not in params
                     self.opened.append(params["url"])
-                return {}
+                elif method in ("Target.closeTarget", "Target.activateTarget"):
+                    self.opened.append(method[7:12] + " " + params["targetId"])
+                return {"targetInfos": self.tabs}
+
+            def version(self, port, end, name):
+                return [{"type": "page", "id": "in front"}, {"type": "iframe", "id": "F"}, {"type": "page", "id": "behind"}]
 
             def send(self, message):
                 assert message["method"] == "Browser.close"
 
-        for keep, task, expected in ((True, "T-1", ["https://docs.example/page", ORIGIN + "/login"]),
-                                     (True, "T-2", ["about:blank"]), (False, "T-1", ["about:blank"])):
-            with tempfile.TemporaryDirectory() as runtime, patch.object(vault, "BROWSER_RUN", runtime):
-                Path(runtime, "alpha").mkdir()
-                broker, cdp = vault.BrowserProxies(), Tabs()
-                broker.pages("fleet-alpha", {"task": ["db", "T-1"]}, cdp)
-                broker.pages("fleet-alpha", {"keep": keep, "task": ["db", task]})
-                cdp.tabs = []
-                broker.context(cdp, "fleet-alpha")
-                self.assertEqual(cdp.opened, expected)
-                cdp.browser, cdp.opened = "crash-restart", []
-                broker.context(cdp, "fleet-alpha")
-                self.assertEqual(cdp.opened, ["about:blank"])
+        with tempfile.TemporaryDirectory() as runtime, patch.object(vault, "BROWSER_RUN", runtime):
+            Path(runtime, "alpha").mkdir()
+            broker, cdp = vault.BrowserProxies(), Tabs()
+            broker.pages("fleet-alpha", {"task": ["db", "T-1"]}, cdp)
+            broker.pages("fleet-alpha", {"keep": True, "task": ["db", "T-1"]})
+            broker.context(cdp, "fleet-alpha")
+            self.assertEqual(cdp.opened, [])
+            # no page came back: the agent gets an empty one, for Chrome's own new tab takes none of its commands
+            cdp.browser, cdp.tabs = "with no page", [{"type": "page", "url": "chrome://newtab/", "targetId": "N1"}]
+            broker.context(cdp, "fleet-alpha")
+            self.assertEqual(cdp.opened, ["about:blank", "close N1"])
+            # Chrome loads a few pages alone: each other one answers no command until it was in front
+            cdp.browser, cdp.tabs, cdp.opened = "with more pages", 2 * Tabs.tabs, []
+            broker.context(cdp, "fleet-alpha")
+            self.assertEqual(cdp.opened, ["activ behind", "activ in front"])
 
     def test_only_a_browser_of_the_agents_own_uid_gets_a_fill(self):
         """D11: the broker sends no fill to a port where any socket of another user listens, IPv4 or IPv6, nor where

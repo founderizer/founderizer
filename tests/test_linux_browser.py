@@ -280,6 +280,34 @@ class BrowserUnit(unittest.TestCase):
         self.assertNotIn("[Install]", text)         # no boot and no login start it: the helper alone
         self.assertIn("User=fleet-browser-ivy\n", text)
 
+    @unittest.skipIf(os.getuid() == 0, "root enters each folder")
+    def test_a_clean_stop_of_the_browser_is_no_failed_one(self):
+        """The files that the agent uploaded go at the unit's stop, as the vault's user, which cannot enter the unit's
+        own folder. A command that fails there made each stop a failed one: systemd started Chrome again, and a wait's
+        end gave the task no page back (found on a test server on 4 December 2026)."""
+        with tempfile.TemporaryDirectory() as folder:
+            uploads, home = Path(folder, "run/fleet-browser/ivy/uploads"), Path(folder, "home")
+            (uploads / "one").mkdir(parents=True)
+            (uploads / "one" / "a.pdf").write_text("a")
+            home.mkdir()
+            text = ports.browser_unit_files("fleet-ivy")[ports.UNITS + "/fleet-browser@ivy.service"][0]
+            command = re.search(r"^ExecStopPost=.* -- (.*)$", text, re.M)[1].replace("/run/", f"{folder}/run/")
+            ran = subprocess.run(["/bin/sh", "-c", f"cd {home} && chmod 0 . && exec {command}"], capture_output=True,
+                                 text=True)
+            home.chmod(0o700)
+            self.assertEqual((ran.returncode, list(uploads.iterdir())), (0, []), ran.stderr)
+
+    def test_the_browser_starts_again_after_its_first_task(self):
+        """Its folder keeps what the last start left there. Each start but an agent's first was refused, because the
+        file of the language was there already (found on a test server on 4 December 2026)."""
+        with tempfile.TemporaryDirectory() as folder, patch.object(fleet, "browser_owner", lambda: "fleet-ivy"), \
+                patch.object(fleet, "browser_folder", lambda: folder), \
+                patch.object(fleet, "browser_profile", lambda: folder + "/profile"):
+            for action in ("fresh", "keep", "keep", "fresh"):
+                with patch.object(fleet.sys, "stdin", types.SimpleNamespace(buffer=io.BytesIO(b'["es_ES.UTF-8", null]'))):
+                    fleet.cmd_browser_control(types.SimpleNamespace(action=action))
+                self.assertEqual(os.path.exists(folder + "/keep-session"), action == "keep")
+
     def test_chrome_takes_the_owners_language_and_the_fleets_zone_and_nothing_else(self):
         """A new profile takes its languages from LANG (live: navigator.language "es-ES"), and the pages' times from
         TZ. Both come from team.json into the unit's own text, so a value with a new line would write a line of the

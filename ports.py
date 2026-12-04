@@ -1527,7 +1527,10 @@ MemorySwapMax=0
     return {
         f"{UNITS}/{browser_unit}": (base.replace("[Unit]\n", f"[Unit]\nWants={download}.path {upload}.socket\n")
                                     + f"ExecStart={python} browser-run\nExecStartPost={python} browser-ready\n"
-                                    + f"ExecStopPost=+/usr/sbin/runuser -u fleet-vault -- /usr/bin/find {directory}/uploads -mindepth 1 -delete\n"
+                                    # in /, because find ends with an error where it cannot come back to the folder
+                                    # that it began in (the browser's home), and each clean stop was then a failed one
+                                    + "ExecStopPost=+/usr/sbin/runuser -u fleet-vault -- /usr/bin/env -C / "
+                                    + f"/usr/bin/find {directory}/uploads -mindepth 1 -delete\n"
                                     + "Restart=on-failure\nRestartSec=2\nTimeoutStopSec=10\nMemoryMax=1G\n"
                                     + "OOMScoreAdjust=900\n", 0o644),
         f"{UNITS}/{vnc_unit}": (base.replace("StartLimitBurst=3", "StartLimitBurst=0\n" + f"BindsTo={browser_unit}\nAfter={browser_unit}")
