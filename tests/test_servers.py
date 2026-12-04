@@ -428,6 +428,15 @@ class Servers(OwnerAPI):
             self.service("/server/box/status", {"revision": hub.kit_revision(fresh=True),
                                                 "os": {"name": "Ubuntu 24.04.1 LTS"}, "browser": parts})
             self.assertEqual(self.servers()[1]["box"]["reading"]["browser"], dict(self.PARTS, step_ports={}), steps)
+        # and the step ports whose own verdict holds (`verified_steps`), only as one of `step_ports`: the hub refuses a
+        # step at once where its helper would (step_parts_refusal); a reading with none gives none, never all
+        for held, kept in (({"fleet-vps": 9500, "fleet-gone": 9501}, {"fleet-vps": 9500}), ({"fleet-vps": 9501}, {}),
+                           ({"fleet-vps": "9500"}, {}), ({"fleet-vps": 9500.0}, {}), ([9500], {})):
+            parts = dict(self.PARTS, step_ports={"fleet-vps": 9500}, verified_steps=held)
+            self.service("/server/box/status", {"revision": hub.kit_revision(fresh=True),
+                                                "os": {"name": "Ubuntu 24.04.1 LTS"}, "browser": parts})
+            self.assertEqual(self.servers()[1]["box"]["reading"]["browser"],
+                             dict(self.PARTS, step_ports={"fleet-vps": 9500}, verified_steps=kept), held)
         # A server outside version 1 says only that.
         self.service("/server/box/status", {"revision": hub.kit_revision(fresh=True), "os": {"name": "Debian 13"},
                                             "browser": dict(self.PARTS, state="unsupported")})

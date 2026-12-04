@@ -2028,8 +2028,10 @@ class Step(Apart):
             hub.TEAM["agents"][name].update(machine="box", can=["shell", "web", "browser"])
         users = {"studio": {"user": "fleet-studio", "uid": 1001}, "vps": {"user": "fleet-vps", "uid": 1002}}
         ports = [{"user": u["user"], "devtools": 9301 + i, "screen": 5911 + i} for i, u in enumerate(users.values())]
+        steps = {"fleet-studio": 9511, "fleet-vps": 9512}     # each agent's step port, and its live proof holds
         reading = {"os": {"name": "Ubuntu 24.04.3 LTS", "kernel": "6.8", "boot": "b1"}, "room": TWO_PLACES,
-                   "agents": users, "browser": {"state": "ready", "ports": ports}}
+                   "agents": users, "browser": {"state": "ready", "ports": ports, "step_ports": steps,
+                                                "verified_steps": dict(steps)}}
         hub.q("INSERT INTO server_status(server,data,reported) VALUES(?,?,?) ON CONFLICT(server) DO UPDATE SET "
               "data=excluded.data, reported=excluded.reported", ("box", json.dumps(reading), hub.now()))
         hub.know("studio")
@@ -2277,9 +2279,12 @@ class Step(Apart):
     def test_a_step_is_refused_where_no_step_can_run(self):
         """open_work with browser is refused, with words that the session tells the person, in a window with the
         agent's own tools (the switch off), for an agent without its Browser box, with a host list, off a Linux server,
-        with browser parts that are not ready, and for a helper that does not start steps; browser is true or false,
-        never 1. The bug: a step opens where it would run on the agent's own Chrome, on every host of an agent whose
-        pages a list holds, or on no browser at all."""
+        with browser parts that are not ready, with no step port in the server's reading, with a server service that
+        proves no step port, or with one whose live proof of the agent's step port does not hold, and for a helper that
+        does not start steps; browser is true or false, never 1. The bug: a step opens where it would run on the
+        agent's own Chrome, on every host of an agent whose pages a list holds, or on no browser at all, or the person
+        hears of a step that cannot start only as a start that failed (its helper refuses those three at the step's
+        start)."""
         cid, here, _ = self.window(LUIS_WA, "Look this up, please.")
         ask = {"title": "Find it", "details": "Look it up.", "browser": True}
         self.assertEqual(self.refused("open_work", here, **dict(ask, browser=1)), "browser is true or false.")
@@ -2292,6 +2297,24 @@ class Step(Apart):
         hub.q("UPDATE server_status SET data=json_set(data, '$.browser.state', 'missing') WHERE server='box'")
         self.assertIn("No browser step can start on box now", self.refused("open_work", here, **ask))
         hub.q("UPDATE server_status SET data=json_set(data, '$.browser.state', 'ready') WHERE server='box'")
+        for path, value, words in (("$.browser.step_ports", '{"fleet-vps": 9512}', "has no step port there"),
+                                   ("$.browser.verified_steps", "null", "does not prove a step port yet"),
+                                   ("$.browser.verified_steps", '{"fleet-vps": 9512}', "does not hold there now"),
+                                   ("$.browser.verified_steps", '{"fleet-studio": 9512}', "does not hold there now")):
+            data = json.loads(hub.q1("SELECT data FROM server_status WHERE server='box'")["data"])
+            hub.q("UPDATE server_status SET data=json_set(data, ?, json(?)) WHERE server='box'", (path, value))
+            if value == "null":
+                hub.q("UPDATE server_status SET data=json_remove(data, ?) WHERE server='box'", (path,))
+            said = self.refused("open_work", here, **ask)
+            self.assertIn("No browser step can start on box now", said, path)
+            self.assertIn(words, said, path)
+            hub.q("UPDATE server_status SET data=? WHERE server='box'", (json.dumps(data),))
+        reported = hub.q1("SELECT reported FROM server_status WHERE server='box'")["reported"]
+        hub.q("UPDATE server_status SET reported=? WHERE server='box'", (hub.now() - hub.MACHINE_STALE - 1,))
+        self.assertIn("its server has not reported lately", self.refused("open_work", here, **ask))
+        hub.q("UPDATE server_status SET reported=? WHERE server='box'", (reported,))
+        with patch.object(hub, "hub_address", lambda: ("hub.example.test", 9511)):     # studio's step port
+            self.assertIn("is the hub's own port", self.refused("open_work", here, **ask))
         self.features()
         self.assertIn("does not start a browser step yet", self.refused("open_work", here, **ask))
         self.features(hub.BROWSER_STEP)

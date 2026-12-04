@@ -1149,9 +1149,10 @@ class BrowserRead(unittest.TestCase):
         helpers. The step port's try takes the step's own lock, never the one that the agent's browser start holds
         for long. An agent's step port is tried too (Door's
         MUST 1 on the step port's part 3), and its verdict is a line of its own, so that a step port that does not
-        hold keeps only the steps from their start: one that connects (no guard and no table) stops them too. A step
-        port of another shape is tried for nobody. A fault in the reading of the parts never stops the server's
-        report."""
+        hold keeps only the steps from their start: one that connects (no guard and no table) stops them too. The
+        reading names each step port whose verdict holds and was kept (`verified_steps`), from which the hub refuses
+        a step at once where its helper would refuse it at its start. A step port of another shape is tried for
+        nobody. A fault in the reading of the parts never stops the server's report."""
         import server
         ran, seen = [], []
         keep = self.root / "proof" / "state"
@@ -1201,11 +1202,14 @@ class BrowserRead(unittest.TestCase):
             self.assertEqual(len([a for a in ran if a[-2:] == ["stop", "fleet-step-T-*.scope"]]),
                              2 if says[2] == "open" else 0)
             self.assertEqual(set(seen), {written} if says[2] == "open" else set())
+            # the hub refuses a step at once where its step port's verdict does not hold (hub.step_parts_refusal)
+            self.assertEqual(got["verified_steps"], {"fleet-beta": 9512} if says[2] == "holds" else {})
         for shape in ({"fleet-beta": "9512"}, ["fleet-beta"], {"fleet-beta": 9600}):
             tried = []
             with patch.object(svc, "prove_port", side_effect=lambda user, port, lock: tried.append(port) or "holds"):
                 got = svc.browser_proof(dict(parts, step_ports=shape), keep=str(keep))
-            self.assertEqual((tried, got["state"]), ([9300, 9301, 5910, 5911], "ready"), shape)
+            self.assertEqual((tried, got["state"], got["verified_steps"]), ([9300, 9301, 5910, 5911], "ready", {}),
+                             shape)
         keep.write_text(f"{'ab' * 32}\nfleet-alpha holds\nfleet-beta holds\nfleet-beta step holds 9512\n")
         seen.clear()
         with patch.object(svc, "prove_port", side_effect=["holds", "holds", "holds", "holds", "open"]), \
@@ -1213,6 +1217,11 @@ class BrowserRead(unittest.TestCase):
             got = svc.browser_proof(dict(stepped), keep=str(keep))      # verdicts that cannot be written
         self.assertEqual((got["state"], got["proof_kept"], keep.exists(), set(seen)), ("table_missing", False, False,
                                                                                           {None}))
+        self.assertEqual(got["verified_steps"], {})       # no verdict that a helper can read: none for the hub
+        with patch.object(svc, "prove_port", side_effect=["holds"] * 5), \
+                patch.object(server.tempfile, "mkstemp", side_effect=OSError(28, "No space left on device")):
+            got = svc.browser_proof(dict(stepped), keep=str(keep))      # a step that holds, in a file not written
+        self.assertEqual((got["proof_kept"], got["verified_steps"]), (False, {}))
         self.assertEqual(svc.browser_proof({"state": "missing", "files": {"ports": None}, "ports": []}, keep=str(keep)),
                          {"state": "missing", "files": {"ports": None}, "ports": []})
         with patch.object(lifecycle, "browser_reading", side_effect=RuntimeError("a part of another shape")), \

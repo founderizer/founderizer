@@ -965,7 +965,11 @@ class Service:
         # own verdict is in the file, for its helper
         counts = {word: list(both.values()).count(word) for word in ("holds", "open", "unread")}
         verified = {row["user"]: row["screen"] for row in rows if proof[row["user"]] == "holds" and kept}
-        return dict(browser, proof=counts, proof_kept=kept, verified_screens=verified, state=state)
+        # each agent whose step port's own verdict holds, by that port (B5 piece 4): the hub refuses a step at once
+        # where its helper would refuse it at its start (hub.step_parts_refusal)
+        steps_held = {user: port for user, (port, word) in stepped.items() if word == "holds" and kept}
+        return dict(browser, proof=counts, proof_kept=kept, verified_screens=verified, verified_steps=steps_held,
+                    state=state)
 
     @staticmethod
     def kept_holds(path, version):

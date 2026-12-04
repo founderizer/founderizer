@@ -8140,12 +8140,12 @@ def browser_free(server, team=None):
     return browser_places(server, team) - len(browser_holders(server)) - len(browser_pending(server, team))
 
 
-def browser_not_ready(owner, server):
+def browser_not_ready(owner, server, reading=None):
     """Why the helper of `owner` would not start its browser on `server` now, by the server's own reading, or None:
     the parts are not `ready` there (missing, a table that the live proof found gone, a system of another kind, or no
     reading of them), its server service cannot keep its live proof (`proof_kept`), the agent runs as the server
     service's own user, or the ports file gives its user no port (the owner's Mac writes both). The hub admits no browser task that its helper refuses (fleet.Helper.browser_start)."""
-    reading = server_reading(server, []) or {}
+    reading = (server_reading(server, []) if reading is None else reading) or {}     # `reading`: one read already
     browser = reading.get("browser") if isinstance(reading.get("browser"), dict) else {}
     if browser.get("state") != "ready":
         return {"unsupported": "its system runs no browser for an agent",
@@ -38922,9 +38922,38 @@ def step_parts_refusal(agent):
     if why:
         return why
     a, server = agents().get(agent) or {}, browser_server(agent)
-    not_ready = browser_not_ready(agent, server)
+    reading = server_reading(server, []) or {}      # one read of the server's reading for both
+    not_ready = browser_not_ready(agent, server, reading) or step_port_not_ready(agent, reading)
     return f"No browser step can start on {a.get('machine')} now ({not_ready}): tell them that it waits." \
         if not_ready else None
+
+
+def step_port_not_ready(owner, reading):
+    """Why the helper of `owner` would refuse a browser step at its start on `server` now, by the server's own
+    reading, or None (B5 piece 4, the Linux browser area's rule): the ports file gives its user no step port
+    (`step_ports`: the owner's Mac writes one only where every reader takes it) or gives it the hub's own port, or
+    the server service's live proof of that port does not hold (`verified_steps`; a service from before it proves
+    none), also where its reading is `stale` (the helper takes no proof older than lifecycle.BROWSER_PROOF_AGE, and a
+    stale reading is older than its proof), as the helper's step_browser_start and the step's filter check
+    (fleet.step_port, lifecycle.browser_step_proof_holds). `reading`: server_reading's of the agent's server, read
+    outside a transaction (step_parts_refusal). The agent's own browser task keeps no such rule: browser_not_ready
+    also holds the owner's live view of a running task (DesktopWaits), which a slow reading must not stop."""
+    browser = reading.get("browser") if isinstance(reading.get("browser"), dict) else {}
+    agent = (reading.get("agents") or {}).get(owner) if isinstance(reading.get("agents"), dict) else None
+    user = agent.get("user") if isinstance(agent, dict) else None
+    port = (lifecycle.browser_step_rows(browser.get("step_ports")) or {}).get(user)
+    if not port:
+        return "this agent has no step port there yet: the owner's Mac gives it one"
+    if port == hub_address()[1]:    # the helper voids the hub's own port as a step port (fleet.step_port)
+        return "this agent's step port there is the hub's own port"
+    held = browser.get("verified_steps")
+    if not isinstance(held, dict):
+        return "its server service does not prove a step port yet: it waits for an update"
+    if reading.get("stale") is not False:   # its proof may hold, but the hub has no new word of it
+        return "its server has not reported lately"
+    if held.get(user) != port:
+        return "the live proof of this agent's step port does not hold there now"
+    return None
 
 
 def step_owner_refusal(agent):
@@ -87139,13 +87168,19 @@ def browser_status(value):
     verified = value.get("verified_screens")
     screens = {row["user"]: row["screen"] for row in ports if isinstance(verified, dict) and
                type(verified.get(row["user"])) is int and verified[row["user"]] == row["screen"]}
+    steps = lifecycle.browser_step_rows(value.get("step_ports")) or {}
+    held = value.get("verified_steps")      # each step port whose own verdict holds: only one of `steps`, as it is
+    steps_held = {user: port for user, port in steps.items() if isinstance(held, dict) and held.get(user) == port and
+                  type(held.get(user)) is int}
     return {"state": value["state"], "chrome": chrome, "missing": sorted(set(missing)), "files": dict(files),
             "unit": unit, "ports": ports, "added": value["added"], "broker": value.get("broker"),
             "worker": value.get("worker"), "proof": proof, "proof_kept": kept,
             **({"verified_screens": screens} if verified is not None else {}),
             # B5 piece 4: the agents' step ports beside the rows, never in them, for the Mac's writer of the ports file;
             # {} from an older service or for a value of another shape, which never drops the rest
-            "step_ports": lifecycle.browser_step_rows(value.get("step_ports")) or {}}
+            "step_ports": steps,
+            # and those whose live proof holds (step_port_not_ready); absent from a service from before it
+            **({"verified_steps": steps_held} if held is not None else {})}
 
 
 def room_status(value):
