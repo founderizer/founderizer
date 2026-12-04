@@ -10,6 +10,7 @@ live hub.
 Run: python3 ship.py --test test_people_apart
 """
 import contextlib
+import hashlib
 import json
 import re
 import sqlite3
@@ -39,7 +40,7 @@ def load_tests(loader, _tests, _pattern):
     """Only the tests of this file: the fixture that it borrows from test_ui_api.py carries its own."""
     suite = unittest.TestSuite()
     for cls in (SessionPerson, LockedForm, BirthLabel, Feedback, P22, R3, R6, P10, P13, P14, P21, ApartDirectory, P23,
-                Locked, Step, P9, HistoryApart, CancelNews, Switch):
+                Locked, Step, P9, HistoryApart, CancelNews, Switch, ShellOffQuestion):
         suite.addTests(cls(name) for name in cls.__dict__ if name.startswith("test_"))
     return suite
 
@@ -3102,6 +3103,862 @@ class Switch(Apart):
         self.pass_switch()
         self.assertEqual(self.states("responsibilities", duty), ["paused"])
         self.assertIn("the conversation of a person who left", self.switch_told()[0])
+
+
+class ShellOffQuestion(Apart):
+    """B5's way up, piece Q1 (b5-way-up-design.md, v7): a person's task of an agent whose Shell box is off asks its line
+    one question (person_question_up, the seam of Q2's ask_my_requester), and the question becomes an answer task at
+    its holder: a session with the person's view alone, which answers, declines, passes the question up or takes it to
+    the owner's card. Studio's Shell box is off and it reports to lead1, a lead; the helpers of lead1 and of the manager
+    run the answer form. No helper, no runtime and no model."""
+
+    PLANT = "zebracorn"         # a word of the question alone: no reader that knows all may show it
+
+    def setUp(self):
+        super().setUp()
+        hub.TEAM["addresses"]["lead1-host"] = "127.0.0.6"
+        hub.TEAM["agents"]["lead1"] = {"role": "lead", "runtime": "claude", "machine": "lead1-host", "can": ["shell"]}
+        hub.TEAM["agents"]["studio"].update(can=[], reports_to="lead1")
+        for agent in ("lead1", "manager"):
+            self.answer_form(agent)
+
+    # ---- helpers
+    def answer_form(self, agent, *features):
+        """The status report of `agent`'s helper with the locked form and the answer form (hub.ANSWER_FEATURE, which
+        Q1m's helper adds to lifecycle.FEATURES: helper_reports refuses it until then)."""
+        features = list(features) if features else [hub.LOCKED_FORM, hub.ANSWER_FEATURE, hub.CONVERSATION_TASKS]
+        hub.q("INSERT INTO machine_status(agent,data,reported) VALUES(?,?,?) ON CONFLICT(agent) DO UPDATE SET "
+              "data=excluded.data, reported=excluded.reported", (agent, json.dumps({"features": features}), hub.now()))
+
+    def asking(self, sender=LUIS_WA, text="Is my invoice paid?", record="asked the team"):
+        """The task that a person's window opened at studio (conversation_line_task, as ask_team opens it, or as
+        open_work does with record WORK_OPENED), working: its id and the context of its session."""
+        cid, _, _ = self.window(sender, text)
+        conv = hub.q1("SELECT * FROM conversations WHERE id=?", (cid,))
+        person = hub.q1("SELECT * FROM people WHERE id=?", (conv["person"],))
+        with hub.LOCK:
+            tid, _ = hub.conversation_line_task("studio", conv, person, "Check the invoice", "Check the invoice.",
+                                                record, f"{person['name']} asked.")
+        hub.q("UPDATE tasks SET state='working', started=? WHERE id=?", (hub.now(), tid))
+        return tid, self.at(tid)
+
+    def at(self, tid):
+        return ("test-generation", hub.tref(tid), "1")
+
+    def ask(self, tid, holder=None, text=None):
+        """person_question_up from asking task `tid`: the question's row and the context of its answer session (None
+        while it has none)."""
+        hub.person_question_up("studio", tid, text or f"Is the invoice of the {self.PLANT} paid?", holder)
+        qu = self.question(tid)
+        return qu, self.at(qu["answer_task"]) if qu["answer_task"] else None
+
+    def question(self, tid):
+        return hub.q1("SELECT * FROM questions WHERE task=? ORDER BY id DESC LIMIT 1", (tid,))
+
+    def answered(self, tid):
+        """The asking task's question, and the words that its session reads of the answer."""
+        qu = self.question(tid)
+        said = hub.q("SELECT text FROM events WHERE agent='studio' AND task=? AND kind='say' ORDER BY id", (tid,))
+        return qu, "\n".join(r["text"] for r in said)
+
+    def label(self, tid):
+        r = hub.q1("SELECT label, closed FROM task_labels WHERE task=?", (tid,))
+        return (r["label"], r["closed"]) if r else None
+
+    # ---- U14
+    def test_a_customers_question_goes_up_with_her_own_mark(self):
+        """U14: Bea, a customer, asks through studio. Her answer task at lead1 is born with her label and closed mark 1,
+        the copy of her asking task's row; task_label_sql and history_label_sql give its rows, and the rows of her
+        question and its answer, to her label alone, also to Luis, whom lead1 serves too (the staff branch reads a
+        customer's other rows: her asking task stays his to read, the control); her answer session has ANSWER_TOOLS
+        and no tool of lead1's. The bug: her answer task's rows open to the holder's staff."""
+        bea = self.person("Bea", "customer", test_contacts_v2.BEA, agents=("studio", "lead1"))["id"]
+        self.assertEqual(self.change(self.luis, agents=["studio", "lead1"])[0], 200)
+        tid, _ = self.asking(test_contacts_v2.BEA, "Where is my parcel?")
+        qu, here = self.ask(tid)
+        aid = qu["answer_task"]
+        self.assertEqual((self.label(aid), self.label(tid)), ((bea, 1), (bea, 1)))
+        self.assertEqual({t["name"] for t in hub.tools_for("lead1", here)}, set(hub.ANSWER_TOOLS))
+        hub.q("INSERT INTO thread_events(task,attempt,session,seq,ts,type,data,created) VALUES(?,1,'s',1,?,"
+              "'agent_message',?,?)", (aid, hub.now(), json.dumps({"text": f"Reading the {self.PLANT} parcel"}),
+                                       hub.now()))
+        self.ok("answer", here, agent="lead1", text=f"The {self.PLANT} parcel left on Monday.")
+        hub.history_catch_up()
+        marked = {r["id"]: (r["agent"], r["ref"], r["label"]) for r in hub.q(
+            "SELECT * FROM history WHERE task=? OR (src IN ('question','answer') AND src_id=?)", (aid, qu["id"]))}
+        self.assertTrue(any(ref.startswith("TR-") and label == bea for _, ref, label in marked.values()), marked)
+        self.assertTrue(any(ref == f"Q-{qu['id']}" and label == bea for _, ref, label in marked.values()), marked)
+        for agent in ("studio", "lead1"):
+            cond, args = hub.task_label_sql("t", self.luis, agent)
+            luis_tasks = {r["id"] for r in hub.q(f"SELECT id FROM tasks t WHERE {cond}", args)}
+            self.assertNotIn(aid, luis_tasks, agent)
+            cond, args = hub.task_label_sql("t", bea, agent)
+            self.assertIn(aid, {r["id"] for r in hub.q(f"SELECT id FROM tasks t WHERE {cond}", args)}, agent)
+            for reader, wanted in ((self.luis, set()),            # the others are nobody's (LABEL_OWN)
+                                   (bea, {k for k, v in marked.items() if v[0] == agent and v[2] == bea})):
+                apart = {"reader": reader, "agent": agent, "staff": hub.reader_staff(reader, agent)}
+                cond, args = hub.history_label_sql(apart)
+                found = {r["id"] for r in hub.q(f"SELECT id FROM history h WHERE h.agent=? AND {cond}",
+                                                (agent, *args))}
+                self.assertEqual(found & set(marked), wanted, (agent, reader))
+        cond, args = hub.task_label_sql("t", self.luis, "studio")
+        self.assertIn(tid, {r["id"] for r in hub.q(f"SELECT id FROM tasks t WHERE {cond}", args)})   # the control
+
+    # ---- U4
+    def test_only_the_answer_session_answers(self):
+        """U4, with the lead lead1 as the holder: lead1's owner chat, its batch task, the manager acting for it, and
+        Ana's answer task at lead1 are refused with the words that name Luis's answer task; the answer session's
+        decline, with no question_id, passes call_tool's field check at the lead, and, after a pass up, at the manager.
+        The bug: the answer is allowed by agent (any session of the holder), in_scope refuses the lead's answer session,
+        or the field check refuses ANSWER_FORM. And the holder's restart, cancel and check of the answer task are
+        refused with ANSWER_HUBS: the bug, a restart that starts its holder's whole session, or a cancel or a check
+        that ends the question as an agent's act."""
+        tid, _ = self.asking()
+        qu, here = self.ask(tid)
+        ana_tid, _ = self.asking(ANA_WA, "Is my order sent?")
+        _, ana_here = self.ask(ana_tid, text="Is the order of Ana sent?")
+        batch = self.task(tid)["parent"]
+        self.assertIsNotNone(batch)
+        refusal = hub.ANSWER_OTHER.format(qid=qu["id"], task=hub.tref(qu["answer_task"]))
+        for agent, context in (("lead1", CHAT), ("lead1", self.at(batch)), ("manager", None), ("lead1", ana_here)):
+            text, error = hub.call_tool(agent, "answer", {"question_id": f"Q-{qu['id']}", "text": "It is paid."},
+                                        context)
+            self.assertTrue(error, (agent, context, text))
+            if context == ana_here:             # another answer session's form names no question
+                self.assertIn("answer does not take question_id", text)
+            elif "answer" in {t["name"] for t in hub.tools_for(agent, context)}:     # else no such tool there
+                self.assertIn(refusal, text, (agent, context))
+        self.assertIsNone(self.question(tid)["answer"])
+        for act in (hub.t_restart_task, hub.t_cancel_task, hub.t_check_result):
+            with self.assertRaises(hub.ToolError) as refused:
+                act("lead1", {"task_id": hub.tref(qu["answer_task"]), "reason": "Start it again."})
+            self.assertEqual(str(refused.exception), hub.ANSWER_HUBS.format(task=hub.tref(qu["answer_task"])), act)
+        text, error = hub.call_tool("lead1", "answer", {"text": "It is paid.", "question_id": f"Q-{qu['id']}"}, here)
+        self.assertTrue(error, text)            # ANSWER_FORM has no question_id: the session has one question
+        self.ok("answer", ana_here, agent="lead1", pass_up=True)
+        ana_qu = self.question(ana_tid)
+        self.assertEqual(self.task(ana_qu["answer_task"])["owner"], "manager")
+        self.ok("answer", self.at(ana_qu["answer_task"]), agent="manager", decline="not_known")
+        self.ok("answer", here, agent="lead1", decline="needs_tool")
+        for t, key, holder in ((tid, "needs_tool", "Lead1"), (ana_tid, "not_known", "Manager")):
+            qu, said = self.answered(t)
+            self.assertEqual(qu["answer"], hub.ANSWER_LINES[key].format(holder=holder, person=""))
+            self.assertEqual(self.task(t)["state"], "working")
+
+    # ---- U8
+    def test_pass_up_moves_the_question_with_no_note(self):
+        """U8: a text with pass_up is refused; lead1's pass up cancels its answer task and starts one at the manager
+        with the same label, and no event of the manager's other sessions carries the question or a note; a lead's
+        owner_decides with no card fields passes up with no text as well. The bug: the question, or a note, goes to
+        the manager's standing session (pass_question as it is)."""
+        tid, _ = self.asking()
+        qu, here = self.ask(tid)
+        text, error = hub.call_tool("lead1", "answer", {"text": "Ask the manager.", "pass_up": True}, here)
+        self.assertTrue(error, text)
+        before = hub.q1("SELECT MAX(id) n FROM events")["n"] or 0
+        self.ok("answer", here, agent="lead1", pass_up=True)
+        up = self.question(tid)
+        self.assertEqual((up["requester"], json.loads(up["passed"] or "[]")), ("manager", ["lead1"]))
+        self.assertEqual(self.task(qu["answer_task"])["state"], "canceled")
+        self.assertEqual(self.task(up["answer_task"])["owner"], "manager")
+        self.assertEqual(self.label(up["answer_task"]), self.label(tid))
+        for r in hub.q("SELECT * FROM events WHERE id>? AND agent IN ('manager','lead1')", (before,)):
+            if r["task"] == up["answer_task"]:
+                continue                # the new answer session's own start, which holds the question
+            self.assertNotIn(self.PLANT, r["text"], dict(r))
+            if r["kind"] == "say":      # the holder's one typed line, with no word of the question and no note
+                self.assertRegex(r["text"], rf"^\[hub\] Q-{qu['id']} of Studio on T-\d+ is a person's question "
+                                            rf"\(P-\d+\): T-{up['answer_task']} answers it, in a session with that "
+                                            rf"person's view\. Nothing to do here\.$")
+        lead_tid, _ = self.asking(ANA_WA, "Is my order sent?")
+        lqu, lhere = self.ask(lead_tid, text="Is the order sent?")
+        self.ok("answer", lhere, agent="lead1", decline="owner_decides")
+        self.assertEqual(self.question(lead_tid)["requester"], "manager")
+        self.assertIsNone(hub.answer_card(lqu["id"]))
+
+    # ---- U9
+    def test_each_end_with_no_answer_declines(self):
+        """U9: a session that rests with no answer, the owner's cancel, a start that failed, and a card that closed with
+        no answer decline the question with a plain line, and the asking task works again; a call still busy in the
+        background ("busy", decided again at its end) and an end_turn with the limited mark decline nothing,
+        turn_end_check gives an answer task no line, and it decides each stored turn once: a later rest of the same
+        turn declines nothing; the asking task's end cancels the answer task. The bug: the asking task waits for ever,
+        a usage limit or a busy call ends a question, or an old turn is decided again."""
+        t0 = hub.now()
+        tid, _ = self.asking()
+        qu, here = self.ask(tid)
+        aid = qu["answer_task"]
+        before = hub.q1("SELECT COUNT(*) n FROM events WHERE agent='lead1' AND task=?", (aid,))["n"]
+        for state, done in (({"turns": 1, "how": "end_turn", "calls": {"c1": ["Bash", t0, True]}}, "busy"),
+                            ({"turns": 1, "how": "end_turn", "limited": True}, "answer"),
+                            ({"turns": 1, "how": "end_turn"}, None)):       # the same turn: decided once
+            self.assertEqual(hub.turn_end_check(self.task(aid), state, t0), done, state)
+        self.assertIsNone(self.question(tid)["answer"])
+        self.assertEqual(hub.q1("SELECT COUNT(*) n FROM events WHERE agent='lead1' AND task=?", (aid,))["n"], before)
+        self.assertEqual(hub.turn_end_check(self.task(aid), {"turns": 2, "how": "end_turn"}, t0), "declined")
+        lines = [self.question(tid)["answer"]]
+        self.assertEqual(lines[0], hub.ANSWER_LINES["no_answer"].format(holder="Lead1", person=""))
+        self.assertEqual((self.task(tid)["state"], self.task(aid)["state"]), ("working", "completed"))
+        for end in ("canceled", "failed"):          # the owner's cancel, a start that failed: end_waits
+            hub.q("DELETE FROM questions WHERE task=?", (tid,))
+            qu, here = self.ask(tid)
+            hub.q("UPDATE tasks SET state=? WHERE id=?", (end, qu["answer_task"]))
+            hub.end_waits(qu["answer_task"])
+            lines.append(self.question(tid)["answer"])
+            self.assertEqual(lines[-1], hub.ANSWER_LINES["no_answer"].format(holder="Lead1", person=""), end)
+            self.assertEqual(self.task(tid)["state"], "working", end)
+        hub.q("DELETE FROM questions WHERE task=?", (tid,))
+        qu, here = self.ask(tid)
+        hub.q("INSERT INTO kv(k,v) VALUES(?,?)", (f"{hub.ANSWER_RAISED}{qu['answer_task']}", str(t0)))
+        hub.answer_sweep(hub.now())             # no open card for it: a card that closed with no answer
+        lines.append(self.question(tid)["answer"])
+        self.assertEqual(lines[-1], hub.ANSWER_LINES["card_closed"])
+        for line in lines:
+            self.assertIsNone(re.search(r"\b[A-Z]{1,3}-\d+\b|\b[a-z]+_[a-z_]+\b", line), line)
+        hub.q("DELETE FROM questions WHERE task=?", (tid,))
+        qu, here = self.ask(tid)
+        hub.q("UPDATE tasks SET state='canceled' WHERE id=?", (tid,))
+        hub.end_waits(tid)
+        self.assertEqual(self.task(qu["answer_task"])["state"], "canceled")
+
+    # ---- U10
+    def test_the_switch_off_declines_an_open_question(self):
+        """U10: people.apart goes off while Q-<n> waits: the tick's sweep cancels its answer task and declines it, and
+        the asking task works again; with the switch off nothing asks, the helper gets no start of the answer task
+        (409), and a Shell-off task's tools and closed start are byte-equal to the ones before any question. With the
+        switch on again, a helper whose runtime has no locked form now gets no start either: the answer task is
+        canceled, and its question waits held, with no line to the asking task, until the sweep admits it again; and
+        a helper that lost the answer form (a rollback) gets none: the question goes up to the manager. The bug: the
+        answer task starts unlocked with the holder's whole start, or a question that the design keeps (held, or up the
+        line) ends with no answer (the owner's rule of 30 November 2026: each AI provider works with each other)."""
+        tid, ctx = self.asking()
+        self.apart(False)
+        tools, start = (json.dumps(hub.tools_for("studio", ctx), sort_keys=True),
+                        json.dumps(hub.closed_extra("studio", task=tid), sort_keys=True))
+        self.apart(True)
+        qu, here = self.ask(tid)
+        self.apart(False)
+        key = "lead1-key-" + "d" * 35
+        hub.ins("INSERT INTO agent_keys(agent,sha256,created,source) VALUES('lead1',?,?,'enrolled')",
+                (hashlib.sha256(key.encode()).hexdigest(), hub.now()))
+        code, data = self.request("/helper/session/lead1", {"kind": "task", "task": hub.tref(qu["answer_task"]),
+                                                          "attempt": 1, "generation": "test-generation"},
+                                  {"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
+                                  source="127.0.0.6")       # before the tick's sweep: the helper gets no start
+        self.assertEqual(code, 409, data)
+        self.assertIn("answers a person's question", data["error"])
+        hub.answer_sweep(hub.now())
+        self.assertEqual(self.task(qu["answer_task"])["state"], "canceled")
+        self.assertEqual(self.question(tid)["answer"], hub.ANSWER_LINES["switch_off"])
+        self.assertEqual(self.task(tid)["state"], "working")
+        with self.assertRaises(hub.ToolError):
+            hub.person_question_up("studio", tid, "Is it paid?")
+        self.assertEqual((json.dumps(hub.tools_for("studio", ctx), sort_keys=True),
+                          json.dumps(hub.closed_extra("studio", task=tid), sort_keys=True)), (tools, start))
+        self.apart(True)
+        ana_tid, _ = self.asking(ANA_WA, "Is my order sent?")
+        aqu, _ = self.ask(ana_tid, text="Is the order sent?")
+        said = hub.q1("SELECT MAX(id) n FROM events WHERE task=?", (ana_tid,))["n"]
+
+        def start(aid):
+            return self.request("/helper/session/lead1", {"kind": "task", "task": hub.tref(aid), "attempt": 1,
+                                                          "generation": "test-generation"},
+                                {"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
+                                source="127.0.0.6")
+        hub.TEAM["agents"]["lead1"]["runtime"] = "opencode"     # a runtime with no locked form now: it waits
+        code, data = start(aqu["answer_task"])
+        self.assertEqual(code, 409, data)
+        self.assertIn("does not run its answer form now, so the question waits", data["error"])
+        held = self.question(ana_tid)
+        self.assertEqual((self.task(aqu["answer_task"])["state"], held["answer_task"], held["requester"],
+                          held["answer"], self.task(ana_tid)["state"]),
+                         ("canceled", 0, "lead1", None, "input-required"))
+        self.assertEqual(hub.q1("SELECT MAX(id) n FROM events WHERE task=?", (ana_tid,))["n"], said)    # no line
+        hub.TEAM["agents"]["lead1"]["runtime"] = "claude"
+        hub.answer_sweep(hub.now())
+        again = self.question(ana_tid)["answer_task"]
+        self.assertEqual((self.task(again)["owner"], self.task(again)["state"]), ("lead1", "submitted"))
+        self.answer_form("lead1", hub.LOCKED_FORM)              # a rollback of its helper: no answer form now
+        code, data = start(again)
+        self.assertEqual(code, 409, data)
+        self.assertIn("does not run its answer form now, so the question went up", data["error"])
+        up = self.question(ana_tid)
+        self.assertEqual((self.task(again)["state"], self.task(again)["what"], up["requester"], up["answer"],
+                          self.task(up["answer_task"])["owner"], self.task(ana_tid)["state"]),
+                         ("canceled", "Passed up to Manager.", "manager", None, "manager", "input-required"))
+
+    # ---- U15
+    def test_a_question_at_the_line_is_not_the_leads_silence(self):
+        """U15: while Luis's task waits on its question, at lead1's answer task or above it after a pass up, lead1's
+        batch task waits on its team (waits_on_parts), and lead1's turn-end chase names no question. The bug: the lead's
+        batch task is chased while the question waits elsewhere (waits_on_parts as it is)."""
+        tid, _ = self.asking()
+        qu, here = self.ask(tid)
+        batch = self.task(tid)["parent"]
+        hub.q("INSERT INTO events(agent,kind,task,text,created,read_at) VALUES('lead1','say',?,'x',?,?)",
+              (batch, hub.now(), hub.now() + 60))
+        for step in ("at the lead", "passed up"):
+            self.assertTrue(hub.waits_on_parts(batch), step)
+            chase = hub.requester_chase("lead1", hub.now(), task=self.task(batch))
+            self.assertFalse(chase and f"Q-{qu['id']}" in chase[0], step)
+            if step == "at the lead":
+                self.ok("answer", here, agent="lead1", pass_up=True)
+
+    # ---- U5
+    def test_the_answer_start_holds_only_the_askers_own_texts(self):
+        """U5: lead1's own wish, its KPI, its lesson and notes, a waiting duty notice of lead1's, the decision on a
+        report of lead1's work for Luis, a file that only lead1's profile lists and an owner file that no profile lists
+        (with the manager as holder): none is in the answer task's start, in the helper's part of it (closed_extra) or
+        in a read of its session, and a new attempt of it marks none shown; the owner's wish for studio, which Luis's
+        sessions read, and the files that studio may use and the holder too (shared, or listed by both) come back (the
+        controls), and no line names message_agent. The bug: the start is the holder's start_text, its start writes mark
+        the holder's own rows shown, or the knowledge reads give every owner file."""
+        t0 = hub.now()
+        hub.q("INSERT INTO standing(agent,scope,kind,words,author_kind,author,created) VALUES('lead1','agent',"
+              "'instruction','Write each plumwish report in tables.','owner','owner',?)", (t0,))
+        hub.q("INSERT INTO standing(agent,scope,kind,words,measure,number,how,\"check\",progress,author_kind,author,"
+              "created) VALUES('lead1','agent','target','Answer each plumkpi within a day.','replies within a day',95,"
+              "'count the replies of each day',9417,41.5,'agent','lead1',?)", (t0,))
+        hub.q("INSERT INTO standing(agent,scope,kind,words,author_kind,author,created) VALUES('studio','agent',"
+              "'instruction','Write to people in short lines, lemonline.','owner','owner',?)", (t0,))
+        _, own = self.normal_task(owner="lead1")
+        self.ok("remember", own, agent="lead1", request_id=str(uuid.uuid4()), about="plumlesson",
+                text="The plumlesson invoices go out on Monday, as the last orders showed.",
+                prevents="Sending the invoices late.")
+        self.ok("write_notes", own, agent="lead1", request_id=str(uuid.uuid4()), text="plumnote: read the totals.",
+                why="What the work showed.")
+        duty = hub.ins("INSERT INTO responsibilities(agent,text,state,revision,created,updated,created_by,request_id) "
+                       "VALUES('lead1','Check each plumduty invoice.','active',1,?,?,'manager',?)",
+                       (t0, t0, str(uuid.uuid4())))
+        duty = hub.ins("INSERT INTO events(agent,kind,task,text,created,extra) VALUES('lead1','say',NULL,?,?,?)",
+                       ("[hub] A plumduty notice of lead1's duty.", t0, json.dumps({"duty": duty, "by": "manager"})))
+        answers, (lent, _) = [], self.normal_task(owner="lead1")       # lead1's earlier work for Luis
+        hub.q("UPDATE task_labels SET label=? WHERE task=?", (self.luis, lent))
+        report = hub.ins("INSERT INTO reports(from_agent,from_task,to_agent,kind,text,severity,delivered,created,"
+                         "request_id,decided,decided_by,decision,note) VALUES('lead1',?,'manager','fact','The "
+                         "plumreport "
+                         "of the invoices.','low','now',?,?,?,'manager','useful','Kept.')",
+                         (lent, t0, str(uuid.uuid4()), t0))
+        catalog = [{"path": f"knowledge/{n}.md", "title": n, "scope": scope} for n, scope in
+                   (("both", "owner"), ("lead1-only", "owner"), ("nobody", "owner"), ("shared", "internal"))]
+        lists = {"studio": ["knowledge/both.md"], "lead1": ["knowledge/both.md", "knowledge/lead1-only.md"],
+                 "manager": ["knowledge/both.md"]}
+        with patch.object(hub, "knowledge_entries", lambda: catalog), \
+                patch.object(hub, "kit_revision", lambda fresh=False: "a" * 40), \
+                patch.object(hub, "profile_knowledge_files", lambda agent, rev, strict=False: lists.get(agent, [])):
+            for holder in ("lead1", "manager"):
+                tid, _ = self.asking(LUIS_WA, f"Is my invoice paid, {holder}?")
+                hub.q("UPDATE reports SET feedback_shown=NULL WHERE id=?", (report,))   # lead1's batch start showed it
+                qu, here = self.ask(tid, holder=holder)
+                aid = qu["answer_task"]
+                answers.append(aid)
+                start = hub.start_text(holder, aid)
+                extra = hub.closed_extra(holder, task=aid)["shell_off"]
+                read = self.ok("read_knowledge", here, agent=holder)
+                for text in (start, json.dumps(extra), read):
+                    for word in ("plumwish", "plumkpi", "plumlesson", "plumnote", "plumduty", "plumreport",
+                                 "lead1-only.md", "nobody.md", "message_agent"):
+                        self.assertNotIn(word, text, holder)
+                for word in ("lemonline", "knowledge/both.md", "knowledge/shared.md", self.PLANT):
+                    self.assertIn(word, start, holder)
+                self.assertEqual((extra["answer"], extra["locked"], extra["files"]),
+                                 (True, True, ["knowledge/both.md", "knowledge/shared.md"]), holder)
+                text, error = hub.call_tool(holder, "read_knowledge", {"path": "knowledge/lead1-only.md"}, here)
+                self.assertTrue(error, text)
+                with hub.LOCK:          # its admit and a new attempt (a stall's restart) mark none of lead1's shown
+                    hub.new_attempt(self.task(aid), "restart")
+                self.assertIsNone(hub.q1("SELECT feedback_shown FROM reports WHERE id=?", (report,))["feedback_shown"])
+        notice = hub.q1("SELECT task, read_at FROM events WHERE id=?", (duty,))
+        # lead1's own session reads it
+        self.assertTrue(notice["task"] not in answers and notice["read_at"] is None, dict(notice))
+
+    # ---- U3
+    def test_no_reader_that_knows_all_shows_the_question(self):
+        """U3: with a planted word in Luis's question (passed up by lead1 to the manager) and in Ana's same question at
+        lead1: requester_chase (the manager's closing read), lead_overview (lead1's batch task), an agent's see_team
+        (overview_text), the manager's start (resume_lines), circles, see_history's questions, task_in_full for a reader
+        that is not the asker, search_history of lead1's and the manager's own sessions, and the answer task's own row
+        show no word of it; the owner's board and the asker's own task_in_full keep it (the controls). The bug: one
+        reader prints questions.text or an answer task's row."""
+        tid, _ = self.asking()
+        qu, here = self.ask(tid)
+        ana_tid, _ = self.asking(ANA_WA, "Is my order sent?")
+        self.ask(ana_tid)               # the same words: two questions of one asker make a circle
+        batch = self.task(tid)["parent"]
+        hub.history_catch_up()          # the question's rows while lead1 holds it
+        self.ok("answer", here, agent="lead1", pass_up=True)
+        hub.history_catch_up()
+        t0 = hub.now() + 120
+        for agent, task in (("manager", None), ("lead1", batch)):         # each read them (requester_chase)
+            hub.q("INSERT INTO events(agent,kind,task,text,created,read_at) VALUES(?,'say',?,'x',?,?)",
+                  (agent, task, t0, t0))
+        _, own = self.normal_task(owner="lead1")
+        flat = lambda x: x if isinstance(x, str) else json.dumps(x, default=str)
+        reads = {"requester_chase": hub.requester_chase("manager", t0),
+                 "lead_overview": hub.lead_overview("lead1", batch),
+                 "overview_text": hub.overview_text(None),
+                 "resume_lines": hub.resume_lines(t0),
+                 "circles": hub.circles(t0),
+                 "history_questions": hub.history_questions({}, 7, t0 - 7 * 86400, t0 - 14 * 86400),
+                 "task_in_full": hub.task_in_full(self.task(tid), "lead1"),
+                 "search_history lead1": self.ok("search_history", own, agent="lead1", query=self.PLANT),
+                 "search_history manager": hub.call_tool("manager", "search_history", {"query": self.PLANT}, None)[0],
+                 "answer task": dict(self.task(self.question(tid)["answer_task"]))}
+        for name, text in reads.items():
+            if name.startswith("search_history"):       # its words say the query again
+                self.assertTrue(text.startswith("Nothing in your history matches"), (name, text))
+                continue
+            self.assertNotIn(self.PLANT, flat(text), name)
+        self.assertIn(self.PLANT, hub.overview_text(hub.OWNER_VIEW))
+        self.assertIn(self.PLANT, flat(hub.task_in_full(self.task(tid), "studio")))
+
+    def test_a_follow_up_that_the_manager_gave_reads_no_question(self):
+        """The manager gives lead1, which answered Luis's question, a follow-up of Luis's task: its session has Luis's
+        label (P22), and its result goes to the manager. It finds and opens no record of the question, of the answer or
+        of the answer task; a task with Luis's label from its birth does (the control). Neither the manager nor Luis's
+        own chat with lead1 names the answer task in follows, whose start would hold the answer task's end. The bug:
+        the history reads the label of the session alone, so the manager reads the question in the result."""
+        tid, _ = self.asking()
+        qu, here = self.ask(tid)
+        aid = qu["answer_task"]
+        step = hub.ins("INSERT INTO thread_events(task,attempt,session,seq,ts,type,data,created) VALUES(?,1,'s',1,?,"
+                       "'agent_message',?,?)", (aid, hub.now(), json.dumps({"text": f"The {self.PLANT} is paid."}),
+                                                hub.now()))
+        self.ok("answer", here, agent="lead1", text=f"Yes, the {self.PLANT} is paid.")
+        hub.history_catch_up()
+        hub.q("INSERT INTO person_agents(person,agent,added) VALUES(?,'lead1',?)", (self.luis, hub.now()))
+        chat = hub.ins("INSERT INTO conversations(person,agent,account,chat,state,created,last) "
+                       "VALUES(?,'lead1',?,'luis-lead1','open',?,?)", (self.luis, hub.BUILT_IN_ACCOUNT, hub.now(),
+                                                                       hub.now()))
+        part = {"owner": "lead1", "title": "Look again at the invoice", "details": "Look again.", "done_when": "looked"}
+        text, error = hub.call_tool("manager", "create_task", dict(part, follows=hub.tref(aid)), None)
+        self.assertEqual((error, f"There is no task {hub.tref(aid)} to follow." in text), (True, True), text)
+        text, error = hub.call_tool("lead1", "open_work", {"title": part["title"], "details": part["details"],
+                                                           "follows": hub.tref(aid)},
+                                    ("test-generation", "conversation", str(chat)))
+        self.assertEqual((error, f"{hub.tref(aid)} is not a finished task of yours." in text), (True, True), text)
+        text, error = hub.call_tool("manager", "create_task", dict(part, follows=hub.tref(tid)), None)
+        self.assertFalse(error, text)
+        after = hub.q1("SELECT id FROM tasks WHERE follows=?", (tid,))["id"]
+        hub.q("UPDATE tasks SET state='working', started=? WHERE id=?", (hub.now(), after))
+        self.assertEqual(hub.session_person("lead1", self.at(after)), self.luis)
+        for birth in (False, True):
+            if birth:
+                hub.q("UPDATE task_labels SET label=? WHERE task=?", (self.luis, after))
+            found = self.ok("search_history", self.at(after), agent="lead1", query=self.PLANT)
+            self.assertEqual(not found.startswith("Nothing in your history matches"), birth, found)
+            for ref in (f"Q-{qu['id']}", f"TR-{step}"):
+                text, _ = hub.call_tool("lead1", "read_history", {"ref": ref}, self.at(after))
+                self.assertEqual(self.PLANT in text, birth, (ref, text))
+
+    # ---- U16
+    def raised(self, here, holder, **fields):
+        """owner_decides with the card's fields from answer session `here` of `holder`: the card's row."""
+        self.ok("answer", here, agent=holder, decline="owner_decides", **dict(
+            {"title": "Which refund for the parcel?", "why": "Studio's question for a person: only the owner decides "
+                                                            "a refund.", "what_to_do": "Choose the refund.",
+             "options": ["The whole price", "Half of it"], "reason": "money"}, **fields))
+        qid = hub.answer_question_of(hub.parse_task(here[1]))
+        return hub.answer_card(qid)
+
+    def test_owner_decides_raises_todays_card_and_only_its_answer_session_reaches_it(self):
+        """U16, at the manager (after lead1's pass up): before the raise, discuss_need is listed and refused with the
+        hub's words; owner_decides with one option is refused, and with its fields makes one card through
+        t_raise_needs_you's checks, which the answer task waits on; then answer, a decline, pass_up and a second
+        owner_decides are refused with the hub's words, and each tool but read_messages and discuss_need, while the
+        session's list stays as it was; a raise for the question and a reply from the
+        manager's standing session are refused, need_replaceable is false, and the second look and the manager's
+        start name no such card; a history record of the session from before the raise keeps Luis's label and one
+        from after takes the owner's. With the lead as holder in a fleet whose manager cannot hold: not_known raises
+        none, owner_decides raises the card from the lead's answer session, a session with web search loses its window
+        at the raise and the next start has no server and no built-in tool, the owner's message under the card reaches
+        that answer task alone, its wait ends when the session rests, the answer session replies under it and the lead's
+        own task is refused, and the owner's answer reaches Luis's task and ends the answer task. The readers' fix
+        round: the form has no reason decision and no owner_words (an oracle on the owner's own words); the card and
+        his answer are in no history of the holder's or the manager's other sessions (search_history, read_history),
+        in no told line and in no refusal; replaces and withdraw_need refuse the card, open or closed, with no word of
+        it; a refusal in the answer session goes to the log with its tool and task alone, and to no history of
+        refusals; a tick's sweep decides each stored rest once, so a card that closed with no answer ends as
+        card_closed, and the card's wait ends only at a turn that ended after the session read his message. The bug:
+        a decision that is the owner's alone dies with no card, or his message, his answer or the card reaches a
+        session that knows all."""
+        self.assertEqual(tuple(hub.ANSWER_FORM[1]["properties"]["reason"]["enum"]),
+                         tuple(r for r in hub.CARD_REASONS if r != "decision"))
+        self.assertNotIn("owner_words", hub.ANSWER_FORM[1]["properties"])
+        tid, _ = self.asking()
+        _, here = self.ask(tid)
+        self.ok("answer", here, agent="lead1", pass_up=True)
+        qu = self.question(tid)
+        aid, mine = qu["answer_task"], self.at(qu["answer_task"])
+        self.assertIn("discuss_need", {t["name"] for t in hub.tools_for("manager", mine)})
+        text, error = hub.call_tool("manager", "discuss_need", {"need": "N-1", "text": "The whole price."}, mine)
+        self.assertEqual((error, text), (True, hub.ANSWER_NO_CARD))
+        text, error = hub.call_tool("manager", "answer", {"decline": "owner_decides", "title": "Which refund?",
+                                                          "why": "Only the owner decides a refund.",
+                                                          "what_to_do": "Choose.", "options": ["The whole price"],
+                                                          "reason": "money"},
+                                    mine)
+        self.assertTrue(error, text)
+        self.assertIsNone(hub.answer_card(qu["id"]))
+        for more in ({"reason": "decision", "owner_words": "Refunds are mine to decide, always."},
+                     {"reason": "decision"}):
+            text, error = hub.call_tool("manager", "answer", dict(
+                {"decline": "owner_decides", "title": "Which refund?", "why": "Only the owner decides a refund.",
+                 "what_to_do": "Choose.", "options": ["The whole price", "Half of it"]}, **more), mine)
+            self.assertTrue(error, (more, text))
+        self.assertIsNone(hub.answer_card(qu["id"]))
+        hub.q("INSERT INTO thread_events(task,attempt,session,seq,ts,type,data,created) VALUES(?,1,'s',1,?,"
+              "'agent_message',?,?)", (aid, hub.now() - 5, json.dumps({"text": "Before the card."}), hub.now()))
+        card = self.raised(mine, "manager", title="Which refund for the wombatparcel?")
+        self.assertEqual((card["by"], self.task(aid)["state"], self.task(aid)["waiting_on"]),
+                         ("manager", "input-required", f"N-{card['id']}"))
+        hub.q("INSERT INTO thread_events(task,attempt,session,seq,ts,type,data,created) VALUES(?,1,'s',2,?,"
+              "'agent_message',?,?)", (aid, hub.now() + 5, json.dumps({"text": "After the card."}), hub.now()))
+        self.assertEqual({t["name"] for t in hub.tools_for("manager", mine)}, set(hub.ANSWER_TOOLS))   # as it was
+        with_owner = hub.ANSWER_WITH_OWNER.format(qid=qu["id"], asker="Studio")
+        for tool, args in (("answer", {"text": "The whole price."}), ("answer", {"decline": "not_known"}),
+                           ("answer", {"pass_up": True}), ("answer", {"decline": "owner_decides"}),
+                           ("read_knowledge", {})):
+            self.assertEqual(hub.call_tool("manager", tool, args, mine), (with_owner, True), (tool, args))
+        refusal = hub.ANSWER_OTHER.format(qid=qu["id"], task=hub.tref(aid))
+        for tool, args in (("raise_needs_you", {"title": "Refund?", "why": "Only the owner decides.",
+                                                "what_to_do": "Choose.", "options": ["All", "Half"], "reason": "money",
+                                                "question_id": f"Q-{qu['id']}"}),
+                           ("discuss_need", {"need": f"N-{card['id']}", "text": "The whole price."})):
+            text, error = hub.call_tool("manager", tool, args, None)
+            self.assertTrue(error, (tool, text))
+            self.assertIn(refusal, text, tool)
+        kept = hub.ANSWER_CARD_KEPT.format(nid=card["id"])
+        replace = {"title": "Refund?", "why": "Only the owner decides.", "what_to_do": "Choose.",
+                   "options": ["All", "Half"], "reason": "money", "replaces": f"N-{card['id']}"}
+        for tool, args in (("raise_needs_you", replace), ("withdraw_need", {"need": f"N-{card['id']}",
+                                                                            "why": "Not needed now."})):
+            self.assertEqual(hub.call_tool("manager", tool, args, None), (kept, True), tool)
+        self.assertEqual(hub.answer_card(qu["id"])["id"], card["id"])
+        self.assertFalse(hub.need_replaceable(card))
+        self.assertIsNone(hub.told_acted(["wombatparcel"], 0))
+        refusals = "\n".join(hub.history_refusals({}, 7, hub.now() - 86400, hub.now() - 2 * 86400))
+        self.assertIn(f"Q-{qu['id']} is a person's question", refusals)    # the standing session's refusals show
+        for words in (with_owner, hub.ANSWER_NO_CARD, "The card's reason here"):     # and none of its answer session's
+            self.assertNotIn(words[:40], refusals)
+        self.assertEqual((hub.q1("SELECT COUNT(*) n FROM calls WHERE agent='manager' AND task IS NULL AND name IN "
+                                 "('answer', 'read_knowledge')")["n"],          # each call of it, refused or done, is
+                          bool(hub.q1("SELECT 1 FROM calls WHERE agent='manager' AND name='answer' AND ok=1 AND "
+                                      "task=?", (aid,)))), (0, True))           # under its task, with its mark
+        self.assertTrue(hub.q1("SELECT 1 FROM log WHERE agent='manager' AND what=?",
+                               (f"read_knowledge refused on {hub.tref(aid)}",)))
+        self.assertIsNone(hub.q1("SELECT 1 FROM log WHERE what LIKE ?", (f"%{with_owner}%",)))
+        t0 = hub.now() + 3 * 86400
+        hub.q("UPDATE needs SET raised=? WHERE id=?", (t0 - 2 * 86400, card["id"]))
+        before = hub.q1("SELECT MAX(id) n FROM events")["n"]
+        hub.kv_set("need_look_sweep_at", 0)
+        hub.need_look_sweep(t0)
+        for r in hub.q("SELECT text FROM events WHERE id>?", (before,)):
+            self.assertNotIn(f"N-{card['id']}", r["text"])
+        self.assertFalse([line for line in hub.resume_lines(t0) if line.startswith("With the owner") and
+                          f"N-{card['id']}" in line])   # its title is the asker's (its task's line names the id only)
+        hub.history_catch_up()
+        said = {f"TR-{r['id']}": json.loads(r["data"])["text"]
+                for r in hub.q("SELECT id, data FROM thread_events WHERE task=?", (aid,))}
+        labels = {said.get(r["ref"]): r["label"] for r in hub.q("SELECT ref, label FROM history WHERE task=? AND ref "
+                                                                "LIKE 'TR-%'", (aid,))}
+        self.assertEqual(labels, {"Before the card.": self.luis, "After the card.": hub.LABEL_OWNER})
+        for tool, args in (("search_history", {"query": "wombatparcel"}), ("read_history", {"ref": f"N-{card['id']}"})):
+            text = hub.call_tool("manager", tool, args, None)[0]
+            self.assertNotIn("wombatparcel", text.replace(args.get("query", ""), ""), tool)
+            self.assertTrue(text.startswith(("Nothing in your history matches", f"N-{card['id']} is not in your")),
+                            (tool, text))
+        # its rest is decided once: after the card closed with no answer, the tick decides that rest no more, and the
+        # question ends as card_closed (answer_sweep), not as no_answer
+        hub.q("UPDATE attempts SET turn=? WHERE task=? AND attempt=?", (json.dumps(
+            {"turns": 1, "how": "end_turn", "at": hub.now()}), aid, self.task(aid)["attempt"]))
+        hub.turn_end_sweep(hub.now())
+        hub.q("UPDATE needs SET answer='Closed.', answered=? WHERE id=?", (hub.now(), card["id"]))
+        hub.turn_end_sweep(hub.now())
+        hub.answer_sweep(hub.now())
+        self.assertEqual(self.question(tid)["answer"], hub.ANSWER_LINES["card_closed"])
+
+        # the lead holds it, in a fleet whose manager cannot hold an answer task
+        self.answer_form("manager", hub.LOCKED_FORM)
+        hub.TEAM["agents"]["lead1"]["can"] = ["shell", "web"]
+        ltid, _ = self.asking(ANA_WA, "Can I get a refund?")
+        lqu, lhere = self.ask(ltid, text="Can the refund be the whole price?")
+        self.assertEqual(hub.closed_extra("lead1", task=lqu["answer_task"])["shell_off"]["built_ins"],
+                         list(hub.SHELL_OFF_BUILT_INS))
+        _, lown = self.normal_task(owner="lead1")
+        before = hub.q1("SELECT MAX(id) n FROM events")["n"]
+        lcard = self.raised(lhere, "lead1", title="Which refund for the quokka order?")
+        laid = lqu["answer_task"]
+        self.assertEqual(lcard["by"], "lead1")
+        self.assertTrue(hub.q1("SELECT 1 FROM events WHERE id>? AND agent='lead1' AND kind='stop' AND task=?",
+                               (before, laid)))
+        self.assertEqual({k: hub.closed_extra("lead1", task=laid)["shell_off"][k] for k in ("servers", "built_ins")},
+                         {"servers": [], "built_ins": []})
+        self.assertIsNone(hub.need_unclarified(lcard))         # Needs clarification shows on the lead's card
+        hub.touch("lead1")                                     # its helper is online: a turn can come
+        code, receipt = self.request(f"/ui/needs/{lcard['id']}/talk", self.command(text="Is half fair, mintword?"))
+        self.assertEqual(code, 200, receipt)
+        told = hub.q("SELECT agent, task FROM events WHERE text LIKE '%mintword%'")
+        self.assertEqual([tuple(r) for r in told], [("lead1", laid)])
+        hub.need_wait_sweep(hub.now())
+        self.assertIsNotNone(hub.q1("SELECT awaits FROM needs WHERE id=?", (lcard["id"],))["awaits"])
+        text, error = hub.call_tool("lead1", "discuss_need", {"need": f"N-{lcard['id']}", "text": "Half is fair."},
+                                    lown)
+        self.assertTrue(error, text)
+        self.ok("discuss_need", lhere, agent="lead1", need=f"N-{lcard['id']}", text="Half is what the shop gives.")
+        attempt = self.task(laid)["attempt"]
+
+        def rest(turns, at):            # the session's stored turn end, as its helper reports it
+            hub.q("UPDATE attempts SET turn=? WHERE task=? AND attempt=?",
+                  (json.dumps({"turns": turns, "how": "end_turn", "at": at}), laid, attempt))
+            hub.turn_end_sweep(hub.now())
+            return hub.q1("SELECT awaits FROM needs WHERE id=?", (lcard["id"],))["awaits"]
+        rest(1, hub.now() - 1)          # its rest after its reply
+        code, receipt = self.request(f"/ui/needs/{lcard['id']}/talk", self.command(text="And the whole price?"))
+        self.assertEqual(code, 200, receipt)
+        self.assertIsNotNone(rest(1, hub.now() - 1))        # the same rest, at the next tick: decided already
+        told = hub.q1("SELECT awaits_told FROM needs WHERE id=?", (lcard["id"],))["awaits_told"]
+        read = hub.now() + 2
+        hub.q("UPDATE events SET read_at=? WHERE id=?", (read, told))
+        self.assertIsNotNone(rest(2, read - 1))             # a turn that ended before the session read his words
+        self.assertIsNone(rest(3, read + 1))                # the turn that read them: the wait ends
+        # a holder that cannot have a turn now: no wait at his message, and the sweep ends a wait when its helper goes
+        # away, so his card shows its options and its field again; its start waits, and the card stays with him
+        awaits = lambda: hub.q1("SELECT awaits FROM needs WHERE id=?", (lcard["id"],))["awaits"]     # noqa: E731
+        for online in (False, True):
+            hub.q("UPDATE agents SET last_seen=? WHERE name='lead1'", (hub.now() - (0 if online else 3600),))
+            self.assertEqual(self.request(f"/ui/needs/{lcard['id']}/talk", self.command(text="Still there?"))[0], 200)
+            self.assertEqual(awaits() is not None, online)
+        hub.q("UPDATE agents SET last_seen=? WHERE name='lead1'", (hub.now() - 3600,))
+        hub.need_wait_sweep(hub.now())
+        self.assertIsNone(awaits())
+        key = "lead1-key-" + "e" * 35
+        hub.ins("INSERT INTO agent_keys(agent,sha256,created,source) VALUES('lead1',?,?,'enrolled')",
+                (hashlib.sha256(key.encode()).hexdigest(), hub.now()))
+        hub.TEAM["agents"]["lead1"]["runtime"] = "opencode"     # no locked form now
+        code, data = self.request("/helper/session/lead1", {"kind": "task", "task": hub.tref(laid),
+                                                          "attempt": self.task(laid)["attempt"],
+                                                          "generation": "test-generation"},
+                                  {"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
+                                  source="127.0.0.6")
+        self.assertEqual(code, 409, data)
+        self.assertIn("so its card stays with the owner", data["error"])
+        self.assertEqual((self.task(laid)["state"], self.question(ltid)["answer_task"],
+                          hub.answer_card(lqu["id"])["id"]), ("input-required", laid, lcard["id"]))
+        hub.TEAM["agents"]["lead1"]["runtime"] = "claude"
+        hub.touch("lead1")
+        self.assertIsNone(self.question(ltid)["answer"])
+        self.assertEqual(self.request(f"/ui/needs/{lcard['id']}", self.command(choice=0))[0], 200)
+        lqu, said = self.answered(ltid)
+        self.assertEqual((lqu["answer"], lqu["answered_by"]), ("The whole price", "owner"))
+        self.assertIn("The whole price", said)
+        self.assertEqual((self.task(laid)["state"], self.task(laid)["what"]), ("completed",
+                                                                                hub.ANSWER_LINES["by_owner"]))
+        hub.history_catch_up()
+        self.assertTrue(self.ok("search_history", lown, agent="lead1", query="quokka").startswith(
+            "Nothing in your history matches"))
+        self.assertTrue(self.ok("read_history", lown, agent="lead1", ref=f"N-{lcard['id']}").startswith(
+            f"N-{lcard['id']} is not in your history"))
+        kept = hub.ANSWER_CARD_KEPT.format(nid=lcard["id"])
+        for tool, args in (("raise_needs_you", dict(replace, replaces=f"N-{lcard['id']}")),
+                           ("withdraw_need", {"need": f"N-{lcard['id']}", "why": "Not needed now."})):
+            self.assertEqual(hub.call_tool("manager", tool, args, None), (kept, True), tool)
+        line = hub.told_line({"first": hub.now() - 60, "from": ["need", lcard["id"]], "at": hub.now()}, "the order",
+                             "[hub] Check the order.", hub.now())
+        self.assertNotIn("The whole price", line)
+        ntid, _ = self.asking(ANA_WA, "Is my order sent?")
+        nqu, nhere = self.ask(ntid, text="Is the order sent?")
+        self.ok("answer", nhere, agent="lead1", decline="not_known")
+        self.assertIsNone(hub.q1("SELECT 1 FROM needs WHERE question=?", (nqu["id"],)))
+
+    def test_the_owner_at_the_card_reaches_no_other_session_of_its_raiser(self):
+        """The owner sets the card of a person's question aside (Later), then answers it: once in the app, and once on
+        the hub's own board. The asking task gets the answer, and the manager's standing session, which raised nothing
+        of it, reads no word of the card or of the answer. The bug: the board left the raiser's line unread and Later
+        wrote a line of its own, so a session that knows all read the card's title and what the owner decided."""
+        board = {"Content-Type": "application/json", "Accept": "application/json"}
+        for sender, path, body, more in ((LUIS_WA, "/ui/needs", self.command(choice=0), {}),
+                                         (ANA_WA, "/needs", {"answer": "The whole price"},
+                                          {"headers": board, "source": "127.0.0.1"})):
+            with self.subTest(path):
+                tid, _ = self.asking(sender)
+                _, here = self.ask(tid)
+                self.ok("answer", here, agent="lead1", pass_up=True)
+                card = self.raised(self.at(self.question(tid)["answer_task"]), "manager",
+                                   title="Which refund for the wombatparcel?")
+                later = self.command(until=hub.now() + 3600)
+                del later["text"]
+                code, said = self.request(f"/ui/needs/{card['id']}/later", later)
+                self.assertEqual(code, 200, said)
+                code, said = self.request(f"{path}/{card['id']}", body, **more)
+                self.assertIn(code, (200, 303), said)
+                self.assertIn("The whole price", self.answered(tid)[1])
+                read, error = hub.call_tool("manager", "read_messages", {}, None)
+                self.assertFalse(error, read)
+                for words in ("wombatparcel", "The whole price"):
+                    self.assertNotIn(words, read)
+
+    # ---- the readers' fix round: S4
+    def test_owner_decides_at_a_lead_raises_the_card_where_nobody_above_can_hold(self):
+        """lead1 reports to lead2, a lead whose helper has no answer form, and the manager's helper has none either:
+        lead1's owner_decides raises the owner's card from its own answer session (answer_up_can walks the way up as
+        answer_place_rows does), and the question does not end. The bug: the pass up goes to lead2, which cannot hold
+        it, and on to the manager, which cannot either, so a decision that is the owner's ends as no_line."""
+        hub.TEAM["addresses"]["lead2-host"] = "127.0.0.7"
+        hub.TEAM["agents"]["lead2"] = {"role": "lead", "runtime": "claude", "machine": "lead2-host", "can": ["shell"]}
+        hub.TEAM["agents"]["lead1"]["reports_to"] = "lead2"
+        for agent in ("lead2", "manager"):
+            self.answer_form(agent, hub.LOCKED_FORM)
+        tid, _ = self.asking()
+        up, _ = self.normal_task(owner="lead2")
+        hub.q("UPDATE tasks SET parent=?, requester='lead2' WHERE id=?", (up, self.task(tid)["parent"]))
+        qu, here = self.ask(tid)
+        self.assertEqual((qu["requester"], hub.answer_next("lead1", self.task(tid))), ("lead1", "lead2"))
+        card = self.raised(here, "lead1")
+        self.assertEqual((card["by"], self.question(tid)["answer"]), ("lead1", None))
+
+    # ---- the readers' fix round: the hold (S3)
+    def test_a_held_question_starts_when_its_holder_can_answer_or_goes_up(self):
+        """lead1's runtime has no locked form (opencode): Luis's and Ana's questions are held there with no answer
+        task, the asking session reads that it starts when lead1 can answer, and the sweep leaves them while the
+        runtime stays so. With claude again, the sweep admits Ana's at lead1, also when the step of Luis's question
+        raises (its savepoint takes back its rows alone); once lead1's helper lost the answer form, the sweep passes
+        Luis's up to the manager. The bug: a held question waits for ever, or one question's fault stops the sweep
+        for all."""
+        hub.TEAM["agents"]["lead1"]["runtime"] = "opencode"
+        tid, _ = self.asking()
+        said = hub.person_question_up("studio", tid, "Is the invoice paid?")
+        self.assertIn("it starts when that agent can answer here", said)
+        ana_tid, _ = self.asking(ANA_WA, "Is my order sent?")
+        self.ask(ana_tid, text="Is the order sent?")
+        hub.answer_sweep(hub.now())
+        for t in (tid, ana_tid):
+            qu = self.question(t)
+            self.assertEqual((qu["answer_task"], qu["requester"], qu["answer"], self.task(t)["state"]),
+                             (0, "lead1", None, "input-required"), t)
+        hub.TEAM["agents"]["lead1"]["runtime"] = "claude"
+        real, faults = hub.answer_admit_rows, []
+
+        def admit(qu, t, t0, line=False):
+            aid = real(qu, t, t0, line=line)
+            if qu["task"] == tid:
+                raise RuntimeError("a fault in the step of one question, after it wrote its answer task")
+            return aid
+        with patch.object(hub, "answer_admit_rows", admit), patch.object(hub, "print_fault",
+                                                                        lambda: faults.append(1)):
+            hub.answer_sweep(hub.now())
+        self.assertEqual((self.question(tid)["answer_task"], len(faults)), (0, 1))
+        self.assertEqual(self.task(self.question(ana_tid)["answer_task"])["owner"], "lead1")
+        self.answer_form("lead1", hub.LOCKED_FORM)
+        hub.answer_sweep(hub.now())
+        qu = self.question(tid)
+        self.assertEqual((qu["requester"], self.task(qu["answer_task"])["owner"]), ("manager", "manager"))
+        self.apart(False)           # the switch off, with a fault in the step of Luis's question: Ana's still ends
+        real_end, faults[:] = hub.answer_task_end_rows, []
+
+        def end(qu, line, t0, state="completed"):
+            done = real_end(qu, line, t0, state)
+            if qu["task"] == tid:
+                raise RuntimeError("a fault in the switch's step of one question, after it ended its answer task")
+            return done
+        with patch.object(hub, "answer_task_end_rows", end), patch.object(hub, "print_fault",
+                                                                          lambda: faults.append(1)):
+            hub.answer_sweep(hub.now())
+        self.assertEqual((self.question(tid)["answer"], self.task(qu["answer_task"])["state"],
+                          self.question(ana_tid)["answer"], len(faults)),
+                         (None, "submitted", hub.ANSWER_LINES["switch_off"], 1))
+
+    # ---- the readers' fix round: M1
+    def test_a_removed_persons_answer_tasks_go_as_their_asking_tasks_go(self):
+        """Luis is removed while his question waits at lead1's answer task: the answer task is cleared with the task
+        that asked it (removed_tasks), and its title, its start, its session records and the history hold no word of
+        the question and no name of his. The answer task of a question of the work that he asked for (open_work's,
+        which stays) stays too, with its words, and its title, its start and its end (lead1's not_allowed, in its
+        result, in the asking task's question and line, and in their history) name him no more. The bug: person_remove
+        reaches the tasks of his conversations and not the answer tasks of their questions, which have none; or a kept
+        one keeps his name in the hub's line of its end."""
+        tid, _ = self.asking()
+        aid = self.ask(tid)[0]["answer_task"]
+        wtid, _ = self.asking(LUIS_WA, "Count my invoices of May.", record=hub.WORK_OPENED + "Count the invoices")
+        waid = self.ask(wtid)[0]["answer_task"]
+        self.ok("answer", self.at(waid), agent="lead1", decline="not_allowed")
+        hub.q("INSERT INTO thread_events(task,attempt,session,seq,ts,type,data,created) VALUES(?,1,'s',1,?,"
+              "'agent_message',?,?)", (aid, hub.now(), json.dumps({"text": f"Luis asks of the {self.PLANT}"}),
+                                       hub.now()))
+        hub.history_catch_up()
+
+        def texts(task, kinds=None):
+            rows = [self.task(task)["title"]] + [r["text"] for r in hub.q(
+                "SELECT text FROM events WHERE task=?" + (" AND kind='task'" if kinds else ""), (task,))]
+            if not kinds:
+                rows += [r["data"] for r in hub.q("SELECT data FROM thread_events WHERE task=?", (task,))]
+                rows += [r["text"] for r in hub.q("SELECT text FROM history WHERE task=?", (task,))]
+            return "\n".join(r or "" for r in rows)
+        self.assertEqual([w for w in (self.PLANT, "Luis") if w not in texts(aid)], [])      # the controls
+
+        def ends():
+            rows = [self.task(waid)["what"], self.question(wtid)["answer"]] + [r["text"] for r in hub.q(
+                "SELECT text FROM events WHERE task=? AND text LIKE '[hub] Answer to your question%'", (wtid,))]
+            return rows + [r["text"] for r in hub.q(
+                "SELECT text FROM history WHERE (task=? AND src='result') OR (ref=? AND src='answer')",
+                (waid, f"Q-{self.question(wtid)['id']}"))]
+        self.assertTrue(all("Luis" in text for text in ends()) and len(ends()) >= 5, ends())
+        self.assertEqual(self.change(self.luis, delete=True)[0], 200)
+        hub.history_catch_up(60)
+        self.assertEqual(self.task(aid)["title"], hub.REMOVED_TITLE)
+        self.assertTrue(hub.q1("SELECT 1 FROM removed_tasks WHERE task=?", (aid,)))
+        self.assertEqual([w for w in (self.PLANT, "Luis") if w in texts(aid)], [])
+        self.assertEqual(self.task(waid)["title"], f"Answer Studio's question for {hub.REMOVED_PERSON}")
+        self.assertIsNone(hub.q1("SELECT 1 FROM removed_tasks WHERE task=?", (waid,)))
+        start = texts(waid, kinds="task")
+        self.assertIn(self.PLANT, start)
+        self.assertNotIn("Luis", start)
+        self.assertTrue(all("Luis" not in text and f"not for {hub.REMOVED_PERSON}." in text for text in ends()) and
+                        len(ends()) >= 5, ends())
+
+    # ---- section 4, rule 4 (the readers' N1)
+    def test_a_persons_task_resumes_with_its_own_agents_notes_alone(self):
+        """A resume of Luis's task after a stop reads the note of studio's own check of an outcome, and not the note
+        that its line (lead1) wrote of another one: resume_plan reads outcome_text with notes_of. The bug: the line's
+        words go into a person's task in the text of its resume."""
+        tid, _ = self.asking()
+        t0 = hub.now()
+        hold = hub.ins("INSERT INTO holds(task,kind,by,state,created,attempt) VALUES(?,'stop','lead1','stopped',?,1)",
+                       (tid, t0))
+        for n, (by, note) in enumerate((("lead1", f"Lead1 read the {self.PLANT} receipt."),
+                                        ("studio", "The mail went out."))):
+            hub.q("INSERT INTO outcomes(task,attempt,hold,tool_call_id,title,kind,state,created,resolved,by,note) "
+                  "VALUES(?,1,?,?,?,'other','done',?,?,?,?)", (tid, hold, f"c{n}", f"Sent mail {n}", t0, t0, by, note))
+        plan = hub.resume_plan(tid, "resume", "lead1")
+        said = json.dumps(plan["attempt"] or [e for e in plan["events"] if e[0] == "studio"], default=str)
+        self.assertIn("The mail went out.", said)
+        self.assertNotIn(self.PLANT, said)
+
+    # ---- the readers' second read: A2-S4
+    def test_an_answer_sessions_card_for_access_tells_nothing_of_the_fleets_record(self):
+        """The manager's answer session takes Luis's question to the owner with reason access, for repo:acme/shop,
+        which grok holds, Ana's for server:db-9, which is no machine of the fleet, and Luis's next for that repository
+        in plain words: each card is raised, with no check of who holds the thing. The bug: card_access's refusal
+        ("grok (read) holds ...", "no server of the fleet's record") or need_is_yours' tells a session that reads for a
+        person who in the fleet holds what, and whether a repository or a server exists, one guess at a time: the
+        oracle that took the reason decision out. Case 1 (the id) guards card_access's holder words, case 2 its server
+        words, case 3 (plain words: its needs_access names no id) need_is_yours. The fleet's GitHub App reaches
+        acme/shop (team_repo_owner_step is False): with no App, both checks let a repository's card up, so no oracle
+        is there. The control line shows that the fleet's own check refuses case 3 outside an answer session."""
+        hub.TEAM["agents"]["grok"]["repos"] = {"acme/shop": "read"}
+        with patch.object(hub, "team_repo_owner_step", lambda what: False):
+            self.assertIn("That is yours to give", hub.need_is_yours(
+                "manager", "the acme/shop repository", checked={"the acme/shop repository"}) or "")
+        for sender, thing in ((LUIS_WA, "repo:acme/shop"), (ANA_WA, "server:db-9"),
+                              (LUIS_WA, "the acme/shop repository")):
+            tid, _ = self.asking(sender, "Can you check it?")
+            _, here = self.ask(tid)
+            self.ok("answer", here, agent="lead1", pass_up=True)
+            with patch.object(hub, "team_repo_owner_step", lambda what: False):
+                card = self.raised(self.at(self.question(tid)["answer_task"]), "manager", reason="access",
+                                   needs_access=thing)
+            self.assertTrue(hub.q1("SELECT 1 FROM log WHERE agent='manager' AND what=?",
+                                   (f"raised N-{card['id']} for the reason access",)), thing)
 
 
 if __name__ == "__main__":

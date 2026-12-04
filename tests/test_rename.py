@@ -615,6 +615,8 @@ class Columns(unittest.TestCase):
              "give_agent", "sign_in_agent",             # the agent of a card's Give, and of a card's sign-in (F6)
              "checker"}                                 # the agent that checks an unknown outcome (owner API 1.324)
     NOT_AGENT_KV = {
+        "answer_task:": "an answer task: its question's id (hub.ANSWER_KEY, B5's way up)",
+        "answer_raised:": "an answer task: the time of the raise of its card (hub.ANSWER_RAISED)",
         "browser_step:": "a task: the mark of a browser step (hub.STEP_KEY, B5 piece 4)",
         "install_ended:": "a server: the mark of its install's end (hub.INSTALL_ENDED, F17 SP1)",
         "w1_held:": "a duty with a person: its person was told of a hold (hub.W1_HELD)",

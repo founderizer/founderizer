@@ -1191,7 +1191,8 @@ class Conversations(Base):
         word turned the agent's words and the hub's codes into "a removed person" for a one-letter name ("T-123") or
         a name that is a word ("May"), took a colleague's name that begins with it, and missed a name with a hidden
         character, which a start shows without it. And the end of a wait changes only for a message of the removed
-        person's own conversation, and a list keeps no name that the person had in between."""
+        person's own conversation, and a list keeps no name that the person had in between. The shapes of an answer
+        task of B5's way up (ANSWER_NAMED) change no text of other work: "for May (draft)" is the agent's English."""
         colleague = self.person("Ana Quintero", "peer", "600700914", app="discord")
         other = self.says("600700914", "Hello.", account="discord-studio")["id"]       # a message of hers
         works = {}
@@ -1212,6 +1213,9 @@ class Conversations(Base):
         for cm in (mine, other):        # the end of a wait for May, and for another person of the same name
             hub.emit("studio", "say", f"[hub] No answer to your CM-{cm} comes from May now: their role's tools "
                                       f"changed. Go on without it.", task=works[may][2])
+        english = "I sent the totals of April for May (draft); the March file is (not for May)."
+        hub.q("INSERT INTO thread_events(task,attempt,session,seq,ts,type,data,created) VALUES(?,1,'s',1,?,"
+              "'agent_message',?,?)", (works[may][2], hub.now(), json.dumps({"text": english}), hub.now()))
         # Luis is renamed twice, and a later start of his work named him as he was in between
         hub.q("UPDATE people SET name='Luis Bravo' WHERE id=?", (luis,))
         hub.emit("studio", "task", f"PEOPLE ON YOUR LIST, whose role has tools on: Luis Bravo (P-{luis}, peer), Ana "
@@ -1233,6 +1237,8 @@ class Conversations(Base):
                                          "ORDER BY id", (works[may][2],))]
         self.assertEqual([(f"comes from {hub.REMOVED_PERSON} now:" in line, "comes from May now:" in line)
                           for line in said], [(True, False), (False, True)])
+        self.assertEqual([json.loads(r["data"])["text"] for r in hub.q(
+            "SELECT data FROM thread_events WHERE task=? AND type='agent_message'", (works[may][2],))], [english])
         later = hub.q1("SELECT text FROM events WHERE task=? AND kind='task' ORDER BY id DESC LIMIT 1",
                        (works[luis][2],))["text"]
         self.assertEqual(later, f"PEOPLE ON YOUR LIST, whose role has tools on: {hub.REMOVED_PERSON} (P-{luis}, peer), "
