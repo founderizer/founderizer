@@ -1562,13 +1562,30 @@ class Proposal(NeedsCase):
 
     def test_draft_proposal_hub_executes_edited_gmail_send_once_and_screens_secrets(self):
         """A draft proposal requires a connected Gmail account, refuses AI sessions and registered secrets, keeps the
-        card open on clean Gmail 4xx failure, sends edited body once on option 0, and never double-sends on replay."""
+        card open on clean Gmail 4xx failure, sends edited body once on option 0, and never double-sends on replay.
+        While the hub's send is held (NEED_PROPOSAL_SENDS, the reader of 3 December 2026), a draft is refused at its
+        raise, and the press of a card raised before the hold sends nothing and leaves it open. The bugs: a hold that
+        refuses the raise only, so a card of before it still sends the email at a press; or a hold that never lets
+        the send run again once the faults are fixed."""
         self.draw_proposal()
         saved = {"accounts": {"support@shop.test": {"refresh_token": "rt", "scopes": [hub.GOOGLE_SCOPES["gmail"]]}}}
         draft = {"kind": "draft", "account": "support@shop.test", "to": ["alice@example.com"],
                  "subject": "Invoice update", "text": "Original draft body."}
         with mock.patch.object(hub, "google_saved", return_value=(saved, None)):
-            self.raise_item(options=["Send it", "No"], recommended="Send it", proposal=draft)
+            with self.assertRaisesRegex(hub.ToolError, "does not send a draft email from a card now"):
+                self.raise_item(options=["Send it", "No"], recommended="Send it", proposal=draft)
+            with mock.patch.object(hub, "NEED_PROPOSAL_SENDS", True):
+                self.raise_item(options=["Send it", "No"], recommended="Send it", proposal=draft)
+        with mock.patch.object(hub, "google_access", return_value="tok"), \
+                mock.patch.object(hub.google, "gmail_send", return_value={"id": "msg-1", "thread": "th-1"}) as held:
+            code, body = self.request("/ui/needs/1", {"request_id": str(uuid.uuid4()), "db": hub.kv_get("db_id"),
+                                                      "choice": 0})
+        self.assertEqual((code, held.call_count), (409, 0), body)
+        self.assertIn("does not send a draft email from a card now", body["error"])
+        self.assertIsNone(self.row(1)["answer"])
+        sends = mock.patch.object(hub, "NEED_PROPOSAL_SENDS", True)     # the send once its faults are fixed
+        sends.start()
+        self.addCleanup(sends.stop)
         item = self.item(1)
         self.assertEqual(item["proposal"]["kind"], "draft")
         self.assertTrue(item["proposal"]["hub_exec"])
@@ -1610,3 +1627,93 @@ class Proposal(NeedsCase):
         mgr_msg = hub.q1("SELECT text FROM events WHERE agent='manager' AND kind='say' ORDER BY id DESC LIMIT 1")["text"]
         self.assertIn("Do not send it again.", mgr_msg)
         self.assertIn("Edited final body.", mgr_msg)
+
+    def test_while_the_send_is_held_no_draft_reaches_a_card_and_no_answer_reads_as_a_send(self):
+        """The hold of the hub's send of a draft email (NEED_PROPOSAL_SENDS, readers of 3 December 2026) on the paths
+        that its first commit left open: a draft that a question of before the hold carries is refused at the raise;
+        the board, which sends no email, refuses a draft's first option; each answer of a draft card tells its raiser
+        and the asker of its question what the hub did with the email, by the hub's own send record (sent, no known
+        outcome, or not sent by the hub); and only that record answers a press as sent. The bugs: a card that offers a
+        Send which nothing sends, an agent that takes the owner's typed "Send it" for a sent email, a sent email that
+        the asker is not told of, and an agent's own gmail_send record that closes the card as sent."""
+        self.draw_proposal()
+        saved = {"accounts": {"support@shop.test": {"refresh_token": "rt", "scopes": [hub.GOOGLE_SCOPES["gmail"]]}}}
+        draft = {"kind": "draft", "account": "support@shop.test", "to": ["alice@example.com"],
+                 "subject": "Invoice update", "text": "Original draft body."}
+        google = mock.patch.object(hub, "google_saved", return_value=(saved, None))
+        google.start()
+        self.addCleanup(google.stop)
+        team = mock.patch.dict(hub.TEAM["agents"], {"scout": {"role": "worker", "runtime": "claude",
+                                                               "machine": "hub", "reports_to": "manager"}})
+        team.start()
+        self.addCleanup(team.stop)
+        tid = hub.ins("INSERT INTO tasks(title,details,owner,requester,state,attempt,created) "
+                      "VALUES(?,?,?,?,'working',1,?)", ("Invoice", "Send it", "scout", "manager", hub.now()))
+        old_ctx = getattr(hub.CALL, "context", None)
+        hub.CALL.context = (hub.kv_get("db_id"), f"T-{tid}", "1")
+        try:
+            with mock.patch.object(hub, "NEED_PROPOSAL_SENDS", True):      # two questions of before the hold
+                for _ in range(2):
+                    hub.t_ask_my_requester("scout", {"task_id": f"T-{tid}", "question": "Send the invoice email?",
+                                                     "proposal": draft})
+        finally:
+            hub.CALL.context = old_ctx
+        old_q, new_q = [r["id"] for r in hub.DB.execute("SELECT id FROM questions ORDER BY id")][-2:]
+        self.assertIn("does not send from a card now",
+                      hub.need_proposal_summary(hub.q1("SELECT proposal FROM questions WHERE id=?", (new_q,))[0]))
+        with self.assertRaisesRegex(hub.ToolError, f"Q-{new_q} carries a draft email from scout"):
+            self.raise_item(question_id=f"Q-{new_q}", options=["Send it", "No"], recommended="Send it")
+        with mock.patch.object(hub, "NEED_PROPOSAL_SENDS", True):               # cards of before the hold
+            self.raise_item(question_id=f"Q-{old_q}", options=["Send it", "No"], recommended="Send it")
+            for title in ("Send the invoice?", "Send the reminder?", "Send the receipt?", "Send the quote?"):
+                self.raise_item(title=title, options=["Send it", "No"], recommended="Send it", proposal=draft)
+        asked, typed, board, other, sending = [
+            r["id"] for r in hub.DB.execute("SELECT id FROM needs WHERE proposal IS NOT NULL ORDER BY id")]
+
+        def receipt(nid, agent, rec):
+            hub.DB.execute("INSERT INTO tool_commands(agent, request_id, tool, digest, receipt, created) "
+                           "VALUES(?,?,?,?,?,?)", (agent, f"need-proposal-{nid}", "gmail_send", "d", json.dumps(rec),
+                                                   hub.now()))
+
+        def last(agent):
+            return hub.q1("SELECT text FROM events WHERE agent=? AND kind='say' ORDER BY id DESC LIMIT 1",
+                          (agent,))["text"]
+
+        def answer(nid, **fields):
+            return self.request(f"/ui/needs/{nid}", dict({"request_id": str(uuid.uuid4()), "db": hub.kv_get("db_id")},
+                                                         **fields))
+
+        sent = {"state": "sent", "gmail_id": "msg-7", "account": "support@shop.test", "to": ["alice@example.com"],
+                "edited": False, "text": "Original draft body."}
+        with mock.patch.object(hub.google, "gmail_send") as send:
+            # the hub's own record of a send of before the hold, whose answer did not commit: the press answers it as
+            # sent, and the asker of the card's question reads it too
+            receipt(asked, "manager", {"state": "done", "proposal_sent": sent})
+            code, body = answer(asked, choice=0)
+            self.assertEqual((code, send.call_count), (200, 0), body)
+            self.assertIn("The hub already sent this email", last("manager"))
+            self.assertIn("The hub already sent this email", last("scout"))
+            # an agent's own gmail_send under the card's request_id is no send of the hub's, and neither is a record
+            # of the raiser's with no proposal_sent of the hub's: the press is held
+            receipt(other, "scout", {"state": "done", "text": "Sent", "proposal_sent": sent})
+            receipt(other, "manager", {"state": "done", "text": "Sent"})
+            code, body = answer(other, choice=0)
+            self.assertEqual((code, send.call_count), (409, 0), body)
+            self.assertIn("does not send a draft email from a card now", body["error"])
+            self.assertIsNone(self.row(other)["answer"])
+            # his typed words, the recommended option's own: the agent reads that the hub did not send it
+            code, body = answer(typed, answer="Send it")
+            self.assertEqual((code, send.call_count), (200, 0), body)
+            self.assertIn("The hub did not send the draft email of this card", last("manager"))
+            # a send of the hub's with no known outcome is never "not sent"
+            receipt(sending, "manager", {"state": "sending"})
+            code, body = answer(sending, choice=1)
+            self.assertEqual(code, 200, body)
+            self.assertIn("has no known outcome", last("manager"))
+            # the board sends no email: its press of the first option is refused, and the card stays open
+            self.assertEqual(Board.form(self, f"/needs/{board}", {"choice": "0"}), 303)
+            self.assertIsNone(self.row(board)["answer"])
+            self.assertEqual(Board.form(self, f"/needs/{board}", {"choice": "1"}), 303)
+            self.assertEqual(self.row(board)["answer"], "No")
+            self.assertEqual(send.call_count, 0)
+        self.assertIn("The hub did not send the draft email of this card", last("manager"))
