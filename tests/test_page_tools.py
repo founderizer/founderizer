@@ -49,6 +49,10 @@ class PageTools(DrawsCase):
 
     def setUp(self):
         super().setUp()
+        # behind the wall (hub.PAGES_SHIPPED): these tests hold the conditions of an opened hub, the key and the word
+        wall = patch.object(hub, "PAGES_SHIPPED", True)
+        wall.start()
+        self.addCleanup(wall.stop)
         self.pages_dir = Path(self.tmp.name) / "pages"
         hub.CFG["page_dir"] = str(self.pages_dir)
         self.addCleanup(hub.CFG.pop, "page_dir", None)
@@ -136,7 +140,8 @@ class PageTools(DrawsCase):
 
     def test_dormancy_hides_tools_keeps_contract_and_refuses_direct_calls_and_route(self):
         """While pages_open() is False, no session sees any artifact tool, tool_contract is identical to a hub
-        without PAGE_TOOLS, direct tool calls and handlers refuse, and POST /helper/pages refuses 409."""
+        without PAGE_TOOLS, direct tool calls and handlers refuse, and POST /helper/pages refuses 409. Once open,
+        write_page's description says the gate's three facts of a page folder (3 December 2026)."""
         self.assertFalse(hub.pages_open())
         _, task_ctx = self.make_task("wes")
         chat_ctx = ("test-generation", "owner-chat", "1")
@@ -171,6 +176,11 @@ class PageTools(DrawsCase):
         self.open_pages()
         self.assertLessEqual(set(hub.PAGE_TOOLS), {t["name"] for t in hub.tools_for("wes", task_ctx)})
         self.assertLessEqual(set(hub.PAGE_TOOLS), {t["name"] for t in hub.tools_for("manager", None)})
+        # the gate's condition before the opening (3 December 2026): a contact's session can plant a tool file with a
+        # page extension, so write_page tells each session what a page folder holds and that no program runs there
+        told = next(t["description"] for t in hub.tools_for("wes", task_ctx) if t["name"] == "write_page")
+        for fact in ("Only browser files", "Another person's session", "no program (npm, npx, node, build tool)"):
+            self.assertIn(fact, told)
         chat_names = {t["name"] for t in hub.tools_for("wes", chat_ctx)}
         self.assertLessEqual(set(hub.CHAT_PAGE_TOOLS), chat_names)
         self.assertNotIn("write_page", chat_names)

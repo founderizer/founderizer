@@ -381,8 +381,8 @@ class Hub(test_shell_box.Fleet):
         sha = self.request("/ui/team?db=test-generation")[1]["sha256"]
         for agent, body, why in (
                 ("ops", {}, "has its Shell box on: its shell reaches every host, so a host list would limit nothing."),
-                ("cx", {}, "runs on Codex, which cannot be held to a fixed list of tools, so no session of it can be "
-                           "held to a list of hosts."),
+                ("cx", {}, "runs on Codex, whose closed sessions search only the provider's own index and open no "
+                           "page, so there is nothing for a host list to limit."),
                 ("manager", {}, "is the fleet manager, whose session is not closed: only a worker or a lead gets a "
                                 "host list."),
                 ("desk", {"can": []}, "has its Web box off: its sessions have no web tool, so there is nothing for a "
@@ -488,7 +488,8 @@ class Hub(test_shell_box.Fleet):
         no_boxes = team(web_hosts=HOSTS)
         del no_boxes["agents"]["desk"]["can"]               # an entry with no boxes keeps full access: Shell on
         for bad, start in ((no_boxes, "agent desk has its Shell box on"),
-                           (team("cx", web_hosts=HOSTS, can=["web"]), "agent cx runs on Codex, which cannot be held"),
+                           (team("cx", web_hosts=HOSTS, can=["web"]), "agent cx runs on Codex, whose closed sessions "
+                                                                     "search only the provider's own index"),
                            (team("manager", web_hosts=HOSTS), "agent manager is the fleet manager")):
             with self.subTest(start), self.assertRaises(ValueError) as refused:
                 hub.validate_team(bad)

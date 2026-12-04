@@ -6,6 +6,7 @@
 import hashlib
 import json
 import os
+import re
 import shutil
 import tempfile
 import unittest
@@ -31,9 +32,60 @@ def load_tests(loader, _tests, _pattern):
 
 
 class PageGuard(DrawsCase):
-    """Mac-first pages_open(): closed on a keyless hub, with a broken key, or while the owner's computer omits 'pages';
-    opens as soon as the computer advertises 'pages' with a valid owner key, even if an enrolled phone does not."""
+    """Mac-first pages_open(): closed by the wall in the code (PAGES_SHIPPED) whatever the apps say; behind the wall,
+    closed on a keyless hub, with a broken key, or while the owner's computer omits 'pages', and open as soon as the
+    computer advertises 'pages' with a valid owner key, even if an enrolled phone does not."""
 
+    def test_the_wall_keeps_pages_closed_whatever_the_key_and_the_word_say(self):
+        """Door's ruling of 3 December 2026: no claim, key, word or setting opens agent artifacts while PAGES_SHIPPED is
+        False, and only a commit that sets it, with Door's PASS in the lane file, opens them. The bugs: a local program
+        that reads the owner computer's key file sends the word "pages" and opens the artifact routes, tools and feature;
+        a later change gates one path by its own check and not by pages_open(); the constant is set on main with no
+        PASS of Door's on record. It holds the wall whatever the constant is on main: the opening commit changes only
+        the constant (and adds the PASS line that test_the_wall_opens_only_with_doors_pass_on_record reads)."""
+        patch_wall = patch.object(hub, "PAGES_SHIPPED", False)
+        patch_wall.start()
+        self.addCleanup(patch_wall.stop)
+        self.keyed(KEY)
+        self.read(source=MAC, token=KEY, draws="need_pictures,pages", present=True)
+        self.assertTrue(hub.computer_draws("pages"))            # every condition behind the wall holds
+        self.assertFalse(hub.pages_open())
+        self.assertNotIn("pages", hub.ui_features())
+        for agent in hub.agents():                              # no session of any agent gets a page tool
+            given = {t["name"] for t in hub.tools_for(agent)}
+            self.assertFalse(given & set(hub.PAGE_TOOLS), agent)
+        with patch.object(hub, "PAGES_SHIPPED", True):
+            self.assertTrue(hub.pages_open())                   # the wall alone kept it closed
+            self.assertIn("pages", hub.ui_features())
+            given = set().union(*({t["name"] for t in hub.tools_for(agent)} for agent in hub.agents()))
+            self.assertTrue(given & set(hub.PAGE_TOOLS))        # so the loop above can see a page tool
+
+    def test_the_wall_opens_only_with_doors_pass_on_record(self):
+        """hub.py writes PAGES_SHIPPED in one line only, the literal True or False, and the constant is True only with
+        the gate's pass line on record: a line of lanes/agent-artifacts.md that is exactly "GATE-PASS pages-constant"
+        and 40 hex digits (that file's form for the gate's pass lines, which only the gate's session writes). The bugs:
+        a commit opens artifacts on every fleet with no read of the security area's; or the constant comes from a
+        setting, an environment variable or a later write, which the ruling forbids. A text check, since ast.parse of
+        hub.py takes seconds. A known limit: ship.py runs no test for a change of lane files alone, so this catches a
+        flip of the constant, not a lane edit after it. While the wall is closed nothing is open, and the test checks
+        only the literal: a skip there would send this module to the Mac's line in each ship run (a skip that ship.py's
+        SANDBOX_SKIPS does not hold)."""
+        source = Path(hub.__file__).read_text(encoding="utf-8")
+        writes = re.findall(r"(?m)^.*\bPAGES_SHIPPED\b\s*(?::=|//=|\*\*=|<<=|>>=|[-+*/|&^%@]?=(?!=)).*$", source)
+        self.assertIn(writes, (["PAGES_SHIPPED = False"], ["PAGES_SHIPPED = True"]),
+                      "hub.py must write PAGES_SHIPPED once, at its first column, as the literal True or False")
+        self.assertNotRegex(source, r"""global\s[^\n]*\bPAGES_SHIPPED\b|["']PAGES_SHIPPED["']""")
+        if not hub.PAGES_SHIPPED:
+            return
+        lane = Path(hub.__file__).resolve().parent / "lanes" / "agent-artifacts.md"
+        if not lane.parent.is_dir():
+            self.skipTest("a published tree carries no lanes/: the private checkout holds the gate")
+        lines = lane.read_text(encoding="utf-8").splitlines() if lane.exists() else []
+        self.assertTrue(any(re.fullmatch(r"GATE-PASS pages-constant [0-9a-f]{40}", line) for line in lines),
+                        "PAGES_SHIPPED is True with no 'GATE-PASS pages-constant <40 hex>' line in "
+                        "lanes/agent-artifacts.md")
+
+    @patch.object(hub, "PAGES_SHIPPED", True)
     def test_pages_open_requires_valid_owner_key_and_computer_draws_mac_first(self):
         self.assertIn("pages", hub.APP_DRAWS)
         self.assertFalse(hub.pages_open())

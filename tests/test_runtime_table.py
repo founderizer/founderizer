@@ -47,7 +47,8 @@ BEFORE = {
         "full_access": {"start": "codex --no-daemon --sandbox danger-full-access --ask-for-approval never {prompt}"},
         "manager_access": {"start": "codex --no-daemon --sandbox danger-full-access --ask-for-approval never {prompt}"},
         "first_worker": "codex --no-daemon --sandbox danger-full-access --ask-for-approval never {prompt}",
-        "manager": True, "owner_chat": True, "agent_messages": True, "conversation": False,
+        # conversation: True since the flip's switch (3 December 2026), Codex's locked form at closed_versions
+        "manager": True, "owner_chat": True, "agent_messages": True, "conversation": True,
         "mcp_servers": True, "app_server": True, "switch": True, "session_settings": False, "token_in_env": True,
         "local_model": "--oss",
         "model_flags": {"model": ["-m", "{}"], "effort": ["-c", 'model_reasoning_effort="{}"']},

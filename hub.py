@@ -4122,10 +4122,22 @@ def apps_draw(name):
     return app_not_drawing(name) is None
 
 
+# **The wall of agent artifacts** (Door's ruling of 3 December 2026, recorded in lanes/agent-artifacts.md):
+# pages_open() is False while this is False, read first, before any row or key. No claim, key, word or setting opens
+# it: a program on the owner's computer that can read its key file could send the word "pages". Opening it is one
+# commit that sets this literal to True, after Door's PASS on a box tip and on the conditions of that ruling, with the
+# gate's pass line in lanes/agent-artifacts.md, which only the gate's session writes, alone on its line:
+# "GATE-PASS pages-constant <40 hex>". test_page_store.PageGuard holds both, and that this line is the only write of the
+# name in this file; the tests of the page routes, tools and kit patch it True to hold the conditions behind the wall.
+PAGES_SHIPPED = False
+
+
 def pages_open():
-    """True only while the hub holds a valid key of the owner's computer AND the owner's computer said that it draws
-    artifacts (APP_DRAWS 'pages', Mac-first). On a keyless hub computer_draws can be True, so checking owner_key()
-    enforces design 4.1 (H6): no artifact is offered or served without an owner key."""
+    """True only while the wall is open (PAGES_SHIPPED), the hub holds a valid key of the owner's computer AND the
+    owner's computer said that it draws artifacts (APP_DRAWS 'pages', Mac-first). On a keyless hub computer_draws can be
+    True, so checking owner_key() enforces design 4.1 (H6): no artifact is offered or served without an owner key."""
+    if not PAGES_SHIPPED:
+        return False
     held = owner_key()
     return bool(held and held.get("sha256") and computer_draws("pages"))
 
@@ -4719,7 +4731,7 @@ ADVICE_DETAILS_CHARS = 1200
 # Where the refusal of a long why sends the rest: a field that the card takes, so that no two refusals send the agent
 # back and forth (P7 piece 2's readers: the door's card, a sign-in's and a key swap's refuse details, and change_team
 # has words). The door's card shows its whole script, so its why names the changes by kind and number.
-NEED_WHY_REST = "Put the reasoning, the quotes and the facts in details, which the owner's card shows behind Details."
+NEED_WHY_REST = "Put the reasoning and the facts in details, which the owner's card shows behind Details."
 NEED_WHY_REST_NONE = "Say it in fewer words: this card takes no details."
 NEED_WHY_REST_SCRIPT = ("Say it in fewer words, and name the changes by kind and number (three packages, the site's "
                         "configuration, a restart): the card shows the whole script under Script, and takes no "
@@ -5313,7 +5325,13 @@ def need_voice(row):
             any(row[k] for k in NEED_UNSPOKEN_COLUMNS if k in keys):
         return False
     words = [row[k] for k in ("title", "why", "todo", "details", "recommended") if k in keys and row[k]]
-    return not NEED_MONEY.search("\n".join(map(str, words + need_options(row))))
+    return not NEED_MONEY.search("\n".join(map(str, words + need_options(row) + need_asked_texts(row))))
+
+
+def need_asked_texts(row):
+    """The asking agents' own words on Needs-you item `row` as plain texts (need_question_quotes), or []: the checks
+    that read a card's words read these too, as they read them in details before owner API 1.427 moved them out."""
+    return [e["text"] for e in need_question_quotes(row) or ()]
 
 
 def need_question_quotes(row):
@@ -5455,8 +5473,9 @@ def default_held(details, default):
 
 
 def words_held(text, words, head=160):
-    """Whether `text` already holds `words`, or their first `head` characters, as words: in any case, with any spaces
-    and line breaks, and with no quote or Markdown mark between them. A card's details that quote a question hold it."""
+    """Whether `text` already holds `words`, or their first `head` characters (None: all of them), as words: in any
+    case, with any spaces and line breaks, and with no quote or Markdown mark between them. A card's details that quote
+    a question hold it."""
     def plain(value):
         return " ".join(re.sub(r"[\"'“”‘’*_`>#]", " ", str(value or "")).casefold().split())
     key = plain(words)[:head]
@@ -26635,22 +26654,23 @@ def t_raise_needs_you(agent, a):
         picture_files = picture_rows(pictures, card_picture(agent, t0, old), "Nothing was raised.")
         # owner API 1.427 (the owner, 2 December 2026: "Yes, closed fold inside Details"): keep each asking agent's
         # own words in its own field (question_quotes -> asked_questions), whole and never clipped mid-sentence,
-        # instead of appending them into details. Still skipped where details already quote the question verbatim, and
-        # on a door_script or sign_in card. Codes the question can mean become plain words (need_quote_words), and a
-        # key's card still names the key by its title, never its reference.
+        # instead of appending them into details. Still skipped where details already quote the whole question
+        # verbatim (a quote of its start keeps the fold, so the rest is not lost), and on a door_script or sign_in
+        # card. Codes the question can mean become plain words (need_quote_words), and a key's card still names the key
+        # by its title, never its reference.
         question_quotes = []
         for each in qus if door_script is None and not sign_in else ():
             shown = need_quote_words(each, agent)
-            if shown is not None and not words_held(details, shown):
-                words = clip_lines(shown, None)
-                if give and give["resources"] and resource_parts(give["resources"][0])[0] == "secret":
-                    # a key's card names the key by its name, never its reference, also in the asker's own words
-                    ref = resource_parts(give["resources"][0])[1]
-                    for code in (ref, ref.rpartition("/")[2]):
-                        words = re.sub(re.escape(code), lambda _: resource_title("secret", ref), words,
-                                       flags=re.IGNORECASE)
-                if words:
-                    question_quotes.append({"agent": each["asker"], "text": words})
+            words = clip_lines(shown, None) if shown is not None else ""
+            if words and give and give["resources"] and resource_parts(give["resources"][0])[0] == "secret":
+                # a key's card names the key by its name, never its reference, also in the asker's own words
+                ref = resource_parts(give["resources"][0])[1]
+                for code in (ref, ref.rpartition("/")[2]):
+                    words = re.sub(re.escape(code), lambda _: resource_title("secret", ref), words,
+                                   flags=re.IGNORECASE)
+            # held: details that quote the words as the card shows them (a key by its title) hold the whole question
+            if words and not words_held(details, words, head=None):
+                question_quotes.append({"agent": each["asker"], "text": words})
         # the task that a door's card is for, which hears his answer (need_door_task_rows): of each card of a door call;
         # the title names it only on the card of a run, whose title the owner's Mac signs under
         asking = door_asking_task(door_call, qu) if door_call else None
@@ -27566,7 +27586,7 @@ def need_look_hints(r):
                          f"that key and type nothing")
     if r["door_task_id"] and not read_row(f"SELECT 1 FROM tasks WHERE id=? AND {OPEN_TASK}", (r["door_task_id"],)):
         hints.append(f"the task that asked for the door's yes, {tref(r['door_task_id'])}, has ended")
-    text = " ".join(str(r[k] or "") for k in ("title", "why", "todo", "details"))
+    text = " ".join([str(r[k] or "") for k in ("title", "why", "todo", "details")] + need_asked_texts(r))
     for host in sorted((TEAM.get("door") or {}).get("holds") or {}):
         if r["door_host"] == host or re.search(rf"(?<![A-Za-z0-9._-]){re.escape(host)}(?!\.?[A-Za-z0-9_-])", text):
             hints.append(door_hold_note(host))
@@ -27904,8 +27924,9 @@ def told_acted(names, since, cards=True, tasks=False, owner=False, sign_in=None,
     fold: names matched in any case, each with one space between its words and with a typographic apostrophe (U+2019)
     read as ', on both sides: an agent's title (team.json "title"), which a sentence may write in lower case, and which
     team.json may hold with more space than one. A card with two spaces between the words of a title does not match.
-    cards: a card of the manager's that names the subject in its title, why, what_to_do or details, and never one of
-    the hub's own kinds (TOLD_HUB_KINDS). An open one holds whenever it was raised, also before the tell.
+    cards: a card of the manager's that names the subject in its title, why, what_to_do, details or the asker's own
+    words that it quotes (need_asked_texts), and never one of the hub's own kinds (TOLD_HUB_KINDS). An open one holds
+    whenever it was raised, also before the tell.
     sign_in: (server, runtime): the hub's own sign-in card of that runtime with that server holds too.
     kind: (column, value): the hub's own card of that kind (a column of TOLD_HUB_KINDS) whose column holds that value,
     in any case (a GitHub login is one in any case), holds too, as a sign-in card does: github_app_asks names
@@ -27925,13 +27946,14 @@ def told_acted(names, since, cards=True, tasks=False, owner=False, sign_in=None,
     def named(text):
         return card_names(text, names) or bool(low) and card_names(text.lower().replace("\u2019", "'"), low)
     if cards or sign_in or kind:
-        for r in read_rows(f"SELECT id, title, why, todo, details, sign_in_server, sign_in_runtime, "
+        for r in read_rows(f"SELECT id, title, why, todo, details, question_quotes, sign_in_server, sign_in_runtime, "
                            f"{', '.join(TOLD_HUB_KINDS)} FROM needs WHERE by=? AND conversation IS NULL AND "
                            f"(answer IS NULL OR answered>?) ORDER BY id", (mgr, since)):
             if not (sign_in and (r["sign_in_server"], r["sign_in_runtime"]) == tuple(sign_in) or
                     kind and r[kind[0]] is not None and str(r[kind[0]]).casefold() == str(kind[1]).casefold() or
                     cards and not any(r[c] for c in TOLD_HUB_KINDS) and
-                    any(named(r[c] or "") for c in ("title", "why", "todo", "details"))):
+                    any(named(w) for w in [r[c] or "" for c in ("title", "why", "todo", "details")] +
+                        need_asked_texts(r))):
                 continue
             now_held, end, act = told_held(["need", r["id"]], since)
             if now_held:
@@ -36650,11 +36672,12 @@ def agent_limit(agent, to, parent, t0):
 
 def delivers_to_chat(to, parent, linked):
     """True when agent_delivery would put a new message to `to` into its chat window: no linked task takes it, `to` is
-    no manager, and it answers no message of an open task of `to`'s own."""
-    if role_of(to) == "manager" or (linked and narrowed_task(linked[0]) is None):
+    no manager, and it answers no message of an open task of `to`'s own. A task apart from its colleagues (a narrowed
+    person's, or a browser step: apart_from_colleagues) takes no colleague's message, there as here."""
+    if role_of(to) == "manager" or (linked and not apart_from_colleagues(linked[0])):
         return False
     task = parent["sender_task"] if parent and parent["sender"] == to else None
-    return not (task and narrowed_task(task) is None and
+    return not (task and not apart_from_colleagues(task) and
                 q1(f"SELECT 1 FROM tasks WHERE id=? AND owner=? AND {OPEN_TASK}", (task, to)))
 
 
@@ -42400,9 +42423,27 @@ def closed_runtime_of(agent):
     a = agents().get(agent) or {}
     own = a.get("runtime")
     if closed_versions(own) and (own not in lifecycle.CLOSED_APP_SERVER or (
-            CODEX_LOCKED in helper_features_read(agent) and not local_model(a, team_read().get("accounts")))):
+            helper_starts_locked(agent, own) and not local_model(a, team_read().get("accounts")))):
         return own
     return setting("conversations.closed_runtime")
+
+
+def helper_starts_locked(agent, runtime):
+    """True when this agent's helper starts the locked app-server form of `runtime` at the version that the hub gives
+    a closed session of it (closed_version_of): its feature CODEX_LOCKED and that version in its `locked_versions`.
+    After a release that lists a new version, a helper that has not taken it yet gets no session that it would refuse:
+    its agent's closed sessions keep the fleet's closed runtime until it reports the version. read_row only."""
+    row = read_row("SELECT data FROM machine_status WHERE agent=?", (agent,))
+    try:
+        data = json.loads(row["data"]) if row else {}
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    locked = data.get("locked_versions")
+    versions = locked.get(runtime) if isinstance(locked, dict) else None       # any other shape: no locked form
+    return CODEX_LOCKED in (data.get("features") or []) and isinstance(versions, list) and \
+        closed_version_of(runtime) in versions
 
 
 def closed_runtime_of_entry(a, name=None):
@@ -42412,19 +42453,9 @@ def closed_runtime_of_entry(a, name=None):
     runtime and its start, never the hub's copy of it."""
     own = a.get("runtime")
     if closed_versions(own) and (own not in lifecycle.CLOSED_APP_SERVER or (
-            (name is None or CODEX_LOCKED in helper_features_read(name)) and
-            not local_model(a, team_read().get("accounts")))):
+            (name is None or helper_starts_locked(name, own)) and not local_model(a, team_read().get("accounts")))):
         return own
     return setting("conversations.closed_runtime")
-
-
-def helper_features_read(agent):
-    """helper_features with read_row: safe inside a transaction (closed_runtime_of runs in admit_task's)."""
-    row = read_row("SELECT data FROM machine_status WHERE agent=?", (agent,))
-    try:
-        return (json.loads(row["data"]).get("features") or []) if row else []
-    except (TypeError, ValueError, AttributeError):
-        return []
 
 
 def closed_version_of(runtime):
@@ -42437,17 +42468,29 @@ def closed_version_of(runtime):
     return closed_versions(runtime)[0]
 
 
+def fleet_closed_runtimes():
+    """The runtimes that conversations.closed_runtime may name: each one with a locked form, but a runtime whose locked
+    form is its app-server (lifecycle.CLOSED_APP_SERVER: Codex). That form runs only an agent's own session on the
+    agent's own sign-in (closed_runtime_of), never another agent's; and R7's locked form for people's work
+    (locked_form_refusal, locked_extra) takes the fleet's closed runtime, so Codex there would start Codex agents'
+    locked sessions in a form that has no remote server and no browser step, and hold every Claude agent's work for
+    people (the validator's F7). A team.json that names Codex reads as the default (setting)."""
+    return tuple(name for name in CLOSED_RUNTIMES if name not in lifecycle.CLOSED_APP_SERVER)
+
+
 def closed_runtime_check(value):
-    if not isinstance(value, str) or value not in CLOSED_RUNTIMES:
-        raise ValueError("must be a runtime whose session can be locked to the conversation tools: "
-                         + ", ".join(CLOSED_RUNTIMES))
+    allowed = fleet_closed_runtimes()
+    if not isinstance(value, str) or value not in allowed:
+        raise ValueError("must be a runtime whose session can be locked to the conversation tools for any agent: "
+                         + ", ".join(allowed))
     return value
 
 
 def version_check(value):
     """A version that passed the lockdown test. The settings are checked one at a time, so this takes one that passed
-    on any runtime of CLOSED_RUNTIMES: with one such runtime, as today, its own list."""
-    tested = tuple(dict.fromkeys(v for name in CLOSED_RUNTIMES for v in closed_versions(name)))
+    on any runtime that conversations.closed_runtime may name (fleet_closed_runtimes): with one such runtime, as
+    today, its own list."""
+    tested = tuple(dict.fromkeys(v for name in fleet_closed_runtimes() for v in closed_versions(name)))
     if not isinstance(value, str) or value not in tested:
         raise ValueError("must be a version that passed the lockdown test: "      # in the versions' order, not the list's
                          + ", ".join(sorted(tested, key=lambda v: tuple(int(p) for p in v.split(".") if p.isdigit()))))
@@ -52715,8 +52758,7 @@ PAGE_TEXT_EXTS = frozenset(("html", "css", "js", "json", "csv", "txt", "svg"))
 PAGE_IMAGE_MIMES = {"png": "image/png", "jpg": "image/jpeg", "webp": "image/webp"}
 PAGE_TOOLS = ("write_page", "share_page", "page_data", "read_page", "end_page")
 CHAT_PAGE_TOOLS = ("share_page", "page_data", "read_page", "end_page")
-PAGES_CLOSED_WORDS = ("Artifacts are not open on this hub yet: an owner key and a computer app that draws pages are "
-                      "required.")
+PAGES_CLOSED_WORDS = "Artifacts are not open on this hub yet."
 PAGES_LOCK = threading.Lock()
 PAGES_PENDING = {}
 PAGE_FILE_CHECKS = threading.Lock()     # H17: whole-version secret scan lock, never CHAT_FILE_CHECKS
@@ -77654,7 +77696,8 @@ TOOLS = [
      S({"name": {"type": "string", "description": "The tool, for example see_triggers"},
         "arguments": {"type": "object", "description": "The tool's own fields"}}, ["name"])),
     ("all", "write_page", t_write_page,
-     "Publish pages/<name>/ as a new artifact or version (requires index.html; optional page.json lists).",
+     "Publish pages/<name>/ as a new artifact or version (needs index.html; optional page.json lists). Only browser "
+     "files. Another person's session can add files, so run no program (npm, npx, node, build tool) in pages/.",
      S({"name": {"type": "string", "description": "Folder under pages/ (a-z, 0-9, -)"},
         "title": {"type": "string", "description": "Title (optional if in page.json or updating)"}}, ["name"])),
     ("all", "share_page", t_share_page,
@@ -77989,8 +78032,9 @@ def closed_extra(owner, responsibility=None, record=None, task=None, trigger_id=
     which its helper gives it a Chrome of its own, while the agent's own parts hold (step_owner_refusal).
 
     The runtime is the agent's own when it has a locked form (closed_runtime_of). A runtime whose closed form loads the
-    Fleet server alone (not in lifecycle.CLOSED_WITH_EXTRAS: Codex) gets no built-in tool, no server and no host list:
-    its helper refuses a start that names one (fleet.locked_codex_task).
+    Fleet server alone (not in lifecycle.CLOSED_WITH_EXTRAS: Codex) gets no server and no host list, and of the
+    built-in tools only the Web box's web search (lifecycle.CLOSED_WEB_SEARCH): its helper refuses a start that names
+    any other (fleet.locked_codex_task).
 
     A run of a duty with a person (W1 4, condition 1) is always locked, whatever the agent's boxes, in its own form
     (before the locked form of a person's task, which its label would else give it): trigger_id and conversation are
@@ -78018,7 +78062,8 @@ def closed_extra(owner, responsibility=None, record=None, task=None, trigger_id=
     named = duty_tools(row["tools"]) if row else None
     runtime = closed_runtime_of(owner)
     extras = runtime in lifecycle.CLOSED_WITH_EXTRAS
-    allowed = SHELL_OFF_BUILT_INS if extras and "web" in (agents()[owner].get("can") or []) else ()
+    allowed = (SHELL_OFF_BUILT_INS if extras else (WEB_SEARCH,) if runtime in lifecycle.CLOSED_WEB_SEARCH else ()) \
+        if "web" in (agents()[owner].get("can") or []) else ()
     listed = duty_tools(row["servers"]) if row else (question_servers(owner) if record else None)
     if not extras:
         listed = []
@@ -78030,13 +78075,15 @@ def closed_extra(owner, responsibility=None, record=None, task=None, trigger_id=
         catalog = tool_catalog(TEAM)
         listed = [t for t in agents()[owner].get("tools") or [] if isinstance(t, str) and t in catalog
                   and not catalog[t].get("mint") and owner_gave(owner, t)]
-    out = dict(closed_program_of(owner), built_ins=[n for n in allowed if named is None or n in named],
-               servers=listed)
+    # one reading of the runtime for the whole start (Door's B-N4): a report between two readings could give a Codex
+    # start Claude Code's lists
+    out = dict(runtime=runtime, version=closed_version_of(runtime),
+               built_ins=[n for n in allowed if named is None or n in named], servers=listed)
     if locked:
         # R7 for a Shell-off owner (Door's read of piece 4, MUST): a person's task keeps its own list of tools, of
         # its servers only the remote ones, with no page fetch and no host list
         return {"shell_off": dict(out, servers=remote_servers(listed), locked=True)}
-    hosts = agents()[owner].get("web_hosts")
+    hosts = agents()[owner].get("web_hosts") if extras else None       # a host list: Claude Code's closed form only
     if hosts and WEB_SEARCH in out["built_ins"]:        # the host list: page reads go with web search, on its hosts
         out.update(built_ins=out["built_ins"] + [WEB_PAGES], web_hosts=list(hosts), version=host_list_version())
     return {"shell_off": out}
@@ -78176,9 +78223,11 @@ def web_hosts_refusal(a):
         return (f"runs on {runtime_label(a.get('runtime'))}, which cannot be held to a fixed list of tools, so no "
                 f"session of it can be held to a list of hosts")
     if a.get("runtime") not in lifecycle.CLOSED_WITH_EXTRAS:
-        # Codex's locked form: the Fleet server alone, and no web tool (fleet.locked_codex_task)
-        return (f"runs on {runtime_label(a.get('runtime'))}, whose closed sessions have no web tool, so there is "
-                f"nothing for a host list to limit")
+        # Codex's locked form: the Fleet server alone, and with the Web box its web search in its cached mode, which
+        # answers from the provider's own index and opens no page (fleet.codex_locked_options; the canary of 3
+        # December 2026: a page of a test server of ours, asked for by address and by search, got no request)
+        return (f"runs on {runtime_label(a.get('runtime'))}, whose closed sessions search only the provider's own "
+                f"index and open no page, so there is nothing for a host list to limit")
     if not isinstance(a.get("can"), list) or "shell" in a["can"]:
         return "has its Shell box on: its shell reaches every host, so a host list would limit nothing"
     if "web" not in a["can"]:
@@ -81795,7 +81844,7 @@ def save_agent_settings(agent, body):
             raise Refusal(409, f"{shown_role(agent)} runs on {runtime_label(a.get('runtime'))}, which cannot be held "
                                f"to a fixed list of tools, so its Shell box stays on.")
         if SHELL_BOX not in helper_features(agent) or (a.get("runtime") in lifecycle.CLOSED_APP_SERVER and
-                                                       CODEX_LOCKED not in helper_features(agent)):
+                                                       not helper_starts_locked(agent, a.get("runtime"))):
             raise Refusal(409, f"{shown_role(agent)} cannot turn its Shell box off yet. Update Founderizer on its "
                                f"server first.")
     # The host list: only for an agent whose sessions can be held to it, with the boxes as this write leaves them,
@@ -87107,6 +87156,20 @@ def macos_update_status(value):
     return {"auto": _optional(value.get("auto"), bool), "waiting": waiting}
 
 
+def locked_versions_reading(value):
+    """A helper's `locked_versions` ({runtime: [version]}, lifecycle's status): the versions of each runtime's locked
+    app-server form that its code starts, or {} for anything else. A wrong shape gives {} and never refuses the report
+    (an older or a newer helper keeps its broker and its deliveries)."""
+    if not isinstance(value, dict) or len(value) > 8:
+        return {}
+    return {name: sorted({v for v in versions if isinstance(v, str) and RUNTIME_VERSION_FORM.fullmatch(v)})
+            for name, versions in value.items()
+            if name in RUNTIMES and isinstance(versions, list) and len(versions) <= 16}
+
+
+RUNTIME_VERSION_FORM = re.compile(r"\d{1,4}\.\d{1,4}\.\d{1,6}")
+
+
 def validate_status(data):
     """A helper's machine status report. Unknown fields are dropped; missing fields are null."""
     if not isinstance(data, dict):
@@ -87259,6 +87322,7 @@ def validate_status(data):
             **({"agents": {n: v for n, v in ran.items() if n in (TEAM.get("agents") or {})}} if ran is not None
                else {}),
             "check": _optional(data.get("check"), int), "features": sorted(set(features)), "settings": settings,
+            "locked_versions": locked_versions_reading(data.get("locked_versions")),
             "models": model_reading(data.get("models")), "verify": verify_items(data.get("verify")),
             "reading_age": reading_age_of(data.get("reading_age")),
             "load": load_reading(data.get("load")), "use": use_reading(data.get("use")),
@@ -89989,7 +90053,8 @@ def owner_boxes(team, a, name=None):
     box turns it off: for a runtime with no closed version or whose owner chat has no locked form
     (lifecycle.CLOSED_OWNER_CHAT), whose Shell off save_agent_settings refuses, and for the manager, whose sessions have
     the shell and the web whatever its boxes say (the app shows no Capabilities for it). A closed agent whose closed form
-    has no web search and no browser (not lifecycle.CLOSED_WITH_EXTRAS) has its Web and Browser boxes in `idle`."""
+    has no browser (not lifecycle.CLOSED_WITH_EXTRAS) has its Browser box in `idle`, and its Web box too when that form
+    has no web search either (not lifecycle.CLOSED_WEB_SEARCH)."""
     can, runtime = a.get("can"), a.get("runtime")
     runs = RUNTIME_CAN.get(runtime, set())
     on = list(can) if isinstance(can, list) else [c for c in ("shell", "web") if c in runs]
@@ -90015,10 +90080,13 @@ def owner_boxes(team, a, name=None):
     # (and for a runtime whose owner chat has no locked form: lifecycle.CLOSED_OWNER_CHAT)
     stays = "shell" in offered and ("shell" in on or not worker) and \
         not (worker and closed_versions(runtime) and runtime in lifecycle.CLOSED_OWNER_CHAT)
-    # A closed agent whose closed form has no web search and no browser (not lifecycle.CLOSED_WITH_EXTRAS): its Web and
-    # Browser boxes do nothing, and the page says so; never a box that shows on and working while no session uses it
-    if closed and worker and closed_runtime_of_entry(a, name) not in lifecycle.CLOSED_WITH_EXTRAS:
-        does = dict(does, web=False, browser=False)
+    # A closed agent whose closed form has no browser (not lifecycle.CLOSED_WITH_EXTRAS): its Browser box does nothing,
+    # and its Web box neither when that form has no web search (lifecycle.CLOSED_WEB_SEARCH), and the page says so;
+    # never a box that shows on and working while no session uses it
+    if closed and worker:
+        runs_closed = closed_runtime_of_entry(a, name)
+        if runs_closed not in lifecycle.CLOSED_WITH_EXTRAS:
+            does = dict(does, browser=False, web=does["web"] and runs_closed in lifecycle.CLOSED_WEB_SEARCH)
     return {"on": [c for c in CAPABILITIES if c in on], "offered": offered,
             "idle": [c for c in offered if not does[c]], "stays_on": ["shell"] if stays else []}
 
@@ -120728,9 +120796,9 @@ class Handler(BaseHTTPRequestHandler):
         body = self.form() if self.body() else {}
         kind, seen, still = body.get("kind"), body.get("attempt"), body.get("still")
         if kind not in (None, "shown", "gone", "untaken", "start_failed", "frozen", "moving", "limit", "closed",
-                        "undelivered"):
+                        "undelivered", "conversation_failed"):
             return self.json(400, {"error": "kind is shown, gone, untaken, start_failed, frozen, moving, limit, "
-                                            "closed or undelivered"})
+                                            "closed, undelivered or conversation_failed"})
         if seen is not None and (isinstance(seen, bool) or not isinstance(seen, int) or seen < 1) or \
                 still is not None and not isinstance(still, bool):
             return self.json(400, {"error": "attempt is a whole number of 1 or more, and still is true or false"})
@@ -120773,6 +120841,23 @@ class Handler(BaseHTTPRequestHandler):
                 log("hub", f"{tref(tid)} cannot start on {agent}: {why}")
             return self.json(200, {})
         if kind == "undelivered":
+            return self.json(200, {})
+        if kind == "conversation_failed":
+            # the Codex flip, Chat and files' SHOULD 2: a conversation window of this agent that ended before its
+            # session read the message, twice for one message, with what its runner said (a locked runner's refusal),
+            # or a start that its helper refused before any window (SHOULD A on the switch). The hub's log keeps it
+            # (the board and the manager's resume read it); the message stays unread, and a newer one of its person
+            # starts the window again. Never read as a task (parse_task reads C-12 as 12). The line is the agent's,
+            # with the helper's words in quotation marks: the hub did not find that cause (Door's NIT on round 2). A
+            # quotation mark of those words is escaped, so that none ends the quotation (Chat and files' NIT 2), and so
+            # is each character outside ASCII, so that no direction mark or line separator of theirs reaches the log
+            # (Door's N2 on the third piece)
+            why = text_field(self.form().get("reason"), 300, False)
+            c = q1("SELECT id FROM conversations WHERE id=? AND agent=?", (int(task[2:]), agent)) \
+                if CONVERSATION_WINDOW.fullmatch(task) else None
+            if c and why:
+                log(agent, f'its session of the conversation C-{c["id"]} cannot start; its helper says: '
+                           f'{json.dumps(why)}')
             return self.json(200, {})
         if kind == "untaken":
             # plan C5: a line told twice that the session did not take, kept for the turn-end check and the

@@ -1067,6 +1067,14 @@ class Talk(NeedsCase):
                                 "keep it? Option 1 is faster.\n\nI agree with option 1.")
         self.assertEqual(self.item(4)["details"].count("branding"), 1)
         self.assertIsNone(self.item(4)["asked_questions"])
+        # details that quote only the start of a long question keep the whole question in the fold: the manager's own
+        # details take at most 1,200 characters, so a cut quote would else be all that the owner reads of it
+        cut_q = ("The supplier offers two delivery windows for the spring order, and each one moves the shop's "
+                 "opening week. " * 12).strip()
+        qid = hub.ins("INSERT INTO questions(task, asker, requester, text, asked) VALUES(?,?,?,?,?)",
+                      (task, "dev", "manager", cut_q, hub.now()))
+        self.raise_item(question_id=f"Q-{qid}", also=self.ANOTHER, details=f"The lead asks:\n> {cut_q[:300]} ...")
+        self.assertEqual(self.item(5)["asked_questions"], [{"agent": "dev", "text": cut_q}])
         # the asker's codes (RULES.md, "People read words, not codes"; on 25 November 2026, 42 of 85 question cards of a
         # fleet quoted them): a code that the question can mean is words, and every other code stays as it is written
         t0, first = hub.now(), hub.q1("SELECT question FROM needs WHERE id=1")["question"]

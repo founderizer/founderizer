@@ -496,6 +496,9 @@ HOST_LIST_VERSIONS = ("2.1.312", "2.1.311")
 # of them (hub.closed_extra).
 CLOSED_DEFAULT = "claude"
 CLOSED_WITH_EXTRAS = ("claude",)
+# The runtimes whose closed form has the web search of the Web box: Claude Code's WebSearch, and Codex's web tool in its
+# cached mode in its locked form (fleet.locked_codex_task). A live page fetch with a host list stays Claude Code's.
+CLOSED_WEB_SEARCH = ("claude", "codex")
 # The runtimes whose closed form is their own app-server under locked_runner.py (fleet.locked_codex_command), never
 # their terminal UI, which adds tools of its own to every thread.
 CLOSED_APP_SERVER = ("codex",)
@@ -504,6 +507,94 @@ CLOSED_APP_SERVER = ("codex",)
 # owner_boxes): Codex's owner chat is its terminal UI with its shell, the user's own CODEX_HOME and that user's MCP
 # servers, so its Shell box stays on until a locked owner chat of Codex is built and proved (codex-lock-plan.md).
 CLOSED_OWNER_CHAT = ("claude",)
+# Door's read of the flip (3 December 2026): the SHA-256 of the program (fleet.CODEX_PACKAGE_MEMBER) of each version of
+# closed_versions, for each target, in this code. A locked session runs only that file: a link to the installer's
+# release folder, a download and a kept file are each held to it (fleet.closed_codex_program), so neither the
+# release's own checksum file nor a file that this machine kept can give the session another program. Read on 3
+# December 2026 from the vendor's four packages, each checked against the release's codex-package_SHA256SUMS; npm's
+# package of the Mac on Apple silicon holds the same file. Here, and not in fleet.py, because the helper's status
+# names a version only for a machine that has its program (locked_codex_refusal).
+CODEX_PROGRAM_SHA256 = {
+    "0.171.0": {"aarch64-apple-darwin": "fc8d77cf7585aded2b9bc487dad29c4ee2f066123e4e76dd3b17653a8322ce42",
+                "x86_64-apple-darwin": "0cc2c99ee61041ecde0c848f85861ea9cb6e45c5c136fd66383a7eb2198e307c",
+                "aarch64-unknown-linux-musl": "9ba12ec7712e2905b2ea00791f4ebddc9528629cc955d11d25272de445e10643",
+                "x86_64-unknown-linux-musl": "b76a027d6b210f9a8da7aaf321dd235c700f0ef7a794d4a5314b9af6c134f0f0"},
+}
+# Door's MUST 1: the configuration of a machine's administrator that Codex loads above or beside a start's options: its
+# system files and, on a Mac, a managed preferences domain (MDM). A locked session starts on no machine that has one;
+# its runner also refuses each layer, requirement and server that Codex reports (locked_runner.check_config).
+CODEX_ADMIN_FILES = ("/etc/codex/config.toml", "/etc/codex/managed_config.toml", "/etc/codex/requirements.toml",
+                     "/Library/Managed Preferences/com.openai.codex.plist",
+                     "/Library/Managed Preferences/{user}/com.openai.codex.plist")
+
+
+def codex_admin_refusal():
+    """Why no locked Codex session starts on this machine, or None: a configuration of its administrator."""
+    user = pwd.getpwuid(os.getuid()).pw_name
+    found = [path.format(user=user) for path in CODEX_ADMIN_FILES if os.path.lexists(path.format(user=user))]
+    return (f"this machine has a Codex configuration of its administrator ({', '.join(found)}), which a locked "
+            f"session cannot hold") if found else None
+
+
+def codex_home_dir():
+    """The agent's own CODEX_HOME."""
+    return os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex")
+
+
+def codex_target():
+    """This machine's target in the vendor's own words, as its installer finds it: aarch64 or x86_64, apple-darwin or
+    unknown-linux-musl (an x86_64 process under Rosetta takes the aarch64 file); None on a system that Codex has no
+    file for (fleet.codex_target says which)."""
+    system, machine = os.uname().sysname, os.uname().machine
+    arch = {"x86_64": "x86_64", "amd64": "x86_64", "arm64": "aarch64", "aarch64": "aarch64"}.get(machine)
+    if system == "Darwin" and arch:
+        translated = subprocess.run(["sysctl", "-n", "sysctl.proc_translated"], capture_output=True, text=True)
+        return f"{'aarch64' if translated.stdout.strip() == '1' else arch}-apple-darwin"
+    if system == "Linux" and arch:
+        return f"{arch}-unknown-linux-musl"
+    return None
+
+
+def codex_program_sha256(version):
+    """The SHA-256 that this code names for the program of Codex <version> on this machine's target, or None."""
+    return CODEX_PROGRAM_SHA256.get(version, {}).get(codex_target())
+
+
+def locked_codex_refusal(version, signed_in=None):
+    """Why this machine cannot start the locked Codex form at <version>, or None: a Codex configuration of its
+    administrator, a target with no program that this code names (another system, such as Windows), or a sign-in that
+    Codex keeps in no file (a keyring), which a locked session's home links. The one check of both the start
+    (fleet.locked_codex_command refuses with these words) and the helper's status (status_locked_versions), so that
+    a helper names a version only where its start can run, and the hub gives that agent's closed sessions the fleet's
+    closed runtime everywhere else, as for an older helper (Door's FIX FIRST on the flip's switch). signed_in: the
+    status's reading of Codex's sign-in (Lifecycle.runtime, with the account read's word on it): False is a sign-in
+    that the provider ended, or none, with which each locked session ends before its first turn (Chat and files'
+    SHOULD 1 b on the fix); the start has no such reading and gives None."""
+    admin = codex_admin_refusal()
+    if admin:
+        return admin
+    if codex_program_sha256(version) is None:
+        target = codex_target() or f"{os.uname().sysname} on {os.uname().machine}"
+        return f"this code names no program of Codex {version} for {target}, so no closed session runs on it here"
+    if not os.path.isfile(os.path.join(codex_home_dir(), "auth.json")):
+        return ("Codex keeps no sign-in file on this machine (auth.json), so a locked Codex session has no account "
+                "here: sign Codex in on this machine")
+    if signed_in is False:
+        return ("Codex is not signed in on this machine, or its provider ended the sign-in, so a locked Codex session "
+                "has no account here: sign Codex in on this machine")
+    return None
+
+
+def status_locked_versions(signed_in=None, held=None):
+    """The `locked_versions` of a helper's status: the versions of each runtime's locked app-server form that this
+    code starts (its own table's closed_versions) and that this machine can start now (locked_codex_refusal: Codex's
+    form is the only one, with the status's reading of its sign-in, `signed_in`), but a version that the helper holds
+    back (held: (version) -> why, or None: fleet.Helper.locked_held, after a locked start that it refused). The hub
+    sends a closed session of such a runtime only to a helper that names the hub's pinned version here
+    (hub.helper_starts_locked), and else the fleet's closed runtime; an older hub drops the field as unknown."""
+    return {name: [version for version in RUNTIMES[name]["closed_versions"]
+                   if locked_codex_refusal(version, signed_in) is None and not (held and held(version))]
+            for name in CLOSED_APP_SERVER}
 # The versions of Claude Code at which a closed task session with the runtime's task list passed its live test
 # (test_conversation_lockdown.ClosedTask, with FLEET_LIVE_LOCKDOWN=1; fleet.CLOSED_PLAN_TOOLS): on the owner's Mac,
 # 20 November 2026, the model was offered the four task tools beside the tools of the session's list and nothing
@@ -699,13 +790,19 @@ RUNTIMES = {
         "manager": True,
         "owner_chat": True,
         "agent_messages": True,
-        "conversation": False,
-        # Why a Codex agent has no conversations yet (CHAT-APPS.md 7.2), from test_conversation_lockdown's live proof
-        # with Codex 0.160: no option takes away the global AGENTS.md of its CODEX_HOME, its MCP resource tools, or
-        # the tools that OpenAI's model catalog gives each model (code mode, apply_patch, sub-agents).
-        "conversation_why": ("a Codex agent has no conversations yet: no start option limits its tools to the Fleet "
-                             "tools, and its global AGENTS.md always loads"),
-        "closed_versions": (),          # 0.163 still offers its shell and its agent tools (27 October 2026)
+        "conversation": True,
+        "conversation_why": None,
+        # Codex's locked form (CHAT-APPS.md 7.2.1): its app-server under locked_runner.py, on the agent's own sign-in,
+        # at these versions only (CODEX_PROGRAM_SHA256 names each one's program). The live proofs of
+        # test_conversation_lockdown.LiveProof with the real Codex 0.171.0 passed at the commit eae8e2c43c (the
+        # flip's round 2) on 3 December 2026: on a Mac (macOS, Apple silicon) and on a Linux test server (Ubuntu
+        # 24.04, x86_64), each of: only the Fleet tools and only the hub's text with every trap of the machine; the
+        # same with a ChatGPT sign-in; a task with its text alone, its records and its Web box's cached search; every
+        # forced call refused and no file made; a refresh of the sign-in through its link; a cancel of the turn that
+        # runs. The same day a canary with a real ChatGPT sign-in asked a locked task to open a page of a test server
+        # of ours, by address and by search: no request reached it. Codex 0.160 and 0.163 could not be locked in
+        # their terminal UI (27 October 2026).
+        "closed_versions": ("0.171.0",),
         "mcp_servers": True,
         "app_server": True,
         "switch": True,
@@ -3918,7 +4015,9 @@ START_FILES = {"helper": ("acp_runner.py", "channels.py", "claude_runner.py", "h
                "server": ("fleet.py", "home_reading.py")}
 # Each file that a program names by its path and does not start, and why, for that test.
 START_NOT_STARTED = {"vault.py": "read and hashed, never started: the vault broker runs a root-owned copy of its own, "
-                                 "outside every checkout (server.Service.vault_program)"}
+                                 "outside every checkout (server.Service.vault_program)",
+                     "runner_io.py": "read and hashed with locked_runner.py, whose copy runs it from those bytes "
+                                     "(fleet.locked_runner_sha); the helper and every runner import it"}
 # {a checkout's real path: (the revision of the last release that did not start, the words, its record's fields)}
 _REFUSED = {}
 # {a checkout's real path: (the revision of the last release whose check did not end in time, how many times in a row
@@ -5654,8 +5753,13 @@ class Lifecycle:
     def __init__(self, kit, agent, conf, post, busy, restart=None, run=_run, clock=time.time,
                  platform_name=sys.platform, home=None, vault=None, probe=None, models=codex_model_list, legacy=None,
                  switch=None, which=None, monotonic=time.monotonic, runtimes_busy=None, say=print, slow_file=None,
-                 floor=None, read_key=None, ended=None, releases=None, places=None, hub=None, kit_lock=None):
+                 floor=None, read_key=None, ended=None, releases=None, places=None, hub=None, kit_lock=None,
+                 locked_held=None):
         self.kit, self.agent, self.conf, self.post, self.busy = kit, agent, conf, post, busy
+        # (version) -> why the helper holds that version of the locked Codex form back from its status, or None
+        # (fleet.Helper.locked_held); None: no hold, as for the server service's readings
+        self.locked_held = locked_held
+        self.locked_reported = None     # the locked_versions of the last status that reached the hub
         self.kit_lock = kit_lock
         self.hub = hub                  # the hub's own address: its release step moves a git:// origin there
         # () -> the vendor's own record of Codex's newest releases (codex_releases): its update takes the newest that is
@@ -6035,6 +6139,11 @@ class Lifecycle:
                 # one OS user for each agent: the hub compares the uids of a machine's agents (hub.os_user_found)
                 "access": dict(self.access(), user=pwd.getpwuid(os.getuid()).pw_name, uid=os.getuid()),
                 "update": update, "features": list(FEATURES),
+                # the versions of each runtime's locked app-server form that this helper's code starts (its own
+                # table's closed_versions) and its machine can start now: the hub sends a closed session to it only
+                # at a version of this list
+                "locked_versions": status_locked_versions((said.get("codex") or {}).get("signed_in"),
+                                                          self.locked_held),
                 "legacy_windows": self.legacy() if self.legacy else None,
                 **(self.switch() if self.switch else {"other_runtime_windows": [], "owner_chat_bound": None}),
                 "settings": self.settings(), "models": self.read_models(),
@@ -6401,7 +6510,7 @@ class Lifecycle:
         report says how old its runtime reading is when it leaves (reading_age), so the hub dates it by when it was
         taken. One that does not reach the hub is tried again within RETRY_MAX, fast, and only one that does moves the
         report clock."""
-        runs, finished = False, None
+        runs, finished, status = False, None, None
         with self.report_lock:
             try:
                 if check:
@@ -6440,6 +6549,9 @@ class Lifecycle:
             except Exception:
                 code, data = None, None
             sent = self.sent(code, data)
+            if sent and isinstance(status, dict):
+                # what the hub reads now of this helper's locked form (fleet.Helper.conversation_may_start)
+                self.locked_reported = status.get("locked_versions")
             if finished is not None and hub_answered(code):
                 with self.account_lock:
                     if self.account_finished is finished:

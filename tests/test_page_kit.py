@@ -48,6 +48,10 @@ class PageKit(DrawsCase):
 
     def setUp(self):
         super().setUp()
+        # behind the wall (hub.PAGES_SHIPPED): these tests hold the conditions of an opened hub, the key and the word
+        wall = patch.object(hub, "PAGES_SHIPPED", True)
+        wall.start()
+        self.addCleanup(wall.stop)
         self.pages_dir = Path(self.tmp.name) / "pages"
         hub.CFG["page_dir"] = str(self.pages_dir)
         self.addCleanup(hub.CFG.pop, "page_dir", None)

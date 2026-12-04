@@ -755,7 +755,9 @@ class Devices(test_ui_api.OwnerAPI):
                    ("github_key", "example-org"), ("key_swap_server", "web-1"), ("add_device", 1),
                    ("sign_in_agent", "manager"), ("sign_in_runtime", "codex"), ("sign_in_server", "web-1")]]
         never += [("Give", {"give_agent": "nova", "give_level": "write", "give_repos": '["example/web"]'}),
-                  ("an answered card", {"answer": "Done", "answered": hub.now()})]
+                  ("an answered card", {"answer": "Done", "answered": hub.now()}),
+                  ("the asker's words behind Details (need_question_fold)",
+                   {"question_quotes": json.dumps([{"agent": "nova", "text": "It costs 12 EUR a year."}])})]
         never += [(words, {"title": words}) for words in
                   ("Twenty pounds", "Ten yen", "Doscientos pesos", "Unas libras", "By credit card", "A bank transfer",
                    "A wire transfer", "Renew it in CHF", "JPY", "MXN", "BRL", "CNY", "La cuota anual", "El cargo mensual",
