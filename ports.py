@@ -1230,13 +1230,23 @@ def browser_filter(rows, broker, steps=None, kept=()):
     return "\n".join(rules + ["}", "}", ""])
 
 
-def browser_instructions(rows, attach, broker, steps=None):
+def browser_instructions(rows, attach, broker, steps=None, kept=()):
     """Linux cgroup/sock_addr. Guard assigned TCP binds and connects to loopback: the program stays attached, so it holds
     the ports at all times, and alone while the nft table reloads (or is flushed). A browser step's
     port (`steps`: {port: the step's owner, or None}) as browser_filter's step rule has it: only root and the step's
     owner bind it or connect to it, never the broker (the step's own Chrome is the step proxy's one client); a step port
     with no owner is root's alone. Without it, while the table reloads, another user could bind a step port while no
-    step runs and answer the step's Chrome at its next start (the Linux browser area's finding A, 2 December 2026)."""
+    step runs and answer the step's Chrome at its next start (the Linux browser area's finding A, 2 December 2026).
+    Each other port of the step range (9500-9599, which the steps alone use) is root's alone too: a port that no step
+    line names yet, the next step's port included (its DevTools port + 200, known in advance), cannot be bound before
+    a load names it, so no user holds it from before and keeps it past that load (Door's read of the step port's round
+    8, reader A, S1). A kept port (`kept`: the hub's own port and the others of ports.json, or their defaults where
+    that file is missing, as the table reads them; a hub may set its port in the range) stays open as the table keeps
+    it, so a hub on such a port still binds it and takes its clients (round 2, reader B, M1). Its limits: the browser
+    ranges (5910-5999, 9300-9399) hold only their rows' ports, as other programs may use the rest (9300 is a search
+    server's port); a program of another user on a port of 9500-9599 that is not kept cannot bind it at all, on any
+    address and not only on loopback; and with no row and no step there is no program to hold anything (the first load
+    holds the range)."""
     import socket
     import struct
     if not rows and not steps:
@@ -1285,6 +1295,13 @@ def browser_instructions(rows, attach, broker, steps=None):
             emit(0x16, 0, target="allow", imm=owner)
         emit(0x05, target="deny")
         label(f"nostep{port}")
+    for port in sorted(port for port in kept if 9500 <= port <= 9599):    # a kept port of the range: on
+        emit(0x16, 6, target="nostep", imm=socket.htons(port))
+    emit(0xbc, 7, 6)                                        # w7 = the port (mov32 of a register)
+    emit(0xdc, 7, imm=16)                                   # to host order (be16 on a little-endian machine)
+    emit(0xa6, 7, target="nostep", imm=9500)                # below the step range: on
+    emit(0xb6, 7, target="deny", imm=9599)                  # in it, and no step line names it: root's alone
+    label("nostep")
     if attach in (10, 11) and broker is not None:
         emit(0x16, 0, target="allow", imm=broker)
     for owner, cdp, vnc in rows:
@@ -1308,7 +1325,7 @@ def browser_instructions(rows, attach, broker, steps=None):
     return b"".join(code)
 
 
-def kernel_browser_filter(rows, scope, pins, broker, steps=None):
+def kernel_browser_filter(rows, scope, pins, broker, steps=None, kept=()):
     """Pin cgroup v2 bind/connect links. Replace each program on its existing link at reload."""
     import ctypes
     import errno
@@ -1331,7 +1348,7 @@ def kernel_browser_filter(rows, scope, pins, broker, steps=None):
         scope_fd = os.open(scope, os.O_DIRECTORY | os.O_RDONLY)
         stack.callback(os.close, scope_fd)
         for attach, name in ((8, "bind4"), (9, "bind6"), (10, "connect4"), (11, "connect6")):
-            code = browser_instructions(rows, attach, broker, steps)
+            code = browser_instructions(rows, attach, broker, steps, kept)
             storage = ctypes.create_string_buffer(code)
             # BPF_PROG_LOAD for BPF_PROG_TYPE_CGROUP_SOCK_ADDR, expected_attach_type bind4 or bind6.
             attr = struct.pack("=IIQQIIQII16sII", 18, len(code) // 8, ctypes.addressof(storage),
@@ -1354,7 +1371,7 @@ def kernel_browser_filter(rows, scope, pins, broker, steps=None):
 
 def browser_guard(rows, scope="/sys/fs/cgroup", pins=BROWSER_PINS, steps=None, kept=()):
     broker = uid_of("fleet-vault")
-    kernel_browser_filter(rows, scope, pins, broker, steps)
+    kernel_browser_filter(rows, scope, pins, broker, steps, kept)
     code, _, err = run_argv([NFT, "-f", "-"], input=browser_filter(rows, broker, steps, kept))
     if code:
         raise Refused(f"could not install browser connection rules: {err.strip()}")

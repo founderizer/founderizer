@@ -166,14 +166,16 @@ class Rule(unittest.TestCase):
         """The cgroup guard that holds the browser ports while the table reloads also holds each step port: only root
         and the step's owner bind it or connect to it, never the broker or another agent, and a step port with no owner
         is root's alone (finding A of 2 December 2026: without it, another user could bind a step port while no step
-        runs and answer the step's Chrome). The program is run by a small interpreter of its own instructions, and
-        browser_guard passes the steps to the kernel's loader."""
+        runs and answer the step's Chrome). Each other port of the step range is root's alone, so nobody binds the next
+        step's port before a load names it and keeps it past that load (Door's read of the step port's round 8, reader
+        A, S1); the ports around the range stay free. The program is run by a small interpreter of its own
+        instructions, and browser_guard passes the steps to the kernel's loader."""
         import socket
         broker, owner, other, browser = 700, 2001, 2002, 3210
-        rows, steps = [(browser, 9300, 5910)], {9500: owner, 9501: None}
+        rows, steps, kept = [(browser, 9300, 5910)], {9500: owner, 9501: None}, {9550, 8080}
 
         def run(attach, port, uid, address="127.0.0.1"):
-            code = ports.browser_instructions(rows, attach, broker, steps)
+            code = ports.browser_instructions(rows, attach, broker, steps, kept)
             v6 = attach in (9, 11)
             words = (struct.unpack("=4I", socket.inet_pton(socket.AF_INET6, address)) if v6
                      else (0, 0, 0, 0))
@@ -191,10 +193,21 @@ class Rule(unittest.TestCase):
             self.assertTrue(run(attach, 9300, browser, address))
             self.assertFalse(run(attach, 9300, owner, address))
             self.assertTrue(run(attach, 8080, other, address))
+            for port in (9502, 9599):                   # the range's ports that no step line names: root's alone
+                for uid, allowed in ((0, True), (owner, False), (other, False), (broker, False), (browser, False)):
+                    self.assertEqual(run(attach, port, uid, address), allowed, (attach, "unnamed", port, uid))
+            for port in (9499, 9600):                   # the ports around the range stay free
+                self.assertTrue(run(attach, port, other, address), (attach, port))
+            # a kept port in the range (a hub on 9550) stays the hub's, and its neighbour stays root's (round 2, M1)
+            self.assertEqual((run(attach, 9550, other, address), run(attach, 9551, other, address)), (True, False))
         for attach, address in ((10, "127.0.0.1"), (11, "::1"), (11, "::ffff:127.0.0.1")):   # connect4, connect6
             for uid, allowed in ((0, True), (owner, True), (other, False), (broker, False)):
                 self.assertEqual(run(attach, 9500, uid, address), allowed, (attach, address, uid))
             self.assertFalse(run(attach, 9501, owner, address))
+            for uid, allowed in ((0, True), (owner, False), (other, False), (broker, False)):
+                self.assertEqual(run(attach, 9502, uid, address), allowed, (attach, address, "unnamed", uid))
+            self.assertTrue(run(attach, 9600, other, address))
+            self.assertTrue(run(attach, 9550, other, address))      # the clients of a hub on a kept port
             self.assertTrue(run(attach, 9300, broker, address))
             self.assertFalse(run(attach, 9300, owner, address))
         self.assertTrue(run(10, 9500, other, "10.0.0.5"))          # not loopback: no business of this guard
@@ -206,6 +219,8 @@ class Rule(unittest.TestCase):
         rows[:] = [(browser, 9300, 5910)]
         self.assertFalse(bpf_run(ports.browser_instructions(rows, 8, broker), {24: socket.htons(9300), 36: 6},
                                  other, attach=8))
+        self.assertFalse(bpf_run(ports.browser_instructions(rows, 8, broker), {24: socket.htons(9500), 36: 6},
+                                 other, attach=8))      # no step line at all: the whole range is root's
         # browser_guard gives the steps to the program through the real kernel loader: its first program is stopped
         # before any bpf call, and its arguments are read
         class Stop(Exception):
@@ -222,8 +237,8 @@ class Rule(unittest.TestCase):
                 patch.object(ports, "uid_of", lambda name: broker):
             with self.assertRaises(Stop):
                 ports.browser_guard([(browser, 9300, 5910)], scope=folder, pins=os.path.join(folder, "pins"),
-                                    steps={9500: owner})
-        self.assertEqual(seen, [([(browser, 9300, 5910)], 8, broker, {9500: owner})])
+                                    steps={9500: owner}, kept={9550})
+        self.assertEqual(seen, [([(browser, 9300, 5910)], 8, broker, {9500: owner}, {9550})])
 
     def test_browser_units_and_raw_ports_use_the_paired_browser_account(self):
         rules = ports.browser_filter([(3210, 9300, 5910), (3211, 9301, 5911)], 700)
@@ -1147,8 +1162,16 @@ def bpf_run(code, ctx, uid, gid=1000, attach=8):
             equal = regs[dst] & mask == imm & mask
             if equal == (op == 0x16):
                 pc += off
+        elif op in (0xa6, 0xb6):                    # jmp32 jlt / jle, an immediate
+            if (regs[dst] & mask < imm & mask) if op == 0xa6 else (regs[dst] & mask <= imm & mask):
+                pc += off
         elif op == 0x05:                            # ja
             pc += off
+        elif op == 0xbc:                            # mov32, a register
+            regs[dst] = regs[src] & mask
+        elif op == 0xdc:                            # be16 on a little-endian machine (the loader refuses another)
+            assert imm == 16, "the guard swaps a port's two bytes only"
+            regs[dst] = (regs[dst] & 0xff) << 8 | (regs[dst] >> 8) & 0xff
         elif op == 0x54:                            # alu32 and, an immediate
             regs[dst] = regs[dst] & imm & mask
         elif op == 0x85:                            # call
