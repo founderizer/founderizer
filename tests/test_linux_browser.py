@@ -2109,18 +2109,27 @@ class BrowserStep(unittest.TestCase):
         self.assertIn("sweep_steps", called)            # the helper's loop runs it at each poll
 
     def test_a_step_s_task_gets_its_own_chrome_and_never_the_agent_s(self):
-        """Vault's answer 2: a closed start of a task of needs none whose extra block says browser_step true gets the
-        step's tool for its attempt, never the agent's own Chrome; a step in a start that is not closed, or of a task
-        that needs another browser, gets none and starts nothing, so that no step's Chrome reaches a session with
-        the agent's shell. A start without browser_step is as before."""
+        """Vault's answer 2: the locked start of a step (shell_off says `locked` and `step`, hub.closed_extra) of a
+        task of needs none whose extra block says browser_step true gets the step's tool for its attempt, never the
+        agent's own Chrome; a step in a start that is not closed, in a closed start that is not the locked form or
+        not a step's (it keeps the agent's profile, knowledge or servers), in a step's start that names a server or a
+        built-in tool of the agent's (hub.closed_extra names none), or of a task that needs another browser, gets none
+        and starts nothing, so that no step's Chrome reaches a session with the agent's shell, files or servers. A
+        start without browser_step is as before."""
         got = []
         h = helper(CLOSED, step_browser_start=lambda task, attempt: got.append(("step", task, attempt)) or "step",
                    browser_start=lambda task, **kwargs: got.append(("own", task)) or "own")
-        locked = {"locked": True, "built_ins": []}
+        locked = {"locked": True, "built_ins": [], "servers": [], "step": True}
         self.assertEqual(fleet.Helper.task_browser(h, "T-1", {"browser_step": True, "attempt": 2, "shell_off": locked},
                                                    "none"), "step")
         for extra, needs in (({"browser_step": True, "attempt": 2}, "none"),
                              ({"browser_step": True, "attempt": 2, "shell_off": True}, "none"),
+                             ({"browser_step": True, "attempt": 2, "shell_off": {"built_ins": []}}, "none"),
+                             ({"browser_step": True, "attempt": 2, "shell_off": dict(locked, step=False)}, "none"),
+                             ({"browser_step": True, "attempt": 2, "shell_off": dict(locked, locked=False)}, "none"),
+                             ({"browser_step": True, "attempt": 2, "shell_off": dict(locked, servers=["crm"])}, "none"),
+                             ({"browser_step": True, "attempt": 2, "shell_off": dict(locked, built_ins=["WebSearch"])},
+                              "none"),
                              ({"browser_step": True, "attempt": 2, "shell_off": locked}, "browser")):
             with self.assertRaises(fleet.Refused):
                 fleet.Helper.task_browser(h, "T-1", extra, needs)
@@ -2175,7 +2184,7 @@ class BrowserStep(unittest.TestCase):
             raise OSError("the hub did not answer")
         start = {"id": 9, "kind": "task", "task": "T-7", "text": "Read the page",
                  "extra": {"generation": "g", "attempt": 2, "needs": "none", "browser_step": True,
-                           "shell_off": {"locked": True, "built_ins": []}}}
+                           "shell_off": {"locked": True, "built_ins": [], "servers": [], "step": True}}}
         with patch.object(fleet.Helper, "step_browser_start", lambda self, task, attempt: {"tools": []}), \
                 patch.object(fleet.Helper, "step_browser_end",
                              lambda self, task, attempt=None: ended.append((task, attempt)) or True), \

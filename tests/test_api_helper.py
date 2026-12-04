@@ -809,6 +809,24 @@ class Reports(unittest.TestCase):
                 "hold": 4, "confirmed": confirmed, "detail": detail, "flushed": [], "ran": False, "ended": 0})])
             self.assertEqual(self.helper.said[-1], f"T-7: stop {'confirmed' if confirmed else 'NOT confirmed'}: {detail}")
 
+    def test_a_confirmed_stop_of_a_step_s_session_ends_its_step(self):
+        """A control stop of a browser step's session (the hub's control event says browser_step, hub.control_extra)
+        ends the step's Chrome, proxy and folder with the session, as the task's stop event does, and a step whose scope
+        systemd has not said ended leaves the stop not confirmed, so that the hold keeps the step's place while its
+        Chrome may run; a control of another task ends no step. The bug: the step's folder stays until the next sweep,
+        and a step of another task of the agent is refused meanwhile ("another browser step of this agent runs")."""
+        extra = {"hold": 4, "action": "stop", "attempt": 2, "generation": "g1", "requests": 0}
+        ended, ends, said = [], iter([True, False]), []
+        with patch.object(self.helper, "step_browser_end", lambda task, attempt=None: ended.append(task) or next(ends)):
+            for task, event in (("T-7", dict(extra, browser_step=True)), ("T-8", extra),
+                                ("T-7", dict(extra, browser_step=True))):     # the last: its scope has not ended
+                self.posted.clear()
+                self.helper.control(task, event)
+                said.append((self.posted[0][2]["confirmed"], self.posted[0][2]["detail"]))
+        self.assertEqual(ended, ["T-7", "T-7"])
+        self.assertEqual([confirmed for confirmed, _ in said], [True, True, False])
+        self.assertEqual(said[2][1], "its browser step has not ended yet")
+
 
 if __name__ == "__main__":
     unittest.main()

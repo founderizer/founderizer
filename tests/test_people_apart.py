@@ -18,6 +18,7 @@ import unittest
 import uuid
 from unittest.mock import patch
 
+import fleet
 import hub
 import lifecycle
 import test_contacts_v2
@@ -2082,6 +2083,7 @@ class Step(Apart):
         extra = json.loads(start["extra"])
         self.assertEqual((extra["browser_step"], extra["shell_off"]["built_ins"], extra["shell_off"]["servers"],
                           extra["shell_off"]["locked"]), (True, [], [], True))
+        self.assertTrue(fleet.step_start(extra["shell_off"]))   # the helper's own rule takes it (R5), or each fails
         self.assertIn(hub.STEP_LINE.strip(), start["text"])
         self.assertIn(f"THE PERSON OF THIS STEP: Luis (P-{self.luis})", start["text"])
         self.assertNotIn("Ana (P-", start["text"])
@@ -2105,7 +2107,9 @@ class Step(Apart):
         self.assertEqual(text, hub.STEP_ONE_PERSON)
         self.assertEqual(self.refused("message_contact", work, person="Nobody Here", text="Hello",
                                       request_id=str(uuid.uuid4())), text)
-        self.assertTrue(hub.attempt_event(self.task(t["id"]))[4]["browser_step"])
+        again = hub.attempt_event(self.task(t["id"]))[4]
+        self.assertTrue(again["browser_step"] and fleet.step_start(again["shell_off"]))     # a new attempt too
+        self.assertEqual((again["shell_off"]["built_ins"], again["shell_off"]["servers"]), ([], []))
         hub.TEAM["agents"]["studio"]["web_hosts"] = ["docs.example.com"]       # each attempt checks the agent again
         self.assertNotIn("browser_step", hub.attempt_event(self.task(t["id"]))[4])
 

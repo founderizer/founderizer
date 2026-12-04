@@ -3696,7 +3696,8 @@ def session_command(agent, conf, prompt, task=None, needs="none", attempt=1, gen
     mint_tokens).
     browser: the catalog tool of the agent's own browser on Linux (Helper.browser_start), which the session gets as
     the MCP server BROWSER_SERVER, in place of Claude Code's --chrome (build plan 04, S2); or a colleague's browser
-    step's own (Helper.step_browser_start, B5 piece 4), which only a closed start gets (Helper.task_browser).
+    step's own (Helper.step_browser_start, B5 piece 4), which only a step's locked start gets (step_start,
+    Helper.task_browser).
     marker: the window's own session id of a standing Codex session that continues its thread (`session`), which
     names its runner's record file (codex_runner_start).
 
@@ -3707,7 +3708,7 @@ def session_command(agent, conf, prompt, task=None, needs="none", attempt=1, gen
         raise Refused("only the standing Claude or Codex session continues a conversation")
     if task and (shell_off(conf) or isinstance(closed, dict)):     # this checkout's box, or the hub's start says so
         return closed_task_command(agent, conf, prompt, task, needs, attempt, generation, session, token, env, opening,
-                                   rules, closed, minted, browser=browser if locked_start(closed) else None)
+                                   rules, closed, minted, browser=browser)     # it refuses one of no step's
     values, minted = dict(env or {}), dict(minted or {})
     if token and (runtime_fact(conf.get("runtime"), "token_in_env", True) or needs == "screen"):
         values["FLEET_SESSION_TOKEN"] = token
@@ -3960,9 +3961,15 @@ def closed_task_command(agent, conf, prompt, task, needs, attempt, generation, s
         # b5-privacy.md, R7: a person's locked session fetches no page and has no browser task or screen: its one
         # browser is a browser step's own (R7b), which comes as `browser`, never the agent's
         raise Refused("a locked session of a person's work has no page fetch, no browser task and no screen")
-    step = step_browser_tools(browser) if locked and browser is not None else None
+    if browser is not None and not step_start(closed):
+        # a closed session gets a browser only as a step's locked start, which has no profile, knowledge, built-in
+        # tool or server of the agent's (Helper.task_browser makes no other)
+        raise Refused("a closed session of a task gets a browser only as the locked start of a browser step")
+    if step_start(closed) and (closed.get("servers") or closed.get("built_ins")):   # hub.closed_extra names neither
+        raise Refused("a browser step's session has no built-in tool and no server of the agent's")
+    step = step_browser_tools(browser) if browser is not None else None
     runtime, version = closed_start(conf, closed)
-    if runtime in lifecycle.CLOSED_APP_SERVER:
+    if runtime in lifecycle.CLOSED_APP_SERVER:   # locked_codex_task refuses a browser step (R7b)
         return locked_codex_task(agent, conf, prompt, task, needs, attempt, generation, session, token, env, opening,
                                  rules, closed, version)
     hosts = closed.get("web_hosts")
@@ -8806,12 +8813,16 @@ class Helper:
     def task_browser(self, task, extra, needs):
         """The browser of a task's session, or None. A colleague's browser step (its start's extra block says
         `browser_step: true`, B5 piece 4) gets a Chrome of its own (step_browser_start), and never the agent's own;
-        it starts only as the hub gives it, in a closed start (its extra block's shell_off) of a task of needs none,
-        so that no step's Chrome ever reaches a session with the agent's shell. A browser task on Linux gets the
-        agent's own (browser_start); any other task none."""
+        it starts only as the hub gives it, in the locked start of a step (step_start: its extra block's shell_off
+        says `locked` and `step`, hub.closed_extra) of a task of needs none, so that no step's Chrome ever reaches a
+        session with the agent's shell, or a closed session that keeps the agent's profile, knowledge or servers. A
+        browser task on Linux gets the agent's own (browser_start); any other task none."""
         if extra.get("browser_step") is True:
-            if not isinstance(extra.get("shell_off"), dict) or needs != "none":
-                raise Refused("a browser step starts only as a closed session of a task of needs none")
+            closed = extra.get("shell_off")
+            if not step_start(closed) or needs != "none":
+                raise Refused("a browser step starts only as the locked session of a step, of a task of needs none")
+            if closed.get("servers") or closed.get("built_ins"):    # hub.closed_extra gives a step neither
+                raise Refused("a browser step's session has no built-in tool and no server of the agent's")
             return self.step_browser_start(task, extra.get("attempt", 1))
         if linux_browser(needs):
             return self.browser_start(task, closed=isinstance(extra.get("shell_off"), dict) or shell_off(self.conf),
@@ -13520,6 +13531,12 @@ class Helper:
             confirmed, more, left = self.quiesce(task, generation, keep_runtime=False, also=before)
             ended += more
             detail = detail if confirmed else f"processes of the task still run: {left}"
+            if extra.get("browser_step") is True and not self.step_browser_end(task):
+                # its browser step's Chrome, proxy and folder go with it, as at the task's stop event (steps_end):
+                # where systemd has not said that its scope ended, the hold stays not confirmed (settle_hold), so its
+                # place stays taken while a Chrome may run; a Stop again, a cancel or the task's stop event ends it,
+                # and the sweep ends the step meanwhile (sweep_steps)
+                confirmed, detail = False, "its browser step has not ended yet"
         if confirmed and ended:
             detail += f"; ended {ended} command process(es)"
             deadline = time.monotonic() + 10    # a live runtime writes the end of each ended command; wait for it
