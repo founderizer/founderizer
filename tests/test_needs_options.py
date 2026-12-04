@@ -476,9 +476,12 @@ class Talk(NeedsCase):
                                          own_details="Short note."))
 
     def test_a_code_is_refused_anywhere_he_reads_it(self):
+        """A hub code never reaches the owner's card: an artifact's PG-<n> too, whose title he knows (agent
+        artifacts H2; the bug: "See PG-3" on a card, as NEED_CODES missed it)."""
         for field, value in (("title", "Close T-61"), ("why", "R-3 needs it"), ("details", "as Q-59 says"),
-                             ("options", ["Yes to N-4", "No"]), ("what_to_do", "Answer AM-12")):
-            with self.subTest(field=field), self.assertRaisesRegex(hub.ToolError, "in plain words"):
+                             ("options", ["Yes to N-4", "No"]), ("what_to_do", "Answer AM-12"),
+                             ("details", "See PG-3 for the numbers")):
+            with self.subTest(field=field, value=value), self.assertRaisesRegex(hub.ToolError, "in plain words"):
                 self.raise_item(**{field: value})
         self.raise_item(title="Move the shop off .NET 8 by 7 Dec", why="Mia needs write on 8 repositories.")    # no code
 
@@ -491,6 +494,20 @@ class Talk(NeedsCase):
         self.assertIn(command, self.item()["details"])              # as written: the card draws the block
         with self.assertRaisesRegex(hub.ToolError, "Say P-256 in plain words"):
             self.raise_item(what_to_do=f"On your Mac, run {command}")                   # in a line of words
+        # the way out of the refusal of a name that is no code of the fleet (the bugs: a refusal that sends the manager
+        # to change an exact command so that it passes, or that gives a known name no form that passes): a command
+        # goes into a code block, where it stays as it is written, and a name in words into another form
+        with self.assertRaisesRegex(hub.ToolError, "Say P-256 in plain words.* If P-256 is part of an exact command, "
+                                                   "put the command in a code block, where it stays as it is written"):
+            self.raise_item(details=f"The agent ran {command} in the shop's folder.")
+        with self.assertRaises(hub.ToolError) as said:      # a hand step: card_route refuses a code block in it
+            self.raise_item(what_to_do="On the shop's admin page, choose the P-256 curve under Keys, then press Save.")
+        self.assertIn("If P-256 is a name that the owner knows and no code of the fleet, write it in another form",
+                      str(said.exception))
+        self.assertNotIn("code block", str(said.exception))
+        with self.assertRaisesRegex(hub.ToolError, "Say P-256 in plain words.* If P-256 is a name that the owner "
+                                                   "knows and no code of the fleet, write it in another form"):
+            self.raise_item(why="The P-256 curve is the standard here.")
         with self.assertRaisesRegex(hub.ToolError, "Say T-61 in plain words"):
             self.raise_item(what_to_do=f"For T-61, run:\n\n```\n{command}\n```")      # a hub code beside the block
         with self.assertRaisesRegex(hub.ToolError, "Say Q-59 in plain words"):
@@ -1157,6 +1174,19 @@ class Talk(NeedsCase):
         q_dedup, d_dedup, _ = quoted(f"Is T-{later} done?", details="Dev asks: is “Fix the weekly report” done?")
         self.assertIsNone(q_dedup)
         self.assertEqual(d_dedup, "Dev asks: is “Fix the weekly report” done?")
+        # bugs (before the agent artifacts open): an artifact's PG-<n> stays as it is written where the asker can read
+        # the artifact, which the owner knows by its title; or the title of an artifact that the asker cannot read
+        # reaches the card, which its raiser reads too
+        pages = {name: hub.ins("INSERT INTO pages(keeper, name, title, created, updated) VALUES(?,?,?,?,?)",
+                               (keeper, name, title, t0, t0))
+                 for keeper, name, title in (("dev", "prices", "Shop *price* list"), ("ops", "plan", "Launch plan"),
+                                             ("ops", "pay", "Payroll of the team"))}
+        for page, reader in ((pages["plan"], "dev"), (pages["pay"], "manager")):      # "pay": its raiser's alone
+            hub.q("INSERT INTO page_shares(page, agent, level, created) VALUES(?,?,'open',?)", (page, reader, t0))
+        q_pages, _, _ = quoted(f"Do I use PG-{pages['prices']} or the artifact PG-{pages['plan']}? "
+                               f"Not PG-{pages['pay']}.")
+        self.assertEqual(q_pages, [{"agent": "dev", "text": f"Do I use “Shop price list” or the artifact "
+                                                             f"“Launch plan”? Not PG-{pages['pay']}."}])
 
 
 class Steps(NeedsCase):

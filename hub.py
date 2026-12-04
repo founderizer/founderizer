@@ -4739,7 +4739,27 @@ NEED_WHY_REST_SCRIPT = ("Say it in fewer words, and name the changes by kind and
 NEED_WHY_REST_TEAM = "Put the evidence in words, which the card shows under the hub's Details."
 NEED_DETAILS_CHARS = 4000
 NEED_TALK_CHARS = 2000          # one message under a card (owner feature need_clarify): the owner's or the agent's reply
-NEED_CODES = re.compile(r"(?<![A-Za-z0-9-])(?:AM|UP|OR|[CGIMNPQRT])-[0-9]+(?![0-9])")
+# The kinds of the fleet's codes that the owner never reads, in one place for NEED_CODES and NEED_QUOTE_CODE (a kind
+# that one of them missed left PG-<n> as written in a quote). PG-<n>: an artifact that an agent keeps (agent
+# artifacts, H2), which the owner knows by its title, never by its code
+NEED_CODE_KINDS = r"AM|UP|OR|PG|[CGIMNPQRT]"
+NEED_CODES = re.compile(rf"(?<![A-Za-z0-9-])(?:{NEED_CODE_KINDS})-[0-9]+(?![0-9])")
+
+
+def code_exit(code, block=False):
+    """The way out of a refusal of `code` in words that the owner reads (need_words, discuss_need, asked_words,
+    withdraw_need's answer under a card): a code of the fleet is named in plain words, and only a name that is no code
+    of the fleet is written in another form. block: the field takes a code block (a card's details, NEED_FENCED), where
+    an exact command stays as it is written, so that a command is never changed to pass the check. The what_to_do of
+    a card that the owner does by hand takes none (card_route refuses a block there), so its way out is the other form
+    alone."""
+    return (" A code of the fleet in another form is still a code." +
+            (f" If {code} is part of an exact command, put the command in a code block, where it stays as it is "
+             f"written." if block else "") +
+            f" If {code} is a name that the owner knows and no code of the fleet, write it in another form, for "
+            f"example with no hyphen.")
+
+
 # A code block of a card's task or details, from a line that begins with three backticks to the next such line: a
 # command that the owner pastes is literal (the owner, 15 November 2026: "manager tasks need to be super specific. Like
 # run \"xxx\""), so a part of it such as the curve P-256 is no code of the hub's. Words outside a block, also `code` in
@@ -4770,12 +4790,13 @@ def need_words(title, why, todo="", options=(), details="", rest=NEED_WHY_REST, 
         return (f"what_to_do is at most {NEED_DETAILS_CHARS} characters: the steps that the owner takes, as a short "
                 f"numbered list. This one has {len(todo)}.")
     # the task and the details are drawn with their code blocks; the title, the reason and an option are words only
-    for part, blocks in ((title, False), (why, False), (todo, True), *((option, False) for option in options),
-                         (details, True)):
+    for part, blocks, field in ((title, False, "title"), (why, False, "why"), (todo, True, "what_to_do"),
+                                *((option, False, "options") for option in options), (details, True, "details")):
         code = NEED_CODES.search(NEED_FENCED.sub(" ", part) if blocks else part)
         if code:
             return (f"Say {code.group(0)} in plain words: the owner reads names and what a thing is about, never a "
-                    f"code. Name the task, the question or the agent instead.")
+                    f"code. Name the task, the question, the agent or the artifact instead." +
+                    code_exit(code.group(0), block=field == "details"))
     return None
 
 
@@ -5486,11 +5507,11 @@ def words_held(text, words, head=160):
 # a thing is about, never a code (RULES.md, "People read words, not codes"), and need_words refuses a code in the
 # manager's own words. On 25 November 2026, 42 of the 85 newest question cards of a fleet quoted the asker's codes
 # (T-2707, Q-524, N-321, AM-1853, I-133). The question's own row keeps its codes: agents and tools read them.
-# One code of such words: a case in its full form R-<duty>/C-<case> (cref), or a code of NEED_CODES that no letter, "@"
-# or "/" touches, and that no "-" or "." with a letter or a digit follows: "C-3PO", "T-61.5", "T-61@example.com" and
-# "outputs/T-61/plan.md" hold none (the validation of 26 November 2026, M1).
+# One code of such words: a case in its full form R-<duty>/C-<case> (cref), or a code of NEED_CODES that no letter,
+# "@" or "/" touches, and that no "-" or "." with a letter or a digit follows: "C-3PO", "T-61.5", "T-61@example.com"
+# and "outputs/T-61/plan.md" hold none (the validation of 26 November 2026, M1).
 NEED_QUOTE_CODE = re.compile(r"(?<![A-Za-z0-9@/-])(?:R-(?P<duty>[0-9]+)/C-(?P<case>[0-9]+)|"
-                             r"(?P<kind>AM|UP|OR|[CGIMNPQRT])-(?P<n>[0-9]+))(?![A-Za-z0-9@/]|[-.][A-Za-z0-9])")
+                             rf"(?P<kind>{NEED_CODE_KINDS})-(?P<n>[0-9]+))(?![A-Za-z0-9@/]|[-.][A-Za-z0-9])")
 # What a quote keeps as it is written: a code block (NEED_FENCED, as need_words reads it), code in a line, a web address
 # and an email address. An address starts a word, or follows an opening mark, so that each long word is read once.
 NEED_QUOTE_KEEP = re.compile(NEED_FENCED.pattern + r"|`[^`\n]*`|(?<![^\s(<\[\"'“‘])(?:[A-Za-z][A-Za-z0-9+.-]*://|www\.)"
@@ -5550,10 +5571,12 @@ def need_quote_name(m, qu, asking, above, raiser):
     of the asker by the start of its words; a card that `raiser` raised about that work, by its title; the asking
     task's goal by its title; a case of the asker's duty, only as R-<duty>/C-<case> (a conversation counts from 1 too),
     by its title; a standing item of the asker by its words; a duty of the asker by its name (duty_name); a message of
-    the owner's to the asker or that the asking task comes from by the start of its words; and a message, a permission
-    request, a report or a word to the owner of the asker's by NEED_QUOTE_KINDS. A task of a narrowed pair and its
-    question, a card of a conversation and a standing item of a person get no words: the manager that raised the card
-    reads its details too, and no session outside that pair learns of the task (narrowed_from)."""
+    the owner's to the asker or that the asking task comes from by the start of its words; an artifact (PG-<n>) that
+    the asker keeps or that its keeper shared with it (page_can_read) by its title, which the asker could write and
+    named to the raiser itself; and a message, a permission request, a report or a word to the owner of the asker's
+    by NEED_QUOTE_KINDS. A task of a narrowed pair and its question, a card of a conversation and a standing item of a
+    person get no words: the manager that raised the card reads its details too, and no session outside that pair
+    learns of the task (narrowed_from)."""
     if any(len(d) > 18 for d in (m["duty"], m["case"], m["n"]) if d is not None):    # no row has such a number
         return None
     asker = qu["asker"]
@@ -5596,6 +5619,9 @@ def need_quote_name(m, qu, asking, above, raiser):
         row = read_row("SELECT text FROM ui_requests WHERE event_id=? AND (recipient=? OR request_id=?)",
                        (number, asker, asking["ask"] if asking is not None else None))
         return need_quote_named(row["text"] if row else None)
+    if kind == "PG":
+        row = read_row("SELECT id, keeper, title FROM pages WHERE id=?", (number,))
+        return need_quote_named(row["title"] if row and page_can_read(row, asker) else None)
     mine = {"AM": "SELECT 1 FROM agent_messages WHERE id=? AND ? IN (sender, recipient)",
             "P": "SELECT 1 FROM prompts WHERE id=? AND agent=?",
             "UP": "SELECT 1 FROM reports WHERE id=? AND ? IN (from_agent, to_agent)",
@@ -20152,7 +20178,7 @@ def asked_words(asked):
     code = NEED_CODES.search(asked)
     if code:
         return (f"Say {code.group(0)} in plain words: the owner reads asked in their own list, and they read what a "
-                f"thing is about, never a code.")
+                f"thing is about, never a code." + code_exit(code.group(0)))
     return None
 
 
@@ -27103,7 +27129,8 @@ def t_withdraw_need(agent, a):
         if code or (answers and len(why) > NEED_TALK_CHARS):
             raise ToolError(f"why answers the owner's message under the card, so it is at most {NEED_TALK_CHARS} "
                             f"characters of plain words: " + (f"say {code.group(0)} in plain words, as the owner reads "
-                                                              f"names and what a thing is about, never a code." if code
+                                                              f"names and what a thing is about, never a code." +
+                                                              code_exit(code.group(0)) if code
                                                               else "say it in fewer words."))
         # F6, piece 1 (its validation, rounds 4 and 5, S2): the reason stands on the closed card under the hub's step,
         # as the why does, so it gets the why's check (NEED_SIGN_IN_CODE)
@@ -27279,7 +27306,7 @@ def t_discuss_need(agent, a):
     code = NEED_CODES.search(text)
     if code:
         raise ToolError(f"Say {code.group(0)} in plain words: the owner reads names and what a thing is about, never "
-                        f"a code.")
+                        f"a code." + code_exit(code.group(0)))
     secret = need_asks_secret(text)     # the owner answers a reply under the card in words too
     if secret:
         raise ToolError(secret.replace("Not raised: this item asks", "Not sent: this reply asks")
@@ -52757,6 +52784,13 @@ PAGE_VALUE_TYPES = frozenset(("number", "bool", "date", "choice", "ref", "text")
 PAGE_TEXT_EXTS = frozenset(("html", "css", "js", "json", "csv", "txt", "svg"))
 PAGE_IMAGE_MIMES = {"png": "image/png", "jpg": "image/jpeg", "webp": "image/webp"}
 PAGE_TOOLS = ("write_page", "share_page", "page_data", "read_page", "end_page")
+# An owner chat's page tools, while pages_open() and only for an agent whose Shell box is on (fleet.CHAT_TOOLS names
+# them, so that no helper refuses them). Known effects, on Claude and on Codex: a chat's tools are part of what its
+# conversation began with (fleet.chat_tools), so the four names started a new owner chat once, at its helper's update,
+# and each change of pages_open() (its opening, a close by a new owner key and the next read of a computer that draws
+# pages, a restore, or an older computer app in front) starts each such owner chat again (Helper.chat_changed,
+# Helper.restart_chat_for_tools). The manager's contract gets or loses the five PAGE_TOOLS at the same changes, and
+# Helper.restart_for_tools starts the manager again.
 CHAT_PAGE_TOOLS = ("share_page", "page_data", "read_page", "end_page")
 PAGES_CLOSED_WORDS = "Artifacts are not open on this hub yet."
 PAGES_LOCK = threading.Lock()
@@ -78535,6 +78569,7 @@ def tools_for(agent, context=None, cut=True):
     chat = chat_context(agent, context)
     conversation = conversation_tools(agent, context) if conversation_context(agent, context) else None
     closed = shell_tools(agent, context)        # support plan F1: the fixed list of a Shell-off session
+    pages = pages_open()        # agent artifacts: read once for the whole list (it reads the owner key and the draws)
     typed = closed is not None and shell_task(agent, context)
     # person access plan, section 5: a session that a narrowed person's words drive has SCOPE_TOOLS and nothing else,
     # so a tool added later is cut from it by default; of the door's calls, only those that its list allows (no
@@ -78575,11 +78610,11 @@ def tools_for(agent, context=None, cut=True):
             (name in conversation if conversation is not None else
              (name in CHAT_TOOLS or
               name in CHAT_KPI_TOOLS and role == "lead" and closed is None and setting("kpis") or
-              name in CHAT_PAGE_TOOLS and closed is None and pages_open())
+              name in CHAT_PAGE_TOOLS and closed is None and pages)
              if chat else
              not (role in ("worker", "lead") and name in WORKER_CHAT_ONLY) and name not in CONVERSATION_ONLY + CHAT_ONLY) and
             # agent artifacts (stage 1, dormant): hidden from every session while pages_open() is false, and Shell-off
-            (name not in PAGE_TOOLS or (pages_open() and not shell_off(agent))) and
+            (name not in PAGE_TOOLS or (pages and not shell_off(agent))) and
             # lanes/agent-kpis.md: while kpis is on, a lead takes its own see_history, with kpis (spec 7.6)
             not (name == "see_history" and role == "lead" and r == ("worker" if setting("kpis") else "lead")) and
             # lanes/agent-kpis.md: set_kpi for a parent's own work, while the setting kpis is on (spec 10)
