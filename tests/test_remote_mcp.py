@@ -1,13 +1,16 @@
 """The tests of remote_mcp.py: the one copy of the address rules of an MCP server of the catalog."""
 import ast
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
 import lifecycle
+import mcp
 import remote_mcp
 
 
@@ -38,6 +41,37 @@ class OneCopy(unittest.TestCase):
                 found.add(getattr(node, "id", None) or node.attr)
         self.assertTrue(found)
         self.assertEqual(sorted(name for name in found if name not in sys.stdlib_module_names or name in LOADS), [])
+
+
+class ChunkSize(unittest.TestCase):
+    def answer(self, chunks):
+        """What the hub's own client (mcp._json) makes of one chunked answer with this body."""
+        server = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(server.close)
+
+        def serve():
+            conn = server.accept()[0]
+            with conn:
+                conn.recv(65536)
+                try:
+                    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                                 b"Transfer-Encoding: chunked\r\n\r\n" + chunks)
+                except OSError:
+                    pass                # the client has ended the connection
+
+        thread = threading.Thread(target=serve)
+        thread.start()
+        self.addCleanup(thread.join, 30)
+        return mcp._json("GET", f"http://127.0.0.1:{server.getsockname()[1]}/mcp")[0]
+
+    def test_a_chunk_size_below_0_ends_the_read_with_nothing_read(self):
+        """An MCP server that the owner connects answers the hub. Believable bug: http.client takes the chunk size -1
+        and reads all that the server sends, past the hub's PAGE_MAX, so one server fills the hub's memory (Door's DM1,
+        4 December 2026); it comes back when a later Python names http.client's method in another way."""
+        self.assertEqual(self.answer(b'8;part=1\r\n{"tools"\r\n5\r\n: []}\r\n0\r\n\r\n'), {"tools": []})
+        with self.assertRaises(mcp.McpError) as caught:
+            self.answer(b"-1\r\n" + b"x" * (1 << 20))
+        self.assertEqual(len(caught.exception.__context__.partial), 0)
 
 
 # The names of a load by name: a module of the checkout that no import statement names.

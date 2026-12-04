@@ -657,6 +657,14 @@ class Duplex(unittest.TestCase):
         self.assertIn("size limit", first["error"]["message"])
         self.assertEqual(second, {"id": 2, "result": "ok"})
 
+    def test_an_event_with_empty_data_is_no_message_and_the_reply_after_it_arrives(self):
+        """Believable bug: a server with resumable streams begins each stream with an event of an id and empty data (MCP
+        2025-11-25), and the proxy reads it as JSON, so each call of that server fails."""
+        import io
+        import tool_proxy
+        stream = io.BytesIO(b'id: 1\ndata:\n\nid: 2\ndata: {"jsonrpc":"2.0","id":7,"result":{}}\n\n')
+        self.assertEqual([json.loads(data)["id"] for _, data in tool_proxy.sse_events(stream)], [7])
+
     def test_quiet_notifications_resume_and_shutdown_interrupts_an_active_post(self):
         import tool_proxy
 

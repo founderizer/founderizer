@@ -8,9 +8,28 @@ runner of closed sessions, which is not in the checkout yet, is to load this fil
 the checkout, so this file imports the standard library only, at its start and later, and never a module of the
 checkout.
 """
+import http.client
 import ipaddress
 import re
 import urllib.parse
+
+# A chunk size below 0 ends the read of an answer (Door, 4 December 2026). http.client takes `-1` as a size and then
+# reads all that the server sends, whatever the caller asked for (measured: 1,001 bytes asked, 32 MiB read), so one
+# server could fill the memory of the hub. The rule is here because each program that reads the answer of a server of
+# the catalog loads this file (lifecycle.py does). http.client makes IncompleteRead of the ValueError. A later Python
+# may lack the method.
+read_chunk_size = getattr(http.client.HTTPResponse, "_read_next_chunk_size", None)
+
+
+def checked_chunk_size(response):
+    size = read_chunk_size(response)
+    if size < 0:
+        raise ValueError("a chunk size below 0")
+    return size
+
+
+if read_chunk_size is not None:
+    http.client.HTTPResponse._read_next_chunk_size = checked_chunk_size
 
 
 def mcp_address(value):

@@ -803,7 +803,8 @@ class ToolWebProxy:
 
 
 def sse_events(response):
-    """Read one bounded SSE event at a time, including folded data lines and keepalives."""
+    """Read one bounded SSE event at a time, including folded data lines and keepalives. An event with empty data has no
+    message: a server with resumable streams sends one first, for its id alone (MCP 2025-11-25)."""
     size, name, data, large = 0, "message", bytearray(), None
     while True:
         line = response.readline(MAX_FRAME + 1 if large is None else 65536)
@@ -812,7 +813,7 @@ def sse_events(response):
         if line in (b"\n", b"\r\n"):
             if large is not None:
                 yield "message", json.dumps(large.error())
-            elif data:
+            elif data.strip(b"\n"):
                 yield name, data.decode("utf-8").rstrip("\n")
             size, name, data, large = 0, "message", bytearray(), None
             continue
