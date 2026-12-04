@@ -35555,7 +35555,7 @@ def chat_inbound(m):
                    (account, m["id"], m["chat"], m["sender"], result, request_id, t0, person["id"] if person else None,
                     None if forwarded is None else int(forwarded), m.get("reply_to")))
     draft_sends_run()       # P1 T6: the mail of a Send that a typed word took (draft_word_rows), with no lock
-    own_work_runs_end(m.get("own_work_ends"))      # W1 piece 2: the runs of what /stop stopped, after the commit
+    own_work_runs_stop(m.get("run_ids"))     # W1 piece 4: the runs of what /stop stopped, after the commit
     return result
 
 
@@ -39861,10 +39861,10 @@ def person_route(account, acc, person, m, t0, hit):
     if own_work_command(m) and own_work_on():
         # W1 piece 2 (3.2): /stop, read with no AI turn and before every other check of this function but a block and
         # an agent that is not on the list, so that nothing that keeps a message from the agent keeps a person from
-        # stopping its work for them; its runs end after the caller's block (chat_inbound,
-        # teams_person_links.link_inbound), from m["own_work_ends"]
-        m["own_work_ends"] = []
-        m["refusal"] = own_work_command_rows(person, agent, t0, m["own_work_ends"], own_work_command(m))
+        # stopping its work for them; its runs end after the caller's commit (own_work_runs_stop in chat_inbound and in
+        # teams_person_links.link_inbound), from m["run_ids"], the ids of the run tasks
+        m["run_ids"] = []
+        m["refusal"] = own_work_command_rows(person, agent, t0, m["run_ids"], own_work_command(m))
         fixed_once(account, m["chat"], m["refusal"], t0, person["id"])
         return "stored"
     refusal = conversation_refusal(agent, person)
@@ -44001,11 +44001,18 @@ OWN_WORK_ANSWER_CODES = ("unknown", "answered", "changed", "paused", "slow", "he
 # the codes of a Stop (the Started card's, or a stop offer's): the person's control, which neither the link's rate nor
 # its hold keeps back
 OWN_WORK_STOP_CODES = ("unknown", "answered", "changed", "paused")
-# W1 piece 1's and B5's names that W1 piece 2 calls (b5-w1-seam.md; area-needs/w1-record), and W1 piece 3's run
-# (w1_run_rows, area-needs/w1-run): W1 is on only where the hub has each of them, so a hub without one of those pieces
-# has no path to a name that is not there, and B5's switch alone never starts work that no run carries out
+# W1 piece 1's and B5's names that W1 piece 2 calls (b5-w1-seam.md; area-needs/w1-record), W1 piece 3's run
+# (w1_run_rows, area-needs/w1-run) and W1 piece 4's ends (Hub core's w1_retire_rows and w1_runs_end, and its tick's
+# w1_runs_sweep, which ends each open run whose duty, person or pair no longer qualifies; nothing here calls it): W1 is
+# on only where the hub has each of them, so a hub without one of those pieces has no path to a name that is not there,
+# and B5's switch alone never starts work that no run carries out or that no end can stop
 OWN_WORK_SEAMS = ("people_apart", "locked_form_refusal", "w1_duty_target", "w1_duty_rows", "duty_state_change_rows",
-                  "w1_run_rows")
+                  "w1_run_rows", "w1_retire_rows", "w1_runs_end", "w1_runs_sweep")
+OWN_WORK_STOP_REASON = "stopped by the person"      # W1 piece 4: the reason of the runs that the person's stop ends
+# The owner's yes to the words that W1 shows people (cards W1-E3 and W1-E4 of w1-own-work.md 8.1: /stop's answers,
+# /help's line and the chat apps' line of replies that wait). W1 stays off while it is False. It turns True only in
+# the commit that carries that yes, which names the record of the owner's own words; no other commit changes it.
+OWN_WORK_WORDS_YES = False
 
 
 def own_work_hash(key, kind, options, work):
@@ -44049,10 +44056,13 @@ OWN_WORK_DRAFTS = "SELECT COUNT(*) n FROM acts WHERE conversation=? AND kind='dr
 
 
 def own_work_on():
-    """W1's switch: B5's people_apart() (b5-w1-seam.md, point 1), on a hub that has each name of OWN_WORK_SEAMS. A hub
-    that lacks one of them (B5 piece 1 or 4, W1 piece 1 or 3) has W1 off, fail closed: no offer, no press that
-    starts, no /stop and no line in /help, and no path reaches a name that is not there."""
-    return all(name in globals() for name in OWN_WORK_SEAMS) and people_apart()
+    """W1's switch: B5's people_apart() (b5-w1-seam.md, point 1), on a hub that has each name of OWN_WORK_SEAMS, with
+    the owner's yes to W1's words (OWN_WORK_WORDS_YES) and P2's mail choice live (mail_live: a person chooses how the
+    mail of their work goes before a run sends any). A hub that lacks one of them (B5 piece 1 or 4, W1 piece 1, 3 or
+    4) has W1 off, fail closed: no offer, no press that starts, no /stop and no line in /help, and no path reaches a
+    name that is not there. So B5's switch alone never turns W1 on."""
+    return OWN_WORK_WORDS_YES and all(name in globals() for name in OWN_WORK_SEAMS) and mail_live() and \
+        people_apart()
 
 
 def own_work_for(agent):
@@ -44241,28 +44251,50 @@ def own_work_runs(duty_id):
                      f"{OPEN_TASK} ORDER BY id", (duty_id,))
 
 
-def own_work_stop_rows(act_id, duty_id, person, by, t0, note, ends):
-    """Inside the caller's block: the person's W1 duty `duty_id` retires (W1 piece 1's duty_state_change_rows), the
-    acts that stand for it end (its own_work_stop act and each open stop offer that names it, but `act_id`, the one
-    that the person pressed), and its open runs go into `ends`, which the caller ends after its commit (section 5,
-    "Ends": a task's end commits). The duty is retired from this block on, so no session start of a run gets a new
-    credential in between."""
-    in_transaction("own_work_stop_rows")
-    r = DB.execute("SELECT * FROM responsibilities WHERE id=?", (duty_id,)).fetchone()
-    if r is None or r["state"] == "retired":
-        return
-    duty_state_change_rows(r, "retire", by, t0, note)
+def own_work_acts_end_rows(act_id, duty_id, person, t0):
+    """Inside the caller's block: the acts that stand for the person's W1 duty `duty_id` end, its own_work_stop act
+    and each open stop offer that names it, but `act_id` (the one that the person pressed, or None)."""
+    in_transaction("own_work_acts_end_rows")
     DB.execute("UPDATE acts SET state='ended', at=? WHERE person=? AND state='open' AND id<>? AND "
                "((kind='own_work_stop' AND started=?) OR (kind='own_work' AND json_extract(work, '$.duty')=?))",
                (t0, person["id"], act_id or "", duty_id, duty_id))
-    ends.extend(own_work_runs(duty_id))
 
 
-def own_work_runs_end(rows, why="the person stopped this work"):
-    """After the block that retired W1 duties: their open runs end, as a requester's cancel ends a task
-    (removed_conversation_tasks_end, which person_scope_done uses too). Committing; nothing for no rows."""
-    if rows:
-        removed_conversation_tasks_end(rows, why)
+def own_work_retire_rows(t0, cause, duty, person, agent, by):
+    """Inside the caller's block: W1 piece 4's one end of a person's stop of their W1 duty `duty` with `agent` (cause
+    "stop" for /stop, "press" for the card's Stop), with no line to the person and no draft ended (design 5: their own
+    Stop): Hub core's w1_retire_rows, which gives the ids of the duty's open runs. A Stop is the person's control at
+    every moment, so a press reaches here on a hub where W1 is off too. Until Hub core's half is on main (then this
+    fallback goes), a hub without w1_retire_rows retires the duty through W1 piece 1's own rows, with the note that
+    Hub core's end writes, and gives the ids of its open runs (own_work_runs)."""
+    retire = globals().get("w1_retire_rows")    # a name of OWN_WORK_SEAMS: no file binds it until Hub core's half lands
+    if retire is not None:
+        return retire(t0, cause, duty_ids=[duty], person=person["id"], agent=agent, by=by, tell=False,
+                      end_drafts=False)
+    in_transaction("own_work_retire_rows")
+    r = DB.execute("SELECT * FROM responsibilities WHERE id=? AND person=? AND agent=?",
+                   (duty, person["id"], agent)).fetchone()
+    if r is None or r["state"] == "retired":
+        return []
+    duty_state_change_rows(r, "retire", by, t0, "stopped by /stop" if cause == "stop" else f"stopped by {by}'s press")
+    return [t["id"] for t in own_work_runs(duty)]
+
+
+def own_work_runs_stop(run_ids):
+    """After the commit of the block in which a person's stop retired their W1 duties: those duties' open runs end
+    with OWN_WORK_STOP_REASON, through Hub core's w1_runs_end, which takes LOCK itself. Until Hub core's half is on
+    main (then this fallback goes), a hub without it ends them as a requester's cancel ends a task
+    (removed_conversation_tasks_end). Committing; nothing for no ids."""
+    if not run_ids:
+        return
+    end = globals().get("w1_runs_end")      # a name of OWN_WORK_SEAMS: no file binds it until Hub core's half lands
+    if end is not None:
+        end(run_ids, OWN_WORK_STOP_REASON)
+        return
+    with LOCK:
+        rows = read_rows(f"SELECT * FROM tasks WHERE id IN ({','.join('?' * len(run_ids))}) AND {OPEN_TASK}",
+                         tuple(run_ids))
+        removed_conversation_tasks_end(rows, OWN_WORK_STOP_REASON)
 
 
 def own_work_word(act, option):
@@ -44298,7 +44330,8 @@ def own_work_before(key, option, hash_, person, t0):
 def own_work_press(act, option, via, person, t0, day, own, place=None):
     """Inside act_press_rows' transaction, under LOCK, after its Pause all (P1's rule 11: before every other check): a
     press of an own_work or own_work_stop act (2.2). own: {"hash": what the app sent, "target": own_work_before's
-    answer, "ends": a list into which a Stop puts the runs that the caller ends after its commit}. (code, None): "ok",
+    answer, "run_ids": a list into which a Stop puts the ids of its runs, which the caller ends after its commit
+    with own_work_runs_stop}. (code, None): "ok",
     or the code of the first check that fails, in order: `place`, the code of the place's own check (the link's rate
     or hold), which holds no Stop (the person's control); a press from no app link, or from a link whose app did not
     name own_work in its last `list`, an option that the act does not have, an act that ended (`unknown`); an act that
@@ -44312,7 +44345,9 @@ def own_work_press(act, option, via, person, t0, day, own, place=None):
     - Start: the hub writes the duty from the act's fixed fields (W1 piece 1's w1_duty_rows: the row, its watch, its
       history and the manager's notice, the limits counted again), the act's `started`, the hub's own Stop of the
       duty (an own_work_stop act on the same message), and one line of the hub's for the conversation's session;
-    - Stop (the Started card's, or a stop offer's): the duty retires and its runs go into `ends`, with one line;
+    - Stop (the Started card's, or a stop offer's): the acts that stand for the duty end, the duty retires through
+      W1 piece 4's one end (w1_retire_rows, cause "press", by the person), and its runs go into `run_ids`, with one
+      line;
     - Not now and Keep going: the answer only."""
     in_transaction("own_work_press")
     word = own_work_word(act, option)
@@ -44372,8 +44407,13 @@ def own_work_press(act, option, via, person, t0, day, own, place=None):
         line = (f"[hub] {name} pressed Start on your offer in {cm_ref(act['cm'])}: {rref(r['id'])} is set. Its runs "
                 f"are tasks of this conversation.")
     elif word == "stop":
-        own_work_stop_rows(act["id"], duty, person, by, t0, f"stopped by {by}'s press", own.setdefault("ends", []))
-        line = f"[hub] {name} pressed Stop in {cm_ref(act['cm'])}: {rref(duty)} is stopped, and its open run ends."
+        # W1 piece 4's one end, as /stop's (cause "press": its note in the duty's history names the person's press);
+        # its runs' ids go into `run_ids`, which the caller ends after its commit (own_work_runs_stop). No own_work_on
+        # comes first: a Stop is the person's control on a hub where W1 is off too
+        own_work_acts_end_rows(act["id"], duty, person, t0)
+        own.setdefault("run_ids", []).extend(own_work_retire_rows(t0, "press", duty, person, agent, by))
+        line = (f"[hub] {name} pressed Stop in {cm_ref(act['cm'])}: {rref(duty)} is stopped, and a run of it that "
+                f"is open now ends.")
     if line is not None:
         # the hub's line for the conversation's session (3.1 step 6): the record of the press (P1 rule 6), read at the
         # session's next read with the person's next message (conversation_read), and it wakes nobody: the card
@@ -44421,16 +44461,20 @@ def own_work_command(m):
     return word if word in OWN_WORK_COMMANDS else None
 
 
-def own_work_command_rows(person, agent, t0, ends, word="/stop"):
+def own_work_command_rows(person, agent, t0, run_ids, word="/stop"):
     """Inside person_route's transaction: /stop of a person to an agent (3.2), which the hub reads with no AI turn.
-    Each W1 duty of theirs with that agent retires, with the acts that stand for it, and its open runs go into `ends`,
-    which chat_inbound and link_inbound end after their blocks. The answer: one line for each duty, or one line that
-    says there is none; in Spanish for /detener and /parar (8.1)."""
+    Each W1 duty of theirs with that agent retires through W1 piece 4's one end (Hub core's w1_retire_rows, cause
+    "stop", by the person): with no line to the person, who reads /stop's own answer, and with no draft ended, as
+    design 5 has it for their own Stop (the card's Stop press takes the same end, cause "press"). The acts that stand
+    for it end here, and the ids of its open run tasks go into `run_ids`, which chat_inbound and link_inbound end after
+    their commits (w1_runs_end). The answer: one line for each duty, or one line that says there is none; in Spanish
+    for /detener and /parar (8.1)."""
     in_transaction("own_work_command_rows")
     said, lang = [], "en" if word == "/stop" else "es"
     shown = agent_display(agent)
     for d in own_work_duties(person["id"], agent):
-        own_work_stop_rows(None, d["started"], person, f"P-{person['id']}", t0, f"stopped by {word}", ends)
+        own_work_acts_end_rows(None, d["started"], person, t0)
+        run_ids.extend(own_work_retire_rows(t0, "stop", d["started"], person, agent, f"P-{person['id']}"))
         said.append(OWN_WORK_STOPPED[lang].format(agent=shown, what=mask_secrets(d["work"]["what"])))
     return "\n".join(said) or OWN_WORK_NONE[lang].format(agent=shown)
 
@@ -44439,8 +44483,8 @@ def own_work_list(person, agent):
     """The first read of a conversation's session (3.3, "List"): the person's W1 duties with this agent, so that the
     agent can offer a stop of one; "" when they have none. It names the agent's own_work only where its reply has it
     (own_work_for; elsewhere the hub refuses the field), and /stop only where the hub reads it (own_work_on; elsewhere
-    it reaches the agent as words). With W1 off, it says that none of the work runs now (w1_gate holds each run).
-    Reads only."""
+    it reaches the agent as words). With W1 off, it says that none of the work runs now (w1_gate holds each run), and
+    names the card's Stop, which works on a hub where W1 is off too (own_work_press). Reads only."""
     rows = own_work_duties(person["id"], agent)
     if not rows:
         return ""
@@ -44453,7 +44497,8 @@ def own_work_list(person, agent):
                      + (" (paused)" if d["duty_state"] == "paused" else ""))
     stop = ('To offer a stop of one, reply with own_work {"duty": "R-<id>", "stop": true}; they can also send /stop.'
             if own_work_for(agent) else "They can stop one with /stop; you cannot offer a stop." if own_work_on()
-            else "None of it runs now, and you cannot offer a stop of one.")
+            else "None of it runs now, and you cannot offer a stop of one; they can stop one with Stop on its card "
+                 "in the Founderizer app.")
     return (f"\n\nWork that you do by yourself for {' '.join(person['name'].split())}, which they started with a "
             f"press in the Founderizer app. {stop}\n" + "\n".join(lines))
 
