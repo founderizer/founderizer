@@ -1,6 +1,7 @@
 """Deterministic checks of the chat apps bridge (channels.py) against local stand-ins of section 15 of CHAT-APPS.md:
 a Gateway WebSocket server, Discord's REST API, the hub's /bridge routes and wa-link. No network, no ~/.fleet."""
 import base64
+import contextlib
 import hashlib
 import http.server
 import io
@@ -11,6 +12,7 @@ import shlex
 import shutil
 import socket
 import socketserver
+import ssl
 import stat
 import struct
 import subprocess
@@ -19,6 +21,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import types
 import unittest
 import urllib.parse
 import urllib.request
@@ -2635,6 +2638,40 @@ class Functions(unittest.TestCase):
             channels.download(f"http://127.0.0.1:{port}/f", 1)
         self.assertEqual((missed.exception.code, missed.exception.why), ("download", "not done in 1 s"))
         self.assertLess(time.monotonic() - at, 2.5, "the watch came late")    # each read's own end is at 4 s
+
+    def test_a_stop_from_another_thread_never_lets_the_bots_token_leave_as_clear_text(self):
+        """SSLSocket.shutdown drops its TLS state and then ends the connection. Believable bug: the stop of a Discord
+        gateway or of a Telegram poll uses it, and what the other thread sends between the two steps (an identify, a
+        request line) leaves with the bot's token as clear text."""
+        def gateway(sock):
+            ws = channels.WebSocket.__new__(channels.WebSocket)
+            ws.sock, ws.wlock = sock, threading.Lock()
+            ws.abort()
+
+        def poll(sock):
+            one = channels.TelegramPoll()
+            one.set(types.SimpleNamespace(sock=sock))
+            one.close()
+        for stop in (gateway, poll):
+            with self.subTest(stop.__name__):
+                ours, theirs = socket.socketpair()
+                self.addCleanup(theirs.close)
+                line = ssl.create_default_context().wrap_socket(ours, server_hostname="api.test",
+                                                                do_handshake_on_connect=False)
+                self.addCleanup(line.close)
+                line.settimeout(0)
+                end = socket.socket.shutdown
+
+                def sends(sock, how):
+                    with contextlib.suppress(OSError):
+                        line.send(b"bot-token-example")
+                    end(sock, how)
+                with patch.object(socket.socket, "shutdown", sends):
+                    stop(line)
+                theirs.settimeout(15)
+                sent = theirs.recv(65536)
+                self.assertTrue(sent, "the test's send did not reach the peer")
+                self.assertNotIn(b"bot-token-example", sent)
 
     def test_split_parts(self):
         self.assertEqual(channels.split_parts("short", 2000), ["short"])

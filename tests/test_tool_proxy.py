@@ -565,6 +565,30 @@ class Web(unittest.TestCase):
             self.assertEqual(proxy.fetch(self.base + "/200"), (502, "text/plain", REFUSAL))
 
 
+class Stop(unittest.TestCase):
+    def test_a_request_never_leaves_as_clear_text_while_another_thread_stops_its_connection(self):
+        """SSLSocket.shutdown drops its TLS state and then ends the connection. Believable bug: the stop uses it, and a
+        request that another thread sends between the two steps leaves with its key as clear text."""
+        import tool_proxy
+        ours, theirs = socket.socketpair()
+        self.addCleanup(theirs.close)
+        line = ssl.create_default_context().wrap_socket(ours, server_hostname="mcp.test", do_handshake_on_connect=False)
+        self.addCleanup(line.close)
+        line.settimeout(0)
+        end = socket.socket.shutdown
+
+        def stopped(sock, how):
+            with contextlib.suppress(OSError):
+                line.send(b"Authorization: Bearer key")
+            end(sock, how)
+        with patch.object(socket.socket, "shutdown", stopped):
+            tool_proxy.shutdown(line)
+        theirs.settimeout(15)
+        sent = theirs.recv(65536)
+        self.assertTrue(sent)
+        self.assertNotIn(b"Bearer", sent)
+
+
 class Duplex(unittest.TestCase):
     def test_remote_connect_timeout_has_a_transport_error_for_the_call(self):
         import io

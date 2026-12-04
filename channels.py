@@ -935,6 +935,14 @@ def _mask(data, key):
     return (int.from_bytes(data, "big") ^ int.from_bytes((key * (n // 4 + 1))[:n], "big")).to_bytes(n, "big")
 
 
+def end_connection(sock):
+    """End the connection of another thread's socket, so that its recv or send ends at once. It is the plain socket's
+    shutdown, also for TLS: SSLSocket.shutdown first drops its TLS state, and what the other thread sends in that moment
+    would leave as clear text, with the bot's token."""
+    with contextlib.suppress(OSError):
+        socket.socket.shutdown(sock, socket.SHUT_RDWR)
+
+
 class WebSocket:
     """A small client: masked frames, ping and pong, close codes and fragmented messages. recv() runs in one thread;
     send() can run in any thread; abort() from another thread ends a recv() that waits."""
@@ -1071,14 +1079,9 @@ class WebSocket:
     def abort(self):
         """Drop the connection without a close frame (Discord can then resume the session)."""
         self.closed = True
-        try:
-            self.sock.shutdown(socket.SHUT_RDWR)
-        except (OSError, AttributeError):
-            pass
-        try:
+        end_connection(self.sock)
+        with self.wlock, contextlib.suppress(OSError):     # no send is at this descriptor, whose number is free then
             self.sock.close()
-        except OSError:
-            pass
 
 
 # ---------------------------------------------------------------- accounts
@@ -2334,8 +2337,7 @@ class TelegramPoll:
             conn = self.conn
         sock = getattr(conn, "sock", None)
         if sock is not None:
-            with contextlib.suppress(OSError):
-                sock.shutdown(socket.SHUT_RDWR)
+            end_connection(sock)
 
 
 def telegram_call(base, token, method, body=None, timeout=20, poll=None):

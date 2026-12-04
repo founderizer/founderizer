@@ -529,8 +529,10 @@ def destination(url, permit, wait=TIMEOUT):
 
 
 def shutdown(sock):
+    """End the connection of another thread. The plain socket's shutdown, also for TLS: SSLSocket.shutdown first drops
+    its TLS state, and a send of the other thread in that moment would leave as clear text, its headers too."""
     with contextlib.suppress(OSError):
-        sock.shutdown(socket.SHUT_RDWR)
+        socket.socket.shutdown(sock, socket.SHUT_RDWR)
 
 
 @contextlib.contextmanager

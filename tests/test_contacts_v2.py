@@ -453,6 +453,29 @@ class Conversations(Base):
         self.assertEqual(self.task(first["id"])["state"], "completed")
         self.assertIsNone(self.conversation_task(cid))
 
+    def test_a_line_for_a_person_opens_its_task_when_the_agent_can_chat(self):
+        """The hub has a line for Pat (a run of Pat's work did not start) while the agent is off. It opened the task
+        "Answer Pat", which no session of an agent that is off ends, and the owner could not delete the agent. With no
+        task at all, the session that reads the line later has no task tools, and none of what the agent holds."""
+        cid = self.says(PAT, "Please rebuild the October export.")["conversation"]
+        hub.conversation_start("studio", cid)
+        self.ok("read_messages", self.context(cid))
+        self.ok("reply", self.context(cid), text="Done.", in_reply_to="CM-1")
+        hub.TEAM["agents"]["studio"]["active"] = False
+        with hub.LOCK, hub.transaction():
+            line = hub.conversation_post_rows(hub.read_row("SELECT * FROM conversations WHERE id=?", (cid,)),
+                                              "[hub] Your work for Pat did not start this time. Tell Pat.", hub.now())
+        self.assertIsNone(self.conversation_task(cid))
+        self.assertIsNone(hub.remove_refusal(hub.TEAM, "studio"))
+        hub.TEAM["agents"]["studio"]["active"] = True           # on again: the next session reads the line
+        hub.conversation_start("studio", cid)
+        read = self.ok("read_messages", self.context(cid))
+        self.assertIn("Your work for Pat did not start this time.", read)
+        self.assertIn("WHAT YOU HOLD IN THIS SESSION", read)
+        self.assertEqual(self.conversation_task(cid)["source_message"], line)
+        self.ok("reply", self.context(cid), text="It did not start today.", in_reply_to=f"CM-{line}")
+        self.assertIsNone(self.conversation_task(cid))
+
     def test_work_and_questions_under_a_lead_join_the_leads_one_task_with_no_limit(self):
         """Plan P9.11: as a wake, a case and a review do, the work of a conversation is a subtask of the lead's one
         task for its team's results; and no number of open ones of a conversation is refused."""

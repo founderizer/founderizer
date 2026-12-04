@@ -41481,6 +41481,13 @@ def conversation_read(agent):
                  + (f" AND {seen}" if seen else "")
                  + " ORDER BY id", (conv["id"], *seen_args))
         works = conversation_works(person, agent)
+        # a line of the hub that came while the agent could not chat has no task yet (conversation_post_rows)
+        waited = [r["id"] for r in rows if r["who"] == "action" and r["event"] and not is_conversation_task(
+            read_row("SELECT source_message FROM tasks WHERE id=?", (r["task"],)))] if works else []
+        if waited and conversation_refusal(agent, person) is None:
+            with transaction():
+                for cm in waited:
+                    conversation_task_rows(conv, person, cm, now())
         t = conversation_task(conv["id"]) if works else None
         says = q("SELECT * FROM events WHERE agent=? AND task=? AND kind='say' AND read_at IS NULL ORDER BY id",
                  (agent, t["id"])) if t else []
@@ -43788,7 +43795,9 @@ def conversation_post_rows(conv, text, t0, task=None):
     """Inside the caller's transaction: a line that the hub writes into a conversation for its agent's session to read
     (who `action`, with its signal): a task's result. It is never the owner's and never the person's: its header says
     Fleet. A paused conversation keeps it and wakes nobody. In a conversation with the agent's tools it opens a
-    conversation task, because telling the person is work of that session. Returns its id."""
+    conversation task, because telling the person is work of that session. While the agent cannot chat (it is off, say)
+    it opens none, because no session would end it and the owner could not delete the agent ("has open tasks"): the line
+    waits with its signal, and a read when the agent can chat opens the task (conversation_read). Returns its id."""
     in_transaction("conversation_post_rows")
     cm = DB.execute("INSERT INTO conversation_messages(id,conversation,who,text,created,task,scope_person) "
                     "VALUES(?,?,?,?,?,?,NULL)",         # a line of the hub's, of work that held more: no mark
@@ -43797,7 +43806,8 @@ def conversation_post_rows(conv, text, t0, task=None):
         DB.execute("UPDATE conversation_messages SET event=? WHERE id=?",
                    (conversation_signal(conv["agent"], conv["id"], t0), cm))
         person = read_row("SELECT * FROM people WHERE id=?", (conv["person"],))
-        if conversation_works(person, conv["agent"]):
+        if conversation_works(person, conv["agent"]) and (
+                conversation_task(conv["id"]) or conversation_refusal(conv["agent"], person) is None):
             conversation_task_rows(conv, person, cm, t0)
     DB.execute("UPDATE conversations SET last=? WHERE id=?", (t0, conv["id"]))
     return cm
