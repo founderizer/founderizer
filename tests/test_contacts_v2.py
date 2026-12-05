@@ -1112,18 +1112,20 @@ class Conversations(Base):
                                                          "output": listed})):
             hub.ins("INSERT INTO thread_events(task,attempt,session,seq,ts,type,data,created) VALUES(?,1,'s',?,?,?,?,?)",
                     (work["id"], seq, hub.now(), kind, json.dumps(data), hub.now()))
-        # ... and two as the helper cuts them at their limit (clean_record): a tool's answer at 800 characters that ends
-        # inside the hub's sentence about her, and a prompt at 4,000 that ends inside the list of people
+        # ... and three as the helper cuts them at their limit (clean_record): a tool's answer at 800 characters that
+        # ends inside the hub's sentence about her, a prompt at 4,000 that ends inside the list of people, and a tool's
+        # answer that ends inside the writer of an artifact's row (page_format_rows)
         said = hub.q1("SELECT details FROM tasks WHERE id=?", (work["id"],))["details"].split("\n\n", 1)[1]
         head = f"This work comes from conversation C-{cid} with Ana Qu"
         listed = f"PEOPLE ON YOUR LIST, whose role has tools on: Pat (P-{self.pat['id']}, peer), Ana Qu"
-        for seq, limit, record, text, fits in ((4, 800, {"type": "tool_call_update", "tool_call_id": "c4",
-                                                         "status": "completed"}, "output", head),
-                                               (5, 4000, {"type": "user_message"}, "text", listed)):
+        row = "  october (rev 1, by Ana Qu"
+        answer = {"type": "tool_call_update", "tool_call_id": "c4", "status": "completed"}
+        for seq, limit, record, text, fits in ((4, 800, answer, "output", said[:len(head)]),
+                                               (5, 4000, {"type": "user_message"}, "text", listed),
+                                               (6, 800, answer, "output", row)):
             filler = "Earlier: " + "z" * (limit - len(fits) - len("Earlier: ") - 1) + " "
-            whole = filler + (said if seq == 4 else listed[:-2] + f"Quintero (P-{ana['id']}, peer). They are people.")
-            r = hub.clean_record(dict(record, seq=seq, ts=hub.now(), **{text: whole[:limit]}))
-            self.assertTrue(r[3][text].endswith(("with Ana…", ", Ana…")), r[3][text][-40:])
+            r = hub.clean_record(dict(record, seq=seq, ts=hub.now(), **{text: filler + fits}))
+            self.assertTrue(r[3][text].endswith(("with Ana…", ", Ana…", "by Ana…")), r[3][text][-40:])
             hub.ins("INSERT INTO thread_events(task,attempt,session,seq,ts,type,data,created) VALUES(?,1,'s',?,?,?,?,?)",
                     (work["id"], seq, r[1], r[2], json.dumps(r[3]), hub.now()))
         own = self.conversation_task(cid)["id"]

@@ -5,6 +5,7 @@ call. The helper's conf is this file's own, so no agent of the live team.json is
 """
 import ast
 import glob
+import json
 import os
 import pwd
 import re
@@ -231,6 +232,41 @@ class TaskLessMessage(unittest.TestCase):
         runner_io.State(folder, "claude").set(state="idle")         # its runner: between two turns
         self.helper("manager", []).handle_events([self.event()])
         self.assertEqual([w for w, _ in self.typed], ["manager"])
+
+    def test_the_managers_helper_routes_only_the_answer_window(self):
+        """U12 (B5's way up): the manager's helper has its standing session and the window of one answer task. Only a
+        message with the hub's window key goes to that window; a message about a worker's task, whose `task` is a T-<id>
+        too, still reaches the standing session. And the turn end of the answer window (here a locked Codex session,
+        whose one record is the runner's own file) reaches the hub's /helper/events. The bugs: the standing session
+        loses its results, or a question waits for ever at an answer session that ended its turn with no answer."""
+        session, home = str(uuid.uuid4()), tempfile.mkdtemp(prefix="fleet-answer-window-")
+        self.addCleanup(shutil.rmtree, home, ignore_errors=True)
+        for window in ("manager", "T-41"):
+            folder = fleet.runner_folder("x", window)
+            self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+            runner_io.State(folder, "claude").set(state="idle")
+        helper = self.helper("manager", ["manager", "T-41"])
+        helper.handle_events([{"id": 4, "kind": "say", "task": "T-41", "window": "T-41", "extra": {}}])
+        self.assertEqual(self.typed, [("T-41", 'New fleet messages. Call read_messages(task_id="T-41") now.')])
+        self.typed.clear()
+        helper.handle_events([{"id": 5, "kind": "say", "task": "T-7", "extra": {}}])
+        self.assertEqual([w for w, _ in self.typed], ["manager"])
+
+        def windows(*args, **kw):
+            said = {"list-windows": f"manager\t{uuid.uuid4()}\n"}.get(args[0], "")
+            if "@fleet_attempt" in args[-1]:
+                said = f"manager\t\t{uuid.uuid4()}\t\t\nT-41\tg1:1\t{session}\tnone\tlocked\n"
+            return subprocess.CompletedProcess(args, 0, said, "")
+        os.mkdir(os.path.join(home, ".fleet"))
+        with open(os.path.join(home, ".fleet", f"screen-{session}.jsonl"), "w", encoding="utf-8") as f:
+            f.write(json.dumps({"timestamp": 1.0, "method": "turn/completed",
+                                "params": {"turn": {"id": "u1", "status": "completed"}}}) + "\n")
+        helper.tailer.home = home
+        with patch.object(fleet, "tmux", windows), patch.object(fleet, "http", return_value=(200, {})) as http:
+            helper.tailer.scan()
+        posts = [c.args[2] for c in http.call_args_list if c.args[:2] == ("POST", "/helper/events/x")]
+        self.assertEqual({p["task"] for p in posts}, {"T-41"})
+        self.assertIn("result", [e["type"] for p in posts for e in p["events"]])
 
 
 class OwnFolder(unittest.TestCase):
@@ -573,6 +609,51 @@ class ChatDelivery(unittest.TestCase):
                 patch.object(fleet.time, "monotonic", return_value=time.monotonic() + 60):
             self.helper.handle_events([event])
         self.helper.report_start.assert_called_once_with("T-5", "no checkout")
+
+    def test_the_hub_hears_each_failed_start_of_an_answer_session_that_counts(self):
+        """The helper tries a start that failed again and again, and the hub hears of one cause once, as it tells the
+        task's requester. Of an answer session (B5's way up) it hears each try that counts, with its attempt, from both
+        handlers of an event, as nobody but the hub can send that question on (hub.answer_start_failed): at once when
+        the start's own command is refused, and only at the longest wait for a fault that can pass, as a hub that gave
+        no credential, or a Mac that did not renew its sign-in; a start that waits for an install never counts. The bug:
+        a person's question waits for ever at a holder whose every start is refused, or leaves a healthy one after 15
+        seconds."""
+        self.helper.report_start.side_effect = lambda *told: fleet.Helper.report_start(self.helper, *told)
+        event = lambda n, **more: {"id": n, "kind": "task", "task": f"T-{n}", "text": "",          # noqa: E731
+                                   "extra": dict({"generation": "g1", "attempt": 2}, **more)}
+        answer, other = event(5, shell_off={"answer": True, "locked": True}), event(6)
+        steps = {"start_refusal": None, "programs_wait": None, "closed_start": None, "session_credential": "credential",
+                 "session_env": {}, "mint_tokens": {}, "session_command": "claude", "mac_task_box": "claude"}
+        at = [time.monotonic()]
+
+        def told(step, error, tries):           # what the hub hears when each start fails at this step
+            self.helper.start_waits.clear()
+            fleet.http.reset_mock()
+            mocks = {name: unittest.mock.Mock(return_value=value) for name, value in steps.items()}
+            mocks[step].side_effect = error
+            with patch.multiple(fleet, **mocks), patch.object(self.helper, "sync_checkout"), \
+                    patch.object(self.helper, "runs", return_value={}), \
+                    patch.object(fleet.time, "monotonic", side_effect=lambda: at[0]):
+                for n in range(tries):
+                    if n % 2:
+                        self.helper._run_window_event("T-5", answer)
+                    else:
+                        self.helper.handle_events([answer, other])
+                    at[0] += 301
+            return [(c.args[1].rpartition("/")[2], c.args[2]) for c in fleet.http.call_args_list
+                    if c.args[1].startswith("/helper/dialog/")]
+
+        def said(why, *counted):
+            return [("T-5" if n == 5 else "T-6", dict({"kind": "start_failed", "reason": why},
+                                                      **({"tried": True, "attempt": 2} if counts else {})))
+                    for n, counts in counted]
+        self.assertEqual(told("programs_wait", fleet.Installing("it installs"), 7),
+                         said("it installs", (5, False), (6, False)))
+        for step in ("session_credential", "mac_task_box"):
+            self.assertEqual(told(step, fleet.Refused(f"503 at {step}"), 7),        # its 6th wait: 300 s
+                             said(f"503 at {step}", (5, False), (6, False), (5, True), (5, True)))
+        self.assertEqual(told("session_command", fleet.Refused("no such form"), 2),
+                         said("no such form", (5, True), (6, False), (5, True)))
 
     def test_a_tmux_that_stays_broken_is_told_for_a_task_when_its_wait_is_the_longest(self):
         """A list that tmux does not give one time says nothing, and the hub hears of no failed start. A tmux that

@@ -487,7 +487,14 @@ FEATURES = ["trigger_check", "agent_setup", "trigger_code", "screen_model", "age
             # W1 4 (designs/w1-own-work.md): a closed task start whose hub start says "knowledge": false, a run of a
             # duty with a person, has no knowledge file in its system prompt (fleet.closed_task_command); the hub
             # starts no such run on a helper without it (hub.W1_LOCKED)
-            "closed_no_knowledge"]
+            "closed_no_knowledge",
+            # B5's way up: the answer task of a person's question starts with nothing of its holder's own in its start
+            # (fleet.answer_start, closed_parts), and the manager's helper runs it in a window of its own, which the
+            # hub's window key names; the hub gives a question to no holder whose helper lacks it (hub.ANSWER_FEATURE)
+            "answer_form",
+            # a locked session of a runtime of CLOSED_APP_SERVER starts as a task here too: on a Mac only once the box
+            # of its task sessions takes it (fleet.locked_task_starts); without it such a holder gets no answer task
+            "locked_tasks"]
 # ---------------------------------------------------------------- the host list
 #
 # The host list of an agent whose Shell box is off and whose Web box is on (team.json "web_hosts"): the hosts on which
@@ -5874,8 +5881,9 @@ class Lifecycle:
                  platform_name=sys.platform, home=None, vault=None, probe=None, models=codex_model_list, legacy=None,
                  switch=None, which=None, monotonic=time.monotonic, runtimes_busy=None, say=print, slow_file=None,
                  floor=None, read_key=None, ended=None, releases=None, places=None, hub=None, kit_lock=None,
-                 locked_held=None):
+                 locked_held=None, features=None):
         self.kit, self.agent, self.conf, self.post, self.busy = kit, agent, conf, post, busy
+        self.features = features        # the features of its status (fleet.helper_features); None: each of FEATURES
         # (version) -> why the helper holds that version of the locked Codex form back from its status, or None
         # (fleet.Helper.locked_held); None: no hold, as for the server service's readings
         self.locked_held = locked_held
@@ -6258,7 +6266,7 @@ class Lifecycle:
                 "runtimes": said,
                 # one OS user for each agent: the hub compares the uids of a machine's agents (hub.os_user_found)
                 "access": dict(self.access(), user=pwd.getpwuid(os.getuid()).pw_name, uid=os.getuid()),
-                "update": update, "features": list(FEATURES),
+                "update": update, "features": list(FEATURES if self.features is None else self.features),
                 # the versions of each runtime's locked app-server form that this helper's code starts (its own
                 # table's closed_versions) and its machine can start now: the hub sends a closed session to it only
                 # at a version of this list

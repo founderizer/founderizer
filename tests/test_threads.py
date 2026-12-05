@@ -1867,6 +1867,10 @@ class PrimaryRunnerTasks(unittest.TestCase):
         self.assertEqual(tailer.feed(("T-9", "gen1", 1, OTHER, "codex_app")).translator.runtime, "codex_app")
         browser = tailer.feed(("T-9", "gen1", 1, OTHER, "codex_app", "browser"))
         self.assertEqual((browser.translator.runtime, browser.runner), ("codex", True))
+        # A locked Codex session saves no thread (locked_runner.py): its runner's file is its one source.
+        locked = tailer.feed(("T-9", "gen1", 1, OTHER, "codex_app", "locked"))
+        self.assertEqual((locked.translator.runtime, locked.runner, locked.translator.requested),
+                         ("codex_app", False, {"model": "gpt-6-luna", "effort": "medium"}))
 
     def test_a_session_in_the_runner_is_found_by_the_thread_that_its_runner_names(self):
         """Architecture item R18: a Codex session in screen_runner.py has no marker in its prompt. Its runner writes

@@ -1736,9 +1736,7 @@ SERVER_FEATURES = {"job_heartbeat", "server_names", "rename_key"}
 # by a wait until then: step (c) of who reads the configuration ref (UI-API.md 1.401) waits for each live machine to
 # name config_keyed (hub.CODE_FEATURE), which a helper and a server service report only once every fetch path of theirs
 # carries a key (the branch config-head, lifecycle.config_keyed); while none reports it, step (c) does not begin.
-# answer_form (hub.ANSWER_FEATURE, B5's way up): the hub gives a person's question to no holder whose helper does not
-# report it (answer_holder_state), and Q1m's helper adds it to lifecycle.FEATURES.
-AHEAD_FEATURES = {"config_keyed", "answer_form"}
+AHEAD_FEATURES = {"config_keyed"}
 
 
 def helper_reports(agent, *features, **data):

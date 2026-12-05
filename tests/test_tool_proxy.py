@@ -610,6 +610,7 @@ class Duplex(unittest.TestCase):
         self.assertEqual((error["id"], error["error"]["message"]), (7, "The transport connection timed out."))
 
     def test_slow_post_answers_arrive_once_after_the_connect_timeout(self):
+        import remote_mcp
         import tool_proxy
 
         class Slow(BaseHTTPRequestHandler):
@@ -636,7 +637,7 @@ class Duplex(unittest.TestCase):
 
         with serving(ThreadingHTTPServer(("127.0.0.1", 0), Slow)) as port:
             for path in ("/json", "/sse"):
-                with self.subTest(path=path), patch.object(tool_proxy, "TIMEOUT", .15), \
+                with self.subTest(path=path), patch.object(remote_mcp, "TIMEOUT", .15), \
                         patch.object(tool_proxy, "write_rpc") as reply:
                     session = tool_proxy.RemoteMCP(f"http://127.0.0.1:{port}{path}", None)
                     try:
@@ -648,10 +649,11 @@ class Duplex(unittest.TestCase):
 
     def test_oversized_folded_sse_event_keeps_its_id_and_the_following_event(self):
         import io
+        import remote_mcp
         import tool_proxy
         frame = (b'data: {"id":"page / 7",\ndata: "result":{"id":8, "body":"' + b"x" * 500 +
                  b'"}}\n\ndata: {"id":2,"result":"ok"}\n\n')
-        with patch.object(tool_proxy, "MAX_FRAME", 128):
+        with patch.object(remote_mcp, "MAX_FRAME", 128):
             first, second = [json.loads(data) for _, data in tool_proxy.sse_events(io.BytesIO(frame))]
         self.assertEqual(first["id"], "page / 7")
         self.assertIn("size limit", first["error"]["message"])
@@ -666,6 +668,7 @@ class Duplex(unittest.TestCase):
         self.assertEqual([json.loads(data)["id"] for _, data in tool_proxy.sse_events(stream)], [7])
 
     def test_quiet_notifications_resume_and_shutdown_interrupts_an_active_post(self):
+        import remote_mcp
         import tool_proxy
 
         class Quiet(BaseHTTPRequestHandler):
@@ -713,7 +716,7 @@ class Duplex(unittest.TestCase):
                     server.resume.clear()
                     server.ended.clear()
                     session = tool_proxy.RemoteMCP(f"http://127.0.0.1:{port}{path}", None)
-                    with patch.object(tool_proxy, "TIMEOUT", .3), patch.object(tool_proxy, "write_rpc",
+                    with patch.object(remote_mcp, "TIMEOUT", .3), patch.object(tool_proxy, "write_rpc",
                             side_effect=lambda msg: received.set() if msg.get("id") == 9 else None):
                         try:
                             if path == "/legacy":
@@ -1010,8 +1013,9 @@ class Legacy(unittest.TestCase):
         server = ThreadingHTTPServer(("127.0.0.1", 0), Endpoint)
         server.posts, server.replies = [], queue.Queue()
         with serving(server) as port:
-            cfg = {"command": sys.executable, "args": ["-c", "import tool_proxy as p; p.TIMEOUT=.15; exit(p.main())",
-                                                      "mcp-http", "--url-env", "TEST_MCP_URL"]}
+            cfg = {"command": sys.executable, "args": [
+                "-c", "import remote_mcp, tool_proxy as p; remote_mcp.TIMEOUT=.15; exit(p.main())",
+                "mcp-http", "--url-env", "TEST_MCP_URL"]}
             calls = [json.dumps({"jsonrpc": "2.0", "method": method, "id": i}) for i, method in
                      enumerate(("initialize", "tools/call", "tools/call"))]
             answers, status, err = exchange(cfg, "\n".join(calls) + "\n", 3,

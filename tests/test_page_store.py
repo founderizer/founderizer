@@ -127,9 +127,26 @@ class PageStore(DrawsCase):
         self.addCleanup(lambda: (hub.CFG.pop("page_dir", None), hub.CFG.pop("attachment_dir", None)))
 
     def test_store_dedupe_and_sweep_isolation_from_attachments(self):
+        """The hourly sweep keeps each current version and lets old versions, unnamed files and record entries past
+        the fleet's keep of the chat files go, an ended artifact's too, and never touches the attachments' folder. A
+        stored file's folder is synced after its rename (A N2: else a power cut can lose the name of a file whose row
+        is committed).
+        Bug (C6): the record's keep ran only inside a row write, which an ended artifact never takes, so its record
+        (the owner's presses) stayed for ever; or it read ATTACH_KEEP and not the fleet's setting. Bug (C5): a second
+        write of the same bytes leaves the file's old time, and the sweep of that hour removes the file that a new
+        version names before its row is written; or the read takes bytes of another size."""
         html = b"<h1>Live</h1>"
-        sha = hub.page_write(html)
+        synced = []                 # A N2: the folder is synced after the rename, outside STORE_LOCK, as the blob store
+        with patch.object(hub, "google_folder_sync", lambda folder: synced.append((folder, hub.STORE_LOCK.locked()))):
+            sha = hub.page_write(html)
+            with zipfile.ZipFile(self.pages_dir.parent / "one.zip", "w") as z:
+                z.writestr("f", b"streamed bytes")
+            with zipfile.ZipFile(self.pages_dir.parent / "one.zip") as z, z.open("f") as entry:
+                hub.page_write_stream(entry.read, 14, hashlib.sha256(b"streamed bytes").hexdigest())
+        self.assertEqual(synced, [(str(self.pages_dir), False)] * 2)
+        os.utime(self.pages_dir / sha, (100.0, 100.0))
         self.assertEqual(hub.page_write(html), sha)
+        self.assertFalse(hub.store_drop_old(str(self.pages_dir / sha), hub.now()))     # touched: the sweep leaves it
         self.assertEqual(hub.page_bytes(sha, len(html)), html)
         self.assertIsNone(hub.page_bytes(sha, len(html) + 1))
 
@@ -142,17 +159,28 @@ class PageStore(DrawsCase):
                 "INSERT INTO pages(keeper,name,title,created,updated,current_version) VALUES('wes','board','Board',1,2,2)"
             ).lastrowid
             v1 = hub.DB.execute(
-                "INSERT INTO page_versions(page,version,total_bytes,own_bytes,own_files,created) VALUES(?,1,100,100,1,1)",
+                "INSERT INTO page_versions(page,version,total_bytes,own_bytes,own_files,created,kit_sha256) "
+                "VALUES(?,1,100,100,1,1,'')",
                 (pid,),
             ).lastrowid
             v2 = hub.DB.execute(
-                "INSERT INTO page_versions(page,version,total_bytes,own_bytes,own_files,created) VALUES(?,2,100,100,1,2)",
+                "INSERT INTO page_versions(page,version,total_bytes,own_bytes,own_files,created,kit_sha256) "
+                "VALUES(?,2,100,100,1,2,'')",
                 (pid,),
             ).lastrowid
             hub.DB.execute("INSERT INTO page_files(version_id,path,sha256,size) VALUES(?,'index.html',?,?)",
                            (v1, old_sha, len(b"stale-version")))
             hub.DB.execute("INSERT INTO page_files(version_id,path,sha256,size) VALUES(?,'index.html',?,?)",
                            (v2, sha, len(html)))
+        sweep_at = 100.0 + hub.ATTACH_WAIT + 60
+        with hub.transaction():         # ended 5 days ago: the store holds it until the fleet's keep, 10 days
+            ended = hub.DB.execute("INSERT INTO pages(keeper,name,title,created,updated,ended,current_version) "
+                                   "VALUES('wes','old-board','Old',1,2,?,0)", (sweep_at - 5 * 24 * 3600,)).lastrowid
+        hub.CFG["attachment_keep"] = 10 * 24 * 3600         # the fleet's own keep, shorter than ATTACH_KEEP
+        self.addCleanup(hub.CFG.pop, "attachment_keep", None)
+        for page, key, age in ((ended, "aged", 11), (ended, "young", 9), (pid, "aged-live", 11)):
+            hub.q("INSERT INTO page_record(page,list,key,op,value,by,hand,made_by,at,revision) "
+                  "VALUES(?,'notes',?,'put','true','owner','app',NULL,?,1)", (page, key, sweep_at - age * 24 * 3600))
 
         # Make all files look older than 1 hour so sweeps consider them
         t_old = 100.0
@@ -160,7 +188,8 @@ class PageStore(DrawsCase):
             os.utime(p, (t_old, t_old))
 
         with patch.object(hub, "PAGE_VERSION_KEEP_BYTES", 150):
-            hub.page_sweep(t_old + hub.ATTACH_WAIT + 60)
+            hub.page_sweep(sweep_at)
+        self.assertEqual([r["key"] for r in hub.q("SELECT key FROM page_record ORDER BY id")], ["young"])
 
         # Current version survives; old version over budget and orphan go; attachment file untouched
         self.assertEqual(hub.page_bytes(sha, len(html)), html)
@@ -174,7 +203,11 @@ class PageStore(DrawsCase):
 
     def test_agent_rename_remove_and_person_remove(self):
         """A person's removal takes their rows and shares; an agent's removal moves its artifacts to the agent above
-        it (a free name on a clash), ends its shares and the links of its reports, and keeps another agent's links."""
+        it (a free name on a clash), ends its shares and the links of its reports, and keeps another agent's links. A
+        keeper's own rows say "keeper", never its name, so neither the move nor a rename of the new keeper leaves an old
+        name in page_rows or page_record, and the rows stay the keeper's. Bug (Hub core's 4): rows store
+        "agent:<name>", which no rename moves, so the old name stays and the new keeper's own rows read as another
+        writer's ("agent:wes's open copy")."""
         with hub.transaction():
             p1 = hub.DB.execute(
                 "INSERT INTO pages(keeper,name,title,created,updated,current_version) VALUES('wes','board','W',1,1,1)"
@@ -185,38 +218,43 @@ class PageStore(DrawsCase):
             hub.DB.execute("INSERT INTO page_shares(page,agent,level,created) VALUES(?,'wes','open',1)", (p2,))
             pid = hub.DB.execute("INSERT INTO people(name,role,added) VALUES('Pat','customer',1)").lastrowid
             hub.DB.execute("INSERT INTO page_shares(page,person,level,created) VALUES(?,?,'write',1)", (p1, pid))
-            hub.DB.execute("INSERT INTO page_versions(page,version,total_bytes,own_bytes,own_files,made_by,created) "
-                           "VALUES(?,1,10,10,1,?,1)", (p1, pid))
+            hub.DB.execute("INSERT INTO page_versions(page,version,total_bytes,own_bytes,own_files,made_by,created,"
+                           "kit_sha256) VALUES(?,1,10,10,1,?,1,'')", (p1, pid))
             hub.DB.execute("INSERT INTO page_rows(page,list,key,value,by,hand,made_by,updated,revision) "
                            "VALUES(?,'notes','k1','secret','P-'||?,'app',?,1,1)", (p1, pid, pid))
             hub.DB.execute("INSERT INTO page_record(page,list,key,op,value,by,hand,made_by,at,revision) "
                            "VALUES(?,'notes','k1','set','secret','P-'||?,'app',?,1,1)", (p1, pid, pid))
             # the keeper's write in a session that Pat's words drove: what Pat said, which the removal clears
             hub.DB.execute("INSERT INTO page_rows(page,list,key,value,by,hand,made_by,updated,revision) "
-                           "VALUES(?,'notes','k2','\"order 7 sent\"','agent:wes',NULL,?,1,2)", (p1, pid))
+                           "VALUES(?,'notes','k2','\"order 7 sent\"','keeper',NULL,?,1,2)", (p1, pid))
             hub.DB.execute("INSERT INTO page_record(page,list,key,op,value,by,hand,made_by,at,revision) "
-                           "VALUES(?,'notes','k2','put','\"order 7 sent\"','agent:wes',NULL,?,1,2)", (p1, pid))
-            hub.DB.execute("INSERT INTO page_lists(page,name,kind,value_type,revision) "
-                           "VALUES(?,'notes','open','text',2)", (p1,))
+                           "VALUES(?,'notes','k2','put','\"order 7 sent\"','keeper',NULL,?,1,2)", (p1, pid))
+            hub.DB.execute("INSERT INTO page_lists(page,name,kind,value_type,spec,revision) "
+                           "VALUES(?,'notes','open','text','{}',2)", (p1,))
+            hub.DB.execute("INSERT INTO page_lists(page,name,kind,value_type,spec,revision) "
+                           "VALUES(?,'items','log','text','{}',0)", (p1,))
         # the keeper's own session changes Pat's rows and takes one away: the rows and each entry hold a key, which can
-        # be Pat's name
+        # be Pat's name; and it adds a row of its own
         page = hub.q1("SELECT * FROM pages WHERE id=?", (p1,))
-        for op, key, value in (("put", "k1", "sent"), ("put", "k2", "sent"), ("remove", "k2", None)):
-            hub.page_write_row(page, hub.q1("SELECT * FROM page_lists"), op, key, value, "agent:wes", None, None)
+        for name, op, key, value in (("notes", "put", "k1", "sent"), ("notes", "put", "k2", "sent"),
+                                     ("notes", "remove", "k2", None), ("items", "add", "i1", "first")):
+            with hub.LOCK:
+                hub.page_write_row(page, hub.q1("SELECT * FROM page_lists WHERE page=? AND name=?", (p1, name)), op,
+                                   key, value, hub.PAGE_KEEPER, None, None)
         read = hub.page_rev_current(p1)
 
         # Removing Pat clears the shares, and takes the rows and the record that Pat wrote and those that a session of
         # the keeper wrote while Pat's words drove it, their keys too: the bug that this catches is a removed customer's
         # words left in a page row after the removal cleared every other record of that person's sessions (the readers
-        # of the page rule, 3 December 2026). The version keeps Pat's id, which keeps other people's sessions out of it
-        # and which names nobody any more.
+        # of the page rule, 3 December 2026). The keeper's own row stays. The version keeps Pat's id, which keeps other
+        # people's sessions out of it and which names nobody any more.
         hub.person_remove(pid, 10.0)
         self.assertEqual(hub.q("SELECT * FROM page_shares WHERE person=?", (pid,)), [])
         for table in ("page_rows", "page_record"):
-            self.assertEqual(hub.q(f"SELECT * FROM {table} WHERE page=?", (p1,)), [])
+            self.assertEqual([r["key"] for r in hub.q(f"SELECT key FROM {table} WHERE page=?", (p1,))], ["i1"], table)
         # an app that shows the artifact is told (the bug: it showed the removed person's rows until the next write)
         self.assertNotEqual(hub.page_rev_current(p1), read)
-        self.assertEqual(hub.q1("SELECT revision FROM page_lists")["revision"], 6)
+        self.assertEqual(hub.q1("SELECT revision FROM page_lists WHERE name='notes'")["revision"], 6)
         ver = hub.q1("SELECT made_by FROM page_versions WHERE page=?", (p1,))
         self.assertEqual((ver["made_by"], hub.page_made_by_words(pid)), (pid, "a removed person"))
 
@@ -242,6 +280,22 @@ class PageStore(DrawsCase):
         # (the Vault area's read), or the artifact would stand under the next report that takes the id
         self.assertEqual(hub.q("SELECT * FROM page_links WHERE report=?", (report,)), [])
         self.assertEqual([r["page"] for r in hub.q("SELECT page FROM page_links WHERE report=?", (other,))], [p2])
+
+        # Renaming the new keeper lena to nova: no row or record entry names wes, lena or nova, and the row that wes
+        # wrote as keeper reads as the keeper's
+        with hub.transaction():
+            hub.rename_rows("lena", "nova", 30.0)
+        kept = hub.q1("SELECT * FROM pages WHERE id=?", (p1,))
+        self.assertEqual(kept["keeper"], "nova")
+        for table in ("page_rows", "page_record"):
+            self.assertEqual([r["by"] for r in hub.q(f"SELECT by FROM {table} WHERE page=? AND list='items'", (p1,))],
+                             ["keeper"], table)
+            self.assertEqual(hub.q(f"SELECT by FROM {table} WHERE by LIKE '%wes%' OR by LIKE '%lena%' OR "
+                                   f"by LIKE '%nova%'"), [], table)
+        shown = hub.page_format_rows("nova", kept,
+                                     hub.q1("SELECT * FROM page_lists WHERE page=? AND name='items'", (p1,)),
+                                     hub.q("SELECT * FROM page_rows WHERE page=? AND list='items'", (p1,)), True)
+        self.assertIn('  i1 (rev 1, from keeper): "first"', shown)
 
     def team(self, **lines):
         """Agents of the test's team, each with the agent that it reports to (None: the manager's line)."""

@@ -1624,15 +1624,17 @@ class Tailer:
         optional needs, after its runtime, can name another task in the runner (an app-server task of the primary
         runtime). Its thread is saved: its rollout, found by the session's marker as for a terminal Codex session, is
         its one source of records, with the primary runtime's requested settings, and the runner's file gives only
-        how the session ended (runner_end). Every other session reads its runtime's own file."""
+        how the session ended (runner_end). A locked Codex session ("locked": locked_runner.py) saves no thread: the
+        runner's file is its one source, with the requested settings of a task window. Every other session reads its
+        runtime's own file."""
         runtime = runtime or (window[4] if len(window) > 4 else None) or self.runtime
         # a function gives them as they are when the session starts: the owner's default can change meanwhile
         requested = self.requested() if callable(self.requested) else self.requested
-        if runtime == "codex_app" and (window[5] if len(window) > 5 else "screen") != "screen":
+        needs = window[5] if len(window) > 5 else "screen"
+        if runtime == "codex_app" and needs not in ("screen", "locked"):
             asked = self.runner_requested if self.runner_requested is not None else requested
             return Feed(window, "codex", self.kit, requested=asked() if callable(asked) else asked, runner=True)
-        screen = runtime == "codex_app"
-        if screen:
+        if runtime == "codex_app" and needs != "locked":
             requested = self.screen_requested() if callable(self.screen_requested) else self.screen_requested
         return Feed(window, runtime, self.kit, requested=requested)
 

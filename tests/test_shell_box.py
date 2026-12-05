@@ -276,10 +276,10 @@ class Helper(unittest.TestCase):
         self.assertNotIn("NOT-LISTED-MARKER", text)                    # a path outside the section is no knowledge
         self.assertLess(text.index("**Responsible for.**"), text.index("FLEET-KNOWLEDGE-MARKER"))   # after the profile
         for change in (dict(opening=None), dict(rules=None)):
-            with self.subTest(change), self.assertRaisesRegex(fleet.Refused, "knowledge files in its start"):
+            with self.subTest(change), self.assertRaisesRegex(fleet.Refused, "starts only with its rules"):
                 self.build(**change)
         (self.kit / "profiles" / "desk.md").unlink()
-        with self.assertRaisesRegex(fleet.Refused, "knowledge files in its start"):
+        with self.assertRaisesRegex(fleet.Refused, "starts only with its rules"):
             self.build()
 
     def test_its_start_takes_the_owners_files_from_the_hub_and_waits_while_the_hub_cannot_read_them(self):

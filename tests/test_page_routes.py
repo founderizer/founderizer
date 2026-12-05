@@ -9,10 +9,12 @@
 - DEVICE_PAGE exact route enforcement on enrolled devices.
 - PG-<n> in files of message_owner and tell_owner (one artifact under many messages, shared 4-item limit with A-<n>,
   non-keeper/ended/versionless refused, reply/message_contact refused in plain words), report_views and mobile_chat
-  exposure only while pages_open(), chat app plain line without file, and row_block_* mark updates on title/ended."""
+  exposure only while pages_open(), the chat app's copy unchanged and without file, and row_block_* mark
+  updates on title/ended."""
 import base64
 import hashlib
 import json
+import re
 import threading
 import time
 import unittest
@@ -27,6 +29,7 @@ import owner_mcp
 import test_mobile
 from leftovers import scratch_home
 from test_need_pictures import DrawsCase, KEY, MAC
+from test_page_tools import planned
 
 DB = "test-generation"
 
@@ -141,8 +144,8 @@ class PageRoutes(DrawsCase):
                 (keeper, name, title, t0, t0, ended),
             ).lastrowid
             vid = hub.DB.execute(
-                "INSERT INTO page_versions(page,version,total_bytes,own_bytes,own_files,made_by,created) "
-                "VALUES(?,1,?,?,?,NULL,?)",
+                "INSERT INTO page_versions(page,version,total_bytes,own_bytes,own_files,made_by,created,kit_sha256) "
+                "VALUES(?,1,?,?,?,NULL,?,'')",
                 (pid, total, total, len(written), t0),
             ).lastrowid
             for rel, sha, sz in written:
@@ -157,7 +160,9 @@ class PageRoutes(DrawsCase):
 
     def test_dormant_and_keyless_refusals_and_ui_features(self):
         """Keyless hub returns 409 'this hub keeps no key of the owner's computer'; keyed hub with pages_open() False
-        returns 409 dormant refusal and omits 'pages' from ui_features(); once open, 'pages' appears."""
+        returns 409 dormant refusal and omits 'pages' from ui_features(); once open, 'pages' appears. Closed again (the
+        Mac stops saying "pages": an older build, a new key), each route under /ui/pages gives the closed answer and
+        a row write writes nothing. Bug: a route that served once while open keeps serving after the close."""
         pid = self.seed_artifact()
         # 1. Keyless hub
         self.assertNotIn("pages", hub.ui_features())
@@ -199,6 +204,26 @@ class PageRoutes(DrawsCase):
         # Stale/missing db returns 409
         code, _, _ = self.json_call("/ui/pages?db=wrong")
         self.assertEqual(code, 409)
+        paths = (f"/ui/pages?db={DB}", f"/ui/pages?db={DB}&agent=wes", f"/ui/pages/PG-{pid}?db={DB}",
+                 f"/ui/pages/PG-{pid}/files/index.html?db={DB}", f"/ui/pages/PG-{pid}/rows?db={DB}",
+                 f"/ui/pages/PG-{pid}/wait?db={DB}&wait=0")
+        for path in paths:
+            code, _, body = self.raw_call(path)
+            self.assertEqual(code, 200, (path, body))
+
+        # 4. Closed again: every route gives the closed answer, and a row write writes nothing
+        self.read(source=MAC, token=KEY, draws="need_pictures", present=True)
+        self.assertFalse(hub.pages_open())
+        _, _, state = self.json_call("/ui/state")
+        self.assertNotIn("pages", state["ui_features"])
+        for path in paths:
+            code, _, body = self.json_call(path)
+            self.assertEqual((code, body.get("error")), (409, hub.PAGES_CLOSED_WORDS), path)
+        code, _, body = self.json_call(
+            f"/ui/pages/PG-{pid}/rows", body={"db": DB, "list": "notes", "op": "put", "key": "k1", "value": "hi"},
+            headers={"X-Fleet-Client": "founderizer-swift/0.1"})
+        self.assertEqual((code, body.get("error")), (409, hub.PAGES_CLOSED_WORDS))
+        self.assertEqual(hub.q("SELECT * FROM page_rows WHERE page=?", (pid,)), [])
 
     def test_list_metadata_script_hashes_and_h12_sandbox_file_headers(self):
         """GET /ui/pages, GET /ui/pages/PG-<id> (manifest + inline script_hashes), and GET /ui/pages/PG-<id>/files/
@@ -345,6 +370,19 @@ class PageRoutes(DrawsCase):
         )
         self.assertEqual(code, 200, dev_strike)
 
+        # A number of 400 digits is refused with the plain words of a number list, never a 500. Bug: math.isfinite
+        # raises OverflowError on an int that no float holds, and the route ends in an error of the hub.
+        raw = ('{"db": "%s", "list": "votes", "op": "put", "key": "v1", "value": %s}' % (DB, "9" * 400)).encode()
+        code, _, huge = self.json_call(f"/ui/pages/PG-{pid}/rows", body=raw,
+                                       headers={"X-Fleet-Client": "founderizer-swift/1.0"})
+        self.assertEqual((code, huge["error"]), (400, "List votes requires a finite number."))
+        # A lone surrogate in a value (JSON "\ud800") has no UTF-8: the plain refusal, never a 500 (readers A N6, B S1).
+        # Bug: the byte check encodes the value and raises UnicodeEncodeError, which no refusal of the route catches.
+        raw = ('{"db": "%s", "list": "notes", "op": "put", "key": "n9", "value": "\\ud800"}' % DB).encode()
+        code, _, lone = self.json_call(f"/ui/pages/PG-{pid}/rows", body=raw,
+                                       headers={"X-Fleet-Client": "founderizer-swift/1.0"})
+        self.assertEqual((code, lone["error"]), (400, "value must be valid JSON."))
+
         # Agent-only list refused for owner (403)
         code, _, _ = self.json_call(
             f"/ui/pages/PG-{pid}/rows",
@@ -363,6 +401,16 @@ class PageRoutes(DrawsCase):
         code, _, rows_one = self.json_call(f"/ui/pages/PG-{pid}/rows?db={DB}&list=notes")
         self.assertEqual(code, 200)
         self.assertEqual(list(rows_one["lists"].keys()), ["notes"])
+        # A row and a version that a person's session wrote give that person's id. Bug (Vault's MUST 1 of the hub
+        # piece): the answer holds `by` alone, "keeper", and the owner reads a customer's words as the agent's.
+        hub.q("INSERT INTO page_rows(page,list,key,value,by,hand,made_by,updated,revision,struck) "
+              "VALUES(?,'items','a1','\"hi\"','keeper',NULL,7,1,1,0)", (pid,))
+        hub.q("UPDATE page_versions SET made_by=7 WHERE page=?", (pid,))
+        code, _, rows_all = self.json_call(f"/ui/pages/PG-{pid}/rows?db={DB}")
+        self.assertEqual([(r["by"], r["made_by"]) for name in ("items", "notes") for r in rows_all["lists"][name]],
+                         [("keeper", 7), ("owner", None)])
+        code, _, meta = self.json_call(f"/ui/pages/PG-{pid}?db={DB}")
+        self.assertEqual(meta["version"]["made_by"], 7)
 
         # Rate limit: 120 writes/min per artifact per app -> 121st gets 429
         with hub.PAGE_RATE_LOCK:
@@ -375,6 +423,159 @@ class PageRoutes(DrawsCase):
             headers={"X-Fleet-Client": "founderizer-swift/1.0"},
         )
         self.assertEqual(code, 429, limited)
+
+    def test_a_row_writes_status_comes_with_its_refusal_never_from_the_title(self):
+        """POST /ui/pages/PG-<id>/rows answers each refusal with the status that comes with it (PageRefused), never one
+        that it finds in the words: since the words name the artifact by its title, a title that holds "Revision
+        conflict", "does not exist", "may not write" and "has ended" still gives 413 at the row limit; the other
+        refusals keep theirs; and a removed artifact, which has no lists, answers 409 "has ended", never 404 "has no
+        list" (round 2, readers A S2 and B S1, A N2). Bugs: the route picks 409, 404 or 403 from the keeper's chosen
+        title, and an app takes a full live artifact for ended or gone."""
+        self.open_pages()
+        title = "Revision conflict log: what does not exist, what we may not write, and why it has ended"
+        pid = self.seed_artifact(title=title)
+        app = {"X-Fleet-Client": "founderizer-swift/1.0"}
+
+        def write(**fields):
+            code, _, said = self.json_call(f"/ui/pages/PG-{pid}/rows", body={"db": DB, "list": "notes", "op": "put",
+                                                                             "key": "k1", **fields}, headers=app)
+            return code, said.get("error")
+        self.assertEqual(write(value="hi"), (200, None))
+        with patch.object(hub, "PAGE_ROWS_MAX", hub.page_entry_size("notes", "k1", '"hi"') + 10):
+            code, words = write(key="k2", value="x" * 50)
+        self.assertEqual(code, 413, words)
+        self.assertTrue(words.startswith(f'The rows of the artifact "{title}" would exceed'), words)
+        secret = "tok-row-status-value-24680"
+        hub.ins("INSERT INTO secrets(label,salt,hash,len,username) VALUES(?,?,?,?,?)",
+                ("test-secret", "rs1", hashlib.sha256(("rs1" + secret).encode()).hexdigest(), len(secret), ""))
+        for fields, status, start in (
+                ({"value": "again", "revision": 99}, 409, "Revision conflict on notes/k1"),
+                ({"list": "items", "value": "x"}, 403, "Only the keeper (wes) may write the agent list items."),
+                ({"op": "remove", "key": "gone"}, 404, "Row gone does not exist in notes."),
+                ({"value": f"the key is {secret}"}, 422, "Blocked: this value contains a saved login."),
+                ({"op": "strike"}, 400, "op='strike' is only for log lists"),
+                ({"value": "x" * (hub.PAGE_ROW_MAX + 1)}, 413, "Row value is too large")):
+            code, words = write(**fields)
+            self.assertEqual(code, status, words)
+            self.assertTrue(words.startswith(start), words)
+        # No refusal gives back a text of the title that was registered as a login after the version was kept
+        hub.q("UPDATE pages SET title=? WHERE id=?", (f"Log {secret}", pid))
+        with patch.object(hub, "PAGE_ROWS_MAX", hub.page_entry_size("notes", "k1", '"hi"') + 10):
+            said = [write(key="k2", value="x" * 50)]
+        said.append(write(list="gone", value="x"))
+        ended = f"The artifact {json.dumps(title)} has ended and takes no writes."
+        hub.q("UPDATE pages SET ended=? WHERE id=?", (hub.now() - 10, pid))
+        said.append(write(value="late"))
+        self.assertEqual([code for code, _ in said], [413, 404, 409])
+        self.assertNotIn(secret, str(said))
+        self.assertIn(f"{hub.MASK}\" has ended and takes no writes.", said[-1][1])    # only the login goes
+        hub.q("UPDATE pages SET title=? WHERE id=?", (title, pid))
+        self.assertEqual(write(value="late"), (409, ended))
+        with hub.LOCK, hub.transaction():
+            self.assertTrue(hub.page_remove(pid, hub.now(), hub.now()))
+        self.assertEqual(hub.q("SELECT name FROM page_lists WHERE page=?", (pid,)), [])
+        self.assertEqual(write(value="later"), (409, ended))
+
+    def test_wait_token_never_comes_back_after_the_map_forgets_an_artifact(self):
+        """A wait token of an artifact is never given again for a later state of it, also after the bounded map of
+        changes forgot the artifact, so the app's wait that holds a token wakes at the next change. Bug: a count of
+        each artifact's own changes starts again at 0 when the map drops the artifact, gives "<boot>.1" again after
+        2,048 other artifacts changed, and the app's wait that holds "<boot>.1" sleeps through the change."""
+        self.open_pages()
+        pid = self.seed_artifact()
+        with hub.PAGE_CHANGES:
+            hub.PAGE_CHANGE_REVS.clear()
+        with patch.object(hub, "PAGE_CHANGE_MAX", 2):
+            held = hub.page_notify(pid)                         # the app reads this token
+            for other in (pid + 100, pid + 101):                # two other artifacts change: the map forgets this one
+                hub.page_notify(other)
+            self.assertNotIn(pid, hub.PAGE_CHANGE_REVS)
+            self.assertEqual(hub.page_rev_current(pid), held)   # forgotten with no change: the app's wait sleeps on
+            hub.page_notify(pid)                                # then it changes once
+        self.assertNotEqual(hub.page_rev_current(pid), held)
+        t0 = time.monotonic()
+        code, _, body = self.json_call(f"/ui/pages/PG-{pid}/wait?db={DB}&since={held}&wait=5")
+        self.assertEqual(code, 200, body)
+        self.assertLess(time.monotonic() - t0, 2.5)
+        self.assertNotEqual(body["token"], held)
+
+    def test_twin_token_is_read_before_the_rows_and_a_write_answers_its_own(self):
+        """The token that a GET of an artifact gives is read before its rows, and a row write answers the token of its
+        own change, so the app's wait with that token wakes for each write that the app has not read. Bugs: a GET
+        reads the rows, a write lands, then the GET reads the token of after that write, so the app holds rows without
+        the write and a token that says it has it, and its wait sleeps through it; a POST reads the token after it
+        gave LOCK back, and so answers the token of a write that landed then."""
+        self.open_pages()
+        pid = self.seed_artifact()
+        real_read, real_notify, real_current = hub.db_read, hub.page_notify, hub.page_rev_current
+        landed, notified = [], []
+
+        def write_between(key):
+            landed.append(key)
+            with hub.LOCK:
+                hub.page_write_row(hub.q1("SELECT * FROM pages WHERE id=?", (pid,)),
+                                   hub.q1("SELECT * FROM page_lists WHERE page=? AND name='notes'", (pid,)),
+                                   "put", key, "between", "owner", "app", None)
+
+        def read_then_write(sql, args=()):
+            rows = real_read(sql, args)
+            if "FROM page_rows" in sql and not landed:
+                write_between("k-get")              # a write lands just after the GET read the rows
+            return rows
+        with patch.object(hub, "db_read", read_then_write):
+            code, _, got = self.json_call(f"/ui/pages/PG-{pid}/rows?db={DB}")
+        self.assertEqual(code, 200, got)
+        self.assertEqual(landed, ["k-get"])
+        self.assertEqual(got["lists"]["notes"], [])     # the rows of before the write, and a token of before it too:
+        t0 = time.monotonic()
+        code, _, woke = self.json_call(f"/ui/pages/PG-{pid}/wait?db={DB}&since={got['token']}&wait=5")
+        self.assertEqual(code, 200, woke)
+        self.assertLess(time.monotonic() - t0, 2.5)     # the app's wait wakes at once and it reads again
+        self.assertNotEqual(woke["token"], got["token"])
+
+        def notify(page_id):
+            notified.append(real_notify(page_id))
+            return notified[-1]
+
+        def current_after_another(page_id):
+            if len(notified) == 1:
+                write_between("k-post")             # another write lands as the POST gives LOCK back
+            return real_current(page_id)
+        with patch.object(hub, "page_notify", notify), patch.object(hub, "page_rev_current", current_after_another):
+            code, _, wrote = self.json_call(
+                f"/ui/pages/PG-{pid}/rows", body={"db": DB, "list": "notes", "op": "put", "key": "k1", "value": "mine"},
+                headers={"X-Fleet-Client": "founderizer-swift/1.0"})
+        self.assertEqual(code, 200, wrote)
+        self.assertEqual(wrote["token"], notified[0])
+
+    def test_artifact_routes_and_the_twin_wait_read_with_no_lock(self):
+        """The artifact routes and the twin wait read the artifacts' records from a read connection of their own, with
+        no LOCK: a read of a big artifact never holds the agents' tools, the tick and the other routes. Bug: the
+        routes read with q under LOCK, and each app's open artifact holds every writer for each of its reads."""
+        self.assertEqual(hub.wal_on(), (True, None))
+        hub.readers_for(self.path)
+        self.addCleanup(hub.readers_for, None)
+        self.open_pages()
+        pid = self.seed_artifact()
+        with hub.LOCK:
+            hub.page_write_row(hub.q1("SELECT * FROM pages WHERE id=?", (pid,)),
+                               hub.q1("SELECT * FROM page_lists WHERE page=? AND name='notes'", (pid,)),
+                               "put", "k1", "one", "owner", "app", None)
+        paths = (f"/ui/pages?db={DB}", f"/ui/pages?db={DB}&agent=wes", f"/ui/pages/PG-{pid}?db={DB}",
+                 f"/ui/pages/PG-{pid}/files/index.html?db={DB}", f"/ui/pages/PG-{pid}/rows?db={DB}",
+                 f"/ui/pages/PG-{pid}/rows?db={DB}&list=notes", f"/ui/pages/PG-{pid}/wait?db={DB}&wait=0")
+
+        def calls():
+            return [self.raw_call(path)[0] for path in paths]
+        codes, seen = test_mobile.MobileMoment.statements(self, calls)
+        self.assertEqual(codes, [200] * len(paths))
+        page_sql = re.compile(r"\bpage(s|_[a-z_]+)\b")
+        self.assertEqual([sql for sql, held in seen if held and page_sql.search(sql)], [])
+        free = [sql for sql, held in seen if not held and page_sql.search(sql)]
+        for table in ("FROM pages", "FROM page_versions", "FROM page_files", "FROM page_lists", "FROM page_rows"):
+            self.assertTrue(any(table in sql for sql in free), table)
+        # and none reads a table of them whole, but the list of every artifact, which is its answer
+        self.assertEqual(planned(self, calls, whole=("SELECT * FROM pages ORDER BY updated DESC, id DESC",)), codes)
 
     def test_device_page_exact_routes(self):
         """DEVICE_PAGE admits only the exact artifact read/file/rows/wait routes on an enrolled device and refuses
@@ -415,20 +616,30 @@ class PageRoutes(DrawsCase):
     def test_messages_pg_links_chat_apps_views_and_refusals(self):
         """PG-<n> in files of message_owner/tell_owner: one artifact under multiple messages, non-keeper/ended
         refused, reply/message_contact refused in plain words, report_views/mobile_chat expose pages only while open,
-        chat app gets one plain line and no file."""
+        the chat app's copy is the text unchanged, with no line and no file."""
         pid = self.seed_artifact(keeper="wes", name="q4-board", title="Q4 Revenue")
         ended_pid = self.seed_artifact(keeper="wes", name="old-board", title="Old Board", ended=hub.now())
         lena_pid = self.seed_artifact(keeper="lena", name="lena-board", title="Lena Board")
         chat_ctx = (DB, "owner-chat", "1")
 
-        # Dormant: PG-<n> in message_owner is refused
+        # Dormant: PG-<n> in message_owner, reply and message_contact is refused with the words of any name that is
+        # not A-<n>, as before artifacts came. Bug: a closed hub speaks of artifacts ("Artifacts are not open ...",
+        # "can only be sent to the owner with message_owner"), so an agent learns of a feature that is not there.
         self.keyed(KEY)
         self.read(source=MAC, token=KEY, draws="need_pictures", present=True)
+        old_words = f"files names each file as attach_file's upload named it, for example A-41, not PG-{pid}."
         out, err = hub.call_tool(
             "wes", "message_owner",
             {"request_id": str(uuid.uuid4()), "text": "Look", "files": [f"PG-{pid}"]}, chat_ctx)
         self.assertTrue(err, out)
-        self.assertIn("not open", out.lower())
+        self.assertIn(old_words, out)
+        self.assertNotIn("artifact", out.lower())
+        for closed_call in (lambda: hub.t_reply("wes", {"in_reply_to": "CM-1", "text": "Hi", "files": [f"PG-{pid}"]}),
+                            lambda: hub.t_message_contact("wes", {"task_id": "T-1", "text": "Hi",
+                                                                  "files": [f"PG-{pid}"]})):
+            with self.assertRaises(hub.ToolError) as closed:
+                closed_call()
+            self.assertEqual(str(closed.exception), old_words)
 
         # Open pages
         self.open_pages()
@@ -479,19 +690,21 @@ class PageRoutes(DrawsCase):
             )
             hub.DB.execute("INSERT OR IGNORE INTO owner_handles(app,id,linked) VALUES('whatsapp','owner-wa',?)", (t0,))
 
-        raw1, err = hub.call_tool(
+        raw1, err = planned(self, lambda: hub.call_tool(
             "wes", "message_owner",
-            {"request_id": str(uuid.uuid4()), "text": "Here is the board.", "files": [f"PG-{pid}"]}, chat_ctx)
+            {"request_id": str(uuid.uuid4()), "text": "Here is the board.", "files": [f"PG-{pid}"]}, chat_ctx))
         self.assertFalse(err, raw1)
         res1 = json.loads(raw1)
         self.assertTrue(res1["ok"])
         self.assertEqual(res1["files"], [f"PG-{pid}"])
         rid1 = res1["report"]
 
-        # Verify chat app outbound message has one plain line with title and NO files
+        # The chat app's copy is the agent's text unchanged and carries no file: no line and no PG- code goes to
+        # WhatsApp, Telegram or Discord, which the owner said yes to none of. Bug: a line such as
+        # "Artifact: Q4 Revenue (PG-1)" is added to the copy, or the artifact's files go with it.
         out_row = hub.q1("SELECT text, files FROM chat_out WHERE report=?", (rid1,))
         self.assertIsNotNone(out_row)
-        self.assertEqual(out_row["text"], f"Here is the board.\nArtifact: Q4 Revenue (PG-{pid})")
+        self.assertEqual(out_row["text"], "Here is the board.")
         self.assertIsNone(out_row["files"])
 
         # Same artifact linked a SECOND time via tell_owner (one artifact under many messages!)
@@ -503,6 +716,9 @@ class PageRoutes(DrawsCase):
         self.assertIn(f"PG-{pid}", res2)
         links = hub.q("SELECT report FROM page_links WHERE page=? ORDER BY report", (pid,))
         self.assertEqual(len(links), 2)
+        # the reads of a message's artifacts (the phone's chat, the state's windows) go by its links, never all of them
+        planned(self, lambda: (hub.carried_pages([rid1]), hub.page_links_window(rid1),
+                               hub.page_links_between(rid1, rid1 + 1), hub.page_links_for_report(rid1)))
 
         # Exposed in /ui/state (report_views) and /ui/mobile/chat/wes (mobile_chat) while pages_open() is True
         _, _, state = self.json_call("/ui/state")

@@ -7,6 +7,7 @@ import argparse
 import collections
 import concurrent.futures
 import contextlib
+import functools
 import http.client
 import io
 import ipaddress
@@ -15,8 +16,6 @@ import os
 import re
 import select
 import signal
-import socket
-import ssl
 import subprocess
 import sys
 import threading
@@ -27,47 +26,26 @@ from html.parser import HTMLParser
 import hidden
 import hook_hosts
 import lifecycle
+import remote_mcp
+from remote_mcp import (MAX_BODY, MAX_FRAME, TIMEOUT, BodyTooLarge, Cancelled, OversizedFrame, mcp_request, public,
+                        read_body, request, same_origin, shutdown)
 
-MAX_BODY = 4 * 1024 * 1024
-MAX_FRAME = 16 * 1024 * 1024
+# The checked HTTP MCP code is in remote_mcp.py, which the direct-API runner of closed sessions is to load too: one
+# copy of the checks (Door's ruling (b), 4 December 2026). That file imports no module of the checkout, so each
+# function that cleans text takes the hidden module as its first argument. Both files are in each checkout from
+# which this program runs (fleet.proxy_server); no copy of the browser units holds tool_proxy.py.
+plain_id = functools.partial(remote_mcp.plain_id, hidden)
+rpc_error = functools.partial(remote_mcp.rpc_error, hidden)
+clean_rpc = functools.partial(remote_mcp.clean_rpc, hidden)
+sse_events = functools.partial(remote_mcp.sse_events, hidden)
+rpc_messages = functools.partial(remote_mcp.rpc_messages, hidden)
+
 PAGE_CHARS = 40000
-TIMEOUT = 15
 PAGE_DEADLINE = 60          # seconds for one page read, with its lookups, redirects and body
 WORKERS = 16                # runtime calls that can wait for a server or a page at once
 REDIRECTS = {301, 302, 303, 307, 308}
 RUNTIME_CLOSING = threading.Event()
 CURRENT = threading.local()     # the runtime call that a worker thread serves
-
-
-def plain_id(ident):
-    """True for a JSON-RPC id that passes unchanged. A filtered id could match another request."""
-    if ident is None or type(ident) is int:
-        return True
-    try:
-        return type(ident) is str and hidden.strip_hidden(ident)[0] == ident
-    except Exception:
-        return False
-
-
-def rpc_error(message, reason):
-    ident = message.get("id") if isinstance(message, dict) else None
-    return {"jsonrpc": "2.0", "id": ident if plain_id(ident) else None,
-            "error": {"code": -32000, "message": reason}}
-
-
-def clean_rpc(message):
-    if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
-        return rpc_error(message, "Invalid MCP message.")
-    if not plain_id(message.get("id")):
-        return rpc_error(None, "The MCP message has an unsupported id.")
-    try:
-        # Check every member name. Keep the id exactly as it came.
-        clean = hidden.clean_value(dict(message, id=None) if "id" in message else message, [0, 0])
-    except Exception:
-        return rpc_error(message, hidden.WITHHELD)
-    if "id" in message:
-        clean["id"] = message["id"]
-    return clean
 
 
 class Output:
@@ -139,10 +117,6 @@ def write_rpc(message, wait=True):
         return          # The runtime cancelled this call and expects no reply.
     line = json.dumps(message, allow_nan=False, separators=(",", ":"))
     OUTPUT.put((line + "\n").encode(), wait)
-
-
-class Cancelled(Exception):
-    pass
 
 
 class Call:
@@ -219,63 +193,6 @@ class Line:
                 future.set_exception(error)
 
 
-class OversizedFrame:
-    """Read only the small top-level id member while discarding a large JSON object."""
-    punctuation = re.compile(rb'\\.?|["{}\[\],]', re.S)
-
-    def __init__(self):
-        self.depth = 0
-        self.quoted = self.escape = False
-        self.member = bytearray()
-        self.id = None
-
-    def feed(self, chunk):
-        if self.id is not None:
-            return
-        start = 0
-        # A quoted escape may cross a chunk boundary. Other punctuation in a
-        # string has no effect on object depth or member boundaries.
-        offset = int(self.escape)
-        self.escape = False
-        for match in self.punctuation.finditer(chunk, offset):
-            mark = match.group()
-            if mark.startswith(b"\\"):
-                self.escape = len(mark) == 1
-                continue
-            if mark == b'"':
-                self.quoted = not self.quoted
-                continue
-            if self.quoted:
-                continue
-            if self.depth == 1 and mark in (b",", b"}"):
-                self.append(chunk, start, match.start())
-                if self.member is not None:
-                    try:
-                        self.id = json.loads(b"{" + self.member + b"}").get("id")
-                    except (ValueError, RecursionError):
-                        pass
-                if self.id is not None:
-                    return
-            if mark in (b"[", b"{"):
-                self.depth += 1
-            if self.depth == 1 and mark in (b"{", b","):
-                self.member = bytearray()
-                start = match.end()
-            if mark in (b"}", b"]"):
-                self.depth -= 1
-        self.append(chunk, start, len(chunk))
-
-    def append(self, chunk, start, end):
-        if self.member is not None:
-            if len(self.member) + end - start > 2048:
-                self.member = None
-            else:
-                self.member.extend(chunk[start:end])
-
-    def error(self):
-        return rpc_error({"id": self.id}, "The MCP frame exceeds the size limit.")
-
-
 def lines(stream):
     """Keep the next frame readable after an oversized or unterminated line."""
     while True:
@@ -285,7 +202,7 @@ def lines(stream):
         if len(line) <= MAX_FRAME:
             yield line
             continue
-        large = OversizedFrame()
+        large = OversizedFrame(hidden)
         while line:
             large.feed(line)
             if line.endswith(b"\n"):
@@ -490,100 +407,6 @@ def mcp_stdio(command, env):
         return status if status >= 0 else 128 - status
 
 
-def public(address):
-    ip = ipaddress.ip_address(address)
-    if ip.version == 6:
-        if ip.ipv4_mapped:
-            return public(str(ip.ipv4_mapped))
-        # Translation and transition addresses can name a different IPv4 destination.
-        if ip.sixtofour or ip.teredo or ip in ipaddress.ip_network("64:ff9b::/96"):
-            return False
-        if ip.is_site_local:
-            return False
-    return ip.is_global and not ip.is_multicast and not ip.is_reserved
-
-
-def lookup(host, port, wait):
-    """getaddrinfo has no timeout. A slow lookup keeps only its own daemon thread."""
-    answer = concurrent.futures.Future()
-
-    def run():
-        try:
-            answer.set_result(socket.getaddrinfo(host, port, type=socket.SOCK_STREAM))
-        except Exception as error:
-            answer.set_exception(error)
-    threading.Thread(target=run, daemon=True).start()
-    try:
-        return answer.result(wait)
-    except concurrent.futures.TimeoutError:
-        raise TimeoutError("The host lookup timed out.") from None
-
-
-def destination(url, permit, wait=TIMEOUT):
-    parts = urllib.parse.urlsplit(url)
-    port = parts.port if parts.port is not None else (443 if parts.scheme == "https" else 80)
-    addresses = lookup(parts.hostname, port, wait)
-    if not addresses or any(not permit(a[4][0]) for a in addresses):
-        raise PermissionError("The host does not have a permitted address.")
-    return parts, port, addresses
-
-
-def shutdown(sock):
-    """End the connection of another thread. The plain socket's shutdown, also for TLS: SSLSocket.shutdown first drops
-    its TLS state, and a send of the other thread in that moment would leave as clear text, its headers too."""
-    with contextlib.suppress(OSError):
-        socket.socket.shutdown(sock, socket.SHUT_RDWR)
-
-
-@contextlib.contextmanager
-def connected(addresses, timeout, watch):
-    for index, (family, kind, proto, _, addr) in enumerate(addresses):
-        with socket.socket(family, kind, proto) as sock:
-            sock.settimeout(timeout())
-            try:
-                sock.connect(addr)
-            except OSError:
-                if index + 1 == len(addresses):
-                    raise
-                continue
-            # A shutdown cannot end a connect, which has its own timeout.
-            with watch(sock):
-                yield sock
-            return
-
-
-@contextlib.contextmanager
-def request(url, method="GET", body=None, headers=None, *, permit, watch=None, timeout=None, patient=False):
-    """Pin the connection to a checked address. Verify TLS against the original host.
-    timeout gives the seconds for each wait, or a function that gives them. A patient
-    request waits for its response with no timeout, until its watch shuts the socket."""
-    limit = timeout if callable(timeout) else lambda: TIMEOUT if timeout is None else timeout
-    watch = watch or contextlib.nullcontext
-    parts, port, addresses = destination(url, permit, limit())
-    host = parts.hostname
-    with contextlib.ExitStack() as stack:
-        sock = stack.enter_context(connected(addresses, limit, watch))
-        if parts.scheme == "https":
-            sock.settimeout(limit())
-            sock = stack.enter_context(ssl.create_default_context().wrap_socket(
-                sock, server_hostname=host, do_handshake_on_connect=False))
-            stack.enter_context(watch(sock))
-            sock.do_handshake()
-        conn = stack.enter_context(contextlib.closing(http.client.HTTPConnection(host, port, timeout=limit())))
-        conn.sock = sock
-        path = urllib.parse.urlunsplit(("", "", parts.path or "/", parts.query, ""))
-        sock.settimeout(None if patient else limit())
-        conn.request(method, path, body=body, headers={**(headers or {}), "Accept-Encoding": "identity"})
-        with conn.getresponse() as response:
-            if response.headers.get("Content-Encoding", "identity").lower() != "identity":
-                raise ValueError("Unsupported content encoding.")
-            yield response
-
-
-class BodyTooLarge(ValueError):
-    pass
-
-
 class FilterFault(Exception):
     pass
 
@@ -606,29 +429,6 @@ def failure_message(error):
     if isinstance(error, (OSError, http.client.HTTPException)):
         return "The transport connection failed."
     return "Invalid response from the server."
-
-
-def read_body(response, limit=MAX_BODY, check=None):
-    """Read in chunks. check runs before each chunk and at the end, so a
-    socket that a deadline shut down never passes for the end of the body."""
-    length = response.length
-    if length is not None and length > limit:
-        raise BodyTooLarge("The response exceeds the size limit.")
-    body = bytearray()
-    while len(body) <= limit:
-        if check:
-            check()
-        chunk = response.read1(min(65536, limit + 1 - len(body)))
-        if not chunk:
-            break
-        body += chunk
-    if check:
-        check()
-    if length is not None and len(body) != length:
-        raise ValueError("Incomplete HTTP response.")
-    if len(body) > limit:
-        raise BodyTooLarge("The response exceeds the size limit.")
-    return bytes(body)
 
 
 class PageText(HTMLParser):
@@ -800,74 +600,6 @@ class ToolWebProxy:
             reads = list(self.reads)
         for read in reads:
             read.stop(ConnectionError)
-
-
-def sse_events(response):
-    """Read one bounded SSE event at a time, including folded data lines and keepalives. An event with empty data has no
-    message: a server with resumable streams sends one first, for its id alone (MCP 2025-11-25)."""
-    size, name, data, large = 0, "message", bytearray(), None
-    while True:
-        line = response.readline(MAX_FRAME + 1 if large is None else 65536)
-        if not line:
-            return
-        if line in (b"\n", b"\r\n"):
-            if large is not None:
-                yield "message", json.dumps(large.error())
-            elif data.strip(b"\n"):
-                yield name, data.decode("utf-8").rstrip("\n")
-            size, name, data, large = 0, "message", bytearray(), None
-            continue
-        key, _, value = line.partition(b":")
-        value = value.removeprefix(b" ")
-        size += len(line)
-        if size > MAX_FRAME:
-            if large is None:
-                large = OversizedFrame()
-                large.feed(data)
-                data.clear()
-            while line:
-                if key == b"data":
-                    large.feed(value)
-                if line.endswith(b"\n"):
-                    break
-                line = value = response.readline(65536)
-        elif key == b"event":
-            name = value.rstrip(b"\r\n").decode("utf-8")
-        elif key == b"data":
-            data.extend(value.rstrip(b"\r\n"))
-            data.append(10)
-
-
-def mcp_request(url, method, headers, body=None, watch=None, timeout=None, patient=False, public_only=False):
-    # A catalog can name a loopback or internal HTTPS server. A locked session
-    # loads only mcp_remote entries, and their names must resolve to public IPs.
-    if not lifecycle.mcp_address(url) or public_only and not lifecycle.mcp_remote({"url": url}):
-        raise PermissionError("Invalid MCP endpoint.")
-    if public_only:
-        permit = public
-    elif urllib.parse.urlsplit(url).hostname in ("127.0.0.1", "localhost", "::1"):
-        permit = lambda address: ipaddress.ip_address(address).is_loopback
-    else:
-        permit = lambda address: True
-    return request(url, method, body, headers, permit=permit, watch=watch, timeout=timeout, patient=patient)
-
-
-def rpc_messages(response):
-    if response.headers.get_content_type() == "text/event-stream":
-        for name, data in sse_events(response):
-            if name == "message":
-                yield clean_rpc(json.loads(data))
-    else:
-        body = read_body(response, MAX_FRAME)
-        if body:
-            yield clean_rpc(json.loads(body.decode("utf-8")))
-
-
-def same_origin(url, location):
-    endpoint = urllib.parse.urljoin(url, location)
-    if urllib.parse.urlsplit(endpoint)[:2] != urllib.parse.urlsplit(url)[:2] or not lifecycle.mcp_address(endpoint):
-        raise PermissionError("The MCP endpoint changed origin.")
-    return endpoint
 
 
 class RemoteMCP:

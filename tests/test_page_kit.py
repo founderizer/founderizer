@@ -111,8 +111,8 @@ class PageKit(DrawsCase):
                 ("wes", "kit-board", "Kit Board", t0, t0),
             ).lastrowid
             vid = hub.DB.execute(
-                "INSERT INTO page_versions(page,version,total_bytes,own_bytes,own_files,made_by,created) "
-                "VALUES(?,1,?,?,?,NULL,?)",
+                "INSERT INTO page_versions(page,version,total_bytes,own_bytes,own_files,made_by,created,kit_sha256) "
+                "VALUES(?,1,?,?,?,NULL,?,'')",
                 (pid, total, total, len(written), t0),
             ).lastrowid
             for rel, sha, sz in written:

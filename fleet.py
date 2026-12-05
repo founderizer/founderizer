@@ -121,6 +121,18 @@ SESSIONS = os.path.join(HOME, "sessions")       # mode-600 session credential fi
 
 class Refused(Exception):
     """Something the helper cannot or will not do. The message is safe to show to an agent."""
+    for_good = None             # True: no later try of the same start goes better (refusals_for_good)
+
+
+@contextlib.contextmanager
+def refusals_for_good(said=True):
+    """Round the command of a task's start: the next try meets a refusal of its form again (Refused.for_good). With
+    False, round a part of it that checks this machine, whose refusal can pass. The nearest one to the refusal says."""
+    try:
+        yield
+    except Refused as e:
+        e.for_good = said if e.for_good is None else e.for_good
+        raise
 
 
 class Silent(Refused):
@@ -1258,12 +1270,12 @@ def send_line(agent, window, text, kind="line"):
     return "typed"
 
 
-def signal_text(window, worker=True):
+def signal_text(window):
     """The line that tells a session that the hub holds messages for it (Helper.signal): a conversation's, a task's
-    with its id, or the owner chat's and the manager's."""
+    with its id (also the manager's answer window of B5's way up), or the owner chat's and the manager's."""
     if CONVERSATION_WINDOW.fullmatch(window):
         return CONVERSATION_SIGNAL
-    if worker and window not in STANDING_WINDOWS:
+    if window not in STANDING_WINDOWS:
         return f'New fleet messages. Call read_messages(task_id="{window}") now.'
     return CHAT_SIGNAL
 
@@ -3459,7 +3471,8 @@ def stable_text(agent, opening, parts, head=None, skills=True, knowledge=False, 
     skills: the list of the agent's own skills comes last (design v4 D3, helper feature stable_skills), so a new
     skill leaves the rules and the profile in the cache; the owner chat, which reads no file, has none. knowledge:
     the text of each file that the profile's "Knowledge files" lists comes after the profile (knowledge_texts), for a
-    session that reads no file itself. profile: False for a browser step's start (R7b), which gets the rules alone."""
+    session that reads no file itself. profile: False for a start with nothing of the agent's own (closed_parts), which
+    gets the rules alone: a browser step's (R7b) and an answer session's of B5's way up."""
     def read(name):
         with open(os.path.join(KIT, name), encoding="utf-8") as f:
             return f.read().strip()
@@ -3472,6 +3485,8 @@ def stable_text(agent, opening, parts, head=None, skills=True, knowledge=False, 
     listed = skills_text(KIT, agent) if skills else ""
     texts += [listed.strip()] if listed else []
     where, rules = STABLE_WHERE[opening]
+    if not profile:
+        rules = rules.replace(" and your profile follow:", " follow:").replace(", and your profile follows:", ":")
     head = STABLE_TASK.format(agent=agent, where=where) if head is None else head + (" " if head else "")
     return "\n\n".join([head + STABLE_RULES.format(rules=rules)] + texts) + "\n"
 
@@ -4096,7 +4111,7 @@ def session_command(agent, conf, prompt, task=None, needs="none", attempt=1, gen
     if session:
         cmd = cmd.replace("claude ", f"claude {'--resume' if resume else '--session-id'} {session} ", 1)
     cmd = cmd.replace("claude ", "claude --setting-sources '' ", 1)     # no source of this machine (rules_file)
-    signal = signal_text(runner_window(task, attempt), True) if task and turn is None and not resume else None
+    signal = signal_text(runner_window(task, attempt)) if task and turn is None and not resume else None
     # Its env file first, with its keys: a start that fails above (a file that cannot be written) leaves none behind.
     return env_prefix(agent, window, values) + \
         claude_runner_words(agent, runner_window(task, attempt), turn, signal, window) + f" env {words} {cmd}"
@@ -4168,8 +4183,9 @@ def closed_task_command(agent, conf, prompt, task, needs, attempt, generation, s
     the hub's start event (hub.closed_extra); without it, the first tested version and the Web box's tools. With
     web_hosts in it, the hosts of the agent's host list, and WebFetch among its built_ins: page reads on those hosts
     only (CLOSED_PAGE_TOOL), at a version that passed the host list's live test, and at no other. With "knowledge":
-    false in it (a run of a duty with a person, hub.w1_closed_start), no knowledge file in its start. Codex and
-    the screen runner are refused: Fleet's own lockdown test shows that Codex cannot be held to a list of tools. task
+    false in it (a run of a duty with a person, hub.w1_closed_start), no knowledge file in its start; with "answer"
+    (B5's way up), nothing of its holder's own (closed_parts). Codex starts in its own locked form (locked_codex_task),
+    and a task of the screen runner is refused, as that runner has no closed form. task
     "conversation" is a conversation with the agent's own tools (conversation_work_command): its route is the
     conversation's, and attempt is its id. A locked start (locked_start, b5-privacy.md R7: a person's window or task
     while people.apart is on, on an agent whose Shell box is on) loads only the remote servers of the hub's list
@@ -4224,7 +4240,9 @@ def closed_task_command(agent, conf, prompt, task, needs, attempt, generation, s
     if locked:      # R7: a list that the hub names, and never a page fetch, with or without a host list
         built_ins = [name for name in built_ins if isinstance(named, list) and name != CLOSED_PAGE_TOOL]
     paged = bool(hosts) and "web" in (conf.get("can") or []) and isinstance(named, list) and CLOSED_PAGE_TOOL in named
-    if version in lifecycle.PLAN_LIST_VERSIONS:     # its plan, which no box and no duty takes away
+    # its plan, which no box and no duty takes away; an answer session (B5's way up) has none: it answers one question,
+    # and after the raise of its card it has no built-in tool at all
+    if version in lifecycle.PLAN_LIST_VERSIONS and not answer_start(closed):
         built_ins += CLOSED_PLAN_TOOLS
     values, minted = dict(env or {}), dict(minted or {})
     catalog = team_catalog()
@@ -4274,17 +4292,17 @@ def closed_task_command(agent, conf, prompt, task, needs, attempt, generation, s
     # SKILL.md it could not open either. A start without that text would tell it to read files: none is made. A
     # browser step (R7b) gets the rules alone: it reads strangers' pages, so nothing of the agent's own work is in it.
     # The hub's start of a run of a duty with a person says "knowledge": false (hub.w1_closed_start, helper feature
-    # closed_no_knowledge): its start has its rules and its profile, and no knowledge file
-    bare = step_start(closed)
-    knowledge = closed.get("knowledge") is not False and not bare
-    text = stable_text(agent, opening, rules, skills=False, knowledge=knowledge, profile=not bare) \
+    # closed_no_knowledge): its start has its rules and its profile, and no knowledge file (closed_parts)
+    parts, noted = closed_parts(closed)
+    text = stable_text(agent, opening, rules, skills=False, **parts) \
         if stable_start(conf, needs, opening, rules) else None
     if text is None:
-        raise Refused("a session whose Shell box is off starts only with its rules, its profile and its knowledge "
-                      "files in its start, and this start has not got them")
+        raise Refused("a closed session starts only with its rules and the other parts of its start text, and this "
+                      "start has not got them")
     # a step's system text names no server, repository or token of the agent's (R7b), and neither does a run's of work
-    # for one person ("knowledge": false): no FLEET_GITHUB_NOTE line of a repository or a tool (Hub core's NIT N2)
-    if knowledge:
+    # for one person ("knowledge": false) and an answer session's: no FLEET_GITHUB_NOTE line of a repository or a tool
+    # (Hub core's NIT N2)
+    if noted:
         text += github_text(values, tools + ([WEB_SERVER] if paged else []))
     first = ["--append-system-prompt-file", session_file(agent, task, "md", text)]
     words = ["env", f"FLEET_ATTEMPT={attempt}", f"FLEET_GENERATION={generation}", f"FLEET_HUB={HUB}",
@@ -4305,16 +4323,28 @@ def closed_task_command(agent, conf, prompt, task, needs, attempt, generation, s
     return claude_runner_words(agent, window, None, signal_text(window)) + " " + shlex.join(words + args)
 
 
+def closed_parts(closed):
+    """What the start text of a closed task session has besides its rules, on each runtime: (stable_text's knowledge
+    and profile, whether the line of the agent's repositories and tools comes too, github_text). An agent's own start
+    has its profile, its knowledge files and that line; a run of a duty with a person ("knowledge": false) its profile
+    alone; and a browser step (R7b) and an answer session of B5's way up nothing of the agent's own."""
+    if answer_start(closed) or step_start(closed):
+        return {"knowledge": False, "profile": False}, False
+    knowledge = closed.get("knowledge") is not False
+    return {"knowledge": knowledge, "profile": True}, knowledge
+
+
 def locked_codex_task(agent, conf, prompt, task, needs, attempt, generation, session, token, env, opening, rules,
                       closed, version):
     """closed_task_command on Codex: the locked form (locked_codex_command) of a task session whose Shell box is off.
-    Its system text is the stable text of an ACP program's start ("system": the rules, the profile and the knowledge
-    files, then the repositories' line), and its task is its first turn. Its records go to ~/.fleet/screen-<session>
-    .jsonl, as a runner's. It has the Fleet server alone, and web search when its start names it (the Web box: Codex's
-    web tool in its cached mode, CODEX_WEB_TOOLS); no host list, no browser and no catalog server, which no lockdown test
-    of Codex covers (hub.closed_extra gives a Codex closed start none). A start that names another built-in tool, a
-    host list or a browser step (R7b) is refused; a server that it names is left out, and the helper says so. A
-    person's task (R7's "locked") runs so: this form is narrower than R7's, with no MCP server of the agent's."""
+    Its system text is the stable text of an ACP program's start ("system": the rules, then what closed_parts names: the
+    profile, the knowledge files and the repositories' line), and its task is its first turn. Its records go to
+    ~/.fleet/screen-<session>.jsonl, as a runner's. It has the Fleet server alone, and web search when its start names
+    it (the Web box: Codex's web tool in its cached mode, CODEX_WEB_TOOLS); no host list, no browser and no catalog
+    server, which no lockdown test of Codex covers (hub.closed_extra gives a Codex closed start none). A start that
+    names another built-in tool, a host list or a browser step (R7b) is refused; a server that it names is left out, and
+    the helper says so. A person's task (R7's "locked") runs so: this form is narrower than R7's, with no MCP server of
+    the agent's."""
     built_ins = closed.get("built_ins") or []
     if closed.get("web_hosts") is not None or not isinstance(built_ins, list) or set(built_ins) - set(CODEX_WEB_TOOLS):
         raise Refused("a locked Codex session has web search alone of the built-in tools, and no host list: only "
@@ -4329,13 +4359,14 @@ def locked_codex_task(agent, conf, prompt, task, needs, attempt, generation, ses
         print(time.strftime("%H:%M:%S"), f"the MCP servers {', '.join(map(str, closed['servers']))[:200]} are left out "
                                          f"of {task}: a locked Codex session loads the Fleet server alone", flush=True)
     # "knowledge": false (a run of a duty with a person, Needs-you's W1): no knowledge file in the start, and no
-    # FLEET_GITHUB_NOTE line of a repository (Hub core's NIT N2), as closed_task_command's Claude form
-    knowledge = closed.get("knowledge") is not False
-    text = stable_text(agent, "system", rules, skills=False, knowledge=knowledge) \
+    # FLEET_GITHUB_NOTE line of a repository (Hub core's NIT N2), as closed_task_command's Claude form; and nothing of
+    # its holder's own in an answer session's
+    parts, noted = closed_parts(closed)
+    text = stable_text(agent, "system", rules, skills=False, **parts) \
         if stable_start(conf, needs, opening, rules) else None
     if text is None:
-        raise Refused("a session whose Shell box is off starts only with its rules, its profile and its knowledge "
-                      "files in its start, and this start has not got them")
+        raise Refused("a closed session starts only with its rules and the other parts of its start text, and this "
+                      "start has not got them")
     # its window is the helper's (runner_window): C-<id> for a conversation with the agent's tools (task
     # "conversation", whose attempt is the conversation), whose inbox the helper writes and whose folder it resets
     # and reads; the hub's key (task) stays in its address. With the task's name as its window, such a runner read
@@ -4343,8 +4374,11 @@ def locked_codex_task(agent, conf, prompt, task, needs, attempt, generation, ses
     # 1 on the flip)
     return locked_codex_command(agent, conf, runner_window(task, attempt),
                                 f"{HUB}/mcp/{agent}/{generation}/{task}/{attempt}", token,
-                                text + (github_text(dict(env or {}), []) if knowledge else ""), prompt, version,
+                                text + (github_text(dict(env or {}), []) if noted else ""), prompt, version,
                                 records=os.path.join(HOME, f"screen-{session}.jsonl"),
+                                # an answer session's few tools (B5's way up), which the hub's own list holds it to too
+                                tools=closed.get("tools") if answer_start(closed) and isinstance(closed.get("tools"),
+                                                                                               list) else None,
                                 # the Web box's search, named by the hub's start and held to the agent's own boxes,
                                 # as Claude's closed form takes only the built-in tools of its boxes (Door's SHOULD)
                                 web="WebSearch" in built_ins and "web" in (conf.get("can") or []))
@@ -4975,6 +5009,16 @@ def step_start(closed):
     return locked_start(closed) and closed.get("step") is True
 
 
+def answer_start(closed):
+    """True for the locked start of an answer task of B5's way up (hub.answer_closed_extra), which holds nothing of its
+    holder's own (closed_parts). This helper reports hub.ANSWER_FEATURE, so it must keep this rule: the hub opens an
+    answer task only on a helper that reports that feature. A start that says "answer" and is not locked is refused."""
+    answer = isinstance(closed, dict) and closed.get("answer") is True
+    if answer and not locked_start(closed):
+        raise Refused("an answer session starts only in the locked form")
+    return answer
+
+
 def locked_start(closed):
     """True for a hub's closed start of the locked form (hub.locked_extra): its session runs a person's work, with the
     agent's remote MCP servers only (lifecycle.mcp_remote), no page fetch, no browser and no screen."""
@@ -5101,6 +5145,7 @@ def closed_label(key):
     return f"Codex {key[len('codex-'):]}" if key.startswith("codex-") else f"Claude Code {key}"
 
 
+@refusals_for_good(False)
 def closed_program(runtime, version):
     """The program that a closed conversation runs (AUTONOMY.md P10): the runtime that the hub chose for closed
     conversations, at exactly the version that passed the lockdown test, whatever this agent's own runtime and its
@@ -5534,6 +5579,7 @@ def locked_runner_now():
     return files
 
 
+@refusals_for_good(False)
 def locked_codex_command(agent, conf, window, url, token, instructions, first, version, records=None, tools=None,
                          folder=None, web=False):
     """The window command of a locked Codex session (codex-runner-start.md): locked_runner.py with its start in a
@@ -5582,12 +5628,36 @@ def locked_codex_command(agent, conf, window, url, token, instructions, first, v
              "first": first or None, "records": records,
              "runner_sha": {"runner_io.py": LOCKED_RUNNER_SHA["runner_io.py"]},
              "options": codex_locked_options(catalog, text, url, tools, web=web)}
-    runner = shlex.join([sys.executable] + LOCKED_PYTHON + [f"pycache_prefix={pycache}",
-                                                            os.path.join(kit, os.path.basename(LOCKED_RUNNER)),
-                                                            "--home", home, "--start",
-                                                            session_file(agent, window, "json", json.dumps(start))] +
-                        runner_words(agent, window))
+    runner = locked_runner_command(agent, window, home, session_file(agent, window, "json", json.dumps(start)))
     return (f"cd {shlex.quote(folder)} && " if folder else "") + token_prefix(agent, window, token) + runner
+
+
+def locked_runner_command(agent, window, home, start):
+    """The program of a locked Codex session's window (locked_codex_command): the copy of locked_runner.py in its
+    session home, with its start file."""
+    program = os.path.join(home, "runner", os.path.basename(LOCKED_RUNNER))
+    return shlex.join([sys.executable] + LOCKED_PYTHON + [f"pycache_prefix={os.path.join(home, 'pycache')}", program,
+                                                          "--home", home, "--start", start] +
+                      runner_words(agent, window))
+
+
+def locked_task_starts():
+    """Whether this machine can start a locked Codex session as a task: on a Mac a task session starts only in its box,
+    so only once the box knows that start command (mac_box_command). Writes nothing and starts nothing."""
+    if not MAC_BOX:
+        return True
+    command = ". /start && rm -f /start && exec " + locked_runner_command("agent", "T-1", "/home", "/start.json")
+    try:
+        mac_box_command(command, "/box")
+    except Exception:       # (an error of the box's own too: no error here stops the start of a helper)
+        return False
+    return True
+
+
+def helper_features():
+    """The features that this helper reports to the hub: lifecycle.FEATURES, without locked_tasks where this machine
+    cannot start such a task (locked_task_starts)."""
+    return [name for name in lifecycle.FEATURES if name != "locked_tasks" or locked_task_starts()]
 
 
 # Door's SHOULD: locked_runner.py runs from the checkout, which a session with tools on can change. The helper takes
@@ -8512,8 +8582,11 @@ class Helper:
                                  requested=self.requested_now, screen_requested=lambda: self.requested_now(screen=True),
                                  runner_requested=lambda: self.requested_now(runner=True))
         else:
-            self.tailer = Tailer(conf.get("runtime", ""), self.manager_windows, self.report_limit,
-                                 requested=self.requested_now)
+            # its standing session, whose records stay here, and each answer window of B5's way up, whose records go to
+            # the hub as a worker's task's do (manager_records)
+            self.tailer = Tailer(conf.get("runtime", ""), lambda: self.manager_windows() + self.task_windows(),
+                                 self.manager_records, requested=self.requested_now,
+                                 runner_requested=lambda: self.requested_now(runner=True))
 
     def moved_away(self):
         """The owner moved this agent to another server (hub.move_agent): its sessions here end, and so does this
@@ -9672,22 +9745,37 @@ class Helper:
         if browser_clears_read(self.clears_file()) and active():
             self.browser_try("browser clears", lambda: self.browser_clears(browser_port()))
 
-    def report_start(self, task, reason):
+    def start_failed(self, ev, error, wait):
+        """The start of a task's session (its event `ev`) failed with `error`, and the next try comes in `wait` seconds:
+        the hub hears why (report_start). Of an answer session (B5's way up) it hears each try that counts, with its
+        attempt, as nobody but the hub can send its question on (hub.answer_start_failed): a refusal for good
+        (refusals_for_good), and at the longest wait any other failure, which can pass until then, as a slow hub or a
+        sign-in that was not renewed. A start that waits for an install has not failed."""
+        extra = ev.get("extra") or {}
+        closed = extra.get("shell_off")
+        tried = isinstance(closed, dict) and closed.get("answer") is True and not isinstance(error, Installing) and \
+            (wait >= 300 or getattr(error, "for_good", False))
+        self.report_start(ev.get("task"), str(error)[:200] if isinstance(error, Refused) else type(error).__name__,
+                          *([extra.get("attempt", 1)] if tried else []))
+
+    def report_start(self, task, reason, tried=None):
         """Why the start of a task's session failed (plan C6), told to the hub once for each distinct reason: the hub
         keeps it for the loss it causes and tells the requester once. The reason is the class of an error, the
         helper's own words of a refusal (a Refused, cut at 200 characters), or for a conversation what its locked
         runner said: its own fixed words and Codex's errors. Never a screen's text, and never a text that a session
-        with tools writes (conversation_may_start).
+        with tools writes (conversation_may_start). tried: the attempt of an answer session, told at each try.
         A conversation's window (C-<id>) says so with its own kind, conversation_failed (Chat and files' SHOULD 2 on the
         flip): a start that the helper refused before any window, or a window that ended before its read twice for one
         message. A hub of before that kind answers 400 and is not asked again, where start_failed would make it read
         C-<id> as the task <id> (its parse_task)."""
         conversation = CONVERSATION_WINDOW.fullmatch(str(task))
-        if not (re.fullmatch(r"T-\d+", str(task)) or conversation) or self.start_reports.get(task) == reason:
+        if not (re.fullmatch(r"T-\d+", str(task)) or conversation) or \
+                (tried is None and self.start_reports.get(task) == reason):
             return
         try:
             code, _ = http("POST", f"/helper/dialog/{self.agent}/{task}",
-                           {"kind": "conversation_failed" if conversation else "start_failed", "reason": reason},
+                           dict({"kind": "conversation_failed" if conversation else "start_failed", "reason": reason},
+                                **({"tried": True, "attempt": tried} if tried is not None else {})),
                            timeout=10)
         except (urllib.error.URLError, OSError, ValueError):
             return
@@ -10256,7 +10344,8 @@ class Helper:
                     # it one time only), and gives the record reader the session from what it knows: the reader
                     # then sends the runner's last records as those of a session that ended.
                     self.screen_attempts[name] = (f"{generation}:{attempt}", False)
-                    self.tailer.register((name, generation, attempt, session, "codex_app", needs))
+                    self.tailer.register((name, generation, attempt, session, "codex_app",
+                                          "locked" if locked else needs))
 
     def sweep_desktop(self):
         """The owner's live view of a browser task, on a Mac whose agent can show its screen: one publisher per
@@ -10775,7 +10864,7 @@ class Helper:
                 with self.window_lock:
                     self.start_waits[ev["id"]] = (wait, time.monotonic() + wait)
                 if not isinstance(e, Silent) or wait >= 300:
-                    self.report_start(ev.get("task"), str(e)[:200] if isinstance(e, Refused) else type(e).__name__)
+                    self.start_failed(ev, e, wait)
             self.say(f"event {ev['id']} remains pending: {type(e).__name__}" +
                      (f"; next try in {wait} s" if ev.get("kind") == "task" and not isinstance(e, Updating) else ""))
             return
@@ -11005,7 +11094,7 @@ class Helper:
                 return              # a new window starts at the next poll, and its session reads the message
         except Exception as e:      # a check that fails never keeps a message from a session: it is told as before
             self.say(f"{window}: the check for a cold session failed ({type(e).__name__})")
-        text = signal_text(window, self.worker)
+        text = signal_text(window)
         # before the line: a turn that its provider refuses at once can end before the next look, and its records'
         # clock must not read it as older than its own line (report_limit, the untaken report)
         wall = time.time()
@@ -11227,7 +11316,7 @@ class Helper:
                     # (windows). One that it still does not give at the longest wait is a tmux that stays broken
                     # (a client and a server of two versions, a socket that it may not open): the requester hears it.
                     if not isinstance(e, Silent) or wait >= 300:
-                        self.report_start(ev.get("task"), str(e)[:200] if isinstance(e, Refused) else type(e).__name__)
+                        self.start_failed(ev, e, wait)
                 self.say(f"event {ev['id']} remains pending: {type(e).__name__}" +
                          (f"; next try in {wait} s" if ev.get("kind") == "task" and not isinstance(e, Updating) else ""))
         self.chat_stop_flush(events)
@@ -11669,7 +11758,8 @@ class Helper:
 
                 def command():          # sync_checkout takes KIT_LOCK itself; team.json reads need none (F4)
                     klock = getattr(self, "kit_lock", None)
-                    if needs:
+                    # not for the manager's answer session (B5's way up): its standing session works in this checkout
+                    if needs and (self.worker or not answer_start(extra.get("shell_off"))):
                         self.sync_checkout(extra.get(lifecycle.CONFIG_HEAD))
                     conf = self.runner_conf(needs) if runner else self.run_conf()
                     # A start that this machine's own files refuse asks nobody first: not the hub, the vault, GitHub
@@ -11698,7 +11788,7 @@ class Helper:
                         minted = mint_tokens(self.agent, task, extra.get("attempt", 1), env,  # F3
                                              closed=extra["shell_off"] if is_closed
                                              else {} if shell_off(self.conf) else None, held=self.jobs_held)
-                        with klock if klock is not None else contextlib.nullcontext():
+                        with klock if klock is not None else contextlib.nullcontext(), refusals_for_good():
                             started = session_command(self.agent, conf, ev["text"],
                                 task=task, needs=needs, attempt=extra.get("attempt",1),
                                 generation=extra.get("generation",""), session=session, token=token, env=env,
@@ -11745,8 +11835,8 @@ class Helper:
             else:
                 self.want(task, ev["id"])
         elif kind == "say":
-            if not self.worker:
-                self.want("manager", ev["id"])
+            if not self.worker:         # the hub's window key alone names an answer window (B5's way up), never `task`
+                self.want(ev["window"] if re.fullmatch(r"T-\d+", str(ev.get("window") or "")) else "manager", ev["id"])
             elif CONVERSATION_WINDOW.fullmatch(str(ev.get("window") or "")):
                 self.want(ev["window"], ev["id"])       # AUTONOMY.md P2: a conversation task's session reads it
             elif task:
@@ -12762,9 +12852,9 @@ class Helper:
         A task in the runner (app_server_task) writes its own record file of Codex app-server notifications
         ("codex_app"); the other windows have this agent's runtime (None). The record reader takes its requested
         settings from needs: the screen runtime's for a screen task, the primary runtime's for every other task. A
-        conversation's session with the agent's tools (AUTONOMY.md P2) has a session id too, and its window C-<id>
-        and its conversation as the attempt: the hub files its records under that conversation's tasks. A closed
-        one has none, and keeps its records on this machine.
+        window of locked_runner.py says "locked" there (threads.Tailer.feed). A conversation's session with the agent's
+        tools (AUTONOMY.md P2) has a session id too, and its window C-<id> and its conversation as the attempt: the hub
+        files its records under that conversation's tasks. A closed one has none, and keeps its records on this machine.
 
         **A list that tmux did not give raises Silent, never []** (the audit of 24 November 2026, finding 6): the
         record reader (threads.Tailer.scan) closes the feed of each window that is not in the list, so an empty list
@@ -12784,7 +12874,7 @@ class Helper:
                     re.fullmatch(r"[0-9a-f-]{36}", session) and number.isdigit():
                 found.append((name, generation, int(number), session,
                               "codex_app" if app_server_task(self.conf, needs) or runner == "locked" else None,
-                              needs))
+                              "locked" if runner == "locked" else needs))
         return found
 
     def manager_windows(self):
@@ -12804,6 +12894,13 @@ class Helper:
         elif not self.manager_session:
             self.manager_session = manager_transcript(os.path.expanduser("~"), KIT, MANAGER_START.format(agent=self.agent, resume=""))
         return [("manager", "", 0, self.manager_session)] if self.manager_session else []
+
+    def manager_records(self, batch):
+        """The post of the manager's record reader: its standing session's batch to report_limit, and an answer
+        window's (B5's way up) to the hub, which files a task's records by its turn ends."""
+        if batch.get("task") == "manager":
+            return self.report_limit(batch)
+        return http("POST", f"/helper/events/{self.agent}", batch, timeout=15)
 
     def report_limit(self, batch):
         """The manager's own records stay on its machine. Only a usage-limit record goes to the hub: one with a reset
@@ -17160,7 +17257,7 @@ def cmd_run(args):
                           previous=next(iter(conf.get("runtime_policies") or {}), None))   # owner feature runtime_switch
     h.collector = collector         # a sign-in on this machine makes it read the account again (account_changed)
     threading.Thread(target=collector.run, name="usage-collector", daemon=True).start()
-    h.lifecycle = Lifecycle(KIT, agent, conf, h.post_status, locked_held=h.locked_held,
+    h.lifecycle = Lifecycle(KIT, agent, conf, h.post_status, locked_held=h.locked_held, features=helper_features(),
                             busy=h.update_busy,     # plan P0: running turns, not open task windows
                             vault=lambda: vault_status(agent), probe=lambda job: probe_logins(agent, job),
                             legacy=h.legacy_windows, switch=h.switch_state,
