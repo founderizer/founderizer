@@ -493,8 +493,7 @@ The vault protects the value of each secret. The design gives these results:
   shapes lands. The owner's own grants, where they choose the key on its own row,
   stay `grant` (`vault.py` `check_model_grant`, `Sources/Founderizer/GrantSigning.swift`). An agent on the owner's own
   model server gets no `model_grant`: its key has no provider site, so the app signs its grant only in Add agent, for
-  the key that the form made in that flow. The PC still signs a plain `grant` on its Try again (U5f) until the
-  Windows area's port of `model_grant` lands, so the hole stays open there until then.
+  the key that the form made in that flow. The PC signs `model_grant` on its Try again (U5f) too, since 6fa81287b3.
 - Each statement is the canonical JSON text of exactly its own fields, and it names the fleet and a time. The
   signature is ECDSA over SHA-256 of the statement's bytes (`vault.py`, `Sources/FleetCore/OwnerKey.swift`).
 - The central vault checks each statement itself, with the owner's public key. It refuses a statement of another
