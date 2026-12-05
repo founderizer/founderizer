@@ -45003,6 +45003,9 @@ DRAFT_LINE_ONE = ("With draft, text is one line of your words, at most 400 chara
                   "was sent.")
 DRAFT_SENT_BEFORE = ("A person's Send of that draft went out already, or it is not known whether it did: the hub offers "
                      "it no second time. Make a new draft with gmail_draft for a new mail. Nothing was sent.")
+DRAFT_GONE_BEFORE = ("The last Send of that draft found it gone from Drafts, and it can have gone out: look in Sent "
+                     "with gmail_search first. If it did not go, write a new draft with gmail_draft and offer that. "
+                     "Nothing was sent.")
 # The words of a chat app's typed Send or Not now that a check refused (section 4, rule 4), by code and the word's
 # language. Only words that have the owner's yes go out: "Not sent. <name> cannot chat now." in English. "Not sent." /
 # "No enviado." for the other codes (P1's TD3b) and the Spanish of the first wait for that yes: until then those
@@ -45050,6 +45053,8 @@ def draft_offer(agent, draft_id):
         raise ToolError(f"You hold Gmail {level or 'nothing'}" + (f" on {account}" if account else "") +
                         ", not send: a person's Send gives no more than you hold, so the hub offers no Send for a "
                         "draft of yours. Nothing was sent.")
+    if draft_gone(agent, draft_id):     # before the newest write's state: a write of a gone draft never ends done
+        raise ToolError(DRAFT_GONE_BEFORE)
     found = draft_newest(agent, draft_id, account)
     send = found.get("send")
     if send == "long":
@@ -45071,17 +45076,35 @@ def draft_offer(agent, draft_id):
 
 def draft_taken(agent, draft_id, other=None):
     """True when a person's Send took this draft of the agent's through any act (but `other`), or the owner's through a
-    Needs-you card (need_draft_take, whose receipt alone names its draft): its send is started, being sent, done, or not
-    known (also after somebody found that it did not go: need_draft_look_rows). A send that failed (nothing went) takes
-    nothing. Reads only (act_of_agent)."""
+    Needs-you card (need_draft_take): its send is started, being sent, done, or not known (also after somebody found
+    that it did not go: need_draft_look_rows). A send that failed (nothing went) takes nothing. The send's receipt
+    names its draft (draft_id, kept by draft_send_end_rows), so a person's Send still takes it after the owner removed
+    that person and their acts; the join on the acts finds a receipt from before this release, which holds no
+    draft_id (Send held was off in every fleet then, so no such receipt of a real send exists). Reads only
+    (act_of_agent)."""
     return DB.execute("SELECT 1 FROM acts a JOIN tool_commands c ON c.agent=a.agent AND c.request_id=a.id AND "
                       "c.tool='gmail_send' WHERE a.agent=? AND a.kind='draft' AND a.started IS NOT NULL AND "
                       "a.id<>? AND json_extract(a.draft, '$.draft_id')=? AND json_valid(c.receipt) AND "
                       "json_extract(c.receipt, '$.state') IN ('started','sending','done','unknown') LIMIT 1",
                       (agent, other or "", draft_id)).fetchone() is not None or \
-        DB.execute("SELECT 1 FROM tool_commands WHERE agent=? AND tool='gmail_send' AND json_valid(receipt) AND "
-                   "json_extract(receipt, '$.draft_id')=? AND json_extract(receipt, '$.state') IN "
-                   "('started','sending','done','unknown') LIMIT 1", (agent, draft_id)).fetchone() is not None
+        DB.execute("SELECT 1 FROM tool_commands WHERE agent=? AND tool='gmail_send' AND request_id<>? AND "
+                   "json_valid(receipt) AND json_extract(receipt, '$.draft_id')=? AND json_extract(receipt, '$.state') "
+                   "IN ('started','sending','done','unknown') LIMIT 1",
+                   (agent, other or "", draft_id)).fetchone() is not None
+
+
+def draft_gone(agent, draft_id):
+    """True when a Send of this draft of the agent's found it gone from Drafts (DRAFT_GONE: the mail can have gone out)
+    and was pressed at or after the start of the agent's newest gmail_draft of that draft that ended done: only a write
+    that started after that press and ended done says that Drafts holds it again. A write that did not end done (Gmail
+    answers 404 to a write of a deleted draft) changes nothing, so the agent hears that the draft is gone, never to
+    write it again. The Send's receipt holds "gone" (draft_send_end_rows): a key, never its words. Reads only."""
+    return DB.execute("SELECT 1 FROM tool_commands WHERE agent=? AND tool='gmail_send' AND json_valid(receipt) AND "
+                      "json_extract(receipt, '$.draft_id')=? AND json_extract(receipt, '$.state')='failed' AND "
+                      "json_extract(receipt, '$.gone')=1 AND created>=IFNULL((SELECT MAX(created) FROM tool_commands "
+                      "WHERE agent=? AND tool='gmail_draft' AND json_valid(receipt) AND json_extract(receipt, "
+                      "'$.draft_id')=? AND json_extract(receipt, '$.state')='done'), 0) LIMIT 1",
+                      (agent, draft_id, agent, draft_id)).fetchone() is not None
 
 
 DRAFT_MARKS_KEPT = (chr(0x200E), chr(0x200F))     # the left-to-right and right-to-left marks of Arabic and Hebrew text
@@ -45201,7 +45224,8 @@ def draft_receipts_forget_rows(pid):
     """Inside person_remove's transaction, before the person's acts go: the receipts of the draft acts that were the
     person's lose the mail's text that they keep (to, Cc, Bcc, the subject and the body), by the keys that each act
     wrote at its source: the gmail_draft call that it offered (acts.draft's request; its "send" becomes "removed", so
-    no later offer of it takes the text) and the send of its Send (the act's key; its words go)."""
+    no later offer of it takes the text) and the send of its Send (the act's key; its words go, and a Send that no
+    claim reached ends failed)."""
     in_transaction("draft_receipts_forget_rows")
     for a in DB.execute("SELECT id, agent, draft FROM acts WHERE person=? AND kind='draft'", (pid,)).fetchall():
         request = (json.loads(a["draft"] or "{}") or {}).get("request")
@@ -45211,6 +45235,11 @@ def draft_receipts_forget_rows(pid):
                        (a["agent"], request))
         DB.execute("UPDATE tool_commands SET receipt=json_remove(receipt, '$.text') WHERE agent=? AND request_id=? AND "
                    "tool='gmail_send' AND json_valid(receipt)", (a["agent"], a["id"]))
+        # a Send that the press took and no claim reached: no claim can come once the act goes (draft_send reads it in
+        # the claim's transaction), so nothing went, and the draft is not taken (draft_taken reads the receipt alone)
+        DB.execute("UPDATE tool_commands SET receipt=json_set(receipt, '$.state', 'failed') WHERE agent=? AND "
+                   "request_id=? AND tool='gmail_send' AND json_valid(receipt) AND json_extract(receipt, '$.state')="
+                   "'started'", (a["agent"], a["id"]))
 
 
 def draft_message_id(key, account):
@@ -45288,7 +45317,8 @@ def draft_press_take(act, option, via, request, person, t0, day, drawn):
                                        sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
     if not DB.execute("INSERT OR IGNORE INTO tool_commands(agent,request_id,tool,digest,receipt,created) "
                       "VALUES(?,?,'gmail_send',?,?,?)", (act["agent"], act["id"], digest,
-                                                         json.dumps({"state": "started", "account": record["account"]}),
+                                                         json.dumps({"state": "started", "account": record["account"],
+                                                                     "draft_id": record["draft_id"]}),
                                                          t0)).rowcount:
         # a send of this act is in the record already, of an act that was open: no state of the hub's makes that, so
         # the whole press goes back (the act stays open), and no second send is ever started
@@ -45432,9 +45462,17 @@ def draft_send_end_rows(key, agent, outcome, detail, t0):
     words = {"sent": f"Sent from {account} to {to}, subject \"{mail.get('subject', '')}\", at a person's press. Gmail "
                      f"ID {(detail or {}).get('id') if outcome == 'sent' else ''}.",
              "failed": f"Not sent: {detail}."}
+    # the receipt keeps its other keys: its draft_id, by which draft_taken finds the send also after the person's
+    # removal took the act; "gone" marks a Send that found its draft gone from Drafts (draft_gone reads it)
+    kept = DB.execute("SELECT receipt FROM tool_commands WHERE agent=? AND request_id=? AND tool='gmail_send'",
+                      (agent, key)).fetchone()
+    kept = {k: v for k, v in (json.loads(kept["receipt"]) if kept else {}).items() if k not in ("text", "gone")}
     DB.execute("UPDATE tool_commands SET receipt=? WHERE agent=? AND request_id=? AND tool='gmail_send'",
-               (json.dumps({"state": "done" if outcome == "sent" else outcome, "account": account,
-                            **({"text": mask_secrets(words[outcome])} if outcome in words else {})}), agent, key))
+               (json.dumps(dict(kept, state="done" if outcome == "sent" else outcome,
+                                account=account or kept.get("account", ""),
+                                **({"text": mask_secrets(words[outcome])} if outcome in words else {}),
+                                **({"gone": True} if outcome == "failed" and detail == DRAFT_GONE else {}))),
+                agent, key))
     if act is None:
         return
     task = DB.execute("SELECT * FROM tasks WHERE id=?", (act["task"],)).fetchone()
