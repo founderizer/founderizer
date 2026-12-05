@@ -27,6 +27,11 @@ runs already.
 Work only with the commands in this prompt. They are the whole install. Do not add steps, do not
 replace a command with one you think is better, and do not go on past a step that failed.
 
+Run each command with network access, outside your sandbox if your client has one (in Codex: with
+escalated permissions, which the owner approves). In a sandbox, `ssh` and `curl` say such things as
+`Could not resolve host` or `Operation not permitted`: run the command again outside it. Only a
+failure outside the sandbox is a failed step.
+
 ## The one rule that has no exception
 
 **You never touch a model provider credential.** Not Anthropic, not OpenAI, not xAI. You do not

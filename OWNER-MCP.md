@@ -165,6 +165,13 @@ fields; none means `{}`.
   verb's.
 - **Exit status 2:** a wrong use (no tool, JSON that is no object, more words): the verb's own use
   line on standard error, `founderizer-cli call <tool> ['<json object>']: ...` (or `write`).
+- **In a sandbox of the agent's client that blocks the network** (Codex runs each command in one;
+  `ProgramPlace.sandboxBlocksNetwork`), `call`, `write`, `guide` and `connect` refuse with exit status
+  1, after a wrong use and before they read, send or print anything, with words that send the agent
+  outside the sandbox (`OwnerCLI.inSandbox`). In Codex's sandbox with no network the check of the
+  program's Developer ID signature fails too (that profile also denies the lookup of trustd), so it
+  would read the development copy's setting and folder and give false answers ("no fleet yet" on a
+  Mac with a fleet, 3 December 2026). `tools`, `help` and the MCP form are not refused.
 
 **Why two verbs, and the one allow rule.** A client asks the owner about a shell command by how
 the command begins (OWNER-MCP-BOUNDARY.md section 7). With one verb, an "always allow" for a read

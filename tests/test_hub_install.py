@@ -4524,6 +4524,15 @@ class Prompt(unittest.TestCase):
         self.assertIn("You never touch a model provider credential", self.prompt)
         self.assertIn("Never invent", self.prompt)
 
+    def test_it_runs_its_commands_outside_the_agents_sandbox(self):
+        """Codex runs each command in a sandbox with no network, where `ssh` and `curl` say "Could not resolve host":
+        an agent told an owner that their DNS had a fault (3 December 2026). The prompt says, before its first job,
+        to run each command outside the sandbox, and that only a failure there is a failed step."""
+        flat = " ".join(self.prompt.split())
+        self.assertIn("Run each command with network access, outside your sandbox if your client has one", flat)
+        self.assertIn("Only a failure outside the sandbox is a failed step.", flat)
+        self.assertLess(flat.index("outside your sandbox"), flat.index("## Job A"))
+
     def test_it_never_signs_a_provider_in_itself(self):
         """Every command of the prompt, measured against the words that would mean a sign-in."""
         for line in self.prompt.splitlines():
