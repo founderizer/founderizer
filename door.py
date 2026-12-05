@@ -2027,8 +2027,12 @@ class Door:
         made = ((d.plan or {}).get("repo_new") or {}).get("name") if ok else None     # N3: what the call made
         if ok and d.form == "look":     # how much of the host went back to the caller: the count, never the bytes
             noted = dict(noted, bytes=len(out.encode("utf-8", "replace")))
+        if ran and op in door_targets.NODE_WORKFLOWS:
+            ran = f"{d.why}. {ran}"     # the call comes first: the cut at 300 takes the run's address, never a node
+        elif ran:
+            ran = f"{ran}. {d.why}"
         n = self.record.add(caller=agent, target=target, action=op, kind=d.kind, outcome=outcome,
-                            why=(unnamed or (f"{ran}. {d.why}" if ran else d.why if ok else said(d.why)))[:300],
+                            why=(unnamed or ran or (d.why if ok else said(d.why)))[:300],
                             sha256=sha,
                             **({"made": made} if made else {}),
                             **noted)
@@ -3558,11 +3562,19 @@ class GitHub:
 
     def wait_run(self, workflow, run):
         """How one run ended, once GitHub says that it is completed: the answer for success, Stop for every other
-        conclusion (with the jobs and steps that failed) and for a run that has not ended after RUN_WAIT."""
+        conclusion (with the jobs and steps that failed) and for a run that has not ended after RUN_WAIT. A node's run
+        that has not begun by then is cancelled: it would change the node later, outside the call's window. Where the
+        door cannot say that a node's run is over (a cancel that GitHub does not take, a run that still runs), its words
+        say that it can still run."""
         url = f"https://github.com/{self.repo}/actions/runs/{run}"
         deadline = now() + RUN_WAIT
+        node = workflow in door_targets.NODE_WORKFLOWS.values()
         while True:
             status, got = self.call("GET", f"/repos/{self.repo}/actions/runs/{run}")
+            late = now() >= deadline
+            if late and node and not (status == 200 and isinstance(got, dict)):
+                # one more read of a node's run: a fault of one read must not leave unread a run that can still begin
+                status, got = self.call("GET", f"/repos/{self.repo}/actions/runs/{run}")
             if status == 200 and isinstance(got, dict):
                 url = got.get("html_url") if isinstance(got.get("html_url"), str) else url
                 if got.get("status") == "completed":
@@ -3571,9 +3583,26 @@ class GitHub:
                         return f"{workflow} of {self.repo}: run {run} passed ({url})"
                     raise RunFailed(f"{workflow} of {self.repo}: run {run} ended "
                                     f"{run_word(ended)}{self.failed_steps(run)} ({url})", log=self.error_log([run]))
-            if now() >= deadline:
+            if late:
+                again = "call it again, and its run says how the node is"      # each file refuses what it cannot do
+                still = f", and it can still run: {again}" if node else ""
+                if node and status == 200 and isinstance(got, dict) and \
+                        got.get("status") in ("queued", "pending", "requested", "waiting"):
+                    ended, _ = self.call("POST", f"/repos/{self.repo}/actions/runs/{run}/cancel")
+                    # the run can begin between the last read and the cancel: only a run that no runner took is one
+                    # that did not change the node
+                    begun = self.began(run)
+                    raise RunFailed(f"{workflow} of {self.repo}: run {run} did not start within {RUN_WAIT // 60} "
+                                    f"minutes, and " + (
+                                        "the door cancelled it" if ended == 202 and begun is False else
+                                        "the door cancelled it, but it began at the last moment and can have changed "
+                                        f"the node: {again}" if ended == 202 and begun else
+                                        f"the door cancelled it, but cannot read whether it began first: {again}"
+                                        if ended == 202 else
+                                        f"GitHub answered {ended} to its cancel, so it can have begun or can still "
+                                        f"run: {again}") + f" ({url})")
                 raise RunFailed(f"{workflow} of {self.repo}: run {run} did not end within "
-                                f"{RUN_WAIT // 60} minutes, so the door cannot say that it passed ({url})")
+                                f"{RUN_WAIT // 60} minutes, so the door cannot say that it passed{still} ({url})")
             time.sleep(RUN_POLL)
 
     def wait_checks(self, sha, branch=None):
@@ -3674,6 +3703,16 @@ class GitHub:
         if status != 200:
             raise door_providers.Stop(f"the log of job {job} could not be read ({status})")
         return raw.decode("utf-8", "replace")
+
+    def began(self, run):
+        """Whether a runner took a job of the run (a runner's name or id, or a step), False when none did, None when
+        the door cannot read its jobs. One read, right after the cancel: it lags GitHub as each read does, so a run
+        that a runner took in the last second before the cancel can still read as not begun."""
+        status, got = self.call("GET", f"/repos/{self.repo}/actions/runs/{run}/jobs?per_page=50")
+        if status != 200 or not isinstance(got, dict) or not isinstance(got.get("jobs"), list):
+            return None
+        return any(isinstance(job, dict) and (job.get("runner_name") or job.get("runner_id") or job.get("steps"))
+                   for job in got["jobs"])
 
     def failed_steps(self, run):
         "The jobs and steps of a run that failed, as words for the answer: ', in <job> / <step>' for three at most."

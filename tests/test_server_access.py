@@ -1495,9 +1495,26 @@ class DoorTokens(Access):
                "vps's own call, which it answers for: the host form install"))
         hub.q("INSERT INTO door_record(n,ts,caller,target,action,kind,outcome,why) VALUES(2,?,?,?,?,?,?,?)",
               (hub.now(), "vps", "web-1", "exec", "refused", "refused", "bash is a shell"))
+        # the door's own form of a node call that failed (door.py, call): the call, then its run, cut at 300
+        run = ". door-cordon-node.yml of acme/cluster: run 12345678901 ended cancelled, in Cordon one browser node / " \
+              "Check the cluster and cordon the node (https://github.com/acme/cluster/actions/runs/12345678901)"
+        hub.q("INSERT INTO door_record(n,ts,caller,target,action,kind,outcome,why) VALUES(3,?,?,?,?,?,?,?)",
+              (hub.now(), "operator-of-the-shop", "gitops:acme/cluster", "cordon", "own", "failed",
+               ("operator-of-the-shop's own call, which it answers for: a cordon of the node "
+                "shop-cluster-browser-hel1-long-node-name through door-cordon-node.yml" + run)[:300]))
+        hub.q("INSERT INTO door_record(n,ts,caller,target,action,kind,outcome,why) VALUES(4,?,?,?,?,?,?,?)",
+              (hub.now(), "vps", "gitops:acme/cluster", "uncordon", "rule", "failed",
+               ("an uncordon of the node app-node-2 through uncordon-node.yml" + run)[:300]))
+        for n in range(5, 24):         # 20 own calls that failed in all: they push out no own call that ran
+            hub.q("INSERT INTO door_record(n,ts,caller,target,action,kind,outcome,why) VALUES(?,?,?,?,?,?,?,?)",
+                  (n, hub.now(), "vps", "gitops:acme/cluster", "cordon", "own", "failed", "a cordon of the node x"))
         text = hub.t_see_history("manager", {"what": "door", "window": 7})
-        self.assertIn("1 own done, 1 refused refused", text)
+        self.assertIn("1 own done, 20 own failed, 1 refused refused, 1 rule failed", text)
         self.assertIn("vps's own call: web-1 install (the host form install)", text)
+        # a node call that failed can leave a node closed: the manager reads which node, and no count alone says so
+        self.assertIn("operator-of-the-shop's own call that failed: gitops:acme/cluster cordon (a cordon of the node "
+                      "shop-cluster-browser-hel1-long-node-name through door-cordon-node.yml. ", text)
+        self.assertIn("vps's uncordon that failed: gitops:acme/cluster (an uncordon of the node app-node-2 ", text)
         self.assertNotIn("judge", text)
         self.assertIn("refused: vps web-1 exec: bash is a shell", text)
 

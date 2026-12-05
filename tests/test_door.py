@@ -1261,26 +1261,45 @@ class Refusals(DoorCase):
                 self.assertEqual(d.kind, "refused", (what, d))
                 self.assertIn(what, d.why)
 
-    def test_an_uncordon_dispatches_only_the_fixed_workflow_with_the_node_s_name_alone(self):
-        """The owner's yes of 22 November 2026 is to one route: the door dispatches .github/workflows/uncordon-node.yml
-        of the agent's GitOps target, with the one input node, waits for its run, and keeps the owner's deploy window.
-        The bugs: a workflow or an input that the call names (an agent dispatches any workflow of the repository, or
-        sends it more inputs), a plan that does not wait (a failed uncordon reads as done), or no window."""
-        self.assertEqual((door_targets.UNCORDON_WORKFLOW, door_targets.UNCORDON_INPUT), ("uncordon-node.yml", "node"))
-        for node in ("app-node-2", "a", "0", "n" * 63, "9node-a0"):
-            with self.subTest(node=node):
-                d = self.decide("gitops:one-org/cluster", "uncordon", node)
-                self.assertEqual((d.kind, d.target, d.window, d.write), ("rule", "gitops:one-org/cluster", "deploy",
-                                                                        True))
-                self.assertEqual(d.plan, {"repo": "one-org/cluster", "workflow": "uncordon-node.yml",
-                                          "inputs": {"node": node}, "wait": True})
+    def test_a_node_call_dispatches_only_its_fixed_workflow_with_the_node_s_name_alone(self):
+        """The door dispatches one workflow file of the agent's GitOps target for each of cordon and uncordon, with
+        the one input node, waits for its run, and keeps the owner's deploy window. An uncordon is a rule call (the
+        owner's yes of 22 November 2026), and a cordon is the agent's own call. The bugs: a workflow or an input
+        that the call names (an agent dispatches any workflow of the repository, or sends it more inputs), a call that
+        starts another's file, a plan that does not wait (a failed cordon reads as done), or no window."""
+        for op, kind, name in (("cordon", "own", "door-cordon-node.yml"), ("uncordon", "rule", "uncordon-node.yml")):
+            for node in ("app-node-2", "a", "0", "n" * 63, "9node-a0"):
+                with self.subTest(op=op, node=node):
+                    d = self.decide("gitops:one-org/cluster", op, node)
+                    self.assertEqual((d.kind, d.target, d.window, d.write), (kind, "gitops:one-org/cluster", "deploy",
+                                                                            True))
+                    self.assertEqual(d.plan, {"repo": "one-org/cluster", "workflow": name,
+                                              "inputs": {"node": node}, "wait": True})
 
-    def test_an_uncordon_refuses_every_other_form_content_and_an_agent_without_the_target(self):
+    def test_a_node_call_refuses_every_other_form_content_and_an_agent_without_the_target(self):
         """A node's name is one label of lower-case letters, digits and -, which the workflow puts into a kubectl
         command line: the bugs are a name that carries a flag, a second word, a shell character or another node's
-        domain into the run, a content that the call carries, and an uncordon for an agent that holds no GitOps target
+        domain into the run, a content that the call carries, and a call for an agent that holds no GitOps target
         of that repository, or holds it as another kind."""
-        form = ("uncordon takes one argument, the name of the node: lower-case letters, digits and -, at most 63, with "
+        for op in door_targets.NODE_WORKFLOWS:
+            with self.subTest(op=op):
+                self.refuses_every_other_node_call(op)
+        self.assertEqual(self.decide("gitops:one-org/cluster", "drain", "app-node-2").why, door_targets.GITOPS_FORMS)
+        # the cordon's file never runs as a github target's workflow: there an agent chooses the inputs, and a list of
+        # the manager's would make it a rule call outside the deploy window
+        listed = copy.deepcopy(ACCESS)
+        for name in list(door_targets.NODE_WORKFLOWS.values()) + ["Door-Cordon-Node.yml"]:   # in any letter case
+            listed["workflows"]["one-org/cluster"]["health"].append(name)
+            d = door_targets.decide(listed, "ops-one", "github:one-org", "workflow",
+                                    ["cluster", name, "node=app-node-2"], None, {})
+            self.assertEqual(d.kind, "refused", d)
+            self.assertIn("only the call cordon or uncordon of a GitOps target dispatches it", d.why)
+        for word in ("read <path>", "list [<folder>]", 'find "<words>" [<folder>]', "in quotes", "sync <app> [prune]",
+                     " cordon <node>", " uncordon <node>"):  # what each form takes, for a call of help
+            self.assertIn(word, self.decide("gitops:one-org/cluster", "help").why)
+
+    def refuses_every_other_node_call(self, op):
+        form = (f"{op} takes one argument, the name of the node: lower-case letters, digits and -, at most 63, with "
                 "a letter or a digit at each end")
         for args in ([], [""], ["Node-1"], ["node_1"], ["node-1.example.internal"], ["-node"], ["node-"], ["n" * 64],
                      ["node 1"], ["node;id"], ["$(id)"], ["--all"], ["node-1\n"], ["node-1", "node-2"],
@@ -1288,23 +1307,18 @@ class Refusals(DoorCase):
                      # a ref that the agent chooses: the dispatch is always on the repository's default branch
                      ["app-node-2", "--ref", "dev"], ["app-node-2", "ref=dev"], ["refs/heads/dev"]):
             with self.subTest(args=args):
-                d = self.decide("gitops:one-org/cluster", "uncordon", *args)
+                d = self.decide("gitops:one-org/cluster", op, *args)
                 self.assertEqual((d.kind, d.why, d.plan), ("refused", form, None))
         for content in (b"", b"{}", b'{"node": "app-node-2"}', b'{"ref": "dev"}'):
             with self.subTest(content=content):
-                d = self.decide("gitops:one-org/cluster", "uncordon", "app-node-2", content=content)
+                d = self.decide("gitops:one-org/cluster", op, "app-node-2", content=content)
                 self.assertEqual((d.kind, d.why, d.plan),
-                                 ("refused", "uncordon takes no content: only the name of the node", None))
+                                 ("refused", f"{op} takes no content: only the name of the node", None))
         for agent, target in (("ops-two", "gitops:one-org/cluster"), ("ops-one", "gitops:one-org/shop"),
                               ("ops-one", "gitops:one-org/ops"), ("ops-one", "gitops:one-org/website")):
             with self.subTest(agent=agent, target=target):
-                d = self.decide(target, "uncordon", "app-node-2", agent=agent)
+                d = self.decide(target, op, "app-node-2", agent=agent)
                 self.assertEqual((d.kind, d.plan), ("refused", None))
-        d = self.decide("gitops:one-org/cluster", "drain", "app-node-2")
-        self.assertEqual(d.why, door_targets.GITOPS_FORMS)
-        for word in ("read <path>", "list [<folder>]", 'find "<words>" [<folder>]', "in quotes", "sync <app> [prune]",
-                     "uncordon <node>"):     # what each form takes, for an agent that asks with help
-            self.assertIn(word, self.decide("gitops:one-org/cluster", "help").why)
 
     def test_a_listing_and_a_search_take_a_folder_by_the_rules_of_a_read_s_path_and_no_secret_folder(self):
         """list [<folder>] and find <words> [<folder>] (the owner's yes of 25 November 2026) are reads, with the
@@ -3420,7 +3434,7 @@ class SyncRuns(DoorCase):
             self.addCleanup(patcher.stop)
         self.runs = []          # the answers that the run gives, one for each read, the last one again
 
-    def sync(self):
+    def sync(self, *call):
         stub = self.door.http
 
         def http(method, url, headers, data, **more):
@@ -3429,7 +3443,7 @@ class SyncRuns(DoorCase):
                 return self.runs.pop(0) if len(self.runs) > 1 else self.runs[0]
             return stub(method, url, headers, data)
         self.door.http = http
-        return self.call(ONE, "gitops:one-org/cluster", "sync", "shop")
+        return self.call(ONE, "gitops:one-org/cluster", *(call or ("sync", "shop")))
 
     def test_a_failed_run_is_a_failed_call_in_the_record_and_for_the_agent(self):
         self.runs = [(200, {"status": "queued"}), (200, {"status": "in_progress"}),
@@ -3530,6 +3544,56 @@ class SyncRuns(DoorCase):
         self.assertEqual(got["ok"], False)
         self.assertIn("2 runs began since, so the door cannot say which one is this call's", got["why"])
 
+    def test_a_cordon_that_has_not_begun_when_its_call_ends_is_cancelled(self):
+        """A cordon that waits for a busy runner would begin after its call's end: outside the owner's window, with
+        nobody there who learns how it ended. The record keeps it as the agent's own call that failed, with the node
+        first. The bugs: a read that fails at the deadline leaves a queued run uncancelled, and words that say nothing
+        when the door cannot say that the run is over (a cancel that GitHub does not take, a run that still runs)."""
+        base = f"{self.API}/repos/one-org/cluster/actions"
+        self.answers[("POST", f"{base}/workflows/door-cordon-node.yml/dispatches")] = (200, {"workflow_run_id": 4242})
+        queued, running = (200, {"status": "queued"}), (200, {"status": "in_progress"})
+        cancelled = "run 4242 did not start within 50 minutes, and the door cancelled it ("
+        waited = (200, {"jobs": [{"name": "Cordon", "status": "completed", "conclusion": "cancelled",
+                                  "runner_name": None, "runner_id": None, "steps": []}]})
+        began = "the door cancelled it, but it began at the last moment and can have changed the node: call it " \
+                "again, and its run says how the node is ("
+        cases = [([queued], 202, waited, cancelled),
+                 ([(502, {}), queued], 202, waited, cancelled)]        # the read at the deadline fails: one more
+        for took in ({"runner_name": "runner-1"}, {"runner_id": 7}, {"steps": [{"name": "Set up job"}]}):
+            # a runner took it between the last read and the cancel, by any one of the three: it can have cordoned
+            cases.append(([queued], 202, (200, {"jobs": [dict({"name": "Cordon", "status": "completed",
+                                                              "conclusion": "cancelled", "runner_name": None,
+                                                              "runner_id": None, "steps": []}, **took)]}), began))
+        for runs, cancel, jobs, words in cases + [
+                ([queued], 202, (502, {}), "the door cancelled it, but cannot read whether it began first: call it "
+                                           "again, and its run says how the node is ("),
+                ([queued], 409, waited, "did not start within 50 minutes, and GitHub answered 409 to its cancel, so it "
+                                        "can have begun or can still run: call it again, and its run says how the "
+                                        "node is ("),
+                ([running], 202, waited, "did not end within 50 minutes, so the door cannot say that it passed, and it "
+                                         "can still run: call it again, and its run says how the node is (")]:
+            with self.subTest(runs=runs, cancel=cancel, jobs=jobs):
+                self.answers[("POST", f"{base}/runs/4242/cancel")] = (cancel, {})
+                self.answers[("GET", f"{base}/runs/4242/jobs?per_page=50")] = jobs
+                self.runs = list(runs)
+                self.calls.clear()
+                clock = [door.now()]
+                step = door.RUN_WAIT if (502, {}) in runs else door.RUN_WAIT / 3   # the first read at the deadline
+
+                def later():
+                    clock[0] += step
+                    return clock[0]
+                with patch.object(door, "now", later):
+                    got = self.sync("cordon", "app-node-2")
+                self.assertEqual((got["ok"], got["kind"]), (False, "own"))
+                self.assertIn(words, got["why"])
+                if (502, {}) in runs:       # the failed read at the deadline, and the one after it
+                    self.assertEqual(sum(c[:2] == ("GET", self.RUN) for c in self.calls), 2, self.calls)
+                last = self.door.record.after(0)[-1]
+                self.assertEqual((last["action"], last["kind"], last["outcome"]), ("cordon", "own", "failed"))
+                self.assertTrue(last["why"].startswith("ops-one's own call, which it answers for: a cordon of the node "
+                                                       "app-node-2 through door-cordon-node.yml. "), last["why"])
+
     def test_a_run_that_does_not_end_in_time_fails_the_call_and_says_so(self):
         self.runs = [(200, {"status": "in_progress"})]
         clock = [door.now()]
@@ -3540,7 +3604,7 @@ class SyncRuns(DoorCase):
         with patch.object(door, "now", later):
             got = self.sync()
         self.assertEqual(got["ok"], False)
-        self.assertIn("run 4242 did not end within 50 minutes, so the door cannot say that it passed", got["why"])
+        self.assertIn("run 4242 did not end within 50 minutes, so the door cannot say that it passed (", got["why"])
 
     def test_an_api_that_does_not_know_return_run_details_takes_the_plain_dispatch(self):
         url = f"{self.API}/repos/one-org/cluster/actions/workflows/sync-app.yml/dispatches"

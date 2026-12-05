@@ -15,8 +15,8 @@ gives.
     commit:<owner/repo> a commit that the door makes on a repository the access file gives the agent
     deploy:<owner/repo> that repository's documented deploy
     gitops:<owner/repo> the GitOps repository: a read at HEAD through a filter, a listing and a search of what that
-                        read gives, commits of the listed forms, a sync, and an uncordon of a node through the
-                        repository's one fixed workflow
+                        read gives, commits of the listed forms, a sync, and a cordon and an uncordon of a node,
+                        each through its own fixed workflow of the repository
     door:self           the door's own server: fixed reads that the door runs as its own user (DOOR_SELF_READS)
 
 The host forms come from host/ops-root and host/ops-read themselves, so the door and the host check each form with
@@ -2055,7 +2055,7 @@ def read_text(path, data):
 # What each form of the GitOps repository takes: the answer to any other word, help too
 GITOPS_FORMS = ('the GitOps repository takes read <path>, list [<folder>], find "<words>" [<folder>] (words of more '
                 'than one part in quotes), push and rollback with a commit as content, sync <app> [prune], and '
-                'uncordon <node>')
+                'cordon <node> and uncordon <node>')
 # What list and find of the GitOps repository take (the owner's yes of 25 November 2026: a search over the files that
 # a read gives already, and no new access)
 LIST_FORM = "list takes one folder of the repository at most: with none, it lists the whole repository"
@@ -2084,7 +2084,7 @@ def folder_refused(folder, access):
     return None
 
 
-# ---------------------------------------------------------------- uncordon a node
+# ---------------------------------------------------------------- cordon and uncordon a node
 #
 # The owner's yes, 22 November 2026: "a narrow route to uncordon cordoned app nodes" of a business's k3s cluster, for
 # the agent that holds its GitOps target. No host of the door reaches the cluster's API, but a self-hosted runner of
@@ -2095,8 +2095,18 @@ def folder_refused(folder, access):
 # of a sync: door.GitHub.dispatch takes the repository's default branch, as GitHub names it (door.GitHub.branch). The
 # plan holds no ref, and no word of the call reaches one, so the agent never chooses the version of the workflow that
 # runs.
-UNCORDON_WORKFLOW = "uncordon-node.yml"       # .github/workflows/uncordon-node.yml of the GitOps repository
-UNCORDON_INPUT = "node"                       # its one input
+# A cordon (5 December 2026, on the owner's yes N-381 of 2 December, as a browser node's uncordon) takes the same route
+# through a workflow file of its own, and is the agent's own call. What opens it is that file, which a person commits:
+# it says, in itself and in no script of the repository (a commit through the door can change those), which nodes a call
+# reaches and how many at once. How far it reaches is the owner's to decide. Each agent that holds the GitOps target
+# gets both calls, and the file's limits hold for all of them together. Its name begins with door, so that no file that
+# a repository has for its own people is taken for it (door_providers refuses it as a github target's workflow). No node
+# call drains a node: the owner's yes is to a server that takes no new work and is put back. The file's checks hold when
+# it runs: a later commit through the door can still change where a workload runs or how many run (its nodeSelector, its
+# replicas, a toleration of node.kubernetes.io/unschedulable), as it can without a cordon, and the door holds none of
+# them, because none gives a pod a right.
+NODE_WORKFLOWS = {"cordon": "door-cordon-node.yml", "uncordon": "uncordon-node.yml"}
+NODE_INPUT = "node"         # the one input of each
 NODE_NAME = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")      # a Kubernetes node's name of one label
 
 
@@ -2117,8 +2127,8 @@ def gitattributes_refused(files):
 def decide_gitops(access, me, repo, op, args, content, lookups):
     """read <path> at HEAD through the filter; list [<folder>] the files that such a read gives; find <words>
     [<folder>] in their text; commit an image tag or digest, a replica count or a restart annotation as rule calls;
-    rollback to the last good digest after a schema check; sync through the listed caller workflow; uncordon <node>
-    through UNCORDON_WORKFLOW. Other manifests are the agent's own call."""
+    rollback to the last good digest after a schema check; sync through the listed caller workflow; cordon or
+    uncordon <node> through its own file of NODE_WORKFLOWS. Other manifests are the agent's own call."""
     entry = repo_entry(me, repo, ("gitops",))
     if entry is None:
         return refused(f"the door gives this agent nothing on {repo}", route="holder")
@@ -2165,16 +2175,17 @@ def decide_gitops(access, me, repo, op, args, content, lookups):
         # the call waits for the run and answers with how it ended (door.GitHub.dispatch), so a failed sync fails
         return Decision("rule", "a sync through the listed caller", target=target, window="deploy",
                         plan={"repo": repo, "workflow": caller, "inputs": {"app": args[0]}, "wait": True})
-    if op == "uncordon":
+    if op in NODE_WORKFLOWS:
         if content is not None:
-            return refused("uncordon takes no content: only the name of the node", target=target)
+            return refused(f"{op} takes no content: only the name of the node", target=target)
         if len(args) != 1 or not NODE_NAME.fullmatch(args[0]):
-            return refused("uncordon takes one argument, the name of the node: lower-case letters, digits and -, at "
+            return refused(f"{op} takes one argument, the name of the node: lower-case letters, digits and -, at "
                            "most 63, with a letter or a digit at each end", target=target)
         # as a sync: the call waits for the run and answers with how it ended, so an uncordon that fails fails
-        return Decision("rule", f"an uncordon of the node {args[0]} through {UNCORDON_WORKFLOW}", target=target,
-                        window="deploy", plan={"repo": repo, "workflow": UNCORDON_WORKFLOW,
-                                               "inputs": {UNCORDON_INPUT: args[0]}, "wait": True})
+        return Decision("rule" if op == "uncordon" else "own",
+                        f"{'an' if op == 'uncordon' else 'a'} {op} of the node {args[0]} through {NODE_WORKFLOWS[op]}",
+                        target=target, window="deploy", plan={"repo": repo, "workflow": NODE_WORKFLOWS[op],
+                                                              "inputs": {NODE_INPUT: args[0]}, "wait": True})
     if op not in ("push", "rollback"):
         return refused(GITOPS_FORMS, target=target)
     files, message = commit_files(content)

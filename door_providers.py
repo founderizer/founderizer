@@ -437,6 +437,10 @@ def github(access, agent, owner, op, args, content, lookups):
             if not sep or not re.fullmatch(r"[a-z][a-z0-9_-]{0,40}", key) or not INPUT.fullmatch(value):
                 return refused(f"{pair!r} is not an input that code can check")
             inputs[key] = value
+        import door_targets     # here: door_targets imports this module in its own functions
+        if args[1].casefold() in {name.casefold() for name in door_targets.NODE_WORKFLOWS.values()}:
+            return refused(f"{args[1]} is the file of a node call: only the call cordon or uncordon of a GitOps target "
+                           f"dispatches it")
         kind = "rule" if args[1] in (lists.get("health") or []) else \
             "own" if args[1] in (lists.get("bootstrap") or []) else None
         if kind is None:

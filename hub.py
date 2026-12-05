@@ -30061,8 +30061,8 @@ def t_door_gitops(agent, a):
     """door_gitops (the manager, DevOps plan X3): team.json door.gitops[repo] = {sync, agents}. The app writes each of
     these Operators' GitOps target in the door's file, {kind: gitops, sync}: the door reads the repository at HEAD
     through its filter, lists and searches the files that such a read gives, commits the listed forms, rolls back,
-    syncs an app through the caller workflow `sync`, and uncordons a node through uncordon-node.yml, all with its own
-    App. No GitHub grant comes with it, so no token of the
+    syncs an app through the caller workflow `sync`, and cordons and uncordons a node through the workflow files of
+    door_targets.NODE_WORKFLOWS, all with its own App. No GitHub grant comes with it, so no token of the
     agent reads the repository and its committed secrets. agents [] ends it."""
     import door_targets
     repo = str(a.get("repo") or "").strip()
@@ -30114,7 +30114,8 @@ def t_door_gitops(agent, a):
         raise ToolError(f"The hub refused it: {e}") from None
     text = (f"{who} {'gets' if len(names) == 1 else 'get'} {repo} through the door: reads through its filter, listings "
             f"and searches of what such a read gives, commits of the listed forms, rollbacks, syncs through {sync}, "
-            f"and uncordons of a node through {door_targets.UNCORDON_WORKFLOW}." if names else
+            f"and cordons and uncordons of a node through {', '.join(door_targets.NODE_WORKFLOWS.values())}."
+            if names else
             f"Nobody gets {repo} through the door.") + ("" if result["changed"] else " It was so already.") + \
         door_round_tail(invites=bool(names), tell=True)
     with transaction():
@@ -58913,20 +58914,34 @@ def need_draft_given(agent, draft_id, tid):
         raise ToolError(f"You hold Gmail {level or 'nothing'}" + (f" on {account}" if account else "") + ", so no "
                         "draft is yours to propose: the agent that makes the email with gmail_draft proposes it with "
                         "its own question, and the card takes it from there. Nothing was sent.")
-    stays = f"The draft stays in the Drafts of {account}, and the owner can send it there."
+    def stays(taken):
+        # a draft that a Send took (a person's or a card's) can have gone out, also while it is still in Drafts: no
+        # word sends anybody to it again. A draft can also be gone from Drafts with no Send that took it (DRAFT_GONE)
+        return ("The draft's email went out already, or it is not known whether it did: look in Sent with "
+                "gmail_search before anything sends it again." if taken else
+                f"If the draft is still in the Drafts of {account}, the owner can send it there.")
     if not need_draft_session(agent):
-        offers = send_held() and google_allowed(agent, "gmail_send") and mail_reaches(mail_person(agent), agent)
-        raise ToolError(f"This session works for a person, so no email of it goes on the owner's card. {stays}" +
-                        (" Or show it to the person with message_contact and draft: their own Send sends it."
-                         if offers else "") + " Nothing was asked.")
+        person = mail_person(agent)
+        with LOCK:
+            taken, held = draft_taken(agent, draft_id), draft_task_held(tid)
+        # a person whose role has its tools off has no Send that sends an email (mail_closed), and the press of a held
+        # task sends nothing until its earlier actions are found (draft_send_check)
+        offers = not taken and not held and send_held() and google_allowed(agent, "gmail_send") and \
+            mail_closed(person) is None and mail_reaches(person, agent)
+        raise ToolError(f"This session works for a person, so no email of it goes on the owner's card. "
+                        f"{stays(taken)}" + (" Or show it to the person with message_contact and draft: their own "
+                                             "Send sends it." if offers else "") + " Nothing was asked.")
     with LOCK:
+        # first: no other refusal sends the agent to write again a draft whose email went out
+        if draft_taken(agent, draft_id):
+            raise ToolError(f"That draft cannot go on the owner's card. {stays(True)} Nothing was asked.")
         found = draft_newest(agent, draft_id, account)
         kept = found.get("card")
         if kept == "long":
             raise ToolError(NEED_DRAFT_LONG.format(most=PROPOSAL_TEXT_MAX))
         if not isinstance(kept, dict):
             # one from a person's session among them (need_draft_kept), so no word says how to write it again
-            raise ToolError(f"That draft cannot go on the owner's card. {stays} Nothing was asked.")
+            raise ToolError(f"That draft cannot go on the owner's card. {stays(False)} Nothing was asked.")
         mail = kept["mail"]
         if mail["bcc"]:
             raise ToolError("The owner's card shows no Bcc, so no email with one goes on it: write the draft again "
@@ -58935,8 +58950,6 @@ def need_draft_given(agent, draft_id, tid):
             raise ToolError("An email on a card has a subject and a text: write the draft again with gmail_draft. "
                             "Nothing was sent.")
         draft_shown_check(mail)
-        if draft_taken(agent, draft_id):
-            raise ToolError(DRAFT_SENT_BEFORE)
         if draft_task_held(tid):
             raise ToolError("First find out what the earlier actions of this task did, and record each finding with "
                             "resolve_outcome: no email of it goes out before that. Nothing was sent.")
@@ -79965,9 +79978,9 @@ TOOLS = [
      "through its filter (never a Secret, _config/ or a path of the exposure register), lists and searches the files "
      "that such a read gives, commits a checked image tag or "
      "digest, a replica count or a restart annotation as rule calls, rolls back to the last good digest, syncs an app "
-     "through the repository's caller workflow and uncordons a node through its uncordon-node.yml, which it dispatches "
-     "with its own App. No GitHub grant comes with it, so no token of the agent reads the repository: give a GitOps "
-     "repository this way, never with grant_access. "
+     "through the repository's caller workflow, and cordons and uncordons a node through its door-cordon-node.yml and "
+     "uncordon-node.yml, which it dispatches with its own App. No GitHub grant comes with it, so no token of the agent "
+     "reads the repository: give a GitOps repository this way, never with grant_access. "
      "Call it again with the whole list of agents to change it; agents [] ends it.",
      S({"request_id": REQUEST_ID,
         "repo": {"type": "string", "description": "The GitOps repository, owner/name"},
@@ -104548,9 +104561,13 @@ def history_door(a, days, start, before):
         counts[(r["kind"], r["outcome"])] = counts.get((r["kind"], r["outcome"]), 0) + 1
     lines = [f"The door, last {days} days: " + ", ".join(f"{n} {k} {o}" for (k, o), n in sorted(counts.items()))]
     said = "{}'s own call, which it answers for: "       # the door's own words before the reason (door.py, call)
-    lines += [f"{r['caller']}'s own call: {r['target']} {r['action']} "
-              f"({r['why'].removeprefix(said.format(r['caller']))})"
-              for r in rows if r["kind"] == "own" and r["outcome"] == "done"][-20:]
+    for outcome in ("done", "failed"):     # each its own last 20: failed calls push out no call that ran
+        lines += [f"{r['caller']}'s own call{' that failed' if outcome == 'failed' else ''}: "
+                  f"{r['target']} {r['action']} ({r['why'].removeprefix(said.format(r['caller']))})"
+                  for r in rows if r["kind"] == "own" and r["outcome"] == outcome][-20:]
+    # an uncordon that failed leaves a node closed: its line names the node (door_targets.NODE_WORKFLOWS)
+    lines += [f"{r['caller']}'s {r['action']} that failed: {r['target']} ({r['why']})" for r in rows
+              if r["kind"] == "rule" and r["action"] in ("cordon", "uncordon") and r["outcome"] == "failed"][-20:]
     lines += [f"refused: {r['caller']} {r['target']} {r['action']}: {r['why']}" for r in rows
               if r["kind"] == "refused"][-20:]
     # a work key that the door could not make for itself: the calls of that account stop until it can

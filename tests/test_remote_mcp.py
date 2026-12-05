@@ -409,11 +409,15 @@ class Remote(unittest.TestCase):
     def test_each_message_is_cleaned_whole(self):
         """Door B2: a model reads each text of a tool, so hidden words in one steer it. Believable bugs: only the text
         of a result is cleaned, and a description, a member of a schema, a structured result or an error is not; the
-        parts of a result are each inside a limit of hidden.py, and the joined text is not."""
+        parts of a result are each inside a limit of hidden.py, and the joined text is not; only the joined text is
+        cleaned, so a bidi mark in a part with no right-to-left letter stays when another part has some."""
         schema = {"type": "object", "properties": {DIRTY: {"description": DIRTY}}}
         for answer, text in (({"result": {"content": [{"type": "text", "text": DIRTY}]}}, "before"),
                              ({"result": {"content": [{"type": "text", "text": "\u5b57\U000e0100" * 12}] * 2}},
                               "\u5b57" * 12 + "\n" + "\u5b57" * 12),
+                             ({"result": {"content": [{"type": "text", "text": "x \u200f y"},
+                                                      {"type": "text", "text": "\u05e9\u05dc\u05d5\u05dd"}]}},
+                              "x  y\n\u05e9\u05dc\u05d5\u05dd"),
                              ({"error": {"code": 1, "message": DIRTY}}, "before"),
                              ({"result": {"structuredContent": DIRTY}}, '"before"')):
             with self.subTest(answer):
@@ -689,9 +693,10 @@ class Remote(unittest.TestCase):
             {"X-Key": KEY + "\xe9"}, {"X-Key": "short"}, {"X-Key": "x" * 16385}, {"X-Key": None}, [KEY],
             {f"X-{number}": KEY for number in range(9)})]
         for entry in bad:
-            with self.subTest(str(entry)[:150]), self.assertRaises(remote_mcp.StartRefused) as raised:
-                remote_mcp.Client(entry, None, hidden)
-            self.assertIn(str(raised.exception), remote_mcp.TEXTS.values())
+            with self.subTest(str(entry)[:150]):
+                with self.assertRaises(remote_mcp.StartRefused) as raised:
+                    remote_mcp.Client(entry, None, hidden)
+                self.assertIn(str(raised.exception), remote_mcp.TEXTS.values())
 
     def test_a_message_that_breaks_a_later_request_is_refused(self):
         """Python's json takes NaN, 1e999, any depth and half a surrogate pair. A provider refuses each later request

@@ -1750,7 +1750,9 @@ class DraftEmail(Proposal):
         """Nor does another session of the agent propose what that one wrote, and each refusal names only a route that is
         there, and none around the rule. Bug: a stranger writes to an agent, so chooses the recipient and the text of an
         email, and the owner's press sends it from a card that does not say for whom the session works; also after the
-        owner blocked them."""
+        owner blocked them. And the bugs of the refusal's words: it sends the agent to a person's Send that cannot send
+        (a blocked person, a role with its tools off, a held task), or it says that a draft that a Send took (a person's
+        or a card's) is in Drafts, and offers it again."""
         t0 = hub.now()
         for blocked in (None, t0):
             person = hub.ins("INSERT INTO people(name,role,blocked,added) VALUES('Ana','customer',?,?)", (blocked, t0))
@@ -1763,9 +1765,30 @@ class DraftEmail(Proposal):
             self.refused(lambda: self.ask(draft), "cannot go on .* the owner can send it there. Nothing")
         self.grant("scout", "send")
         with mock.patch.object(hub, "send_held", lambda: True):
-            self.refused(lambda: self.ask(draft, task=task), "the owner can send it there. Nothing")    # still blocked
+            with mock.patch.object(hub, "mail_reaches", lambda *_: True):
+                # a customer's role has its tools off, so their Send sends no email (mail_closed)
+                self.refused(lambda: self.ask(draft, task=task), r"the owner can send it there\. Nothing")
+            hub.q("UPDATE people SET role='peer' WHERE id=?", (person,))
+            self.refused(lambda: self.ask(draft, task=task), r"the owner can send it there\. Nothing")    # still blocked
             with mock.patch.object(hub, "mail_reaches", lambda *_: True):
                 self.refused(lambda: self.ask(draft, task=task), "with message_contact")
+                with mock.patch.object(hub, "draft_task_held", lambda held: held == task):
+                    # the press of a held task sends nothing until its earlier actions are found (draft_send_check)
+                    self.refused(lambda: self.ask(draft, task=task), r"the owner can send it there\. Nothing")
+                # once a Send took the draft, a person's through its act or a card's, no word sends anybody to it again
+                hub.q("INSERT INTO acts(id,kind,person,agent,state,started,draft,created) VALUES('act-b3','draft',?,"
+                      "'scout','answered',1,?,?)", (person, json.dumps({"account": self.BOX, "draft_id": draft}), t0))
+                gone = (r" card\. The draft's email went out already, or it is not known whether it did: look in Sent "
+                        r"with gmail_search before anything sends it again\. Nothing was asked\.$")
+                for key, receipt in (("act-b3", {"state": "started", "account": self.BOX}),
+                                     (hub.NEED_DRAFT_KEY + "b3", {"account": self.BOX, "draft_id": draft,
+                                                                  "state": "done"})):
+                    hub.q("DELETE FROM tool_commands WHERE tool='gmail_send'")
+                    hub.ins("INSERT INTO tool_commands(agent,request_id,tool,digest,receipt,created) VALUES('scout',?,"
+                            "'gmail_send','b3',?,?)", (key, json.dumps(receipt), t0))
+                    self.refused(lambda: self.ask(draft, task=task), r"^This session works for a person, so no email "
+                                 "of it goes on the owner's" + gone)
+                    self.refused(lambda: self.ask(draft), r"^That draft cannot go on the owner's" + gone)
 
     def test_only_an_app_that_shows_the_email_sends_it(self):
         """The owner adds a phone with an older app after the raise: its press sends nothing and says where to press, a
