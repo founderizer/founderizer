@@ -441,6 +441,23 @@ def sheet_read(access, file_id, range):
     return [[str(v) for v in row] for row in found.get("values") or []]
 
 
+def sheet_tabs(access, file_id):
+    """[(title, rows, columns)] of a spreadsheet's tabs in their order. rows and columns are None where Google gives no
+    number (a chart's tab has no grid); an entry without properties is left out."""
+    fields = "sheets(properties(title,gridProperties(rowCount,columnCount)))"
+    sheets, tabs = _sheets(access, "GET", _q(file_id), {"fields": fields}).get("sheets"), []
+    for x in sheets if isinstance(sheets, list) else []:
+        props = x.get("properties") if isinstance(x, dict) else None
+        if not isinstance(props, dict):
+            continue
+        grid = props.get("gridProperties")
+        grid = grid if isinstance(grid, dict) else {}
+        rows, cols = (n if isinstance(n, int) and not isinstance(n, bool) else None
+                      for n in (grid.get("rowCount"), grid.get("columnCount")))
+        tabs.append((str(props.get("title") or ""), rows, cols))
+    return tabs
+
+
 def sheet_write(access, file_id, range, rows, append=False):
     body, path = {"majorDimension": "ROWS", "values": rows}, f"{_q(file_id)}/values/{_q(range)}"
     if append:

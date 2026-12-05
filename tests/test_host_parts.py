@@ -233,6 +233,18 @@ class Files(HostCase):
                 self.call("file", "/etc/nginx/sub/mode", "0644", me, data=data, sha256=digest)
             with self.assertRaisesRegex(ROOT.Refused, "protected"):
                 self.call("file", "/etc/ops-root/release-key.pub", "0644", me, data=data, sha256=digest)
+            # CEX-30: POSIX double-slash leading path must be refused in check_file, do_file, check_paths, check_place
+            for bad in ("//etc/ufw/user.rules", "//etc/sudoers.d/95-app-shop", "//etc/ops-root/mode"):
+                with self.assertRaisesRegex(ROOT.Refused, "not a normal absolute path"):
+                    ROOT.check_args("file", [bad, "0644", me])
+                with self.assertRaisesRegex(ROOT.Refused, "not a normal absolute path"):
+                    ROOT.do_file({"args": [bad, "0644", me], "sha256": digest}, data)
+            with self.assertRaises(ROOT.Refused):
+                ROOT.check_args("same", ["//etc/nginx/x.conf", "/etc/nginx/x.conf"])
+            with self.assertRaises(ROOT.Refused):
+                ROOT.check_args("place", ["//etc/nginx/x.conf", "KEY", "0" * 64])
+            with self.assertRaises(ROOT.Refused):
+                ROOT.check_args("drop", ["//var/www/app/.env"])
 
     def test_a_sudoers_file_passes_visudo_first(self):
         data = b"deploy ALL=(root) NOPASSWD: /usr/local/sbin/shop-deploy deploy *\n"
@@ -773,6 +785,16 @@ class ScriptForms(HostCase):
         self.assertEqual(ROOT.check_args("exec", copy), copy)
         self.assertFalse(ROOT.protected(f"{ROOT.BACKUPS}/nginx.conf"))
         self.assertFalse([h for h in ROOT.hidden_paths() if (ROOT.BACKUPS + "/").startswith(h.rstrip("/") + "/")])
+        # CEX-30: dot-segments, POSIX //, relative paths (cwd=/), /proc/task/, and glued options must not evade checks
+        for bad_argv in (["cat", "/proc/./1/environ"], ["cat", "//proc/1/environ"], ["cat", "/proc/self/../1/environ"],
+                         ["cat", "proc/1/environ"], ["cat", "proc/kcore"], ["cat", "/proc/1/task/1/environ"],
+                         ["grep", "-f=/proc/./1/environ", "x"], ["grep", "-f/etc/shadow", "x"],
+                         ["grep", "-ifetc/shadow", "x"], ["grep", "-nfproc/1/environ", "x"],
+                         ["cat", "etc/shadow"], ["cat", "./etc/shadow"], ["cat", "root/nginx.conf"],
+                         ["cat", "//root/nginx.conf"], ["cat", "/root/./nginx.conf"],
+                         ["cat", "//etc/ops-root/release-key.pub"]):
+            with self.assertRaises(ROOT.Refused, msg=f"expected Refused for {bad_argv!r}"):
+                ROOT.check_args("exec", bad_argv)
 
     def test_the_help_names_both_forms_and_the_version(self):
         said = self.call("help")
@@ -2855,6 +2877,44 @@ class Look(HostCase):
         for keep_b in (b"PORT=8080\n", b"AFTER_PEM=ok\n", b'secret = os.environ["K"]\n', b"token=$(cat /run/tok)\n"):
             self.assertIn(keep_b, chunked_buf)
         self.assertEqual(read_fuse("/srv/app/plain.log"), "PLAIN-LOG-OK\n")
+
+        # AUD-11a: a NUL byte in a text/config file must NOT disable LookFuse credential scrubbing (buffered & windowed)
+        self.put("/srv/app/nul_secret.log", f"\x00STRIPE={stripe_sk}\nOK=1\n")
+        nul_bytes, _ = read_fuse_bytes("/srv/app/nul_secret.log", chunk_size=64)
+        self.assertIn(b"[REDACTED BY OPS-ROOT]", nul_bytes)
+        self.assertNotIn(stripe_sk.encode(), nul_bytes)
+        with patch.object(ROOT, "LOOK_SCRUB_MAX", 8):
+            nul_win, _ = read_fuse_bytes("/srv/app/nul_secret.log", chunk_size=24)
+        self.assertIn(b"[REDACTED BY OPS-ROOT]", nul_win)
+        self.assertNotIn(stripe_sk.encode(), nul_win)
+        # Genuine ELF binary still gets fast passthrough (open_flags=0) without mangling
+        elf_payload = b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 32
+        with open(self.tmp + "/srv/app/tool.elf", "wb") as ef:
+            ef.write(elf_payload)
+        nid_elf, _ = walk_fuse("/srv/app/tool.elf")
+        ro_elf = fuse.handle_packet(pkt(14, 90, nid_elf, ROOT.FUSE_OPEN_IN.pack(os.O_RDONLY, 0)))
+        fh_elf, elf_flags, _ = ROOT.FUSE_OPEN_OUT.unpack_from(ro_elf, 16)
+        self.assertEqual(elf_flags, 0)
+        fuse.handle_packet(pkt(18, 90, nid_elf, struct.pack("<QQI", fh_elf, 0, 0)))
+        # AUD-11a: intermediate symlink race during FUSE_OPEN must fail closed (component-wise O_NOFOLLOW)
+        os.makedirs(self.tmp + "/srv/app/real_dir", exist_ok=True)
+        self.put("/srv/app/real_dir/note.txt", "SAFE-NOTE\n")
+        nid_race, _ = walk_fuse("/srv/app/real_dir/note.txt")
+        self.assertGreater(nid_race, 0)
+        os.rename(self.tmp + "/srv/app/real_dir", self.tmp + "/srv/app/real_dir_moved")
+        os.symlink(self.tmp + "/srv/app/real_dir_moved", self.tmp + "/srv/app/real_dir")
+        ro_race = fuse.handle_packet(pkt(14, 91, nid_race, ROOT.FUSE_OPEN_IN.pack(os.O_RDONLY, 0)))
+        self.assertLess(ROOT.FUSE_OUT_HDR.unpack_from(ro_race, 0)[1], 0)
+        nid_dir_race, _ = walk_fuse("/srv/app/real_dir")
+        # FUSE_OPENDIR on swapped symlink dir returns only . and .. (never leaks swapped target entries)
+        ro_od = fuse.handle_packet(pkt(27, 92, nid_dir_race, ROOT.FUSE_OPEN_IN.pack(os.O_RDONLY, 0)))
+        if ROOT.FUSE_OUT_HDR.unpack_from(ro_od, 0)[1] == 0:
+            fh_od = ROOT.FUSE_OPEN_OUT.unpack_from(ro_od, 16)[0]
+            rd_od = fuse.handle_packet(pkt(28, 93, nid_dir_race, ROOT.FUSE_READ_IN.pack(fh_od, 0, 4096, 0)))[16:]
+            self.assertNotIn(b"note.txt", rd_od)
+            fuse.handle_packet(pkt(29, 94, nid_dir_race, struct.pack("<QQI", fh_od, 0, 0)))
+        os.unlink(self.tmp + "/srv/app/real_dir")
+        os.rename(self.tmp + "/srv/app/real_dir_moved", self.tmp + "/srv/app/real_dir")
 
         # Windowed FUSE_READ (LOOK_SCRUB_MAX=64, size=24 across UTF-8/PEM/Stripe boundaries): exact byte length & direct marker
         utf8_log = (
@@ -5043,6 +5103,31 @@ class AppVhost(AppShape):
             "no hostname": ("server_name shop.example.com www.shop.example.com;", "server_name _;",
                             "server_name names the app's hostnames"),
             "a block that does not close": ("    }\n}\n", "    }\n", "does not parse"),
+            # CEX-29: nginx unquotes directive names, so quoted directive names must never bypass vhost_problem
+            "quoted proxy_pass": ("proxy_pass http://127.0.0.1:8080;",
+                                  'proxy_pass http://127.0.0.1:8080;\n        "proxy_pass" http://169.254.169.254/;',
+                                  "does not parse"),
+            "single-quoted alias": ("alias /var/www/shop/current/public/assets/;",
+                                    "'alias' /etc/;", "does not parse"),
+            "quoted ssl_certificate_key": ("access_log /var/log/nginx/shop.access.log;",
+                                           '"ssl_certificate_key" /etc/shadow;', "does not parse"),
+            "mid-token double-quote smuggling": (
+                "proxy_pass http://127.0.0.1:8080;",
+                'proxy_pass http://127.0.0.1:8080;\n        add_header X-A a";\n'
+                '        proxy_pass http://169.254.169.254/;\n        add_header X-B b";',
+                "does not parse"),
+            "mid-token single-quote smuggling": (
+                "proxy_pass http://127.0.0.1:8080;",
+                "proxy_pass http://127.0.0.1:8080;\n        add_header X-A a';\n"
+                "        alias /etc/;\n        add_header X-B b';",
+                "does not parse"),
+            "escaped-quote smuggling": (
+                "proxy_pass http://127.0.0.1:8080;",
+                'proxy_pass http://127.0.0.1:8080;\n        add_header X-A \\";\n'
+                '        alias /etc/;\n        add_header X-B a";',
+                "does not parse"),
+            "unclosed quote": ("access_log /var/log/nginx/shop.access.log;",
+                               'add_header X-A "unclosed;', "does not parse"),
         }
         for why, (old, new, words) in cases.items():
             with self.subTest(why):
@@ -5058,7 +5143,8 @@ class AppVhost(AppShape):
         with self.assertRaisesRegex(ROOT.Refused, "something listens on port 8081"):
             self.vhost()
         self.listening = ""
-        self.put("/etc/nginx/sites-enabled/blog", "server {\n listen 80;\n server_name WWW.shop.example.com;\n}\n")
+        self.put("/etc/nginx/sites-enabled/blog", "server {\n listen 80;\n server_name WWW.shop.example.com;\n"
+                 " location ~ /\\. { deny all; }\n location ~* \\.(js|css)$ { expires 7d; }\n}\n")
         with self.assertRaisesRegex(ROOT.Refused, "another vhost serves www.shop.example.com already"):
             self.vhost()
         with patch.object(ROOT, "mode", lambda: "rule-only"), self.assertRaisesRegex(ROOT.Refused, "rule-only"):

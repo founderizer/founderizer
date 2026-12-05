@@ -114,6 +114,9 @@ class Base(OwnerAPI):
                                    self.clock)
         return hub.q1("SELECT rowid FROM ui_requests ORDER BY rowid DESC LIMIT 1")["rowid"]
 
+    def note(self, tid, text, agent="vps"):
+        hub.ins("INSERT INTO notes(task,agent,ts,text) VALUES(?,?,?,?)", (tid, agent, self.clock, text))
+
     def records(self, tid, events, agent="vps", source="127.0.0.3", attempt=1):
         return self.request(f"/helper/events/{agent}", {"generation": "test-generation", "task": f"T-{tid}",
                                                         "attempt": attempt, "session": SESSION, "events": events},
@@ -269,6 +272,47 @@ class Finding(Base):
         self.assertIn("Fixed the column", asked)
         self.assertNotIn("Found the bad column", asked)
         self.assertIn("ref is one that search_history gave", self.tool("vps", "read_history", ref="X-1")[0])
+
+    def test_read_history_of_a_long_task_gives_its_first_and_its_newest_records(self):
+        """5 December 2026: read_history gave the oldest 40 records of a ref, so a session that came back to a long
+        task never read its newest notes. It gives the task, the count of what it left out with the search that finds
+        it, and the newest 39. The count is of the reader's own records: studio's notes on the task are not vps's."""
+        tid = self.task(title="Migrate the shop")
+        for n in range(1, 46):
+            self.clock += 60
+            self.note(tid, f"Moved part {n}.")
+            if n in (3, 4, 5):
+                self.note(tid, f"Checked part {n}.", agent="studio")
+        hub.history_catch_up(60)
+        mine = self.read("vps", f"T-{tid}")
+        gap = (f'… 6 more records here, left out: search_history task="T-{tid}" finds them; narrow it with from, to or '
+               'kind.')
+        self.assertTrue(mine.startswith(f"T-{tid}: 40 records of yours, the oldest first."), mine)
+        self.assertEqual(len(re.findall(r"(?m)^— ", mine)), 40, mine)
+        self.assertEqual(mine.count("left out"), 1, mine)
+        for n in range(1, 7):
+            self.assertNotIn(f"Moved part {n}.", mine)
+        order = [mine.index(text) for text in ("Migrate the shop", gap, "Moved part 7.", "Moved part 45.")]
+        self.assertEqual(order, sorted(order), mine)
+        self.assertNotIn("Checked part", mine)
+
+    def test_read_history_of_a_task_of_40_records_leaves_nothing_out(self):
+        tid = self.task(title="Migrate the shop")
+        for n in range(1, 40):
+            self.clock += 60
+            self.note(tid, f"Moved part {n}.")
+        hub.history_catch_up(60)
+        mine = self.read("vps", f"T-{tid}")
+        self.assertTrue(mine.startswith(f"T-{tid}: 40 records of yours, the oldest first."), mine)
+        self.assertNotIn("left out", mine)
+        self.assertIn("Moved part 1.", mine)
+        self.clock += 60
+        self.note(tid, "Moved part 40.")                     # the 41st: the first note is the one left out
+        hub.history_catch_up(60)
+        mine = self.read("vps", f"T-{tid}")
+        self.assertIn(f'… 1 more record here, left out: search_history task="T-{tid}" finds them', mine)
+        self.assertNotIn("Moved part 1.", mine)
+        self.assertLess(mine.index("Migrate the shop"), mine.index("Moved part 2."))
 
 
 class Own(Base):

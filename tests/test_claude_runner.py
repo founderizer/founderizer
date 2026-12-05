@@ -379,6 +379,116 @@ class Cancel(RunnerTest):
         self.assertEqual(argv[argv.index("--resume") + 1], runner.session)
         self.assertNotIn("--session-id", argv)
         self.idle_after(1)
+        # AUD-12b (1): respawn after cancel must re-verify mcp_status before sending the next prompt
+        status_reqs = [r["msg"]["request"]["subtype"] for r in self.stand.notes("stdin")
+                       if r["msg"].get("type") == "control_request" and r["msg"]["request"].get("subtype") == "mcp_status"]
+        self.assertGreaterEqual(len(status_reqs), 2, "respawn skipped mcp_status readiness check")
+
+    def test_aud12b_cancel_sigkill_eof_flush_and_dropped_steer(self):
+        """AUD-12b: cancel_step escalates SIGINT -> SIGTERM -> SIGKILL (and repeats SIGKILL on pace); respawn sets
+        state='starting' and listed=None while waiting for mcp_status; EOF flushes partial JSON without clobbering
+        cancel/respawn or sending to dead stdin; dropped steers clear on error, later replay, or silence timeout
+        without killing active slow turns or active cancels."""
+        r = claude_runner.Runner(["claude"], None, None, runner_io.RingLog(None))
+        sigs = []
+        r.signal_child = lambda sig: sigs.append(sig)
+        r.cancel_wait = 0.0
+        r.cancel = (0.0, 0)
+        r.cancel_step()
+        r.cancel = (0.0, r.cancel[1])
+        r.cancel_step()
+        r.cancel = (0.0, r.cancel[1])
+        r.cancel_step()
+        # step >= 3 repeats SIGKILL only after cancel_wait elapses (not every 0.1s tick)
+        r.cancel_wait = 60.0
+        r.cancel_step()
+        self.assertEqual(sigs, [signal.SIGINT, signal.SIGTERM, signal.SIGKILL])
+        r.cancel_wait = 0.0
+        r.cancel = (0.0, r.cancel[1])
+        r.cancel_step()
+        self.assertEqual(sigs, [signal.SIGINT, signal.SIGTERM, signal.SIGKILL, signal.SIGKILL])
+
+        # EOF flush of trailing complete JSON event without trailing newline: does not clear active cancel or flush held
+        r_eof = claude_runner.Runner(["claude"], None, None, runner_io.RingLog(None))
+        r_eof.cancel = (time.monotonic(), 1)
+        r_eof.buffer = b'{"type":"result","subtype":"success"}'
+        rd, wr = os.pipe()
+        os.close(wr)
+        r_eof.child = mock.Mock(stdout=os.fdopen(rd, "rb"))
+        self.addCleanup(r_eof.child.stdout.close)
+        self.assertFalse(r_eof.read())
+        self.assertEqual(r_eof.state.data["turns"], 1, "EOF result must be processed")
+        self.assertIsNotNone(r_eof.cancel, "EOF result must preserve active cancel so child_ended sets respawn=True")
+
+        # Non-cancel EOF result must also not flush self.held to a dead pipe (SHOULD-B)
+        r_eof2 = claude_runner.Runner(["claude"], None, None, runner_io.RingLog(None))
+        r_eof2.held = ["must not write to dead pipe"]
+        writes = []
+        r_eof2.write = lambda msg: writes.append(msg) or True
+        r_eof2.buffer = b'{"type":"result","subtype":"success"}'
+        rd2, wr2 = os.pipe()
+        os.close(wr2)
+        r_eof2.child = mock.Mock(stdout=os.fdopen(rd2, "rb"))
+        self.addCleanup(r_eof2.child.stdout.close)
+        self.assertFalse(r_eof2.read())
+        self.assertEqual(r_eof2.state.data["turns"], 1)
+        self.assertEqual(writes, [], "EOF result must not send held lines to dead child")
+
+        # user_event popping a dropped earlier steer when a later steer replays
+        r_pop = claude_runner.Runner(["claude"], None, None, runner_io.RingLog(None))
+        r_pop.sent = ["dropped earlier steer", "later steer"]
+        r_pop.steer_wait = time.monotonic()
+        r_pop.user_event({"type": "user", "message": {"content": "later steer"}})
+        self.assertEqual(r_pop.sent, [])
+        self.assertIsNone(r_pop.steer_wait)
+
+        # Dropped steer on is_error result must not wedge turn=True forever
+        r2 = claude_runner.Runner(["claude"], None, None, runner_io.RingLog(None))
+        r2.replays = True
+        r2.turn = True
+        r2.sent = ["dropped steer"]
+        r2.result({"type": "result", "subtype": "error_during_execution", "is_error": True, "result": "err"})
+        self.assertFalse(r2.turn)
+        self.assertEqual(r2.sent, [])
+        self.assertIsNone(r2.steer_wait)
+
+        # steer_wait is cleared on active-turn liveness signals (compact/stream/rate_limit/control), send(),
+        # begin_cancel(), and cancelled() (MUST-5 & MUST-6)
+        r3 = claude_runner.Runner(["claude"], None, None, runner_io.RingLog(None))
+        r3.replays = True
+        for ev in ({"type": "stream_event"}, {"type": "system", "subtype": "compact_boundary"},
+                   {"type": "rate_limit_event"}, {"type": "user", "message": {"content": "merged A\nB"}}):
+            r3.steer_wait = 1.0
+            r3.handle(ev)
+            self.assertIsNone(r3.steer_wait, ev)
+        r3.steer_wait = 1.0
+        r3.cancelled("test")
+        self.assertIsNone(r3.steer_wait)
+        r3.ready = True
+        r3.child = mock.Mock(poll=lambda: None)
+        r3.write = lambda _m: True
+        r3.steer_wait = 1.0
+        r3.send("fresh prompt")
+        self.assertIsNone(r3.steer_wait)
+        r3.steer_wait = 1.0
+        r3.begin_cancel()
+        self.assertIsNone(r3.steer_wait)
+
+        # Respawn branch resets state='starting' and listed=None while waiting for mcp_status (MUST-4)
+        r4 = claude_runner.Runner(["claude"], None, None, runner_io.RingLog(None))
+        r4.ready = True
+        r4.listed = True
+        r4.respawn = True
+        r4.child = mock.Mock(poll=lambda: 0)
+        r4.state.set(state="idle", listed=True)
+        spawned = []
+        r4.spawn = lambda: spawned.append("spawn")
+        r4.ask_status = lambda: spawned.append("mcp_status")
+        r4.send("next line")
+        self.assertEqual(spawned, ["spawn", "mcp_status"])
+        self.assertEqual(r4.state.data["state"], "starting")
+        self.assertIsNone(r4.listed)
+        self.assertIsNone(r4.state.data["listed"])
 
     def test_sigint_is_a_cancel(self):
         runner = self.runner("SLOW job")

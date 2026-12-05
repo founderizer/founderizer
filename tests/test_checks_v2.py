@@ -852,6 +852,42 @@ class Runner(unittest.TestCase):
             (store / f"{sha}.py").write_text(source)
             self.assertEqual(fleet.run_check(extra, agent="vps", store=str(store))["lines"], ["T-1 a"])
 
+    def test_a_saved_file_that_differs_only_in_its_final_newlines_gives_the_bytes_of_the_hubs_sha256(self):
+        """An editor or a heredoc adds a final newline, and a write may drop it: the file is taken with its final
+        newlines taken off or made one, and what runs is always the bytes whose SHA-256 the hub gave."""
+        store = Path(tempfile.mkdtemp(prefix="fleet-checks-"))
+        self.addCleanup(shutil.rmtree, str(store), True)
+        for saved, written in ((b"print('T-1 a')", b"print('T-1 a')\n"), (b"print('T-1 a')", b"print('T-1 a')\n\n"),
+                               (b"print('T-1 a')\n", b"print('T-1 a')"), (b"print('T-1 a')\n", b"print('T-1 a')\n\n")):
+            sha = hashlib.sha256(saved).hexdigest()
+            (store / f"{sha}.py").write_bytes(written)
+            self.assertEqual(fleet.saved_check(sha, [str(store)]), (saved, None), written)
+        full = b"#" * fleet.CHECK_SOURCE_MAX            # a full-size check, and one more newline on its file
+        sha = hashlib.sha256(full).hexdigest()
+        (store / f"{sha}.py").write_bytes(full + b"\n")
+        self.assertEqual(fleet.saved_check(sha, [str(store)]), (full, None))
+        extra = {"trigger": 3, "run": 21, "token": "t", "code": "saved", "form": "lines", "args": {},
+                 "sha256": hashlib.sha256(b"print('T-1 a')").hexdigest(), "timeout_seconds": 5, "output_max": 1024}
+        with patch.object(fleet, "http", side_effect=AssertionError("a saved check asks the hub for nothing")):
+            self.assertEqual(fleet.run_check(extra, agent="vps", store=str(store))["lines"], ["T-1 a"])
+
+    def test_a_saved_file_that_differs_anywhere_but_its_final_newlines_is_changed(self):
+        """Only final newlines are let go: a space, a carriage return, a first newline or an edit is another program,
+        and so is a full-size check whose file goes on after its newlines, which is not read to its end."""
+        source = b"print('T-1 a')\n"
+        sha = hashlib.sha256(source).hexdigest()
+        store = Path(tempfile.mkdtemp(prefix="fleet-checks-"))
+        self.addCleanup(shutil.rmtree, str(store), True)
+        for written in (b"print('T-1 a')\n ", b"print('T-1 a') \n", b"print('T-1 a')\r\n", b"\nprint('T-1 a')\n",
+                        b"print('T-1 b')\n", b"print('T-1 a')\n# later\n"):
+            (store / f"{sha}.py").write_bytes(written)
+            data, problem = fleet.saved_check(sha, [str(store)])
+            self.assertEqual((data, problem[0]), (None, "changed"), written)
+        full = b"#" * fleet.CHECK_SOURCE_MAX
+        sha = hashlib.sha256(full).hexdigest()
+        (store / f"{sha}.py").write_bytes(full + b"\n\nprint('more')\n")
+        self.assertEqual(fleet.saved_check(sha, [str(store)])[1][0], "changed")
+
     def test_the_store_is_a_folder_that_sessions_may_write_and_the_first_store_stays(self):
         """3 November 2026: Fleet's deny list keeps every session out of ~/.fleet, which holds the agent's key, so no
         agent could put a check in ~/.fleet/checks/. The store is ~/fleet-checks/, which no deny rule names, and a check

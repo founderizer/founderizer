@@ -123,7 +123,7 @@ class WarmStart(Capacity):
         self.assertIn("Bash: node export.js", text)
         self.assertIn("Never do one of them a second time (rule 9)", text)
         self.assertIn("gmail_send", text)
-        self.assertIn("see_earlier_work with attempt=1", text)
+        self.assertIn('call_capability(name="see_earlier_work", arguments={"attempt": 1})', text)
 
     def test_a_second_attempt_of_a_session_that_wrote_nothing_says_so(self):
         hub.new_attempt(hub.q1("SELECT * FROM tasks WHERE id=?", (self.first,)), "the session was lost")
@@ -244,7 +244,7 @@ class WarmStart(Capacity):
             text = self.lost(self.first)
         self.assertIn("WHERE ATTEMPT 1 STOPPED. It wrote no progress note.", text)
         self.assertNotIn("THE RECORD OF ATTEMPT", text)
-        self.assertIn("see_earlier_work with attempt=1", text)
+        self.assertIn('call_capability(name="see_earlier_work", arguments={"attempt": 1})', text)
 
     def test_a_shell_off_agents_later_attempt_gets_no_records_block(self):
         self.record(self.first, 1, 1, "agent_message", text="I will time the page first.")
@@ -407,13 +407,48 @@ class WarmStart(Capacity):
         self.assertIn("Attempt two did that.", text)
         self.assertNotIn("Attempt one did this.", text)
 
+    def test_a_lean_list_reads_the_rest_through_call_capability_and_a_list_that_shows_the_tool_by_its_name(self):
+        """R20: a task session's list starts lean, and see_earlier_work is in the pack knowledge_memory, which no work
+        of a task turns on: a warm start names it through call_capability, which reads the rest in one call. A list
+        that shows the tool keeps its name: one whose work implies the pack, and the fixed list of a person's session
+        while people.apart is on (APART_TOOLS). Bug: the start names a tool that its list does not show, so the agent
+        spends turns to find it, or reads nothing more."""
+        self.note(self.first, "Moved one script.")
+        self.deliver(self.first)
+        task = self.follow_up()
+        context = ("test-generation", f"T-{task}", 1)
+        listed = {t["name"] for t in hub.tools_listed("seo", context)}
+        self.assertNotIn("see_earlier_work", listed)
+        self.assertIn("call_capability", listed)
+        self.assertIn(f'Read the rest yourself: call_capability(name="see_earlier_work", arguments={{"task": '
+                      f'"T-{self.first}"}}) gives it in full', self.start_text(task))
+        read, error = self.call("seo", "call_capability", {"name": "see_earlier_work",
+                                                           "arguments": {"task": f"T-{self.first}"}}, task)
+        self.assertFalse(error, read)
+        self.assertIn("Moved one script.", read)
+        self.assertIn('Read the rest yourself: call_capability(name="see_earlier_work", arguments={"attempt": 1}) '
+                      'gives that attempt in full', self.lost(task))
+        with patch.object(hub, "auto_packs", lambda agent, context=None: {"knowledge_memory"}):
+            self.assertIn("see_earlier_work", {t["name"] for t in hub.tools_listed("seo", context)})
+            self.assertIn(f'Read the rest yourself: see_earlier_work with task="T-{self.first}" gives it in full',
+                          hub.warm_follows(self.first, owner="seo", task_id=task))
+        hub.TEAM.setdefault("settings", {})[hub.PEOPLE_APART] = True
+        hub.q("INSERT INTO task_labels(task,label) VALUES(?,?) ON CONFLICT(task) DO UPDATE SET label=excluded.label",
+              (task, hub.NO_PERSON))       # a person's session
+        listed = {t["name"] for t in hub.tools_listed("seo", context)}
+        self.assertIn("see_earlier_work", listed)
+        self.assertNotIn("enable_capabilities", listed)
+        self.assertIn("Read the rest yourself: see_earlier_work with attempt=2 gives that attempt in full",
+                      hub.warm_attempt(hub.q1("SELECT * FROM tasks WHERE id=?", (task,))))
+
     # ---- the cap
     def test_a_warm_start_never_carries_a_transcript(self):
         for i in range(40):
             self.note(self.first, f"Step {i}: " + "a long line about what this step changed. " * 6)
         self.deliver(self.first)
-        opening = self.start_text(self.follow_up())
-        carried = hub.warm_follows(self.first)          # part of the task's own part of its start (start_text)
+        task = self.follow_up()
+        opening = self.start_text(task)
+        carried = hub.warm_follows(self.first, owner="seo", task_id=task)    # part of its start (start_text)
         self.assertIn(carried, opening)
         self.assertLess(len(carried), hub.WARM_CHARS + 400)     # the cap, plus the one tail line that always stays
         self.assertIn("are not carried here: see_earlier_work has them.", carried)

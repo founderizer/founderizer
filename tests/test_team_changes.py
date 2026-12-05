@@ -2736,5 +2736,114 @@ class TeamChanges(Remove):
         plan("Client emails", f"gmail:{self.MAIL}", "send")
         self.assertEqual(cards(), 2)
 
+    def test_a_plan_turns_browser_on_and_off_for_a_linux_worker_and_keeps_the_choice(self):
+        """Manager-proposed Browser toggles go through a team card with access disclosure, commit team.json, ask the
+        helper to reload, and keep the owner's off-choice against default_access_sweep. Bugs: the press turns Browser
+        off without setting default_desktop=2 so the default sweep turns it straight back on; the helper gets no update
+        request; the card omits Chrome from Access this change gives; or a stale card overwrites an owner change made
+        after the card was raised."""
+        hub.kv_set(hub.BROWSER_DEFAULT + "scout", "1")
+        said = self.plan([{"kind": "settings", "agent": "scout", "browser": True}],
+                         title="Turn on Browser for Scout?", why="It needs to sign in and download weekly invoices.")
+        self.assertTrue(said.startswith("Raised N-"), said)
+        card = self.card()
+        self.assertEqual(json.loads(card["options"]), ["Yes: turn on Browser for Scout", "No"])
+        self.assertIn("Scout gets Browser (Chrome on box): it can act on each site where it is signed in.",
+                      card["details"])
+        self.assertIn("- Browser: On (Chrome on box). Before: Off.", card["details"])
+        status, answer = self.press(0)
+        self.assertEqual(status, 200, answer)
+        self.assertEqual(self.stands(), (hub.TEAM_MADE, None))
+        scout = json.loads(self.show("team.json"))["agents"]["scout"]
+        self.assertEqual(scout["can"], ["shell", "web", "browser"])
+        self.assertIsNone(hub.kv_get(hub.BROWSER_DEFAULT + "scout"))
+        self.assertEqual(hub.q1("SELECT state FROM machine_updates WHERE agent='scout'")["state"], "requested")
+        self.assertIsNotNone(self.told("turned on Browser for scout"))
+        # Turning it off clears BROWSER_DEFAULT and marks default_desktop=2 so the Linux default stays off.
+        hub.kv_set(hub.BROWSER_DEFAULT + "scout", "1")
+        self.plan([{"kind": "settings", "agent": "scout", "browser": False}],
+                  title="Turn off Browser for Scout?", why="The weekly download duty moved to another agent.")
+        card = self.card()
+        self.assertEqual(json.loads(card["options"]), ["Yes: turn off Browser for Scout", "No"])
+        self.assertIn("**Access this change gives**\n\n- None.", card["details"])
+        self.assertIn("- Browser: Off. Before: On.", card["details"])
+        status, answer = self.press(0)
+        self.assertEqual(status, 200, answer)
+        self.assertEqual(json.loads(self.show("team.json"))["agents"]["scout"]["can"], ["shell", "web"])
+        self.assertIsNone(hub.kv_get(hub.BROWSER_DEFAULT + "scout"))
+        self.assertEqual(str(hub.kv_get("default_desktop:scout")), "2")
+        # Stale card: if the owner enables Browser directly after the card is raised, pressing the card closes it.
+        self.plan([{"kind": "settings", "agent": "scout", "browser": True}], title="Turn on Browser for Scout?")
+        status, saved = self.owner("/ui/team/agents/scout", base_sha256=self.team_sha(),
+                                   can=["shell", "web", "browser"])
+        self.assertEqual(status, 200, saved)
+        status, answer = self.press(0)
+        self.assertEqual(status, 409, answer)
+        self.assertEqual(self.card()["answer"], hub.TEAM_CLOSED_WORDS)
+        # Combined with title: writes both in one commit and uses the combined option wording.
+        self.plan([{"kind": "settings", "agent": "scout", "title": "Invoice Runner", "browser": False}],
+                  title="Update Scout's title and turn off Browser?")
+        self.assertEqual(json.loads(self.card()["options"]), ["Yes: change the settings of Scout", "No"])
+        self.assertEqual(self.press(0)[0], 200)
+        scout = json.loads(self.show("team.json"))["agents"]["scout"]
+        self.assertEqual((scout["title"], scout["can"]), ("Invoice Runner", ["shell", "web"]))
+
+    def test_a_browser_plan_refuses_ineligible_agents_servers_and_closed_linux_boxes(self):
+        """A Browser plan enforces the same security and eligibility walls as the owner's app. Bugs: a plan enables
+        Browser on the manager, on the hub's own server, on an unsupported Linux OS, on a closed (Shell-off) Linux
+        agent, on an unsupported runtime or service user, drops shell/web when `can` was omitted, or leaves a stale
+        web_hosts list on a closed Mac agent."""
+        for bad in ("on", 1, None):
+            with self.assertRaisesRegex(hub.ToolError, r"browser is true or false"):
+                self.plan([{"kind": "settings", "agent": "scout", "browser": bad}])
+        with self.assertRaisesRegex(hub.ToolError, r"fleet manager"):
+            self.plan([{"kind": "settings", "agent": "manager", "browser": True}])
+        with self.assertRaisesRegex(hub.ToolError, r"already has Browser off"):
+            self.plan([{"kind": "settings", "agent": "scout", "browser": False}])
+        # Unsupported Linux OS reading.
+        hub.q("INSERT OR REPLACE INTO server_status(server,data,reported) VALUES('box',?,?)",
+              (json.dumps({"browser": {"state": "unsupported"}}), hub.now()))
+        with self.assertRaises(hub.ToolError):
+            self.plan([{"kind": "settings", "agent": "scout", "browser": True}])
+        hub.q("DELETE FROM server_status WHERE server='box'")
+        # Service-user agent on Linux.
+        hub.kv_set(hub.SERVICE_USER + "scout", "1")
+        with self.assertRaisesRegex(hub.ToolError, r"OS user of its own"):
+            self.plan([{"kind": "settings", "agent": "scout", "browser": True}])
+        hub.kv_set(hub.SERVICE_USER + "scout", None)
+        # Hub's own server (linux), closed Linux worker, unsupported Linux runtime, and Mac without browser runtime.
+        team = json.loads(self.show("team.json"))
+        hub_machine = team["hub"]["machine"]
+        team.setdefault("servers", {})[hub_machine] = {"kind": "linux", "user": "fleet"}
+        team["servers"]["mac-studio"] = {"kind": "mac", "user": "studio"}
+        team["agents"]["vps"].update(machine=hub_machine, can=["shell", "web"])
+        team["agents"]["lead"].update(machine="box", runtime="claude", can=["web"])     # Linux, Shell off
+        team["agents"]["studio"].update(machine="mac-studio", runtime="claude", can=["web"],
+                                        web_hosts=["example.com"])
+        del team["agents"]["scout"]["can"]                                              # omitted `can` -> shell + web
+        self.write({}, team=team)
+        with self.assertRaises(hub.ToolError):
+            self.plan([{"kind": "settings", "agent": "vps", "browser": True}])
+        with self.assertRaisesRegex(hub.ToolError, r"Shell box"):
+            self.plan([{"kind": "settings", "agent": "lead", "browser": True}])
+        # Unsupported runtime on Linux (e.g. grok) is refused too.
+        team["agents"]["scout"]["runtime"] = "grok"
+        self.write({}, team=team)
+        with self.assertRaisesRegex(hub.ToolError, r"Claude Code or Codex"):
+            self.plan([{"kind": "settings", "agent": "scout", "browser": True}])
+        team["agents"]["scout"]["runtime"] = "codex"
+        self.write({}, team=team)
+        # Omitted `can`: enabling Browser keeps effective shell and web instead of dropping Shell.
+        self.plan([{"kind": "settings", "agent": "scout", "browser": True}], title="Enable Browser for Scout?")
+        self.assertEqual(self.press(0)[0], 200)
+        self.assertEqual(json.loads(self.show("team.json"))["agents"]["scout"]["can"], ["shell", "web", "browser"])
+        # Closed Mac Claude agent with web_hosts: enabling Browser drops web_hosts and discloses it in Details.
+        self.plan([{"kind": "settings", "agent": "studio", "browser": True}], title="Enable Browser for Studio?")
+        self.assertIn("web host list is removed", self.card()["details"])
+        self.assertEqual(self.press(0)[0], 200)
+        studio = json.loads(self.show("team.json"))["agents"]["studio"]
+        self.assertIn("browser", studio["can"])
+        self.assertNotIn(hub.WEB_HOSTS, studio)
+
 if __name__ == "__main__":
     unittest.main()

@@ -702,7 +702,9 @@ class BrokerRequests(VaultBroker):
                                  ('proto = "-all"', f'url = "{site}/v1/orders?x=1"', 'proto = "=http"'), url)
             for url in ("http://100.63.0.1", "http://100.128.0.1", "http://0100.64.0.1", "http://localhost", "http://10.0.0.1",
                         "http://127.0.0.1:8080", "http://example.com/path", "http://100.64.0.1.example.com",
-                        "http://100.64.0", "http://100.64.0.256", "http://100.064.0.1"):
+                        "http://100.64.0", "http://100.64.0.256", "http://100.064.0.1",
+                        "gopher://100.64.0.1:6379/", "dict://100.64.0.1:6379/", "file://100.64.0.1/etc/passwd",
+                        "//100.64.0.1/"):
                 with self.assertRaises(vault.Refused, msg=url) as refused:
                     vault.curl_config(call, dict(LOGIN, url=url))
                 self.assertEqual(str(refused.exception), "This login's address is not HTTPS. Nothing was sent.", url)

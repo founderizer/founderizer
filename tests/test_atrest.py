@@ -163,6 +163,14 @@ class SecondImplementation(unittest.TestCase):
             self.assertEqual(atrest.decrypt(key, nonce + theirs, aad), plain, n)
             mine = atrest.encrypt(key, plain, aad)          # a nonce of its own: theirs opens it too
             self.assertEqual(ChaCha20Poly1305(key).decrypt(mine[:12], mine[12:], aad), plain, n)
+        # CEX-14: fast and fallback unseal must both reject an explicit non-12-byte nonce (too short or too long)
+        key, nonce, plain = os.urandom(32), os.urandom(12), b"secret-payload"
+        blob = atrest.encrypt(key, plain, b"", nonce=nonce)
+        for bad_nonce, body in ((nonce[:6], blob[6:]), (blob[:16], blob[16:])):
+            with self.assertRaises(atrest.Unopened):
+                atrest.unseal(key, body, b"", nonce=bad_nonce)
+            with patch.object(atrest, "_fast", lambda: None), self.assertRaises(atrest.Unopened):
+                atrest.unseal(key, body, b"", nonce=bad_nonce)
 
 
 def setUpModule():

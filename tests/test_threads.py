@@ -1558,6 +1558,74 @@ class Feeds(unittest.TestCase):
         self.assertEqual(sum(len(b["events"]) for b in self.sent), 0)
         self.assertEqual(restarted.flush("T-7"), [{"session": SESSION, "last_seq": 7}])
 
+    def test_oversized_single_line_and_bare_cr_do_not_stall_tailer(self):
+        """CEX-28: a single line >= READ_STEP (or > MAX_LINE) must be skipped through its newline instead of stalling
+        feed.offset at 0 forever, without parsing the tail of the skipped line as valid JSON, and a raw CR inside a
+        line must not stall or smuggle JSON in Tailer.pump, complete_rows, or CodexFiles.subagent."""
+        with mock.patch.object(threads, "MAX_LINE", 256), mock.patch.object(threads, "READ_STEP", 512):
+            tail_fake = '{"type":"assistant","sessionId":"%s","message":{"content":[{"type":"text","text":"fake"}]}}' % SESSION
+            # Align prefix to exact READ_STEP (512 bytes) so chunk 2 starts directly on '{' of tail_fake!
+            prefix_head = '{"type":"assistant","pad":"'
+            prefix = prefix_head + ("x" * (512 - len(prefix_head) - 2)) + '"}'
+            self.assertEqual(len(prefix.encode("utf-8")), 512)
+            giant = prefix + tail_fake + "\n"
+            good = json.dumps({
+                "type": "assistant", "sessionId": SESSION,
+                "message": {"content": [{"type": "text", "text": "after-giant"}]},
+            }) + "\n"
+            with open(self.path, "wb") as f:
+                f.write(giant.encode("utf-8") + b'{"bad":"a\r' + tail_fake.encode("utf-8") + b'\n' + good.encode("utf-8"))
+            tailer = self.tailer()
+            tailer.scan()
+            tailer.scan()
+            tailer.scan()
+            texts = [r.get("text") for b in self.sent for r in b["events"] if r.get("type") == "agent_message"]
+            self.assertEqual(texts, ["after-giant"])
+            # EOF mid-oversized-line (> MAX_LINE, < READ_STEP), idle scan, then resume with remainder + good line
+            self.sent.clear()
+            self.hub_last = 0
+            with open(self.path, "wb") as f:
+                f.write((prefix[:300]).encode("utf-8"))
+            tailer2 = self.tailer()
+            tailer2.scan()
+            tailer2.scan()      # idle at EOF while still skipping oversized line
+            with open(self.path, "ab") as f:
+                f.write((tail_fake + "\n" + good).encode("utf-8"))
+            tailer2.scan()
+            texts2 = [r.get("text") for b in self.sent for r in b["events"] if r.get("type") == "agent_message"]
+            self.assertEqual(texts2, ["after-giant"])
+            # Oversized line spanning 20 chunks (> 16 * READ_STEP) on ended session (last=True) still delivers
+            # trailing records and runs finish() cleanly
+            self.sent.clear()
+            self.hub_last = 0
+            giant20 = (prefix * 20) + tail_fake + "\n"
+            with open(self.path, "wb") as f:
+                f.write(giant20.encode("utf-8") + good.encode("utf-8"))
+            live = [("T-7", "gen1", 2, SESSION)]
+            tailer3 = threads.Tailer("claude", lambda: list(live), self.post, home=self.home)
+            tailer3.register(live[0])
+            live.clear()
+            tailer3.scan()
+            texts3 = [r.get("text") for b in self.sent for r in b["events"] if r.get("type") == "agent_message"]
+            self.assertEqual(texts3, ["after-giant"])
+            self.assertEqual(tailer3.feeds, {})
+            # Sibling complete_rows must not split on bare CR; CodexFiles.subagent must not parse oversized tail
+            self.assertEqual(threads.complete_rows(b'{"a":"x\r' + good.encode("utf-8") + good.encode("utf-8")),
+                             [json.loads(good)])
+            tid = "11111111-2222-3333-4444-555555555555"
+            sdir = os.path.join(self.home, ".codex", "sessions", "2026", "12", "05")
+            os.makedirs(sdir, exist_ok=True)
+            spath = os.path.join(sdir, f"rollout-2026-{tid}.jsonl")
+            sub_fake = '{"type":"event_msg","payload":{"type":"agent_message","message":"FAKE_SUB"}}'
+            sub_real = '{"type":"event_msg","payload":{"type":"agent_message","message":"REAL_SUB"}}'
+            with open(spath, "wb") as f:
+                f.write(prefix.encode("utf-8") + sub_fake.encode("utf-8") + b"\n" + sub_real.encode("utf-8") + b"\n")
+            cf = threads.CodexFiles(self.home)
+            r1, off1 = cf.subagent(tid, 0)
+            r2, off2 = cf.subagent(tid, off1)
+            self.assertEqual(r1, [])
+            self.assertEqual([r["payload"]["message"] for r in r2], ["REAL_SUB"])
+
     def test_a_failed_send_is_retried_and_an_old_attempt_stops(self):
         self.write(CLAUDE[:4])
         tailer = self.tailer()

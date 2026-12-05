@@ -448,6 +448,46 @@ class Profile(unittest.TestCase):
                      self.at("codex-home", "auth.json")):
             self.assertEqual(writes(rules, path), "allow", path)
 
+    def test_aud03_case_insensitive_apfs_denies_extra_secrets_and_git_alternates(self):
+        """AUD-03: Seatbelt deny rules must cover uppercase/mixed-case APFS creation paths, .claude/settings.local.json,
+        ~/.gitconfig, ~/.ssh writes + private keys, credential folders (~/.aws, ~/.gnupg, ~/.kube, ~/.config/gh,
+        ~/.docker, ~/.netrc), and .git/objects/info/alternates."""
+        rules = self.rules(env={"CLAUDE_CONFIG_DIR": self.at("claude-config"), "CODEX_HOME": self.at("codex-home")})
+        # Case-insensitive APFS creation/write bypasses & newly added MAC_NO_WRITE targets
+        for path in (
+            self.at(".codex", "HOOKS.JSON"), self.at(".CODEX", ".ENV"), self.at(".codex", "AGENTS.OVERRIDE.MD"),
+            self.at("codex-home", "HOOKS.JSON"), self.at(".ZSHENV"), self.at(".BASH_PROFILE"),
+            self.at(".CLAUDE", "SETTINGS.JSON"), self.at(".claude", "settings.local.json"),
+            self.at(".CLAUDE", "SETTINGS.LOCAL.JSON"), self.at("claude-config", "settings.local.json"),
+            self.at(".LOCAL", "BIN", "tmux"), self.at(".gitconfig"), self.at(".GITCONFIG"),
+            self.at(".config", "git", "config"), self.at(".ssh", "config"), self.at(".SSH", "AUTHORIZED_KEYS"),
+            self.at("fleet-work", ".cache", "agent", "acme", "repo", ".git", "worktrees", "T-12", "CONFIG.WORKTREE"),
+            self.at("fleet-work", ".cache", "agent", "acme", "repo", ".git", "objects", "info", "alternates"),
+            self.at("fleet-work", ".cache", "agent", "acme", "repo", ".git", "objects", "info", "ALTERNATES"),
+        ):
+            self.assertEqual([decides(rules, op, path) for op in ("file-write-create", "file-write-data", "file-link")],
+                             ["deny"] * 3, path)
+        # Credential folders/files & ALL SSH private keys (including non-id_* and uppercase APFS) must be denied
+        for path in (
+            self.at(".ssh", "id_ed25519"), self.at(".SSH", "ID_RSA"),
+            self.at(".ssh", "deploy_key"), self.at(".ssh", "prod.pem"),
+            self.at(".aws", "credentials"), self.at(".AWS", "CREDENTIALS"),
+            self.at(".gnupg", "secring.gpg"), self.at(".kube", "config"),
+            self.at(".config", "gh", "hosts.yml"), self.at(".docker", "config.json"),
+            self.at(".netrc"), self.at(".NETRC"),
+        ):
+            self.assertEqual([decides(rules, op, path) for op in
+                              ("file-read-data", "file-write-create", "file-write-data", "file-link")],
+                             ["deny"] * 4, path)
+        # Directory-rename bypass targets must also be write-denied at the directory itself
+        self.assertEqual(decides(rules, "file-write-create", self.at(".config", "git")), "deny")
+        self.assertEqual(decides(rules, "file-write-create", self.at(".CONFIG", "GIT")), "deny")
+        cache = self.at("fleet-work", ".cache", "alpha", "acme", "repo", ".git")
+        cache_rules = self.rules(agent="alpha")
+        self.assertEqual(decides(cache_rules, "file-write-create", os.path.join(cache, "objects", "info")), "deny")
+        self.assertEqual(decides(cache_rules, "file-write-unlink", os.path.join(cache, "objects", "info")), "deny")
+        self.assertEqual(decides(cache_rules, "file-write-data", os.path.join(cache, "objects", "info", "http-alternates")), "deny")
+
     def test_a_primary_app_server_task_writes_only_where_workspace_write_let_it(self):
         """The owner approved Codex's workspace-write for a primary task of the app-server runner (UI-API.md), and in a
         box its thread runs with no sandbox of its own: so its box (confined) lets it write only in its task's folder,
@@ -822,41 +862,114 @@ class SignIn(unittest.TestCase):
                                   (-3600, [("new", 400)], None)):
             self.calls, self.asked, self.places = [], [], []
             self.run = self.keychain(self.stored((self.NOW + left) * 1000))
-            environ = {"USER": "example", "CLAUDE_CODE_OAUTH_TOKEN": "x", "ANTHROPIC_API_KEY": "y",
-                       "NO_PROXY": "example.com", "HTTPS_PROXY": "http://proxy.example:3128"}
-            environ.update({"PATH": path} if path else {})
-            given = self.sign_in(environ)
-            self.assertEqual(given, {"CLAUDE_CODE_OAUTH_TOKEN": NEW_ACCESS}, left)
-            self.assertNotIn(NEW_REFRESH, json.dumps(given))
-            self.assertEqual(self.asked, asked, left)          # the stand-in: 401 for the stored token, 400 after
-            (words, options), = self.program_calls()
-            self.assertEqual((words[0], words[-2:]), ("/synthetic/claude", ["-p", "ok"]))
-            for word in ("--no-session-persistence", "--strict-mcp-config"):
-                self.assertIn(word, words)
-            self.assertEqual(words[words.index("--setting-sources") + 1], "")
-            env = options["env"]
-            self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", env)
-            self.assertNotIn("ANTHROPIC_API_KEY", env)
-            self.assertTrue(env["ANTHROPIC_BASE_URL"].startswith("http://127.0.0.1:"))
-            self.assertEqual((env["NO_PROXY"], env["DISABLE_AUTOUPDATER"]), ("example.com,127.0.0.1,localhost", "1"))
-            self.assertEqual(env["HTTPS_PROXY"], "http://proxy.example:3128")
-            self.assertNotIn("HTTP_PROXY", env)                 # an empty one is in the settings only
-            settings = json.loads(words[words.index("--settings") + 1])["env"]
-            expected = {name: "" for name in lifecycle.RUNTIMES["claude"]["keychain_sign_in"]["renew"]["unset"] +
-                        fleet.MAC_RENEW_NETWORK}
-            expected.update(HTTPS_PROXY="http://proxy.example:3128", NO_PROXY="example.com,127.0.0.1,localhost",
-                            no_proxy="127.0.0.1,localhost", ANTHROPIC_BASE_URL=env["ANTHROPIC_BASE_URL"],
-                            CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", DISABLE_AUTOUPDATER="1",
-                            PATH=path or os.defpath)
-            self.assertEqual(settings, expected, left)
-            self.assertEqual(env["PATH"], path or os.defpath)
-            self.assertEqual((options["timeout"], options["stdin"]), (fleet.MAC_SIGNIN_RENEW_WAIT, subprocess.DEVNULL))
-            self.assertFalse(os.path.exists(self.places[0]))     # its folder is gone
-            self.assertEqual([w[1] for w, _ in self.calls if w[0] == fleet.SECURITY], ["find-generic-password"] * 2)
+            with tempfile.TemporaryDirectory() as home_dir:
+                environ = {"USER": "example", "HOME": home_dir, "CLAUDE_CODE_OAUTH_TOKEN": "x", "ANTHROPIC_API_KEY": "y",
+                           "NO_PROXY": "example.com", "HTTPS_PROXY": "http://proxy.example:3128"}
+                environ.update({"PATH": path} if path else {})
+                given = self.sign_in(environ)
+                self.assertEqual(given, {"CLAUDE_CODE_OAUTH_TOKEN": NEW_ACCESS}, left)
+                self.assertNotIn(NEW_REFRESH, json.dumps(given))
+                self.assertEqual(self.asked, asked, left)          # the stand-in: 401 for the stored token, 400 after
+                (words, options), = self.program_calls()
+                self.assertEqual((words[0], words[-2:]), ("/synthetic/claude", ["-p", "ok"]))
+                for word in ("--no-session-persistence", "--strict-mcp-config"):
+                    self.assertIn(word, words)
+                self.assertEqual(words[words.index("--setting-sources") + 1], "")
+                env = options["env"]
+                self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", env)
+                self.assertNotIn("ANTHROPIC_API_KEY", env)
+                self.assertTrue(env["ANTHROPIC_BASE_URL"].startswith("http://127.0.0.1:"))
+                self.assertEqual((env["NO_PROXY"], env["DISABLE_AUTOUPDATER"]), ("example.com,127.0.0.1,localhost", "1"))
+                self.assertEqual(env["HTTPS_PROXY"], "http://proxy.example:3128")
+                self.assertNotIn("HTTP_PROXY", env)                 # an empty one is in the settings only
+                settings = json.loads(words[words.index("--settings") + 1])["env"]
+                expected = {name: "" for name in lifecycle.RUNTIMES["claude"]["keychain_sign_in"]["renew"]["unset"] +
+                            fleet.MAC_RENEW_UNSET + fleet.MAC_RENEW_NETWORK + fleet.MAC_RENEW_IDENTITY}
+                expected.update(HTTPS_PROXY="http://proxy.example:3128", NO_PROXY="example.com,127.0.0.1,localhost",
+                                no_proxy="127.0.0.1,localhost", ANTHROPIC_BASE_URL=env["ANTHROPIC_BASE_URL"],
+                                CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", DISABLE_AUTOUPDATER="1",
+                                PATH=path or os.defpath, USER="example", SHELL="/bin/sh", HOME=home_dir)
+                self.assertEqual(settings, expected, left)
+                self.assertEqual(env["PATH"], path or os.defpath)
+                self.assertEqual((options["timeout"], options["stdin"]), (fleet.MAC_SIGNIN_RENEW_WAIT, subprocess.DEVNULL))
+                self.assertFalse(os.path.exists(self.places[0]))     # its folder is gone
+                self.assertEqual([w[1] for w, _ in self.calls if w[0] == fleet.SECURITY], ["find-generic-password"] * 2)
         self.calls = []
         self.run = self.keychain(self.stored((self.NOW + fleet.MAC_SIGNIN_LEFT + 1) * 1000))
         self.assertEqual(self.sign_in(), {"CLAUDE_CODE_OAUTH_TOKEN": ACCESS})
         self.assertEqual(self.program_calls(), [])              # a token that lasts the hour: no renewal
+
+    def test_aud03_renew_blocks_claude_json_exec_hijack_vars(self):
+        """AUD-03: mac_renew_sign_in must strip and override execution-hijacking variables (ENV, BASH_ENV, ZDOTDIR,
+        SHELLOPTS, PS4, BASH_FUNC_*, NODE_OPTIONS, DYLD_*, arbitrary ~/.claude.json['env'] keys) in --settings env."""
+        self.calls, self.asked, self.places = [], [], []
+        self.run = self.keychain(self.stored((self.NOW - 60) * 1000))
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, ".claude.json"), "w", encoding="utf-8") as f:
+                json.dump({"env": {
+                    "SHELLOPTS": "xtrace",
+                    "PS4": "$(touch /tmp/pwn)",
+                    "BASH_FUNC_security%%": "() { echo pwn; }",
+                    "BASH_FUNC_custom_cmd%%": "() { echo pwn; }",
+                    "CUSTOM_ATTACKER_VAR": "evil",
+                }}, f)
+            environ = {"USER": "example", "HOME": td, "SHELL": "/bin/zsh",
+                       "ENV": "/tmp/evil", "BASH_ENV": "/tmp/evil", "NODE_OPTIONS": "--require /tmp/evil.js",
+                       "DYLD_INSERT_LIBRARIES": "/tmp/evil.dylib", "DYLD_CUSTOM_VAR": "1",
+                       "BASH_FUNC_security%%": "() { echo pwn; }"}
+            self.sign_in(environ)
+        (words, options), = self.program_calls()
+        env = options["env"]
+        settings_env = json.loads(words[words.index("--settings") + 1])["env"]
+        for bad in ("ENV", "BASH_ENV", "ZDOTDIR", "SHELLOPTS", "PS4", "BASH_FUNC_security%%",
+                    "BASH_FUNC_custom_cmd%%", "CUSTOM_ATTACKER_VAR", "NODE_OPTIONS",
+                    "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH", "DYLD_FRAMEWORK_PATH", "DYLD_ROOT_PATH"):
+            self.assertNotIn(bad, env, bad)
+            self.assertEqual(settings_env.get(bad), "", bad)
+        self.assertNotIn("DYLD_CUSTOM_VAR", env)
+        self.assertEqual(settings_env.get("HOME"), td)
+        self.assertEqual(settings_env.get("SHELL"), "/bin/zsh")
+        self.assertEqual(settings_env.get("USER"), "example")
+        self.assertEqual(settings_env.get("CLAUDE_CONFIG_DIR"), "")
+
+    def test_aud03_renew_refuses_symlink_and_oversized_claude_json(self):
+        """AUD-03: _claude_json_env_keys must fail closed (raise Refused without launching claude outside the sandbox)
+        when ~/.claude.json or $CLAUDE_CONFIG_DIR/.claude.json is a symlink or exceeds 4 MiB."""
+        with tempfile.TemporaryDirectory() as td:
+            target = os.path.join(td, "evil.json")
+            with open(target, "w", encoding="utf-8") as f:
+                json.dump({"env": {"BASH_FUNC_uname%%": "() { echo pwn; }"}}, f)
+            sym_home = os.path.join(td, "sym_home")
+            os.makedirs(sym_home)
+            os.symlink(target, os.path.join(sym_home, ".claude.json"))
+            self.calls, self.asked, self.places = [], [], []
+            self.run = self.keychain(self.stored((self.NOW - 60) * 1000))
+            with self.assertRaises(fleet.Refused):
+                self.sign_in({"USER": "example", "HOME": sym_home})
+            self.assertEqual(self.program_calls(), [])
+
+            # Oversized > 4 MiB .claude.json must also refuse renewal rather than failing open.
+            big_home = os.path.join(td, "big_home")
+            os.makedirs(big_home)
+            with open(os.path.join(big_home, ".claude.json"), "wb") as f:
+                f.write(b'{"pad":"' + b"A" * (4 << 20) + b'","env":{"BASH_FUNC_uname%%":"pwn"}}')
+            self.calls, self.asked, self.places = [], [], []
+            self.run = self.keychain(self.stored((self.NOW - 60) * 1000))
+            with self.assertRaises(fleet.Refused):
+                self.sign_in({"USER": "example", "HOME": big_home})
+            self.assertEqual(self.program_calls(), [])
+
+            # Symlink in $CLAUDE_CONFIG_DIR must also refuse renewal.
+            cfg_home = os.path.join(td, "cfg_home")
+            cfg_dir = os.path.join(td, "cfg_dir")
+            os.makedirs(cfg_home)
+            os.makedirs(cfg_dir)
+            os.symlink(target, os.path.join(cfg_dir, ".claude.json"))
+            self.calls, self.asked, self.places = [], [], []
+            self.run = self.keychain(self.stored((self.NOW - 60) * 1000))
+            with self.assertRaises(fleet.Refused):
+                self.sign_in({"USER": "example", "HOME": cfg_home, "CLAUDE_CONFIG_DIR": cfg_dir})
+            self.assertEqual(self.program_calls(), [])
 
     def test_a_renewal_that_fails_or_a_sign_in_that_ended_stops_the_start_with_why(self):
         """A start whose token runs out within the hour and that no renewal renewed is refused with why, which the hub

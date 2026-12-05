@@ -542,6 +542,24 @@ class GoogleApiTest(unittest.TestCase):
         self.assertEqual((args(req), body(req)), ({"valueInputOption": "USER_ENTERED", "insertDataOption": "INSERT_ROWS"},
                                                   {"majorDimension": "ROWS", "values": [["Bus", 3]]}))
 
+    def test_sheet_tabs(self):
+        self.g.on("GET", "/v4/spreadsheets/s1", {"sheets": [
+            {"properties": {"title": "Costs", "gridProperties": {"rowCount": 1000, "columnCount": 26}}},
+            {"properties": {"title": "Chart"}},             # a chart's tab has no grid
+            {"properties": {"title": "Odd", "gridProperties": {"rowCount": "5", "columnCount": True}}},
+            {"properties": {"gridProperties": [1, 2]}}, {"properties": None}, "Costs", None]})
+        self.assertEqual(google.sheet_tabs(ACCESS, "s1"),
+                         [("Costs", 1000, 26), ("Chart", None, None), ("Odd", None, None), ("", None, None)])
+        self.assertEqual(args(self.g.requests[-1]),
+                         {"fields": "sheets(properties(title,gridProperties(rowCount,columnCount)))"})
+        for answer in ({}, {"sheets": None}, {"sheets": {"properties": {"title": "Costs"}}}, {"sheets": "Costs"}):
+            self.g.on("GET", "/v4/spreadsheets/s1", answer)
+            self.assertEqual(google.sheet_tabs(ACCESS, "s1"), [])
+        self.assertEqual(self.refused(google.sheet_tabs, ACCESS, "gone").reason, "notFound")
+        self.g.on("GET", "/v4/spreadsheets/s1", {"error": {"code": 403, "status": "PERMISSION_DENIED"}}, status=403)
+        found = self.refused(google.sheet_tabs, ACCESS, "s1")
+        self.assertEqual((found.status, found.reason), (403, "PERMISSION_DENIED"))
+
     # Gmail
 
     def test_gmail_search(self):

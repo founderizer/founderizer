@@ -897,10 +897,37 @@ class Texts(unittest.TestCase):
             # a file that cannot be read whole is never an empty table: the table step keeps the kernel's
             with self.assertRaises(OSError):
                 vault._egress_subid_facts([2001, 2002], path=folder)
+            # AUD-11b: leading-zero numeric UID owner, non-ASCII digit owner, and non-agent subuid overlap
+            sub_edge = os.path.join(folder, "subuid_edge")
+            subgid_edge = os.path.join(folder, "subgid_edge")
+            rec_edge = os.path.join(folder, "retired_edge")
+            lock_edge = os.path.join(folder, "lock_edge")
+            Path(sub_edge).write_text("lxd:100000:65536\nfleet-ana:100000:65536\n02002:100000:65536\n²:300000:100\n")
+            Path(subgid_edge).write_text("02002:100000:65536\n")
+            spans_e, issues_e, ov_e = vault._egress_subid_facts([2001, 2002], path=sub_edge)
+            self.assertEqual(ov_e, {2001, 2002})
+            self.assertTrue(any("lxd" in msg for msg in issues_e), issues_e)
+            self.assertIn("100000-165535", spans_e)
+            # End-to-end healing must also recognize and move leading-zero numeric UID owner 02002 and fleet-ana
+            self.assertEqual(vault.subid_ranges(Path(sub_edge).read_text().splitlines(), "fleet-bo",
+                                                {"2002": "fleet-bo"}), [(100000, 165535)])
+            self.assertEqual(vault.egress_subids_heal([2001, 2002], subuid=sub_edge, subgid=subgid_edge,
+                                                      lock=lock_edge, record=rec_edge,
+                                                      proc=os.path.join(folder, "no-proc"),
+                                                      run=lambda argv: None, kill=lambda pid, sig: None),
+                             [sub_edge, subgid_edge])
+            healed_lines = Path(sub_edge).read_text().splitlines()
+            self.assertTrue(any(l.startswith("fleet-ana:") and not l.endswith(":100000:65536") for l in healed_lines),
+                            healed_lines)
+            self.assertTrue(any(l.startswith("fleet-bo:") and not l.endswith(":100000:65536") for l in healed_lines),
+                            healed_lines)
+            self.assertFalse(any(l.startswith("02002:") for l in healed_lines), healed_lines)
+            _, issues_after, ov_after = vault._egress_subid_facts([2001, 2002], path=sub_edge)
+            self.assertEqual((issues_after, ov_after), ([], set()))
             held = []
             self.assertEqual(vault.egress_subids([2001, 2002], path=folder, held=held), [])
             self.assertTrue(held and held[0].startswith("EgressSubuidUnread"), held)
-        self.assertEqual(len(logged), 1)
+        self.assertEqual(len(logged), 2)
         self.assertIn("the sub-uids of fleet-bo held a UID of this machine", logged[0])
         # hubsetup.py's repair runs the same functions from their source, with the record's path written out there
         self.assertEqual(inspect.signature(vault.subid_files_repaired).parameters["record"].default,
@@ -1799,6 +1826,49 @@ class Chain(unittest.TestCase):
         sock = vault.swap_reach("127.0.0.1", site.getsockname()[1], 2001, rules="/nonexistent/egress/rules.nft")
         self.assertIsNotNone(sock)
         sock.close()
+
+    def test_relay_port_blocks_metadata_and_gate_own_ports(self):
+        # AUD-01: Egress.relay_port must refuse link-local, unspecified, cloud metadata, MagicDNS IP, NAT64,
+        # and gate's own listening ports (both literal and DNS-resolved -> 403 + verdict="block").
+        gate = vault.Egress.__new__(vault.Egress)
+        gate.ports = {"out": 18080, "local": 18081, "relay": 18082}
+        for addr, port in (("169.254.169.254", 80), ("169.254.170.2", 80), ("169.254.170.23", 80),
+                           ("100.100.100.100", 80), ("100.100.100.200", 80), ("168.63.129.16", 80),
+                           ("fd00:ec2::254", 80), ("fe80::a9fe:a9fe", 80), ("fe80::1%lo0", 18082),
+                           ("::ffff:169.254.169.254", 80), ("64:ff9b::169.254.169.254", 80),
+                           ("64:ff9b:1::1", 443), ("::169.254.169.254", 80),
+                           ("0.0.0.0", 18082), ("::", 18082), ("::ffff:0.0.0.0", 443),
+                           ("127.0.0.1", 18082), ("::1", 18080)):
+            self.assertFalse(gate._relay_allowed(addr, port), (addr, port))
+        self.assertTrue(gate._relay_allowed("127.0.0.1", 9999))
+        self.assertTrue(gate._relay_allowed("93.184.216.34", 443))
+        # End-to-end relay_port test: literal blocked IP and DNS-resolved blocked IP both return 403 and verdict="block"
+        for req_target, dns_ips in (("169.254.169.254:80", None),
+                                    ("metadata.internal:80", [("169.254.169.254", 80)]),
+                                    ("loopback.internal:18082", [("127.0.0.1", 18082)])):
+            recorded = []
+            eg = vault.Egress.__new__(vault.Egress)
+            eg.conf = {"swap_user": "swap"}
+            eg.ports = {"out": 18080, "local": 18081, "relay": 18082}
+            eg.is_agent = lambda u: u == 2001
+            eg.begin_flow = lambda u, socks: types.SimpleNamespace(socks=list(socks), named=threading.Event(), uid=u)
+            eg.end = lambda f: None
+            eg.name_flow = lambda f, h, p, how, cls, verdict="pass": recorded.append((h, p, how, cls, verdict))
+            eg.dial = lambda port, first=None, name=None, resolve=None: (resolve(name), None)[1] if resolve else None
+            c1, c2 = socket.socketpair()
+            self.addCleanup(c1.close)
+            self.addCleanup(c2.close)
+            c1.sendall(f"CONNECT {req_target} HTTP/1.1\r\nHost: {req_target}\r\n"
+                       f"X-Founderizer-Agent-Uid: 2001\r\n\r\n".encode())
+            fake_gai = lambda h, p, type=0: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", addr) for addr in dns_ips]
+            with patch.object(vault, "egress_direct_uid", return_value=999), \
+                 patch.object(vault, "egress_uid_of", return_value=999), \
+                 patch.object(socket, "getaddrinfo", side_effect=fake_gai if dns_ips else socket.getaddrinfo):
+                eg.relay_port(c2)
+            resp = c1.recv(4096)
+            self.assertIn(b"403 Forbidden", resp, req_target)
+            self.assertEqual(len(recorded), 1, req_target)
+            self.assertEqual(recorded[0][4], "block", req_target)
 
 
 class Domains(unittest.TestCase):

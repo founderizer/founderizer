@@ -17708,6 +17708,21 @@ def result_lines(p, reader=None):
     return out
 
 
+def earlier_work_unlisted(task_id):
+    """True when the session of task `task_id` starts with a lean list (R20, lean_session) that does not show
+    see_earlier_work, because no pack that its work implies holds it (auto_packs): its start then names the tool
+    through call_capability, which calls it in one turn, and not by a name that its list does not show. False for a
+    session with a fixed list of its own, whose start keeps the tool's name: a narrowed pair's task, a browser step, a
+    run of a duty with a person (W1), and a person's session while people.apart is on (APART_TOOLS holds it); a
+    Shell-off session's start names the tool nowhere. read_row only: start_text asks inside admit_task's transaction."""
+    t = read_row("SELECT id, owner, scope_person, source_conversation, trigger_id FROM tasks WHERE id=?",
+                 (task_id,)) if task_id is not None else None
+    if t is None or shell_off(t["owner"]) or w1_run_task(t) or task_scope(t) is not None or browser_step(task_id) \
+            or apart_task_person(task_id) is not None:
+        return False
+    return "see_earlier_work" not in pack_tools(auto_packs(t["owner"], (None, tref(task_id), None)))
+
+
 def warm_follows(follows, closed=False, scope=None, owner=None, task_id=None):
     """The opening of a task that follows another: what the earlier task did, where its output is, how it was
     checked, why it fell short, and the last of what its agent wrote down while doing it. The requester no longer
@@ -17739,6 +17754,9 @@ def warm_follows(follows, closed=False, scope=None, owner=None, task_id=None):
         lines.append(f"What it already sent outside ({len(sent)}), so that you do not send it twice:")
         lines += [f"  - {outward_line(c)}" for c in sent[-WARM_ACTIONS:]]
     return "\n\n" + "\n".join(capped(lines) + ([] if closed else [       # support plan F1: no see_earlier_work
+        f'Read the rest yourself: call_capability(name="see_earlier_work", arguments={{"task": "{tref(p["id"])}"}}) '
+        f'gives it in full, and arguments={{"search": "<words>"}} looks over everything that came before.'
+        if earlier_work_unlisted(task_id) else
         f'Read the rest yourself: see_earlier_work with task="{tref(p["id"])}" gives it in full, and with '
         f'search="<words>" looks over everything that came before.']))
 
@@ -17844,6 +17862,9 @@ def warm_attempt(t):
     # support plan F1: a Shell-off session gets no records block (it has no see_earlier_work for the rest)
     records = [] if closed or len(notes) >= WARM_RECORDS_NOTES else warm_records(t["id"], attempt)
     return "\n\n" + "\n".join(capped(lines) + records + ([] if closed else [
+        f'Read the rest yourself: call_capability(name="see_earlier_work", arguments={{"attempt": {attempt}}}) gives '
+        f'that attempt in full, arguments={{}} names every attempt before this one, and '
+        f'arguments={{"search": "<words>"}} looks over them.' if earlier_work_unlisted(t["id"]) else
         f'Read the rest yourself: see_earlier_work with attempt={attempt} gives that attempt in full, with no '
         f'argument names every attempt before this one, and with search="<words>" looks over them.']))
 
@@ -50838,6 +50859,7 @@ DRIVE_TYPES = {DRIVE_FOLDER: "folder", DRIVE_DOC: "Google Doc", DRIVE_SHEET: "Go
                DRIVE_SLIDES: "Google Slides", DRIVE_DRAWING: "Google Drawing"}
 DRIVE_EXPORTS = {DRIVE_DOC: ".md", DRIVE_SHEET: ".xlsx", DRIVE_SLIDES: ".pdf", DRIVE_DRAWING: ".png"}
 DRIVE_KINDS = {"doc": "Google Doc", "sheet": "Google Sheet", "folder": "folder", "file": "file"}
+DRIVE_TABS_SHOWN = 50                   # tabs of a Sheet that drive_read names; the others are counted
 # Drive access to some folders only (the owner's "Yes, as drawn" of 20 November 2026 to
 # ~/dev/founderizer-plans/drive-folder-access-design.md, version 2). team.json agents.<a>.drive_folders =
 # {"account", "folders": {<folder id>: <level>}}: each folder and everything under it, beside the whole-Drive grant of
@@ -53192,6 +53214,19 @@ def t_drive_read(agent, a):
     if mime == DRIVE_FOLDER:
         lines.append("This is a folder. List it with drive_search and folder_id.")
         return google_data("drive", email, "\n".join(lines))
+    if mime == DRIVE_SHEET:
+        try:
+            tabs = google.sheet_tabs(access, f["id"])
+        except google.GoogleError:      # the tabs are extra: the read goes on without their line
+            tabs = []
+        except Exception:               # noqa: BLE001 -- the same, and the hub's fault is kept
+            print_fault()
+            tabs = []
+        shown = [g_line(title) + (f" ({rows}x{cols})" if rows is not None and cols is not None else "")
+                 for title, rows, cols in tabs[:DRIVE_TABS_SHOWN]]
+        if shown:
+            more = len(tabs) - len(shown)
+            lines.insert(-1, "Tabs: " + ", ".join(shown) + (f", and {more:,} more" if more else ""))
     text, cut = google_call(google.drive_text, access, f, rng), False
     if text is None:
         lines.append("This file has no text that the hub can show.")
@@ -67901,11 +67936,15 @@ def t_search_history(agent, a):
     return "\n".join(out)
 
 
-def history_records(agent, ref, owner_chats=True, scope=OWNER_VIEW, apart=None, limit=HISTORY_READ, w1=None):
+def history_records(agent, ref, owner_chats=True, scope=OWNER_VIEW, apart=None, limit=HISTORY_READ, w1=None,
+                    newest=False):
     """The records of one ref as history holds them, oldest first, at most `limit`: the agent's own (every agent's for
     the owner, agent None). A tool record is read from its session record, which also opens one the index has not
     reached, but for a person's reader (history_reader's), which reads only a record whose history row it may read.
-    scope, apart and w1: as history_query's."""
+    scope, apart and w1: as history_query's. With newest, a ref of more than `limit` records gives its first and its
+    newest `limit - 1`, and the first holds how many it left out between them (`left_out`), counted by the rules of
+    the rows, so only records this reader may read: a long task's newest notes are what a session that comes back to
+    it needs most (read_history)."""
     prefix, _, number = ref.partition("-")
     if prefix in ("TR", "CR"):
         s = HISTORY_BY_NAME["tool" if prefix == "TR" else "call"]
@@ -67926,16 +67965,24 @@ def history_records(agent, ref, owner_chats=True, scope=OWNER_VIEW, apart=None, 
     label, label_args = history_label_sql(apart)
     runs, runs_args = w1_history_sql(w1)
     marked, _ = history_marked_sql(scope, apart, w1)
-    rows = history_healed(lambda: read_rows(
-        "SELECT * FROM history h WHERE h.ref=? AND h.kind<>'tool'" + (" AND h.agent=?" if agent else "") +
-        ("" if owner_chats else f" AND {HISTORY_NO_OWNER_CHAT}") + (f" AND {cond}" if cond else "") +
-        (f" AND {label}" if label else "") + (f" AND {runs}" if runs else "") +
-        (f" AND {marked}" if marked else "") + " ORDER BY h.at, h.id LIMIT ?",
-        (ref, *([agent] if agent else []), *cond_args, *label_args, *runs_args, limit)))
-    return [dict(r, text=history_words(r)) for r in rows]
+    where = ("FROM history h WHERE h.ref=? AND h.kind<>'tool'" + (" AND h.agent=?" if agent else "") +
+             ("" if owner_chats else f" AND {HISTORY_NO_OWNER_CHAT}") + (f" AND {cond}" if cond else "") +
+             (f" AND {label}" if label else "") + (f" AND {runs}" if runs else "") +
+             (f" AND {marked}" if marked else ""))
+    args = (ref, *([agent] if agent else []), *cond_args, *label_args, *runs_args)
+
+    def read():
+        with LOCK:      # one moment of the records: the count is of these rows, and the first is never a newest too
+            rows = read_rows(f"SELECT * {where} ORDER BY h.at, h.id LIMIT ?", (*args, limit + 1 if newest else limit))
+            if len(rows) <= limit:
+                return rows
+            seen = read_row(f"SELECT COUNT(*) AS n {where}", args)["n"]
+            late = read_rows(f"SELECT * {where} ORDER BY h.at DESC, h.id DESC LIMIT ?", (*args, limit - 1))
+        return [dict(rows[0], left_out=seen - limit), *late[::-1]]
+    return [dict(r, text=history_words(r)) for r in history_healed(read)]
 
 
-def history_session_records(agent, ref, limit=HISTORY_READ):
+def history_session_records(agent, ref, limit=HISTORY_READ, newest=False):
     """history_records of one ref with the calling session's own limits: no owner chat for a session that a contact
     drives (contact_session; HISTORY_NO_OWNER_CHAT), only what a narrowed person's list lets through (session_scope),
     only what a person's reader may read while people.apart is on (history_reader, B5), and, for a session that a
@@ -67944,7 +67991,7 @@ def history_session_records(agent, ref, limit=HISTORY_READ):
     with it, and read_output asks it whether a session that a person drives may read a task's files: the one rule of
     both."""
     recs = history_records(agent, ref, not contact_session(agent), session_scope(agent), history_reader(agent),
-                           limit=limit, w1=w1_history_reader(agent))
+                           limit=limit, w1=w1_history_reader(agent), newest=newest)
     return w1_history_out(recs) if w1_hidden(agent) else recs     # W1 2.3: no duty with a person, as search_history
 
 
@@ -67961,7 +68008,7 @@ def t_read_history(agent, a):
     ref = history_ref(a.get("ref"))
     behind = not history_catch_up(HISTORY_SEARCH_STEP)
     apart = history_reader(agent)
-    recs = history_session_records(agent, ref)
+    recs = history_session_records(agent, ref, newest=True)
     history_outside_read(a, [r["kind"] for r in recs])
     if not recs and ref.startswith("TR-") and apart is None and raw_record_gone(int(ref[3:])):
         return (f"{ref} was a step of a session of a task that ended more than 90 days ago. The hub does not keep "
@@ -67978,6 +68025,11 @@ def t_read_history(agent, a):
                    + (f" · {tref(r['task'])}" if r["task"] and ref != tref(r["task"]) else ""))
         out.append(text if len(text) <= HISTORY_FULL else text[:HISTORY_FULL] + f" … (cut at {HISTORY_FULL} "
                                                                                   f"characters)")
+        left = r.get("left_out")    # the records between the first and the newest (history_records' newest)
+        if left:
+            out.append(f"… {left} more record{'s' if left != 1 else ''} here, left out: search_history "
+                       + (f'task="{ref}" ' if ref.startswith("T-") else "") + "finds them; narrow it with from, to "
+                       "or kind.")
     return "\n".join(out)
 
 
@@ -68389,46 +68441,71 @@ def history_view(query):
 KNOWLEDGE_NAME = r"(?:[A-Za-z0-9_][A-Za-z0-9._-]*/)*[A-Za-z0-9_][A-Za-z0-9._-]*\.md"
 KNOWLEDGE_WRITE = re.compile(r"(?!.*\.\.)(?!knowledge/(?i:owner)/)(?!knowledge/(?i:services\.md)\Z)"
                              rf"(?!.*/(?i:agents\.md)\Z)knowledge/{KNOWLEDGE_NAME}\Z")
+KNOWLEDGE_EDITS = 20            # edits of one write_knowledge call
 
 
 def t_write_knowledge(agent, a):
-    """One of the fleet's shared knowledge files, knowledge/<name>.md, written whole (plan C17: every agent writes
-    them, and the owner's own files stay his)."""
+    """One of the fleet's shared knowledge files, knowledge/<name>.md, written whole or changed by exact edits (plan
+    C17: every agent writes them, and the owner's own files stay his)."""
     path = str(a.get("path") or "").strip()
     if not KNOWLEDGE_WRITE.match(path):
         raise ToolError(f"{path} is the owner's own knowledge or not a name that an agent writes. An agent writes "
                         f"knowledge/<name>.md, where each folder and file name has only the letters A-Z and a-z, "
                         f"the digits, '.', '_' and '-', and starts with a letter, a digit or _; never "
                         f"knowledge/owner/, knowledge/services.md or a file AGENTS.md.")
-    try:
-        text = goal_text(a.get("text"), "text", KNOWLEDGE_LIMITS["internal"][1])
-    except ValueError as e:
-        raise ToolError(f"{e}. text is the file's whole new content: read it with read_knowledge, change what you "
-                        f"must and give all of it back.") from None
+    files, per_file, in_all = KNOWLEDGE_LIMITS["internal"]
+    edits = a.get("edits")
+    if (a.get("text") is None) == (edits is None):
+        raise ToolError("Give text, the file's whole new content, or edits of a file that is there: one of the two.")
+    if edits is None:
+        try:
+            text = goal_text(a.get("text"), "text", per_file)
+        except ValueError as e:
+            raise ToolError(f"{e}. text is the file's whole new content: read it with read_knowledge, change what "
+                            f"you must and give all of it back.") from None
+    elif not (isinstance(edits, list) and 1 <= len(edits) <= KNOWLEDGE_EDITS and all(
+            isinstance(e, dict) and set(e) == {"old", "new"} and isinstance(e["old"], str) and
+            isinstance(e["new"], str) and 0 < len(e["old"]) <= per_file and len(e["new"]) <= per_file
+            for e in edits)):
+        raise ToolError(f"edits is a list of 1 to {KNOWLEDGE_EDITS} edits, each {{\"old\": ..., \"new\": ...}} and "
+                        f"nothing else: old, a text that is in the file exactly once, and new, the text that takes "
+                        f"its place, each of at most {per_file} characters.")
+    else:
+        edits = [[e[k].replace("\r\n", "\n").replace("\r", "\n") for k in ("old", "new")] for e in edits]
     try:
         why = goal_text(a.get("why"), "why", 300, True)
     except ValueError as e:
         raise ToolError(f"{e}. why goes in the commit message, so the owner reads what you changed and need not "
                         f"diff it to find out.") from None
-    guard(agent, text, why)
-    shape = written_key(text)   # goal_text made \r\n into \n; a key with a bare \r passed here, and went in with \n
-    if shape:                   # as write_skill: every agent's start lists this file, and git keeps every version
-        raise ToolError(f"Blocked: text holds {shape}. A knowledge file never carries a login or a key: name the "
-                        f"login (bws://<uuid>) and let your helper use it.")
-    content = (text.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n") + "\n").encode()
-    files, per_file, in_all = KNOWLEDGE_LIMITS["internal"]
-    if len(content) > per_file:
-        raise ToolError(f"A knowledge file is at most {per_file // 1024} KiB. Say the fact in fewer words, or ask "
-                        f"your requester for a second file.")
+    # the old texts too: the record of a done call keeps its words (call_record_args)
+    guard(agent, why, *([text] if edits is None else [words for edit in edits for words in edit]))
     # knowledge_entries drops the files past these limits without a word, and a dropped file is one that
     # search_knowledge no longer finds. So a write that would push a file out of the catalog is refused instead, and
     # so is a write while the catalog cannot be read, whose room nobody knows (commit_kit_file checks no room).
     # The answer of an exact repeat first (agent_write reads only): a write whose answer was lost and that the agent
-    # calls again is not refused for a room that its own first call took, or for a catalog that cannot be read now.
-    fields = {"path": path, "sha256": hashlib.sha256(content).hexdigest(), "why": why}
+    # calls again is not refused for a room that its own first call took, or for a catalog that cannot be read now,
+    # or for edits whose old texts its own first call took out of the file.
+    if edits is None:
+        fields = {"path": path, "sha256": hashlib.sha256(knowledge_bytes(text)).hexdigest(), "why": why}
+    else:
+        fields = {"path": path, "edits": hashlib.sha256(json.dumps(edits, ensure_ascii=False).encode()).hexdigest(),
+                  "why": why}
     command, stored = agent_write(agent, "write_knowledge", a, fields)
     if stored:
         return stored["text"]
+    base = None
+    if edits is not None:
+        base, text = knowledge_edited(path, edits)
+        guard(agent, text)      # a login that two edits, or an edit and the file's own words, put together
+    shape = written_key(text)   # goal_text made \r\n into \n; a key with a bare \r passed here, and went in with \n
+    if shape:                   # as write_skill: every agent's start lists this file, and git keeps every version
+        raise ToolError(f"Blocked: {'text' if base is None else 'the file with these edits'} holds {shape}. A "
+                        f"knowledge file never carries a login or a key: name the login (bws://<uuid>) and let your "
+                        f"helper use it.")
+    content = knowledge_bytes(text)
+    if len(content) > per_file:
+        raise ToolError(f"A knowledge file is at most {per_file // 1024} KiB. Say the fact in fewer words, or ask "
+                        f"your requester for a second file.")
     catalog = knowledge_entries()
     if isinstance(catalog, UnreadCatalog):
         raise KnowledgeUnread("write_knowledge", "Nothing was written.")
@@ -68447,8 +68524,13 @@ def t_write_knowledge(agent, a):
     key = seen_task(agent, a)[0]
     try:
         commit = commit_kit_file(path, content, message, author=agent, allow=KNOWLEDGE_WRITE,
-                                 check=seen_check(key, path, need_read=True))
+                                 check=seen_check(key, path, need_read=True) if base is None else
+                                 edits_check(path, base))
     except KitMoved as e:
+        if base is not None:    # nothing was stored: the same request_id makes the edits again on the newer text
+            raise ToolError(f"{path} changed while the hub made these edits ({e.commit}). Nothing was written, so that "
+                            f"no words of that change are lost. Call write_knowledge again with the same request_id: "
+                            f"its edits go into the text as it stands then.") from None
         if e.held is None:      # nothing to read back: the session has seen that it is gone (keep_refusal)
             said = (f"{path} was removed after this session read it ({e.commit}). Nothing was written. Write it again "
                     f"only if it is still needed, with a new request_id.")
@@ -68460,22 +68542,84 @@ def t_write_knowledge(agent, a):
             raise ToolError(f"{path} is there already, and this session has not read it with read_knowledge, so a "
                             f"whole write could undo a change that you never saw (your checkout can hold an older "
                             f"version). Nothing was written. Read it with read_knowledge, put your change into its "
-                            f"text, and call write_knowledge again with a new request_id.") from None
+                            f"text, and call write_knowledge again with a new request_id, or give edits instead of "
+                            f"text.") from None
         raise ToolError(f"{path} changed after this session read it ({e.commit}). Nothing was written, so that no "
                         f"words of that change are lost. Read it again with read_knowledge, put your change into its "
-                        f"text as it stands now, and call write_knowledge again with a new request_id.") from None
+                        f"text as it stands now, and call write_knowledge again with a new request_id, or give edits "
+                        f"instead of text.") from None
     except Refusal as e:        # a name that git keeps as another (kit_names) is the same at each try
         again = "" if e.status == 422 else ", so call write_knowledge again with the same request_id"
         raise ToolError(f"{path} was not written: {e}. Nothing changed{again}.") from None
-    seen_set(key, path, git_kit("rev-parse", f"{commit}:{path}")[1] or None)      # its own write: read
+    blob = git_kit("rev-parse", f"{commit}:{path}")[1] or None
+    if base is None or seen_get(key, path) == base:     # edits are no read of the rest of the file: only of a
+        seen_set(key, path, blob)                       # version that this session had read (its own write: read)
+    # Edits keep the file's summary: the start lists it (knowledge_index), and the manager is not asked for a new one
+    # (ask_for_summaries). A whole write is asked about, as before.
+    kept = base is not None and blob and read_row("SELECT 1 FROM knowledge_summaries WHERE path=?", (path,))
+    if kept:
+        with area("quiet"):
+            kv_set("knowledge_asked:" + path, blob)
     t0 = now()
     said = (f"{path} is written as {commit[:12]} on the configuration ref, {len(content)} bytes. The owner reads this "
             f"commit and reverts it in one step. From the hub's next commit, every agent's start lists it, and "
-            f"read_knowledge and search_knowledge read it. The manager writes its new summary.")
+            f"read_knowledge and search_knowledge read it. " +
+            ("Its summary stays as it was." if kept else "The manager writes its new summary."))
     with transaction():
         keep_command(command, {"path": path, "commit": commit, "text": said}, t0)
     log(agent, f"wrote {path} as {commit[:12]}: {why}")
     return said
+
+
+def knowledge_bytes(text):
+    """A knowledge file's bytes as write_knowledge commits them: each line end \\n, and one at the end."""
+    return (text.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n") + "\n").encode()
+
+
+def knowledge_edited(path, edits):
+    """(the git object of `path` at the hub's revision, its text with `edits`, [old, new] each, made in order), or a
+    ToolError that shows no word of the file: each old text is in it exactly once, after the edits before it. So
+    write_knowledge's edits need no read_knowledge: the commit goes only over that object (edits_check)."""
+    rev = kit_revision(fresh=True)
+    if not rev:
+        raise KnowledgeUnread("write_knowledge", "Nothing was written.")
+    code, base, _ = git_kit("rev-parse", "--verify", "-q", f"{rev}:{path}")
+    if code != 0 or not base:
+        raise ToolError(f"{path} is not there. edits change a file that is there, and text writes a new one. Nothing "
+                        f"was written.")
+    data = git_blob(rev, path)
+    if data is None:
+        raise KnowledgeUnread("write_knowledge", "Nothing was written.")
+    try:
+        text = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    except UnicodeError:
+        raise ToolError(f"{path} is not UTF-8 text, which edits change. Nothing was written.") from None
+    for n, (old, new) in enumerate(edits, 1):
+        found = text.count(old)
+        if found == 1 and text.find(old, text.find(old) + 1) >= 0:     # "aa" in "aaa": twice, one over the other
+            found = 2
+        if found != 1:
+            raise ToolError(f"Edit {n}: its old text is " + (f"{found} times in" if found else "not in") + f" {path}"
+                            + (" after the edits before it" if n > 1 else "") + ", and must be there exactly once. "
+                            "Nothing was written. " + ("Give more of the words around it." if found else
+                                                       "Read the file with read_knowledge and copy the old text."))
+        text = text.replace(old, new, 1)
+    if not text.strip():        # as text, which goal_text holds to 1 character or more
+        raise ToolError(f"These edits leave {path} empty, and a file that nothing needs any more is the owner's to "
+                        f"delete. Nothing was written.")
+    return base, text
+
+
+def edits_check(path, base):
+    """commit_kit_file's check for write_knowledge's edits, which were made on git object `base` of `path`: KitMoved
+    when the path holds anything else at the revision that the commit is made on."""
+    def check(rev):
+        code, held, _ = git_kit("rev-parse", "--verify", "-q", f"{rev}:{path}")
+        held = held if code == 0 and held else None
+        if held != base:
+            code, last, _ = git_kit("log", "-1", "--format=%h %an: %s", rev, "--", path)
+            raise KitMoved(path, held, base, True, last if code == 0 else "")
+    return check
 
 
 # ---------------------------------------------------------------- skills/, each agent's own (runtime gaps, design v4 D)
@@ -70912,7 +71056,7 @@ TEAM_PLAN_KINDS = ("add", "remove", "profile", "settings", "lines", "owner_file"
 TEAM_PLAN_FIELDS = {"add": {"server", "names", "title", "runtime", "role", "reports_to", "expertise", "profile",
                             "access"},
                     "remove": {"agent"}, "profile": {"agent", "base_sha256", "sections"},
-                    "settings": {"agent", "title", "expertise"}, "lines": {"lines"},
+                    "settings": {"agent", "title", "expertise", "browser"}, "lines": {"lines"},
                     "owner_file": {"path", "base_sha256", "text"}}
 TEAM_PLAN_CHANGES = 12          # changes in one plan: one card is one decision of the owner's
 # The most characters of a plan's changes as JSON with no ASCII escapes (ensure_ascii=False), the same text that
@@ -71404,7 +71548,8 @@ def team_plan_effect(changes, name=None, shown=True, steps=False):
     before = json.loads(json.dumps(team))
     ctx = {"rev": rev, "team": team, "mgr": manager_name(), "name": name, "files": {}, "facts": [], "parts": [],
            "access": [], "said": [], "job": None, "names": [], "phrases": [], "sizes": [], "profiles": [],
-           "after": {"profiles": False, "moved": [], "left": [], "removed": None, "added": None}, "steps": steps}
+           "after": {"profiles": False, "moved": [], "left": [], "removed": None, "added": None,
+                     "browser_changed": []}, "steps": steps}
     makers = {"add": team_add, "remove": team_remove, "profile": team_profile, "settings": team_settings,
               "lines": team_lines, "owner_file": team_owner_file}
     for c in changes:
@@ -71857,42 +72002,110 @@ def team_profile(ctx, c):
 
 
 def team_settings(ctx, c):
-    """A change of an agent's role title or expertise, as the owner's settings write them (save_agent_settings)."""
+    """A change of an agent's role title, expertise or Browser capability, as the owner's settings write them
+    (save_agent_settings)."""
     team = ctx["team"]
     n = c.get("agent")
     a = team["agents"].get(n) if isinstance(n, str) else None
     if a is None:
         raise ToolError(f"There is no agent {n or '(none given)'}.")
-    if "title" not in c and "expertise" not in c:
-        raise ToolError("A change of the kind settings gives title, expertise or both.")
-    before = [a.get("title"), list(a.get("expertise") or [])]
+    if not any(k in c for k in ("title", "expertise", "browser")):
+        raise ToolError("A change of the kind settings gives title, expertise, browser or a combination.")
+    runs = RUNTIME_CAN.get(a.get("runtime"), set())
+    base_can = list(a["can"]) if isinstance(a.get("can"), list) else [x for x in ("shell", "web") if x in runs]
+    had_browser = "browser" in base_can
+    before_hosts = list(a.get(WEB_HOSTS) or [])
+    before = [a.get("title"), list(a.get("expertise") or []), had_browser, before_hosts, a.get("machine")]
     role = team_said_role(team, n)
-    out = []
+    out, parts, changed_browser = [], [], None
     if "title" in c:
         if not isinstance(c["title"], str) or not c["title"].strip():
             raise ToolError("title is one line of 1 to 60 characters.")
         clash = role_clash(n, c["title"].strip(), team["agents"])
         if clash:
             raise ToolError(clash)
-        a["title"] = c["title"].strip()
-        out.append(f"- Role title: {a['title']}. Before: {before[0] or 'none'}.")
+        if c["title"].strip() != before[0]:
+            a["title"] = c["title"].strip()
+            out.append(f"- Role title: {a['title']}. Before: {before[0] or 'none'}.")
+            parts.append("title")
     if "expertise" in c:
         tags = c["expertise"]
         if not isinstance(tags, list) or not all(isinstance(x, str) for x in tags):
             raise ToolError("expertise is a list of up to 8 tags of a-z, 0-9 and -.")
-        if tags:
-            a["expertise"] = tags
-        else:
-            a.pop("expertise", None)
-        out.append(f"- Expertise: {', '.join(tags) or 'none'}. Before: {', '.join(before[1]) or 'none'}.")
-    if [a.get("title"), list(a.get("expertise") or [])] == before:
+        if tags != before[1]:
+            if tags:
+                a["expertise"] = tags
+            else:
+                a.pop("expertise", None)
+            out.append(f"- Expertise: {', '.join(tags) or 'none'}. Before: {', '.join(before[1]) or 'none'}.")
+            parts.append("expertise")
+    if "browser" in c:
+        want = c["browser"]
+        if not isinstance(want, bool):
+            raise ToolError("browser is true or false.")
+        if a.get("role") not in ("worker", "lead"):
+            raise ToolError(f"{role} is the fleet manager and has no Browser capability.")
+        machine = a.get("machine")
+        kind = server_kind_of(team, machine)
+        if want:
+            if kind == "linux":
+                refused = browser_box_refusal(team, n, machine)
+                if refused:
+                    raise ToolError(str(refused))
+                why = lifecycle.linux_browser_refusal(dict(a, can=base_can))
+                if why:
+                    raise ToolError(f"{role} cannot use a browser on {machine}: {why}.")
+                if service_user_agents([n]):
+                    raise ToolError(f"{role} runs as {machine}'s service user and needs an OS user of its own for a "
+                                    f"browser.")
+            elif kind == "mac":
+                if "browser" not in runs and not app_server_task(a, "browser"):
+                    raise ToolError(f"{role} runs on {runtime_label(a.get('runtime'))}, which has no browser on "
+                                    f"{machine}.")
+            else:
+                raise ToolError(f"{role} runs on {machine}, which has no browser.")
+        if want != had_browser:
+            if want:
+                a["can"] = [x for x in CAPABILITIES if x in set(base_can) | {"browser"}]
+                if kind == "mac" and "browser" in runs:
+                    start = a.get("start") or ""
+                    if "{chrome}" not in start and "{settings}" in start:
+                        a["start"] = start.replace("{settings}", "{chrome} {settings}", 1)
+                dropped_hosts = False
+                if a.get(WEB_HOSTS) and web_hosts_refusal(a):
+                    a.pop(WEB_HOSTS, None)
+                    dropped_hosts = True
+                out.append(f"- Browser: On (Chrome on {machine}). Before: Off." +
+                           (" Its web host list is removed." if dropped_hosts else ""))
+                ctx["access"].append(f"{role} gets Browser (Chrome on {machine}): it can act on each site where it is "
+                                     f"signed in.")
+                if dropped_hosts:
+                    ctx["access"].append(f"{role}'s web host list is removed because a browser opens every host.")
+            else:
+                a["can"] = [x for x in base_can if x != "browser"]
+                out.append("- Browser: Off. Before: On.")
+            changed_browser = want
+            ctx["after"]["browser_changed"].append([n, want])
+            parts.append("browser")
+    if not parts:
+        if "browser" in c and "title" not in c and "expertise" not in c:
+            raise ToolError(f"{role} already has Browser {'on' if had_browser else 'off'}: nothing changes.")
         raise ToolError(f"{role} has this title and this expertise already: nothing changes.")
     ctx["facts"].append(["settings", n, before])
     ctx["parts"].append(f"**{role}**\n\n" + "\n".join(out))
-    ctx["said"].append(f"changed the title or the expertise of {n}")
-    ctx["phrases"].append((1, f"change the title of {role}" if "expertise" not in c else
-                              f"change the expertise of {role}" if "title" not in c else
-                              f"change the title and expertise of {role}", f"change the settings of {agent_name(n, team['agents'])}"))
+    if parts == ["browser"]:
+        verb = "on" if changed_browser else "off"
+        ctx["said"].append(f"turned {verb} Browser for {n}")
+        ctx["phrases"].append((1, f"turn {verb} Browser for {role}",
+                               f"turn {verb} Browser for {agent_name(n, team['agents'])}"))
+    else:
+        ctx["said"].append(f"changed the settings of {n}" if "browser" in parts else
+                           f"changed the title or the expertise of {n}")
+        long_phrase = (f"change the title of {role}" if parts == ["title"] else
+                       f"change the expertise of {role}" if parts == ["expertise"] else
+                       f"change the title and expertise of {role}" if set(parts) == {"title", "expertise"} else
+                       f"change the settings of {role}")
+        ctx["phrases"].append((1, long_phrase, f"change the settings of {agent_name(n, team['agents'])}"))
 
 
 # The pairs (SHA-256 of an owner file's bytes before, SHA-256 of the new text as the hub saves it) whose key check
@@ -73970,7 +74183,13 @@ def team_plan_after(nid, need, mark):
                 kv_set(PROFILE_LONG + c["agent"], None)
             else:
                 profile_long_after(c["agent"], parse_profile(data.decode("utf-8", "replace")), ask=False)
-    names = list(agents()) if after.get("profiles") else after.get("moved") or []
+    browser_changed = after.get("browser_changed") or []
+    for n, want in browser_changed:
+        kv_set(BROWSER_DEFAULT + n, None)
+        if not want:
+            kv_set(f"default_desktop:{n}", 2)
+    names = list(agents()) if after.get("profiles") else sorted(set(after.get("moved") or []) |
+                                                                {n for n, _ in browser_changed})
     updates = [n for n in names if request_update(n, rev) == "requested"]
     jobs = ""
     if added:
@@ -79082,8 +79301,12 @@ PACKS_MARK = 16         # hex characters of a session credential's SHA-256 that 
 
 def packs_known(pages=None):
     """The packs that a session can turn on and read of: `pages` only while agent artifacts are open (pages_open, or
-    what the caller read of it). The tools' static text names the others alone, and tools_for adds this one."""
-    return [pack for pack in CAPABILITY_PACKS if pack != "pages" or (pages_open() if pages is None else pages)]
+    what the caller read of it). The tools' static text names the others alone, and tools_for adds this one. Never
+    repo_narrow: only a session with a fixed list and no enable_capabilities has its repository calls (a narrowed or
+    a locked one, SCOPE_TOOLS and APART_TOOLS, or an answer session, ANSWER_REPO_READS). CAPABILITY_PACKS keeps it, so
+    that each of those tools is in a pack (test_context_size)."""
+    return [pack for pack in CAPABILITY_PACKS if pack != "repo_narrow" and
+            (pack != "pages" or (pages_open() if pages is None else pages))]
 
 
 def packs_words(packs):
@@ -80502,19 +80725,20 @@ TOOLS = [
     ("all", "write_knowledge", t_write_knowledge,
      "Write one of the fleet's shared knowledge files, knowledge/<name>.md: a fact with no repository, such as an "
      "account, a customer or a supplier, that another agent may need. You write it directly, without asking; the "
-     "owner's own files (knowledge/owner/ and knowledge/services.md) are the owner's alone. text is the file's whole "
-     "new content, so read it with read_knowledge first, change what you must and give all of it back: a file that "
-     "is there is written only over the version that this session read, so that nobody's change is lost. It becomes "
-     "one commit of the "
-     "configuration ref with your name and your why on it, which the owner reads and reverts in one step. What you "
+     "owner's own files (knowledge/owner/ and knowledge/services.md) are the owner's alone. Give edits (each an exact "
+     "old text, found once in the file, and its new text) or text, the whole new file: a whole write of a file that "
+     "is there needs this session's read of it with read_knowledge, and goes only over that version. Each write is "
+     "one commit with your name and your why, which the owner reads and reverts in one step. What you "
      "yourself learned goes in remember instead, and a fact about a product goes in that product's repository.",
      S({"request_id": REQUEST_ID,
         "path": {"type": "string", "description": "A shared knowledge file, knowledge/<name>.md, for example "
                                                   "knowledge/suppliers.md"},
+        "edits": {"type": "array", "maxItems": KNOWLEDGE_EDITS, "items": {"type": "object", "properties": {
+            "old": {"type": "string"}, "new": {"type": "string"}}, "required": ["old", "new"]}},
         "text": {"type": "string", "description": "The file's whole new content, as Markdown"},
         "why": {"type": "string", "description": "What you changed and why, in one line, for the commit message"},
         "task_id": TASK_ID},
-       ["request_id", "path", "text", "why"])),
+       ["request_id", "path", "why"])),
     ("all", "write_skill", t_write_skill,
      "Write one of your own skills, or retire it: a procedure that you will follow again, kept as "
      "skills/<you>/<name>/SKILL.md on the configuration ref, with at most 8 small files beside it, such as a script. "
@@ -80631,20 +80855,18 @@ TOOLS = [
     # owner API 1.214: the owner's "Yes, as written" of 17 November 2026 to the design of the manager's team changes
     ("manager", "change_team", t_change_team,
      "Write a plan of team changes that only the owner decides: add an agent, remove one, change an agent's profile, "
-     "its role title or its expertise, change reporting lines, or change an owner file (knowledge/owner/). The hub "
-     "checks the plan now. Then it raises one card: your title and why, its options and its Details "
-     "(the whole change, before and after), with your words under them. Only the owner's press of a yes option, "
-     "on the Mac or a PC, makes the change: the hub checks the plan again, makes one commit and at most "
-     "one job on a server, and tells you what it did. No, or an answer in words, changes nothing. A plan that only "
-     "takes out of another agent's free profile sections a list's items or whole paragraphs, each word for word "
-     "under its section's title in its watched duty or skill, or puts such back where they stood, the hub makes at "
-     "once, with no card; one that takes lines out and misses is refused, or a card with ask, the owner's newest "
-     "message. A plan whose one new line is the hub's frame and the shortest run of whole sentences of the owner's "
-     "newest typed message about that agent is made at once too; it takes out no line that holds a guard. One open "
-     "plan at a time: a new plan "
-     "replaces it. A plan holds at most one add or one removal. Before a removal, keep what must stay: move its "
-     "duties (set_duty) and standing items, and have it write what it knows into a knowledge file. The owner's, in the "
-     "app: renames, an agent on a Mac or a key account, Tools boxes, a new server or AI account, logins.",
+     "title, expertise or Browser, change reporting lines, or change an owner file (knowledge/owner/). The hub checks "
+     "it and raises one card with your title and why, its options, Details (before and after), and your words. Only "
+     "the owner's yes on Mac or PC makes it: the hub rechecks, makes one commit and at most one server job, and tells "
+     "you. No, or an answer in words, changes nothing. A plan that only takes out of another agent's free profile "
+     "sections a list's items or whole paragraphs, each word for word under its section's title in its watched duty or "
+     "skill, or puts such back where they stood, the hub makes at once, with no card; one that takes lines out and "
+     "misses is refused, or a card with ask, the owner's newest message. A plan whose one new line is the hub's frame "
+     "and the shortest run of whole sentences of the owner's newest typed message about that agent is made at once too; "
+     "it takes out no line that holds a guard. One open plan at a time: a new plan replaces it. A plan holds at most "
+     "one add or one removal. Before a removal, keep what must stay: move its duties (set_duty) and standing items, "
+     "and have it write what it knows into a knowledge file. The owner's, in the app: renames, Mac/key-account adds, "
+     "other Tools boxes, new servers or AI accounts, logins.",
      S({"request_id": REQUEST_ID,
         "title": {"type": "string", "description": "The decision that the owner makes, in at most 70 characters of "
                   "plain words, for example \"Add a second Support agent on worker-2?\""},
@@ -80669,6 +80891,7 @@ TOOLS = [
                         "reports_to": {"type": "string", "description": "add: a lead; left out, the manager"},
                         "expertise": {"type": "array", "items": {"type": "string"},
                                       "description": "add and settings: up to 8 tags of a-z, 0-9 and -"},
+                        "browser": {"type": "boolean", "description": "settings: turn Browser on or off"},
                         "profile": {"type": "array", "items": {"type": "object"}, "description": "add: the whole "
                                     "profile, as sections {key, title, text}"},
                         "access": {"type": "array", "items": {"type": "object"}, "description": "add: apps that "

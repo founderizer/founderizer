@@ -331,9 +331,14 @@ def own_rows(rows):
 
 def complete_rows(data):
     """The JSON objects of a file's complete lines (a writer can still be finishing the last one)."""
-    out = []
-    for line in data.splitlines(keepends=True):
-        if not line.endswith(b"\n") or len(line) > MAX_LINE:
+    out, pos = [], 0
+    while True:
+        nl = data.find(b"\n", pos)
+        if nl < 0:
+            break
+        line = data[pos:nl + 1]
+        pos = nl + 1
+        if len(line) > MAX_LINE:
             continue
         try:
             row = json.loads(line)
@@ -1512,17 +1517,38 @@ class CodexFiles:
             self.threads[thread] = next((p for p in found if not os.path.islink(p)), None)
         if not self.threads[thread]:
             return [], offset
+        skip = False
         try:
             with open(self.threads[thread], "rb") as stream:
                 if offset == 0 and self.kit and not self.ours(stream.readline(MAX_LINE)):
                     self.threads[thread] = None     # another folder's session: only its first line was read
                     return [], offset
+                if offset > 0:
+                    stream.seek(offset - 1)
+                    skip = stream.read(1) != b"\n"
                 stream.seek(offset)
                 data = stream.read(READ_STEP)
         except OSError:
             return [], offset
-        consumed = data.rfind(b"\n") + 1 or (len(data) if len(data) >= READ_STEP else 0)
-        return complete_rows(data[:consumed]), offset + consumed
+        read_len, pos = len(data), 0
+        if skip:
+            nl = data.find(b"\n")
+            if nl < 0:
+                return [], offset + read_len
+            pos = nl + 1
+        end = data.rfind(b"\n", pos)
+        if end >= pos:
+            rows = complete_rows(data[pos:end + 1])
+            tail_start = end + 1
+        else:
+            rows = []
+            tail_start = pos
+        tail = read_len - tail_start
+        if tail > MAX_LINE or (tail_start == 0 and read_len >= READ_STEP):
+            consumed = read_len
+        else:
+            consumed = tail_start
+        return rows, offset + consumed
 
     def ours(self, first):
         try:
@@ -1587,6 +1613,7 @@ class Feed:
         self.name, self.generation, self.attempt, self.session = window[:4]
         self.translator = Translator(runtime, root, requested=requested)
         self.path, self.offset, self.pending = None, 0, []
+        self.skip_line = False  # inside a line longer than MAX_LINE, discarding bytes until its '\n'
         self.hub_seq = None     # the last record the hub holds; None until asked
         self.dead = False       # the hub refused this session's records for good
         self.ended = False      # its window is gone and its file was read to the end
@@ -1650,8 +1677,7 @@ class Tailer:
             for key in [k for k in self.feeds if k not in live]:
                 feed = self.feeds[key]          # the last records of a session that just ended
                 sent = self.send(feed) if feed.ended else self.pump(feed, last=True)
-                feed.ended = True
-                if sent:
+                if feed.ended and sent:
                     del self.feeds[key]
 
     def register(self, window, runtime=None):
@@ -1696,6 +1722,8 @@ class Tailer:
     def pump(self, feed, last=False):
         """Read new lines and send them. False when a send failed and must be retried. last: the session is over."""
         if feed.dead:
+            if last:
+                feed.ended = True
             return True
         if not feed.path:
             runtime = feed.translator.runtime
@@ -1708,38 +1736,73 @@ class Tailer:
             if not feed.path:
                 if last and feed.runner:        # a primary task that ended before its thread was saved
                     self.runner_end(feed)
+                    feed.ended = True
                     return self.send(feed)
+                if last:
+                    feed.ended = True
                 return True
             feed.translator.children = (subagent_reader(feed.path) if runtime == "claude" else
                                         self.codex.subagent if runtime == "codex" else None)
-        for _ in range(16 if last else 1):     # a session that is over is read to its end
+        steps, max_steps, skip_steps = 0, 16 if last else 1, 0
+        while steps < max_steps:                # a session that is over is read to its end
             try:
                 with open(feed.path, "rb") as stream:
                     stream.seek(feed.offset)
                     data = stream.read(READ_STEP)
             except OSError:
+                if last:
+                    feed.ended = True
                 return True
+            read_len = len(data)
             consumed = 0
-            for line in data.splitlines(keepends=True):
-                if not line.endswith(b"\n"):
-                    break           # a writer can still be finishing the last line
-                consumed += len(line)
-                if len(line) > MAX_LINE:
-                    continue
-                try:
-                    row = json.loads(line)
-                except ValueError:
-                    continue
-                feed.pending.extend(feed.translator.records(row))
+            pos = 0
+            pure_skip = False
+            if feed.skip_line:
+                nl = data.find(b"\n")
+                if nl < 0:
+                    consumed = read_len
+                    pos = read_len
+                    pure_skip = read_len >= READ_STEP
+                else:
+                    consumed = nl + 1
+                    pos = nl + 1
+                    feed.skip_line = False
+            if not feed.skip_line:
+                while True:
+                    nl = data.find(b"\n", pos)
+                    if nl < 0:
+                        break
+                    line = data[pos:nl + 1]
+                    pos = nl + 1
+                    consumed += len(line)
+                    if len(line) > MAX_LINE:
+                        continue
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    feed.pending.extend(feed.translator.records(row))
+                tail = read_len - pos
+                if tail > MAX_LINE or (consumed == 0 and read_len >= READ_STEP):
+                    # Oversized single line (> MAX_LINE or filling READ_STEP with no '\n'): discard through '\n'
+                    # so feed.offset advances instead of stalling forever at the start of this line (CEX-28).
+                    pure_skip = consumed == 0 and read_len >= READ_STEP
+                    consumed += tail
+                    feed.skip_line = True
             feed.offset += consumed
             if not consumed:
                 feed.pending.extend(feed.translator.idle())
-            if len(data) < READ_STEP:
+            if read_len < READ_STEP:
                 if last:
                     feed.pending.extend(feed.translator.finish())
                     if feed.runner:
                         self.runner_end(feed)
+                    feed.ended = True
                 break
+            if last and pure_skip and skip_steps < 256:
+                skip_steps += 1
+            else:
+                steps += 1
         return self.send(feed)
 
     def runner_end(self, feed):

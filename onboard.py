@@ -105,8 +105,8 @@ PINNED = {
 }
 NAME_RE = re.compile(r"^[a-z][a-z0-9-]{1,30}\Z")                # \Z: `$` lets a final newline through .match
 MACHINE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
-USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
-GENERATION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}\Z")
+GENERATION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
 RUNTIME_LABELS = {"codex": "Codex", "claude": "Claude"}
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 # The steps of a preparation (executor 1.3.0), in their order: each one is the method p_<id>.

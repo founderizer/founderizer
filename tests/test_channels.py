@@ -2702,6 +2702,23 @@ class Functions(unittest.TestCase):
         self.assertTrue(full[3].endswith("The rest is in Founderizer."))
         words = channels.split_parts("word " * 500, 2000)
         self.assertTrue(all(not p.startswith(" ") and len(p) <= 2000 for p in words))
+        # CEX-15: leading/intermediate whitespace before a break must never emit an empty part or exceed limit
+        for bad in ("   \n" + "a" * 2500, "\n\n" + "a" * 2500, " " * 10 + "x" * 2500, " " * 2500,
+                    "a" * 2000 + "\n   \n" + "b" * 2500):
+            ps = channels.split_parts(bad, 2000)
+            self.assertTrue(all(len(p) <= 2000 for p in ps), (bad[:20], [len(p) for p in ps]))
+            if bad.strip():
+                self.assertTrue(all(p.strip() for p in ps), (bad[:20], ps))
+        tiny = channels.split_parts("hello world " * 20, 10)
+        self.assertTrue(all(0 < len(p) <= 10 for p in tiny), tiny)
+        collapsed = channels.split_parts(" " * 6 + "a" * 29 + " " + "b" * 50, 35, most=1)
+        self.assertEqual(collapsed, [channels.REST_NOTE])
+
+    def test_anchored_channel_regexes_reject_trailing_newline(self):
+        # CEX-12: anchored channel regexes must reject trailing newline with .match()
+        self.assertIsNone(channels.ACCOUNT_ID.match("acct1\n"))
+        self.assertIsNone(channels.TELEGRAM_TOKEN.match("123456:ABCDEFGHIJKLMNOPQRSTUVWXYZ123456\n"))
+        self.assertIsNone(channels.TELEGRAM_CHAT.match("-1001234567890\n"))
 
     def test_wa_format(self):
         self.assertEqual(channels.wa_format("## A **b** [c](https://d.e)\n**x** y"), "*A b c (https://d.e)*\n*x* y")

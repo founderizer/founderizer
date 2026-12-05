@@ -43,7 +43,7 @@ CHAT_DIR = os.path.expanduser("~/.fleet/chat-apps")
 GATEWAY = "wss://gateway.discord.gg"
 DISCORD_API = "https://discord.com/api/v10"
 USER_AGENT = "DiscordBot (https://github.com/founderizer/founderizer, 1)"   # the form that Discord asks for
-ACCOUNT_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+ACCOUNT_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}\Z")
 SNOWFLAKE = re.compile(r"^[0-9]{1,25}\Z")    # \Z, not $: "$" also takes one final "\n"
 INTENTS = 1 << 12                                   # DIRECT_MESSAGES only
 FATAL_CLOSE = {4004, 4010, 4011, 4012, 4013, 4014}  # the account stops with state error
@@ -95,8 +95,8 @@ REPLY_ELSEWHERE = "elsewhere"
 # at most one message a second in one chat; there is no idempotency key, so a lost answer can be a sent message.
 TELEGRAM_API = "https://api.telegram.org"
 TELEGRAM_LIMIT = 4000
-TELEGRAM_TOKEN = re.compile(r"^[0-9]{5,20}:[A-Za-z0-9_-]{30,80}$")
-TELEGRAM_CHAT = re.compile(r"^-?[1-9][0-9]{0,19}$")
+TELEGRAM_TOKEN = re.compile(r"^[0-9]{5,20}:[A-Za-z0-9_-]{30,80}\Z")
+TELEGRAM_CHAT = re.compile(r"^-?[1-9][0-9]{0,19}\Z")
 TELEGRAM_UPDATES = ["message", "my_chat_member"]
 TELEGRAM_STATUSES = ("creator", "administrator", "member", "restricted", "left", "kicked")
 # The fields of a message that a person sent that is neither words, a picture, a voice note nor a file: the hub passes
@@ -239,17 +239,22 @@ def split_parts(text, limit, most=MOST_PARTS):
     parts, rest = [], text
     while len(rest) > limit and len(parts) < most:
         end, start = break_at(rest, limit)
-        parts.append(rest[:end].rstrip())
-        rest = rest[start:].lstrip("\n")
+        piece = rest[:end].rstrip()
+        if piece:
+            parts.append(piece)
+            rest = rest[start:].lstrip("\n")
+        else:
+            rest = rest[start:].lstrip()
     if not rest.strip():
-        return parts or [text]
+        return parts or [text[:limit]]
     if len(parts) < most:
         return parts + [rest]
     note = "\n\n" + REST_NOTE
     last = parts[-1]
     if len(last) + len(note) > limit:
-        last = last[:break_at(last, limit - len(note))[0]].rstrip()
-    parts[-1] = last + note
+        budget = limit - len(note)
+        last = last[:break_at(last, budget)[0]].rstrip() if budget > 0 else ""
+    parts[-1] = (last + note) if last else REST_NOTE[:limit]
     return parts
 
 

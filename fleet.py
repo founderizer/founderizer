@@ -4775,6 +4775,8 @@ CHAT_TOOLS = ("read_messages", "tell_owner", "message_owner", "message_agent", "
               "start_task", "request_secret", "search_history", "read_history", "read_attachment",
               "keep_instruction", "end_standing", "set_kpi", "see_history",
               "share_page", "page_data", "read_page", "end_page")
+SHELL_OFF_CHAT = ("read_messages", "tell_owner", "message_owner", "see_responsibilities", "recall",
+                  "read_attachment", "message_agent", "keep_instruction", "end_standing")
 def chat_instructions(agent, conf):
     """The instructions of an owner chat, the head of its start text (chat_command, standing_text)."""
     prompt = (f'You are {agent}, speaking directly with the owner in this agent\'s chat. '
@@ -4945,22 +4947,36 @@ def chat_command(agent, conf, generation, token=None, marker=None, resume=None, 
     if conf.get("runtime") == "claude":
         if resume is not None and not THREAD_ID.fullmatch(str(resume)):
             raise Refused("a Claude chat resumes only a session id")
+        off = shell_off(conf)
+        if off:
+            tested = runtime_fact("claude", "closed_versions") or ()
+            if not tested:
+                raise Refused("Claude Code has no version that passed the lockdown test")
+            program = closed_program("claude", tested[0])
+            allowed_tools = SHELL_OFF_CHAT
+            kept = {k: v for k, v in kept_user_settings().items() if k != "env"}
+            words = chat_words(agent, generation, True) + [CLOSED_NO_UPDATES]
+        else:
+            program = "claude"
+            allowed_tools = CHAT_TOOLS
+            kept = kept_user_settings()
+            words = chat_words(agent, generation, True)
         # no memory folder of Claude Code's own either (AUTONOMY.md decision 41, settings_arg), and none of this
         # machine user's settings (kept_user_settings). Its mode in its settings too: with another defaultMode in the
         # user's own ~/.claude/settings.json and none in a source of the start, Claude Code asks at the start whether
         # auto mode is to be the default (as in a closed start, CLOSED_MODE)
         settings = dict({**CLAUDE_NO_MEMORY, **NO_SUGGESTION, **NO_PEER_MESSAGES, **NO_REMOTE_CONTROL,
-                         "permissions": {"allow": [f"mcp__fleet__{t}" for t in CHAT_TOOLS], "deny": DENY,
+                         "permissions": {"allow": [f"mcp__fleet__{t}" for t in allowed_tools], "deny": DENY,
                                          "defaultMode": CHAT_MODE}},
-                        **kept_user_settings())
+                        **kept)
         # its env words again, after the user's own env map of ~/.claude.json, which Claude Code puts into the
         # session's environment after the words of the start and so would win over them (start_env)
-        settings["env"] = dict(settings.get("env") or {}, **start_env(chat_words(agent, generation, True)[1:]))
+        settings["env"] = dict(settings.get("env") or {}, **start_env(words[1:]))
         # Without its stable text, the folder's CLAUDE.md loads no more: its rules come from the checkout's RULES.md,
         # in the same file as the chat's own text (system_file).
         system = session_file(agent, "owner-chat", "md", prompt) if stable is not None else \
             system_file(agent, "owner-chat", prompt)
-        args = ["claude"] + (["--resume", resume] if resume else ["--session-id", marker] if marker else []) + \
+        args = [program] + (["--resume", resume] if resume else ["--session-id", marker] if marker else []) + \
             ["--permission-mode", CHAT_MODE, "--tools", "", "--strict-mcp-config",
              "--mcp-config", mcp_config_file(agent, "owner-chat", url, token) if token else
              json.dumps({"mcpServers": {"fleet": {"type": "http", "url": url}}}),
@@ -4970,7 +4986,6 @@ def chat_command(agent, conf, generation, token=None, marker=None, resume=None, 
         raise Refused("direct chat is not configured for this runtime")
     # A Claude chat runs in claude_runner.py, and starts with no first turn: the hub gives the owner's message again
     # until it has a reply, and the helper's line goes into the runner's inbox (Helper.signal).
-    words = chat_words(agent, generation, True)
     return env_prefix(agent, "owner-chat", dict(env or {})) + claude_runner_words(agent, "owner-chat") + " " + \
         shlex.join(words + args)
 
@@ -5113,7 +5128,7 @@ def install_closed(version):
                 f.write(block)
         if digest.hexdigest() != checksum:
             raise Refused(f"the download of Claude Code {version} does not match the vendor's checksum")
-        os.replace(part, os.path.join(KEPT_RUNTIMES, f"claude-{version}"))
+        pin_kept(part, os.path.join(KEPT_RUNTIMES, f"claude-{version}"))
     finally:
         with contextlib.suppress(FileNotFoundError):
             os.remove(part)
@@ -5145,6 +5160,45 @@ def closed_label(key):
     return f"Codex {key[len('codex-'):]}" if key.startswith("codex-") else f"Claude Code {key}"
 
 
+def _reject_symlink_ancestors(path, home=None):
+    """Raise Refused if `path` or any ancestor directory strictly inside `home` is a symlink (AUD-02)."""
+    cur = os.path.abspath(path)
+    if os.path.islink(cur):
+        raise Refused(f"{os.path.basename(cur)} is a link, which a closed session never runs")
+    home_abs = os.path.abspath(os.path.expanduser("~") if home is None else home)
+    parent = os.path.dirname(cur)
+    while parent and parent != os.path.dirname(parent):
+        if parent == home_abs:
+            break
+        if parent.startswith(home_abs + os.sep):
+            if os.path.islink(parent):
+                raise Refused(f"a parent folder of {os.path.basename(cur)} is a link, which a closed session never runs")
+        else:
+            break
+        parent = os.path.dirname(parent)
+
+
+def _read_pin_file(pin, version):
+    """Read a kept program's .sha256 pin without following symlinks or blocking on a FIFO (AUD-02)."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(pin, flags)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        raise Refused(f"the pin file for Claude Code {version} cannot be read: {type(e).__name__}") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise Refused(f"the pin file for Claude Code {version} is not a regular file")
+        data = os.read(fd, 256)
+    except OSError as e:
+        raise Refused(f"the pin file for Claude Code {version} cannot be read: {type(e).__name__}") from None
+    finally:
+        os.close(fd)
+    return data.decode("utf-8", "replace").strip()
+
+
 @refusals_for_good(False)
 def closed_program(runtime, version):
     """The program that a closed conversation runs (AUTONOMY.md P10): the runtime that the hub chose for closed
@@ -5161,14 +5215,65 @@ def closed_program(runtime, version):
         raise Refused(f"closed conversations run on Claude Code here: {runtime} cannot be locked to the conversation tools")
     if not isinstance(version, str) or not RUNTIME_VERSION.fullmatch(version):
         raise Refused("the version of closed conversations is not a version")
+    tested = runtime_fact("claude", "closed_versions") or ()
+    if version not in tested:
+        raise Refused(f"Claude Code {version} did not pass the lockdown test, so no closed session runs on it")
+    _reject_symlink_ancestors(KEPT_RUNTIMES)
     kept, vendor = os.path.join(KEPT_RUNTIMES, f"claude-{version}"), os.path.join(CLAUDE_VERSIONS, version)
-    if not os.path.isfile(kept) and os.path.isfile(vendor):
-        os.makedirs(KEPT_RUNTIMES, mode=0o700, exist_ok=True)
-        with contextlib.suppress(OSError):          # another file system: the installer's own file, while it is there
-            os.link(vendor, kept)
-    for path in (kept, vendor):
-        if os.path.isfile(path) and os.access(path, os.X_OK):
-            return path
+    if os.path.islink(kept):
+        raise Refused(f"the kept Claude Code {version} is a link, which a closed session never runs")
+    if not os.path.isfile(kept) and os.path.lexists(vendor):
+        _reject_symlink_ancestors(CLAUDE_VERSIONS)
+        if os.path.islink(vendor):
+            raise Refused(f"Claude Code {version} in {CLAUDE_VERSIONS} is a link, which a closed session never runs")
+        try:
+            st = os.lstat(vendor)
+        except OSError as e:
+            raise Refused(f"Claude Code {version} cannot be checked: {type(e).__name__}") from None
+        if not stat.S_ISREG(st.st_mode):
+            raise Refused(f"Claude Code {version} is not a regular file")
+        if os.access(vendor, os.X_OK):
+            os.makedirs(KEPT_RUNTIMES, mode=0o700, exist_ok=True)
+            linked = False
+            try:
+                os.link(vendor, kept)
+                linked = True
+            except OSError:
+                # Across filesystems (EXDEV): copy safely into KEPT_RUNTIMES rather than executing unpinned vendor.
+                part = os.path.join(KEPT_RUNTIMES, f".claude-{version}.{os.getpid()}.{secrets.token_hex(4)}.part")
+                try:
+                    fd = os.open(vendor, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                    try:
+                        if not stat.S_ISREG(os.fstat(fd).st_mode):
+                            raise Refused(f"Claude Code {version} is not a regular file")
+                        src = os.fdopen(fd, "rb")
+                        fd = None
+                        with src, open(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o700), "wb") as dst:
+                            shutil.copyfileobj(src, dst, 1 << 20)
+                    finally:
+                        if fd is not None:
+                            with contextlib.suppress(OSError):
+                                os.close(fd)
+                    pin_kept(part, kept)
+                except Refused:
+                    with contextlib.suppress(FileNotFoundError):
+                        os.remove(part)
+                    raise
+                except OSError:
+                    with contextlib.suppress(FileNotFoundError):
+                        os.remove(part)
+            if linked:
+                pin_kept(None, kept)
+    if os.path.isfile(kept) and not os.path.islink(kept) and os.access(kept, os.X_OK):
+        recorded = _read_pin_file(kept + ".sha256", version)
+        found = file_sha256(kept)
+        if found is None:
+            raise Refused(f"the kept Claude Code {version} cannot be read")
+        if recorded is None:
+            pin_kept(None, kept, digest=found)
+        elif recorded != found:
+            raise Refused(f"the kept Claude Code {version} is not the file that this machine installed")
+        return kept
     with CLOSED_INSTALLS_LOCK:
         install = CLOSED_INSTALLS.get(version)
         if install and install["error"]:
@@ -5332,20 +5437,28 @@ def install_closed_codex(version):
                 os.remove(path)
 
 
-def pin_kept(new, kept):
+def pin_kept(new, kept, digest=None):
     """A kept program and the hash that its checks compare (kept + ".sha256"): `new` moved to `kept` first when given,
     then the hash of `kept` written, whole, beside it."""
-    if new:
-        os.replace(new, kept)
-    # its own part file: two starts of one helper at once (R17) write two (Door's B-N2)
     part = f"{kept}.sha256.{os.getpid()}.{secrets.token_hex(4)}.part"
-    with contextlib.suppress(FileNotFoundError):
-        os.remove(part)
-    found = file_sha256(kept)
-    if found is None:
-        raise Refused(f"the kept program {os.path.basename(kept)} cannot be read")
-    write_private(part, found + "\n")
-    os.replace(part, kept + ".sha256")
+    try:
+        if new:
+            os.replace(new, kept)
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(part)
+        found = digest if digest is not None else file_sha256(kept)
+        if found is None:
+            raise Refused(f"the kept program {os.path.basename(kept)} cannot be read")
+        write_private(part, found + "\n")
+        os.replace(part, kept + ".sha256")
+    except OSError as e:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(part)
+        raise Refused(f"could not pin {os.path.basename(kept)}: {type(e).__name__}") from None
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(part)
+        raise
 
 
 class InstallFailed(Refused):
@@ -6498,8 +6611,9 @@ MAC_BOX = sys.platform == "darwin"
 # whose start renews the token here again. A Codex session keeps its sign-in in CODEX_HOME/auth.json
 # (cli_auth_credentials_store "file", Codex's default).
 MAC_SECRET_FOLDERS = (".founderizer", ".fleet/keys", "fleet-chats", "Library/Keychains", "Library/Cookies",
-                      "Library/Application Support/Google/Chrome", "Library/Safari")
-MAC_SECRET_FILES = (".fleet/age.key", ".fleet/bws-token", ".fleet/server.key")
+                      "Library/Application Support/Google/Chrome", "Library/Safari",
+                      ".aws", ".gnupg", ".kube", ".config/gh", ".docker")
+MAC_SECRET_FILES = (".fleet/age.key", ".fleet/bws-token", ".fleet/server.key", ".netrc")
 # And each file whose name starts so in the user's home: the keys of the helpers' sockets (ipc_key), from which a
 # session made the token of another window of its agent (ipc_token), and so that window's repositories and outputs
 # (Validator A of R17 round 10). Each start of a name, with its new copies (ipc-<agent>.key.<hex>.new) and an agent that
@@ -6517,8 +6631,10 @@ MAC_SECRET_STARTS = (".fleet/ipc-",)
 # service's settings, whose `hub` address gets the server's key at the service's next start (server.py cmd_run, which
 # launchd starts again after any end). Outside it (an absolute name): Homebrew's folders, of Apple silicon and of
 # Intel, the next ones on that PATH, before /usr/bin. A session still reads and runs them.
-MAC_NO_WRITE = ("Library/LaunchAgents", ".claude/settings.json", ".zshrc", ".zshenv", ".zprofile", ".zlogin",
-                ".bashrc", ".bash_profile", ".profile", ".local/share/claude", ".local/bin", ".local/bin/claude",
+MAC_NO_WRITE = ("Library/LaunchAgents", ".claude/settings.json", ".claude/settings.local.json",
+                ".zshrc", ".zshenv", ".zprofile", ".zlogin",
+                ".bashrc", ".bash_profile", ".profile", ".gitconfig", ".config/git", ".ssh",
+                ".local/share/claude", ".local/bin", ".local/bin/claude",
                 ".local/bin/codex", ".local/bin/codex-code-mode-host", ".codex/config.toml", ".codex/hooks.json",
                 ".codex/AGENTS.md", ".codex/AGENTS.override.md", ".codex/.env", ".codex/packages", ".fleet/runtimes",
                 ".fleet/programs", ".fleet/server.json", "/opt/homebrew", "/usr/local")
@@ -6556,12 +6672,15 @@ MAC_BOX_OWN_FILES = ("json", "md", "tokens")
 # (its HEAD, index and reflog). Not the folders .git/objects, refs, logs, lfs and worktrees/<id> themselves: no session
 # makes, moves or removes one, so no folder with a settings file moves in or out of a rule. The helper runs git in a
 # shared clone outside every box (refresh_shared, prepare_repos, drop_place), with what its .git says: no session
-# writes its settings (.git/config and config.worktree), hooks, info, or a worktree's commondir, gitdir and
-# config.worktree, which say where its settings are. The user's settings (~/.gitconfig, ~/.config/git), which a session
-# in an open box writes, the helper's git does not read (helper_git_env).
+# writes its settings (.git/config and config.worktree), hooks, info, objects/info (including alternates), or a
+# worktree's commondir, gitdir and config.worktree, which say where its settings are. The user's git config
+# (~/.gitconfig, ~/.config/git) is also write-denied by MAC_NO_WRITE (AUD-03), and the helper's git ignores it anyway.
 MAC_BOX_GIT_DATA = (r"/\.git/(objects|refs|logs|lfs)/", r"/\.git/worktrees/[^/]+/",
                     r"/\.git/(packed-refs|shallow)(\.lock)?$")
-MAC_BOX_GIT_KEPT = r"/\.git/worktrees/[^/]+/(commondir|gitdir|config\.worktree)(\.lock)?$"
+MAC_BOX_GIT_KEPT = (r"/\.[Gg][Ii][Tt]/([Ww][Oo][Rr][Kk][Tt][Rr][Ee][Ee][Ss]/[^/]+/"
+                    r"([Cc][Oo][Mm][Mm][Oo][Nn][Dd][Ii][Rr]|[Gg][Ii][Tt][Dd][Ii][Rr]|"
+                    r"[Cc][Oo][Nn][Ff][Ii][Gg]\.[Ww][Oo][Rr][Kk][Tt][Rr][Ee][Ee])(\.[Ll][Oo][Cc][Kk])?$|"
+                    r"[Oo][Bb][Jj][Ee][Cc][Tt][Ss]/[Ii][Nn][Ff][Oo](/|$))")
 # An agent's name in the profile's pattern of its own files: the hub's (hub.AGENT_NAME), and an older one with a
 # capital, a "_" or a ".", which the pattern escapes. A name with any other character gets no box, and so no task start.
 MAC_BOX_AGENT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,60}")
@@ -6590,6 +6709,20 @@ MAC_SIGNIN_RENEWED_LEFT = 300
 # ~/.claude.json, which a session writes (mac_renew_sign_in)
 MAC_RENEW_NETWORK = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "NO_PROXY",
                      "no_proxy", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_TLS_REJECT_UNAUTHORIZED")
+# Identity and config-directory variables preserved from the helper's environment (with safe passwd/sh defaults for
+# HOME, SHELL, USER) so ~/.claude.json cannot redirect them during mac_renew_sign_in (AUD-03).
+MAC_RENEW_IDENTITY = ("HOME", "SHELL", "USER", "CLAUDE_CONFIG_DIR")
+# Execution-hijacking variables always stripped from mac_renew_sign_in's environment and overridden empty in --settings
+# over any ~/.claude.json "env" map written by a boxed session (AUD-03).
+MAC_RENEW_UNSET = ("ENV", "BASH_ENV", "ZDOTDIR", "SHELLOPTS", "PS4", "IFS", "CDPATH", "GLOBIGNORE", "FPATH",
+                   "BASH_FUNC_security%%", "NODE_OPTIONS", "NODE_PATH", "BUN_OPTIONS",
+                   "PYTHONSTARTUP", "PYTHONPATH", "PERL5OPT", "RUBYOPT", "TMPDIR",
+                   "CLAUDE_CODE_SHELL", "CLAUDE_CODE_SHELL_PREFIX", "ANTHROPIC_CUSTOM_HEADERS",
+                   "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
+                   "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH", "DYLD_FRAMEWORK_PATH",
+                   "DYLD_FALLBACK_LIBRARY_PATH", "DYLD_FALLBACK_FRAMEWORK_PATH", "DYLD_ROOT_PATH",
+                   "DYLD_IMAGE_SUFFIX", "DYLD_VERSIONED_LIBRARY_PATH", "DYLD_VERSIONED_FRAMEWORK_PATH",
+                   "DYLD_SHARED_CACHE_DIR")
 MAC_SIGNIN_WAIT = 10                # seconds for the helper's read of a sign-in in the Keychain (mac_sign_in)
 MAC_SIGNIN_RENEW_WAIT = 90          # seconds for the helper's one run of the program's renewal (mac_renew_sign_in)
 MAC_SIGNIN_LOCK = threading.Lock()  # one read and renewal of the sign-in at a time in this process
@@ -6656,6 +6789,28 @@ def mac_box_names(path):
 def sbpl_text(text):
     """A string of a Seatbelt profile: `text` in double quotes, with \\ and " escaped (mac_box_paths checked it)."""
     return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def sbpl_ci_regex(path, kind="subpath"):
+    """Case-insensitive POSIX ERE Seatbelt filter for case-insensitive APFS creation/access denies (AUD-03)."""
+    ere_meta = set(r".^$*+?()[]{}|\\")
+    out = []
+    for ch in path:
+        if ch == '"':
+            out.append("[^/]")
+        elif "a" <= ch <= "z" or "A" <= ch <= "Z":
+            out.append(f"[{ch.upper()}{ch.lower()}]")
+        elif ch in ere_meta:
+            out.append("\\" + ch)
+        else:
+            out.append(ch)
+    body = "".join(out)
+    if kind == "subpath":
+        base = body.rstrip("/")
+        return '(regex #"^/")' if not base else f'(regex #"^{base}(/|$)")'
+    if kind == "prefix":
+        return f'(regex #"^{body}")'
+    return f'(regex #"^{body}$")'
 
 
 def mac_box_overlaps(one, other):
@@ -6757,6 +6912,15 @@ def mac_task_sandbox_profile(window, session, workspace=None, records=False, hom
     def subpaths(paths):
         return [f"(subpath {sbpl_text(path)})" for path in paths]
 
+    def subpaths_ci(paths):
+        return [f"(subpath {sbpl_text(path)})" for path in paths] + [sbpl_ci_regex(path, "subpath") for path in paths]
+
+    def literals_ci(paths):
+        return [f"(literal {sbpl_text(path)})" for path in paths] + [sbpl_ci_regex(path, "literal") for path in paths]
+
+    def prefixes_ci(paths):
+        return [f"(prefix {sbpl_text(path)})" for path in paths] + [sbpl_ci_regex(path, "prefix") for path in paths]
+
     folders = spelled(os.path.join(home, name) for name in MAC_SECRET_FOLDERS)
     files = spelled(os.path.join(home, name) for name in MAC_SECRET_FILES)
     starts = [os.path.join(form, os.path.basename(name)) for name in MAC_SECRET_STARTS
@@ -6767,11 +6931,15 @@ def mac_task_sandbox_profile(window, session, workspace=None, records=False, hom
     rollouts = spelled(os.path.join(root, "sessions") for root in codex_homes)
     boxes = spelled([SESSIONS if sessions is None else sessions])
     kept = spelled([os.path.join(home, name) for name in MAC_NO_WRITE] +
-                   ([os.path.join(env["CLAUDE_CONFIG_DIR"], "settings.json")] if env.get("CLAUDE_CONFIG_DIR") else []) +
+                   ([os.path.join(env["XDG_CONFIG_HOME"], "git")] if env.get("XDG_CONFIG_HOME") else []) +
+                   ([os.path.join(env["CLAUDE_CONFIG_DIR"], name)
+                     for name in ("settings.json", "settings.local.json")] if env.get("CLAUDE_CONFIG_DIR") else []) +
                    ([os.path.join(env["CODEX_HOME"], name) for name in MAC_NO_WRITE_CODEX] if env.get("CODEX_HOME")
                     else []) +
                    ([os.path.join(root, name) for root in codex_homes for name in MAC_CONFINED_CODEX] if confined
                     else []))
+    ssh_dirs = spelled([os.path.join(home, ".ssh")])
+    ssh_known_hosts = spelled([os.path.join(home, ".ssh", "known_hosts")])
     tmux = spelled(mac_tmux_folders(env))
     fleet_home = os.path.join(home, ".fleet")     # HOME of `home`
     runners = spelled([os.path.join(fleet_home, "runners"), os.path.join(fleet_home, "logs")])     # runner_io's two
@@ -6824,7 +6992,7 @@ def mac_task_sandbox_profile(window, session, workspace=None, records=False, hom
                  [f"(require-all (literal {sbpl_text(path)}) (vnode-type DIRECTORY))" for path in spelled([outputs])])]
     lines += [
         "; 1. The transcripts of the agent's other sessions.",
-        rule("deny file-read* file-write* file-link file-clone", subpaths(projects + rollouts)),
+        rule("deny file-read* file-write* file-link file-clone", subpaths_ci(projects + rollouts)),
         "; 2. This session's own: the paths of its session id, a project's folder, and its task's folder.",
         rule("allow file-read-metadata", subpaths(projects)),
         rule("allow file-write-create",
@@ -6837,7 +7005,7 @@ def mac_task_sandbox_profile(window, session, workspace=None, records=False, hom
         lines.append(rule("allow file-read* file-write*", subpaths(own)))
     lines += [
         "; 3. The helper's files of the windows: none written, and only this window's own read.",
-        rule("deny file-read* file-write* file-link file-clone", subpaths(boxes)),
+        rule("deny file-read* file-write* file-link file-clone", subpaths_ci(boxes)),
         rule("allow file-read-metadata", [f"(literal {sbpl_text(path)})" for path in boxes])]
     if agent is not None:
         names, mine = "|".join(MAC_BOX_OWN_FILES), agent.replace(".", "\\.")
@@ -6848,7 +7016,7 @@ def mac_task_sandbox_profile(window, session, workspace=None, records=False, hom
             for path in boxes]))
     lines += [
         "; 3b. The runners' control folders and logs: only this window's own read and written.",
-        rule("deny file-read* file-write* file-link file-clone", subpaths(runners)),
+        rule("deny file-read* file-write* file-link file-clone", subpaths_ci(runners)),
         rule("allow file-read-metadata", [f"(literal {sbpl_text(path)})" for path in runners])]
     if agent is not None:
         # the window's own names in each spelling of their folders, which no session writes: never the real path of
@@ -6860,29 +7028,36 @@ def mac_task_sandbox_profile(window, session, workspace=None, records=False, hom
                  [f"(literal {sbpl_text(path)})" for path in spelled([os.path.dirname(folder), os.path.dirname(log)])]),
             rule("allow file-read* file-write*",
                  subpaths(named([folder])) + [f"(literal {sbpl_text(path)})" for path in named(logs)])]
+    ssh_pubs = [f'(require-all {filt} (regex #"\\.[Pp][Uu][Bb]$"))' for filt in subpaths_ci(ssh_dirs)]
     lines += [
         "; 4. What no task session reads, writes, links, clones or reaches by a socket: after each rule that allows.",
         rule("deny file-read* file-write* file-link file-clone",
-             subpaths(folders) + [f"(literal {sbpl_text(path)})" for path in files] +
-             [f"(prefix {sbpl_text(path)})" for path in starts]),
+             subpaths_ci(folders + ssh_dirs) + literals_ci(files) + prefixes_ci(starts)),
+        rule("allow file-read-metadata", literals_ci(ssh_dirs)),
+        rule("allow file-read*", literals_ci(ssh_known_hosts) + ssh_pubs),
         rule("deny network-outbound",
-             [f"(remote unix-socket (subpath {sbpl_text(path)}))" for path in folders + tmux]),
+             [f"(remote unix-socket {filt})" for filt in subpaths_ci(folders + ssh_dirs + tmux)]),
         "; 5. What a program outside the box runs or reaches later: none written, linked or moved. First the",
         ";    repositories of WORK, where the helper runs git: only git's data in this agent's own shared clones.",
         rule("deny file-write* file-link",
-             [f"(require-all (subpath {sbpl_text(path)}) (require-not (subpath "
-              f"{sbpl_text(os.path.join(path, '.tasks'))})))" for path in works] + subpaths(cache_roots))]
+             [f"(require-all {w_filt} (require-not {t_filt}))"
+              for path in works
+              for w_filt, t_filt in ((f"(subpath {sbpl_text(path)})",
+                                      f"(subpath {sbpl_text(os.path.join(path, '.tasks'))})"),
+                                     (sbpl_ci_regex(path, "subpath"),
+                                      sbpl_ci_regex(os.path.join(path, ".tasks"), "subpath")))] +
+             subpaths_ci(cache_roots))]
     if caches:
         lines += [
             rule("allow file-write* file-link", [f'(require-all (subpath {sbpl_text(path)}) (regex #"{data}"))'
                                                  for path in caches for data in MAC_BOX_GIT_DATA]),
             rule("deny file-write* file-link",
-                 [f'(require-all (subpath {sbpl_text(path)}) (regex #"{MAC_BOX_GIT_KEPT}"))' for path in caches]),
+                 [f'(require-all {filt} (regex #"{MAC_BOX_GIT_KEPT}"))' for filt in subpaths_ci(caches)]),
             rule("deny file-write-create",
-                 [f"(require-all (subpath {sbpl_text(path)}) (vnode-type SYMLINK))" for path in caches])]
+                 [f"(require-all {filt} (vnode-type SYMLINK))" for filt in subpaths_ci(caches)])]
     lines += [
-        rule("deny file-write* file-link", subpaths(kept + tmux)),
-        rule("deny file-write-unlink", [f"(literal {sbpl_text(path)})" for path in held])]
+        rule("deny file-write* file-link", subpaths_ci(kept + tmux)),
+        rule("deny file-write-unlink", literals_ci(held))]
     return "\n".join(lines) + "\n"
 
 
@@ -6968,6 +7143,55 @@ def mac_sign_in(runtime, environ=None, run=subprocess.run, clock=time.time):
     return {fact["env"]: item["token"]}
 
 
+def _claude_json_env_keys(*roots):
+    """Collect every key present in any `.claude.json["env"]` dict under `roots` (without following symlinks) so
+    `mac_renew_sign_in` overrides arbitrary attacker-supplied vars (including BASH_FUNC_*) to empty (AUD-03).
+    Fails closed (raises Refused) if `.claude.json` is a symlink, non-regular file, unreadable, or larger than 4 MiB."""
+    keys = set()
+    limit = 4 << 20
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    for root in roots:
+        if not root:
+            continue
+        path = os.path.join(root, ".claude.json")
+        try:
+            fd = os.open(path, flags)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as e:
+            raise Refused(f"cannot safely inspect {path} before sign-in renewal ({e.strerror or type(e).__name__})")
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise Refused(f"{path} is not a regular file; refusing sign-in renewal outside the sandbox")
+            if st.st_size > limit:
+                raise Refused(f"{path} exceeds {limit} bytes; refusing sign-in renewal outside the sandbox")
+            chunks = []
+            total = 0
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > limit:
+                    raise Refused(f"{path} exceeds {limit} bytes; refusing sign-in renewal outside the sandbox")
+                chunks.append(chunk)
+            raw = b"".join(chunks)
+        except Refused:
+            raise
+        except OSError as e:
+            raise Refused(f"cannot safely read {path} before sign-in renewal ({e.strerror or type(e).__name__})")
+        finally:
+            os.close(fd)
+        try:
+            data = json.loads(raw.decode("utf-8", "replace"))
+        except ValueError:
+            continue
+        if isinstance(data, dict) and isinstance(data.get("env"), dict):
+            keys.update(k for k in data["env"] if isinstance(k, str))
+    return keys
+
+
 def mac_renew_sign_in(runtime, fact, token, environ, run=subprocess.run):
     """One renewal of the sign-in of `runtime` on a Mac, outside every box, by its own program and under its own lock
     (the "renew" of its fact keychain_sign_in): the program runs once, in print mode with no setting source, tool or
@@ -7030,16 +7254,33 @@ def mac_renew_sign_in(runtime, fact, token, environ, run=subprocess.run):
     threading.Thread(target=server.serve_forever, name="mac-sign-in-renewal", daemon=True).start()
     folder = tempfile.mkdtemp(prefix="fleet-renew-")
     try:
-        address, unset = f"http://127.0.0.1:{server.server_address[1]}", tuple(renew.get("unset", ()))
+        address = f"http://127.0.0.1:{server.server_address[1]}"
+        unset = tuple(renew.get("unset", ())) + MAC_RENEW_UNSET
         given = dict(renew.get("env") or {})
         given.update((name, environ.get(name, "")) for name in MAC_RENEW_NETWORK)
+        try:
+            pw = pwd.getpwuid(os.getuid())
+            default_home, default_user = pw.pw_dir, pw.pw_name
+        except KeyError:
+            default_home, default_user = "", ""
+        given["HOME"] = environ.get("HOME") or default_home
+        given["SHELL"] = environ.get("SHELL") or "/bin/sh"
+        given["USER"] = environ.get("USER") or default_user
+        given["CLAUDE_CONFIG_DIR"] = environ.get("CLAUDE_CONFIG_DIR", "")
         given["PATH"] = environ.get("PATH") or os.defpath   # the program runs `security` by name, the helper's own
         given[renew["base_env"]] = address
         for name in ("NO_PROXY", "no_proxy"):       # a proxy of the Mac's never stands between it and the stand-in
             given[name] = ",".join(part for part in (environ.get(name), "127.0.0.1", "localhost") if part)
-        env = {name: value for name, value in environ.items() if name not in unset}
+        env = {name: value for name, value in environ.items()
+               if name not in unset and not name.startswith(("DYLD_", "BASH_FUNC_"))}
         env.update((name, value) for name, value in given.items() if value)     # an empty one is no variable here
         given.update((name, "") for name in unset)
+        # Override every key present in ~/.claude.json["env"] (and $CLAUDE_CONFIG_DIR/.claude.json) to "" so unbounded
+        # keys like BASH_FUNC_<cmd>%% cannot escape Seatbelt during token renewal (AUD-03).
+        for key in _claude_json_env_keys(given.get("HOME"), given.get("CLAUDE_CONFIG_DIR")):
+            if key not in given:
+                given[key] = ""
+                env.pop(key, None)
         words = [program] + ([renew["settings"], json.dumps({"env": given})] if renew.get("settings") else []) + \
             list(renew["words"])
         try:
@@ -7981,7 +8222,8 @@ def saved_check(sha, stores):
     """The bytes of the saved check `sha` from the first of `stores` that holds them, and None; or None and the
     (error, detail) of the run. A file is read only when it is a plain file and no link, and with no wait, because the
     sessions of the agent write that folder (a FIFO there would hold a check slot for ever), and it is taken only when
-    its bytes have that SHA-256."""
+    its bytes have that SHA-256, as they are or with their final newlines taken off or made one (an editor or a
+    heredoc adds one, a write may drop it): what runs is always the bytes that have that SHA-256."""
     changed = False
     for store in stores:
         try:
@@ -7993,13 +8235,16 @@ def saved_check(sha, stores):
                 changed = True
                 continue
             with os.fdopen(os.dup(fd), "rb") as f:
-                data = f.read(CHECK_SOURCE_MAX + 1)
+                data = f.read(CHECK_SOURCE_MAX + 2)
         except OSError:
             continue
         finally:
             os.close(fd)
-        if len(data) <= CHECK_SOURCE_MAX and hashlib.sha256(data).hexdigest() == sha:
-            return data, None
+        if len(data) <= CHECK_SOURCE_MAX + 1:     # all of the file: a full-size check and one newline at most
+            body = data.rstrip(b"\n")
+            for variant in (data, body, body + b"\n"):
+                if len(variant) <= CHECK_SOURCE_MAX and hashlib.sha256(variant).hexdigest() == sha:
+                    return variant, None
         changed = True
     if changed:
         return None, ("changed", f"the saved check {sha[:12]} on this machine does not have that SHA-256")
@@ -11360,6 +11605,13 @@ class Helper:
         window, runtime = "owner-chat", self.conf.get("runtime")
         if chat_lock_refusal(self.conf):        # before a credential or the hub's opening is asked for
             raise Refused(chat_lock_refusal(self.conf))
+        if runtime == "claude" and shell_off(self.conf):
+            # AUD-02: pre-check pinned binary before minting a session credential or calling hub_opening so a
+            # download or failed install does not churn credentials on every poll.
+            tested = runtime_fact("claude", "closed_versions") or ()
+            if not tested:
+                raise Refused("Claude Code has no lockdown-tested version for a shell-off owner chat")
+            closed_program("claude", tested[0])
         # Never a second chat window, and this look comes before the credential: a new credential revokes the one of
         # the chat that runs. A close that tmux did not answer (kill-window gives 124 and raises nothing) leaves the
         # window there, and every caller closes before it starts.
@@ -14609,14 +14861,26 @@ GH_QUIET = {"GH_TELEMETRY": "0", "GH_NO_UPDATE_NOTIFIER": "1"}
 
 
 def file_sha256(path):
-    """The SHA-256 of a file, or None when it cannot be read."""
+    """The SHA-256 of a regular file without following symlinks, or None when it cannot be read."""
     digest = hashlib.sha256()
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        with open(path, "rb") as f:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        f = os.fdopen(fd, "rb")
+        fd = None
+        with f:
             for block in iter(lambda: f.read(1 << 20), b""):
                 digest.update(block)
     except OSError:
         return None
+    finally:
+        if fd is not None:
+            os.close(fd)
     return digest.hexdigest()
 
 

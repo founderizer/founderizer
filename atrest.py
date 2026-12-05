@@ -179,17 +179,16 @@ def unseal(key, sealed, aad=b"", nonce=None):
     """decrypt's answer for seal's or encrypt's bytes, from the `cryptography` package where it is installed: the plain
     bytes, or Unopened when the tag does not match. nonce: given apart, when `sealed` is the rest of seal's bytes, which
     the package then takes with no copy (a piece of the blob store is 1 MiB: hub.py's blob_pieces)."""
-    fast = _fast()
-    if fast is None:
-        return decrypt(key, sealed if nonce is None else bytes(nonce) + bytes(sealed), aad)
-    # bytes, never a memoryview: the package's releases before 40 (3.4.8 of Ubuntu 22.04, 38.0.4 of Debian 12) refuse
-    # any other type with TypeError("data must be bytes")
     sealed = bytes(sealed)
     if nonce is None:
         nonce, sealed = sealed[:NONCE_BYTES], sealed[NONCE_BYTES:]
-    nonce = bytes(nonce)
+    else:
+        nonce = bytes(nonce)
     if len(nonce) != NONCE_BYTES or len(sealed) < TAG_BYTES:
         raise Unopened("the sealed text is too short")
+    fast = _fast()
+    if fast is None:
+        return decrypt(key, nonce + sealed, aad)
     _words(key, nonce)
     try:
         return fast[0](bytes(key)).decrypt(nonce, sealed, bytes(aad))

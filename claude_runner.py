@@ -20,9 +20,9 @@ input line) and typed each line with tmux. Now:
   line (a mid-turn steer). The runner knows each line taken by Claude Code's replay of it; a program that gives no
   replay in a whole turn gets each later line at the end of the turn that runs, merged, as acp_runner.py does.
 - **A cancel ends the turn and keeps the session**: Claude Code's control request `interrupt`, then SIGINT to its
-  process group when no turn end came after CANCEL_WAIT seconds, and SIGTERM after as many again. A program that
-  ended so starts again at the next line with --resume, on the same conversation. SIGINT to the runner is a cancel
-  too; SIGTERM and SIGHUP (a window that closes) end the session and the runner.
+  process group when no turn end came after CANCEL_WAIT seconds, SIGTERM after as many again, and SIGKILL after as
+  many again. A program that ended so starts again at the next line with --resume, on the same conversation. SIGINT to
+  the runner is a cancel too; SIGTERM and SIGHUP (a window that closes) end the session and the runner.
 - **A permission request** that Claude Code's own permission mode and hooks leave open (`can_use_tool`) goes to the
   task's requester through the hub (fleet.ask_permission), as the PermissionRequest hook of settings_arg does, and is
   refused for a session that is no task.
@@ -66,7 +66,7 @@ import runner_io
 HEADLESS = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
             "--replay-user-messages"]
 PROMPT_TOOL = ["--permission-prompt-tool", "stdio"]
-CANCEL_WAIT = 10            # seconds from an interrupt request to SIGINT, and from SIGINT to SIGTERM
+CANCEL_WAIT = 10            # seconds per cancel step: interrupt -> SIGINT -> SIGTERM -> SIGKILL
 STATUS_AGAIN = 0.25         # seconds between two questions for the status of a fleet server that is pending
 END_WAIT = 5                # seconds of each wait for the program's end: then SIGTERM, then SIGKILL
 PIPE_STEP = 1 << 16         # bytes of one write to the program's stdin
@@ -176,6 +176,8 @@ class Runner:
         self.cancel_wait = CANCEL_WAIT
         self.end_wait = END_WAIT
         self.pending_at = None      # when the fleet's server was last said pending
+        self.steer_wait = None      # monotonic time waiting for a post-result steer replay (AUD-12b)
+        self.steer_timeout = 30.0
 
     # ------------------------------------------------------------ the program
 
@@ -247,13 +249,25 @@ class Runner:
         if self.child is None or self.child.poll() is not None:
             if not self.respawn and self.child is not None:
                 return
+            self.ready = False
+            self.listed = None
+            self.status = None
+            self.pending_at = None
+            self.replays = None
+            self.steer_wait = None
+            self.state.set(state="starting", listed=None)
+            if not any(same(text, b) for b in self.before):
+                self.before.append(text)
             self.spawn()
+            self.ask_status()
+            return
         if self.turn and self.replays is not True:
             if not any(same(text, h) for h in self.held):
                 self.held.append(text)
             self.log.write("held", text=text)
             return
         if self.write(self.user(text)):
+            self.steer_wait = None
             self.sent.append(text)
             self.turn = True
             self.state.set(state="running")
@@ -349,26 +363,31 @@ class Runner:
             self.log.write("cancel", text="no turn was running")
             return
         if self.cancel is None:
+            self.steer_wait = None
             self.cancel = (time.monotonic(), 0)
             self.request("interrupt")
             self.log.write("cancel", text="interrupt requested")
 
     def cancel_step(self):
-        """The next step of a cancel whose turn did not end: SIGINT, then SIGTERM."""
+        """The next step of a cancel whose turn did not end: SIGINT, then SIGTERM, then SIGKILL (AUD-12b)."""
         if self.cancel is None or time.monotonic() - self.cancel[0] < self.cancel_wait:
             return
         step = self.cancel[1] + 1
         if step == 1:
             self.signal_child(signal.SIGINT)
             self.log.write("cancel", text="SIGINT to the program")
-        else:
+        elif step == 2:
             self.signal_child(signal.SIGTERM)
             self.log.write("cancel", text="SIGTERM to the program")
+        else:
+            self.signal_child(signal.SIGKILL)
+            self.log.write("cancel", text="SIGKILL to the program")
         self.cancel = (time.monotonic(), step)
 
     def cancelled(self, how):
         """The turn of a cancel ended."""
         self.cancel = None
+        self.steer_wait = None
         self.sent.clear()
         self.held.clear()
         self.turn = False
@@ -401,6 +420,15 @@ class Runner:
         except OSError:
             part = b""
         if not part:
+            if self.buffer.strip():
+                line, self.buffer = self.buffer, b""
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    self.log.write("noise", text=line.decode("utf-8", "replace"))
+                else:
+                    if isinstance(event, dict):
+                        self.handle(event, eof=True)
             return False
         self.buffer += part
         while b"\n" in self.buffer:
@@ -416,20 +444,24 @@ class Runner:
                 self.handle(event)
         return True
 
-    def handle(self, event):
+    def handle(self, event, eof=False):
         kind, sub = event.get("type"), event.get("subtype")
         if isinstance(event.get("session_id"), str) and event["session_id"] and event["session_id"] != "default":
             if self.session != event["session_id"]:
                 self.session = event["session_id"]
                 self.state.set(session=self.session)
         if kind == "system" and sub == "init":
+            self.steer_wait = None
             self.init(event)
         elif kind == "system" and sub == "compact_boundary":
+            self.steer_wait = None
             meta = event.get("compact_metadata") if isinstance(event.get("compact_metadata"), dict) else {}
             self.log.write("compact", trigger=meta.get("trigger"), tokens=meta.get("pre_tokens"))
         elif kind == "system":
+            self.steer_wait = None
             self.log.write("system", subtype=sub)
         elif kind == "assistant":
+            self.steer_wait = None
             self.running()
             message = event.get("message") if isinstance(event.get("message"), dict) else {}
             for block in message.get("content") or []:
@@ -444,9 +476,11 @@ class Runner:
         elif kind == "user":
             self.user_event(event)
         elif kind == "result":
-            self.result(event)
+            self.result(event, eof=eof)
         elif kind == "control_request":
-            self.control(event)
+            self.steer_wait = None
+            if not eof:
+                self.control(event)
         elif kind == "control_response":
             response = event.get("response") if isinstance(event.get("response"), dict) else {}
             if self.status is not None and response.get("request_id") == self.status:
@@ -454,9 +488,10 @@ class Runner:
             elif response.get("subtype") == "error":
                 self.log.write("control", text=str(response.get("error") or "error"), id=response.get("request_id"))
         elif kind == "rate_limit_event":
+            self.steer_wait = None
             self.log.write("rate_limit", info=event.get("rate_limit_info"))
         elif kind == "stream_event":
-            pass
+            self.steer_wait = None
         else:
             self.log.write("event", type=kind, subtype=sub)
 
@@ -488,13 +523,17 @@ class Runner:
                                else block.get("content"))
             return
         text = text_of(content)
-        if self.sent and same(text, self.sent[0]) and not event.get("parent_tool_use_id"):
-            self.sent.pop(0)            # Claude Code took this line
-            self.replays = True
-            self.log.write("took", bytes=len(text.encode("utf-8")))
-            self.running()
+        if not event.get("parent_tool_use_id"):
+            self.steer_wait = None
+            if self.sent:
+                idx = next((i for i, s in enumerate(self.sent) if same(text, s)), None)
+                if idx is not None:
+                    del self.sent[:idx + 1]     # Claude Code took this line (and any dropped earlier steer)
+                    self.replays = True
+                    self.log.write("took", bytes=len(text.encode("utf-8")))
+                    self.running()
 
-    def result(self, event):
+    def result(self, event, eof=False):
         usage = event.get("usage") if isinstance(event.get("usage"), dict) else {}
         self.log.write("result", subtype=event.get("subtype"), error=bool(event.get("is_error")) or None,
                        turns=event.get("num_turns"), ms=event.get("duration_ms"), cost=event.get("total_cost_usd"),
@@ -507,14 +546,16 @@ class Runner:
             # a turn that a cancel ended is no error, though Claude Code says so (2.1.312: error_during_execution)
             self.state.set(error=str(event.get("result") or event.get("subtype") or "error")[:500])
         if self.cancel is not None:
-            self.cancelled("the turn ended at the interrupt")
+            if not eof:
+                self.cancelled("the turn ended at the interrupt")
             return
         if self.replays is None:
             self.replays = False        # a whole turn and no replay: this program gives none
-        if not self.replays:
+        if not self.replays or event.get("is_error"):
             self.sent.clear()
         self.turn = bool(self.sent)     # a line that it took in late runs a turn of its own next
-        if not self.turn and self.held:
+        self.steer_wait = time.monotonic() if self.turn and not eof else None
+        if not self.turn and self.held and not eof:
             text, self.held = "\n".join(self.held), []
             self.send(text)
         if not self.turn:
@@ -644,6 +685,18 @@ class Runner:
                         return self.ended_with
                 self.take()         # a line after a cancel's end starts the program again (send)
                 self.cancel_step()
+                if self.steer_wait is not None and self.cancel is None and \
+                        time.monotonic() - self.steer_wait >= self.steer_timeout:
+                    # Dropped mid-turn steer never replayed after result: release turn so session does not wedge.
+                    self.log.write("steer_timeout", dropped=len(self.sent))
+                    self.steer_wait = None
+                    self.sent.clear()
+                    self.turn = False
+                    if self.held:
+                        text, self.held = "\n".join(self.held), []
+                        self.send(text)
+                    if not self.turn:
+                        self.state.set(state="idle")
                 if self.pending_at is not None and time.monotonic() - self.pending_at >= STATUS_AGAIN:
                     self.pending_at = None
                     self.ask_status()

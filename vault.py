@@ -158,7 +158,7 @@ CALLER_KEYS = {"worker_uid", "worker_group"}
 # to a recipient that the owner signed a pin for (handover); without them it hands over nothing. The root step of a
 # machine writes them (hubsetup.py vault --owner-key ... --fleet ...), and nothing the hub sends changes them.
 OWNER_PIN_KEYS = {"owner_keys", "fleet"}
-GROUP_NAME = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+GROUP_NAME = re.compile(r"^[a-z_][a-z0-9_-]{0,31}\Z")
 # The store, both keys: the fleet's own encrypted file on this machine, and the key that opens it. It is the one store
 # that a configuration names.
 STORE_KEYS = {"store", "store_key"}
@@ -169,7 +169,7 @@ BITWARDEN_KEYS = {"region", "token_file", "bws", "bws_config", "sdk", "sdk_sha25
 NO_BITWARDEN = ("Founderizer has no Bitwarden backend any more, so this vault broker does not start: its "
                 "configuration names {keys}. Give it the fleet's own store: store and store_key, made by store-init, "
                 "and no Bitwarden key. Its values come from the central vault.")
-AGENT_NAME = re.compile(r"^[a-z][a-z0-9-]{1,30}$")
+AGENT_NAME = re.compile(r"^[a-z][a-z0-9-]{1,30}\Z")
 CALLER_KEY = re.compile(r"[A-Za-z0-9_-]{43}")          # an agent key (owner API 1.12): 256 bits, base64url
 # The central vault's own operations, beside status: a central vault serves only these, and a machine's broker none.
 CENTRAL_OPERATIONS = ("intake", "pin", "unpin", "recovery", "grant", "ungrant", "pool", "unpool", "default_pool",
@@ -325,6 +325,7 @@ MONEY_KEYS = re.compile(r"sk_(?:live|test)_[0-9A-Za-z]{16,}")
 DOOR_MACHINE = "door"       # the name under which the owner pins the door's key and signs its grants (hub.py DOOR_PIN)
 DOOR_GRANTS = "door_grants.json"
 DOOR_TARGETS_FILE = "door_targets.json"
+MODEL_GRANTS = "model_grants.json"
 DOOR_SIGN_KEY = "door_sign.key"
 DOOR_ENVELOPE = "door_envelope"
 DOOR_PROVIDERS = ("backblaze", "cloudflare", "github", "hetzner", "aws", "azure", "tailscale")
@@ -4890,7 +4891,7 @@ def curl_config(call, login, body=None):
     scheme, host, site = origin(login["url"]) or (None, None, None)
     if not site:
         raise Refused(BAD_ADDRESS)
-    if scheme != "https" and not private_host(host):       # without TLS the key goes only to the hub's private range
+    if scheme not in ("http", "https") or (scheme != "https" and not private_host(host)):
         raise Refused(NOT_HTTPS)
     basic = None
     if call["auth"] == "basic":         # base64 carries every value
@@ -6155,6 +6156,8 @@ def intake(conf, req):
                                     or any(k[0] == "password" for k in mine))):
         raise Refused("the value does not match what the owner registered")
     if said is not None:
+        # kept_address preserves the stored service origin on URL-less key rotation (Add secret); model_grant_value_ok
+        # still revokes any model_grant whose rotated value became a login/money key or changed to another origin.
         value = kept_address(value, held)           # the key changes, its address stays
         if state["values"].get(ref.lower()) != record:
             keep_signer(conf, "replace", said, by)
@@ -6175,6 +6178,8 @@ def intake(conf, req):
         state["pool"][ref.lower()] = {"in": False, "at": pool["at"]}
         keep_state(conf, state)
         log(f"intake: {ref.lower()} moves money, so it left the pool")
+    if said is not None:
+        revoke_invalid_model_grants(conf, state, ref.lower(), canonical(value))
     log(f"intake: {ref.lower()} {saved}" + (", with the owner's replace statement" if said is not None else ""))
     return {"ok": True, "login": ref.lower(), "saved": saved,
             "fingerprints": [{"kind": k, "hash": h, "len": n} for k, h, n in sorted(mine)]}
@@ -6388,7 +6393,19 @@ def central_signed(conf, req, kind):
         elif kind in ("grant", "ungrant", "model_grant"):
             if kind == "grant":             # a model_grant never goes to the door (check_model_grant)
                 keep_door_grant(conf, said, req)
+            if kind == "model_grant":       # record before keep_state so a crash never leaves an untracked model_grant
+                keep_model_grant(conf, kind, said)
             state["grants"][said["login"]][said["agent"]] = new
+            if kind == "grant" and said["machine"] == DOOR_MACHINE:
+                # A secret given to the door may never stay authorized by a model_grant (INV-14B / AUD-06).
+                mg = held_model_grants(conf)["grants"].get(said["login"]) or {}
+                for agent, entry in mg.items():
+                    if agent == said["agent"]:
+                        continue
+                    cur = state["grants"][said["login"]].get(agent)
+                    if cur and cur.get("machine") is not None and cur.get("at") == entry["at"]:
+                        state["grants"][said["login"]][agent] = {"machine": None, "at": cur["at"]}
+                        log(f"grant: {said['login']} went to the door, so the model_grant for {agent} ended")
         elif kind in ("pool", "unpool", "default_pool"):
             state["pool"][said["login"]] = new
         else:
@@ -6396,8 +6413,12 @@ def central_signed(conf, req, kind):
         keep_state(conf, state)
         if kind == "ungrant":
             keep_door_grant(conf, said, req)
+        if kind in ("grant", "ungrant"):    # clear after keep_state so a crash never upgrades a model_grant
+            keep_model_grant(conf, kind, said)
     if saved == "same" and ((kind == "grant" and said.get("machine") == DOOR_MACHINE) or kind == "ungrant"):
         keep_door_grant(conf, said, req)
+    if saved == "same" and kind in ("grant", "ungrant", "model_grant"):
+        keep_model_grant(conf, kind, said)
     log(f"{kind} statement of the owner: {saved}")
     answer = {"ok": True, "kind": kind, "saved": saved}
     answer.update({k: said[k] for k in ("machine", "recipient", "login", "agent") if k in said})
@@ -6470,6 +6491,103 @@ def sealable(state, ref, machine):
     if any(g["login"] == ref and g["machine"] == DOOR_MACHINE for g in grants):
         return any(g["login"] == ref and g["machine"] == machine for g in grants)
     return any(g["login"] == ref and g["machine"] == machine for g in grants) or ref in pooled(state)
+
+
+def held_model_grants(conf):
+    """Sidecar recording which active grants originated from a typed model_grant (and their bound site), keeping
+    central_state backward-compatible while letting intake(replace) and seal re-verify model_grant invariants.
+    Fails closed (Refused) if the sidecar exists but cannot be read or fails schema validation; does not reject
+    retired MODEL_SITES entries here so retiring one provider only invalidates that provider's model_grants."""
+    none = {"v": 1, "grants": {}}
+    path = beside(conf, MODEL_GRANTS)
+    if not os.path.lexists(path):
+        return none
+    try:
+        data = json.loads(read_private(path, "model grants"))
+    except ValueError:
+        raise Refused("the vault's model_grants file cannot be parsed")
+    good = isinstance(data, dict) and set(data) == {"v", "grants"} and data["v"] == 1 \
+        and isinstance(data["grants"], dict) and all(
+            isinstance(ref, str) and ref == ref.lower() and SECRET_REF.fullmatch(ref) and isinstance(held, dict) and all(
+                isinstance(agent, str) and AGENT_NAME.match(agent) and isinstance(x, dict)
+                and set(x) == {"at", "site"} and type(x["at"]) is int and isinstance(x["site"], str)
+                and origin(x["site"]) is not None and origin(x["site"])[2] == x["site"]
+                for agent, x in held.items())
+            for ref, held in data["grants"].items())
+    if not good:
+        raise Refused("the vault's model_grants file cannot be trusted")
+    return data
+
+
+def keep_model_grant(conf, kind, said):
+    """Record a model_grant's bound site or clear it when superseded by grant/ungrant (or a door grant on the login)."""
+    path = beside(conf, MODEL_GRANTS)
+    if kind != "model_grant" and not os.path.lexists(path):
+        return
+    held = held_model_grants(conf)
+    login, agent = said["login"], said["agent"]
+    if kind == "model_grant":
+        entry = {"at": said["at"], "site": said["site"]}
+        if held["grants"].get(login, {}).get(agent) == entry:
+            return
+        held["grants"].setdefault(login, {})[agent] = entry
+    else:
+        agents = held["grants"].get(login)
+        if not agents:
+            return
+        if kind == "grant" and said.get("machine") == DOOR_MACHINE:
+            del held["grants"][login]
+        elif agent in agents:
+            del agents[agent]
+            if not agents:
+                del held["grants"][login]
+        else:
+            return
+    keep_file(path, held, "model grants")
+
+
+def model_grant_value_ok(raw_value, site):
+    """True when `site` is still a MODEL_SITES provider and the stored value still satisfies model_grant bounds."""
+    if site not in MODEL_SITES:
+        return False
+    try:
+        val = json.loads(raw_value or "")
+    except (ValueError, TypeError):
+        return False
+    url = val.get("url") if isinstance(val, dict) else None
+    where = origin(url) if isinstance(url, str) else None
+    if where is None or where[2] != site:
+        return False
+    return not login_shaped(raw_value) and not moves_money({"value": raw_value})
+
+
+def revoke_invalid_model_grants(conf, state, ref, raw_value):
+    """Revoke any model_grant on `ref` whose replaced value no longer matches its site or became a login/money key."""
+    held = held_model_grants(conf)
+    agents = held["grants"].get(ref)
+    if not agents:
+        return
+    live = state["grants"].get(ref) or {}
+    changed_state = False
+    changed_sidecar = False
+    for agent, entry in list(agents.items()):
+        cur = live.get(agent)
+        if not cur or cur.get("at") != entry["at"] or cur.get("machine") is None:
+            del agents[agent]
+            changed_sidecar = True
+            continue
+        if not model_grant_value_ok(raw_value, entry["site"]):
+            state["grants"][ref][agent] = {"machine": None, "at": cur["at"]}
+            del agents[agent]
+            changed_state = True
+            changed_sidecar = True
+            log(f"intake: {ref} no longer matches model_grant for {agent}, so the model_grant ended")
+    if not agents and ref in held["grants"]:
+        del held["grants"][ref]
+    if changed_state:
+        keep_state(conf, state)
+    if changed_sidecar:
+        keep_file(beside(conf, MODEL_GRANTS), held, "model grants")
 
 
 def held_door_grants(conf):
@@ -6671,6 +6789,26 @@ def seal(conf, req):
     found = LocalStore(conf).opened().get(m.group(1).lower())
     if not found:
         raise Refused("the central vault has no such login")
+    # Defense-in-depth (Z3 INV-14B): if only a model_grant authorizes this machine, re-check value invariants
+    # and never let a model_grant authorize a secret that has a door grant (which also disables pool authorization).
+    live = state["grants"].get(ref.lower()) or {}
+    has_door = any(rec.get("machine") == DOOR_MACHINE for rec in live.values())
+    pool_authorizes = ref.lower() in pooled(state) and not has_door
+    mg = held_model_grants(conf)["grants"].get(ref.lower()) or {}
+    if mg and not pool_authorizes:
+        valid_grant = False
+        for agent, rec in live.items():
+            if rec.get("machine") != machine:
+                continue
+            mrec = mg.get(agent)
+            if mrec and mrec.get("at") == rec.get("at"):
+                if not has_door and model_grant_value_ok(found["value"], mrec["site"]):
+                    valid_grant = True
+            else:
+                valid_grant = True
+        if not valid_grant:
+            raise Refused("the owner has signed no valid grant of this secret to an agent of this machine, so nothing "
+                          "is sealed for it")
     if found["note"] == MADE and machine == DOOR_MACHINE:
         raise Refused("this vault made this key for a route of the agents, and the door takes no such key, so it is "
                       "not sealed")
@@ -10246,7 +10384,9 @@ def subid_repaired(lines, agents, ids, numbers=None, add=True, held=(), made=())
     taken, mine, order = [], [], []
     for line in lines:
         found = re.fullmatch(r"([^:\s]+):([0-9]{1,10}):([0-9]{1,10})", line.strip())
-        user = numbers.get(found.group(1), found.group(1)) if found else None
+        raw = found.group(1) if found else None
+        key = str(int(raw)) if raw and re.fullmatch(r"[0-9]+", raw) else raw
+        user = numbers.get(raw, numbers.get(key, raw)) if found else None
         if user in agents:
             mine.append((user, int(found.group(2)), int(found.group(3))))
         elif found and int(found.group(3)) > 0:
@@ -10295,7 +10435,9 @@ def subid_ranges(lines, user, numbers=None):
     numbers, out = numbers or {}, []
     for line in lines:
         found = re.fullmatch(r"([^:\s]+):([0-9]{1,10}):([0-9]{1,10})", line.strip())
-        if found and numbers.get(found.group(1), found.group(1)) == user and int(found.group(3)) > 0:
+        raw = found.group(1) if found else None
+        key = str(int(raw)) if raw and re.fullmatch(r"[0-9]+", raw) else raw
+        if found and numbers.get(raw, numbers.get(key, raw)) == user and int(found.group(3)) > 0:
             out.append((int(found.group(2)), int(found.group(2)) + int(found.group(3)) - 1))
     return out
 
@@ -10666,7 +10808,11 @@ def subid_files_repaired(user, group, subuid="/etc/subuid", subgid="/etc/subgid"
         {int(p[3]) for p in people if len(p) > 3 and p[3].isdigit()}
 
     def pick(lines):
-        owners = {numbers.get(line.split(":")[0], line.split(":")[0]) for line in lines}
+        owners = set()
+        for line in lines:
+            raw = line.split(":")[0]
+            key = str(int(raw)) if re.fullmatch(r"[0-9]+", raw) else raw
+            owners.add(numbers.get(raw, numbers.get(key, raw)))
         return {user} | members | {o for o in owners if o.startswith("fleet-")}
     files = [(path, ids) for path, ids in ((subuid, uids), (subgid, gids))
              if path and os.path.exists(path) and (check or os.access(path, os.W_OK))]
@@ -10787,8 +10933,8 @@ def egress_subids_heal(agents, subuid=None, subgid=None, lock=None, record=None,
                  f"range that left, can open no new connection until the next boot: a user namespace that a file "
                  f"descriptor or a mount holds can still map that range")
     if moved:
-        log(f"egress: the sub-uids of {', '.join(sorted(moved))} held a UID of this machine or another agent's: "
-            f"each one has a range of its own now ({', '.join(changed)}){said}")
+        log(f"egress: the sub-uids of {', '.join(sorted(moved))} held a UID of this machine or overlapped another "
+            f"sub-uid range: each one has a range of its own now ({', '.join(changed)}){said}")
     return changed
 
 
@@ -10809,20 +10955,30 @@ def _egress_subid_facts(agents, path=None, users=None, retired=()):
         except KeyError:
             pass
     users = ({p.pw_uid for p in pwd.getpwall()} if users is None else set(users)) | {0}
-    spans, seen_ranges, issues, overlapped_agents = [], [], [], set()
+    spans, seen_ranges, other_ranges, issues, overlapped_agents = [], [], [], [], set()
     for first, last in retired:
         if max(1, first) <= last:
             spans.append([max(1, first), last])
+    parsed = []
     for line in lines:
         found = re.fullmatch(r"([^:\s]+):([0-9]{1,10}):([0-9]{1,10})", line.strip())
-        if not found or found.group(1) not in owner_to_uid:
+        if not found:
             continue
         raw_owner = found.group(1)
-        owner_uid = owner_to_uid[raw_owner]
         first, count = int(found.group(2)), int(found.group(3))
         if count < 1:
             continue
         raw_first, last = min(first, 0xFFFFFFFE), min(first + count - 1, 0xFFFFFFFE)
+        owner_uid = owner_to_uid.get(raw_owner)
+        if owner_uid is None and re.fullmatch(r"[0-9]+", raw_owner):
+            uid_num = int(raw_owner)
+            if uid_num in agent_set:
+                owner_uid = uid_num
+        if owner_uid is None:
+            other_ranges.append((raw_owner, raw_first, last))
+        else:
+            parsed.append((owner_uid, raw_owner, raw_first, last))
+    for owner_uid, raw_owner, raw_first, last in parsed:
         inside = sorted(u for u in users if raw_first <= u <= last)
         if inside:
             joined = ", ".join(map(str, inside))
@@ -10839,6 +10995,12 @@ def _egress_subid_facts(agents, path=None, users=None, retired=()):
                               f"{prev_owner} ({prev_uid}) in sub_out fail-closed")
                 overlapped_agents.add(owner_uid)
                 overlapped_agents.add(prev_uid)
+        for other_owner, o_first, o_last in other_ranges:
+            if raw_first <= o_last and o_first <= last:
+                issues.append(f"EgressSubuidOverlap: the sub-uids {raw_first}-{last} of {raw_owner} overlap "
+                              f"{o_first}-{o_last} of {other_owner}, holding {raw_owner} ({owner_uid}) in sub_out "
+                              f"fail-closed")
+                overlapped_agents.add(owner_uid)
         seen_ranges.append((owner_uid, raw_owner, raw_first, last))
         if max(1, raw_first) <= last:
             spans.append([max(1, raw_first), last])
@@ -12375,6 +12537,47 @@ class Egress:
         except OSError:
             egress_reset(conn)
 
+    RELAY_BLOCKED_IPS = frozenset({
+        "169.254.169.254", "100.100.100.100", "100.100.100.200", "168.63.129.16", "fd00:ec2::254",
+    })
+    _NAT64_WELL_KNOWN = ipaddress.IPv6Network("64:ff9b::/96")
+    _NAT64_LOCAL = ipaddress.IPv6Network("64:ff9b:1::/48")
+    _V4_COMPAT = ipaddress.IPv6Network("::/96")
+
+    def _relay_allowed(self, address, port):
+        """Refuse link-local, unspecified, multicast, cloud metadata, Tailscale MagicDNS IP, local NAT64,
+        and the gate's own listening ports on relay_port."""
+        bare = address.split("%")[0]
+        try:
+            ip = ipaddress.ip_address(bare)
+        except ValueError:
+            return False
+        if ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+            return False
+        candidates = [ip]
+        if ip.version == 6:
+            if ip in self._NAT64_LOCAL:
+                return False
+            if ip.ipv4_mapped:
+                candidates.append(ip.ipv4_mapped)
+            elif ip in self._NAT64_WELL_KNOWN:
+                candidates.append(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF))
+            elif ip in self._V4_COMPAT and not ip.is_loopback:
+                candidates.append(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF))
+            if ip.sixtofour:
+                candidates.append(ip.sixtofour)
+            if ip.teredo:
+                candidates.extend(ip.teredo)
+        for cand in candidates:
+            if cand.is_link_local or cand.is_unspecified or cand.is_multicast:
+                return False
+            norm = str(cand)
+            if norm in self.RELAY_BLOCKED_IPS:
+                return False
+            if (cand.is_loopback or egress_is_local(norm)) and port in self.ports.values():
+                return False
+        return True
+
     def relay_port(self, conn):
         uid = egress_direct_uid(conn)
         if uid is None or uid != egress_uid_of(self.conf["swap_user"]):
@@ -12407,7 +12610,30 @@ class Egress:
                 literal = str(ipaddress.ip_address(host))
             except ValueError:
                 pass
-            up = self.dial(port, first=literal, name=None if literal else host)
+            if literal is not None and not self._relay_allowed(literal, port):
+                self.name_flow(flow, host, port, "relay", egress_class(literal), verdict="block")
+                swap_say(conn, "403 Forbidden", "This destination is not permitted through the relay port.")
+                return conn.close()
+
+            rejected, had_allowed = [], []
+
+            def resolve_allowed(h):
+                allowed = []
+                for x in socket.getaddrinfo(h, port, type=socket.SOCK_STREAM):
+                    addr = x[4][0]
+                    if self._relay_allowed(addr, port):
+                        allowed.append(addr)
+                    else:
+                        rejected.append(addr)
+                had_allowed.extend(allowed)
+                return allowed
+
+            up = self.dial(port, first=literal, name=None if literal else host,
+                           resolve=None if literal else resolve_allowed)
+            if up is None and rejected and not had_allowed:
+                self.name_flow(flow, host, port, "relay", egress_class(rejected[0]), verdict="block")
+                swap_say(conn, "403 Forbidden", "This destination is not permitted through the relay port.")
+                return conn.close()
             cls = egress_class(up.getpeername()[0]) if up is not None else "public"
             if up is None:
                 self.name_flow(flow, host, port, "relay", cls)

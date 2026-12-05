@@ -1203,6 +1203,63 @@ class CentralVault(CentralFixture, unittest.TestCase):
                                                                   if k != "site"})):
             self.assertIn("not a valid model_grant statement",
                           self.refused("model_grant", statement=bad, signature=owner_sign(bad)))
+        # CEX-12a: anchored vault & onboard regexes must reject trailing newline with .match()
+        import onboard
+        self.assertIsNone(vault.GROUP_NAME.match("staff\n"))
+        self.assertIsNone(vault.AGENT_NAME.match("alice\n"))
+        self.assertIsNone(onboard.USER_RE.match("root\n"))
+        self.assertIsNone(onboard.GENERATION_RE.match("gen1\n"))
+        # AUD-06 (Z3 INV-14A/B): replacing a model_grant secret with a money/login/other-site secret must revoke it
+        ref_r = "bws://c9d0e1f2-7a8b-4c9d-9e0f-1a2b3c4d5e6f"
+        self.model_key(ref_r, self.GROK, title="GROK_REPLACE_KEY")
+        self.assertEqual(self.granted(model_grant(ref_r, self.GROK, T1))["saved"], "new")
+        self.assertEqual(self.ask("seal", login=ref_r, machine="vps")["recipient"], R1)
+        stripe_val = {"password": "sk_" + "live_" + "4eC39HqLyjWDarjtT1zdp7dc", "url": self.GROK}
+        self.ask("intake", **self.replace_fields(stripe_val, T2, ref=ref_r, title="GROK_REPLACE_KEY", item="api_key"))
+        self.assertIn("has signed no grant of this secret", self.refused("seal", login=ref_r, machine="vps"))
+        ref_l = "bws://d0e1f2a3-8b9c-4d0e-9f0a-2b3c4d5e6f7a"
+        self.model_key(ref_l, self.GROK, title="GROK_LOGIN_KEY")
+        self.assertEqual(self.granted(model_grant(ref_l, self.GROK, T1))["saved"], "new")
+        login_val = dict(LOGIN, url=self.GROK)
+        self.ask("intake", **self.replace_fields(login_val, T2, ref=ref_l, title="GROK_LOGIN_KEY"))
+        self.assertIn("has signed no grant of this secret", self.refused("seal", login=ref_l, machine="vps"))
+        # Origin-change replace revokes model_grant; URL-less rotation of a non-money key keeps it via kept_address
+        ref_o = "bws://e1f2a3b4-9c0d-4e1f-8a0b-3c4d5e6f7a8b"
+        self.model_key(ref_o, self.GROK, title="GROK_ORIGIN_KEY")
+        self.assertEqual(self.granted(model_grant(ref_o, self.GROK, T1))["saved"], "new")
+        self.ask("intake", **self.replace_fields({"password": "rotated-grok-key-value"}, T2, ref=ref_o,
+                                                 title="GROK_ORIGIN_KEY", item="api_key"))
+        self.assertEqual(self.ask("seal", login=ref_o, machine="vps")["recipient"], R1)
+        self.ask("intake", **self.replace_fields({"password": "other-site-key", "url": "https://api.example.com"},
+                                                 T3, ref=ref_o, title="GROK_ORIGIN_KEY", item="api_key"))
+        self.assertIn("has signed no grant of this secret", self.refused("seal", login=ref_o, machine="vps"))
+        # Adding a DOOR_MACHINE grant AFTER a model_grant revokes the model_grant (even if pooled)
+        ref_d = "bws://f2a3b4c5-0d1e-4f2a-9b1c-4d5e6f7a8b9c"
+        self.model_key(ref_d, self.GROK, title="GROK_DOOR_KEY")
+        self.assertEqual(self.granted(model_grant(ref_d, self.GROK, T1))["saved"], "new")
+        p_stmt = pooled(ref_d, T1)
+        self.ask("pool", statement=p_stmt, signature=owner_sign(p_stmt))
+        d_stmt = grant(ref_d, "door", "door", T2)
+        self.ask("grant", statement=d_stmt, signature=owner_sign(d_stmt))
+        self.assertIn("has signed no grant of this secret", self.refused("seal", login=ref_d, machine="vps"))
+        # Retiring a site from MODEL_SITES fails closed in seal() for that site only, without wiping other model_grants
+        ref_ret = "bws://a3b4c5d6-1e2f-4a3b-8c2d-5e6f7a8b9c0d"
+        self.model_key(ref_ret, self.GROK, title="GROK_RETIRE_KEY")
+        self.assertEqual(self.granted(model_grant(ref_ret, self.GROK, T1))["saved"], "new")
+        with patch.object(vault, "MODEL_SITES", tuple(s for s in vault.MODEL_SITES if s != self.GROK)):
+            self.assertIn("no valid grant", self.refused("seal", login=ref_ret, machine="vps"))
+        # Corrupt model_grants.json fails closed in seal() rather than upgrading model_grants to unrestricted grants
+        mg_path = vault.beside(self.conf, vault.MODEL_GRANTS)
+        good_mg = Path(mg_path).read_text()
+        Path(mg_path).write_text("{corrupt")
+        try:
+            self.assertIn("model_grants", self.refused("seal", login=ref_ret, machine="vps"))
+        finally:
+            Path(mg_path).write_text(good_mg)
+        # Owner plain grant supersedes model_grant cleanly
+        plain_g = grant(ref_ret, "vps", "vps", T2)
+        self.ask("grant", statement=plain_g, signature=owner_sign(plain_g))
+        self.assertNotIn(ref_ret, vault.held_model_grants(self.conf)["grants"])
 
     def test_a_model_grant_gives_no_secret_but_a_key_of_its_providers_site(self):
         """The typed model-key grant: a hub that is broken into names any secret as an account's key, and the owner's

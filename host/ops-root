@@ -403,7 +403,7 @@ def check_paths(args, name, n):
     """The paths of same, covers and drop: never a protected or a hidden one, and never one path two times."""
     if len(args) != n or any(not a.startswith("/") or "\0" in a for a in args):
         raise Refused(f"{name} takes {n} absolute paths")
-    paths = [os.path.normpath(a) for a in args]
+    paths = [norm_abs(a) for a in args]
     for path in paths:
         guarded(path, name)
     if n == 2 and paths[0] == paths[1]:
@@ -416,6 +416,12 @@ def check_timer(args):
     if word not in ("arm", "cancel", "status"):
         raise Refused("timer takes arm, cancel or status")
     return [word]
+
+
+def norm_abs(path):
+    """Normal POSIX absolute path: collapses leading multiple slashes (POSIX normpath keeps '//')."""
+    norm = os.path.normpath(path)
+    return "/" + norm.lstrip("/") if norm.startswith("/") else norm
 
 
 def check_exec(args):
@@ -436,15 +442,32 @@ def check_exec(args):
     if program == "nginx" and any(a in ("-T", "-c", "-g", "-p") or a.startswith(("-T", "-c", "-g", "-p"))
                                    for a in args[1:]):
         raise Refused("nginx runs here without -T, -c, -g and -p")
+    proc_re = re.compile(r"(?:^|/)proc/[^/]+/(?:task/[^/]+/)?(environ|mem|maps|fd|root|cwd|cmdline|auxv)(?:/|\Z)|"
+                         r"(?:^|/)proc/kcore(?:/|\Z)")
     for a in args[1:]:
-        path = a.split("=", 1)[1] if a.startswith("-") and "=" in a else a
-        if "/proc/" in path and re.search(r"/proc/[^/]+/(environ|mem|maps|fd|root|cwd|cmdline|auxv)|/proc/kcore", path):
-            raise Refused("a process's environment, memory and files are never read")
-        if path.startswith("/") and protected(path):
-            raise Refused(f"{path} is protected on this host")
-        if path.startswith("/") and any(path == h or path.startswith(h.rstrip("/") + "/") for h in hidden_paths()):
-            raise Refused(f"{path} is an app tree or a secret path, which nothing in the box reads: copies go to "
-                          f"{BACKUPS}, and a root script that needs the path is the run form")
+        cands = []
+        if a.startswith("-") and "=" in a:
+            cands.append(a.split("=", 1)[1])
+        elif a.startswith("-"):
+            if "/" in a:
+                slash = a.index("/")
+                if a.startswith("--"):
+                    cands.append(a[slash:])
+                else:
+                    for k in range(1, slash + 1):
+                        cands.append(a[k:])
+        else:
+            cands.append(a)
+        for path in cands:
+            norm = norm_abs(path) if path.startswith("/") else (norm_abs("/" + path) if "/" in path else path)
+            if any(proc_re.search(p) for p in (path, norm)):
+                raise Refused("a process's environment, memory and files are never read")
+            if "/" in path:
+                if protected(norm):
+                    raise Refused(f"{path} is protected on this host")
+                if any(norm == h or norm.startswith(h.rstrip("/") + "/") for h in hidden_paths()):
+                    raise Refused(f"{path} is an app tree or a secret path, which nothing in the box reads: copies go to "
+                                  f"{BACKUPS}, and a root script that needs the path is the run form")
     return list(args)
 
 
@@ -462,7 +485,7 @@ def check_file(args):
     if len(args) != 3:
         raise Refused("file takes the path, the mode (like 0644) and the owner (like root or root:adm)")
     path, mode_text, owner = args
-    if not path.startswith("/") or os.path.normpath(path) != path or path.endswith("/"):
+    if not path.startswith("/") or path.startswith("//") or os.path.normpath(path) != path or path.endswith("/"):
         raise Refused(f"{path!r} is not a normal absolute path")
     if not re.fullmatch(r"0?[0-7]{3}", mode_text) or int(mode_text, 8) & 0o7000:
         raise Refused("the mode is three octal digits, with no setuid, setgid or sticky bit")
@@ -476,7 +499,7 @@ def check_file(args):
 def protected(path):
     """True when the path, or where it really leads, is one that no install and no exec command writes; also a path
     under where a protected folder really leads (a protected folder that a link made point elsewhere)."""
-    names = {os.path.normpath(path)}
+    names = {norm_abs(path)}
     with contextlib.suppress(OSError):
         names.add(os.path.realpath(P(path))[len(ROOT):] if ROOT else os.path.realpath(path))
     for name in names:
@@ -562,13 +585,13 @@ def real(path):
     try:
         return os.path.realpath(P(path))[len(ROOT):] if ROOT else os.path.realpath(path)
     except OSError:
-        return os.path.normpath(path)
+        return norm_abs(path)
 
 
 def hidden(path):
     "True when the path, or where it really leads, is an app tree or a secret path of this host."
     return any(name == h or name.startswith(h.rstrip("/") + "/")
-               for name in (os.path.normpath(path), real(path)) for h in hidden_paths())
+               for name in (norm_abs(path), real(path)) for h in hidden_paths())
 
 
 def guarded(path, name):
@@ -1102,7 +1125,8 @@ def check_place(args):
     if len(args) != 3:
         raise Refused("place takes the file, the variable's name and the sha256 of its old value")
     path, name, old = args
-    if not path.startswith("/") or os.path.normpath(path) != path or protected(path):
+    if not path.startswith("/") or path.startswith("//") or os.path.normpath(path) != path or path.endswith("/") or \
+            protected(path):
         raise Refused(f"{path!r} is not a file that a key is placed in")
     if not re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", name) or not SHA256.fullmatch(old):
         raise Refused("the name is like B2_ACCOUNT_KEY, and the old value is its sha256")
@@ -2332,6 +2356,45 @@ def look_scrub_text(text, keep_length=False):
     return LOOK_KV_RE.sub(scrub_kv, text)
 
 
+LOOK_BINARY_MAGIC = (
+    b"\x7fELF", b"\x89PNG\r\n\x1a\n", b"\x1f\x8b\x08", b"PK\x03\x04", b"\xff\xd8\xff",
+    b"GIF87a", b"GIF89a", b"\xfd7zXZ\x00", b"\x28\xb5\x2f\xfd",
+    b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xfe\xed\xfa\xce", b"\x00asm",
+)
+
+
+def _open_dir_nofollow(path):
+    """Open directory under ROOT component-by-component with O_DIRECTORY | O_NOFOLLOW."""
+    parts = [p for p in path.split("/") if p]
+    if any(p in (".", "..") for p in parts):
+        raise OSError(errno.EINVAL, "invalid path")
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    base = ROOT or "/"
+    dfd = os.open(base, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
+    try:
+        for seg in parts:
+            nxt = os.open(seg, dir_flags, dir_fd=dfd)
+            old, dfd = dfd, nxt
+            os.close(old)
+        return dfd
+    except Exception:
+        os.close(dfd)
+        raise
+
+
+def _open_nofollow(path, flags):
+    """Open regular file under ROOT component-by-component with O_NOFOLLOW on every directory and leaf."""
+    parts = [p for p in path.split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        raise OSError(errno.EINVAL, "invalid path")
+    parent_path = "/" + "/".join(parts[:-1])
+    dfd = _open_dir_nofollow(parent_path)
+    try:
+        return os.open(parts[-1], flags | os.O_NOFOLLOW, dir_fd=dfd)
+    finally:
+        os.close(dfd)
+
+
 def look_scrub_bytes(data, keep_length=False):
     """Scrub UTF-8 / Latin-safe text bytes with surrogateescape round-tripping."""
     if not data:
@@ -2863,7 +2926,7 @@ class LookFuse:
             if kind != "REG":
                 return 0, self._alloc_handle(("buf", b""), open_flags=1)
             open_flags_os = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
-            fd = os.open(P(path), open_flags_os)
+            fd = _open_nofollow(path, open_flags_os)
             try:
                 fst = os.fstat(fd)
                 if (not stat.S_ISREG(fst.st_mode) or
@@ -2884,8 +2947,8 @@ class LookFuse:
                         os.close(fd)
                         fd = -1
                         return 0, self._alloc_handle(("buf", cached), open_flags=1)
-                head = os.pread(fd, min(8192, fst.st_size), 0)
-                if b"\0" in head:
+                head = os.pread(fd, min(64, fst.st_size), 0)
+                if head.startswith(LOOK_BINARY_MAGIC):
                     return 0, self._alloc_handle(("fd", fd, False), open_flags=0)
                 if fst.st_size <= LOOK_SCRUB_MAX:
                     with self.lock:
@@ -2899,7 +2962,7 @@ class LookFuse:
                             chunks.append(part)
                             pos += len(part)
                         raw_bytes = b"".join(chunks)
-                        if b"\0" in raw_bytes[:8192]:
+                        if raw_bytes.startswith(LOOK_BINARY_MAGIC):
                             return 0, self._alloc_handle(("fd", fd, False), open_flags=0)
                         os.close(fd)
                         fd = -1
@@ -2958,26 +3021,32 @@ class LookFuse:
             if kind == "DIR":
                 cap = min(LOOK_ENTRIES, LOOK_FUSE_DIR_MAX)
                 try:
-                    with os.scandir(P(path)) as it:
-                        entries = sorted(itertools.islice(it, cap + 1), key=lambda e: e.name)
+                    dfd = _open_dir_nofollow(path)
+                    try:
+                        with os.scandir(dfd) as it:
+                            raw_entries = sorted(itertools.islice(it, cap + 1), key=lambda e: e.name)
+                            entries = [(e.name, e.is_symlink(), e.is_dir(follow_symlinks=False))
+                                       for e in raw_entries[:cap]] if len(raw_entries) <= cap else None
+                    finally:
+                        os.close(dfd)
                 except OSError:
                     entries = []
-                if len(entries) <= cap:
-                    for e in entries[:cap]:
-                        cpath = ("/" + e.name) if path == "/" else (path + "/" + e.name)
+                if entries is not None:
+                    for ename, is_lnk, is_dir in entries:
+                        cpath = ("/" + ename) if path == "/" else (path + "/" + ename)
                         if cpath == LOOK_RUN or cpath.startswith(LOOK_RUN + "/"):
                             continue
-                        if e.is_symlink():
+                        if is_lnk:
                             ckind, _ = self._classify(cpath)
                             if ckind == "ENOENT":
                                 continue
                             dtype = 4 if ckind in ("DIR", "EMPTY_DIR", "DOCKER_ANC") else 10 if ckind == "SYMLINK" else 8
-                        elif e.is_dir(follow_symlinks=False):
+                        elif is_dir:
                             dtype = 4
                         else:
                             dtype = 8
                         ino = (hash(cpath) & 0x7FFFFFFFFFFFFFFF) or 2
-                        items.append((e.name, dtype, ino))
+                        items.append((ename, dtype, ino))
             return 0, self._alloc_handle(("dir", items), open_flags=0)
         if opcode == 28:            # FUSE_READDIR
             if len(body) < FUSE_READ_IN.size:
@@ -3548,6 +3617,8 @@ def do_passwd_lock(req, data):
 @form("file", kind="own", help="install a file: its bytes on stdin, with their sha256")
 def do_file(req, data):
     path, mode_text, owner = req["args"]
+    if not path.startswith("/") or path.startswith("//") or os.path.normpath(path) != path or path.endswith("/"):
+        raise Refused(f"{path!r} is not a normal absolute path")
     if data is None or len(data) > FILE_MAX:
         raise Refused(f"a file install takes 1 MiB at most, on stdin")
     if not SHA256.fullmatch(str(req.get("sha256") or "")) or hashlib.sha256(data).hexdigest() != req["sha256"]:
@@ -3555,10 +3626,12 @@ def do_file(req, data):
     parent = os.path.dirname(path)
     if not os.path.isdir(P(parent)) or os.path.islink(P(path)):
         raise Refused(f"{parent} is no folder here, or {path} is a link")
-    if protected(path) or protected(os.path.realpath(P(parent))[len(ROOT):] + "/" + os.path.basename(path)):
+    real_parent = os.path.realpath(P(parent))[len(ROOT):] if ROOT else os.path.realpath(parent)
+    real_path = real_parent.rstrip("/") + "/" + os.path.basename(path)
+    if protected(path) or protected(real_path):
         raise Refused(f"{path} is protected: no file install writes it")
     said = ""
-    if any(path == p.rstrip("/") or path.startswith(p) for p in TIMED_PATHS):
+    if any(target == p.rstrip("/") or target.startswith(p) for target in (path, real_path) for p in TIMED_PATHS):
         said = arm_timer() + "\n"
     user, _, group = owner.partition(":")
     try:
@@ -3573,7 +3646,7 @@ def do_file(req, data):
                 f.write(data)
             os.chown(temp, uid, gid)
             os.chmod(temp, int(mode_text, 8))
-            if parent.rstrip("/") == "/etc/sudoers.d":
+            if "/etc/sudoers.d" in (parent.rstrip("/"), real_parent.rstrip("/")):
                 status, out = run(["visudo", "-c", "-q", "-f", temp])
                 if status != 0:
                     raise Refused("visudo refused this sudoers file:\n" + out)
@@ -4202,30 +4275,79 @@ VHOST_REFUSED = ("fastcgi_pass", "uwsgi_pass", "scgi_pass", "grpc_pass", "memcac
 VHOST_PATHS = ("client_body_temp_path", "proxy_temp_path", "fastcgi_temp_path", "uwsgi_temp_path",
                "scgi_temp_path", "auth_basic_user_file", "ssl_certificate", "ssl_certificate_key",
                "ssl_trusted_certificate", "ssl_client_certificate", "ssl_dhparam", "ssl_password_file")
-VHOST_TOKEN = re.compile(r'#[^\n]*|"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\'|[{};]|[^\s{};"\']+')
 HOSTNAME = re.compile(r"(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
 
 
 def nginx_directives(text):
     """[(name, args, blocks)] of every directive of an nginx text, at any depth, where blocks names the blocks that
-    hold it; None when its braces or semicolons do not close. Quotes are taken off the arguments."""
+    hold it; None when its braces or semicolons do not close or quoting/escaping is ambiguous. Strict ASCII scanner
+    matching ngx_conf_read_token: quotes only begin at token boundaries (never on directive names), must close before
+    whitespace/delimiter, and unquoted tokens hold no quotes or ambiguous backslashes."""
     out, words, stack = [], [], []
-    for token in VHOST_TOKEN.findall(text):
-        if token.startswith("#"):
+    i, n = 0, len(text)
+    ws = " \t\r\n"
+    delims = ws + ";{}"
+    quoted_esc = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "'": "'", "\\": "\\"}
+    unquoted_bad_esc = delims + "\"'\\#trn"
+    while i < n:
+        ch = text[i]
+        if ch in ws:
+            i += 1
             continue
-        if token in (";", "{"):
+        if ch == "#":
+            j = text.find("\n", i)
+            i = n if j < 0 else j + 1
+            continue
+        if ch in (";", "{"):
             if not words:
                 return None
-            out.append((words[0], [w[1:-1] if w[:1] in "\"'" else w for w in words[1:]], tuple(stack)))
-            if token == "{":
+            out.append((words[0], words[1:], tuple(stack)))
+            if ch == "{":
                 stack.append(words[0])
             words = []
-        elif token == "}":
+            i += 1
+            continue
+        if ch == "}":
             if words or not stack:
                 return None
             stack.pop()
-        else:
-            words.append(token)
+            i += 1
+            continue
+        if ch in "\"'":
+            if not words:           # quoted directive names are refused outright
+                return None
+            quote = ch
+            i += 1
+            buf = []
+            while i < n and text[i] != quote:
+                if text[i] == "\\":
+                    if i + 1 >= n:
+                        return None
+                    esc = text[i + 1]
+                    buf.append(quoted_esc[esc] if esc in quoted_esc else "\\" + esc)
+                    i += 2
+                else:
+                    buf.append(text[i])
+                    i += 1
+            if i >= n or text[i] != quote:
+                return None
+            i += 1
+            if i < n and text[i] not in delims:
+                return None         # trailing characters glued onto closing quote
+            words.append("".join(buf))
+            continue
+        # Unquoted token: reject quotes unconditionally; allow regex escapes (e.g. \. or \/) in args only
+        start = i
+        while i < n and text[i] not in delims:
+            if text[i] in "\"'":
+                return None
+            if text[i] == "\\":
+                if not words or i + 1 >= n or text[i + 1] in unquoted_bad_esc:
+                    return None
+                i += 2
+                continue
+            i += 1
+        words.append(text[start:i])
     return out if not words and not stack else None
 
 

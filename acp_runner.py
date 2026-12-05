@@ -630,6 +630,8 @@ class Client:
     def call(self, method, params, timeout=None, stop=None):
         """The result of one request. Raises Failed with the agent's own error object, Ended when its process ended,
         and TimeoutError when the wait was given up."""
+        if stop is not None and stop():
+            raise TimeoutError(f"{method} was given up")
         with self.lock:
             self.next_id += 1
             ident = self.next_id
@@ -639,7 +641,7 @@ class Client:
         deadline = None if timeout is None else time.monotonic() + timeout
         while True:
             try:
-                message = waiter.get(timeout=0.5)
+                message = waiter.get(timeout=0.1)
                 break
             except queue.Empty:
                 if deadline is not None and time.monotonic() > deadline:
@@ -744,6 +746,9 @@ class Runner:
         self.unlisted = unlisted if unlisted is not None else threading.Event()
         self.cancelled_at = None
         self.turn_cancel = None         # monotonic time of a cancel of the turn that runs (cancel_turn)
+        self._in_turn = False           # True only while session/prompt is in flight (AUD-10)
+        self._sig_stop = False          # lock-free flag set by SIGTERM/SIGHUP signal handler (AUD-10)
+        self._sig_cancel_turn = False   # lock-free flag set by SIGINT signal handler (AUD-10)
         self.state = state or runner_io.State(None, "acp")
         self.log = log or runner_io.RingLog(None)
         self.client = self.sid = None
@@ -802,25 +807,53 @@ class Runner:
         return {"outcome": {"outcome": "selected", "optionId": chosen["optionId"]}} if chosen else \
             {"outcome": {"outcome": "cancelled"}}
 
-    def cancel(self, *_):
+    def _flush_signals(self):
+        """Process deferred lock-free signal flags on a normal thread (never inside a signal handler)."""
+        if self._sig_stop:
+            self._sig_stop = False
+            self.cancel()
+        if self._sig_cancel_turn:
+            self._sig_cancel_turn = False
+            self.cancel_turn()
+
+    def _wait_settle(self, seconds):
+        deadline = time.monotonic() + seconds
+        while not self.stopping.is_set():
+            self._flush_signals()
+            if self.stopping.is_set():
+                return
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return
+            self.stopping.wait(min(0.1, left))
+
+    def cancel(self, signum=None, *_):
         """A closed window (SIGTERM, SIGHUP): cancel the turn; run() then ends the agent and exits. Ctrl-C and the
         helper's cancel (the owner's Stop of a chat) end the turn only, and the session stays for the next message, a
         standing session's too (cancel_turn; the chat and files read of piece 1: until then a Stop ended the whole
-        chat)."""
+        chat). When called as a signal handler (signum is not None), only sets a lock-free flag so main-thread
+        self.client.lock cannot self-deadlock (AUD-10)."""
+        if signum is not None:
+            self._sig_stop = True
+            return
         if not self.stopping.is_set():
             self.stopping.set()
             self.cancelled_at = time.monotonic()
             self.end_turn()
 
-    def cancel_turn(self, *_):
+    def cancel_turn(self, signum=None, *_):
         """A cancel of the helper's (chat_stop, a Pause) or Ctrl-C: the turn that runs ends with session/cancel, and the
-        session stays for the next line."""
+        session stays for the next line. Lock-free when invoked as a signal handler (signum is not None)."""
+        if signum is not None:
+            self._sig_cancel_turn = True
+            return
         if self.stopping.is_set():
             return
-        if self.state.data.get("state") != "running":
+        if not self._in_turn:
             self.log.write("cancel", text="no turn was running")
             return
-        self.turn_cancel = time.monotonic()
+        if self.turn_cancel is None:
+            self.turn_cancel = time.monotonic()
         self.log.write("cancel", text="session/cancel requested")
         self.end_turn()
 
@@ -832,6 +865,7 @@ class Runner:
                 pass
 
     def given_up(self):
+        self._flush_signals()
         if self.turn_cancel is not None and time.monotonic() - self.turn_cancel > 10:
             self.stopping.set()             # the program did not end its turn: the session ends with the runner
             self.cancelled_at = self.cancelled_at or self.turn_cancel
@@ -1036,7 +1070,12 @@ class Runner:
     def turn(self, text):
         """One prompt: its stop reason for the result record. A failed prompt is a record with its cause, and the
         turn's stop reason is then `error`."""
+        self._flush_signals()
+        if self.stopping.is_set():
+            return "cancelled"
         self.limited = False
+        self.turn_cancel = None
+        self._in_turn = True
         try:
             result = self.client.call("session/prompt", {"sessionId": self.sid, "prompt": [
                 {"type": "text", "text": text}]}, stop=self.given_up)
@@ -1046,12 +1085,15 @@ class Runner:
             if not self.limited:
                 self.records.add(self.adapter.failure(e.error))
             return "error"
+        finally:
+            self._in_turn = False
         spent = self.adapter.usage(result, self.current) if self.usage else None
         if spent:
             self.usage.add(spent, self.current)
         return "error" if self.limited else STOPS.get(result.get("stopReason"), "error")
 
     def run(self):
+        self._flush_signals()
         folder = self.adapter.folder(self.home) if self.home else None
         if folder and not os.path.isdir(folder):
             # The helper makes the session's own folder new, with its files, before the window starts. Without it
@@ -1063,6 +1105,13 @@ class Runner:
             return 1
         if self.keep and not self.hold_keep():
             return 1                    # stopped while an earlier runner of the conversation still held its keep
+        self._flush_signals()
+        if self.stopping.is_set():
+            self.state.set(state="ended")
+            self.close_keep()
+            if self.home:
+                self.adapter.remove(self.home)
+            return 0
         if self.resume:
             # only the conversation of its keep, held to its manifest, into the new folder (acp_programs.KEEP_MOST)
             try:
@@ -1088,6 +1137,15 @@ class Runner:
                 self.close_keep()
                 print(f"Fleet: {words}", flush=True)
                 return 1
+        self._flush_signals()
+        if self.stopping.is_set():
+            if hasattr(child, "close"):
+                child.close()
+            self.state.set(state="ended")
+            self.close_keep()
+            if self.home:
+                self.adapter.remove(self.home)
+            return 0
         try:
             self.client = Client(self.argv, self.cwd, self.update, self.request, env=env,
                                  on_notice=self.adapter.notified, child=child)
@@ -1098,7 +1156,9 @@ class Runner:
         # that hangs; a stop or the agent's own exit ends the wait.
         print("Fleet: waiting for the agent to start", flush=True)
         # the helper's word that no listing came ends a start that still waits for the program, too
-        gone = lambda: self.stopping.is_set() or self.unlisted.is_set() or self.client.proc.poll() is not None
+        def gone():
+            self._flush_signals()
+            return self.stopping.is_set() or self.unlisted.is_set() or self.client.proc.poll() is not None
         try:
             try:
                 head, effort = self.start(gone)
@@ -1131,7 +1191,7 @@ class Runner:
                     if self.next_line(until=self.unlisted) is None:
                         text = None
                     elif self.adapter.settle:
-                        self.stopping.wait(self.adapter.settle)     # the program's own last step has no sign
+                        self._wait_settle(self.adapter.settle)     # the program's own last step has no sign
                 if self.unlisted.is_set():
                     raise Unlisted(acp_programs.NO_LISTING_CAUSE)
             except (Refused, Failed, Ended, TimeoutError, Unlisted, KeyError, OSError, ValueError) as e:
@@ -1159,6 +1219,7 @@ class Runner:
                 print(f"Fleet: {words}", flush=True)
                 return 1
             self.state.set(session=str(self.session or self.sid)[:80])
+            self._flush_signals()
             if self.prompt is None and not self.stopping.is_set():
                 # a standing session with no first prompt: the helper's first line is its first prompt
                 self.records.send()
@@ -1169,11 +1230,17 @@ class Runner:
                 if shown is not None and self.adapter.first_prompt_waits and self.adapter.settle:
                     # the helper typed it at the listing (fleet.Helper.first_line_due), and the program's own last step
                     # has no sign, after a resume too
-                    self.stopping.wait(self.adapter.settle)
+                    self._wait_settle(self.adapter.settle)
                 text = shown if shown is None or not head else head + "\n\n" + shown
-            while text is not None and not self.stopping.is_set():
+            while text is not None:
+                self._flush_signals()
+                if self.stopping.is_set():
+                    break
                 self.records.add({"type": "user_message", "text": shown[:4000]})
                 self.records.send()
+                self._flush_signals()
+                if self.stopping.is_set():
+                    break
                 self.state.set(state="running")
                 self.log.write("prompt", text=shown, bytes=len(text.encode("utf-8")))
                 print("Fleet: the agent is working. Ctrl-C stops the turn.", flush=True)
@@ -1290,6 +1357,9 @@ class Runner:
             return False
         printed = False
         while not self.stopping.is_set():
+            self._flush_signals()
+            if self.stopping.is_set():
+                break
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 self.keep_lock = fd
@@ -1321,8 +1391,11 @@ class Runner:
         Lines that waited while a turn ran each asked for a read, so one turn reads them all. until: a
         threading.Event that ends the wait with None, as a stop does."""
         while not self.stopping.is_set() and not (until is not None and until.is_set()):
+            self._flush_signals()
+            if self.stopping.is_set():
+                return None
             try:
-                line = self.lines.get(timeout=0.5)
+                line = self.lines.get(timeout=0.1)
             except queue.Empty:
                 continue
             if line is None:
