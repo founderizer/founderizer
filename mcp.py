@@ -3,9 +3,9 @@
 Only hub.py imports it. Python standard library only. It does three things for a remote server: it finds the server's
 OAuth endpoints (RFC 9728 and RFC 8414), it registers the hub as a client (RFC 7591) and it gets and refreshes the
 owner's tokens (OAuth 2.1 with PKCE). It also asks a server for its tools, so that the owner sees what a connected
-server gives. No redirect is followed, every address must be https (http only on 127.0.0.1), and each endpoint must be
-on the host of its own authorization server: a token goes to no other host. Tests: test_mcp_api.py, against a stand-in
-MCP server.
+server gives. No redirect is followed, every address must be https (http only on 127.0.0.1), and each endpoint that the
+hub calls must be on the host of its own authorization server: a token goes to no other host. Tests: test_mcp_api.py,
+against a stand-in MCP server.
 """
 
 import base64
@@ -29,6 +29,10 @@ TOOLS_MAX = 200                     # the most tool names that the hub keeps
 LIFE = 400 * 24 * 3600              # the longest access-token life that the hub takes from a server (400 days)
 LOST = "the answer of the MCP server was lost: the request can have reached it"
 GRANTS = ("authorization_code", "refresh_token")
+# The hub's public client, where a server takes such an address. On the platform: an outside server reads it, and
+# founderizer.com is the marketing site (test_platform_address). Under /.well-known/, which the platform's nginx sends
+# to its app: it answers 404 for a path that its list does not name.
+CLIENT = "https://platform.founderizer.com/.well-known/founderizer-mcp-client.json"
 NO_OAUTH = "this MCP server has no OAuth metadata"      # a server that needs no Connect (hub: why "no_oauth")
 
 
@@ -234,7 +238,7 @@ def _json(method, url, access=None, body=None, form=None, headers=None, expect_i
     except ValueError:
         answer = None
     if not isinstance(answer, dict):
-        raise McpError("the MCP server gave no JSON answer")
+        raise McpError("the MCP server gave no JSON answer", status=200)
     return answer, got
 
 
@@ -315,12 +319,29 @@ def _challenge(url, unsure=None):
     return (answer or None), scopes
 
 
-def discover(url):
+def _page_of(page, issuer, site):
+    """True when the consent page `page`, on another host than its authorization server `issuer`, is that server's own:
+    both hosts are of one site (site: the registrable domain of a host), and the page's host has no OAuth metadata, so
+    it is no authorization server of its own. Many customers can share one site (<name>.odoo.com): a false server on
+    such a name could name another customer's consent page, and get the code that the owner's yes gives there. A host
+    that answers each path with its own web page (200) has no metadata either; one that does not answer now may."""
+    hosts = _host(page), _host(issuer)          # plain names only: a browser reads a backslash as the end of the host
+    if not (all(re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)+", h) for h in hosts) and site(hosts[0]) == site(hosts[1])):
+        return False
+    root, unsure = f"https://{urllib.parse.urlsplit(page).netloc}", []
+    return not (_metadata(root, "oauth-authorization-server", unsure) or _metadata(root, "openid-configuration", unsure)
+                or any(e.status != 200 for e in unsure))
+
+
+def discover(url, site=None):
     """The OAuth endpoints of one MCP server: {issuer, authorization_endpoint, token_endpoint, registration_endpoint,
-    scopes, resource}. The server names its authorization servers (RFC 9728, at its well-known path or in a 401
-    WWW-Authenticate resource_metadata pointer on the same host); without that document the server's own host is the
-    authorization server, as a server that protects itself. Every endpoint must be on the host of its authorization
-    server, so the hub sends a secret or a token to no other host."""
+    scopes, resource, takes_metadata (the address of a metadata document is a client there)}. The server names its
+    authorization servers (RFC 9728, at its well-known path or in a 401 WWW-Authenticate resource_metadata pointer on
+    the same host); without that document the server's own host is the authorization server, as a server that protects
+    itself. Every endpoint must be on the host of its authorization server, so the hub sends a secret or a token to no
+    other host. Only the consent page, which the owner's browser opens and which gets no secret, may be on another https
+    host, such as app.example.com for mcp.example.com (_page_of). The resource is on the server's own host, or None: a
+    token for another service must not come to this server (RFC 9728, 3.3)."""
     if not address(url):
         raise McpError("the address of the MCP server must be https (http only on 127.0.0.1)")
     unsure = []         # an outage of the resource's document too: it may name an authorization server elsewhere
@@ -341,6 +362,9 @@ def discover(url):
     for key in ("authorization_endpoint", "token_endpoint", "registration_endpoint"):
         value = found.get(key)
         ends[key] = address(value, host=host) if isinstance(value, str) else None
+    page = address(found.get("authorization_endpoint"))
+    if not ends["authorization_endpoint"] and page and site and _page_of(page, issuer, site):
+        ends["authorization_endpoint"] = page
     if not ends["authorization_endpoint"] or not ends["token_endpoint"]:
         raise McpError(f"this MCP server gives no authorization and token endpoint on {host}")
     grants = found.get("grant_types_supported")
@@ -349,8 +373,9 @@ def discover(url):
     scopes = [s for s in challenge_scopes or resource.get("scopes_supported") or found.get("scopes_supported") or []
               if isinstance(s, str) and s and not any(c.isspace() for c in s)][:20]
     return dict(ends, issuer=issuer, scopes=scopes,
+                takes_metadata=found.get("client_id_metadata_document_supported") is True,
                 grants=[g for g in grants if isinstance(g, str)] if isinstance(grants, list) else [],
-                resource=resource.get("resource") if address(str(resource.get("resource") or "")) else None)
+                resource=address(str(resource.get("resource") or ""), host=_host(url)))
 
 
 def register(endpoint, redirect_uri, name="Founderizer", scopes=(), grants=()):

@@ -139,6 +139,48 @@ class McpApiTest(unittest.TestCase):
         self.assertIn("does not take an authorization code", str(self.refused(mcp.discover, self.s.url)))
         self.assertIn("must be https", str(self.refused(mcp.discover, "http://mcp.example.com/")))
 
+    def test_the_consent_page_may_be_on_another_host_of_the_same_site_and_no_endpoint_with_a_secret_may(self):
+        """Splendorize's server is on mcp.<its domain> and its consent page on app.<its domain>. A bug here refuses
+        such a server; or takes the page of another site, where a false server could collect the owner's yes for a
+        service of theirs; or sends a code and a token to another host."""
+        def found(**ends):
+            self.s.on("GET", "/.well-known/oauth-authorization-server", dict(
+                {"issuer": self.s.url, "authorization_endpoint": "https://app.example.com/mcp/authorize",
+                 "token_endpoint": self.s.url + "/t", "registration_endpoint": self.s.url + "/r"}, **ends))
+            return mcp.discover(self.s.url, site=sites.get)
+        sites = {"127.0.0.1": "example.com", "app.example.com": "example.com", "login.example.org": "example.org",
+                 "app.example.com\\.example.com": "example.com"}
+        real, own = mcp._metadata, {}       # own: what the page's host says of itself (nothing: 404)
+
+        def metadata(url, path, unsure=None):
+            if url != "https://app.example.com":
+                return real(url, path, unsure)
+            if isinstance(own.get(path), int):
+                unsure.append(mcp.McpError("no metadata", status=own[path]))
+                return None
+            return own.get(path)
+        self.enterContext(patch.object(mcp, "_metadata", metadata))
+        self.assertEqual(found()["authorization_endpoint"], "https://app.example.com/mcp/authorize")
+        self.assertIsNone(found(registration_endpoint="https://app.example.com/r")["registration_endpoint"])
+        for ends in ({"token_endpoint": "https://app.example.com/t"},
+                     {"authorization_endpoint": "https://login.example.org/authorize"},
+                     {"authorization_endpoint": "http://app.example.com/mcp/authorize"},
+                     # a browser opens app.example.com here, and Python reads a name of another site
+                     {"authorization_endpoint": "https://app.example.com\\.example.com/mcp/authorize"}):
+            self.assertIn("gives no authorization and token endpoint", str(self.refused(found, **ends)))
+        own["openid-configuration"] = 200               # a web page for each path
+        self.assertEqual(found()["authorization_endpoint"], "https://app.example.com/mcp/authorize")
+        own["openid-configuration"] = 500               # it does not answer now, so it may have a service of its own
+        self.assertIn("gives no authorization", str(self.refused(found)))
+        own["openid-configuration"] = {"issuer": "https://app.example.com"}     # another customer of a shared site,
+        self.assertIn("gives no authorization", str(self.refused(found)))       # with a service of its own there
+
+    def test_a_server_that_names_another_service_as_its_resource_gets_no_token_for_it(self):
+        self.metadata()
+        self.s.on("GET", "/.well-known/oauth-protected-resource",
+                  {"resource": "https://mail.example.com/mcp", "authorization_servers": [self.s.url]})
+        self.assertIsNone(mcp.discover(self.s.url + "/mcp")["resource"])        # the hub then asks for this server's
+
     # ---- the hub as a client of the server
     def test_the_hub_registers_itself_and_takes_a_public_client(self):
         self.s.on("POST", "/oauth/register", {"client_id": CLIENT, "client_id_issued_at": 1})

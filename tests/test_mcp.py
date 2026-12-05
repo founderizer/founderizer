@@ -796,6 +796,34 @@ class HubSide(OwnerAPI):
         self.assertEqual((code, done["connected"]), (200, True), done)
         self.assertEqual(hub.mcp_saved()[0]["servers"]["crm"]["client_id"], "own-client")
 
+    def test_a_server_that_takes_a_metadata_address_connects_with_no_registration(self):
+        """Odoo 20's server registers no client and takes the address of a client's public document (it says so in its
+        metadata); its consent page is on its app's host. A bug here leaves the owner with no way to connect it."""
+        self.oauth(register=False)
+        self.stand.on("GET", "/.well-known/oauth-authorization-server", {
+            "issuer": self.stand.url, "authorization_endpoint": "https://app.example.com/authorize",
+            "token_endpoint": self.stand.url + "/oauth/token", "client_id_metadata_document_supported": True})
+        self.crm()
+        with patch.object(mcp, "_page_of", lambda *_: True):
+            code, data = self.post("/ui/mcp/connect", name="crm", redirect_uri="http://127.0.0.1:53111/")
+        self.assertEqual(code, 200, data)
+        self.assertTrue(data["url"].startswith("https://app.example.com/authorize?client_id=" +
+                                               hub.urllib.parse.quote(mcp.CLIENT, safe="")), data["url"])
+        code, done = self.post("/ui/mcp/finish", state=data["state"], code=CODE)
+        self.assertEqual((code, done["connected"]), (200, True), done)
+        sent = form(self.stand.find("POST", "/oauth/token")[0])
+        self.assertEqual((sent["client_id"], "client_secret" in sent), (mcp.CLIENT, False))
+
+    def test_two_owners_of_names_under_one_public_suffix_are_no_one_site_for_the_consent_page(self):
+        """The real Public Suffix List, and none of it: a bug here takes a stranger's consent page (example.co.uk for
+        other.co.uk) as the server's own."""
+        with patch.object(mcp, "_metadata", lambda *_: None):
+            site = hub.mcp_site()
+            self.assertTrue(mcp._page_of("https://app.example.co.uk/a", "https://mcp.example.co.uk", site))
+            self.assertFalse(mcp._page_of("https://example.co.uk/a", "https://other.co.uk", site))
+        with patch.object(hub, "public_suffixes", lambda: (set(), set(), set())):
+            self.assertIsNone(hub.mcp_site())
+
     # ---- the tokens of a task session
     def test_a_task_session_gets_one_access_token_for_each_connected_server(self):
         self.oauth()

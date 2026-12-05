@@ -93438,6 +93438,12 @@ def registrable_domain(host):
     return ".".join(labels[-2:])
 
 
+def mcp_site():
+    """registrable_domain, for the consent page of an MCP server on another host (mcp.discover). None without the Public
+    Suffix List: each name of two labels would be one site then, also a shared one (github.io)."""
+    return registrable_domain if public_suffixes()[0] else None
+
+
 def egress_row(r, agents_here):
     """One row of a server's post, checked, or None."""
     if not isinstance(r, dict) or r.get("agent") not in agents_here:
@@ -100715,7 +100721,7 @@ def check_mcp_server(name, entry, agent=None, new=False):
         elif e.status in (401, 403) and made["auth"] == "oauth" and not access:
             has_oauth = None
             try:
-                mcp.discover(url)
+                mcp.discover(url, site=mcp_site())
                 has_oauth = True
             except mcp.McpError as de:
                 if de.why == "no_oauth":
@@ -117898,11 +117904,13 @@ class Handler(BaseHTTPRequestHandler):
             with MCP_LOCK:          # the newest Connect counts, also when an older one's server answers after it
                 MCP["turn"] = made["turn"] = MCP.get("turn", 0) + 1
             try:
-                found = mcp.discover(entry["url"])
+                found = mcp.discover(entry["url"], site=mcp_site())
             except mcp.McpError as e:      # why no_oauth: the app saves such a found server with no sign-in
                 raise Refusal(502, code="mcp_no_endpoints", names={"server": name, "reason": mcp_why(e)},
                               extra={"why": [e.why]} if e.why else None) from None
             client = made.get("client")
+            if not client and not found["registration_endpoint"] and found["takes_metadata"]:
+                client = {"client_id": mcp.CLIENT, "client_secret": None}       # PKCE protects it, as a registered one
             if not client:
                 if not found["registration_endpoint"]:
                     raise Refusal(409, f"the MCP server {name} registers no client itself: give the client_id of a "
