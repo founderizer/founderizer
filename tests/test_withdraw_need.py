@@ -306,6 +306,54 @@ class AcceptNamesItems(Withdraw):
         self.assertIn(f"T-{theirs} not accepted.", said)
         self.assertNotIn("Needs-you", said)
 
+    def check(self, tid, accepted, note):
+        said, error = hub.call_tool("manager", "check_result", {"task_id": f"T-{tid}", "accepted": accepted,
+                                                                "note": note})
+        self.assertFalse(error, said)
+        return said
+
+    def checked(self, tid):
+        row = hub.q1("SELECT accepted, check_note, checked_at FROM tasks WHERE id=?", (tid,))
+        return row["accepted"], row["check_note"], row["checked_at"]
+
+    def first_check(self):
+        """A completed task that the manager accepted a minute ago, with the note "First note"."""
+        tid = self.task()
+        hub.q("UPDATE tasks SET state='completed' WHERE id=?", (tid,))
+        self.assertEqual(self.check(tid, True, "First note"), f"T-{tid} accepted.")
+        hub.q("UPDATE tasks SET checked_at=checked_at-60 WHERE id=?", (tid,))
+        return tid
+
+    def test_a_second_check_with_the_same_verdict_writes_nothing_and_names_the_first(self):
+        """A second check_result with the first one's verdict keeps the first one's note and time, and names that
+        note. Bug: each repeat wrote its own note and time over the first, so the first check's reason was lost and
+        the history dated the check at the repeat."""
+        tid = self.first_check()
+        first = self.checked(tid)
+        self.assertEqual(self.check(tid, True, "Second note"),
+                         f'T-{tid} was already accepted with the note "First note": this check changed nothing, and '
+                         f'its note was not kept.')
+        self.assertEqual(self.checked(tid), first)
+
+    def test_a_second_check_with_the_other_verdict_names_the_check_that_it_replaces(self):
+        """A second check_result with the other verdict replaces the first and names its verdict and note; in a
+        person's session (b5-privacy.md, R3) a repeat names the verdict with no note. Bug: the reply read as a first
+        check, so the agent did not learn that it overturned an acceptance, nor its reason."""
+        tid = self.first_check()
+        before = self.checked(tid)[2]
+        self.assertEqual(self.check(tid, False, "Found a bug"),
+                         f'T-{tid} not accepted. It replaces the earlier check: accepted with the note "First note". '
+                         f'A finished task is never reopened: create a follow-up with create_task(..., '
+                         f'follows="T-{tid}") that says what to fix.')
+        accepted, note, at = self.checked(tid)
+        self.assertEqual((accepted, note), (0, "Found a bug"))
+        self.assertGreater(at, before)
+        with patch.object(hub, "apart_person", lambda agent, context=None: "pe-1"):
+            said = hub.t_check_result("manager", {"task_id": f"T-{tid}", "accepted": False, "note": "Again"})
+        self.assertTrue(said.startswith(f"T-{tid} was already not accepted: this check changed nothing, and its note "
+                                        f"was not kept. A finished task is never reopened"), said)
+        self.assertEqual(self.checked(tid), (accepted, note, at))
+
     def test_the_manager_s_rules_say_to_answer_the_question(self):
         with open("rules/manager.md") as f:
             self.assertIn("When an agent does that work first, answer the question yourself with what was done",

@@ -22653,6 +22653,18 @@ def t_check_result(agent, a):
                         f"Nothing to check.")
     if accepted:
         kpi_setup_unlinked(agent, t)
+    follow = (f"A finished task is never reopened: create a follow-up with create_task(..., follows=\"{tref(tid)}\") "
+              f"that says what to fix.")
+    replaced = ""
+    if t["accepted"] is not None:       # a second check: the first one's verdict, note and time stand unless it changes
+        shown = t["check_note"] if apart_person(agent) is None else ""     # b5-privacy.md, R3: in a person's session,
+        before = ("accepted" if t["accepted"] else "not accepted") + \
+            (f" with the note \"{clip(shown, 300)}\"" if shown else "")     # no note of the session that checked
+        if bool(accepted) == bool(t["accepted"]):
+            return (f"{tref(tid)} was already {before}: this check changed nothing"
+                    + (", and its note was not kept." if note else ".")
+                    + (open_items_line(agent, t) if accepted else f" {follow}"))
+        replaced = f" It replaces the earlier check: {before}."
     first = bool(accepted) and first_result_due(agent, t)
     with transaction():         # the acceptance and the first result's mark land together (P5 3.4)
         DB.execute("UPDATE tasks SET accepted=?, check_note=?, checked_at=? WHERE id=?",
@@ -22666,11 +22678,11 @@ def t_check_result(agent, a):
             log_row(agent, f"accepted the fleet's first result, {tref(tid)}")
     if accepted:
         after = first_after_line() if first and agent == manager_name() else ""     # the manager's next turns
-        return f"{tref(tid)} accepted." + (" It is the fleet's first result: the first job is over, and see_capacity "
-                                           "lists no first jobs from now." + (f" {after}" if after else "")
-                                           if first else "") + open_items_line(agent, t)
-    return (f"{tref(tid)} not accepted. A finished task is never reopened: create a follow-up with "
-            f"create_task(..., follows=\"{tref(tid)}\") that says what to fix.")
+        return f"{tref(tid)} accepted.{replaced}" + (" It is the fleet's first result: the first job is over, and "
+                                                     "see_capacity lists no first jobs from now."
+                                                     + (f" {after}" if after else "")
+                                                     if first else "") + open_items_line(agent, t)
+    return f"{tref(tid)} not accepted.{replaced} {follow}"
 
 
 def expiry_forward(tid, key):
