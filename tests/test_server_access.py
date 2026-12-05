@@ -1566,6 +1566,10 @@ class DoorCalls(Access):
                 self.assertEqual(self.owner("/ui/door", **bad)[0], 400)
         status, view = self.request("/ui/door?db=test-generation", source=OWNER)
         self.assertEqual(status, 200, view)
+        ids = {name: agent["id"] for name, agent in view["agents"].items()}
+        self.assertEqual((len(set(ids.values())), len({i.split("-")[0] for i in ids.values()})), (len(ids), 1), ids)
+        again = self.request("/ui/door?db=test-generation", source=OWNER)[1]["agents"]
+        self.assertEqual({name: agent["id"] for name, agent in again.items()}, ids, "the same at each read")
         self.assertEqual(view["door"], {"address": "127.0.0.21", "port": 8766})
         self.assertEqual((view["credentials"], view["agents"]["vps"]["address"]), ({}, hub.TEAM["addresses"]["vps"]))
         self.assertEqual(self.request("/ui/door?db=test-generation", source=DOOR)[0], 403)

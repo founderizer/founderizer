@@ -4963,6 +4963,12 @@ DOOR_SCRIPT_LINES = 200         # lines of a script that a card shows: more is a
 # and the six cards of one script of 13,152 characters (21 November 2026) gave him the same text in six presses.
 DOOR_SCRIPT_CHARS_LONG = 16000
 DOOR_SCRIPT_LINES_LONG = 600
+# kv, with the agent's name after it (AGENT_KV): which agent an entry of the door's file is. A rename keeps it and a
+# removal ends it, so a later agent with the same name is another one. Each starts with DOOR_AGENTS, which these records
+# made with their first id: after a copy of the records from before it came back, the app knows that each id is new, and
+# takes no agent as a removed one.
+DOOR_AGENT = "door_agent:"
+DOOR_AGENTS = "door_agents"
 DOOR_LONG_KEY = "door_long_script"      # kv: the newest read of GET /ui/door said long=1 (ui_door)
 # A text that nobody reads on a card (door_script_dense, DoorCall.dense): a line of more than DOOR_SCRIPT_LINE
 # characters, a run of more than DOOR_SCRIPT_RUN with no space (base64, hex), and more than DOOR_SCRIPT_DENSE
@@ -97893,6 +97899,7 @@ AGENT_KV = ("account_refused:",     # account_refused, 23 November 2026
             "sign_in_unread:",      # F6, piece 1: its runtimes of a card refused for want of a reading (SIGN_IN_UNREAD)
             "first_agent:",         # P5 piece J: the fleet's first agent (FIRST_AGENT)
             "helper_prints:", "helper_prints_said:",    # the fingerprint route's hour and its log marks (Vault)
+            "door_agent:",          # which agent an entry of the door's file is (DOOR_AGENT)
             "page_chat_read:")      # artifacts stage 1 (H8): newest owner-chat read rows/hands for 5.3 free-words gate
 # The same, with more after the name: `<prefix><agent>:<window, task or item>`.
 AGENT_KV_SCOPED = ("listed:", "untaken:", "chased:",
@@ -103194,7 +103201,7 @@ def door_view():
             # in team.json, so that it has its keys again when the app gives it a server again, but not at the door.
             "credentials": {name: {"secret": c["secret"], "agents": [u for u in c.get("agents") or [] if u in holders]}
                             for name, c in sorted((door.get("credentials") or {}).items())},
-            "agents": {name: {"address": addresses[a["machine"]], "user": users.get(name),
+            "agents": {name: {"address": addresses[a["machine"]], "user": users.get(name), "id": door_agent_id(name),
                               "repos": dict(sorted((a.get("repos") or {}).items())),
                               "targets": door_commit_holds(name, a.get("repos") or {}, records.get(name, {}))}
                        for name, a in sorted(agents().items()) if a.get("machine") in addresses},
@@ -103231,6 +103238,19 @@ def door_view():
             # own Tailscale and the server itself say the same, and an agent only when its server says that it runs
             # alone there: the hub proposes, and names no host and no caller to the door.
             "fleet": fleet_view(TEAM)}
+
+
+def door_agent_id(agent):
+    """The agent's id in the door's file (DOOR_AGENT), made at its first read. Called with LOCK held."""
+    held = kv_get(DOOR_AGENT + agent)
+    if held is None:
+        first = kv_get(DOOR_AGENTS)
+        if first is None:
+            first = secrets.token_hex(8)
+            kv_set(DOOR_AGENTS, first)
+        held = f"{first}-{secrets.token_hex(8)}"
+        kv_set(DOOR_AGENT + agent, held)
+    return held
 
 
 def door_users():
