@@ -4280,8 +4280,9 @@ class ProgramSource(unittest.TestCase):
         self.key = self.home / ".fleet" / "server.key"
         self.key.write_text(self.KEY + "\n")
         self.key.chmod(0o600)
+        self.alarm = self.tmp / "access-drift" / "trust-anchors.tsv"    # no such folder, as on a customer's server
         for name, value in (("PROGRAM_PATH", str(self.program)), ("PROGRAM_SUDOERS", str(self.sudoers)),
-                            ("PROGRAM_KEY", str(self.copy))):
+                            ("PROGRAM_KEY", str(self.copy)), ("PROGRAM_ALARM", str(self.alarm))):
             patcher = patch.object(vault, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -4323,6 +4324,46 @@ class ProgramSource(unittest.TestCase):
         (self.home / "fleet.git" / "HEAD").write_text("ref: refs/heads/main\n")
         self.source("local")
         self.assertFalse(self.copy.exists())
+
+    def test_the_servers_own_file_alarm_learns_the_hash_of_the_program_that_the_step_leaves(self):
+        """A server with a list of watched root files: the program's line gets the hash of the program on the disk, in
+        the run that writes the program and in a later run that finds an old hash, and no other byte changes. --check
+        writes nothing. A list that another user can change, or a link, stays as it is, and the answer says why. A bug
+        here lets the owner's alarm ring at each release, lets root follow a link, or stops the source step for the
+        list's sake."""
+        def listed(pin):
+            return (f"# path\towner\tgroup\tmode\tsha256\n/etc/sudoers\troot\troot\t440\t{'a' * 64}\n"
+                    f"{self.program}\troot\troot\t755\t{pin}\n{self.program}-2\troot\troot\t755\t-\n")
+
+        def pin():
+            return hashlib.sha256(self.program.read_bytes()).hexdigest()
+        named = "the alarm's hash of the vault program"
+        self.alarm.parent.mkdir(mode=0o755)
+        self.alarm.write_text(listed(pin()))
+        self.alarm.chmod(0o644)
+        before = self.alarm.read_text()
+        self.assertIn(named, self.source("keyed", check=True)[0])
+        self.assertEqual(self.alarm.read_text(), before)
+        self.assertIn(named, self.source("keyed")[0])
+        self.assertEqual((self.alarm.read_text(), stat.S_IMODE(self.alarm.stat().st_mode)), (listed(pin()), 0o644))
+        self.alarm.write_text(before)                       # the program is current, and its hash in the list is old
+        self.assertEqual(self.source("keyed"), ([named], {"source": "keyed"}))
+        self.assertEqual((self.alarm.read_text(), self.ran), (listed(pin()), []))
+        self.assertEqual(self.source("keyed"), ([], {"source": "keyed"}))
+        self.program.write_text(self.GIT)                   # a list that cannot be read: the step goes on to its end
+        with patch.object(vault, "PROGRAM_ALARM", str(self.alarm) + "x" * 300):
+            changes, part = self.source("keyed")
+        self.assertEqual((changes, part["fetched"]), (["the vault program's source"], True))
+        self.assertIn("could not be changed", part["alarm"])
+        self.alarm.write_text(before)
+        self.alarm.chmod(0o664)                             # its group can change it
+        kept = self.tmp / "kept"
+        for change in (lambda: None, lambda: (self.alarm.rename(kept), kept.chmod(0o644), self.alarm.symlink_to(kept)),
+                       lambda: (self.alarm.unlink(), kept.rename(self.alarm), self.alarm.parent.chmod(0o775))):
+            change()
+            changes, part = self.source("keyed")
+            self.assertEqual((changes, self.alarm.read_text()), ([], before))
+            self.assertIn("not root's alone", part["alarm"])
 
     def test_the_hubs_machine_fetches_the_real_path_of_the_served_repository_as_the_hubs_user(self):
         """local: repo= is the real path of the repository in the hub user's home (a link there is resolved), and

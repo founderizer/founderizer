@@ -14063,6 +14063,7 @@ PROGRAM_FLOOR = "/usr/local/lib/fleet-vault/release-floor"   # hubsetup.VAULT_FL
 PROGRAM_SUDOERS = "/etc/sudoers.d/fleet-agents"              # hubsetup.SUDOERS: it names the server service's user
 PROGRAM_BRANCH = "config"                                    # lifecycle.CONFIG_BRANCH
 PROGRAM_KEY = "/etc/fleet-vault/server.key"                  # root's copy of this server's key (mode 600)
+PROGRAM_ALARM = "/etc/fleet-access-drift/trust-anchors.tsv"  # the owner's own file alarm, where a server has one
 PROGRAM_LOCK = "/run/fleet-vault-program"                    # hubsetup.VAULT_LOCK: a folder that only root opens
 PROGRAM_FETCH_LIMIT = 240   # seconds of one fetch: a run ends before its starters' 300 s (configure, the service)
 SERVED_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,199}\.git")     # hub.served_repository: one folder's name
@@ -14432,12 +14433,43 @@ def write_root_file(path, data, mode, uid, gid):
             os.close(folder_fd)
 
 
+def alarm_pin(text, write):
+    """The line of PROGRAM_PATH in the server's list of watched root files (PROGRAM_ALARM: path, owner, group, mode and
+    SHA-256, with tabs between them) holds the hash of `text`, the program that this step leaves there: (changed, why
+    not). A server's own alarm reads that list, and without this it rings at each release that changes the program. The
+    hash is that of the text that this code made, never of what the disk holds, so another change of the file still
+    rings. A change by root of what the text is made from does not: the repository's name in the source line, the hub's
+    address in vault.json and this program itself. No other byte of the list changes, but a list that another program
+    installs between this read and this write (some milliseconds) is lost. A server with no such list or line has
+    nothing to change, and a list that a user who is not root can change is left alone: its folder and it are root's,
+    and neither is a link."""
+    pin, changed = hashlib.sha256(text.encode()).hexdigest().encode(), False
+    try:
+        for path, form in ((os.path.dirname(PROGRAM_ALARM), stat.S_ISDIR), (PROGRAM_ALARM, stat.S_ISREG)):
+            held = os.lstat(path)
+            if not form(held.st_mode) or held.st_uid != os.geteuid() or held.st_mode & 0o022:
+                return False, f"{path} is a link or not root's alone, so the alarm's hash there did not change."
+        with open(PROGRAM_ALARM, "rb") as f:
+            lines = f.read().split(b"\n")
+        for at, line in enumerate(lines):
+            fields = line.split(b"\t")
+            if len(fields) == 5 and fields[0] == PROGRAM_PATH.encode() and fields[4] != pin:
+                lines[at], changed = b"\t".join(fields[:4] + [pin]), True
+        if changed and write:
+            write_root_file(PROGRAM_ALARM, b"\n".join(lines), stat.S_IMODE(held.st_mode), held.st_uid, held.st_gid)
+    except FileNotFoundError:
+        return False, None
+    except OSError as e:
+        return False, f"{PROGRAM_ALARM} could not be changed ({e.strerror}), so the alarm's hash there is the old one."
+    return changed, None
+
+
 def configure_source(kind, conf, check, read, run=None):
     """The vault program's source (the section above): ([what changed], {"source": kind}). Only from this machine's own
     files: the installed program, which names the served repository; vault.json, which names the hub; the sudoers file,
-    which names the server service's user; and that user's server key or the hub user's home. A second run with the
-    same machine changes nothing. ConfigureStop, with nothing changed, when one of them is missing or not of its
-    form."""
+    which names the server service's user; and that user's server key or the hub user's home. The server's own file
+    alarm learns the program's hash (alarm_pin). A second run with the same machine changes nothing. ConfigureStop,
+    with nothing changed, when one of them is missing or not of its form."""
     if kind not in SOURCES:
         raise ConfigureStop("source is keyed (a joined server) or local (the hub's own machine). The vault program "
                             "and its key did not change.")
@@ -14490,20 +14522,24 @@ def configure_source(kind, conf, check, read, run=None):
     text = program_text(source, key=PROGRAM_KEY)
     if text != current:
         changes.append("the vault program's source")
-    if check or not changes:
-        return changes, {"source": kind}
-    if key is not None and "the vault program's key" in changes:
+    runs = bool(changes) and not check
+    if runs and key is not None and "the vault program's key" in changes:
         write_root_file(PROGRAM_KEY, key, 0o600, held.st_uid, held.st_gid)
-    if "the vault program's source" in changes:
+    if runs and "the vault program's source" in changes:
         write_root_file(PROGRAM_PATH, text.encode(), stat.S_IMODE(held.st_mode), held.st_uid, held.st_gid)
-    if kind == "local":                             # the hub's own machine fetches with no key: no copy of one stays
+    if runs and kind == "local":                    # the hub's own machine fetches with no key: no copy of one stays
         with contextlib.suppress(FileNotFoundError):
             os.remove(PROGRAM_KEY)
+    pinned, why = alarm_pin(text, write=not check)  # also with a program that is there already: a pin can be old
+    changes += ["the alarm's hash of the vault program"] if pinned else []
+    part = dict({"source": kind}, **({"alarm": why} if why else {}))
+    if not runs:
+        return changes, part
     # Once now, so that the hub sees this machine's read from its new source at once (the keyed configuration ref's
     # last step waits for each machine's), and not only after the next release that changes vault.py (the
     # coordinator's validator, VS-S2); the server service runs it again at VAULT_READ_EVERY (server.py).
     code, _, _ = (run or root_shell)(shlex.quote(PROGRAM_PATH), timeout=300)
-    return changes, {"source": kind, "fetched": code == 0}
+    return changes, dict(part, fetched=code == 0)
 
 
 # ---------------------------------------------------------------- root's way into the central vault (owner)

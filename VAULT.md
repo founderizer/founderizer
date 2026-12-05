@@ -1146,7 +1146,12 @@ host.
   only root opens), and each fetch stops after 240 seconds. The floor moves only while the broker is up on the release's `vault.py`. A release that
   changes the program's text reaches a machine of the keyed or the local source only at its next
   `configure --source` (the Mac's round, a join, `hub.sh`), because an install keeps such a program; until then the
-  hub's check of that program (a later change of `hub.py`) says that it is not ready. A hub machine with no server
+  hub's check of that program (a later change of `hub.py`) says that it is not ready. A server can have its own alarm
+  for root files, with a list of their hashes in `/etc/fleet-access-drift/trust-anchors.tsv`. The step then writes the
+  hash of the program that it leaves into the program's line of that list, and changes nothing else there. So for this
+  one file, the alarm rings for a change that this step did not make, but not where root changed what the program is
+  made from: the repository's name in its source line, the hub's address in `vault.json`, or root's own `vault.py`.
+  A hub machine with no server
   service tries a failed first run of the local program again only at `hub.sh` or the Mac's round.
 - The owner's Mac app brings the central vault to the `vault.py` of the hub's release by itself. It runs the root step
   of the install over the owner's SSH connection. That step takes only a release that a key in root's own clone
