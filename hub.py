@@ -96455,6 +96455,7 @@ AGENT_KV = ("account_refused:",     # account_refused, 23 November 2026
             # results (lead_batch_rows) and the machine that it left in its newest move (MOVED): the review of 17
             # November 2026 found them where test_rename's scan of the kv keys did not look
             "memory_close:", "lead_batch:", "moved_from:",
+            "start_lacks:",         # the listed knowledge files that its starts lack (helper_knowledge_missing)
             "profile_long:",        # the free text of its profile at the manager's last ask (PROFILE_LONG)
             "profile_changed:",     # when the owner's save or a pressed plan last changed its profile (PROFILE_CHANGED)
             "default_browser:", "browser_closed_told:",     # build plan 04: BROWSER_DEFAULT and BROWSER_CLOSED_TOLD
@@ -121390,6 +121391,40 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(503, {"error": f"{', '.join(unread)} cannot be read now"})
         return self.json(200, {"files": {path: mask_secrets(text) for path, text in files.items()}})
 
+    def helper_knowledge_missing(self, agent):
+        """POST /helper/knowledge/<agent> {"missing": [path]}: a start of the agent lacks these knowledge files, which
+        its profile lists (fleet.knowledge_texts). The log and the manager hear each file once for each release, and
+        the manager's word waits for its next read (LATER_SAY). A file that the fleet has is a fault of the code, which
+        diagnostics.py counts, so that an error report carries it. In December 2026 an agent worked three days without
+        the owner's rules, and no record said so."""
+        if not self.helper_reader(agent):
+            return
+        missing = self.form().get("missing")
+        if not isinstance(missing, list):
+            return self.json(400, {"error": "missing is a list of knowledge files"})
+        listed = profile_knowledge_files(agent, kit_revision(fresh=True))
+        catalog, code, lost = knowledge_entries(), diagnostics.code_id(), []
+        has = {k["path"] for k in catalog}
+        if not isinstance(catalog, UnreadCatalog):      # not now: the next start says it
+            with LOCK, transaction():
+                kept = json.loads(kv_get(f"start_lacks:{agent}") or "{}")
+                told = kept.get("told") if kept.get("code") == code else []
+                new = [p for p in listed if p in missing and p not in told] if agent in agents() else []
+                lost = [p for p in new if p in has]
+                said = [f"{path} (the fleet has the text: read_knowledge gives it, and the fault is in its code)"
+                        if path in has else f"{path} (the fleet has no such file)" for path in new]
+                if new:
+                    kv_set(f"start_lacks:{agent}", json.dumps({"code": code, "told": told + new}))
+                    said = f"a session started without a knowledge file that its profile lists: {'; '.join(said)}"
+                    log(agent, said)
+                    emit(manager_name(), "say", f"[hub] {agent}: {said}.", extra=LATER_SAY)
+        if lost:
+            try:
+                raise LookupError("a start lacks a knowledge file that the fleet has")
+            except LookupError:
+                diagnostics.record("hub")
+        return self.json(200, {})
+
     def helper_task_files(self, agent, ref):
         """GET /helper/outputs/<agent>/T-<id> (R15; fleet.py fetch-output): the list of a task's delivered files,
         {"task", "stored", "files": [{path, sha256, bytes}]}, for that agent's helper, with its key, by read_output's
@@ -122546,6 +122581,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.helper_key(parts[2])
         if parts[:2] == ["helper", "session"] and len(parts) == 3:
             return self.helper_session(parts[2])
+        if parts[:2] == ["helper", "knowledge"] and len(parts) == 3:
+            return self.helper_knowledge_missing(parts[2])
         if parts[:2] == ["helper", "integrations"] and len(parts) == 3:
             return self.helper_integrations(parts[2])
         if parts[:2] == ["helper", "mint"] and len(parts) == 3:         # support plan F3

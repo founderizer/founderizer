@@ -138,6 +138,7 @@ class Helper(unittest.TestCase):
         (self.kit / "knowledge" / "not-listed.md").write_text("NOT-LISTED-MARKER\n")
         for p in (patch.object(fleet, "SESSIONS", str(self.sessions)), patch.object(fleet, "HUB", "http://hub.test:8765"),
                   patch.object(fleet, "KIT", str(self.kit)),
+                  patch.object(fleet, "http", lambda *a, **k: (404, {})),       # a start tells the hub a missing file
                   patch.object(fleet, "KEPT_RUNTIMES", str(self.kept)),
                   patch.object(fleet, "CLAUDE_VERSIONS", str(self.root / "versions")),
                   patch.object(fleet, "CLAUDE_USER_SETTINGS", str(self.root / "no-user" / "settings.json")),
@@ -297,6 +298,9 @@ class Helper(unittest.TestCase):
             self.assertIn("Knowledge file knowledge/owner/policy.md:\n\n# Policy\n\nOWNER-POLICY-MARKER", text)
             self.assertIn("FLEET-KNOWLEDGE-MARKER", text)               # a shared file stays the checkout's
             self.assertEqual(asked, [("GET", "/helper/knowledge/desk")])
+            answer[0] = (200, {"files": {}})                            # the hub has no such file: it hears that
+            self.build()
+            self.assertEqual(asked[1:], [("GET", "/helper/knowledge/desk"), ("POST", "/helper/knowledge/desk")])
             answer[0] = (503, {"error": "the owner's knowledge files cannot be read now"})
             with self.assertRaisesRegex(fleet.Installing, "cannot be read now"):     # it waits, as for an install
                 self.build()

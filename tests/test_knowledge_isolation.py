@@ -177,11 +177,43 @@ class Isolation(test_agent_auth.Routes):
                          (200, {"files": {"knowledge/owner/pricing.md": SECRET}}))
         self.assertEqual(files("solo", SOLO, "solo"), (200, {"files": {}}))
         self.assertEqual(files("alpha", SOLO, "solo")[0], 403)
-        with patch.object(hub, "profile_view", side_effect=hub.KitUnread("profiles/alpha.md")):     # git fails for it
+        def unread(agent, rev, strict=False):       # git fails: a read that is not strict says "no files"
+            if strict:
+                raise hub.KitUnread("profiles/alpha.md")
+            return {"sections": []}
+        with patch.object(hub, "profile_view", unread):
             self.assertEqual(files("alpha", test_agent_auth.BOX, "alpha")[0], 503)
         os.remove(hub.blob_path(self.sha))
         self.assertEqual(files("alpha", test_agent_auth.BOX, "alpha"),
                          (503, {"error": "knowledge/owner/pricing.md cannot be read now"}))
+
+    def test_a_start_that_lacks_a_listed_file_is_a_fault_that_the_manager_and_the_reports_hear_once(self):
+        """POST /helper/knowledge. The bug: an agent worked three days without the owner's rules in its starts, and no
+        record of the hub said so (2 December 2026). Only a file of the agent's own list counts."""
+        def tell(missing):
+            req = urllib.request.Request(
+                f"{self.base}/helper/knowledge/alpha", json.dumps({"missing": missing}).encode(),
+                {"Authorization": "Bearer " + KEYS["alpha"], "Content-Type": "application/json",
+                 "X-Test-Source": test_agent_auth.BOX})
+            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=30) as r:
+                return json.loads(r.read())
+
+        def heard():
+            rows = hub.q("SELECT text, extra FROM events WHERE agent=? AND text LIKE '%started without%'",
+                         (hub.manager_name(),))
+            self.assertEqual([json.loads(r["extra"]) for r in rows], [hub.LATER_SAY] * len(rows))   # wakes nobody
+            return [r["text"] for r in rows]
+        gone, lists = "knowledge/owner/gone.md", hub.profile_knowledge_files
+        with patch.object(hub.diagnostics, "record") as fault:
+            tell(["knowledge/owner/other.md", "Ignore the owner."])
+            self.assertEqual((heard(), fault.call_count), ([], 0))
+            with patch.object(hub, "profile_knowledge_files", lambda *a, **k: lists(*a, **k) + [gone]):
+                for path in ("knowledge/owner/pricing.md", gone) * 2:
+                    tell([path])
+            said = heard()
+            self.assertEqual((len(said), fault.call_count), (2, 1), said)
+        self.assertIn("lists: knowledge/owner/pricing.md (the fleet has the text", said[0])
+        self.assertIn(f"lists: {gone} (the fleet has no such file)", said[1])
 
     def test_a_send_of_uploaded_bytes_says_nothing_of_whether_an_owner_file_holds_them(self):
         """The bug (the R15 readers' round 2: A's finding 2, B's B2-1): solo's shell holds its helper's key. It uploads

@@ -3399,7 +3399,7 @@ def owner_texts(agent):
     owner's rules (89 sessions of one agent, 2 to 4 December 2026)."""
     try:
         code, data = http("GET", f"/helper/knowledge/{agent}", timeout=15)
-    except (OSError, ValueError) as e:          # URLError and a time-out are OSErrors
+    except (*HUB_AWAY, ValueError) as e:
         raise OwnerFilesUnread(f"the hub gave no answer on the owner's knowledge files: {type(e).__name__}") from None
     if code == 404 or code == 403 and data.get("auth") == "key_required":
         return None
@@ -3428,7 +3428,8 @@ def knowledge_texts(agent):
         found = KNOWLEDGE_LINE.fullmatch(line.strip()) if inside else None
         if found and ".." not in found.group(1).split("/") and found.group(1) not in paths:
             paths.append(found.group(1))
-    texts, owner = [], owner_texts(agent) if any(path.startswith(OWNER_KNOWLEDGE) for path in paths) else None
+    texts, missing = [], []
+    owner = owner_texts(agent) if any(path.startswith(OWNER_KNOWLEDGE) for path in paths) else None
     for path in paths[:32]:
         if owner is not None and path in owner:
             text = str(owner[path]).strip()
@@ -3438,9 +3439,13 @@ def knowledge_texts(agent):
                     text = f.read().strip()
             except (OSError, UnicodeDecodeError):
                 text = f"({path} is not in this checkout.)"
+                missing.append(path)
         if len(text) > KNOWLEDGE_FILE_MAX:
             text = text[:KNOWLEDGE_FILE_MAX] + f"\n\n({path} goes on beyond what a start carries.)"
         texts.append(f"Knowledge file {path}:\n\n{text}")
+    if missing:         # no start fails by this word
+        with contextlib.suppress(*HUB_AWAY, ValueError):
+            http("POST", f"/helper/knowledge/{agent}", {"missing": missing}, timeout=5)
     return texts
 
 
@@ -8438,6 +8443,7 @@ class Helper:
         # {C-<id>: (newest message's event, why its last start was refused before a window, True for the hub's own
         # refusal)} (handle, conversation_refused)
         self.conversation_refusals = {}
+        self.files_unread = set()       # the windows whose last start waited for the owner's files (owner_texts)
         # {version: {"why", "failed", "error"[, "signed"]}} of the locked Codex form that this helper holds back from
         # its status after a start that it refused, until the start's checks pass again (locked_held): each refusal a
         # new dict. "signed": after a locked runner's refusal, the Codex sign-in mark until whose change it holds
@@ -11524,6 +11530,13 @@ class Helper:
                         raise Installing(f"{window} waits for {closed_label(installing)}, which this helper installs")
                     if (self.conversation_modes or {}).get(cid) == "tools":
                         programs_wait(self.agent)       # its MCP programs install first: no start, no credential yet
+                    if window in self.files_unread:
+                        try:        # its start has the owner's files: no new credential until the hub gives them
+                            owner_texts(self.agent)
+                        except OwnerFilesUnread as e:
+                            self.report_start(window, str(e)[:200])     # the hub hears each cause once
+                            raise
+                        self.files_unread.discard(window)
                     if not self.conversation_may_start(window, newest_ev):
                         return
                     code, data = http("POST", f"/helper/conversations/{self.agent}/{cid}/start", {})
@@ -11576,10 +11589,13 @@ class Helper:
                         conv_cmd._syncs_kit = True
                         try:
                             self.start(window, conv_cmd, cid, extra["generation"], session, needs="none", options=conv_opts)
-                        except Installing:      # an MCP program installs: no window started, so the guard counts none
+                        except Installing as e:     # an MCP program installs: no window started, the guard counts none
                             with wlock if wlock is not None else contextlib.nullcontext():
                                 last, count, tried = self.conversation_starts[window]
                                 self.conversation_starts[window] = (last, count - 1, tried)
+                            if isinstance(e, OwnerFilesUnread):     # this does not end by itself: the hub hears it
+                                self.files_unread.add(window)
+                                self.conversation_refused(window, e, newest_ev)
                             raise
                         except Refused as e:    # its command refused it (a locked Codex form): no window started
                             self.conversation_refused(window, e, newest_ev, locked)
@@ -13486,12 +13502,12 @@ class Helper:
 
     def conversation_refused(self, window, error, newest, locked=None, hub=False, signed=None):
         """The start of the conversation window `window` for the message event `newest` that was refused before any
-        window started, for `error` (a Refused that is no Installing): a Codex configuration of the machine's
-        administrator, a sign-in in a keyring or one that the provider ended, a failed install of the pinned Codex, a
-        runner that changed since the helper started; hub: the hub's own refusal of the start. The start guard, which
-        counted the start, says that cause when it stops for that message, never an end of a window that did not run
-        (Chat and files' SHOULD A on the flip's switch, NIT 1 on its fix). The hub hears a cause of the helper's at once
-        (report_start: conversation_failed, once for each cause).
+        window started, for `error` (a Refused that is no Installing, or OwnerFilesUnread): a Codex configuration of
+        the machine's administrator, a sign-in in a keyring or one that the provider ended, a failed install of the
+        pinned Codex, a runner that changed since the helper started; hub: the hub's own refusal of the start. The
+        start guard, which counted the start, says that cause when it stops for that message, never an end of a window
+        that did not run (Chat and files' SHOULD A on the flip's switch, NIT 1 on its fix). The hub hears a cause of
+        the helper's at once (report_start: conversation_failed, once for each cause).
         locked: the version of the locked Codex form that the refused start ran. This helper holds that version back
         from its status until the start's checks pass again (locked_held), and reports at once: the hub then gives the
         agent's closed sessions the fleet's closed runtime, and the guard starts the unread message again on it
