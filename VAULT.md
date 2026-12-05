@@ -923,9 +923,9 @@ host.
   (`hubsetup.py one-server`); an install goes on when it stops. The owner's Mac runs it on the hub's own server after
   each keys step of the key swap there, so a hub that took agents before these steps gets the gate at the Mac's next
   round (UI-API.md 1.327). It makes the gate's user,
-  its root-owned files (`/etc/founderizer-egress/`, the launcher and a safe copy of the vault program in
-  `/usr/local/lib/founderizer-egress/`), its units, and the drop-ins of the closures; it starts the gate, and only
-  then loads the kernel rules, so no connection meets a table without a gate. A gate that does not start leaves no
+  its root-owned files (`/etc/founderizer-egress/`, the launcher, a safe copy of the vault program and the safe copy
+  of before in `/usr/local/lib/founderizer-egress/`), its units, and the drop-ins of the closures; it starts the gate,
+  and only then loads the kernel rules, so no connection meets a table without a gate. A gate that does not start leaves no
   table: each agent then connects as before. It stops where each user can listen on the gate's ports (877 to 880).
   A second run changes nothing. `--egress off` takes the table first, then the rules file, the gate, its units, the
   drop-ins and the closures; it keeps `/etc/founderizer-egress/egress.json`. The owner's Mac's step on the hub's own
@@ -934,11 +934,14 @@ host.
   and TCP fail at once, and the hub and each other Tailscale machine still answer. Nothing falls back to a direct connection, because a gap with no
   table would let an agent open a connection that it keeps after the gate is back. The unit starts the gate again in 2
   seconds; a new program comes by the hand-over with no cut, and one that does not start is not taken; at a cold start
-  the launcher runs the installed program, or the safe copy when that program fails its start check. The unit's
+  the launcher runs the installed program, or the safe copy when that program fails its start check, or the safe copy
+  of before. The unit's
   ExecStopPost counts each end of the gate that nobody asked for (a crash, a kill, a start that failed, also for a cause
   outside the program, as a port that another program holds) against the program that ran; while a program has three
   such ends in the last hour since boot, neither the launcher nor a hand-over runs it, so a program that passes its
-  check and stops later does not keep the gate down. A program does not serve in the place of a stored policy that it
+  check and stops later does not keep the gate down. Two releases in a row that stop in this way leave no earlier
+  program that serves: the launcher then starts the first one that passes its check, again and again. A program does
+  not serve in the place of a stored policy that it
   does not take (a later program's), so this fallback never drops a later step's refusals: then no gate serves, and the
   table stays. Each later gate program takes every older policy, and stores an older one that the hub gives after a
   release that goes back; a program that goes back on purpose past a policy that it does not take needs root to remove
@@ -1076,7 +1079,12 @@ host.
   the service user's word after that, the installed program takes over as a new process with no cut, as the swap
   proxy does; a program that does not start is not taken, and gets its next try later. At a cold start, the launcher
   runs the installed program when it passes its own start check, and else the safe copy, which matches the kernel
-  rules, because only the step changes either.
+  rules, because only the step changes either. The step follows a release by itself: each run of `vault.py configure`
+  brings the kernel rules, their sets, the units and the safe copy to the installed program, where the gate is on and
+  already runs that program, and it keeps the safe copy of before. The owner's Mac runs `configure` after each release
+  that changes `vault.py` and each week, and an install runs it too. A gate that did not take over yet gets the rules at
+  the next of these runs. A fault goes to the answer (`egress_fault`) and to the server's journal, and the
+  keys' step goes on.
 - **The browser step's limit, until B5's box.** In its step 1 the gate records and refuses no host, so a Chrome of an
   agent's browser step that left its `--proxy-server` would reach each TCP target that the agent reaches: the private
   ranges, the metadata address, the hub over `tailscale0` (which goes direct) and local ports through the gate's local

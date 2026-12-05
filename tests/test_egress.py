@@ -1241,9 +1241,10 @@ class Texts(unittest.TestCase):
         launch, mode = files[vault.EGRESS_LAUNCH]
         self.assertEqual(mode, 0o755)
         self.assertLess(launch.index(vault.INSTALLED), launch.index(vault.EGRESS_SAFE))
-        # an end that nobody asked for counts against the program that ran; at 3 in the last hour, the safe copy
+        # an end that nobody asked for counts against the program that ran; at 3 in the last hour, an earlier program
         self.assertIn('if [ "$SERVICE_RESULT" != "success" ] && [ -f /run/founderizer-egress/running ]', launch)
-        self.assertIn('[ "${ended:-0}" -ge 3 ]', launch)
+        self.assertIn('for most in 3 1000000; do\n    for program in "$installed" /usr/local/lib/founderizer-egress/'
+                      'vault.py /usr/local/lib/founderizer-egress/before.py; do\n', launch)
         self.assertIn("since=$(($(cut -d. -f1 /proc/uptime) - 3600))", launch)    # since boot: no clock step moves it
         self.assertIn("'$1 == h && $2 > since'", launch)
         self.assertIn("> /run/founderizer-egress/running", launch)
@@ -1252,6 +1253,33 @@ class Texts(unittest.TestCase):
                       "--config /etc/founderizer-egress/egress.json resolved", dropin)
         self.assertIn("[Socket]\nExecStartPost=-/usr/bin/python3",
                       files["/etc/systemd/system/snapd.socket.d/founderizer-egress.conf"][0])
+
+    @unittest.skipUnless(os.path.exists("/proc/uptime"), "the launcher is Linux's")
+    def test_the_launcher_goes_back_one_program_for_each_that_stops_again_and_again(self):
+        """The launcher itself, with three small programs. A bug here starts the same broken gate again and again after
+        a release, also when the root step made that program the safe copy: every agent of the server is then cut."""
+        folder = Path(tempfile.mkdtemp(prefix="egress-launch-"))
+        self.addCleanup(shutil.rmtree, folder, True)
+        places = {k: str(folder / k) for k in ("conf", "installed", "safe", "before", "running", "crashes")}
+        launch = folder / "launch"
+        launch.write_text(vault.EGRESS_LAUNCHER.format(most=3, hour=3600, **places))
+        launch.chmod(0o755)
+
+        def serves(stops=0, **programs):
+            """The program that the launcher starts, after each of `stops` ends that nobody asked for."""
+            (folder / "crashes").unlink(missing_ok=True)
+            for name, text in programs.items():
+                Path(places[name]).write_text(f"print({text!r})\n" if text != "broken" else "raise SystemExit(1)\n")
+            said = []
+            for _ in range(stops + 1):
+                said.append(subprocess.run([launch], capture_output=True, text=True).stdout.split()[-1:])
+                subprocess.run([launch, "--stopped"], env={"SERVICE_RESULT": "exit-code", "PATH": os.environ["PATH"]})
+            return said[-1]
+        self.assertEqual(serves(installed="new", safe="old", before="older"), ["new"])
+        self.assertEqual(serves(installed="broken"), ["old"])                           # it fails its own check
+        self.assertEqual(serves(3, installed="new"), ["old"])                           # it stops again and again
+        self.assertEqual(serves(3, safe="new"), ["older"])                              # the safe copy is the same one
+        self.assertEqual(serves(4, before="new"), ["new"])                              # no other is there: it goes on
 
     def test_the_kernels_socket_families_are_kept_from_loading_and_a_loaded_one_is_named(self):
         text = vault.egress_files("{}")[vault.EGRESS_MODPROBE][0]
@@ -1432,6 +1460,9 @@ class Texts(unittest.TestCase):
         self.assertIn(f"rm -f {vault.EGRESS_LOADED} {vault.EGRESS_FEATURES}; ", vault.egress_unload())
         self.assertIn("echo efeatures=$(cat /run/founderizer-egress-features 2>/dev/null | paste -sd, -)\n",
                       vault.egress_reading())
+        # the program that the gate runs and the installed one: the step follows a release only when both are the same
+        self.assertIn("head -c 64 /run/founderizer-egress/running 2>/dev/null | tr -dc 0-9a-f)", vault.egress_reading())
+        self.assertIn(vault.INSTALLED, vault.egress_reading().splitlines()[-1])
 
     def test_the_dbus_policy_names_the_group_and_each_agent_user(self):
         with patch.object(vault.pwd, "getpwuid", lambda uid: types.SimpleNamespace(pw_name=f"fleet-a{uid}")):
@@ -1474,11 +1505,14 @@ class Machine:
 
     def __init__(self, **state):
         self.ran, self.files, self.loaded, self.gate_stays, self.table_stays = [], {}, None, True, False
+        self.nft_refuses = False
         self.state = dict({"euser": "no", "elow": "1024", "enft": "yes", "eactive": "inactive", "eenabled": "",
                            "erestarts": "0", "epath": "inactive", "erules": "", "eswap": "inactive", "eswap_at": "",
                            "eprogram_at": "", "elisten": "0", "eports": ""}, **state)
 
     def run(self, script, timeout=120):
+        if script.startswith(f"{vault.EGRESS_NFT} -c -f -"):            # a check of the rules' text changes nothing
+            return (1, "", "Error: syntax error") if self.nft_refuses else (0, "", "")
         self.ran.append(script)
         if "echo eactive=" in script:
             lines = [f"{k}={v}" for k, v in self.state.items()] + \
@@ -1493,6 +1527,10 @@ class Machine:
             if line.startswith("install -o root") and not line.startswith("install -d"):
                 local, path = line.split()[-2:]
                 self.files[path.strip("'")] = hashlib.sha256(Path(local.strip("'")).read_bytes()).hexdigest()
+            if line.startswith("if [ -f ") and "; then cp -p " in line:     # the safe copy of before is kept
+                old, new = line.split("; then cp -p ")[1].split(";")[0].split()
+                if old in self.files:
+                    self.files[new.removesuffix(".new")] = self.files[old]
             if line.startswith("mv -f "):           # root's file in place in one step
                 old, new = (x.strip("'") for x in line.split()[-2:])
                 self.files[new] = self.files.pop(old)
@@ -1559,6 +1597,46 @@ class ConfigureEgress(unittest.TestCase):
         later = "\n".join(machine.ran[before:])
         self.assertIn(f"mv -f {vault.EGRESS_RULES}.new {vault.EGRESS_RULES}\n", later)
         self.assertNotIn("systemctl restart", later)
+
+    def test_the_gates_kernel_rules_follow_a_release_once_the_gate_runs_it(self):
+        """`configure` with egress "keep" (the owner's Mac runs it at each release of vault.py) brings the rules and
+        the safe copy to the installed program. It waits until the gate runs that program, so that the safe copy stays
+        one that served, and keeps the safe copy of before; it turns no gate on that does not run or that root took
+        away; and its fault does not stop the run. A bug here leaves the old kernel rules on every server, or makes a
+        broken program the only one that the launcher has."""
+        machine = Machine()
+        self.step(machine)
+        old = machine.files[vault.EGRESS_SAFE]
+        machine.files[vault.EGRESS_RULES] = "0" * 64                            # the rules of an older release
+        Path(self.program).write_text("# a later program\n")
+        new = hashlib.sha256(Path(self.program).read_bytes()).hexdigest()
+        machine.files[self.program], machine.state["erunning"] = new, old       # the gate did not take over yet
+        (changes, answer), loads = self.step(machine, "keep")
+        self.assertEqual((changes, loads, machine.files[vault.EGRESS_SAFE]), ([], [], old))
+        machine.state["erunning"] = new
+        machine.state["elow"] = "0"                                             # a fault of the step
+        (changes, answer), loads = self.step(machine, "keep")
+        self.assertEqual((changes, loads, machine.files[vault.EGRESS_SAFE]), ([], [], old))
+        self.assertIn("The gate is not switched on", answer["egress_fault"])
+        machine.state["elow"], machine.nft_refuses = "1024", True               # rules that this machine's nft refuses
+        (changes, answer), loads = self.step(machine, "keep")
+        self.assertEqual((changes, loads, machine.files[vault.EGRESS_SAFE], machine.files[vault.EGRESS_RULES]),
+                         ([], [], old, "0" * 64))
+        machine.nft_refuses = False
+        with patch.object(vault.tempfile, "mkdtemp", side_effect=OSError("No space left on device")):
+            self.assertIn("No space", self.step(machine, "keep")[0][1]["egress_fault"])
+        machine.state["eactive"] = "inactive"                                   # a gate that does not run
+        self.assertEqual((self.step(machine, "keep")[0][0], machine.files[vault.EGRESS_SAFE]), ([], old))
+        machine.state["eactive"], before = "active", len(machine.ran)
+        (changes, answer), loads = self.step(machine, "keep")
+        self.assertEqual((changes, len(loads), machine.files[vault.EGRESS_SAFE], machine.files[vault.EGRESS_BEFORE]),
+                         (["the gate's files", "the kernel rules"], 1, new, old))
+        self.assertNotEqual(machine.files[vault.EGRESS_RULES], "0" * 64)
+        self.assertNotIn("systemctl restart", "\n".join(machine.ran[before:]))
+        self.assertEqual(self.step(machine, "keep")[0][0], [])
+        machine.files[vault.EGRESS_SAFE] = old
+        del machine.files[vault.EGRESS_RULES]                                   # root's `--egress off`
+        self.assertEqual(self.step(machine, "keep")[0][0], [])
 
     def test_a_gate_that_does_not_start_leaves_no_table_no_rules_file_and_no_rules_unit(self):
         machine = Machine()

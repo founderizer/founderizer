@@ -9652,6 +9652,7 @@ EGRESS_TABLE = 1                            # the version of the table's text th
 EGRESS_POLICY = 1                           # the version of the policy that this program takes
 EGRESS_LIB = "/usr/local/lib/founderizer-egress"
 EGRESS_SAFE = EGRESS_LIB + "/vault.py"      # this program as it was at the last root step: what the launcher runs
+EGRESS_BEFORE = EGRESS_LIB + "/before.py"     # the safe copy of before: it served, and the step replaced it
 EGRESS_LAUNCH = EGRESS_LIB + "/launch"      # when the installed program does not start the gate
 EGRESS_DIR = "/etc/founderizer-egress"
 EGRESS_CONF = EGRESS_DIR + "/egress.json"   # root's, mode 644, no secret
@@ -13176,10 +13177,11 @@ WantedBy=paths.target
 EGRESS_LAUNCHER = """#!/bin/sh
 # Founderizer's outgoing gate (vault.py, "the outgoing gate"). Root's: `vault.py configure --egress on` writes it.
 # It starts the gate of the installed vault program, or, when that program does not start it, the gate of the safe
-# copy that the last root step kept, which always matches the kernel rules. With --stopped (the unit's ExecStopPost)
-# it counts an end of the gate that nobody asked for (a crash, a kill, a start that failed) against the program that
-# ran ({running}); while the installed program has {most} such ends in the last {hour} seconds since boot, the safe copy
-# serves, so a program that passes its check and stops later does not keep the gate down. The file keeps that hour.
+# copy that the last root step kept, which always matches the kernel rules, or of the safe copy of before. With
+# --stopped (the unit's ExecStopPost) it counts an end of the gate that nobody asked for (a crash, a kill, a start
+# that failed) against the program that ran ({running}); while a program has {most} such ends in the last {hour}
+# seconds since boot, an earlier one serves, so a program that passes its check and stops later does not keep the gate
+# down. When each of them ended that often, the first one that starts serves. The file keeps that hour.
 conf={conf}
 installed={installed}
 if [ "$1" = "--stopped" ]; then
@@ -13191,22 +13193,22 @@ if [ "$1" = "--stopped" ]; then
     exit 0
 fi
 rm -f {running}
-hash=$(sha256sum "$installed" 2>/dev/null | cut -d' ' -f1)
-ended=0
-if [ -n "$hash" ] && [ -f {crashes} ]; then
-    since=$(($(cut -d. -f1 /proc/uptime) - {hour}))
-    ended=$(awk -v h="$hash" -v since="$since" '$1 == h && $2 > since' {crashes} | wc -l)
-fi
-for program in "$installed" {safe}; do
-    if [ "$program" = "$installed" ] && [ "${{ended:-0}}" -ge {most} ]; then
-        echo "founderizer-egress: $program ended $ended times with no stop asked for, so the safe copy serves" >&2
-        continue
-    fi
-    if /usr/bin/python3 -I "$program" egress --config "$conf" --check; then
-        sha256sum "$program" 2>/dev/null | cut -d' ' -f1 > {running} || true
-        exec /usr/bin/python3 -I "$program" egress --config "$conf"
-    fi
-    echo "founderizer-egress: $program does not start the gate" >&2
+since=$(($(cut -d. -f1 /proc/uptime) - {hour}))
+for most in {most} 1000000; do
+    for program in "$installed" {safe} {before}; do
+        [ -f "$program" ] || continue
+        hash=$(sha256sum "$program" 2>/dev/null | cut -d' ' -f1)
+        ended=$(awk -v h="$hash" -v since="$since" '$1 == h && $2 > since' {crashes} 2>/dev/null | wc -l)
+        if [ "${{ended:-0}}" -ge "$most" ]; then
+            echo "founderizer-egress: $program ended $ended times with no stop asked for, so an earlier one serves" >&2
+            continue
+        fi
+        if /usr/bin/python3 -I "$program" egress --config "$conf" --check; then
+            echo "$hash" > {running} || true
+            exec /usr/bin/python3 -I "$program" egress --config "$conf"
+        fi
+        echo "founderizer-egress: $program does not start the gate" >&2
+    done
 done
 exit 1
 """
@@ -13273,6 +13275,7 @@ def egress_files(conf_text):
     """{path: (text, mode)} of each root-owned file of the gate but the safe copy and the D-Bus policy."""
     files = {EGRESS_CONF: (conf_text, 0o644), EGRESS_RULES: (egress_table(None), 0o644),
              EGRESS_LAUNCH: (EGRESS_LAUNCHER.format(conf=EGRESS_CONF, installed=INSTALLED, safe=EGRESS_SAFE,
+                                                    before=EGRESS_BEFORE,
                                                     running=EGRESS_RUNNING, crashes=EGRESS_CRASHES,
                                                     most=EGRESS_CRASHES_MOST, hour=EGRESS_CRASHES_HOUR), 0o755),
              f"{EGRESS_UNITS}/{EGRESS_SERVICE}.service":
@@ -13296,7 +13299,7 @@ def egress_files(conf_text):
 
 def egress_reading():
     """The shell that reads the gate's state for the root step. It changes nothing."""
-    files = " ".join(shlex.quote(p) for p in sorted(egress_files("").keys()) + [EGRESS_SAFE])
+    files = " ".join(shlex.quote(p) for p in sorted(egress_files("").keys()) + [EGRESS_SAFE, INSTALLED])
     return ("id -u %(u)s >/dev/null 2>&1 && echo euser=yes || echo euser=no\n"
             "echo elow=$(cat %(low)s 2>/dev/null)\n"
             "test -x %(nft)s && echo enft=yes || echo enft=no\n"
@@ -13311,13 +13314,15 @@ def egress_reading():
             "echo eswap_at=$(date -d \"$(systemctl show -p ExecMainStartTimestamp --value %(swap)s 2>/dev/null)\" +%%s "
             "2>/dev/null)\n"
             "echo eprogram_at=$(stat -c %%Y %(installed)s 2>/dev/null)\n"
+            # the gate's user can put another file there: 64 characters, no wait, and nothing but a hash
+            "echo erunning=$(timeout 5 head -c 64 %(running)s 2>/dev/null | tr -dc 0-9a-f)\n"
             "echo elisten=$(ss -Hltn 'sport = :%(out)d' 2>/dev/null | wc -l)\n"
             "echo eports=$(ss -Hltnu 2>/dev/null | awk '{print $5}' | grep -oE ':(877|878|879|880)$' | tr -d : | "
             "sort -u | tr '\\n' ' ')\n"
             "for f in %(files)s; do echo \"hash $(sha256sum \"$f\" 2>/dev/null | cut -d' ' -f1) $f\"; done\n") % {
                 "u": EGRESS_USER, "low": SWAP_LOW_PORTS, "nft": EGRESS_NFT, "gate": EGRESS_SERVICE,
                 "rules": EGRESS_RULES_SERVICE, "swap": SWAP_SERVICE, "installed": INSTALLED,
-                "watch": egress_watch_units(), "features": EGRESS_FEATURES,
+                "watch": egress_watch_units(), "features": EGRESS_FEATURES, "running": EGRESS_RUNNING,
                 "out": EGRESS_PORTS["out"], "files": files}
 
 
@@ -13338,7 +13343,10 @@ def egress_conf_text(broker, service_user=EGRESS_SERVICE_USER):
 def configure_egress(egress, check, run, broker, settle, rules=None, close=None):
     """The gate's part of the root step (`configure --egress on|off|keep`): the parts of the proposal's section 8 in
     its order. Returns (changes, {the answer's egress fields}) or raises ConfigureStop. rules: the rules' step
-    (egress_rules), which a test gives."""
+    (egress_rules), which a test gives. "keep" never switches. It brings root's parts of a gate that is on to the
+    installed program, once the gate itself runs that program: a release changes the kernel rules and their sets in
+    this way, and the safe copy is never a program that did not serve yet. A fault there goes to the answer and the
+    server's journal, and stops no run: the other steps of `configure` are the keys' own."""
     rules = rules or (lambda conf: egress_rules(conf, run))
     before = readings(run(egress_reading())[1])
     hashes = {}
@@ -13350,7 +13358,16 @@ def configure_egress(egress, check, run, broker, settle, rules=None, close=None)
     loaded = egress_loaded(run)
     state = {"egress": before.get("eactive") == "active" and loaded is not None, "egress_table": loaded}
     if egress == "keep":
-        return [], state
+        new = hashes.get(INSTALLED)
+        if not (state["egress"] and hashes.get(EGRESS_RULES) and new and before.get("erunning") == new):
+            return [], state
+        try:
+            return configure_egress("on", check, run, broker, settle, rules, close)
+        except Exception as e:          # also a full disk: the keys' step goes on
+            fault = str(e) or type(e).__name__
+            if not check:
+                run(f"logger -t {EGRESS_SERVICE} {shlex.quote(fault[:800])}")
+            return [], dict(state, egress_fault=fault)
     # Each agent user in a container group, which the step takes out: said first, so that a person who put an agent
     # into the group docker by hand learns it before the table loads (the proposal's section 8)
     members, agents = [], set(egress_agents(str(broker.get("worker_group") or EGRESS_GROUP),
@@ -13422,7 +13439,8 @@ def configure_egress(egress, check, run, broker, settle, rules=None, close=None)
     table_new = loaded != EGRESS_TABLE
     installed_before = bool(hashes.get(EGRESS_RULES))      # root's rules file: a gate that this machine had already
     path_again = before.get("epath") != "active" or before.get("erules") != "enabled"
-    swap_again = table_new and before.get("eswap") == "active" and \
+    # only at a first install: with a rules file there, the proxy uses the relay port already (swap_reach)
+    swap_again = table_new and not installed_before and before.get("eswap") == "active" and \
         (before.get("eswap_at") or "0").isdigit() and (before.get("eprogram_at") or "0").isdigit() and \
         int(before.get("eswap_at") or 0) < int(before.get("eprogram_at") or 0)
     changes = [name for name, needed in (("the gate's user", before.get("euser") != "yes"),
@@ -13437,16 +13455,26 @@ def configure_egress(egress, check, run, broker, settle, rules=None, close=None)
                              f"{EGRESS_STATE} --no-create-home --shell /usr/sbin/nologin {EGRESS_USER}\n")
         if code != 0:
             raise ConfigureStop(f"The user {EGRESS_USER} of the gate could not be made: {(err or out).strip()[-300:]}")
+    if EGRESS_RULES in new_files:       # a text that this machine's nft refuses never takes the good one's place
+        code, out, err = run(f"{EGRESS_NFT} -c -f - <<'FOUNDERIZER_EGRESS'\n{files[EGRESS_RULES][0]}"
+                             f"FOUNDERIZER_EGRESS\n")
+        if code != 0:
+            raise ConfigureStop(f"This machine's {EGRESS_NFT} does not take the gate's kernel rules: "
+                                f"{(err or out).strip()[-300:]}. No file of the gate changed.")
     folder = tempfile.mkdtemp(prefix="fleet-egress-configure-")
 
     def put(paths):
-        script = f"install -d -o root -g root -m 755 {EGRESS_DIR} {EGRESS_LIB}\n"
-        for i, path in enumerate(paths):
+        """The program first and the rules last: a run of the rules' unit meanwhile never loads a new text with an old
+        program, which leaves a set that only the new one knows empty."""
+        script = f"set -e\ninstall -d -o root -g root -m 755 {EGRESS_DIR} {EGRESS_LIB}\n"
+        for i, path in enumerate(sorted(paths, key=lambda p: (p == EGRESS_RULES, p != EGRESS_SAFE, p))):
             local = os.path.join(folder, str(i))
             if path == EGRESS_SAFE:
                 with open(local, "wb") as f:
                     f.write(program)
                 mode = 0o644
+                script += f"if [ -f {path} ]; then cp -p {path} {EGRESS_BEFORE}.new; mv -f {EGRESS_BEFORE}.new " \
+                          f"{EGRESS_BEFORE}; fi\n"
             else:
                 text, mode = files[path]
                 with open(local, "w", encoding="utf-8") as f:
@@ -13500,7 +13528,7 @@ def configure_egress(egress, check, run, broker, settle, rules=None, close=None)
         done = {"ok": False, "reason": str(e)}
     if not done.get("ok"):
         raise ConfigureStop(f"The gate runs, and its kernel rules did not load: {done.get('reason')}. Each agent "
-                            f"connects as before, with no record.")
+                            f"connects as before" + (", with no record." if loaded is None else "."))
     run(f"systemctl enable {EGRESS_RULES_SERVICE}.service >/dev/null 2>&1\n"
         f"systemctl enable --now {egress_watch_units()} >/dev/null 2>&1\n", timeout=300)
     after = readings(run(egress_reading())[1])
@@ -13815,15 +13843,16 @@ def configure(config=VAULT_CONF_PATH, owner_keys=(), fleet=None, swap="keep", ch
     try:
         answer = configure_locked(config, list(owner_keys), fleet, swap, check, run, read, settle,
                                   list(remove_owner_keys))
-        # The outgoing gate (configure_egress): read where the machine has it, changed only on its own word.
+        # The outgoing gate (configure_egress): read where the machine has it, switched only on its own word. With
+        # "keep" its files follow the program, and the answer's state stays the keys' own.
         if egress != "keep" or os.path.exists(EGRESS_CONF):
             changes, part = configure_egress(egress, check, run, json.loads(read(config)), settle,
                                              rules=egress_rules_step)
             state = part.pop("egress_state", None)
             answer.update(part, changed=answer["changed"] + changes)
-            if changes:
+            if changes and egress != "keep":
                 answer["state"] = "would make" if check else "made"
-            elif state and answer["state"] == "there":
+            elif state and answer["state"] == "there" and egress != "keep":
                 answer["state"] = state
         # The vault program's source (configure_source): changed only on its own word, and after the rest.
         if source is not None:
@@ -14560,7 +14589,8 @@ def main(argv=None):
     p.add_argument("--swap", choices=("on", "off", "keep"), default="keep",
                    help="the key swap: on, off, or as it is (the default)")
     p.add_argument("--egress", choices=("on", "off", "keep"), default="keep",
-                   help="the outgoing gate (its kernel rules, its units and the closures): on, off, or as it is")
+                   help="the outgoing gate (its kernel rules, its units and the closures): on, off, or keep, where "
+                        "a gate that is on follows the installed program")
     p.add_argument("--source", choices=SOURCES,
                    help="the vault program's source: keyed (the hub's code with this server's key) on a joined server, "
                         "local (the repository that the hub serves) on the hub's own machine")

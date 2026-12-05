@@ -2235,8 +2235,8 @@ class ChatApps(OwnerAPI):
         self.assertNotIn("fromCard", desk)                  # the relay never sends the mark of the owner's own Save
         for page in ("DiscordBotPage.swift", "TelegramBotPage.swift"):
             self.assertRegex((app / "Founderizer" / page).read_text(),
-                             r"client\.saveToken\(hub: store\.hub, database: db, client: store\.installation, account: "
-                             r"id, token: pasted,\s+fromCard: true\)")
+                             r"client\.saveToken\(hub: here\.hub, database: here\.db, client: store\.installation, "
+                             r"account: id,\s+token: pasted, fromCard: true\)")
         steps = (app / "Founderizer" / "ChannelSetupPage.swift").read_text()
         self.assertRegex(steps, r"client\.linkState\(hub: store\.hub, database: db, client: store\.installation,")
         client = (app / "FleetCore" / "ChatApps.swift").read_text()

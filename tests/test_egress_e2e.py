@@ -147,6 +147,7 @@ class Kernel(unittest.TestCase):
     def test_a_program_that_ends_three_times_with_no_stop_asked_for_gives_way_to_the_safe_copy(self):
         self.assertEqual(self.got["crashes: counted"], [1, 2, 3, 3], self.log)
         self.assertEqual(self.got["crashes: safe copy serves"], True)
+        self.assertEqual(self.got["crashes: the one before serves"], True)
         # ... but no program serves in the place of a policy that a later program stored
         code, words = self.got["later policy: check"]
         self.assertNotEqual(code, 0, words)
@@ -606,6 +607,14 @@ openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=site.example.test -keyout /s
         "ps -o args= -u founderizer-egress").stdout
     fourth.kill()
     wait_for(lambda: not listening(), 50)
+    # the root step made that program the safe copy too, after it served for a time: the safe copy of before serves
+    sh(f"cp {vault.EGRESS_SAFE} {vault.EGRESS_BEFORE}; cp {vault.INSTALLED} {vault.EGRESS_SAFE}")
+    fifth = start()
+    got["crashes: the one before serves"] = wait_for(listening) and vault.EGRESS_BEFORE in sh(
+        "ps -o args= -u founderizer-egress").stdout
+    fifth.kill()
+    wait_for(lambda: not listening(), 50)
+    sh(f"mv -f {vault.EGRESS_BEFORE} {vault.EGRESS_SAFE}")
     # a policy that a later program stored: this program does not start in its place (the table stays)
     sh("printf '%s' '{\"version\": 2, \"mode\": \"lists\"}' > /var/lib/founderizer-egress/policy.json; "
        "chown founderizer-egress: /var/lib/founderizer-egress/policy.json")
