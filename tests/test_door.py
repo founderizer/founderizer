@@ -765,7 +765,9 @@ class CallerGone(DoorCase):
             return Server
         with patch.object(door, "DoorServer", server("the door's")), \
                 patch.object(door, "ThreadingHTTPServer", server("the plain one")), \
-                patch.object(door, "vault_sweep", lambda door_: None):
+                patch.object(door, "vault_sweep", lambda door_: None), \
+                patch.object(door, "host_sweep", lambda door_: None), \
+                patch.object(door, "peer_sweep", lambda door_: None):
             door.serve(self.door, "127.0.0.1", 18766)
         self.assertEqual(made, [("the door's", ("127.0.0.1", 18766), door.Handler), "served"])
 
@@ -5522,15 +5524,15 @@ class FullAccess(Signed, DoorCase):
         found = [(name, base["hosts"][name]["address"], {"tag:business-" + base["hosts"][name]["business"]})
                  for name in seen] + [("box-one", ONE, {"tag:operator-one"}), ("box-two", TWO, {"tag:operator-two"})]
         self.door.peer_policy = {"hub": base["hub"], "holds": holds or {}}
-        self.door.peer_view = (base, door.peer_access(base, found, {}, self.door.peer_policy), time.monotonic() + 300)
+        self.door.peer_read = (found, {}, base, time.monotonic() + 300)
 
     def test_a_door_that_has_not_read_its_peers_keeps_each_signed_mode_and_no_call_passes_on_it(self):
         """Since R22 the door limits root's file by the tailnet's peers (peer_access), and serve() starts the sweep of
         the hub's statements beside the first round of peers. A bug here: fetch_approvals settled the file of modes
-        against that limited view, which holds no business server before the first round, after a new policy of the
-        hub or after a round with no Tailscale read: each signed Full access of a business server ended at each start
-        of the door and came back at Auto with a new floor, and a new one was not taken (the owner's fleet, December
-        2026). The modes follow root's file; each call follows the peers of now."""
+        against that limited view, which holds no business server before the first round or after a round with no
+        Tailscale read: each signed Full access of a business server ended at each start of the door and came back at
+        Auto with a new floor, and a new one was not taken (the owner's fleet, December 2026). The modes follow root's
+        file; each call follows the peers of now."""
         t = round(time.time())
         self.mode("web-1", at=t - 100)
         full = self.kept()
@@ -5556,13 +5558,14 @@ class FullAccess(Signed, DoorCase):
         self.mode("site-1", at=t - 40)                                  # on root's never list: kept, never honoured
         self.peers("web-1", "web-2", "site-1")
         self.assertEqual(self.run_on("site-1")["kind"], "refused")
-        # a round with no Tailscale read, and a new policy of the hub, which clears the view until its round ends
-        with patch.object(door, "run_program", return_value=(1, "")):
+        # a round with no Tailscale read keeps the last reading, until that one is too old
+        self.peers("web-1", "web-2")
+        with patch.object(door, "run_program", return_value=(1, "")), self.assertRaises(ValueError):
             door.reconcile_peers(self.door)
-        self.assertEqual(self.run_on()["why"], "this caller is not in the door's access file")
-        door.fetch_approvals(self.door)
-        self.door.peer_view = (None, None, 0)
-        door.fetch_approvals(self.door)
+        self.assertEqual(self.run_on()["kind"], "own")
+        with patch.object(door.time, "monotonic", return_value=self.door.peer_read[3]):
+            self.assertEqual(self.door.access()["hosts"], {})
+            door.fetch_approvals(self.door)
         self.peers("web-1", "web-2")
         self.assertEqual((self.kept(), self.run_on()["kind"], self.run_on("web-2", TWO)["kind"]), (full, "own", "own"))
         # root's file still ends a mode: one of a name that left it, and one that was taken for another server's key
@@ -5578,6 +5581,7 @@ class FullAccess(Signed, DoorCase):
         self.file_with(lambda d: (d["hosts"].pop("web-1"), d["agents"]["ops-one"]["servers"].pop("web-1")))
         door.fetch_approvals(self.door)
         self.assertEqual(self.kept(), {"mode": "ended", "at": t - 100, "after": t - 100})
+        self.assertNotIn("web-1", self.door.access()["hosts"])          # at once, with the last round's peers
 
 
 class Routes(Served):

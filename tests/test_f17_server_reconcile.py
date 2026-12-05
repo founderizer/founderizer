@@ -223,7 +223,7 @@ class DoorPolicy(unittest.TestCase):
             policy = {"holds": {}, "servers": {"worker": {}}, "credentials": {}, "repos": {}}
             service = door.Door(http=lambda *args: (200, policy))
             service.manage_peers = True
-            with patch.object(service, "configured_access", return_value=base), \
+            with patch.object(service, "configured_access", return_value=base) as file, \
                     patch.object(door, "run_program", side_effect=lambda *a, **k: (0, json.dumps(status))), \
                     patch.object(service, "ssh", return_value=(0, '"fleet-worker"')) as ssh:
                 door.reconcile_peers(service)
@@ -241,10 +241,34 @@ class DoorPolicy(unittest.TestCase):
                 door.reconcile_peers(service)
                 self.assertEqual(service.access()["agents"]["worker"]["servers"], {"web": "fix"})
                 self.assertFalse(service.access()["agents"].get("grower", {}).get("servers"))
+                # A new policy counts at once, with the last round's peers. A bug here: the door knew no business
+                # operator until the round of the new policy ended, up to 140 s later (December 2026).
+                during = []
+                ssh.side_effect = lambda *_: during.append(service.access()) or (0, '"fleet-worker"')
                 policy["holds"] = {"web": "parts"}
                 door.reconcile_peers(service)
+                self.assertEqual((during[0]["agents"]["worker"].get("address"), list(during[0]["hosts"])),
+                                 (box, ["box", "barn"]))
                 self.assertEqual(service.access()["agents"]["worker"]["servers"], {})
                 policy["holds"] = {}
+                door.reconcile_peers(service)
+                # So does a new access file, and so does a restart: a caller to whom the file gives servers stays. One
+                # whose servers the file took away waits for the next round, and none gains a server before it.
+                again = door.Door(http=lambda *args: (200, policy))
+                again.manage_peers = True
+                for given, address, servers in (({"web": "read"}, box, {"web": "read"}), ({}, None, {}),
+                                                ({"box": "read"}, box, {"box": "read"})):
+                    worker = dict(base["agents"]["worker"], servers=given, providers=[])
+                    file.return_value = dict(base, agents=dict(base["agents"], worker=worker))
+                    with patch.object(again, "configured_access", return_value=file.return_value):
+                        for one in (service, again):
+                            seen = one.access()["agents"]["worker"]
+                            self.assertEqual((seen.get("address"), seen["servers"]), (address, servers), given)
+                read, words = service.peer_read, service.peer_policy        # nor one on a box that no round read, or
+                for unread in ((read[0], {}, *read[2:]), words), (read, {}):        # with no policy of this hub
+                    service.peer_read, service.peer_policy = unread
+                    self.assertNotIn("address", service.access()["agents"]["worker"])
+                file.return_value = base
                 policy["servers"] = {"worker": {"web": None}}
                 door.reconcile_peers(service)
                 self.assertEqual(service.access()["agents"]["worker"]["servers"], {}, "a revoked grant stays ended")

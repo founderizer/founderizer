@@ -138,6 +138,7 @@ YES_READ_EVERY = 2                          # seconds between two reads of the h
 YES_READ_SLOW = 5                           # a read that took longer than this found a hub that hardly answers:
 YES_READ_LATER = 60                         # then, and while a read runs, no call asks before the sweep's next read
 DEVICES_FILE = STATE + "/devices.json"      # the owner's phones whose signing key his owner key certified
+PEERS_FILE = STATE + "/peers.json"          # the last round's reading of the tailnet (kept_peers)
 MODES_FILE = STATE + "/modes.json"          # the owner's signed mode of each host: the newest statement of each
 MODES = ("auto", "full")                    # door-modes proposal, step 4: Auto, the default, and Full access
 MODES_READ = 2000                           # statements that the door reads of one answer of the hub: the hub serves
@@ -254,6 +255,8 @@ HOST_OUT_MAX = 2 * 1024 * 1024
 HELP_WAIT = 60              # seconds for a host's help, which the host sweep asks of each host in turn
 PEER_READ_WAIT = 20         # seconds for one operator box's read of its OS user (peer_sweep), its connection included
 PEER_SWEEP_BUDGET = 120     # seconds of those reads in one round: the round's view lasts 300, and a slow box waits
+PEERS_LAST = 300            # seconds that a round's reading of the tailnet counts (Door.peer_read)
+NO_PEERS = ((), {}, None, 0)    # the reading of a door that has none
 GITHUB_REACH_PAGES = 30     # pages of 100 repositories that the door reads of one installation, at most
 # POST /github/repo-reach (github_repo_reach): pages of 100 that the read by repository id reads at most, of one
 # installation's repositories and of one App's installations; the Apps that one ask names, and the ids of known
@@ -1533,7 +1536,9 @@ class Door:
         self.key_locks, self.key_failures = {}, {}      # one call of an account makes its work key; what failed last
         self.access_cache = (None, None)
         self.manage_peers = False         # the service enables this before it accepts a call
-        self.peer_view = (None, None, 0)
+        # The last round's peers, the OS users of its boxes, its access file, and the time.monotonic() that ends them
+        self.peer_read = kept_peers()
+        self.peer_view = (None, None, None, None)       # access()'s last answer, after what it was made of
         self.peer_policy = read_json(STATE + "/peer-policy.json", {})
         self.yes_read_next = 0.0        # the time.monotonic() from which a call may ask the hub again (yes_read)
         self.asked, self.asked_kept = 0, 0      # the askings of the hub's signed statements (fetch_approvals)
@@ -1545,11 +1550,14 @@ class Door:
         base = self.configured_access()
         if not self.manage_peers:
             return base
-        source, view, until = self.peer_view
-        if source is base and view is not None and time.monotonic() < until:
-            return view
-        # First start, stale reading, or a new access file. Protect business grants until its own round.
-        return peer_access(base, [], {}, self.peer_policy)
+        # A new policy of the hub, a new access file and a restart take the last round's reading, so no business agent
+        # waits for the next round to be known. With no reading, or an old one, each waits.
+        read, policy = self.peer_read if time.monotonic() < self.peer_read[3] else NO_PEERS, self.peer_policy
+        *made_of, view = self.peer_view
+        if not all(a is b for a, b in zip(made_of, (base, policy, read))):
+            view = peer_access(base, *read[:2], policy, read[2] == base)
+            self.peer_view = (base, policy, read, view)
+        return view
 
     def configured_access(self):
         try:
@@ -4354,11 +4362,25 @@ def policy_peers(status):
     return peers
 
 
-def peer_access(base, peers, users, policy):
+def kept_peers():
+    """The last round's reading of the door that ran before this one (each release restarts it), while it counts."""
+    kept = read_json(PEERS_FILE, {})
+    with contextlib.suppress(KeyError, TypeError, ValueError):
+        left = PEERS_LAST - (now() - kept["at"])
+        if 0 < left <= PEERS_LAST:
+            return [(name, at, set(tags)) for name, at, tags in kept["peers"]], dict(kept["users"]), None, \
+                time.monotonic() + left
+    return NO_PEERS
+
+
+def peer_access(base, peers, users, policy, same=True):
     """Apply the owner's tailnet policy to enrolled hosts and callers. Root's file alone supplies the host
     key, address, mode, business and caller identity. A tag alone never installs a host or moves a caller.
     An entry of root's file under an agent's old name (the hub's `renamed`) takes the limits of its name now
-    until the owner's Mac writes the file again: a rename is no removal, so it ends none of its access."""
+    until the owner's Mac writes the file again: a rename is no removal, so it ends none of its access.
+    same: False where the peers and the users were read for another file than base: the owner can have taken the
+    business from an agent since, so an agent with no server in base, or on a box with no reading, waits for the next
+    round, and none gains a host before it."""
     policy = policy if isinstance(policy, dict) and policy.get("hub") == base.get("hub") else {}
     renamed = policy.get("renamed") if isinstance(policy.get("renamed"), dict) else {}
     places = policy.get("addresses") if isinstance(policy.get("addresses"), dict) else {}
@@ -4418,13 +4440,14 @@ def peer_access(base, peers, users, policy):
             boxes = [(addr, tags) for _, addr, tags in peers if tag in tags and "tag:door" not in tags]
             if (len(boxes) != 1 or boxes[0][0] != address or
                     {key for key in boxes[0][1] if key.startswith("tag:operator-")} != {tag}
-                    or address in users and users[address] not in kept):
+                    or address in users and users[address] not in kept
+                    or not same and not (old and policy and address in users)):
                 # No caller at an address whose operator identity changed or is ambiguous.
                 entry.pop("address", None)
                 allowed = {}
             else:
                 allowed = {n: level for n, level in allowed.items() if n not in businesses or business in businesses[n]}
-                if users.get(address) in own and who in policy.get("servers", {}):
+                if same and users.get(address) in own and who in policy.get("servers", {}):
                     # Only the OS user of a pinned operator box can gain a previously unheld business host.
                     for n, tags in businesses.items():
                         if business in tags:
@@ -4465,9 +4488,10 @@ def reconcile_peers(door):
             if policy != door.peer_policy:
                 write_json(STATE + "/peer-policy.json", policy, sync=True)
                 door.peer_policy = policy
-                door.peer_view = (None, None, 0)
     code, out = run_program(["tailscale", "status", "--json"], None, {}, timeout=8)
     peers = policy_peers(json.loads(out)) if code == 0 else []
+    if not peers:
+        raise ValueError("Tailscale names no peer")     # a running one names the door itself: the last reading stays
     users = {}
     hosts = base.get("hosts") or {}
     candidates = {entry.get("address") for entry in (base.get("agents") or {}).values()
@@ -4488,8 +4512,8 @@ def reconcile_peers(door):
                 continue        # a box that answers with no JSON is unread, as one that does not answer
             if user is None or isinstance(user, str):
                 users[address] = user
-    view = peer_access(base, peers, users, door.peer_policy)
-    door.peer_view = (base, view, time.monotonic() + 300)
+    door.peer_read = (peers, users, base, time.monotonic() + PEERS_LAST)
+    write_json(PEERS_FILE, {"at": now(), "peers": [(*peer[:2], sorted(peer[2])) for peer in peers], "users": users})
 
 
 def peer_sweep(door):
@@ -4974,10 +4998,10 @@ def fetch_approvals(door):
     """The owner's signed yeses that the hub carries (GET /door/approvals, answered to the door's address only). The
     hub can hold one back, and nothing more: the door checks each signature itself and keeps only the good ones."""
     # Root's file, and not the view that the tailnet's peers limit it to (Door.access): the modes are kept by root's
-    # names and host keys, as keep_modes keeps them. The view holds no business server before peer_sweep's first round,
-    # after a new policy of the hub, or after a round with no Tailscale read, and settle_modes against it ended each
-    # signed Full access of a business server at each start of the door, which came back at Auto with a new floor (R22,
-    # the owner's fleet, December 2026). A call still meets the peers of now: Door.call and full_access read access().
+    # names and host keys, as keep_modes keeps them. The view holds no business server while the door has no
+    # reading of the tailnet, and settle_modes against it ended each signed Full access of a business server at each
+    # start of the door, which came back at Auto with a new floor (R22, the owner's fleet, December 2026). A call still
+    # meets the peers of now: Door.call and full_access read access().
     access = door.configured_access()
     hub = access.get("hub") or {}
     if not hub.get("address") or not access.get("owner_keys"):
