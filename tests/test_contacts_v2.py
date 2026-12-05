@@ -1127,6 +1127,11 @@ class Conversations(Base):
             hub.ins("INSERT INTO thread_events(task,attempt,session,seq,ts,type,data,created) VALUES(?,1,'s',?,?,?,?,?)",
                     (work["id"], seq, r[1], r[2], json.dumps(r[3]), hub.now()))
         own = self.conversation_task(cid)["id"]
+        # three rows of an artifact, which sessions that her words drove wrote: of the open work, of its part, of her
+        # conversation itself
+        for key, task in (("work", work["id"]), ("part", part), ("own", own)):
+            hub.q("INSERT INTO page_rows(page,list,key,value,by,made_by,updated,revision,task) "
+                  "VALUES(1,'months',?,'1','agent:studio',?,1,1,?)", (key, ana["id"], task))
         for agent in ("studio", "vps"):
             helper_reports(agent, hub.CONVERSATION_TASKS, hub.FORGET_FEATURE)
         hub.history_catch_up(60)
@@ -1143,6 +1148,8 @@ class Conversations(Base):
         self.assertIsNone(hub.kv_get(hub.REMOVAL_KEPT + str(done["id"])))     # it reported to her conversation then
         self.assertEqual(hub.q1("SELECT text FROM notes WHERE task=?", (work["id"],))["text"],
                          "Half of the export is rebuilt.")
+        # an artifact's rows go as the task that wrote them (the bug: the open work lost the rows that it goes on from)
+        self.assertEqual([r["key"] for r in hub.q("SELECT key FROM page_rows ORDER BY key")], ["part", "work"])
         # her conversation task is the conversation: it goes as before
         self.assertEqual(tuple(self.task(own)[k] for k in ("title", "state")), (hub.REMOVED_TITLE, "canceled"))
         # its sessions and its part's stay ones that a contact drives: no owner's file, no secret, no takeover

@@ -931,12 +931,13 @@ CREATE TABLE IF NOT EXISTS page_lists(page INTEGER NOT NULL, name TEXT NOT NULL,
   PRIMARY KEY(page, name));
 CREATE TABLE IF NOT EXISTS page_rows(page INTEGER NOT NULL, list TEXT NOT NULL, key TEXT NOT NULL,
   value TEXT NOT NULL, by TEXT NOT NULL, hand TEXT, made_by INTEGER, updated REAL NOT NULL,
-  revision INTEGER NOT NULL, struck INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(page, list, key));
+  revision INTEGER NOT NULL, struck INTEGER NOT NULL DEFAULT 0, task INTEGER, about INTEGER,
+  PRIMARY KEY(page, list, key));
 CREATE INDEX IF NOT EXISTS page_rows_made_by ON page_rows(made_by) WHERE made_by IS NOT NULL;
 CREATE INDEX IF NOT EXISTS page_rows_person ON page_rows(by) WHERE by GLOB 'P-*';
 CREATE TABLE IF NOT EXISTS page_record(id INTEGER PRIMARY KEY, page INTEGER NOT NULL, list TEXT NOT NULL,
   key TEXT NOT NULL, op TEXT NOT NULL, value TEXT NOT NULL, by TEXT NOT NULL, hand TEXT,
-  made_by INTEGER, at REAL NOT NULL, revision INTEGER NOT NULL);
+  made_by INTEGER, at REAL NOT NULL, revision INTEGER NOT NULL, task INTEGER, about INTEGER);
 CREATE INDEX IF NOT EXISTS page_record_page ON page_record(page, id);
 CREATE INDEX IF NOT EXISTS page_record_by ON page_record(page, by, id);
 CREATE INDEX IF NOT EXISTS page_record_made_by ON page_record(made_by) WHERE made_by IS NOT NULL;
@@ -12675,6 +12676,10 @@ def migrate(schema_stepped=False):
         "secrets": {"tag": "TEXT"},
         # the page rule: the person whose words drove the session that made the artifact (page_person_refused)
         "pages": {"made_by": "INTEGER"},
+        # a removed person's rows (pages_person_rows): the task whose session wrote the row, and the person whose row it
+        # was before a write that this person's words did not drive
+        "page_rows": {"task": "INTEGER", "about": "INTEGER"},
+        "page_record": {"task": "INTEGER", "about": "INTEGER"},
     }.items():
         try:
             have = {r["name"] for r in q(f"PRAGMA table_info({table})")}
@@ -12950,6 +12955,9 @@ def migrate(schema_stepped=False):
         "CREATE INDEX IF NOT EXISTS conversation_message_task ON conversation_messages(task) WHERE task IS NOT NULL",
         # the unknown outcomes, which owner_count and outcome_check_sweep read at each tick and each read of the count
         "CREATE INDEX IF NOT EXISTS outcome_unknown ON outcomes(task) WHERE state='unknown'",
+        # the entries of an artifact's record about one person's rows (pages_person_rows)
+        "CREATE INDEX IF NOT EXISTS page_record_about ON page_record(about) WHERE about IS NOT NULL",
+        "CREATE INDEX IF NOT EXISTS page_rows_about ON page_rows(about) WHERE about IS NOT NULL",
         # b5-privacy.md, R1: the receipt of the task that start_task opened (START_TASK_RECEIPT), read for a task's
         # label
         "CREATE INDEX IF NOT EXISTS tool_commands_start_task ON tool_commands(agent, json_extract(receipt, '$.task')) "
@@ -42523,7 +42531,8 @@ def person_remove(pid, t0):
     ignored messages, their wrong link codes, their Telegram invites (telegram_person_rows), the rows of their links
     to the Founderizer app, also with no Teams file (links_gone_rows), their acts (`acts`, by acts.person) and the
     presses of those acts (`act_presses`; P1 T1, UI-API.md 1.366), the rows of artifacts that they or their sessions
-    wrote, with the record's entries of them (pages_person_rows), and the history's rows of their records. No other
+    wrote, with the record's entries of them, but those of the work that they asked for (pages_person_rows), and the
+    history's rows of their records. No other
     record is deleted: each row stays, with its times and its own id, and its words go, with the other values of the
     same field (the owner, 18 November 2026: "I dont want to be missing info").
 
@@ -42710,7 +42719,7 @@ def person_remove(pid, t0):
         if links:
             links.person_rows(pid, t0)
         links_gone_rows(person=pid)     # D24: their links' rows, while their Founderizer rows name the links
-        pages_person_rows(pid)          # artifacts stage 1/2 (D24, D69): their shares and their rows
+        pages = pages_person_rows(pid, kept)    # artifacts stage 1/2 (D24, D69): their shares and their rows
         DB.execute("DELETE FROM person_handles WHERE person=?", (pid,))
         reminder_person_rows(convs, t0)         # WAKEUPS-INTERFACE.md 8: their reminders, with their words
         removed_commands_rows(pid, convs, cleared, items)   # and the owner's own commands about all of these
@@ -42719,6 +42728,8 @@ def person_remove(pid, t0):
         DB.execute("DELETE FROM person_scopes WHERE person=?", (pid,))         # person access plan, section 2
         DB.execute("DELETE FROM action_runs WHERE person=?", (pid,))   # D143: the run hashes of their own words
         DB.execute("DELETE FROM people WHERE id=?", (pid,))
+    for page in pages:          # an open artifact reads its rows again
+        page_notify(page)
     # a6: only their conversation tasks and their questions end here; the work that they asked for goes on
     ended = removed_conversation_tasks_end(own + part_rows, REMOVED_REASON)
     try:        # the removal is done: what its helpers delete never makes it fail
@@ -53962,29 +53973,40 @@ def page_sweep(t0):
         log("hub", f"page sweep: {len(dropped)} old versions pruned, {removed} files removed")
 
 
-def pages_person_rows(pid):
+def pages_person_rows(pid, kept=()):
     """Inside person_remove's transaction (Teams D24, D69; owner API 1.393): delete the person's artifact share grants,
     the rows and the audit record entries that the person wrote themselves (`by` "P-<id>", the Teams part's own lists)
     and those that a session of the keeper wrote while the person's words drove it (made_by): the key of a row can be
-    the person's name, so a row goes whole and is not blanked. A version keeps its files, and an artifact its title
-    (the artifacts design for members, 3.16: "The text of a version's files is the keeper's"), and the made_by of both
-    stays the person's id, which no later person gets (ID_FLOOR_TABLES): it keeps them out of every other person's
-    session (page_person_refused), page_made_by_words names it "a removed person", and the work that the person asked
-    for, which goes on (open_work), still writes its own artifact (the readers of the page rule, round 4).
+    the person's name, so a row goes whole and is not blanked, also one that another session wrote again, and so does
+    each entry about it (about). A version keeps its files, and an artifact its title (the artifacts design for members,
+    3.16: "The text of a version's files is the keeper's"), and the made_by of both stays the person's id, which no
+    later person gets (ID_FLOOR_TABLES): it keeps them out of every other person's session (page_person_refused),
+    page_made_by_words names it "a removed person", and the work that the person asked for, which goes on (open_work),
+    still writes its own artifact (the readers of the page rule, round 4).
 
-    A row holds what the person said, and the removal clears the words of the person's sessions (removed_words_rows);
-    the hub cannot tell a row of a task that the person asked for, which owner API 1.393 keeps ("The work that the
-    person asked for stays"), from a row of the person's window or of a conversation task, which it clears: a row
-    keeps no record of its session. So each such row goes (the readers of the page rule, 3 December 2026). Open: a row
-    of a task that open_work kept goes too (the fix: each row keeps the task that wrote it, and the removal keeps
-    those of the tasks that it keeps; day: on main by 15 December 2026, the Vault area). Each statement searches one
-    index (`by` GLOB 'P-*' in page_rows_person and page_record_person, made_by in the *_made_by ones), never the whole
-    table (Chat and files' read, 3 December 2026)."""
+    A row holds what the person said, and the removal clears the words of the person's sessions (removed_words_rows).
+    `kept`: the tasks that the removal keeps with their words and results (open_work's, owner API 1.393: "The work that
+    the person asked for stays"), whose rows stay. A row is of the task of the person's that wrote it last, so one that
+    the person changed in the chat since goes. A `ref` row of the keeper's that names a key which goes keeps that key. A
+    row from before the column `task` is of no task, so it goes. Each statement searches one index (`by` GLOB 'P-*' in
+    page_rows_person and page_record_person, made_by in the *_made_by ones, about in the *_about ones), never the whole
+    table (Chat and files' read, 3 December 2026). The ids of the artifacts whose rows changed, each list at a new
+    revision: person_remove wakes their readers after its commit."""
     in_transaction("pages_person_rows")
     DB.execute("DELETE FROM page_shares WHERE person=?", (pid,))
+    kept, lists = set(kept), set()
     for table in ("page_rows", "page_record"):
-        DB.execute(f"DELETE FROM {table} WHERE by=? AND by GLOB 'P-*'", (f"P-{pid}",))
-        DB.execute(f"DELETE FROM {table} WHERE made_by=?", (pid,))
+        gone = {}
+        for where, value in (("by=? AND by GLOB 'P-*'", f"P-{pid}"), ("made_by=?", pid), ("about=?", pid)):
+            found = DB.execute(f"SELECT rowid AS n, page, list, task FROM {table} WHERE {where}", (value,)).fetchall()
+            gone.update((r["n"], (r["page"], r["list"])) for r in found if r["task"] not in kept)
+        for some in id_lists(sorted(gone)):
+            DB.execute(f"DELETE FROM {table} WHERE rowid IN ({','.join('?' * len(some))})", tuple(some))
+        if table == "page_rows":
+            lists = set(gone.values())
+    for page, name in lists:
+        DB.execute("UPDATE page_lists SET revision=revision+1 WHERE page=? AND name=?", (page, name))
+    return sorted({page for page, _ in lists})
 
 
 def pages_move_keeper(agent, above, t0):
@@ -54039,6 +54061,11 @@ PAGE_LISTS_MAX = 50
 PAGE_ROW_MAX = 8 * 1024
 PAGE_ROWS_MAX = 4 * 1024 * 1024
 PAGE_WRITER_RECORD_MAX = 1 * 1024 * 1024
+PAGE_PERSON_ROWS_MAX = 256 * 1024       # the rows of one artifact that one person's sessions wrote; all people's:
+#                                         PAGE_WRITER_RECORD_MAX. Open until artifacts open: a log list gets room only
+#                                         from a version without it, because its rows are never removed;
+#                                         and a removal deletes what the keeper or the owner wrote last in a row of the
+#                                         person's (pages_person_rows), also a value that is theirs alone
 PAGE_LIST_KINDS = frozenset(("agent", "open", "log"))
 PAGE_VALUE_TYPES = frozenset(("number", "bool", "date", "choice", "ref", "text"))
 PAGE_TEXT_EXTS = frozenset(("html", "css", "js", "json", "csv", "txt", "svg"))
@@ -54569,14 +54596,17 @@ def page_check_value(page_id, list_row, value, agent=None):
     return raw
 
 
-def page_prune_record(page_id, by, keeper_by, t0):
+def page_prune_record(page_id, by, keeper_by, t0, person=False):
     """Inside transaction: prune page_record entries older than ATTACH_KEEP (90 days), and trim only `by`'s own oldest
-    entries when `by` exceeds its share (PAGE_WRITER_RECORD_MAX for non-keeper, PAGE_ROWS_MAX for keeper)."""
+    entries when `by` exceeds its share (PAGE_WRITER_RECORD_MAX for non-keeper, PAGE_ROWS_MAX for keeper). `person`: of
+    the keeper's entries, those of the sessions that a person's words drive, which have the smaller share of their own:
+    a customer's messages trim none of the keeper's record."""
     in_transaction("page_prune_record")
     DB.execute("DELETE FROM page_record WHERE page=? AND at<?", (page_id, t0 - ATTACH_KEEP))
-    share = PAGE_ROWS_MAX if by == keeper_by else PAGE_WRITER_RECORD_MAX
+    share = PAGE_ROWS_MAX if by == keeper_by and not person else PAGE_WRITER_RECORD_MAX
     rows = DB.execute("SELECT id, LENGTH(CAST(value AS BLOB)) + LENGTH(key) + LENGTH(list) + 64 AS sz "
-                      "FROM page_record WHERE page=? AND by=? ORDER BY id ASC", (page_id, by)).fetchall()
+                      "FROM page_record WHERE page=? AND by=? AND (made_by IS NOT NULL)=? ORDER BY id ASC",
+                      (page_id, by, person)).fetchall()
     total = sum(r["sz"] for r in rows)
     drop = []
     for r in rows:
@@ -54590,9 +54620,10 @@ def page_prune_record(page_id, by, keeper_by, t0):
             DB.execute(f"DELETE FROM page_record WHERE id IN ({marks})", tuple(some))
 
 
-def page_write_row(page_row, list_row, op, key, value, by, hand, made_by, revision=None, agent=None):
+def page_write_row(page_row, list_row, op, key, value, by, hand, made_by, revision=None, agent=None, task=None):
     """Enforce list kind, writer permission (page_writers), revision check, row byte budgets, guard, and audit record
-    with per-writer pruning. Called under LOCK by page_data (and by door routes in step C)."""
+    with per-writer pruning. Called under LOCK by page_data (and by door routes in step C). `task`: the task of the
+    session that writes, whose rows a person's removal keeps while it keeps that task (pages_person_rows)."""
     if page_row["ended"] is not None:
         raise ToolError(f"PG-{page_row['id']} has ended and takes no writes.")
     writers = page_writers(page_row)
@@ -54657,9 +54688,14 @@ def page_write_row(page_row, list_row, op, key, value, by, hand, made_by, revisi
     if op in ("put", "add"):
         new_sz = len(raw.encode("utf-8"))
         old_sz = len((existing["value"] or "").encode("utf-8")) if existing else 0
-        total_rows = read_row("SELECT COALESCE(SUM(LENGTH(CAST(value AS BLOB))), 0) b FROM page_rows WHERE page=?",
-                              (pid,))["b"]
-        if total_rows - old_sz + new_sz > PAGE_ROWS_MAX:
+        # people's rows take no room from the keeper's own sessions, the other writers and the owner, and those take
+        # none from the people's share below, but on an artifact that a person's session made
+        shares = is_keeper and made_by is not None and page_row["made_by"] != made_by
+        apart = made_by is None and page_row["made_by"] is None
+        total_rows = read_row("SELECT COALESCE(SUM(LENGTH(CAST(value AS BLOB))), 0) b FROM page_rows WHERE page=?"
+                              + (" AND made_by IS NULL" if apart else ""), (pid,))["b"]
+        counted = 0 if apart and existing and existing["made_by"] is not None else old_sz
+        if not shares and total_rows - counted + new_sz > PAGE_ROWS_MAX:
             raise ToolError(f"Artifact PG-{pid} rows would exceed the {PAGE_ROWS_MAX // MIB} MiB limit.")
         if not is_keeper:
             mine_rows = read_row("SELECT COALESCE(SUM(LENGTH(CAST(value AS BLOB))), 0) b FROM page_rows "
@@ -54667,14 +54703,33 @@ def page_write_row(page_row, list_row, op, key, value, by, hand, made_by, revisi
             old_mine = old_sz if (existing and existing["by"] == by) else 0
             if mine_rows - old_mine + new_sz > PAGE_WRITER_RECORD_MAX:
                 raise ToolError(f"Your rows on PG-{pid} would exceed your {PAGE_WRITER_RECORD_MAX // MIB} MiB share.")
+        elif shares:
+            size = "LENGTH(CAST(value AS BLOB)) + LENGTH(key) + LENGTH(list) + 64"
+            theirs = read_row(f"SELECT COALESCE(SUM({size}), 0) b, "
+                              f"COALESCE(SUM(CASE WHEN made_by=? THEN {size} END), 0) own FROM page_rows "
+                              "WHERE page=? AND made_by IS NOT NULL AND NOT (list=? AND key=?)",
+                              (made_by, pid, lname, key))
+            row_sz = new_sz + len(key) + len(lname) + 64
+            own = theirs["own"] + row_sz > PAGE_PERSON_ROWS_MAX
+            if own or theirs["b"] + row_sz > PAGE_WRITER_RECORD_MAX:
+                raise ToolError(f"The rows that people's sessions wrote on PG-{pid} are at their limit. " + (
+                    "Remove rows of this person that the list does not need, or tell your manager." if own
+                    and kind != "log" else "Tell your manager: the keeper's own session must make room there."))
     t0 = now()
+    # what a removal of the row's person needs: whose row this was, where another session writes or takes it now, and
+    # the task of that person's that wrote it
+    about = None if existing is None else existing["made_by"] if existing["made_by"] is not None else \
+        existing["about"] if existing["about"] is not None else page_row_person(existing)
+    about = None if about == made_by else about
+    if op in ("remove", "strike") or (about is not None and made_by is None):
+        task = existing["task"]
     with area("quiet"), transaction():
         if op in ("put", "add"):
-            DB.execute("INSERT INTO page_rows(page,list,key,value,by,hand,made_by,updated,revision,struck) "
-                       "VALUES(?,?,?,?,?,?,?,?,?,0) ON CONFLICT(page,list,key) DO UPDATE SET "
+            DB.execute("INSERT INTO page_rows(page,list,key,value,by,hand,made_by,updated,revision,struck,task,about) "
+                       "VALUES(?,?,?,?,?,?,?,?,?,0,?,?) ON CONFLICT(page,list,key) DO UPDATE SET "
                        "value=excluded.value, by=excluded.by, hand=excluded.hand, made_by=excluded.made_by, "
-                       "updated=excluded.updated, revision=excluded.revision, struck=0",
-                       (pid, lname, key, raw, by, hand, made_by, t0, new_rev))
+                       "updated=excluded.updated, revision=excluded.revision, struck=0, task=excluded.task, "
+                       "about=excluded.about", (pid, lname, key, raw, by, hand, made_by, t0, new_rev, task, about))
         elif op == "remove":
             DB.execute("DELETE FROM page_rows WHERE page=? AND list=? AND key=?", (pid, lname, key))
         else:
@@ -54682,9 +54737,10 @@ def page_write_row(page_row, list_row, op, key, value, by, hand, made_by, revisi
                        (t0, new_rev, pid, lname, key))
         DB.execute("UPDATE page_lists SET revision=? WHERE page=? AND name=?", (new_rev, pid, lname))
         DB.execute("UPDATE pages SET updated=? WHERE id=?", (t0, pid))
-        DB.execute("INSERT INTO page_record(page,list,key,op,value,by,hand,made_by,at,revision) "
-                   "VALUES(?,?,?,?,?,?,?,?,?,?)", (pid, lname, key, op, raw, by, hand, made_by, t0, new_rev))
-        page_prune_record(pid, by, keeper_by, t0)
+        DB.execute("INSERT INTO page_record(page,list,key,op,value,by,hand,made_by,at,revision,task,about) "
+                   "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                   (pid, lname, key, op, raw, by, hand, made_by, t0, new_rev, task, about))
+        page_prune_record(pid, by, keeper_by, t0, person=made_by is not None)
     page_notify(pid)
     return key, new_rev
 
@@ -54953,7 +55009,7 @@ def t_page_data(agent, a):
         raise ToolError(f"Refused: a row that is not this session's names {key} of {lname}. Choose another key.")
     key, new_rev = page_write_row(
         page_row, list_row, op, key, a.get("value"), f"agent:{agent}", None, rule.person,
-        revision=a.get("revision"), agent=agent)
+        revision=a.get("revision"), agent=agent, task=context_task(getattr(CALL, "context", None)))
     return f"PG-{page_row['id']} {lname}/{key}: {op} ok (rev {new_rev})."
 
 
@@ -116709,6 +116765,7 @@ class Handler(BaseHTTPRequestHandler):
             })
         if ver_row:
             files_out.extend(page_kit_entries())
+        token = page_rev_current(pid)       # before the lists, as ui_page_rows_get
         lists_rows = q("SELECT name, kind, value_type, spec, revision FROM page_lists WHERE page=? ORDER BY name",
                        (pid,))
         lists_out = [{"name": l["name"], "kind": l["kind"], "type": l["value_type"],
@@ -116718,7 +116775,7 @@ class Handler(BaseHTTPRequestHandler):
                          "own_bytes": ver_row["own_bytes"], "own_files": ver_row["own_files"],
                          "created": ver_row["created"]} if ver_row else None)
         body = dict(page_summary(row), db=generation, version=version_info, files=files_out,
-                    script_hashes=all_hashes, lists=lists_out, revision=revision, token=page_rev_current(pid))
+                    script_hashes=all_hashes, lists=lists_out, revision=revision, token=token)
         return self.json(200, scrub(body), {"Cache-Control": "no-store"})
 
     def ui_page_file(self, ref, rel, query):
@@ -116784,6 +116841,7 @@ class Handler(BaseHTTPRequestHandler):
         row = q1("SELECT * FROM pages WHERE id=?", (pid,))
         if not row:
             return self.json(404, {"error": f"no such artifact PG-{pid}"})
+        token = page_rev_current(pid)       # before the rows: a change between the two wakes the app again
         all_lists = q("SELECT name, kind, value_type, spec, revision FROM page_lists WHERE page=? ORDER BY name", (pid,))
         lname = query.get("list")
         if lname not in (None, ""):
@@ -116819,7 +116877,7 @@ class Handler(BaseHTTPRequestHandler):
             "db": generation,
             "page": f"PG-{pid}",
             "revision": revision,
-            "token": page_rev_current(pid),
+            "token": token,
             "revisions": revisions,
             "lists": by_list,
         }), {"Cache-Control": "no-store"})
@@ -116893,6 +116951,7 @@ class Handler(BaseHTTPRequestHandler):
                     code = 400
                 return self.json(code, {"error": msg})
             total_rev = read_row("SELECT COALESCE(SUM(revision), 0) r FROM page_lists WHERE page=?", (pid,))["r"]
+            token = page_rev_current(pid)       # with the LOCK of the write: the next write wakes the app again
         return self.json(200, {
             "ok": True,
             "db": generation,
@@ -116902,7 +116961,7 @@ class Handler(BaseHTTPRequestHandler):
             "op": op,
             "list_revision": new_rev,
             "revision": total_rev,
-            "token": page_rev_current(pid),
+            "token": token,
         }, {"Cache-Control": "no-store"})
 
     def ui_page_wait(self, ref, query):
@@ -125917,11 +125976,11 @@ def main():
     DB = sqlite3.connect(db_path, check_same_thread=False)
     DB.row_factory = sqlite3.Row
     ensure_topics_wired()                   # before its first statement, which any route can make (topics_wire)
-    schema_problems = build_schema()        # it raises nothing: a hub that cannot start cannot be reached
-    walled, unwalled = wal_on()             # a read of the state reads its own moment, without LOCK (state_moment)
-    if not secure_delete_on():              # cleared text is written over on the disk (person_remove)
+    if not secure_delete_on():              # cleared text is written over on the disk (person_remove, migrate)
         print("WARNING: SQLite did not turn secure_delete on: text that the hub clears can stay in the records' file.",
               flush=True)
+    schema_problems = build_schema()        # it raises nothing: a hub that cannot start cannot be reached
+    walled, unwalled = wal_on()             # a read of the state reads its own moment, without LOCK (state_moment)
     if walled:
         readers_for(os.path.abspath(db_path))
     try:

@@ -836,9 +836,27 @@ class PageTools(DrawsCase):
         for key in ("a", "m", "new"):
             text, err = data(ana_ctx, op="put", key=key, value=8)
             self.assertFalse(err, text)
-            row = hub.q1("SELECT by, made_by FROM page_rows WHERE page=1 AND key=?", (key,))
-            self.assertEqual((row["by"], row["made_by"]), ("agent:wes", ana))
+            row = hub.q1("SELECT by, made_by, task FROM page_rows WHERE page=1 AND key=?", (key,))
+            self.assertEqual((row["by"], row["made_by"], row["task"]), ("agent:wes", ana, hub.context_task(ana_ctx)))
         self.assertIn("3 active row(s)", data(luis_ctx)[0])         # the keeper's and Luis's, none of Ana's
+
+        # Her messages fill neither the keeper's room nor the keeper's record (the bug: the keeper's next write failed,
+        # or its own entries went, because a customer's session had written as much as it could)
+        with patch.object(hub, "PAGE_PERSON_ROWS_MAX", 220), patch.object(hub, "PAGE_WRITER_RECORD_MAX", 300):
+            self.assertFalse(data(ana_ctx, op="put", key="a", value=9)[1])
+            text, err = data(ana_ctx, op="put", key="b", value=12)
+            self.assertTrue(err)
+            self.assertIn("at their limit", text)
+            self.assertFalse(data(ctx, op="put", key="k", value=1234567)[1])
+            for n in range(6):
+                self.assertFalse(data(ana_ctx, op="put", key="a", value=n)[1])
+        entries = {r["m"]: r["n"] for r in hub.q("SELECT made_by m, COUNT(*) n FROM page_record WHERE by='agent:wes' "
+                                                 "GROUP BY made_by")}
+        self.assertEqual(entries[None], 1)
+        self.assertLess(entries[ana], 6)
+        with patch.object(hub, "PAGE_ROWS_MAX", 11):        # the keeper's rows have 10 bytes, and all rows have 14
+            for context, key, value in ((ctx, "k", 1234568), (ana_ctx, "a", 6)):
+                self.assertFalse(data(context, op="put", key=key, value=value)[1])
 
         # A row of the keeper still names the key of a row that is gone: Ana's session puts no row of its own there,
         # which the keeper's row would then show as its own. Another key is free, and so is this one for the keeper.

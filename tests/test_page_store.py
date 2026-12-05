@@ -196,6 +196,14 @@ class PageStore(DrawsCase):
                            "VALUES(?,'notes','k2','\"order 7 sent\"','agent:wes',NULL,?,1,2)", (p1, pid))
             hub.DB.execute("INSERT INTO page_record(page,list,key,op,value,by,hand,made_by,at,revision) "
                            "VALUES(?,'notes','k2','put','\"order 7 sent\"','agent:wes',NULL,?,1,2)", (p1, pid))
+            hub.DB.execute("INSERT INTO page_lists(page,name,kind,value_type,revision) "
+                           "VALUES(?,'notes','open','text',2)", (p1,))
+        # the keeper's own session changes Pat's rows and takes one away: the rows and each entry hold a key, which can
+        # be Pat's name
+        page = hub.q1("SELECT * FROM pages WHERE id=?", (p1,))
+        for op, key, value in (("put", "k1", "sent"), ("put", "k2", "sent"), ("remove", "k2", None)):
+            hub.page_write_row(page, hub.q1("SELECT * FROM page_lists"), op, key, value, "agent:wes", None, None)
+        read = hub.page_rev_current(p1)
 
         # Removing Pat clears the shares, and takes the rows and the record that Pat wrote and those that a session of
         # the keeper wrote while Pat's words drove it, their keys too: the bug that this catches is a removed customer's
@@ -206,6 +214,9 @@ class PageStore(DrawsCase):
         self.assertEqual(hub.q("SELECT * FROM page_shares WHERE person=?", (pid,)), [])
         for table in ("page_rows", "page_record"):
             self.assertEqual(hub.q(f"SELECT * FROM {table} WHERE page=?", (p1,)), [])
+        # an app that shows the artifact is told (the bug: it showed the removed person's rows until the next write)
+        self.assertNotEqual(hub.page_rev_current(p1), read)
+        self.assertEqual(hub.q1("SELECT revision FROM page_lists")["revision"], 6)
         ver = hub.q1("SELECT made_by FROM page_versions WHERE page=?", (p1,))
         self.assertEqual((ver["made_by"], hub.page_made_by_words(pid)), (pid, "a removed person"))
 
