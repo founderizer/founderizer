@@ -3989,10 +3989,13 @@ class ShellOffQuestion(Apart):
     # ---- U6
     def test_the_holders_tools_follow_the_askers_own_view(self):
         """U6: lead1 and the manager have a mailbox, a Drive, a repository and a remote server, each at its highest
-        level. Luis asks with lead1 on his list: the answer session there has lead1's reads of them and its server, and
-        no tool that writes or sends (drive_sheet among them). With lead1 not on his list, for Bea, a customer who has
-        lead1, and at the manager, it has ANSWER_TOOLS alone, and its start names no server. The bug: a colleague
-        reaches a mailbox that is not his to read, or a write tool, through an answer."""
+        level, and the Web box on. Luis asks with lead1 on his list: the answer session there has lead1's reads of them,
+        its server and web search, and no tool that writes or sends (drive_sheet among them). With lead1 not on his
+        list, for Bea, a customer who has lead1, and at the manager, it has ANSWER_TOOLS alone, and its start names no
+        server and no web search (the owner's answer of 30 November 2026: "Elsewhere, and always at the manager, the
+        agent answers from what the team shares, or says that it cannot check"). The bug: a colleague reaches a mailbox
+        that is not his to read, or a write tool, through an answer; an answer that checks on the web where the owner
+        said that it answers from what the team shares."""
         hub.TEAM["mcp"] = {"crm": {"title": "CRM", "url": "https://crm.example.com/mcp"},
                            "files": {"title": "Files", "command": "files-mcp"}}
         google = {k: {"account": "team@example.com", "level": hub.GOOGLE_LEVELS[k][-1]} for k in ("gmail", "drive")}
@@ -4012,11 +4015,13 @@ class ShellOffQuestion(Apart):
                 names = {t["name"] for t in hub.tools_for(holder, here)}
                 self.assertEqual(names, tools)
                 self.assertFalse(names & {*hub.OUTWARD_TOOLS, "repo_change", "repo_pull_request"})
-                self.assertEqual(hub.closed_extra(holder, task=qu["answer_task"])["shell_off"]["servers"], servers)
+                extra = hub.closed_extra(holder, task=qu["answer_task"])["shell_off"]
+                self.assertEqual({k: extra[k] for k in ("servers", "built_ins")},
+                                 {"servers": servers, "built_ins": list(hub.SHELL_OFF_BUILT_INS) if servers else []})
 
     def test_an_answer_session_on_codex_searches_the_web_until_its_card(self):
-        """lead1 runs on Codex with its Web box on: it holds Luis's question in a locked Codex session with web search,
-        as its other closed sessions have it. At the raise of the owner's card that window closes, and the next start
+        """lead1 runs on Codex with its Web box on: it holds the question of Luis, who has lead1 on his list, in a locked
+        Codex session with web search, as its other closed sessions have it. At the raise of the owner's card that window closes, and the next start
         has no web search. It holds none where each start of such a session is refused: on a machine whose helper does
         not report LOCKED_TASKS (a Mac whose task box does not take it), and with the start policy app-server. The bug:
         an answer session has web search on Claude Code alone, a Codex session can still search with what the owner
@@ -4029,6 +4034,7 @@ class ShellOffQuestion(Apart):
             helper_reports("lead1", hub.LOCKED_FORM, hub.ANSWER_FEATURE, hub.CONVERSATION_TASKS, hub.CODEX_LOCKED,
                            *tasks, locked_versions={"codex": [hub.closed_version_of("codex")]})
             self.assertEqual(hub.answer_holder_state("lead1"), state, (tasks, start))
+        self.assertEqual(self.change(self.luis, agents=["studio", "lead1"])[0], 200)
         tid, _ = self.asking()
         qu, here = self.ask(tid)
         aid = qu["answer_task"]
@@ -4288,6 +4294,7 @@ class ShellOffQuestion(Apart):
         # the lead holds it, in a fleet whose manager cannot hold an answer task
         self.answer_form("manager", hub.LOCKED_FORM)
         hub.TEAM["agents"]["lead1"]["can"] = ["shell", "web"]
+        self.assertEqual(self.change(self.ana, agents=["studio", "lead1"])[0], 200)    # web search: answer_asker_uses
         ltid, _ = self.asking(ANA_WA, "Can I get a refund?")
         lqu, lhere = self.ask(ltid, text="Can the refund be the whole price?")
         self.assertEqual(hub.closed_extra("lead1", task=lqu["answer_task"])["shell_off"]["built_ins"],

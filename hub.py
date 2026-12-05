@@ -22606,16 +22606,18 @@ def answer_closed_extra(owner, task):
     """closed_extra's answer for answer task `task` of `owner` (section 3): locked, on the runtime and the version of
     its closed sessions (closed_program_of, as W1's runs), with "answer": true, by which its helper puts in no profile
     and no knowledge file: that checkout's text can be old, or a session's own change, and read_knowledge gives the
-    current one. Web search where the Web box is on and the runtime's closed form takes it (closed_web_tools), and the
-    holder's remote MCP servers only where answer_asker_uses holds and that form takes them; after the raise of its
-    card, no server and no built-in tool."""
+    current one. Only where answer_asker_uses holds (the owner's answer of 30 November 2026: "Elsewhere, and always at
+    the manager, the agent answers from what the team shares, or says that it cannot check"): web search where the Web
+    box is on and the runtime's closed form takes it (closed_web_tools), and the holder's remote MCP servers where that
+    form takes them; after the raise of its card, no server and no built-in tool."""
     qid = answer_question_of(task)
     qu = read_row("SELECT * FROM questions WHERE id=?", (qid,)) if qid else None
     a = agents().get(owner) or {}
     program = closed_program_of(owner)
-    out = dict(program, built_ins=list(closed_web_tools(owner, program["runtime"])), servers=[], locked=True,
-               answer=True, tools=answer_tool_names(owner, qid))
-    if qu is not None and program["runtime"] in lifecycle.CLOSED_WITH_EXTRAS and answer_asker_uses(qu):
+    uses = qu is not None and answer_asker_uses(qu)
+    out = dict(program, built_ins=list(closed_web_tools(owner, program["runtime"])) if uses else [], servers=[],
+               locked=True, answer=True, tools=answer_tool_names(owner, qid))
+    if uses and program["runtime"] in lifecycle.CLOSED_WITH_EXTRAS:
         catalog = tool_catalog(TEAM)
         out["servers"] = remote_servers([t for t in a.get("tools") or [] if isinstance(t, str) and t in catalog and
                                          not catalog[t].get("mint") and owner_gave(owner, t)])
