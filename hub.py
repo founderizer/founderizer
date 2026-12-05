@@ -45090,6 +45090,10 @@ def draft_offer(agent, draft_id):
                         "draft of yours. Nothing was sent.")
     if draft_gone(agent, draft_id):     # before the newest write's state: a write of a gone draft never ends done
         raise ToolError(DRAFT_GONE_BEFORE)
+    # and before it too: the hub deletes a draft after its Send sends it, so a write of it again fails (404), and a
+    # person's removal takes its text, and either sent the agent to "write it again" for ever (reader B's S3)
+    if draft_taken(agent, draft_id):
+        raise ToolError(DRAFT_SENT_BEFORE)
     found = draft_newest(agent, draft_id, account)
     send = found.get("send")
     if send == "long":
@@ -45102,8 +45106,6 @@ def draft_offer(agent, draft_id):
     if chars > DRAFT_CHARS_MOST or size > DRAFT_BYTES_MOST:
         raise ToolError(DRAFT_TOO_LONG)
     draft_shown_check(mail)
-    if draft_taken(agent, draft_id):
-        raise ToolError(DRAFT_SENT_BEFORE)
     guard(agent, *mail.values())
     return mail, {"account": account, "draft_id": draft_id, "request": found["request"], "thread": send.get("thread"),
                   "reply": send.get("reply")}
