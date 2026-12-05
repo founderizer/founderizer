@@ -1956,21 +1956,92 @@ class DraftEmail(Proposal):
         self.assertEqual({c[1] for c in self.calls if c[0] == "look"}, {self.mail()[0]["Message-ID"]})
         self.assertEqual(self.item(nid)["proposal"]["sent"]["gmail_id"], "sent-1")
 
+    def test_a_draft_that_went_out_or_is_gone_goes_on_no_new_card(self):
+        """After a card's send of a draft, a new question with that draft is refused with words that say to look in
+        Sent, also when the agent's newest write of it failed (Gmail answers 404 to a write of a deleted draft). The same
+        after a card's send that found the draft gone from Drafts, whose mail can have gone out: its receipt keeps
+        "gone", which a person's Send reads too (draft_gone), and a session that works for a person is not sent to
+        message_contact with it. The manager's raise of a question that was asked before such a send is refused with
+        words that say to look in Sent first, also after a failed write; and only a draft whose newest done write was
+        the agent's own work gets the next step to make a new draft. Bugs: a loop of writes that fail and asks that send
+        the agent back to write them; a new card or a person's Send for a gone draft, whose press fails the same way; a
+        raise whose words send the agent to write again an email that went out; words that send a session to write
+        again what a person's session wrote (need_draft_kept)."""
+        def rewrite(draft):
+            def refused(_access, _raw, thread=None, draft_id=None):
+                raise hub.google.GoogleError("Google answered 404", 404, "notFound")
+            with mock.patch.object(hub.google, "gmail_draft", refused), self.assertRaises(hub.ToolError):
+                self.write(draft_id=draft)
+
+        def raised(qid, why):
+            self.refused(lambda: self.raise_item(question_id=f"Q-{qid}", options=self.SEND, recommended="Send it",
+                                                 **({"also": "It is another email."} if hub.q1(
+                                                     "SELECT 1 FROM needs WHERE answer IS NULL") else {})),
+                         rf"^Not raised: .* Q-{qid}: {why}\. Answer Q-{qid}, so that scout looks in Sent with "
+                         r"gmail_search first, and asks again with a new draft only if the email did not go\.$")
+
+        went, _qid, nid = self.card()
+        before = self.ask(went)                             # a second question with the draft, raised after the send
+        self.assertEqual(self.press(nid)[0], 200)
+        rewrite(went)
+        self.refused(lambda: self.ask(went), r"^That draft cannot go on the owner's card\. The draft's email went out")
+        raised(before, r"an earlier send of it went out, or can have gone out")
+        gone, _qid, nid = self.card(self.write(body="Hello Ana,\n\nYour order leaves on Tuesday."))
+        early = self.ask(gone)                              # a second question with the draft, raised after the press
+        self.drafts.discard(gone)
+        code, body = self.press(nid)
+        self.assertEqual((code, len(self.sends()), hub.draft_gone("scout", gone)), (409, 1, True), body)
+        # a press again that ends before the look in Drafts keeps "gone"
+        with mock.patch.object(hub, "google_access", side_effect=hub.ToolError("no access")):
+            self.assertEqual(self.press(nid)[0], 409)
+        self.assertTrue(hub.draft_gone("scout", gone))
+        lost = r"the last Send of its draft found it gone from Drafts, and its email can have gone out"
+        raised(early, lost)
+        rewrite(gone)
+        raised(early, lost)                                 # also after a write that Gmail refused
+        words = (r" card\. The last Send of the draft found it gone from Drafts, and its email can have gone out: look "
+                 r"in Sent with gmail_search before anything sends it again\.")
+        self.refused(lambda: self.ask(gone), r"^That draft cannot go on the owner's" + words + r" If Sent does not hold "
+                     r"it, make a new draft with gmail_draft, with no draft_id\. Nothing was asked\.$")
+        # one whose newest done write a person's session made, after an older one of the agent's own work: the newest
+        # holds no card (need_draft_kept), so no word says to write it again
+        hub.q("INSERT INTO tool_commands(agent,request_id,tool,digest,receipt,created) SELECT agent, request_id || "
+              "'-older', tool, digest, receipt, 0 FROM tool_commands WHERE tool='gmail_draft' AND "
+              "json_extract(receipt, '$.state')='done' AND json_extract(receipt, '$.draft_id')=?", (gone,))
+        hub.q("UPDATE tool_commands SET receipt=json_remove(receipt, '$.card') WHERE tool='gmail_draft' AND created>0 "
+              "AND json_extract(receipt, '$.draft_id')=?", (gone,))
+        self.refused(lambda: self.ask(gone), r"^That draft cannot go on the owner's" + words + r" Nothing was asked\.$")
+        t0 = hub.now()
+        person = hub.ins("INSERT INTO people(name,role,added) VALUES('Ana','peer',?)", (t0,))
+        chat = hub.ins("INSERT INTO conversations(person,agent,account,chat,state,created,last) VALUES(?,'scout',"
+                       "'whatsapp-scout',?,'open',?,?)", (person, f"34600{person}@s.whatsapp.net", t0, t0))
+        task = self.work("scout")
+        hub.q("UPDATE tasks SET source_conversation=? WHERE id=?", (chat, task))
+        self.grant("scout", "send")
+        with mock.patch.object(hub, "send_held", lambda: True), mock.patch.object(hub, "mail_reaches", lambda *_: True):
+            self.refused(lambda: self.ask(gone, task=task), r"^This session works for a person, so no email of it goes "
+                         "on the owner's" + words + r" Nothing was asked\.$")
+
     def test_what_google_refuses_leaves_the_card_open_and_only_a_new_press_tries_again(self):
         """A definite refusal of Google: the press gets 409 (an app sends a 5xx again by itself), the card stays open
         with nothing recorded as sent, its raiser reads why, the same press again gets the same words and sends
-        nothing, and a new press sends. The bugs: an email that goes out at a repeat which nobody pressed, after the
-        owner read that it did not go; a card that says sent; a card whose email can never go."""
-        _, _, nid = self.card()
+        nothing, and a new press sends. Neither refused press marks the draft gone from Drafts. The bugs: an email that
+        goes out at a repeat which nobody pressed, after the owner read that it did not go; a card that says sent; a
+        card whose email can never go; a refused send that marks the draft gone, so that a new question with it reads
+        that its email can have gone out."""
+        draft, _, nid = self.card()
         self.refuse, rid = hub.google.GoogleError("Google answered 400", 400, "invalidArgument"), str(uuid.uuid4())
         first = self.press(nid, rid)
         self.assertEqual((first[0], self.row(nid)["answer"]), (409, None), first)
+        self.assertFalse(hub.draft_gone("scout", draft))   # only a send that found it gone from Drafts marks it gone
         self.assertIn("The card stays open", first[1]["error"])
         self.assertNotIn("sent", self.item(nid)["proposal"])
         self.assertEqual(len(self.told("manager", "the hub sent nothing")), 1)
+        self.assertEqual((self.press(nid)[0], len(self.sends())), (409, 2))    # a new press that Google refuses too
+        self.assertFalse(hub.draft_gone("scout", draft))                       # (need_draft_take's UPDATE)
         self.refuse = None
-        self.assertEqual((self.press(nid, rid), len(self.sends())), (first, 1))
-        self.assertEqual((self.press(nid)[0], len(self.sends()), self.row(nid)["answer"]), (200, 2, "Send it"))
+        self.assertEqual((self.press(nid, rid), len(self.sends())), (first, 2))
+        self.assertEqual((self.press(nid)[0], len(self.sends()), self.row(nid)["answer"]), (200, 3, "Send it"))
 
     def test_an_email_with_no_known_outcome_answers_the_card_and_the_hub_looks_in_sent(self):
         """Google's answer is lost: the card is answered, both agents read that they look in Sent before anything sends

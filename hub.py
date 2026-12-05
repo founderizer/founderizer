@@ -27985,10 +27985,20 @@ def t_raise_needs_you(agent, a):
         proposal_json = proposer["proposal"] if proposer else \
             json.dumps(mgr_proposal) if mgr_proposal is not None else None
         if draft:
-            stale = need_draft_refusal(draft, proposer)    # what a press would refuse, before the owner reads the card
+            # what a press would refuse, before the owner reads the card. First a draft that a Send took or found gone
+            # (a question asked before that Send): a write of it never ends done (Gmail answers 404), so the newest
+            # write's "changed" would hide that its email can have gone out, as in need_draft_given (went()). A press
+            # keeps need_draft_refusal's order, so a press after the draft came back still looks in Sent.
+            asker, did = proposer["asker"], draft["draft_id"]
+            went = "taken" if draft_taken(asker, did) else "gone" if draft_gone(asker, did) else None
+            stale = {"taken": "an earlier send of it went out, or can have gone out",
+                     "gone": "the last Send of its draft found it gone from Drafts, and its email can have gone out"
+                     }.get(went) or need_draft_refusal(draft, proposer)
             if stale:
                 raise ToolError(f"Not raised: the hub does not send the draft email of Q-{proposer['id']}: {stale}. "
-                                f"Answer Q-{proposer['id']}, so that {proposer['asker']} asks again with a new draft.")
+                                f"Answer Q-{proposer['id']}, so that {asker} " + (
+                                    "looks in Sent with gmail_search first, and asks again with a new draft only if "
+                                    "the email did not go." if went else "asks again with a new draft."))
             if not options or json.loads(options)[0] != NEED_DRAFT_OPTION:
                 raise ToolError(f"The first option of a card with a draft email is \"{NEED_DRAFT_OPTION}\", exactly: "
                                 f"its press sends the email, and no other option does. Give options "
@@ -58997,34 +59007,51 @@ def need_draft_given(agent, draft_id, tid):
         raise ToolError(f"You hold Gmail {level or 'nothing'}" + (f" on {account}" if account else "") + ", so no "
                         "draft is yours to propose: the agent that makes the email with gmail_draft proposes it with "
                         "its own question, and the card takes it from there. Nothing was sent.")
-    def stays(taken):
-        # a draft that a Send took (a person's or a card's) can have gone out, also while it is still in Drafts: no
-        # word sends anybody to it again. A draft can also be gone from Drafts with no Send that took it (DRAFT_GONE)
-        return ("The draft's email went out already, or it is not known whether it did: look in Sent with "
-                "gmail_search before anything sends it again." if taken else
-                f"If the draft is still in the Drafts of {account}, the owner can send it there.")
+    def went():
+        """Under LOCK: "taken" for a draft that a Send took (a person's or a card's), which can have gone out also while
+        it is still in Drafts; "gone" for one that the last Send found gone from Drafts (draft_gone, a person's Send's
+        receipt or a card's), whose mail can have gone out; else None. No word sends anybody to either again."""
+        return "taken" if draft_taken(agent, draft_id) else "gone" if draft_gone(agent, draft_id) else None
+
+    def stays(state):
+        return {"taken": "The draft's email went out already, or it is not known whether it did: look in Sent with "
+                         "gmail_search before anything sends it again.",
+                "gone": "The last Send of the draft found it gone from Drafts, and its email can have gone out: look "
+                        "in Sent with gmail_search before anything sends it again."}.get(
+            state, f"If the draft is still in the Drafts of {account}, the owner can send it there.")
     if not need_draft_session(agent):
         person = mail_person(agent)
         with LOCK:
-            taken, held = draft_taken(agent, draft_id), draft_task_held(tid)
+            state, held = went(), draft_task_held(tid)
         # a person whose role has its tools off has no Send that sends an email (mail_closed), and the press of a held
         # task sends nothing until its earlier actions are found (draft_send_check)
-        offers = not taken and not held and send_held() and google_allowed(agent, "gmail_send") and \
+        offers = state is None and not held and send_held() and google_allowed(agent, "gmail_send") and \
             mail_closed(person) is None and mail_reaches(person, agent)
         raise ToolError(f"This session works for a person, so no email of it goes on the owner's card. "
-                        f"{stays(taken)}" + (" Or show it to the person with message_contact and draft: their own "
+                        f"{stays(state)}" + (" Or show it to the person with message_contact and draft: their own "
                                              "Send sends it." if offers else "") + " Nothing was asked.")
     with LOCK:
-        # first: no other refusal sends the agent to write again a draft whose email went out
-        if draft_taken(agent, draft_id):
-            raise ToolError(f"That draft cannot go on the owner's card. {stays(True)} Nothing was asked.")
+        # first, before the newest write's state: no other refusal sends the agent to write again a draft whose email
+        # went out or that is gone (a write of a gone draft never ends done: Gmail answers 404)
+        state = went()
+        if state:
+            # the next step only for a gone draft whose newest done write was the agent's own work (it holds a card,
+            # need_draft_kept): no word sends another session to write again what a person's session wrote
+            own = DB.execute("SELECT json_type(receipt, '$.card') IS NOT NULL FROM tool_commands WHERE agent=? AND "
+                             "tool='gmail_draft' AND json_valid(receipt) AND json_extract(receipt, '$.draft_id')=? AND "
+                             "json_extract(receipt, '$.state')='done' ORDER BY created DESC, rowid DESC LIMIT 1",
+                             (agent, draft_id)).fetchone()
+            again = state == "gone" and own is not None and bool(own[0])
+            raise ToolError(f"That draft cannot go on the owner's card. {stays(state)}" + (
+                " If Sent does not hold it, make a new draft with gmail_draft, with no draft_id." if again else "") +
+                " Nothing was asked.")
         found = draft_newest(agent, draft_id, account)
         kept = found.get("card")
         if kept == "long":
             raise ToolError(NEED_DRAFT_LONG.format(most=PROPOSAL_TEXT_MAX))
         if not isinstance(kept, dict):
             # one from a person's session among them (need_draft_kept), so no word says how to write it again
-            raise ToolError(f"That draft cannot go on the owner's card. {stays(False)} Nothing was asked.")
+            raise ToolError(f"That draft cannot go on the owner's card. {stays(None)} Nothing was asked.")
         mail = kept["mail"]
         if mail["bcc"]:
             raise ToolError("The owner's card shows no Bcc, so no email with one goes on it: write the draft again "
@@ -59276,12 +59303,16 @@ def need_draft_take(need, request_id, client, device, session, place, edit):
                    "press": {"request_id": request_id, "client": client, "device": device, "session": session,
                              "place": place, "given": need_draft_given_hash(edit)}}
         with transaction():
-            # one row for each text of a draft: a new one, or the one of a send that Google refused (nothing went)
+            # one row for each text of a draft: a new one, or the one of a send that Google refused (nothing went),
+            # which keeps "gone" (draft_gone) so that a press that ends before the look in Drafts does not lose it. It
+            # stays also after a later press that found the draft and failed, as on a person's Send: only a done write
+            # of the draft or a send that ends done takes it away
             taken = DB.execute("INSERT OR IGNORE INTO tool_commands(agent,request_id,tool,digest,receipt,created) "
                                "VALUES(?,?,'gmail_send',?,?,?)", (agent, key, digest, receipt, t0)).rowcount or \
-                DB.execute("UPDATE tool_commands SET digest=?, receipt=?, created=? WHERE agent=? AND request_id=? AND "
+                DB.execute("UPDATE tool_commands SET digest=?, receipt=CASE WHEN json_extract(receipt, '$.gone') THEN "
+                           "json_set(?, '$.gone', json('true')) ELSE ? END, created=? WHERE agent=? AND request_id=? AND "
                            "tool='gmail_send' AND json_extract(receipt, '$.state')='failed'",
-                           (digest, receipt, t0, agent, key)).rowcount
+                           (digest, receipt, receipt, t0, agent, key)).rowcount
             if taken:
                 DB.execute("UPDATE needs SET proposal_exec=? WHERE id=?", (json.dumps(sending), need["id"]))
                 draft_ended_rows(t0, agent=agent, draft_id=draft["draft_id"])   # no person's Send of it stays open
@@ -59370,9 +59401,12 @@ def need_draft_end_rows(nid, outcome, detail, t0):
     account, to = draft["account"], ", ".join(mail["to"].split("\n"))
     words = {"sent": f"Sent from {account} to {to}, subject \"{mail['subject']}\", at the owner's press. Gmail ID "
                      f"{detail.get('id') if outcome == 'sent' else ''}.", "failed": f"Not sent: {detail}."}
+    # "gone": a send that found the draft gone from Drafts, a key that draft_gone reads, as on a person's Send's
+    # receipt. need_draft_take keeps it at a later press of the card, and draft_gone reads only a failed row
     need_draft_receipt_rows(need_draft_receipt(draft["key"], qu["asker"]), draft["key"],
                             state="done" if outcome == "sent" else outcome,
-                            **({"text": mask_secrets(words[outcome])} if outcome in words else {}))
+                            **({"text": mask_secrets(words[outcome])} if outcome in words else {}),
+                            **({"gone": True} if outcome == "failed" and detail == DRAFT_GONE else {}))
     if outcome == "failed":
         said = f"The email was not sent: {detail}." + (" The card stays open." if need["answer"] is None else "")
         DB.execute("UPDATE needs SET proposal_exec=? WHERE id=?", (json.dumps(
