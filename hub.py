@@ -21445,13 +21445,16 @@ def answer_rows(qu, t, text, by, t0, files=(), more="", via=None):
                              f"{clip(text, 300)} Nothing more to do about it.", QUIET_SAY))
     held = access_held(qu) if t is not None and t["state"] not in TERMINAL else None
     restarts = restarter(t) if held else None
-    if held and by != restarts and apart_reader(restarts, tid):     # b5-privacy.md, R3: no holder, level or name
+    # the restarter hears it, also where its own answer session answered: that session has no restart_task (reader B,
+    # S1 of the second read of the manager's follow-up)
+    tell = held and (by != restarts or marked)
+    if tell and apart_reader(restarts, tid):     # b5-privacy.md, R3: no holder, level or name
         rows.append((restarts, f"[hub] Q-{qid} on {tref(tid)} ({t['title']}) was answered, and its agent has new "
                                f"access now. The session of {tref(tid)} cannot use it: a running session keeps what it "
                                f"started with, and you restart it: restart_task(task_id=\"{tref(tid)}\", "
                                f"expected_attempt={t['attempt']}, ...) starts it once more in a session that has the "
                                f"access, with everything it already did.", None))
-    elif held and by != restarts:
+    elif tell:
         rows.append((restarts, f"[hub] Q-{qid} of {qu['asker']} on {tref(tid)} ({t['title']}) was answered by {who}, "
                                f"and {qu['asker']} holds {resource_phrase(*held[:2])} at {held[2]} now. The session of "
                                f"{tref(tid)} cannot use it: a running session keeps what it started with, and you "
@@ -21544,7 +21547,7 @@ def pass_question(agent, qid, note):
         if not up:
             raise ToolError(f"Nobody stands above you in the line of {tref(t['id'])}. Answer Q-{qid} yourself.")
         reader = manager_name() if lead_left(up, t) else up
-        if apart_task_person(t["id"]) is not None and not apart_reader(reader, t["id"]):
+        if apart_task_person(t["id"]) is not None and not apart_reader(reader, t["id"], apart_task_person(t["id"])):
             # B5's way up: the free answer of a session that knows all would come into the person's task
             raise ToolError(f"Q-{qid} is about one person's work, and no session of that person holds it above you: "
                             f"answer it yourself" + (", after your own one question with ask_my_requester if you need "
@@ -21577,6 +21580,7 @@ def t_answer(agent, a):
     if not text:
         raise ToolError("Give the answer text, or pass the question up with pass_up=true.")
     guard(agent, text)
+    hub_said = ""       # the hub's words in place of the agent's text (an access that the asker holds now)
     with LOCK:
         qu = q1("SELECT * FROM questions WHERE id=?", (qid,))
         if not qu:
@@ -21594,6 +21598,23 @@ def t_answer(agent, a):
         going = need_draft_question_going(qid)
         if going:
             raise ToolError(NEED_DRAFT_GOING_AGENT.format(id=going))
+        if agent not in (qu["requester"], *question_passers(qu)) and apart_task_person(qu["task"]) is not None and \
+                t["state"] not in TERMINAL:
+            # B5's way up: the manager acts for a person's lead (lead_left), and an answer session answers in its place.
+            # An ask for access that the asker holds now needs no session: the hub's own words answer it, never the
+            # manager's text, and the old path's line names restart_task.
+            if access_held(qu) is None:
+                with transaction():
+                    DB.execute("UPDATE questions SET requester=?, answer_task=0 WHERE id=?", (agent, qid))
+                    placed = answer_place_rows(qid, now())
+                qu = q1("SELECT * FROM questions WHERE id=?", (qid,))
+                if placed == "no_line":
+                    return f"Your text was not sent. Q-{qid} ended: {answer_line('no_line', qu)}"
+                if placed == "held":
+                    return f"Your text was not sent. Q-{qid}: {answer_line('held', qu)}"
+                return "Your text was not sent. " + answer_refusal(qu, agent)
+            text = "You hold this access now."
+            hub_said = f'Your text was not sent: the hub answered "{text}" '
         with transaction():
             done = answer_rows(qu, t, text, agent, now())
     if t and t["state"] in TERMINAL:
@@ -21605,10 +21626,11 @@ def t_answer(agent, a):
     if done["held"]:
         kind, what, got = done["held"]
         apart = apart_person(agent) is not None     # b5-privacy.md, R3: no holder, level or name of another agent
-        said = (f"Answered Q-{qid}. The session of {tref(qu['task'])} cannot use access that came after it started: a "
-                f"running session keeps what it started with. " if apart else
-                f"Answered Q-{qid}. {qu['asker']} holds {resource_phrase(kind, what)} at {got} now, but the session of "
-                f"{tref(qu['task'])} cannot use it: a running session keeps what it started with. ")
+        said = hub_said + (
+            f"Answered Q-{qid}. The session of {tref(qu['task'])} cannot use access that came after it started: a "
+            f"running session keeps what it started with. " if apart else
+            f"Answered Q-{qid}. {qu['asker']} holds {resource_phrase(kind, what)} at {got} now, but the session of "
+            f"{tref(qu['task'])} cannot use it: a running session keeps what it started with. ")
         if done["restarter"] != agent:
             return said + (f"Only its requester, which restarts {tref(qu['task'])}, can give it a session that has the "
                            f"access, and it was told to." if apart else
@@ -21805,8 +21827,8 @@ def answer_words(qu):
     """{"asker", "holder", "person", "role", "pid"} of marked question row `qu`, in the words that the hub's lines use:
     the agents by their names (agent_name), and the person and their role from the asking task's label. read_row
     only."""
-    lab = read_row("SELECT label FROM task_labels WHERE task=?", (qu["task"],))
-    pid = lab["label"] if lab and is_person(lab["label"]) else None
+    label = task_person(qu["task"])
+    pid = label if is_person(label) else None
     p = read_row("SELECT name, role FROM people WHERE id=?", (pid,)) if pid else None
     return {"asker": agent_name(qu["asker"]), "holder": agent_name(qu["requester"]),
             "person": " ".join(p["name"].split()) if p else "the person", "role": p["role"] if p else "",
@@ -21900,8 +21922,7 @@ def person_question_up(agent, tid, text, holder=None):
             if t is None or t["state"] in TERMINAL:
                 raise ToolError(f"{tref(tid)} is no open task of yours." if t is None else
                                 f"{tref(tid)} is already {t['state']}.")
-            lab = read_row("SELECT label FROM task_labels WHERE task=?", (tid,))
-            if not lab or not is_person(lab["label"]) or lab["label"] == NO_PERSON:
+            if not apart_task_person(tid):          # NO_PERSON: nobody's question
                 raise ToolError("Nothing was asked: this task is no person's work.")
             ended = RESTART_ANSWER.split("{by}", 1)[0]
             before = read_row("SELECT id, answer FROM questions WHERE task=? AND answer_task IS NOT NULL AND "
@@ -21968,18 +21989,17 @@ def answer_place_rows(qid, t0, refused=None):
 def answer_admit_rows(qu, t, t0, line=False):
     """Inside the caller's transaction: the answer task of marked question row `qu` about asking task row `t`, at its
     holder (section 3): its requester is the holder itself, no parent, the asking task's job (or that task when it has
-    none), a copy of the asking task's label, the hub's own title, done when and details ("Q-7."). line: the holder's
+    none), the asking task's person as its label, the hub's title, done when and details ("Q-7."). line: the holder's
     other sessions read one typed line with no word of the question, where a question's line goes (filed_about).
     Returns the task's id."""
     in_transaction("answer_admit_rows")
     holder, w = qu["requester"], answer_words(qu)
-    lab = read_row("SELECT label, closed FROM task_labels WHERE task=?", (t["id"],))
     aid = admit_task(holder, {
         "owner": holder, "title": f"Answer {w['asker']}'s question for {w['person']}", "details": f"Q-{qu['id']}.",
         "done_when": "The question has an answer or a typed decline.", "needs": "none", "goal": None,
         "goal_id": None, "parent": None, "follows": None, "case_id": None,
         "job": t["job"] if t["job"] is not None else t["id"],
-        "label_copy": (lab["label"], lab["closed"]), "answer_question": qu["id"]})
+        "label_copy": (task_person(t["id"]), task_read_label(t["id"])[1]), "answer_question": qu["id"]})
     if line:
         event_rows([(holder, "say", filed_about(holder, "say", t["id"]), ANSWER_HOLDER_LINE.format(
             qid=qu["id"], asker=w["asker"], task=tref(t["id"]), person=w["pid"], answer=tref(aid)), QUIET_SAY)], t0)
@@ -22346,15 +22366,24 @@ def t_answer_session(agent, a, tid, qid):
     return answer_owner_decides(agent, a, qid)
 
 
+def answer_up(agent, qu, t):
+    """Where marked question row `qu` about task row `t` goes when its holder `agent` passes it up or says that the
+    owner decides: the asking task's requester, for a peer that did not give that task; else one level up
+    (answer_next). The one reading of answer_pass and answer_owner_decides (reader B, NIT 3 of the second read).
+    read_row only."""
+    return t["requester"] if answer_peer(qu) and t["requester"] != agent else answer_next(agent, t)
+
+
 def answer_pass(agent, qid, how):
     """A lead's pass up of marked question Q-<qid> from its answer session (pass_up, or owner_decides where the manager
-    can hold the question), or a peer's owner_decides, which moves it to the asking task's requester: its answer task
-    is canceled, and a new one starts at the next holder with the same label (answer_place_rows: a hold there, or
-    no_line where nobody can). No text and no note go up."""
+    can hold the question), or a peer's owner_decides, which moves it to the asking task's requester (one level up its
+    own line, where that peer is the requester: a follow-up that it gave): its answer task is canceled, and a new one
+    starts at the next holder with the same label (answer_place_rows: a hold there, or no_line where nobody can). No
+    text and no note go up."""
     with LOCK, transaction():
         qu = q1("SELECT * FROM questions WHERE id=?", (qid,))
         t = q1("SELECT * FROM tasks WHERE id=?", (qu["task"],))
-        up = t["requester"] if answer_peer(qu) else answer_next(agent, t)
+        up = answer_up(agent, qu, t)
         if not up or up == agent:
             answer_decline_rows(qu, t, "no_line", now())
             return f"Q-{qid}: nobody above you can take it now, so it ended: {answer_line('no_line', qu)}"
@@ -22378,7 +22407,7 @@ def answer_owner_decides(agent, a, qid):
     with LOCK:
         qu = q1("SELECT * FROM questions WHERE id=?", (qid,))
         t = q1("SELECT * FROM tasks WHERE id=?", (qu["task"],))
-        up = None if role_of(agent) == "manager" else t["requester"] if answer_peer(qu) else answer_next(agent, t)
+        up = None if role_of(agent) == "manager" else answer_up(agent, qu, t)
         can = answer_up_can(up, t)
     if can:
         return answer_pass(agent, qid, "owner_decides")
@@ -28253,6 +28282,9 @@ def need_question(agent, ref, ignore=None, reason=None):
         raise ToolError(f"Q-{qid} is with {qu['requester']}, which answers it or passes it up to you.")
     if qu["answer"] is not None:
         raise ToolError(f"Q-{qid} is already answered.")
+    if qu["requester"] != agent and apart_task_person(qu["task"]) is not None:      # as t_answer: no words of its own
+        raise ToolError(f"Q-{qid} is about one person's work: call answer for it, and a session with that person's "
+                        f"view answers it or takes it to the owner.")
     if qu["assumed"] is not None and reason != "decision":
         raise ToolError(f"Q-{qid} blocks nobody: {qu['asker']} goes on with \"{qu['assumed']}\", so the owner is not "
                         f"needed for it, unless the owner's own words keep this decision: then raise it with reason "
@@ -39086,8 +39118,8 @@ def task_birth_label(f):
     """(task_labels.label, task_labels.closed) of a task that admit_task writes now from fields `f`: "owner" for one that
     start_task opened (f label), the person of the conversation that opened it (f source_conversation), with the
     mark of their role now, or else the label of the task above it (f parent), and the agent's own work for the rest.
-    Never from f follows (M1). An answer task of B5's way up (f label_copy) takes a copy of its asking task's row,
-    label and closed, in this same insert, so that the gates of its start read it (b5-way-up-design.md, section 3).
+    Never from f follows (M1). An answer task of B5's way up (f label_copy) takes the person of its asking task and
+    that row's closed, in this same insert, so that the gates of its start read it (b5-way-up-design.md, section 3).
     Inside the caller's transaction: read_row only."""
     if f.get("label_copy") is not None:
         return tuple(f["label_copy"])
@@ -42970,6 +43002,9 @@ def person_remove(pid, t0):
         # (removed_kept_rows); their conversation tasks and their questions to the team are cleared, as before
         opened = removal_opened(linked)
         kept = [t["id"] for t in opened] + removed_part_ids([t["id"] for t in opened])
+        # B5's way up: and a follow-up that the manager gave, with its typed question: the hub's words there name them
+        kept += [r["task"] for r in read_rows("SELECT DISTINCT task FROM questions WHERE answer_task IS NOT NULL")
+                 if task_read_label(r["task"])[0] is None and task_person(r["task"]) == pid]
         kept_set = set(kept)
         own = [t for t in linked if t["id"] not in kept_set]
         # ... and their parts: a lead gave them to its team in the session of one of those tasks
@@ -66308,10 +66343,16 @@ def history_label(whose, agent, cache):
         if whose[0] == "message":           # (person, agent, closed)
             cache[key] = message_label(whose[1]) or (None, None, None)
         else:                               # (label, owner, closed)
-            t = read_row("SELECT t.owner, l.label, l.closed FROM tasks t LEFT JOIN task_labels l ON l.task=t.id WHERE "
-                         "t.id=?", (whose[1],))
-            cache[key] = (NO_PERSON, None, None) if t is None else (t["label"], t["owner"], t["closed"]) \
-                if t["label"] is not None else (label_value(task_person(whose[1], reads=True)), t["owner"], None)
+            # The rows of an answer task (B5's way up) are about its question: they take the label of the task that
+            # asked, never a wider one. A follow-up that the manager gave has the agent's own label, while its answer
+            # task has the person's for its session (label_copy). The owner, for the closed mark, is the answer's.
+            t = read_row("SELECT owner FROM tasks WHERE id=?", (whose[1],))
+            asked = answer_question_of(whose[1])
+            q = read_row("SELECT task FROM questions WHERE id=?", (asked,)) if asked else None
+            source = q["task"] if q and q["task"] else whose[1]
+            l = read_row("SELECT label, closed FROM task_labels WHERE task=?", (source,))
+            cache[key] = (NO_PERSON, None, None) if t is None else (l["label"], t["owner"], l["closed"]) if l \
+                else (label_value(task_person(source, reads=True)), t["owner"], None)
     label, owner, closed = cache[key]
     return label, closed if owner == agent else None
 
@@ -77113,14 +77154,16 @@ def open_reports(to_agent=None, kinds=True):
 REPORT_LINE_DECIDES = " -- Your line decides it, not this session: go on with your task."
 
 
-def apart_reader(agent, task):
+def apart_reader(agent, task, person=None):
     """True when a line for `agent` about task `task` is filed under a task of `agent`'s own whose label is a person's
-    while people.apart is on (filed_about, apart_task_person): that person's own session reads it. False for the
-    manager, and for an agent with no subtasks, whose line about a person's task lands in no session of that person.
-    read_row only."""
+    while people.apart is on (filed_about, apart_task_person): that person's own session reads it. With `person`, only
+    a session of that person counts: a link from before the switch can file a part of Luis's work under a session of
+    Ana's (Door's reader A, NIT 1 of the second read of the manager's follow-up). False for the manager, and for an
+    agent with no subtasks, whose line about a person's task lands in no session of that person. read_row only."""
     filed = filed_about(agent, "say", task)[0] if task else None
     row = read_row("SELECT owner FROM tasks WHERE id=?", (filed,)) if filed else None
-    return bool(row) and row["owner"] == agent and apart_task_person(filed) is not None
+    held = apart_task_person(filed) if row and row["owner"] == agent else None
+    return held is not None and (person is None or held == person)
 
 
 def report_for_manager(r):
@@ -81150,17 +81193,22 @@ def question_task(task_id):
 
 def question_up_task(task_id):
     """True for a task whose session asks its line or a peer one question (b5-way-up-design.md, sections 2 and 9), in
-    the typed form of ask_my_requester: a person's question or work request opened it (question_task), of an agent of
-    either Shell box, and people.apart is on. Not a question about one record, whose token ends before an answer comes;
-    not a narrowed pair's task or a browser step, which read no other agent's words; not a run of a duty with a person
-    (W1), which asks nobody; and not a person's window or a part of their work. read_row only."""
-    if not apart_task_person(task_id) or question_task(task_id) is None:    # NO_PERSON: nobody's question
+    the typed form of ask_my_requester: a person's question or work request opened it (question_task), or it follows a
+    person's task (P22) and a session that knows all gave it, as the manager's follow-up; of an agent of either Shell
+    box, and people.apart is on. Not a question about one record, whose token ends before an answer comes; not a
+    narrowed pair's task or a browser step, which read no other agent's words; not a run of a duty with a person (W1),
+    which asks nobody; and not a person's window or a part of their work, whose question a session of that person reads
+    (apart_reader). read_row only."""
+    if not apart_task_person(task_id):          # NO_PERSON: nobody's question
+        return False
+    t = read_row("SELECT requester, trigger_id, source_conversation FROM tasks WHERE id=?", (task_id,))
+    if question_task(task_id) is None and (task_read_label(task_id)[0] is not None or
+                                           apart_reader(t["requester"], task_id, apart_task_person(task_id))):
         return False
     # (the record's own row, and not question_record: its session holds the token also once the colleague lost their
     # tools or got a list)
     return not (read_row("SELECT 1 FROM kv WHERE k=?", (f"question_record:{task_id}",)) or
-                apart_from_colleagues(task_id) or w1_run_task(
-                    read_row("SELECT trigger_id, source_conversation FROM tasks WHERE id=?", (task_id,))))
+                apart_from_colleagues(task_id) or w1_run_task(t))
 
 
 def asks_up(agent, context=None):

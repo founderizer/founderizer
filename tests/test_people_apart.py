@@ -765,24 +765,25 @@ class R6(Apart):
         return f"[hub] The words of a person (P-{self.luis}) drive {hub.tref(tid)}"
 
     def test_what_goes_up_from_a_persons_task_carries_the_persons_mark(self):
-        """The report and the result of the work that Luis's window opened, and the question of the manager's follow-up
-        of it, reach the line with the hub's mark and the extra field person. The work's own question is the one typed
-        question of B5's way up, for an agent whose Shell box is on too: it has no other field, which the line at an
-        empty turn's end knows, an answer task at the manager holds it, no other session of the manager reads a word of
-        it, and its answer comes into the work. The bugs: the session is sent to a field that is refused, the line reads
-        Luis's session's words as if they were the agent's own work, or a session that knows all answers the work's
-        question, and its answer tells him what other people said."""
+        """The report and the result of the work that Luis's window opened, and the question of a part of it, which asks
+        Luis's session, reach the line with the hub's mark and the extra field person. The work's own question is the
+        one typed question of B5's way up, for an agent whose Shell box is on too: it has no other field, which the line
+        at an empty turn's end knows, an answer task at the manager holds it, no other session of the manager reads a
+        word of it, and its answer comes into the work. The bugs: the session is sent to a field that is refused, the
+        line reads Luis's session's words as if they were the agent's own work, or a session that knows all answers the
+        work's question, and its answer tells him what other people said."""
         cid, _, _ = self.window(LUIS_WA, "Count the invoices of May, please.")
         tid, work = self.opened_work(cid)
-        with hub.LOCK, hub.transaction():           # Luis's session label (P22), and no question of his that opened it
-            after = hub.admit_task("manager", {"owner": "studio", "title": "Look again at the invoices of May",
-                                               "details": "", "done_when": "looked", "needs": "none", "goal": None,
-                                               "goal_id": None, "parent": None, "follows": tid, "case_id": None})
-        self.ok("ask_my_requester", ("test-generation", hub.tref(after), "1"), question="Which account?",
+        with hub.LOCK, hub.transaction():
+            part = hub.admit_task("studio", {"owner": "vps", "title": "Find the invoices of May", "details": "",
+                                             "done_when": "found", "needs": "none", "goal": None, "goal_id": None,
+                                             "parent": tid, "follows": None, "case_id": None})
+        self.ok("ask_my_requester", ("test-generation", hub.tref(part), "1"), agent="vps", question="Which account?",
                 default="The main account.")
         asked = hub.q1("SELECT * FROM events WHERE kind='say' AND text LIKE '%Question Q-%' ORDER BY id DESC LIMIT 1")
-        self.assertTrue(asked["text"].startswith(self.mark(after)), asked["text"])
+        self.assertTrue(asked["text"].startswith(self.mark(part)), asked["text"])
         self.assertEqual(json.loads(asked["extra"]), {"person": self.luis})
+        hub.q("UPDATE tasks SET state='completed', accepted=1 WHERE id=?", (part,))     # the work waits for no part
         start = hub.start_text("studio", tid)
         self.assertIn(hub.ASK_UP_RULE, start)
         self.assertNotIn("needs_access", start)
@@ -1534,10 +1535,12 @@ class ApartDirectory(Apart):
 
     def test_a_question_passed_up_to_a_persons_lead_session_names_no_holder(self):
         """grok, a lead under studio, passes up vps's question for repo:acme/shop, which studio holds, from its part of
-        Luis's work. The notice in studio's session of that work names the access and no holder; with the switch off
-        the same notice says "Held now by", as before. The bug: pass_notice gives a person who in the team holds what
+        Luis's work. The notice in studio's session of that work names the access and no holder; with the switch off the
+        same notice says "Held now by", as before. The bug: pass_notice gives a person who in the team holds what
         (access_route; Door's read of round 5, SHOULD 2). studio's session passes it no further, to the manager's: the
-        bug there is that the free answer of a session that knows all comes into Luis's work."""
+        bug there is that the free answer of a session that knows all comes into Luis's work. When studio's session
+        ended, the manager acts for it: its card is refused, and its answer starts an answer session. The bug: its free
+        words come into Luis's work in that way."""
         hub.TEAM["agents"]["grok"].update(role="lead", reports_to="studio")
         hub.TEAM["agents"]["vps"]["reports_to"] = "grok"
         hub.TEAM["agents"]["studio"]["repos"] = {"acme/shop": "read"}
@@ -1568,6 +1571,58 @@ class ApartDirectory(Apart):
                                  hub.q1("SELECT * FROM tasks WHERE id=?", (sub,)), "grok", "studio", "studio", ["grok"],
                                  "")
         self.assertIn("Held now by studio (read)", notice)
+        self.apart(True)
+        self.answer_form("manager")
+        hub.q("UPDATE tasks SET state='completed' WHERE id=?", (work_tid,))
+        with self.assertRaisesRegex(hub.ToolError, "a session with that person's view answers it"):
+            hub.need_question("manager", f"Q-{qid}")
+        text, error = hub.call_tool("manager", "answer", {"question_id": f"Q-{qid}", "text": "Ana's shop."}, None)
+        qu = hub.q1("SELECT * FROM questions WHERE id=?", (qid,))
+        self.assertEqual((error, qu["answer"], self.task(qu["answer_task"])["owner"]), (False, None, "manager"), text)
+
+        def again():
+            """The same question from a new part of vps, passed up while Luis's work is open, which then ends."""
+            hub.q("UPDATE tasks SET state='working' WHERE id=?", (work_tid,))
+            with hub.LOCK, hub.transaction():
+                one = hub.admit_task("grok", {"owner": "vps", "title": "Find the shop", "details": "",
+                                              "done_when": "found", "needs": "none", "goal": None, "goal_id": None,
+                                              "parent": mid, "follows": None, "case_id": None})
+            hub.q("UPDATE tasks SET state='working', started=? WHERE id=?", (hub.now(), one))
+            self.ok("ask_my_requester", ("test-generation", hub.tref(one), "1"), agent="vps", task_id=hub.tref(one),
+                    question="Which shop is it?", needs_access="repo:acme/shop")
+            q = hub.q1("SELECT id FROM questions ORDER BY id DESC LIMIT 1")["id"]
+            self.ok("answer", ("test-generation", hub.tref(mid), "1"), agent="grok", question_id=f"Q-{q}",
+                    pass_up=True)
+            hub.q("UPDATE tasks SET state='completed' WHERE id=?", (work_tid,))
+            text, error = hub.call_tool("manager", "answer", {"question_id": f"Q-{q}", "text": "Ana's shop."}, None)
+            return text, error, hub.q1("SELECT * FROM questions WHERE id=?", (q,))
+        # No agent can hold it (the manager's helper has no answer form): the manager reads that it ended, and how.
+        # The bug: it reads that the hub answers it, and nothing else tells it (reader B's S1).
+        hub.q("DELETE FROM machine_status WHERE agent='manager'")
+        text, error, qu = again()
+        self.assertFalse(error, text)
+        self.assertEqual(qu["answer"], hub.answer_line("no_line", qu))
+        self.assertEqual(text, f"Your text was not sent. Q-{qu['id']} ended: {qu['answer']}")
+        # vps holds the access now: the hub's own words answer, and the manager reads that its text was not sent and
+        # who gives the part a session with the access, which is told. The bug: the manager's text starts an answer
+        # session, and nobody restarts the part (reader B's S2).
+        hub.TEAM["agents"]["vps"]["repos"] = {"acme/shop": "read"}
+        self.answer_form("manager")
+        text, error, qu = again()
+        self.assertEqual((error, qu["answer"], qu["answer_task"]), (False, "You hold this access now.", None), text)
+        self.assertTrue(text.startswith('Your text was not sent: the hub answered "You hold this access now."'), text)
+        self.assertIn("which restarts", text)
+        # The access comes after the mark, and the part's own requester cannot act any more: the manager's answer
+        # session answers, and the manager, which restarts the part, is told to. The bug: that session has no
+        # restart_task, and nobody restarts the part (reader B's S1 of the second read).
+        hub.TEAM["agents"]["vps"]["repos"] = {}
+        text, error, qu = again()
+        self.assertEqual((error, qu["answer"], self.task(qu["answer_task"])["owner"]), (False, None, "manager"), text)
+        hub.q("UPDATE tasks SET state='completed' WHERE id=?", (mid,))
+        hub.TEAM["agents"]["vps"]["repos"] = {"acme/shop": "read"}
+        self.ok("answer", ("test-generation", hub.tref(qu["answer_task"]), "1"), agent="manager", text="Ana's shop.")
+        line = hub.q1("SELECT text FROM events WHERE agent='manager' AND kind='say' ORDER BY id DESC LIMIT 1")["text"]
+        self.assertIn(f'restart_task(task_id="{hub.tref(qu["task"])}"', line)
 
     def test_the_line_of_a_report_in_a_persons_session_has_no_hold_of_the_door(self):
         """The door holds plum-host, with the manager's reason in the hub's log. The report of a part of Luis's work
@@ -3815,14 +3870,16 @@ class ShellOffQuestion(Apart):
         self.assertIn(self.PLANT, hub.overview_text(hub.OWNER_VIEW))
         self.assertIn(self.PLANT, flat(full(self.at(tid))))         # Luis's own session of studio
 
-    def test_a_follow_up_that_the_manager_gave_reads_no_question(self):
+    def test_a_follow_up_that_the_manager_gave_asks_a_typed_question_and_reads_none(self):
         """The manager gives a follow-up of Luis's task to lead1, which answered his question, and to studio, which
-        asked it, with its Shell box on now: its session has Luis's label (P22), and its result goes to the manager. It
-        finds and opens no record of the question, of the answer or of the answer task, and studio's see_earlier_work of
-        Luis's task has none either; a task with Luis's label from its birth does (the control). Neither the manager nor
-        Luis's own chat with lead1 names the answer task in follows, whose start would hold the answer task's end. The
-        bug: a read goes by the label of the session alone, or by the asking agent, so the manager reads the question in
-        the result."""
+        asked it, with its Shell box on now: its session has Luis's label (P22), and its result goes to the manager.
+        lead1's own question goes to an answer session with Luis's label, and a part of it asks lead1's session of it,
+        as before. The bug: the row's label alone decides, so the manager's free answer, which can hold what Ana said,
+        comes into it. The follow-up finds and opens no record of the question, of the answer or of the answer task,
+        and studio's see_earlier_work of Luis's task has none either; a task with Luis's label from its birth does (the
+        control). Neither the manager nor Luis's own chat with lead1 names the answer task in follows, whose start
+        would hold the answer task's end. The bug: a read goes by the label of the session alone, or by the asking
+        agent, so the manager reads the question in the result."""
         tid, _ = self.asking()
         qu, here = self.ask(tid)
         aid = qu["answer_task"]
@@ -3849,6 +3906,23 @@ class ShellOffQuestion(Apart):
             after = hub.q1("SELECT id FROM tasks WHERE follows=? AND owner=?", (tid, agent))["id"]
             hub.q("UPDATE tasks SET state='working', started=? WHERE id=?", (hub.now(), after))
             self.assertEqual(hub.session_person(agent, self.at(after)), self.luis)
+            if agent == "lead1":      # its own question, before its label changes below
+                found_part = {"owner": "studio", "details": "", "done_when": "found", "needs": "none", "goal": None,
+                              "goal_id": None, "parent": after, "case_id": None}
+                with hub.LOCK, hub.transaction():
+                    below = hub.admit_task("lead1", dict(found_part, title="Find the invoice", follows=None))
+                self.assertEqual([hub.question_up_task(t) for t in (after, below)], [True, False])
+                # A part that follows Ana's work under lead1's session of Luis's (a link from before the switch: P23
+                # refuses it now) asks its own typed question: no session of Ana's holds it above. The bug: Luis's
+                # session reads Ana's question (Door's reader A, NIT 1 of the second read).
+                ana_tid, _ = self.asking(sender=ANA_WA, text="Is my refund sent?")
+                with hub.LOCK, hub.transaction():
+                    other = hub.admit_task("lead1", dict(found_part, title="Find the refund", follows=ana_tid))
+                self.assertTrue(hub.question_up_task(other))
+                self.ok("ask_my_requester", self.at(after), agent="lead1", question="Is it the invoice of May?")
+                holds = self.question(after)["answer_task"]
+                self.assertEqual((self.task(holds)["owner"], self.label(holds)), ("manager", (self.luis, None)))
+                self.assertIn("for Luis", self.task(holds)["title"])
             for birth in (False, True):
                 if birth:
                     hub.q("UPDATE task_labels SET label=? WHERE task=?", (self.luis, after))
@@ -3859,6 +3933,58 @@ class ShellOffQuestion(Apart):
                     self.assertEqual(self.PLANT in text, birth, (agent, ref, text))
                 earlier = self.ok("see_earlier_work", self.at(after), agent=agent, task=hub.tref(tid))
                 self.assertEqual(self.PLANT in earlier, birth and agent == "studio", (agent, earlier))
+        # lead1's follow-up of Luis's task at studio asks lead1, whom Luis writes to. Its answer session has Luis's
+        # label for its view, and its records take the follow-up's own: Luis's window at lead1 finds none of them
+        # (reader A's M1). The bug: an answer session's records take its own label, and the words of the follow-up
+        # reach Luis.
+        with hub.LOCK, hub.transaction():
+            again = hub.admit_task("lead1", {"owner": "studio", "title": "Look again at the invoice", "details": "",
+                                             "done_when": "looked", "needs": "none", "goal": None, "goal_id": None,
+                                             "parent": None, "follows": tid, "case_id": None})
+        hub.q("UPDATE tasks SET state='working', started=? WHERE id=?", (hub.now(), again))
+        self.ok("ask_my_requester", self.at(again), question="Is it the invoice of June?")
+        late = self.question(again)["answer_task"]
+        self.assertEqual((self.task(late)["owner"], self.label(late)), ("lead1", (self.luis, None)))
+        said = hub.ins("INSERT INTO thread_events(task,attempt,session,seq,ts,type,data,created) VALUES(?,1,'s',1,?,"
+                       "'agent_message',?,?)", (late, hub.now(), json.dumps({"text": "Ana said quokkaberry."}),
+                                                hub.now()))
+        hub.history_catch_up()
+        window = ("test-generation", "conversation", str(chat))
+        cm = hub.ins("INSERT INTO conversation_messages(conversation,who,text,created) VALUES(?,'person',?,?)",
+                     (chat, "Is it found?", hub.now()))
+        with hub.LOCK, hub.transaction():       # Luis's message waits: the window's own task is open
+            hub.conversation_task_rows(hub.q1("SELECT * FROM conversations WHERE id=?", (chat,)),
+                                       hub.q1("SELECT * FROM people WHERE id=?", (self.luis,)), cm, hub.now())
+        found = self.ok("search_history", window, agent="lead1", query="quokkaberry")
+        self.assertTrue(found.startswith("Nothing in your history matches"), found)
+        # the record is in the history with the follow-up's own label (its words are in the index alone, as each
+        # record of a session's), so the search above found nothing for the label and not for a missing index
+        self.assertEqual(hub.q1("SELECT label FROM history WHERE task=? AND ref=?", (late, f"TR-{said}"))["label"],
+                         hub.LABEL_OWN)
+        # vps, a peer of studio now, gives it a follow-up of Luis's task from its own task, which lead1 gave it. Its
+        # question goes to vps, which says that the owner decides: the question goes up vps's own line, to lead1. The
+        # bug: it goes to vps itself, and ends with no answer and no card (reader B's S3).
+        hub.TEAM["agents"]["studio"]["reports_to"] = "lead1"     # vps is its peer again
+        hub.TEAM["agents"]["vps"].update(runtime="claude", reports_to="lead1")   # a runtime that holds an answer
+        self.answer_form("vps")
+        above = None
+        for giver, owner, extra in (("manager", "lead1", {}), ("lead1", "vps", {}),
+                                    ("vps", "studio", {"follows": tid, "peer": 1})):
+            with hub.LOCK, hub.transaction():
+                above = hub.admit_task(giver, dict({"owner": owner, "title": "Check the refund", "details": "",
+                                                    "done_when": "checked", "needs": "none", "goal": None,
+                                                    "goal_id": None, "parent": above, "follows": None,
+                                                    "case_id": None}, **extra))
+            hub.q("UPDATE tasks SET state='working', started=? WHERE id=?", (hub.now(), above))
+        peer = above
+        qu, here = self.ask(peer, text="Which refund is it?")
+        self.assertEqual(self.task(qu["answer_task"])["owner"], "vps")
+        self.ok("answer", here, agent="vps", decline="owner_decides", title="Which refund?", why="Only the owner "
+                "decides a refund.", what_to_do="Choose the refund.", options=["The whole price", "Half of it"],
+                reason="money")
+        qu = self.question(peer)
+        self.assertEqual((qu["answer"], qu["requester"], self.task(qu["answer_task"])["owner"]),
+                         (None, "lead1", "lead1"))
 
     # ---- U6
     def test_the_holders_tools_follow_the_askers_own_view(self):
@@ -4386,17 +4512,23 @@ class ShellOffQuestion(Apart):
     # ---- the readers' fix round: M1
     def test_a_removed_persons_answer_tasks_go_as_their_asking_tasks_go(self):
         """Luis is removed while his question waits at lead1's answer task: the answer task is cleared with the task
-        that asked it (removed_tasks), and its title, its start, its session records and the history hold no word of
-        the question and no name of his. The answer task of a question of the work that he asked for (open_work's,
-        which stays) stays too, with its words, and its title, its start and its end (lead1's not_allowed, in its
-        result, in the asking task's question and line, and in their history) name him no more. The bug: person_remove
-        reaches the tasks of his conversations and not the answer tasks of their questions, which have none; or a kept
-        one keeps his name in the hub's line of its end."""
+        that asked it (removed_tasks), and its title, its start, its session records and the history hold no word of the
+        question and no name of his. The answer task of a question of the work that he asked for (open_work's, which
+        stays) stays too, with its words, and its title, its start and its end (lead1's not_allowed, in its result, in
+        the asking task's question and line, and in their history) name him no more; nor does the title of the answer
+        task of the manager's follow-up of that work. The bug: person_remove reaches the tasks of his conversations and
+        not the answer tasks of their questions, which have none; or a kept one keeps his name in the hub's line of its
+        end."""
         tid, _ = self.asking()
         aid = self.ask(tid)[0]["answer_task"]
         wtid, _ = self.asking(LUIS_WA, "Count my invoices of May.", record=hub.WORK_OPENED + "Count the invoices")
         waid = self.ask(wtid)[0]["answer_task"]
         self.ok("answer", self.at(waid), agent="lead1", decline="not_allowed")
+        with hub.LOCK, hub.transaction():
+            after = hub.admit_task("manager", {"owner": "studio", "title": "Count them again", "details": "",
+                                               "done_when": "counted", "needs": "none", "goal": None, "goal_id": None,
+                                               "parent": None, "follows": wtid, "case_id": None})
+        faid = self.ask(after)[0]["answer_task"]
         hub.q("INSERT INTO thread_events(task,attempt,session,seq,ts,type,data,created) VALUES(?,1,'s',1,?,"
               "'agent_message',?,?)", (aid, hub.now(), json.dumps({"text": f"Luis asks of the {self.PLANT}"}),
                                        hub.now()))
@@ -4423,7 +4555,8 @@ class ShellOffQuestion(Apart):
         self.assertEqual(self.task(aid)["title"], hub.REMOVED_TITLE)
         self.assertTrue(hub.q1("SELECT 1 FROM removed_tasks WHERE task=?", (aid,)))
         self.assertEqual([w for w in (self.PLANT, "Luis") if w in texts(aid)], [])
-        self.assertEqual(self.task(waid)["title"], f"Answer Studio's question for {hub.REMOVED_PERSON}")
+        for kept in (waid, faid):
+            self.assertEqual(self.task(kept)["title"], f"Answer Studio's question for {hub.REMOVED_PERSON}")
         self.assertIsNone(hub.q1("SELECT 1 FROM removed_tasks WHERE task=?", (waid,)))
         start = texts(waid, kinds="task")
         self.assertIn(self.PLANT, start)
