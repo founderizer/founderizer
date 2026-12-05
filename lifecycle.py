@@ -785,6 +785,11 @@ def web_hosts(value):
 #   pinned            the fleet downloads the program itself, at the version and the digest of onboard.PINNED
 #                     (fleet.install_pinned), and a session runs that file and never one of a PATH
 #   continues         a new process of it continues a conversation of an earlier one
+#   chat_versions     the versions of its pinned program whose owner-chat lock passed the live test (test_acp_runner's
+#                     LiveStanding, FLEET_LIVE_ACP_STANDING=1); an owner chat starts at the pin only when the pin is one
+#                     of them (fleet.chat_command), because a later version that renames a field of the lock would give
+#                     the chat all its tools with no sign. A version joins only in a release whose live test passed;
+#                     () where none did, and None for a terminal runtime
 #   acp_adapter       the name of its adapter in acp_programs.py, which holds what the program does in its own way:
 #                     the session's folder and files, the road of the system text, the sign that its tools are there,
 #                     the tokens of a turn, its limit and its failures, and a tool call's own name. No other file
@@ -875,7 +880,7 @@ RUNTIMES = {
         "names_own_records": True,      # its rollout, named with a thread id of its own
         "keychain_sign_in": None,       # its sign-in is CODEX_HOME/auth.json (cli_auth_credentials_store "file")
         "acp_auth": None, "acp_quiet": None, "acp_models": None, "acp_allowance": None, "key_env": None,
-        "own_env": None, "pinned": False, "continues": True, "acp_adapter": None,
+        "own_env": None, "pinned": False, "continues": True, "acp_adapter": None, "chat_versions": None,
     },
     "claude": {
         "label": "Claude Code",
@@ -996,7 +1001,7 @@ RUNTIMES = {
                                                  "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
                                                  "CLAUDE_CODE_USE_FOUNDRY")}},
         "acp_auth": None, "acp_quiet": None, "acp_models": None, "acp_allowance": None, "key_env": None,
-        "own_env": None, "pinned": False, "continues": True, "acp_adapter": None,
+        "own_env": None, "pinned": False, "continues": True, "acp_adapter": None, "chat_versions": None,
     },
     # Grok Build, for SpaceXAI, through ACP. Each fact of it and of OpenCode below was read from the program at its
     # pin, against a stand-in model with no account (step 0 of the AI providers build spec, 12 November 2026).
@@ -1011,8 +1016,12 @@ RUNTIMES = {
         "manager_access": None,
         "first_worker": "grok agent stdio",
         "manager": False,
-        "owner_chat": False,
-        "agent_messages": False,
+        # Its owner chat runs in the ACP runner with its lock (acp_programs.Grok.standing_meta: an agent profile with
+        # only its two MCP tools, and a client hook before each tool), and goes on with its conversation in a new home
+        # of each start (continues, below). An agent message that no task of it takes reaches that chat, as a Claude
+        # or a Codex agent's does (hub.agent_delivery). The parity plan of 30 November 2026, piece 1.
+        "owner_chat": True,
+        "agent_messages": True,
         "conversation": False,
         "conversation_why": None,
         "closed_versions": (),
@@ -1062,8 +1071,12 @@ RUNTIMES = {
         "key_env": "XAI_API_KEY",
         "own_env": ("GROK_", "XAI_"),
         "pinned": True,
-        "continues": False,             # its sessions are in the session's own folder, which goes with the window
+        # Its sessions are in the session's own folder, which goes with the window; a standing session's runner keeps
+        # the one conversation between two starts and takes it into the next start's new folder (acp_programs
+        # KEEP_MOST), where session/resume goes on with it (measured at 1.0.77, 30 November 2026)
+        "continues": True,
         "acp_adapter": "grok",
+        "chat_versions": ("1.0.77",),   # the live test of 30 November 2026 (Door's read of piece 1, MUST 2)
     },
     # OpenCode, for each other API key and for the owner's own model server, through ACP.
     "opencode": {
@@ -1124,6 +1137,7 @@ RUNTIMES = {
         "pinned": True,
         "continues": False,
         "acp_adapter": "opencode",
+        "chat_versions": (),
     },
 }
 # Claude's extension in the Chrome Web Store, the browser of a runtime with browser_tabs (offer_extension).
@@ -1144,7 +1158,7 @@ RUNTIME_FACTS = ("label", "maker", "driver", "acp_command", "can", "full_access"
                  "conversation_denied", "manager_denied", "task_opening", "starts_idle", "token_weights", "memory_off",
                  "acp_auth", "acp_quiet", "acp_models", "acp_allowance", "key_env", "own_env", "pinned", "continues",
                  "acp_adapter", "own_hosts", "tool_pictures", "plan_lines", "account_refusals",
-                 "names_own_records", "keychain_sign_in")
+                 "names_own_records", "keychain_sign_in", "chat_versions")
 
 
 # The session reuse rule (AUTONOMY.md P9.10) and its setting (section 4), one object in team.json "settings":
@@ -2458,6 +2472,17 @@ def desktop_items(run, home, user, tabs, connected=None, account=None):
              "permissions that screen control needs." if ready else
              setup or f"Screen control needs {user} at the console with the screen unlocked."),
             autologin_item(run, user), awake_item(run), session]
+
+
+def kernel_landlock():
+    """The Landlock ABI of this machine's kernel (acp_runner.landlock_abi) where an ACP program's owner chat can run:
+    0 for none, off Linux, and on a machine whose program no live run passed (acp_runner.CHAT_MACHINES), so that the
+    hub offers no chat there (hub.helper_landlock)."""
+    try:
+        import acp_runner
+        return acp_runner.landlock_abi() if os.uname().machine in acp_runner.CHAT_MACHINES else 0
+    except (ImportError, OSError):
+        return 0
 
 
 def pinned_path(name, home=None):
@@ -6239,6 +6264,9 @@ class Lifecycle:
                 # at a version of this list
                 "locked_versions": status_locked_versions((said.get("codex") or {}).get("signed_in"),
                                                           self.locked_held),
+                # the Landlock ABI of this kernel, 0 for none: an ACP program's owner chat runs only where the kernel
+                # holds its program to its own folders, and the hub offers it only then (hub.helper_landlock)
+                "landlock": kernel_landlock(),
                 "legacy_windows": self.legacy() if self.legacy else None,
                 **(self.switch() if self.switch else {"other_runtime_windows": [], "owner_chat_bound": None}),
                 "settings": self.settings(), "models": self.read_models(),

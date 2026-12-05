@@ -3623,6 +3623,31 @@ def acp_command(agent, conf, prompt, task, attempt, generation, session, values,
 
     values: the session's variables (session_env, and the credential). stable: its stable text, or None. tools: the
     catalog tools that it loads. Raises Refused, and Installing while the helper downloads a pinned program."""
+    start = acp_start(agent, conf, values, task, session, lambda values: stable + github_text(values, tools)
+                      if stable is not None else None)
+    window, values = task, start["values"]
+    arguments = ["--agent-command", start["command"], "--runtime", start["runtime"],
+                 "--mcp-url", f"{HUB}/mcp/{agent}/{generation}/{task}/{attempt}", "--session", session,
+                 "--prompt-file", session_file(agent, window, "md", prompt)] + start["system"](window) + start["choices"]
+    servers = [acp_server(t, catalog, dict(values, **({catalog[t]["bearer"]: minted[t]} if t in minted else {})))
+               for t in tools]
+    if servers:
+        arguments += ["--mcp-file", session_file(agent, window, "json", json.dumps({"servers": servers}))]
+    arguments += ["--usage-file", os.path.join(HOME, "acp", f"{session}.json"), "--policy", "full"]
+    return env_prefix(agent, window, values) + shlex.join([
+        "env", f"FLEET_ATTEMPT={attempt}", f"FLEET_GENERATION={generation}", f"FLEET_HUB={HUB}",
+        f"FLEET_AGENT={agent}", f"FLEET_TASK={task}", *start["quiet"], sys.executable,
+        os.path.join(KIT, "acp_runner.py"), *arguments, *runner_words(agent, window)])
+
+
+def acp_start(agent, conf, values, what, home, system_of):
+    """What each start of an ACP program takes, a task's (acp_command) and a standing session's
+    (acp_standing_command) alike: {runtime, command (the program, at its pin), values (the env file's: the key under
+    the program's own name, and no read variable of the program's own names), choices (--model, --effort, --auth),
+    system (window -> its --system-file arguments, or none for a program whose folder carries the text), quiet (the
+    start's own variables), adapter}. It makes the program's folder of this start, `home`, new. what: the session as
+    the helper's log names it; system_of(values): the session's system text, or None. Raises Refused, and Installing
+    while the helper downloads a pinned program."""
     runtime = conf.get("runtime")
     label = runtime_fact(runtime, "label", runtime)
     fact = lambda name: runtime_fact(runtime, name)
@@ -3647,7 +3672,7 @@ def acp_command(agent, conf, prompt, task, attempt, generation, session, values,
     for name in dropped:
         values.pop(name)
     if dropped:
-        print(time.strftime("%H:%M:%S"), f"{task}: {label} does not get {', '.join(dropped)}: a name of the program's "
+        print(time.strftime("%H:%M:%S"), f"{what}: {label} does not get {', '.join(dropped)}: a name of the program's "
                                          f"own settings is no read variable of its session", flush=True)
     if key:
         values[fact("key_env")] = key
@@ -3655,30 +3680,210 @@ def acp_command(agent, conf, prompt, task, attempt, generation, session, values,
     effort = conf.get("effort")
     methods = fact("acp_auth") or {}
     auth = methods.get(account["kind"] if account else "plan")
-    system = stable + github_text(values, tools) if stable is not None else None
+    system = system_of(values)
     try:
-        adapter.prepare(session, None if adapter.carries_system() else system,
+        adapter.prepare(home, None if adapter.carries_system() else system,
                         lifecycle.program_account(account, runtime, model, names))
     except FileExistsError:
-        raise Refused(f"the folder of the session {session} is there already, and a session never takes an old one")
-    window = task
-    arguments = ["--agent-command", shlex.join(words), "--runtime", runtime,
-                 "--mcp-url", f"{HUB}/mcp/{agent}/{generation}/{task}/{attempt}", "--session", session,
-                 "--prompt-file", session_file(agent, window, "md", prompt)]
-    if system is not None and adapter.carries_system():
-        arguments += ["--system-file", session_file(agent, window, "md", system)]
-    arguments += [x for name, value in (("--model", model), ("--effort", effort), ("--auth", auth)) if value
-                  for x in (name, value)]
-    servers = [acp_server(t, catalog, dict(values, **({catalog[t]["bearer"]: minted[t]} if t in minted else {}))) for t in tools]
-    if servers:
-        arguments += ["--mcp-file", session_file(agent, window, "json", json.dumps({"servers": servers}))]
-    arguments += ["--usage-file", os.path.join(HOME, "acp", f"{session}.json"), "--policy", "full"]
-    quiet = [f"{name}={value}" for name, value in
-             {**((fact("memory_off") or {}).get("env") or {}), **(fact("acp_quiet") or {})}.items()]
-    return env_prefix(agent, window, values) + shlex.join([
-        "env", f"FLEET_ATTEMPT={attempt}", f"FLEET_GENERATION={generation}", f"FLEET_HUB={HUB}",
-        f"FLEET_AGENT={agent}", f"FLEET_TASK={task}", *quiet, sys.executable, os.path.join(KIT, "acp_runner.py"),
-        *arguments, *runner_words(agent, window)])
+        raise Refused(f"the folder of the session {home} is there already, and a session never takes an old one")
+    return {"runtime": runtime, "command": shlex.join(words), "values": values, "adapter": adapter,
+            "system": lambda window: ["--system-file", session_file(agent, window, "md", system)]
+            if system is not None and adapter.carries_system() else [],
+            "choices": [x for name, value in (("--model", model), ("--effort", effort), ("--auth", auth)) if value
+                        for x in (name, value)],
+            "quiet": [f"{name}={value}" for name, value in
+                      {**((fact("memory_off") or {}).get("env") or {}), **(fact("acp_quiet") or {})}.items()]}
+
+
+def acp_journal(session):
+    """The record file of a standing ACP session's conversation, which its runner writes (acp_runner.journal_post)."""
+    return os.path.join(HOME, "acp", f"{session}.jsonl")
+
+
+def acp_keep(agent, kind, session):
+    """The folder that holds a standing ACP session's conversation between two starts (acp_programs.KEEP_MOST): one
+    for each agent and each kind of standing session ("chat", "manager"), so that one agent's new conversation clears
+    only its own earlier ones (Helper.start_chat)."""
+    return os.path.join(HOME, "acp-keep", agent, kind, session)
+
+
+def acp_context(session):
+    """(tokens now, tokens at its first turn, time of its last turn, None) of a standing ACP conversation, from its
+    runner's usage file (acp_runner.Usage), as claude_context gives a Claude conversation's: the session reuse rule
+    reads its growth. None when the file names no context."""
+    if not THREAD_ID.fullmatch(str(session or "")):
+        return None
+    try:
+        with open(os.path.join(HOME, "acp", f"{session}.json"), encoding="utf-8") as f:
+            kept = json.load(f)
+        used, first, last = kept["context"]["used"], sum(kept["first"][:3]), float(kept["last"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return (used, first, last, None) if isinstance(used, int) and used > 0 and first > 0 else None
+
+
+def acp_turned(session, since):
+    """True when a standing ACP conversation's journal has a turn that ended normally at or after `since`."""
+    if not THREAD_ID.fullmatch(str(session or "")) or not isinstance(since, (int, float)):
+        return False
+    try:
+        with open(acp_journal(session), "rb") as f:
+            f.seek(max(0, os.fstat(f.fileno()).st_size - 1024 * 1024))
+            return any(row.get("type") == "result" and row.get("stop_reason") == "end_turn" and
+                       isinstance(row.get("timestamp"), (int, float)) and row["timestamp"] >= since
+                       for row in complete_rows(f.read()))
+    except OSError:
+        return False
+
+
+# acp_runner.PROVIDER_FAULTS, which a test holds equal. The starts that a provider ended count on their own
+# (start_chat): after two the chat starts again only at the owner's own new message to it, at the proof count's spaced
+# try for a message that waits unread (chat_proof), or at a settings or a runtime change (a new helper)
+ACP_PROVIDER_FAULTS = ("no_answer", "refused", "usage_limit", "no_credit")
+# The flags of a chat event that the owner did not write (hub.CHAT_FLAGS, but for the owner's answer to a secret
+# request): another agent's message, and the hub's own word of a task's result (also its ask for a new agent's first
+# message, hub.AGENT_FIRST_EXTRA). Such an event gives a chat that its provider held no start of its own (handle)
+NOT_OWNERS_CHAT = ("agent_message", "task_result")
+
+
+def acp_provider_end(session, since):
+    """True when the newest error of a standing ACP conversation's journal at or after `since` is the provider's
+    (ACP_PROVIDER_FAULTS), with no turn that ended after it: that start ended for the provider, not for the
+    conversation."""
+    if not THREAD_ID.fullmatch(str(session or "")) or not isinstance(since, (int, float)):
+        return False
+    last = None
+    try:
+        with open(acp_journal(session), "rb") as f:
+            f.seek(max(0, os.fstat(f.fileno()).st_size - 1024 * 1024))
+            for row in complete_rows(f.read()):
+                if not isinstance(row.get("timestamp"), (int, float)) or row["timestamp"] < since:
+                    continue
+                if row.get("type") == "error":
+                    last = row.get("code")
+                elif row.get("type") == "result" and row.get("stop_reason") == "end_turn":
+                    last = None
+    except OSError:
+        return False
+    return last in ACP_PROVIDER_FAULTS
+
+
+def acp_program_session(session):
+    """The program's own id of a standing ACP conversation, from the newest `session` record of its journal, or None:
+    a start that never began its session wrote none."""
+    found = None
+    try:
+        with open(acp_journal(session), "rb") as f:
+            for row in complete_rows(f.read(64 << 20)):
+                if row.get("type") == "session" and isinstance(row.get("program_session"), str):
+                    found = row["program_session"]
+    except OSError:
+        return None
+    return found if found and re.fullmatch(r"[A-Za-z0-9._:-]{1,80}", found) else None
+
+
+def chat_head(agent, conf):
+    """The head of an owner chat's start text: its instructions, and for an ACP program the words by which its model
+    calls the fleet's tools (its adapter's tool_words, which a task's start text has from the hub): without them a
+    real model called search_tool and use_tool("read_messages") and never read the owner's message (the chat and files
+    read of piece 1). standing_text hashes the same head, so a chat that began without them begins again."""
+    runtime = conf.get("runtime")
+    head = chat_instructions(agent, conf)
+    if runtime_fact(runtime, "driver") != "acp":
+        return head
+    words = acp_programs.adapter(runtime_fact(runtime, "acp_adapter")).tool_words.get("fleet")
+    return head + (f" In this chat, {words}." if words else "")
+
+
+def acp_chat_folder(agent):
+    """The working folder and the program's HOME of an ACP agent's owner chat: one folder of its own, the same at each
+    start (the program's record of the session names it) and empty at each start, so that no file of the checkout
+    (a .grok/agents/*.md reached the model at a start) and none of the user's home (~/.claude/agents,
+    ~/.agents/skills) reaches the chat (Door's read of piece 1, SHOULD 4). The runner empties and makes it, after the
+    keep's lock, when no earlier runner of the chat still runs in it (the chat and files read of round 2, NIT 2); the
+    kernel holds the program to it and to its session's folder (acp_runner.Confine)."""
+    return os.path.join(HOME, "acp-cwd", agent, "chat")
+
+
+def acp_chat_refusal(runtime):
+    """Raise Refused when an ACP program's owner chat may not start with its lock on this machine: its pinned version is
+    not one whose lock passed the live test (lifecycle.RUNTIMES chat_versions: a later version that renames a field of
+    the lock would give the chat all its tools with no sign), a configuration of the program outside the session's
+    folder could undo the lock (its adapter's outside_config), or the program on this machine is not the file of its
+    pin (pinned_intact: then the helper downloads it again). Door's read of piece 1, MUST 2 and SHOULDs 4 and 7. And
+    off Linux, or on a kernel with no Landlock, which holds the program to its own folders (round 2, MUST 1)."""
+    label = runtime_fact(runtime, "label", runtime)
+    version = (onboard.PINNED.get(runtime) or {}).get("version")
+    if version not in (runtime_fact(runtime, "chat_versions") or ()):
+        raise Refused(f"the owner chat of {label} {version} has no lock that passed its test")
+    # The kernel holds the chat's program to its own folders (acp_runner.Confine; Door's read of round 2, MUST 1 and
+    # SHOULD 3): only a Linux kernel with Landlock can, and its runner refuses the start too where it cannot
+    import acp_runner
+    if acp_runner.landlock_abi() < acp_runner.ABI_FLOOR:        # 0 on each system that is not Linux
+        raise Refused(f"the owner chat of {label} runs only on a Linux server whose kernel can hold it to its own "
+                      f"folders (Landlock {acp_runner.ABI_FLOOR} or later)")
+    if os.uname().machine not in acp_runner.CHAT_MACHINES:     # Door's read of round 4, SHOULD 2
+        raise Refused(f"the owner chat of {label} has passed its live run only on "
+                      f"{' and '.join(acp_runner.CHAT_MACHINES)} servers, not on {os.uname().machine}")
+    why = acp_programs.adapter(runtime_fact(runtime, "acp_adapter"), os.path.dirname(HOME)).outside_config()
+    if why:
+        raise Refused(why)
+    if not pinned_intact(runtime):
+        with contextlib.suppress(OSError):
+            os.remove(lifecycle.pinned_path(runtime, os.path.dirname(HOME)))
+        raise Refused(f"{label} {version} on this machine is not the file of its pin: the helper downloads it again")
+
+
+def pinned_intact(name):
+    """True when the program of a pinned runtime is the file of its pin, byte for byte: the pin's own SHA-512 for a
+    program that is the downloaded file, else the SHA-512 that install_pinned wrote beside the program that it took out
+    of the downloaded file (PINNED_STAMP). A missing program is no fault here: its start installs it (pinned_program).
+    It reads the whole program, at a standing session's start only."""
+    path = lifecycle.pinned_path(name, os.path.dirname(HOME))
+    if not path or not os.path.lexists(path):
+        return True
+    try:
+        _, entry = pinned_file(name)
+        if entry.get("member") is None:
+            wanted = entry.get("sha512")
+        else:
+            with open(path + PINNED_STAMP, encoding="ascii") as f:
+                wanted = f.read().strip()
+        digest = hashlib.sha512()
+        with open(os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)), "rb") as f:
+            for block in iter(lambda: f.read(PINNED_BLOCK), b""):
+                digest.update(block)
+    except (OSError, Refused):
+        return False
+    return digest.hexdigest() == wanted
+
+
+def acp_standing_command(agent, conf, window, url, generation, session, system, values, form, kind, resume=None,
+                         cwd=None, names=None):
+    """The window command of a standing session of an ACP program: the owner chat (form "chat", kind "chat"), and the
+    manager's (kind "manager", Fleet's full form). It is acp_command's start with no task (the parity plan of 30
+    November 2026, section 3.1): the route `url` with the session's credential (FLEET_SESSION_TOKEN of `values`, which
+    the runner puts into the MCP header and never into the program's environment); its records in its journal
+    (acp_journal), not at the hub; a NEW folder of the program at each start, into which the runner takes only the
+    conversation of its keep (acp_keep); `resume`, the program's own id of that conversation, or None for a new one,
+    whose system text is `system` and which has no first prompt (the helper's first line is its first prompt). A
+    resumed one keeps the system text that it began with. names: for the form "chat", the names of the tools that the
+    chat's route serves, as the hub's poll gives them (chat_hook_tools)."""
+    home = str(uuid.uuid4())            # this start's own folder of the program, which its window's end removes
+    start = acp_start(agent, conf, values, window, home, lambda values: None if resume else system)
+    arguments = ["--agent-command", start["command"], "--runtime", start["runtime"], "--mcp-url", url,
+                 "--session", session, "--home", home, "--journal", acp_journal(session),
+                 "--keep", acp_keep(agent, kind, session),
+                 "--usage-file", os.path.join(HOME, "acp", f"{session}.json"),
+                 "--policy", "chat" if form == "chat" else "full"] + start["system"](window) + start["choices"]
+    arguments += ["--form", form] if form else []
+    arguments += ["--chat-tools", ",".join(chat_hook_tools(names))] if form == "chat" else []
+    arguments += ["--cwd", cwd] if cwd else []
+    arguments += ["--resume", resume] if resume else []
+    return env_prefix(agent, window, start["values"]) + shlex.join([
+        "env", f"FLEET_GENERATION={generation}", f"FLEET_HUB={HUB}", f"FLEET_AGENT={agent}", "FLEET_TASK=",
+        *start["quiet"], sys.executable, os.path.join(KIT, "acp_runner.py"), *arguments,
+        *runner_words(agent, window)])
 
 
 def sweep_acp_folders(runtime):
@@ -4225,6 +4430,26 @@ def minted_token(report):
 
 # The runtimes whose standing session continues its own conversation (lifecycle.RUNTIMES "manager").
 MANAGER_RUNTIMES = tuple(sorted(runtimes_with("manager")))
+# The runtimes whose owner chat keeps a record and goes on with its conversation in a new process (Helper.chat_resume,
+# owner feature runtime_switch): an owner chat (lifecycle.RUNTIMES "owner_chat") whose program continues a
+# conversation of an earlier process ("continues"). Claude and Codex are in both lists; an ACP program's chat is in
+# this one as soon as its kept conversation goes on (acp_programs.KEEP_MOST), before its manager's form is built.
+CHAT_RUNTIMES = tuple(sorted(name for name in runtimes_with("owner_chat") if runtime_fact(name, "continues")))
+# The runtimes of a standing session whose conversation file the helper reads (unfinished_turn).
+STANDING_RUNTIMES = tuple(sorted(set(MANAGER_RUNTIMES) | set(CHAT_RUNTIMES)))
+
+
+def acp_runtime(runtime):
+    """True for a runtime of an ACP program, whose standing session's conversation file is its runner's journal of
+    records (acp_journal), which threads.Translator reads as "acp"."""
+    return runtime_fact(runtime, "driver") == "acp"
+
+
+def acp_fleet_read(record):
+    """True for a journal's record of a call of the fleet's read_messages: the runner's adapter gives a call of a
+    server's tool the server and the title "<server>: <tool>" (acp_programs Grok.tool, OpenCode.tool), or the tool
+    alone (OpenCode's Code Mode). The exact title, never a part of it (Door's read of piece 1, SHOULD 3)."""
+    return record.get("server") == "fleet" and record.get("title") in ("fleet: read_messages", "read_messages")
 # Tokens of context at which a Claude session (the manager's, an owner chat, a conversation, and since the owner's
 # answer of 19 November 2026 "200,000 tokens" a task's that session_command starts; a Shell-off task session starts
 # with none) compacts its conversation. A model with a native 1M window
@@ -4339,11 +4564,18 @@ def codex_context(path):
 
 def started_runs(start, runtime):
     """{"runtime", "model", "effort"} that a window started with, read from its start command with the runtime's own
-    model flags (lifecycle.RUNTIMES "model_flags"): what the session reuse rule compares with the agent's now."""
+    model flags (lifecycle.RUNTIMES "model_flags"): what the session reuse rule compares with the agent's now. An ACP
+    window's are its runner's own words: --runtime, --model and --effort."""
     try:
-        words = runtime_words(launch_words(start))
+        launched = launch_words(start)
     except ValueError:
-        words = []
+        launched = []
+    if len(launched) >= 2 and os.path.basename(launched[1]) == "acp_runner.py":
+        # its runner's own words, before runtime_words, which keeps only the runtime of them; each word with the one
+        # after it, as runtime_words pairs them, so that an option with no value moves no pair
+        given = dict(zip(launched[2:], launched[3:]))
+        return {"runtime": given.get("--runtime"), "model": given.get("--model"), "effort": given.get("--effort")}
+    words = runtime_words(launched)
     out = {"runtime": os.path.basename(words[0]) if words else None, "model": None, "effort": None}
     for key, flag in (runtime_fact(runtime, "model_flags") or {}).items():
         shape = re.compile(re.escape(flag[1]).replace(re.escape("{}"), "(.+)") + r"\Z")
@@ -4600,7 +4832,8 @@ def close_unlocked_chat(helper):
     return True
 
 
-def chat_command(agent, conf, generation, token=None, marker=None, resume=None, recap=None, env=None, rules=None):
+def chat_command(agent, conf, generation, token=None, marker=None, resume=None, recap=None, env=None, rules=None,
+                 conversation=None, names=None):
     """A separate discussion session: no task tools, login jobs, browser or write sandbox. token: its session
     credential (owner API 1.12). For Codex: marker names the runner's record file, where it writes the thread's id
     by which the helper finds its conversation later (chat_thread); resume is the Codex thread of the same chat to
@@ -4621,7 +4854,12 @@ def chat_command(agent, conf, generation, token=None, marker=None, resume=None, 
     recap grow with the fleet, and a tmux command must stay under 16 KiB. Until 16 November 2026 a chat without its
     stable text had them in its command, cut only the recap to fit, and a profile alone could pass the limit. A Codex
     chat's first prompt reaches its runner whole, from its file (architecture item R18: until then it was one argument
-    of its program, whose recap lost its middle past the limit of one argument)."""
+    of its program, whose recap lost its middle past the limit of one argument).
+
+    An ACP program's chat (Grok Build; the parity plan of 30 November 2026): marker is a new chat's conversation id,
+    and resume the program's own id of the conversation that `conversation` names, which it goes on with
+    (acp_standing_command, with the chat's lock: acp_programs standing_meta); names, the tools that its route serves,
+    from the hub's poll (chat_hook_tools)."""
     if not runtime_fact(conf.get("runtime"), "owner_chat"):
         raise Refused(f"a {runtime_fact(conf.get('runtime'), 'label', conf.get('runtime'))} agent has no direct chat "
                       f"yet: its tools cannot be limited to discussion")
@@ -4630,6 +4868,21 @@ def chat_command(agent, conf, generation, token=None, marker=None, resume=None, 
     with open(os.path.join(KIT, "profiles", agent + ".md"), encoding="utf-8") as file:
         profile = file.read()
     prompt = chat_instructions(agent, conf)
+    if runtime_fact(conf.get("runtime"), "driver") == "acp":
+        # its instructions, RULES.md with its parts and its profile are the session's system text, as a task's are
+        # (no ACP program reads the folder's AGENTS.md), and the hub's recap comes last; it has no first prompt
+        session = conversation if resume else marker
+        if not token or not session or (resume is not None and not conversation):
+            raise Refused("an ACP chat needs its credential and the id of its conversation")
+        acp_chat_refusal(conf.get("runtime"))
+        system = None if resume else stable_text(agent, "system", rules if isinstance(rules, list) else [],
+                                                 head=chat_head(agent, conf), skills=False)
+        if system is None and not resume:
+            raise Refused("this checkout has not the rules or the profile of the chat's start text")
+        return acp_standing_command(agent, conf, "owner-chat", f"{HUB}/mcp/{agent}/{generation}/owner-chat/1",
+                                    generation, session, system and system + ("\n" + recap if recap else ""),
+                                    dict(env or {}, FLEET_SESSION_TOKEN=token), "chat", "chat", resume=resume,
+                                    cwd=acp_chat_folder(agent), names=names)
     opening = standing_opening(conf, rules)
     stable = stable_text(agent, opening, rules, head=prompt, skills=False) if opening else None
     if stable is None:
@@ -5383,6 +5636,7 @@ def locked_runner_window(command):
 # start names the file below. Each OS user has its own copy, in its own ~/.fleet/runtimes.
 PINNED_INSTALLS = {}        # {name: {"thread", "error"}} of the installs that this helper started (pinned_program)
 PINNED_BLOCK = 1 << 20
+PINNED_STAMP = ".sha512"        # beside a program that install_pinned took out of its download: the program's SHA-512
 CPU_INFO = "/proc/cpuinfo"
 
 
@@ -5451,6 +5705,7 @@ def install_pinned(name, opener=None):
             break
         else:
             raise Refused(f"{label} {pin['version']} could not be downloaded ({'; '.join(failures) or 'no address'})")
+        stamp = None
         if member is None:
             os.replace(part, program)
         else:
@@ -5458,11 +5713,17 @@ def install_pinned(name, opener=None):
                 found = next((item for item in tar if item.name == member and item.isfile()), None)
                 if found is None:
                     raise Refused(f"the file of {label} {pin['version']} has no {member}")
+                taken = hashlib.sha512()
                 with tar.extractfile(found) as source, \
                         open(os.open(program, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o700), "wb") as f:
-                    shutil.copyfileobj(source, f, PINNED_BLOCK)
+                    for block in iter(lambda: source.read(PINNED_BLOCK), b""):
+                        taken.update(block)
+                        f.write(block)
+                stamp = taken.hexdigest()
         os.chmod(program, 0o755)
         os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        if stamp:       # the member's own SHA-512, which a standing start checks (pinned_intact)
+            write_private(path + PINNED_STAMP, stamp + "\n")
         os.replace(program, path)
     finally:
         for left in (part, program):
@@ -5899,7 +6160,9 @@ def conversation_work_command(agent, conf, generation, conversation, token, prom
     for the conversation's open conversation task. prompt is the hub's one line: its brief comes with the first read.
     session: the session id by which the helper reads its records (task_windows), which the hub files under that
     conversation's tasks. opening and rules: its stable text first (plan P9.2), as the hub says for a task session."""
-    if not runtime_fact(conf.get("runtime"), "owner_chat"):
+    if not runtime_fact(conf.get("runtime"), "owner_chat") or acp_runtime(conf.get("runtime")):
+        # An ACP program's owner chat is no conversation with its tools: the hub gives such a conversation of an agent
+        # on a model account none (hub.model_group), and its route's records are no task's (Chat and files, item 7)
         raise Refused(f"a conversation with its tools runs in a session of its own, which "
                       f"{runtime_fact(conf.get('runtime'), 'label', conf.get('runtime'))} has not")
     if not CONVERSATION_ID.fullmatch(str(conversation)):
@@ -5938,6 +6201,18 @@ def load_chat_record(agent, runtime="codex", kind="chat"):
     if not isinstance(record, dict) or not isinstance(record.get("generation"), str):
         raise Refused(f"the {what} record {path} is not valid")
     return record
+
+
+def chat_hook_tools(names):
+    """The tools that an ACP owner chat's hook lets go (acp_runner --chat-tools): the ones of CHAT_TOOLS that the chat's
+    route serves, by the names of the hub's poll (`chat` `names`, beside the contract `tools`), so that a call of a
+    name that the route does not serve (set_kpi to a worker) is denied before it runs, and never a name beyond
+    CHAT_TOOLS (the validator's read of round 5, SHOULD 1). CHAT_TOOLS itself for a hub that gives no names (an older
+    hub) or a list of another shape. A change of the route's tools changes the contract, which starts the chat again
+    (Helper.restart_chat_for_tools), so the list is never older than the chat's tools."""
+    if not isinstance(names, (list, tuple)) or not all(isinstance(n, str) for n in names):
+        return CHAT_TOOLS
+    return tuple(t for t in CHAT_TOOLS if t in names)
 
 
 def chat_tools(served):
@@ -5999,8 +6274,9 @@ def cmd_chat_session(args):
     after a switch (owner feature runtime_switch); its record is that runtime's own."""
     agent, conf = args.agent, agent_conf(args.agent)
     runtime = getattr(args, "runtime", None) or conf.get("runtime")
-    if runtime not in MANAGER_RUNTIMES:
-        die("only a Codex or Claude owner chat is continued this way")
+    if runtime not in MANAGER_RUNTIMES or acp_runtime(runtime):
+        die("only a Codex or Claude owner chat is continued this way: an ACP program's chat keeps its record from its "
+            "first start")
     if not THREAD_ID.fullmatch(args.session):
         die("give the conversation id (a UUID) of the owner chat")
     if runtime == "codex":
@@ -7215,9 +7491,19 @@ def turn_reads(runtime, rows):
     messages that read_messages gave it after the last such end, and the time of that end's own row (None with no
     time). A Claude turn ends normally with the model's own
     end_turn, a Codex turn with a task_complete that has no error. A turn that its usage limit or another error stopped,
-    or that was interrupted, did not end normally."""
+    or that was interrupted, did not end normally. An ACP program's turn ends normally with a result record of
+    end_turn, and its reads are the fleet calls of read_messages in its runner's journal (acp_fleet_read)."""
     ended, ids, calls, at = False, [], set(), None
     for row in rows:
+        if acp_runtime(runtime):
+            kind = row.get("type")
+            if kind == "result" and row.get("stop_reason") == "end_turn" and "parent" not in row:
+                ended, ids, calls, at = True, [], set(), row_when(row.get("timestamp"))
+            elif kind == "tool_call" and acp_fleet_read(row) and isinstance(row.get("tool_call_id"), str):
+                calls.add(row["tool_call_id"])
+            elif kind == "tool_call_update" and row.get("tool_call_id") in calls and row.get("output"):
+                ids += read_ids(row["output"])
+            continue
         if runtime == "claude":
             if row.get("isSidechain"):
                 continue                # a subagent's own rows
@@ -7272,7 +7558,7 @@ def unfinished_turn(runtime, path, until=None):
     the turn that a cut end at that time ended, Helper.report_limit), and none after it, which are of a later turn. The
     manager's file and an owner chat's alike: the first line of each answer of read_messages names its messages
     (hub.t_read_messages). cut is None when at is."""
-    if not path or runtime not in MANAGER_RUNTIMES:
+    if not path or runtime not in STANDING_RUNTIMES:
         return [], None, None
     step = HANDOVER_TAIL
     try:
@@ -7321,11 +7607,15 @@ def chat_turn_ends(runtime, rows):
     the time of its own row (rows with no time are left out): a Claude turn ends normally at the model's end_turn,
     and not normally at an API error or at the user's interrupt; a Codex turn at its task_complete, normally with no
     error, and not normally at turn_aborted. A subagent's rows end no turn (owner feature chat_stop,
-    Helper.report_chat_turns)."""
+    Helper.report_chat_turns). An ACP program's turn ends at its runner's result record, normally with end_turn."""
     out = []
     for row in rows:
         at = row_when(row.get("timestamp"))
         if at is None:
+            continue
+        if acp_runtime(runtime):
+            if row.get("type") == "result" and "parent" not in row:
+                out.append((at, row.get("stop_reason") == "end_turn"))
             continue
         if runtime == "claude":
             if row.get("isSidechain") or row.get("isMeta"):
@@ -9695,9 +9985,15 @@ class Helper:
         chat record that blocks every later chat". A conversation that is not found (a window that ended before its
         first turn, a checkout that moved with a rename, a file that was removed) and a record that cannot be read are
         not continued: the helper says which conversation it leaves, and a new chat starts with the hub's recap of what
-        was said, which is what takes the place of a session's own memory (chat_recap). Its start writes a new record."""
+        was said, which is what takes the place of a session's own memory (chat_recap). Its start writes a new record.
+
+        An ACP program's chat goes on with the program's own id of its conversation (acp_program_session), and only
+        when its keep holds that conversation as its runner left it (acp_programs carry_in, with no copy): a keep whose
+        files are not its manifest's is left, and a new chat starts (the parity plan of 30 November 2026, section
+        3.3). The manifest is a check against a fault and a half copy, not a seal: a writer of the same OS user can
+        change a file and its sum together."""
         runtime = self.conf.get("runtime")
-        if runtime not in MANAGER_RUNTIMES:
+        if runtime not in CHAT_RUNTIMES:
             return None
         try:
             record = load_chat_record(self.agent, runtime)
@@ -9706,8 +10002,11 @@ class Helper:
             return None
         if not record or record.get("generation") != generation:
             return None
-        thread = chat_thread(record) if runtime == "codex" else \
-            record.get("session") if claude_chat_file(record.get("session")) else None
+        if acp_runtime(runtime):
+            thread = self.acp_conversation(runtime, "chat", record.get("session"))
+        else:
+            thread = chat_thread(record) if runtime == "codex" else \
+                record.get("session") if claude_chat_file(record.get("session")) else None
         if thread is None:
             self.say_chat(f"its conversation {record.get('session') or record.get('marker')} is not found; a new chat "
                           f"starts with the hub's recap")
@@ -9721,6 +10020,34 @@ class Helper:
         if not record.get("session"):
             save_chat_record(self.agent, dict(record, session=thread), runtime)
         return thread
+
+    def acp_conversation(self, runtime, kind, session):
+        """The program's own id of a standing ACP conversation that a start can go on with, or None: its journal
+        names it (acp_program_session), and its keep holds it whole, as its runner left it (carry_in with no copy).
+        A keep that does not hold says why, once at each start that leaves it."""
+        if not isinstance(session, str) or not THREAD_ID.fullmatch(session):
+            return None
+        program = acp_program_session(session)
+        if not program:
+            return None
+        keep = acp_keep(self.agent, kind, session)
+        try:
+            # the keep's lock, shared, so that this check never reads a keep in the middle of a copy. A runner that
+            # still makes its last copy holds it (acp_runner.hold_keep): then the helper's loop does not wait for it
+            # (the validator's read of round 2, SHOULD 1), and the new start goes on with the conversation, whose
+            # runner waits for that copy and checks the keep itself (carry_in; a keep that does not hold goes aside)
+            with open(os.open(f"{keep}.lock", os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)) as lock:
+                try:
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return program
+                acp_programs.adapter(runtime_fact(runtime, "acp_adapter"), os.path.dirname(HOME)).carry_in(
+                    keep, None, program, "chat" if kind == "chat" else None)
+        except (OSError, ValueError, KeyError) as e:
+            self.say(f"{'owner-chat' if kind == 'chat' else kind}: its conversation {session} is not taken up again: "
+                     f"{str(e)[:160]}")
+            return None
+        return program
 
     def chat_changed(self, record):
         """Why the owner chat's recorded conversation is not continued, or "" when it is: "its tools changed", "its
@@ -9739,7 +10066,7 @@ class Helper:
             return "its record does not say what it began with"
         if tools is not None and record.get("tools") is not None and record["tools"] != tools:
             return "its tools changed"
-        if record["text"] != standing_text(self.agent, record.get("rules"), chat_instructions(self.agent, self.conf)):
+        if record["text"] != standing_text(self.agent, record.get("rules"), chat_head(self.agent, self.conf)):
             return "its rules, its instructions or its profile changed"
         return ""
 
@@ -9992,8 +10319,16 @@ class Helper:
             return True
         listed = self.listed.get(window, 0) > base
         runtime = self.conf.get("runtime")
-        if re.fullmatch(r"T-\d+", window) and \
-                acp_programs.adapter(runtime_fact(runtime, "acp_adapter")).first_prompt_waits:
+        waits = acp_programs.adapter(runtime_fact(runtime, "acp_adapter")).first_prompt_waits
+        if waits and window in STANDING_WINDOWS:
+            # a standing session of such a program, new or resumed, has no first prompt of its own: its first line is
+            # one, and it goes at the listing only (OpenCode's probes of 30 November 2026: a prompt at once after a
+            # resume had no fleet tools either). Its runner waits the program's settle after that line too.
+            if listed:
+                with wlock if wlock is not None else contextlib.nullcontext():
+                    self.ready_base.pop(window, None)
+            return listed
+        if re.fullmatch(r"T-\d+", window) and waits:
             counts = self.__dict__.setdefault("unlisted", {})       # {window: (its start, polls, word given)}
             start, polls, told = counts.get(window) or (None, 0, False)
             if start != sig_at:                                     # Helper.start marks each start of the window
@@ -10045,6 +10380,13 @@ class Helper:
             counted = self.__dict__.get("poll_counted") or {}
             for key in [k for k in counted if k[1] not in names and not Helper.window_busy(self, k[1])]:
                 counted.pop(key, None)
+
+    def chat_held_word(self):
+        """The poll's `chat_held` (the chat and files read of Grok's round 6, SHOULD 1): "&chat_held=1" while this
+        helper's owner chat starts only at the owner's new message to it (start_chat refused it after two starts that
+        its ACP provider ended), else "". The hub then gives the app `chat_ready` null (hub.chat_ready_now), so the
+        owner's app shows the chat with its composer, whose message is that start, and not "Setting up" with none."""
+        return "&chat_held=1" if self.__dict__.get("chat_held") else ""
 
     def first_lines(self, names):
         """The poll's `first` (plan P0): the task windows of `names` (look_known) that this helper started and typed no
@@ -10528,6 +10870,7 @@ class Helper:
                                      f"&checks={checks}"
                                      f"{self.browser_closed()}"     # S3, D10: a wait's place, once Chrome is closed
                                      f"{self.first_lines(names)}"   # plan P0: windows still at their empty prompt
+                                     f"{self.chat_held_word()}"     # an owner chat that waits for a new message
                                      + (f"&seen={','.join(map(str, seen))}" if seen else ""))
             polled = time.monotonic() - asked
             if code == 403 and data.get("auth") == "moved":
@@ -10731,15 +11074,17 @@ class Helper:
         chat's name, each by its tmux id, because tmux closes no window by a name that two windows have. The chat
         then starts a new conversation with the hub's recap (keep_chat or handle, in this same round): the start
         that a cold chat makes anyway, which needs nothing of the old session, not its window, its input box, its
-        tools or its conversation. Only a repair that tmux carried out is one: a list that it does not give, or a
-        window that it does not close, is tried again at the next poll.
+        tools or its conversation. An ACP chat with no window whose last start its provider ended continues its
+        conversation instead, which its keep holds (below). Only a repair that tmux carried out is one: a list that
+        it does not give, or a window that it does not close, is tried again at the next poll.
 
         **And no end to the tries.** While the message stays unread the chat is replaced again, at twice the count
         after the last time, at four times, and so on up to 32 times (half an hour): a cause that ends finds a chat
         that reads, with no restart of this helper, and a cause that stays costs two starts an hour. A new chat
         message is told to the session that stands there, because signal types no line into a window whose line
         was told twice and not taken, also not for a new message; and after a repair it brings the next one two
-        counts after the last at the latest.
+        counts after the last at the latest, but to a chat that start_chat holds: that one starts at the owner's own
+        message, and another message changes no stage of its repairs.
 
         This tells the hub nothing. The hub holds the proof, and it says by its own clock when the owner's message is
         late (hub.chat_late): the owner's app then says "Not answering", also when this helper cannot count.
@@ -10766,7 +11111,12 @@ class Helper:
         if unread and unread[-1] > wait["newest"]:
             with wlock if wlock is not None else contextlib.nullcontext():
                 self.lines.pop("owner-chat", None)  # a new message: the session that stands there is told of it
-            wait["newest"], wait["stage"] = unread[-1], min(wait["stage"], 1)
+            wait["newest"] = unread[-1]
+            if not self.__dict__.get("chat_held"):
+                # A held chat (start_chat) starts at the owner's own message, in handle, and not sooner because an
+                # agent wrote to it: such a message changes no stage of its repairs (the validator's read of Grok's
+                # round 8, SHOULD 1: an agent's message each 30 polls gave 16 starts in 800 polls, not 5).
+                wait["stage"] = min(wait["stage"], 1)
         if not getattr(self, "_rhythm_due", True):
             return
         wait["polls"] += 1
@@ -10782,12 +11132,30 @@ class Helper:
             return
         if named is None or not all([tmux("kill-window", "-t", wid).returncode == 0 for wid in same]):
             return                      # tmux carried out no repair: the next poll tries again
-        self.chat_fresh, self.chat_started = True, None     # a new conversation, and no start that ended
+        # An ACP chat with no window, whose last start its provider ended (no answer, a refused key, a limit, no
+        # credit), still has its conversation in its keep, which a new conversation would remove (start_chat): its
+        # two counts begin again, and its next start continues that conversation (the chat and files read of Grok's
+        # round 6, SHOULD 3). It keeps the rest of its last start, so that a next start that fails before it runs (no
+        # credential, no window) leaves the next repair the same reading of that end, and no new conversation (the
+        # chat and files read of round 7, NIT C). This is the one way out of the hold of start_chat besides the
+        # owner's own message and a new helper: one start at each repair, which comes at the count and then at twice
+        # the count each time, up to 32 times (800 polls), while a message waits unread; the end that held it counts
+        # again at that start, so a provider that still fails holds the chat again after it. Every other repair
+        # (a window that runs, a last start that the provider did not end) starts a new conversation.
+        last = self.__dict__.get("chat_started")
+        kept = not same and acp_runtime(self.conf.get("runtime")) and bool(last) and len(last) > 3 and \
+            acp_provider_end(last[3], last[2])
+        if kept:
+            self.chat_started = (last[0], 0, last[2], last[3], last[4] if len(last) > 4 else False, 0,
+                                 last[6] if len(last) > 6 else None)
+        else:
+            self.chat_fresh, self.chat_started = True, None     # a new conversation, and no start that ended
         self.say(f"owner-chat: " + (f"M-{wait['id']} is unread" if wait["id"] is not None else
                                     "its session has listed no tools") + f" after {wait['polls']} polls" +
                  (f", {wait['stage']} repair(s) after its first" if wait["stage"] else "") +
-                 f"; the helper closed {', '.join(same) or 'no window (none is listed)'}, and the chat starts a new "
-                 f"conversation with the hub's recap")
+                 f"; the helper closed {', '.join(same) or 'no window (none is listed)'}, and the chat starts " +
+                 ("again on its conversation, whose start its provider ended" if kept else
+                  "a new conversation with the hub's recap"))
         wait["stage"], wait["polls"] = wait["stage"] + 1, 0
 
     def chat_blind(self, chat):
@@ -10891,9 +11259,9 @@ class Helper:
             except Exception as e:      # the messages stay pending in the hub, and the next poll tells them
                 self.say(f"{window}: inbox signal failed: {type(e).__name__}")
 
-    def start_chat(self, generation):
-        """Start the owner chat window of this generation: for his message (handle), or before any message when the
-        hub wants it running (keep_chat). Raises Refused when it may not start now."""
+    def start_chat(self, generation, event=None):
+        """Start the owner chat window of this generation: for his message (handle, with its chat event's id), or
+        before any message when the hub wants it running (keep_chat). Raises Refused when it may not start now."""
         window, runtime = "owner-chat", self.conf.get("runtime")
         if chat_lock_refusal(self.conf):        # before a credential or the hub's opening is asked for
             raise Refused(chat_lock_refusal(self.conf))
@@ -10910,11 +11278,51 @@ class Helper:
         # the hub for a credential and starts the runtime. A chat with a conversation to continue starts at once, and
         # a sign-in (restart_after_login) or a new helper (a settings or runtime change) starts the count again.
         last = self.__dict__.get("chat_started")
-        if resume is None and last and last[0] == generation and last[1] >= 2:
-            raise Refused("the owner chat ended twice before its conversation began; it starts again after a sign-in, "
-                          "a settings change or a runtime change")
+        # An ACP program's chat counts its resumed starts too: one that the program refuses at each start (a moved
+        # checkout, a model that is no longer offered, a failure at initialize) would otherwise start a window, a
+        # credential and the program at each poll (the validator's read of piece 1, MUST 2). A start whose
+        # conversation ended a turn since worked, and the count starts again.
+        counted = resume is None or acp_runtime(runtime)
+        if acp_runtime(runtime) and last and len(last) > 3 and acp_turned(last[3], last[2]):
+            last = None
+        elif acp_runtime(runtime) and last and len(last) > 3 and acp_provider_end(last[3], last[2]):
+            # A start that the provider ended (no answer, a refused key, a limit, no credit: the runner kept its keep)
+            # does not count towards the new conversation below, which would clear that keep after an outage of two
+            # starts (the chat and files read of part 3, SHOULD 1); such ends count on their own, and after two the
+            # chat starts nothing until the owner's own new message to it (a chat event of the owner's, newer than
+            # each that a start of this count had: one start for each; handle gives no other event, as another
+            # agent's message can carry a stranger's words: the validator's read of round 7, MUST 1), the proof
+            # count's spaced try for a message that waits unread (chat_proof, which keeps the keep), or a settings or
+            # runtime change (a new helper; the runtimes of this road have no sign-in of Fleet's): else each poll
+            # made a credential, a window, a program and a call of the provider (the validator's read of round 4,
+            # MUST 1), and an outage that ended by itself left the owner no step (the chat and files read of round 5,
+            # SHOULD 1). Its keep stays. Meanwhile the poll says so (chat_held_word), and the owner's app shows the
+            # chat with its composer, not "Setting up".
+            faults, seen = (last[5] if len(last) > 5 else 0) + 1, last[6] if len(last) > 6 else None
+            newer = isinstance(event, int) and (not isinstance(seen, int) or event > seen)
+            if last[0] == generation and faults >= 2 and not newer:
+                self.chat_held = True
+                raise Refused("the owner chat's provider ended its start twice; it starts again at the owner's new "
+                              "message to it, at the proof count's spaced try for a message that waits unread, or "
+                              "at a settings or runtime change")
+            last = (last[0], last[1] - 1, last[2], last[3], last[4] if len(last) > 4 else False, faults, seen)
+        fresh = False
+        if counted and last and last[0] == generation and last[1] >= 2:
+            if not (acp_runtime(runtime) and resume is not None and not (len(last) > 4 and last[4])):
+                raise Refused("the owner chat ended twice before its conversation began; it starts again after a "
+                              "sign-in, a settings change or a runtime change")
+            # An ACP chat whose program crashes or hangs on a keep that it cannot load ends with no refusal of its
+            # own, so the keep stays: ONE new conversation with the hub's recap first, whose start clears the old keep
+            # (below), and only then the refusal (the chat and files read of Grok's round 3, part 2)
+            self.say(f"owner-chat: its conversation {resume} did not start twice, so a new one starts with the hub's "
+                     f"recap")
+            resume, fresh = None, True
+        self.chat_held = False          # it starts: the poll stops saying that it waits for a message
         token = session_credential(self.agent, "chat", generation)
-        marker = None if resume or runtime not in MANAGER_RUNTIMES else str(uuid.uuid4())
+        marker = None if resume or runtime not in CHAT_RUNTIMES else str(uuid.uuid4())
+        # an ACP chat that goes on names its conversation as well as the program's own id of it (chat_command)
+        conversation = (load_chat_record(self.agent, runtime) or {}).get("session") \
+            if resume and acp_runtime(runtime) else None
         # No conversation to continue here: a first chat, or the first after a runtime switch, because the record is
         # this runtime's own. The hub's record of what was said takes the place of the session's own memory, so the
         # chat does not start blind. A chat that resumes keeps its own context instead.
@@ -10925,20 +11333,33 @@ class Helper:
         if resume and runtime == "codex":   # its developer instructions again, with the parts that it began with
             rules = self.chat_record_rules(runtime)
         self.start(window, chat_command(self.agent, self.run_conf(), generation, token=token, marker=marker, resume=resume,
-                                        recap=recap, env=session_env(self.agent, self.conf, "chat"), rules=rules),
+                                        recap=recap, env=session_env(self.agent, self.conf, "chat"), rules=rules,
+                                        conversation=conversation, names=self.__dict__.get("chat_names")),
                    1, generation)
         self.__dict__.pop("chat_fresh", None)
-        self.chat_started = (generation, (last[1] + 1) if resume is None and last and last[0] == generation else 1)
+        same = bool(last and last[0] == generation)
+        seen = [one for one in (last[6] if same and len(last) > 6 else None, event) if isinstance(one, int)]
+        self.chat_started = (generation, (last[1] + 1) if counted and same else 1) + \
+            ((time.time(), marker or conversation, fresh, last[5] if same and len(last) > 5 else 0,
+              max(seen) if seen else None) if acp_runtime(runtime) else ())
         if marker:
             # A new conversation: what it began with, for the next helper in its record and for this one here
             # (chat_changed, restart_chat_for_tools). Codex finds its thread by the marker later; Claude starts with
             # the marker as session id. A conversation that continues keeps its record: it began with what that says.
             tools = chat_tools(getattr(self, "chat_served", None))
-            text = standing_text(self.agent, rules, chat_instructions(self.agent, self.conf))
+            text = standing_text(self.agent, rules, chat_head(self.agent, self.conf))
             self.chat_began, self.chat_rules = (tools, text), rules
             save_chat_record(self.agent, {"generation": generation, "marker": marker if runtime == "codex" else None,
                                           "session": None if runtime == "codex" else marker, "started": time.time(),
                                           "tools": tools, "text": text, "rules": rules}, runtime)
+            if acp_runtime(runtime):
+                # an ACP chat's earlier conversations are never taken up again: their keeps go (acp_keep)
+                folder = os.path.dirname(acp_keep(self.agent, "chat", marker))
+                for name in os.listdir(folder) if os.path.isdir(folder) else ():
+                    if name not in (marker, marker + ".lock"):
+                        path = os.path.join(folder, name)
+                        with contextlib.suppress(OSError):
+                            (shutil.rmtree if os.path.isdir(path) and not os.path.islink(path) else os.remove)(path)
         self.say(f"owner-chat: {'conversation ' + resume + ' continued' if resume else 'session started'}"
                  + (" with the hub's recap of this chat" if recap else "")
                  + "; agent read and reply are still pending")
@@ -10950,13 +11371,14 @@ class Helper:
         the app shows "Setting up" until then. A new session's first signal waits only until the hub says it is
         ready, no longer the whole signal throttle (start), which guards against a line typed before the session
         can take it. Called before the poll's events, so that "ready" is about the session that runs now. The poll
-        also gives the hub's contract of the chat's tool list (tools), which a start keeps in its record."""
+        also gives the hub's contract of the chat's tool list (tools), which a start keeps in its record, and the names
+        of those tools (names), which an ACP chat's hook lets go (chat_hook_tools)."""
         if not self.worker or not isinstance(chat, dict):
             return
         if close_unlocked_chat(self):       # a chat with its runtime's shell never stays open, warm or not
             return
         window = "owner-chat"
-        self.chat_served = chat.get("tools")
+        self.chat_served, self.chat_names = chat.get("tools"), chat.get("names")
         if not getattr(self, "_rhythm_due", True):
             return
         if not chat.get("warm") or not generation or Helper.window_busy(self, window):
@@ -11032,9 +11454,9 @@ class Helper:
         this generation."""
         runtime, target = self.conf.get("runtime"), f"={self.session}:=owner-chat"
         tools = chat_tools(getattr(self, "chat_served", None))
-        if runtime not in MANAGER_RUNTIMES:
+        if runtime not in CHAT_RUNTIMES:
             return False                # a runtime without records
-        text = standing_text(self.agent, self.__dict__.get("chat_rules"), chat_instructions(self.agent, self.conf))
+        text = standing_text(self.agent, self.__dict__.get("chat_rules"), chat_head(self.agent, self.conf))
         if self.__dict__.get("chat_began") == (tools, text):
             return False                # this helper began it so
         try:
@@ -11067,7 +11489,11 @@ class Helper:
                 if self.window_attempt(window) != expected:
                     tmux("kill-window", "-t", f"={self.session}:={window}", check=True)
             if window not in self.look_sure():
-                self.start_chat(extra["generation"])
+                # Only the owner's own message ends the hold of a chat whose provider ended its starts (start_chat):
+                # another agent's message, which can carry a stranger's words, and the hub's word of a task give no
+                # start of their own (the validator's read of round 7, MUST 1)
+                owners = not any(extra.get(k) is not None for k in NOT_OWNERS_CHAT)
+                self.start_chat(extra["generation"], event=ev["id"] if owners else None)
             else:
                 self.want(window, ev["id"])
         elif kind == "conversation":
@@ -11790,12 +12216,16 @@ class Helper:
           of its context again at the price of writing it, where a new session pays only for a start. Nothing is
           lost that a read cannot give back: the fleet's state is in the hub, and the brief opens with it.
         - It started without the compaction window (STANDING_COMPACT), before this helper had it: one time.
+        - An ACP program's chat whose last turn ended at its provider's refusal of its key, or at no credit: its key is
+          in its start, so only a new start reads the owner's new key from the vault (the validator's read of piece 1,
+          SHOULD 2; the line of piece 4 tells the owner to replace it).
 
         A signal that this helper typed less than one cache lifetime ago counts as a model call, so a conversation file
         that is not where it should be never makes a session that is still cached look cold. A start does not: a
         session that continues its conversation makes no call until it is told of a message."""
         runtime = self.conf.get("runtime")
-        if (window == "manager") != (self.conf.get("role") == "manager") or runtime not in MANAGER_RUNTIMES:
+        if (window == "manager") != (self.conf.get("role") == "manager") or \
+                runtime not in (MANAGER_RUNTIMES if window == "manager" else CHAT_RUNTIMES):
             return False
         if self.manager_due or self.manager_left or self.manager_retiring is not None or self.outdated():
             return False                # a start or a switch is already going to replace this session
@@ -11809,7 +12239,10 @@ class Helper:
             return False                # unknown, a turn runs or starts, or background work (a workflow or a
                                         # command, whose records are their own): not now
         session, account, start = (r.stdout.rstrip("\n").split("\t", 2) + ["", "", ""])[:3]
-        if window == "manager" and runtime == "claude" and start.strip() and \
+        refused = self.acp_key_refused(runtime, window) if acp_runtime(runtime) else None
+        if refused:
+            why = refused
+        elif window == "manager" and runtime == "claude" and start.strip() and \
                 "CLAUDE_CODE_AUTO_COMPACT_WINDOW=" not in start and not self.compact_restarted:
             self.compact_restarted = True       # one time for this helper, whatever the new start says
             why = f"it started without the {STANDING_COMPACT}-token compaction window"
@@ -11860,6 +12293,32 @@ class Helper:
         """The agent's settings as its new sessions start with them (runs)."""
         return dict(self.conf, **self.runs())
 
+    def acp_key_refused(self, runtime, window):
+        """Why an ACP program's owner chat starts again for its key, or None: the last turn of its journal ended at
+        the provider's refusal of the key or at no credit (acp_programs: refused, no_credit)."""
+        if window != "owner-chat":
+            return None
+        try:
+            record = load_chat_record(self.agent, runtime) or {}
+        except Refused:
+            return None
+        session = record.get("session")
+        if not THREAD_ID.fullmatch(str(session or "")):
+            return None
+        last_error = None
+        try:
+            with open(acp_journal(session), "rb") as f:
+                f.seek(max(0, os.fstat(f.fileno()).st_size - 256 * 1024))
+                for row in complete_rows(f.read()):
+                    if row.get("type") == "error":
+                        last_error = row.get("code")
+                    elif row.get("type") == "result" and row.get("stop_reason") == "end_turn":
+                        last_error = None
+        except OSError:
+            return None
+        return "its last turn ended at its provider's refusal of its key or at no credit, and a new start reads its " \
+               "key again" if last_error in ("refused", "no_credit") else None
+
     def reuse_runs(self, started, runtime):
         """What the session reuse rule (lifecycle.session_reuse) compares with a running session's start (started, from
         started_runs): its runtime, account, model and effort now. Owner feature default_models: a session that started
@@ -11869,6 +12328,18 @@ class Helper:
         A change of the agent's own model or effort, a later change of the default, a model that its list no longer
         offers, and a Codex session on its configuration's model where the list gives one (28 October 2026) still
         start it again. With no good list, a session keeps what it started with."""
+        if acp_runtime(runtime):
+            # what the runner's start takes now (acp_start) from the settings that a start gets (run_conf, as
+            # start_chat passes them: the list's default model and effort too), and no provider account of a usage
+            # reading (a key's change starts it again by acp_key_refused). With self.conf, each chat of an agent with no
+            # effort of its own on a good list was closed at each poll after its start (the validator's read of round 2)
+            conf = self.run_conf()
+            try:
+                account = lifecycle.model_account(checkout_team() or TEAM, conf)
+                model = start_model(self.agent, conf, account)[0]
+            except Refused:
+                return started or {"runtime": runtime}
+            return {"runtime": runtime, "model": model, "effort": conf.get("effort"), "account": None}
         now = dict(self.runs(), runtime=runtime, account=account_now(self.agent, runtime))
         if not started:
             return now
@@ -11997,8 +12468,10 @@ class Helper:
         if window == "manager":
             thread = session if THREAD_ID.fullmatch(session or "") else self.manager_session
         else:
-            record = load_chat_record(self.agent, runtime) if runtime in MANAGER_RUNTIMES else None
+            record = load_chat_record(self.agent, runtime) if runtime in CHAT_RUNTIMES else None
             thread = (record or {}).get("session")
+        if acp_runtime(runtime):
+            return acp_context(thread)
         if runtime == "claude":
             path = claude_chat_file(thread)
             return claude_context(path) if path else None
@@ -12479,6 +12952,9 @@ class Helper:
             thread = chat_thread(record)
             paths = codex_threads(thread) if thread else []
             return paths[0] if len(paths) == 1 else None
+        if acp_runtime(runtime) and runtime in CHAT_RUNTIMES and THREAD_ID.fullmatch(str(record.get("session") or "")):
+            path = acp_journal(record["session"])        # an ACP chat's conversation file is its runner's journal
+            return path if os.path.isfile(path) and not os.path.islink(path) else None
         return claude_chat_file(record.get("session")) if runtime == "claude" else None
 
     def other_runtime_windows(self, window=UNREAD):
@@ -13253,7 +13729,7 @@ class Helper:
             problem = (f"owner-chat: the chat of the previous runtime ({old or 'unknown'}) stays open, because its "
                        f"conversation is not recorded" + (f"; record it with: fleet.py chat-session {self.agent} "
                                                           f"<conversation id> --runtime {old}"
-                                                          if old in MANAGER_RUNTIMES
+                                                          if old in MANAGER_RUNTIMES and not acp_runtime(old)
                                                           else "; its program cannot be read"))
             if getattr(self, "chat_problem", (None, 0.0))[0] != problem or time.monotonic() - self.chat_problem[1] > 300:
                 self.chat_problem = (problem, time.monotonic())

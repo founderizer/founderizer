@@ -84,7 +84,8 @@ BEFORE = {
         # Fleet's one form for it, and its task sessions load the owner's MCP servers.
         "can": {"shell", "web"}, "full_access": {"start": "grok agent stdio"}, "manager_access": None,
         "first_worker": "grok agent stdio",
-        "manager": False, "owner_chat": False, "agent_messages": False, "conversation": False,
+        # Since the parity plan of 30 November 2026, piece 1: its owner chat, locked, and its agent messages
+        "manager": False, "owner_chat": True, "agent_messages": True, "conversation": False,
         "mcp_servers": True, "app_server": False, "switch": False, "session_settings": False, "token_in_env": True,
         "local_model": None,
         "model_flags": None,
@@ -109,9 +110,9 @@ BEFORE = {
 # The facts that the AI providers build added to each entry, written out by hand as well (its spec, section 3.4).
 ACP_FACTS = {
     "codex": {"acp_auth": None, "acp_quiet": None, "acp_models": None, "acp_allowance": None, "key_env": None,
-              "own_env": None, "pinned": False, "continues": True, "task_opening": "prompt"},
+              "own_env": None, "pinned": False, "continues": True, "task_opening": "prompt", "chat_versions": None},
     "claude": {"acp_auth": None, "acp_quiet": None, "acp_models": None, "acp_allowance": None, "key_env": None,
-               "own_env": None, "pinned": False, "continues": True, "task_opening": "read"},
+               "own_env": None, "pinned": False, "continues": True, "task_opening": "read", "chat_versions": None},
     "grok": {"acp_auth": {"plan": "cached_token", "key": "xai.api_key"},
              "acp_quiet": {"GROK_DISABLE_AUTOUPDATER": "1",
                            "GROK_CLAUDE_SKILLS_ENABLED": "0", "GROK_CLAUDE_RULES_ENABLED": "0",
@@ -120,14 +121,15 @@ ACP_FACTS = {
                            "GROK_CURSOR_RULES_ENABLED": "0", "GROK_CURSOR_AGENTS_ENABLED": "0",
                            "GROK_CURSOR_MCPS_ENABLED": "0", "GROK_CURSOR_HOOKS_ENABLED": "0"},
              "acp_models": "initialize", "acp_allowance": "_x.ai/billing", "key_env": "XAI_API_KEY",
-             "own_env": ("GROK_", "XAI_"), "pinned": True, "continues": False, "task_opening": "system",
-             "memory_off": {"env": {"GROK_MEMORY": "0"}}, "closed_versions": (), "sign_out": None},
+             "own_env": ("GROK_", "XAI_"), "pinned": True, "continues": True, "task_opening": "system",
+             "memory_off": {"env": {"GROK_MEMORY": "0"}}, "closed_versions": (), "sign_out": None,
+             "chat_versions": ("1.0.77",)},
     "opencode": {"acp_auth": None,
                  "acp_quiet": {"OPENCODE_DISABLE_PROJECT_CONFIG": "1", "OPENCODE_DISABLE_CLAUDE_CODE": "1",
                                "OPENCODE_DISABLE_AUTOUPDATE": "1", "OPENCODE_DISABLE_MODELS_FETCH": "1"},
                  "acp_models": "session", "acp_allowance": None, "key_env": "FLEET_MODEL_KEY",
                  "own_env": ("OPENCODE_",), "pinned": True, "continues": False, "task_opening": "system",
-                 "memory_off": {"env": {}}, "closed_versions": (), "sign_out": None},
+                 "memory_off": {"env": {}}, "closed_versions": (), "sign_out": None, "chat_versions": ()},
 }
 
 # The functions that still compare a runtime against a name, and why each one is code and not a fact. A new name
@@ -220,7 +222,8 @@ class TheFacts(unittest.TestCase):
 
     def test_the_facts_of_the_acp_programs_are_the_ones_of_their_spec(self):
         """The AI providers build: each new fact of each entry, by hand. Both programs stay workers that the owner
-        cannot switch to, talk to or put the manager on, until a later step says so."""
+        cannot switch to or put the manager on, until a later step says so. Grok's owner chat and agent messages came
+        with the parity plan's piece 1 (30 November 2026); OpenCode's come with its own piece."""
         self.assertEqual(set(ACP_FACTS), set(lifecycle.RUNTIMES))
         for name, facts in ACP_FACTS.items():
             for fact, want in facts.items():
@@ -231,8 +234,8 @@ class TheFacts(unittest.TestCase):
             for fact in ("manager_access", "sandbox", "cache_seconds", "compact_tokens", "routine", "default_model",
                          "task_denied", "task_allowed", "conversation_denied", "manager_denied", "conversation_why"):
                 self.assertIsNone(entry[fact], f"{name}: {fact}")
-            for fact in ("manager", "owner_chat", "agent_messages", "conversation", "switch", "app_server",
-                         "session_settings", "browser_tabs", "screen_counter"):
+            for fact in ("manager", "conversation", "switch", "app_server", "session_settings", "browser_tabs",
+                         "screen_counter") + (("owner_chat", "agent_messages") if name == "opencode" else ()):
                 self.assertIs(entry[fact], False, f"{name}: {fact}")
 
     def test_a_pinned_program_has_its_pin_and_no_vendor_installer(self):
@@ -336,6 +339,8 @@ class TheFacts(unittest.TestCase):
         self.assertEqual(hub.LOGIN_RUNTIMES, ("claude", "codex"))
         self.assertEqual(lifecycle.MCP_RUNTIMES, ("claude", "codex", "grok", "opencode"))
         self.assertEqual(fleet.MANAGER_RUNTIMES, ("claude", "codex"))
+        # an owner chat that goes on with its conversation: Grok's too, before its manager's form (the parity plan)
+        self.assertEqual(fleet.CHAT_RUNTIMES, ("claude", "codex", "grok"))
         self.assertEqual(lifecycle.APP_SERVER_RUNTIME, "codex")
         self.assertEqual(hub.FULL_ACCESS, {n: BEFORE[n]["full_access"] for n in ("codex", "claude", "grok", "opencode")})
         self.assertEqual(hub.MANAGER_ACCESS, {n: BEFORE[n]["manager_access"] for n in ("codex", "claude")})

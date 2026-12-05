@@ -21,10 +21,15 @@ with one of these codes:
     error           each other error of a prompt, as before
 """
 import datetime
+import errno
+import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
+import stat
+import sys
 
 FLEET_DIR = ".fleet"
 LIMIT = "usage_limit"
@@ -34,6 +39,100 @@ NO_CREDIT, REFUSED, NO_ANSWER, ERROR = "no_credit", "refused", "no_answer", "err
 # next try is right (the AI providers spec, section 3.11 item 2).
 LIMIT_WAIT = 60
 SESSION = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"      # a Fleet session's id, a folder's name
+# **A standing session goes on in a new process, in a NEW home** (the parity plan of 30 November 2026, section 3.3). The
+# manager's window and an owner chat keep one conversation over many starts. Each start makes a new home for the
+# program, as a task's does, and takes in only the files of that one conversation, which the runner copied out of the
+# home before (carry_out) into the conversation's keep, with a manifest of each file's SHA-256. Nothing else of an
+# earlier home comes in: a configuration, a hook, a rule, a stored sign-in or a program that a start would run, each of
+# which a session with a shell could have written there. A keep whose files are not the manifest's, whose manifest
+# names a path outside the conversation, a file of another owner, or another form, is never taken in (carry_in raises
+# ValueError): the session then starts a new conversation. The SHA-256 list is a check that the keep is the copy that
+# its runner made, against a fault and a half copy; it is no seal against a writer of the same OS user, who can change
+# a file and its sum together, as such a writer can change a Claude or a Codex transcript. These are the bounds of one
+# keep.
+KEEP_MOST = 256 * 1024 * 1024
+KEEP_FILES = 4096
+MANIFEST = "manifest.json"
+FORMS = ("chat",)               # the standing forms with a lock of their own: an owner chat
+
+
+def copied(source, target, dir_fd=None, most=None):
+    """Copy one regular file of this OS user that is no link to a new file of mode 600, and give its SHA-256; with no
+    target, only its SHA-256. Raises OSError, and ValueError for a source that is no regular file or another user's.
+    O_NONBLOCK: a FIFO in its place opens at once, and is refused, where a plain open would wait for a writer. dir_fd:
+    the open folder that `source` is a name in (carry_out), so that no link in its path is followed. most: the bytes
+    that the copy may take; a file that the program grew past them after its size was read raises ValueError (the chat
+    and files read of part 3, NIT 2)."""
+    fd = os.open(source, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0), dir_fd=dir_fd)
+    with os.fdopen(fd, "rb") as src:
+        st = os.fstat(src.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{source} is no regular file")
+        if st.st_uid != os.getuid():
+            raise ValueError(f"{source} is another user's file")
+        digest = hashlib.sha256()
+        dst = open(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600),
+                   "wb") if target else None
+        try:
+            taken = 0
+            for block in iter(lambda: src.read(1 << 20), b""):
+                taken += len(block)
+                if most is not None and taken > most:
+                    raise ValueError("the conversation is larger than a keep holds")
+                digest.update(block)
+                if dst:
+                    dst.write(block)
+        finally:
+            if dst:
+                dst.close()
+    return digest.hexdigest()
+
+
+def opened_beneath(home, parts):
+    """An open folder <home>/<parts...>, each part opened in the one before it with O_NOFOLLOW: a link anywhere in
+    the path, also one that the program put there after a check, is OSError (ELOOP or ENOTDIR) and never followed."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(home, flags)
+    try:
+        for part in parts:
+            inner = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = inner
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def glob_one(root, name):
+    """The folders <root>/<any one folder>/<name> that are folders and no links (a program's sessions of one id)."""
+    out = []
+    try:
+        groups = sorted(os.listdir(root)) if not os.path.islink(root) else []
+    except OSError:
+        return out
+    for group in groups:
+        path = os.path.join(root, group, name)
+        if not os.path.islink(os.path.join(root, group)) and os.path.isdir(path) and not os.path.islink(path):
+            out.append(path)
+    return out
+
+
+# A tool of an MCP server as Grok Build names it, <server>__<tool>: the server's name as lifecycle.MCP_NAME has it, and
+# a tool's name with no "__" of its own and no "_" first, so that "fleet___x" and "fleet__a__b" are no fleet tool
+MCP_TOOL = re.compile(r"([a-z][a-z0-9-]{0,30})__((?!_)(?:(?!__)[A-Za-z0-9_.-]){1,100})")
+HOOK_METHODS = ("_x.ai/hooks/run", "x.ai/hooks/run")
+# The kinds of a permission request that an owner chat never allows, whatever tool asks: Grok Build's use_tool asks for
+# a Read before it reads the file of its file forms (Door's read of piece 1, MUST 1)
+CHAT_NEVER = ("read", "edit", "delete", "move", "execute", "fetch")
+
+
+def plain_parts(rel):
+    """The parts of a relative path that has no empty part, no `.` and no `..`, or None."""
+    parts = rel.split("/") if isinstance(rel, str) else []
+    if not parts or rel.startswith("/") or any(p in ("", ".", "..") or "\0" in p for p in parts):
+        return None
+    return parts
 # **A start with no listing sends no prompt** (the AI providers spec, section 6 item 6). The first prompt of a program
 # whose adapter has first_prompt_waits goes at the helper's first signal, which comes when the hub saw the session list
 # the fleet's tools. A session that never lists them never has them, so the helper counts its polls of the hub
@@ -137,6 +236,183 @@ class Program:
         folder = self.folder(session)
         if folder:
             shutil.rmtree(folder, ignore_errors=True)
+
+    # ---- a standing session: one conversation over many starts (KEEP_MOST)
+    def carried(self, home, program_session):
+        """The folders inside a session's home, relative to it, that hold this one conversation of the program and
+        nothing else, or None for a program that keeps no conversation there. A later start takes them into a new
+        home (carry_in). Standard ACP says nothing of where a program keeps its sessions."""
+        return None
+
+    def carries(self, parts, program_session):
+        """True when a path of a keep's manifest (its parts) is a file of the conversation that `carried` gives."""
+        return False
+
+    def conversation_root(self, parts):
+        """The folder of the conversation that a path of a keep belongs to: a keep holds one (carry_in)."""
+        return None
+
+    def carry_out(self, home, keep, program_session, form=None):
+        """Copy the conversation from the session's home into its keep, with a manifest of each file's SHA-256: a new
+        folder first, which then takes the keep's place, so that a keep is the copy of one moment. Links and other
+        files that are no regular files are left out, and so are a program's lock files. Returns False when the
+        program keeps no conversation here; raises OSError or ValueError (a keep over its bounds), and then the keep
+        that was there stays. A program whose conversation is no folder of files (OpenCode's database, whose kept copy
+        would also keep its permissions) overrides carry_out and carry_in with its own export and import, and keeps
+        their rules: a manifest of the keep's files with their SHA-256, nothing else taken in, and carry_in with no
+        home as the helper's check with no copy. form: the standing form of the session (None for Fleet's full form,
+        "chat"), which the manifest names, so that no keep of one form goes on in another (Door's read of piece 1,
+        SHOULD 5)."""
+        roots = self.carried(home, program_session) if home else None
+        if not roots:
+            return False
+        files, size = {}, 0
+        os.makedirs(os.path.dirname(keep), mode=0o700, exist_ok=True)
+        part = f"{keep}.part-{secrets.token_hex(4)}"
+        os.mkdir(part, 0o700)
+        try:
+            # The program can write in its home while the runner copies it, and the runner is not held by the
+            # program's limit: so each folder is opened in the one before it, no link is followed at any part, a
+            # folder that is a link by the time it is opened is passed over (os.fwalk compares the two), and each file
+            # is opened in its open folder with O_NOFOLLOW, then checked on its open file (Door's read of round 3,
+            # MUST 3: a link to ~/.fleet that the program swapped in after a check took keys into the keep)
+            for root in roots:
+                parts = plain_parts(root)
+                if not parts:
+                    raise ValueError("the conversation's folder is no plain path")
+                top = opened_beneath(home, parts)
+                try:
+                    for folder, dirs, names, dir_fd in os.fwalk(".", dir_fd=top, follow_symlinks=False):
+                        dirs.sort()
+                        for name in sorted(names):
+                            # a lock, and a file that the program writes before it renames it (Grok Build 1.0.77's
+                            # summary.json.<id>.tmp, which the live proof of 30 November 2026 met in the middle of a
+                            # copy)
+                            if name.endswith((".lock", ".tmp")):
+                                continue
+                            rel = os.path.normpath(os.path.join(root, folder, name))
+                            if not self.carries(plain_parts(rel) or [], program_session):
+                                continue    # a file of no measured name: the conversation is its measured files only
+                            try:
+                                st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                            except FileNotFoundError:
+                                continue
+                            if not stat.S_ISREG(st.st_mode):
+                                continue
+                            size += st.st_size
+                            if size > KEEP_MOST or len(files) >= KEEP_FILES:
+                                raise ValueError("the conversation is larger than a keep holds")
+                            target = os.path.join(part, rel)
+                            os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
+                            try:
+                                files[rel] = copied(name, target, dir_fd=dir_fd, most=KEEP_MOST - size + st.st_size)
+                            except FileNotFoundError:
+                                continue    # the program took it away meanwhile: the next copy has its files of then
+                            except OSError as e:
+                                if e.errno != errno.ELOOP:
+                                    raise
+                                continue    # a link in its place by now: never followed, never kept
+                finally:
+                    os.close(top)
+            with open(os.open(os.path.join(part, MANIFEST), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w",
+                      encoding="utf-8") as f:
+                json.dump({"version": 1, "program_session": program_session, "form": form, "files": files}, f)
+            old = f"{keep}.old-{secrets.token_hex(4)}"
+            if os.path.lexists(keep):
+                os.rename(keep, old)
+            os.rename(part, keep)
+            shutil.rmtree(old, ignore_errors=True)
+        finally:
+            shutil.rmtree(part, ignore_errors=True)
+        return True
+
+    def carry_in(self, keep, home, program_session, form=None):
+        """Take the conversation of a keep into a new home: each file of the manifest, held to its SHA-256, and only
+        when the keep holds no other file, each path is inside the folders of this conversation (carries), and no
+        part of the keep is a link. Raises ValueError with the cause, or OSError; then the start goes on with no
+        conversation of the keep, as a new one. home None: the same checks, and nothing is copied (the helper's
+        choice between going on and a new conversation). form: the form of this start, which must be the keep's."""
+        if not os.path.isdir(keep) or os.path.islink(keep):
+            raise ValueError("there is no kept conversation")
+        with open(os.open(os.path.join(keep, MANIFEST), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) |
+                          getattr(os, "O_NONBLOCK", 0)), "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                raise ValueError("the keep's manifest is no regular file")
+            try:
+                manifest = json.loads(f.read(4 << 20))
+            except (ValueError, RecursionError):
+                raise ValueError("the keep's manifest cannot be read") from None
+        files = manifest.get("files") if isinstance(manifest, dict) else None
+        if not isinstance(files, dict) or manifest.get("program_session") != program_session or \
+                len(files) > KEEP_FILES or not all(isinstance(d, str) for d in files.values()):
+            raise ValueError("the keep's manifest is not of this conversation")
+        if manifest.get("form") != form:
+            raise ValueError("the keep is of another form of the session")
+        held = set()
+        for folder, dirs, names in os.walk(keep, followlinks=False):
+            for name in dirs + names:
+                path = os.path.join(folder, name)
+                if os.path.islink(path):
+                    raise ValueError("the keep holds a link")
+                if name in names:
+                    held.add(os.path.relpath(path, keep))
+        if held != set(files) | {MANIFEST}:
+            raise ValueError("the keep holds other files than its manifest names")
+        named = [plain_parts(rel) for rel in files]
+        if not all(parts and self.carries(parts, program_session) for parts in named):
+            raise ValueError("the keep's manifest names a path outside the conversation")
+        if len({self.conversation_root(parts) for parts in named}) > 1:
+            raise ValueError("the keep's manifest names more than one conversation")
+        for rel, digest in sorted(files.items()):
+            parts = plain_parts(rel)
+            target = os.path.join(home, *parts) if home else None
+            if target:
+                os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
+            if copied(os.path.join(keep, *parts), target) != digest:
+                raise ValueError("a file of the keep changed since its session wrote it")
+        return True
+
+    def standing_meta(self, form):
+        """The fields of `_meta` that a standing session of this form starts with, at session/new and again at its
+        resume: for an owner chat ("chat"), this program's own way to take its own tools away. {} for a program that
+        has none; such a program has no owner chat (lifecycle.RUNTIMES owner_chat)."""
+        return {}
+
+    def locked(self, meta):
+        """True when `meta` (standing_meta of a form with a lock) holds that lock: the runner starts no such session
+        with a lock that would take nothing away (Door's read of piece 1, SHOULD 6)."""
+        return bool(meta)
+
+    def standing_env(self, form):
+        """The variables of a standing session of this form, beside the start's own."""
+        return {}
+
+    def outside_config(self):
+        """Why a configuration of the program outside the session's own folder could undo a chat's lock on this
+        machine (a system folder or a managed setting), or None (Door's read of piece 1, SHOULD 4)."""
+        return None
+
+    # the exact names of the fleet's tools that an owner chat calls (fleet.CHAT_TOOLS): the runner sets them
+    chat_tools = frozenset()
+
+    def permits(self, tool_call, policy):
+        """A permission request of the program in a session of `policy`: "full" allows each one (Fleet's worker form);
+        "chat" only the fleet's own tools, which a program of no adapter cannot name."""
+        return policy == "full"
+
+    def answer(self, method, params, policy):
+        """The answer to a request of the program that is no permission request, or LookupError: the runner then
+        answers that it does not support it (a file system or a terminal of the client, which it never offers)."""
+        raise LookupError(method)
+
+    def denied(self, method):
+        """The answer of the chat policy to a request of the program's own whose check failed with an error: a deny in
+        the program's own form, or LookupError for a method that takes none."""
+        raise LookupError(method)
+
+    def reads_messages(self, update):
+        """True for a tool call's update that calls the fleet's read_messages, in this program's own form."""
+        return False
 
     # ---- the start of a session
     def new_session(self, params, system, capabilities):
@@ -292,12 +568,157 @@ class Grok(Program):
             else None
         name = raw.get("tool_name")
         if entry.get("type") == "tool_call" and "use_tool" in (own, update.get("title")) and isinstance(name, str):
-            server, found, tool = name.partition("__")
-            if found and tool:
-                entry.update(title=tool[:300], server=server[:60])
+            found = MCP_TOOL.fullmatch(name)
+            if found:
+                # "<server>: <tool>", as OpenCode's calls and as the hub's readers take a server's call
+                # (hub.doing_words: until 30 November 2026 each fleet call of Grok read "Using a fleet tool"). A name
+                # of another shape is no server's call (Door's read of piece 1, SHOULD 3)
+                entry.update(title=f"{found.group(1)}: {found.group(2)}"[:300], server=found.group(1))
             else:
                 entry.update(title=name[:300])
         return []
+
+    # ---- a standing session (Program.carried). Measured at 1.0.77 on 30 November 2026 against the stand-in, with no
+    # account (the parity plan's probes P1 and P2): a session lives in sessions/<the URL-encoded working folder>/<its
+    # id>/ of its home; session/resume in a NEW home that holds only that folder went on with its turns, its model and
+    # its system text, listed the fleet's tools again and called them with the bearer of the resume's own MCP list; a
+    # resume with no such folder fails ("Path not found"); and a rule file in the new home did not reach the resumed
+    # session. `_meta.rules` of a resume is ignored: the session keeps the rules that it began with.
+    # The files of one session's folder, as the probes of 30 November 2026 met them (P1, L1), and the folder of its
+    # compaction checkpoints, which its own guide names: the conversation is these and nothing else. A lock file and a
+    # file of another name stay out of the keep (Door's read of piece 1, SHOULD 8).
+    CARRIED = frozenset(("announcement_state.json", "chat_history.jsonl", "events.jsonl", "prompt_context.json",
+                         "resources_state.json", "rewind_points.jsonl", "signals.json", "summary.json",
+                         "system_prompt.txt", "title_refresh_idx", "tool_definitions.json", "updates.jsonl",
+                         "usage.json", "plan.json", "feedback.jsonl"))
+    CHECKPOINTS = "compaction_checkpoints"
+
+    def carried(self, home, program_session):
+        if not isinstance(program_session, str) or not re.fullmatch(SESSION, program_session):
+            return None
+        found = [p for p in glob_one(os.path.join(home, "sessions"), program_session)]
+        return [os.path.relpath(found[0], home)] if len(found) == 1 else None
+
+    def carries(self, parts, program_session):
+        if len(parts) < 4 or parts[0] != "sessions" or parts[2] != program_session:
+            return False
+        if len(parts) == 4:
+            return parts[3] in self.CARRIED
+        return len(parts) == 5 and parts[3] == self.CHECKPOINTS and re.fullmatch(r"[A-Za-z0-9._-]{1,128}", parts[4]) \
+            is not None and not parts[4].endswith((".lock", ".tmp"))
+
+    def conversation_root(self, parts):
+        return tuple(parts[:3])
+
+    # The owner chat's lock (probe P2, 1.0.77): an agent profile in `_meta` of session/new whose `tools` names only the
+    # program's two MCP tools leaves the model those two and no other (a call of `run_terminal_command` is "Tool not
+    # found", and nothing runs); an EMPTY `tools` list is no limit at all, so the list is never empty. The second line:
+    # a client hook before each tool (`x.ai/hooks`), which the program asks with `_x.ai/hooks/run`; it takes `deny`.
+    # It lets a call go on at an empty answer, an unknown decision and an error of the client alike, so it never stands
+    # alone: the profile is the lock, and the hook stops a call that a later version would add past it. Measured in
+    # round 2 (probe P9): an answer after 20 seconds still stops the call, and with no answer at all the program runs
+    # the call after about 30 seconds; so the runner answers each hook at once, and the program dies with its runner
+    # (acp_runner.Death). And a session that began with all its tools and goes on with this _meta at
+    # its resume has the two tools only (probe P8); a keep names its form all the same (carry_in). An "ask" of the hook
+    # does not force the permission request at 1.0.77 (probe RO: "client hooks cannot ask yet"), so none is sent; the
+    # program asks for each use_tool call all the same, and the kernel's limit (acp_runner.Confine) holds the rest.
+    CHAT_PROFILE = {"name": "fleet-chat", "description": "A discussion with the owner, through the fleet's tools only.",
+                    "tools": ["search_tool", "use_tool"], "injectDefaultTools": False}
+    HOOK = "fleet-pre-tool"
+    DENY = {"decision": "deny", "reason": "This chat has only the fleet's tools."}
+    # The fields of search_tool's own input that a chat's call may have (its schema at 1.0.77, the live proof of
+    # round 2): a search of the tools by words, which reads no file
+    SEARCH_INPUT = frozenset(("query", "limit", "max_results"))
+
+    def standing_meta(self, form):
+        if form != "chat":
+            return {}
+        return {"agentProfile": dict(self.CHAT_PROFILE, tools=list(self.CHAT_PROFILE["tools"])),
+                "x.ai/hooks": {"PreToolUse": [{"hookCallbackIds": [self.HOOK]}]}}
+
+    def locked(self, meta):
+        profile = meta.get("agentProfile") if isinstance(meta, dict) else None
+        tools = (profile or {}).get("tools") if isinstance(profile, dict) else None
+        return isinstance(tools, list) and bool(tools) and set(tools) <= {"search_tool", "use_tool"} and \
+            profile.get("injectDefaultTools") is False and bool(meta.get("x.ai/hooks"))
+
+    def standing_env(self, form):
+        # its sub-agents off as well (the plan's section 3.4): the profile names no spawn tool already
+        return {"GROK_SUBAGENTS": "0"} if form == "chat" else {}
+
+    def outside_config(self):
+        # Its admin layers, which win over a session's own settings (its guide; the strings of 1.0.77): /etc/grok/
+        # (requirements.toml, managed_config.toml) and, on a Mac, the managed and the user's domain ai.x.grok
+        found = []
+        try:
+            found += [os.path.join("/etc/grok", n) for n in sorted(os.listdir("/etc/grok"))]
+        except OSError:
+            pass
+        if sys.platform == "darwin":
+            user = os.environ.get("USER") or ""
+            found += [p for p in ("/Library/Managed Preferences/ai.x.grok.plist",
+                                  f"/Library/Managed Preferences/{user}/ai.x.grok.plist",
+                                  os.path.join(self.home, "Library", "Preferences", "ai.x.grok.plist"))
+                      if os.path.lexists(p)]
+        return ("a configuration of Grok outside its session's own folder could undo the chat's lock: "
+                + ", ".join(found)) if found else None
+
+    def chat_call(self, name, given):
+        """True for a call that an owner chat makes: search_tool with its own fields only, or use_tool's inline form,
+        exactly {tool_name, tool_input}, for a tool of the chat's own list (chat_tools). use_tool's file forms
+        ({tool_name, tool_input_file} and {file}) read a file of the machine, whose text would reach the hub or the
+        model (Door's read of piece 1, MUST 1): never in a chat."""
+        if not isinstance(given, dict):
+            return False
+        if name == "search_tool":
+            return set(given) <= self.SEARCH_INPUT and all(
+                isinstance(v, (str, int)) and not isinstance(v, bool) for v in given.values())
+        return isinstance(name, str) and name in {f"fleet__{t}" for t in self.chat_tools} and \
+            set(given) == {"tool_name", "tool_input"} and given["tool_name"] == name and \
+            isinstance(given["tool_input"], dict)
+
+    # The variant that 1.0.77 names in a permission request's rawInput for use_tool's inline form, beside its two
+    # fields (the live proof of round 2: a request with it was refused, and a refused permission cancels the turn)
+    INLINE = "UseTool"
+
+    def permits(self, tool_call, policy):
+        if policy == "full":
+            return True
+        if policy != "chat" or tool_call.get("kind") in CHAT_NEVER:
+            return False
+        raw = tool_call.get("rawInput")
+        title = tool_call.get("title")
+        if isinstance(raw, dict) and "variant" in raw:
+            if raw["variant"] != self.INLINE:
+                return False            # another form of use_tool: a file's
+            raw = {k: v for k, v in raw.items() if k != "variant"}
+        name = title if title == "search_tool" else (raw or {}).get("tool_name") if isinstance(raw, dict) else None
+        # The title is the tool's exact name. MEASURED AT 1.0.77 (the live proof of round 2): the program reads the
+        # file of use_tool's file forms BEFORE it asks the hook, whose input is then the file's text as an inline call;
+        # only this request names the file, in its title ("<tool> — source file: <path>"), so a title that is not
+        # the name is refused here, and the call with it
+        return title == name and self.chat_call(name, raw)
+
+    def answer(self, method, params, policy):
+        if method not in HOOK_METHODS:
+            raise LookupError(method)
+        if policy != "chat":
+            return {}
+        if params.get("hookEventName") == "pre_tool_use":
+            return {} if self.chat_call(params.get("toolName"), params.get("toolInput")) else dict(self.DENY)
+        # Only PreToolUse is registered (standing_meta). An event of another name that names a tool or its input is
+        # denied all the same, as a call that the chat does not make; one that names neither gets {}, so that a Stop
+        # never gets a "block" that would keep its turn going (Door's read of round 2, SHOULD 1)
+        return dict(self.DENY) if "toolName" in params or "toolInput" in params else {}
+
+    def denied(self, method):
+        if method not in HOOK_METHODS:
+            raise LookupError(method)
+        return dict(self.DENY)
+
+    def reads_messages(self, update):
+        raw = update.get("rawInput") if isinstance(update.get("rawInput"), dict) else {}
+        return raw.get("tool_name") == "fleet__read_messages"
 
 
 class OpenCode(Program):

@@ -476,7 +476,20 @@ class Translator:
 
     def made(self, row):
         return self.mine(self.claude(row) if self.runtime == "claude" else
+                         self.acp(row) if self.runtime == "acp" else
                          self.codex_app(row) if self.runtime == "codex_app" else self.codex(row))
+
+    def acp(self, row):
+        """A row of an ACP runner's journal, which is a record already (acp_runner.journal_post): the record as it is,
+        numbered here again, and whether a turn of the session runs (a user message starts one, its result ends it)."""
+        kind = row.get("type")
+        if not isinstance(kind, str):
+            return []
+        if kind == "user_message":
+            self.turn = True
+        elif kind == "result":
+            self.turn = False
+        return [{k: v for k, v in row.items() if k not in ("seq", "ts", "timestamp")}]
 
     def mine(self, made):
         """Records as this translator gives them: a subagent's own carry its starting call as their parent, and

@@ -2101,16 +2101,38 @@ def runtime_form(form):
     return {k: (list(v) if isinstance(v, list) else v) for k, v in form.items()}
 
 
-def owner_chat(a):
+def owner_chat(a, name=None):
     """True when the owner can talk to this agent in its own chat window: the manager always, and every other agent
     whose runtime has an owner chat (lifecycle.RUNTIMES "owner_chat"), but a worker or a lead whose Shell box is off on
     a runtime whose owner chat is not locked (lifecycle.CLOSED_OWNER_CHAT): its chat would have its runtime's shell,
     so the hub makes no chat event for it and the apps show it as an agent with no chat (fleet.chat_command refuses
-    such a start too). A team.json written by hand, or from before the Shell box, can hold such an entry."""
+    such a start too). A team.json written by hand, or from before the Shell box, can hold such an entry. An ACP
+    program's chat (Grok Build) runs only where the kernel holds its program to its own folders (acp_runner.Confine),
+    so only for an agent `name` whose helper said that its kernel has Landlock (helper_landlock): else its helper
+    refuses each start of the chat while the app shows "Setting up" with no reason (the chat and files read of Grok's
+    round 3, NIT 2)."""
     if a.get("role") in ("worker", "lead") and isinstance(a.get("can"), list) and "shell" not in a["can"] and \
             a.get("runtime") not in lifecycle.CLOSED_OWNER_CHAT:
         return False
-    return a.get("role") == "manager" or bool(runtime_fact(a.get("runtime"), "owner_chat"))
+    if a.get("role") == "manager":
+        return True
+    if not runtime_fact(a.get("runtime"), "owner_chat"):
+        return False
+    return runtime_fact(a.get("runtime"), "driver") != "acp" or (name is not None and helper_landlock(name))
+
+
+def helper_landlock(agent):
+    """True when this agent's helper said that its kernel has Landlock (its status `landlock`, the ABI of the kernel).
+    Fail-closed: no report, no field, an empty one or one of another shape is no Landlock. read_row only."""
+    row = read_row("SELECT data FROM machine_status WHERE agent=?", (agent,))
+    try:
+        data = json.loads(row["data"]) if row else {}
+    except (TypeError, ValueError):
+        return False
+    return isinstance(data, dict) and (landlock_reading(data.get("landlock")) or 0) >= CHAT_LANDLOCK_FLOOR
+
+
+CHAT_LANDLOCK_FLOOR = 4         # acp_runner.ABI_FLOOR: the oldest Landlock that a chat's runner starts on
 
 
 def agent_settings(name):
@@ -5894,7 +5916,7 @@ def chat_stop_features(name, features):
 def chat_stoppers(reads):
     """The agents whose press of Stop chat_stoppable can give now, by what agent_reads() read: an owner chat, active,
     a helper that can stop its turn (chat_stop_features), no usage limit and no late message."""
-    return [name for name, conf in agents().items() if owner_chat(conf) and agent_active(name) and
+    return [name for name, conf in agents().items() if owner_chat(conf, name) and agent_active(name) and
             chat_stop_features(name, reads.features(name)) and not reads.limits.get(name) and
             not reads.undelivered.get(name)]
 
@@ -5910,7 +5932,7 @@ def chat_stoppable(name, reads=None, stops=None, asked=NOT_READ, turn=NOT_READ):
     did not take (not_confirmed). The app shows Stop only while its own line moves, so a wait that is not the agent's
     work shows no Stop. reads: agent_reads(); stops: chat_stops_newest() of every agent, for a read with no reads;
     asked: the caller's chat_read_waiting of this agent (None for none), turn: its turn_ended_after."""
-    if not owner_chat(agents().get(name) or {}) or not agent_active(name) or \
+    if not owner_chat(agents().get(name) or {}, name) or not agent_active(name) or \
             not chat_stop_features(name, helper_features(name) if reads is None else reads.features(name)):
         return None
     if (active_limit(name) if reads is None else reads.limits.get(name)) or \
@@ -6434,7 +6456,7 @@ def mobile_agent(name, config, stops=None, waiting=None, open_count=None):
     chat_stops_newest() of every agent, and waiting: chat_read_waiting() of every agent with an owner chat, which
     mobile_state reads once; without them, the agent reads its own."""
     stops = chat_stops_newest(name) if stops is None else stops
-    waiting = chat_read_waiting([name] if owner_chat(config) else []) if waiting is None else waiting
+    waiting = chat_read_waiting([name] if owner_chat(config, name) else []) if waiting is None else waiting
     asked, turn = chat_waited(name), turn_ended_after(name, stops=stops)
     stop = chat_stoppable(name, stops=stops, asked=waiting.get(name), turn=turn) if waiting.get(name) else None
     row = q1(f"SELECT last_seen,alive,alive_ts,{','.join(AVATAR_PARTS)} FROM agents WHERE name=?", (name,))
@@ -6455,7 +6477,7 @@ def mobile_agent(name, config, stops=None, waiting=None, open_count=None):
             "active": agent_active(name),
             # owner feature agent_spelling: the name as the owner typed it, only where there is one (agent_spelling)
             **({"spelling": agent_spelling(name)} if agent_spelling(name) else {}),
-            "can": config.get("can", []), "direct_chat": owner_chat(config), "machine": config.get("machine"),
+            "can": config.get("can", []), "direct_chat": owner_chat(config, name), "machine": config.get("machine"),
             "last_seen": row["last_seen"] if row else None, "alive": row["alive"] if row else None,
             "alive_ts": row["alive_ts"] if row else None,
             # owner API 1.426: its avatar's three parts, only once the hub holds them (avatar_view)
@@ -6505,7 +6527,7 @@ def mobile_state(generation, at=None):
     answered = [need_view(r, needs_read) for r in q("SELECT * FROM needs WHERE answer IS NOT NULL ORDER BY id DESC "
                                                     "LIMIT ?", (MOBILE_ANSWERED,))]
     stops = chat_stops_newest()             # owner feature chat_stop: one read for all the agents
-    waiting = chat_read_waiting(n for n, c in agents().items() if owner_chat(c) and agent_active(n))
+    waiting = chat_read_waiting(n for n, c in agents().items() if owner_chat(c, n) and agent_active(n))
     return {"schema_version": 1, "db": generation, "time": now() if at is None else at,
             "manager_flag": manager_flag_shown(), "manager_warning": manager_warning(), "ui_features": ui_features(),
             "agents": [mobile_agent(name, config, stops, waiting) for name, config in agents().items()],
@@ -13059,19 +13081,52 @@ def chat_wanted(agent, held):
     has an owner chat and is not signed out, with an account that its provider does not refuse. held: something holds
     every new session now (a usage limit, settings the helper has not loaded, an update run)."""
     a = agents().get(agent) or {}
-    return (not held and a.get("role") in ("worker", "lead") and agent_active(agent) and owner_chat(a)
+    return (not held and a.get("role") in ("worker", "lead") and agent_active(agent) and owner_chat(a, agent)
             and signed_in_now(agent, a.get("runtime")) is not False and not account_refused(agent))
+
+
+CHAT_HELD = {}          # agent -> when its helper's poll last said that its owner chat starts only at the owner's new
+                        # message (`chat_held`, chat_held_poll): in memory only, as each poll says it again
+CHAT_HELD_LOCK = threading.Lock()   # chat_held_poll's read and write as one step, so two polls of one agent at
+                                    # the same time miss no change (Door's NIT on Grok's round 7)
+
+
+def chat_held_poll(agent, held):
+    """One poll's word from the agent's helper on its owner chat (fleet.Helper.chat_held_word): `held` while that chat
+    starts only at the owner's new message to it, after its ACP provider ended two of its starts (the chat and files
+    read of Grok's round 6, SHOULD 1). The app's `chat_ready` changes with it (chat_ready_now), so a change wakes the
+    apps: also a word that came again after it had expired (chat_held), which the app read as no word (the chat and
+    files read of round 7, NIT A)."""
+    with CHAT_HELD_LOCK:
+        before = chat_held(agent)
+        if held:
+            CHAT_HELD[agent] = now()
+        else:
+            CHAT_HELD.pop(agent, None)
+    if held != before:
+        changed()
+
+
+def chat_held(agent):
+    """True while the agent's helper said at a poll of the last offline_after seconds that its owner chat starts only
+    at the owner's new message to it (chat_held_poll): no word of a helper that stopped, or of an agent that left,
+    stays."""
+    at = CHAT_HELD.get(agent)
+    return at is not None and now() - at <= CFG.get("offline_after", 90)
 
 
 def chat_ready_now(agent, alive, reads=None):
     """What the app reads as `chat_ready`: True when the agent's owner chat window runs (alive: its helper's window
     list) and its session has its tools, False while its helper starts it, and None when its helper does not start
     one by itself, the agent has no owner chat of its own, it has no key (a session without a credential lists its
-    tools as no one, so its chat could never be called ready), or the hub holds it (os_user_held): its chat starts no
-    session until the hold ends, and its messages wait in the hub. reads: agent_reads(); without it, the agent reads
-    its own rows."""
+    tools as no one, so its chat could never be called ready), the hub holds it (os_user_held): its chat starts no
+    session until the hold ends, and its messages wait in the hub, or its helper holds it (chat_held): its chat starts
+    only at the owner's new message to it, which the app's composer must then let the owner send, where "Setting up"
+    has none.
+    reads: agent_reads(); without it, the agent reads its own rows."""
     a = agents().get(agent) or {}
-    if a.get("role") not in ("worker", "lead") or not owner_chat(a) or not agent_active(agent) or os_user_held(agent):
+    if a.get("role") not in ("worker", "lead") or not owner_chat(a, agent) or not agent_active(agent) or \
+            os_user_held(agent) or chat_held(agent):
         return None
     if reads is None:
         if "chat_warm" not in helper_features(agent) or not agent_key(agent):
@@ -15252,7 +15307,7 @@ def agent_view(name, config, reads=None):
                 can=config.get("can", []), usage=used,
                 reports_to=None if config["role"] == "manager" else
                 (config["reports_to"] if config.get("reports_to") in agents() else manager_name()),
-                direct_chat=owner_chat(config),
+                direct_chat=owner_chat(config, name),
                 local_model=local_model(config, team_read().get("accounts")),
                 # owner API 1.186: the account with a kind that it runs on, and whether that account cannot work now
                 model_account=agent_model_account(name), account_problem=account_problem(name),
@@ -34113,7 +34168,7 @@ def owner_message_rows(request_id, kind, need, value, client, recipient, replace
     # answer as before, which nothing reads.
     asker = agents().get(recipient) or {}
     secret_chat = need is not None and need["kind"] == "secret" and not (need_secret(need) or {}).get("tasks") and \
-        asker.get("role") in ("worker", "lead") and owner_chat(asker)
+        asker.get("role") in ("worker", "lead") and owner_chat(asker, recipient)
     via = connection["name"] if connection else None
     if need is None:
         text = owner_message_text(request_id, value, recipient, origin, replaces, files, device, via,
@@ -34718,10 +34773,15 @@ def chat_unavailable(recipient):
     (owner_chat), the cause is the Shell box, not the runtime: the phone gets the Mac's own words for it (FleetView's
     "Direct chat is unavailable for this agent. Send a task to Manager."), which name no runtime."""
     a = agents()[recipient]
-    if a.get("role") in ("worker", "lead") and not owner_chat(a):
+    if a.get("role") in ("worker", "lead") and not owner_chat(a, recipient):
         if runtime_fact(a.get("runtime"), "owner_chat"):
+            # a runtime with a chat that this agent cannot have now (its Shell box is off on a runtime whose chat is
+            # not locked, or an ACP chat whose server's kernel cannot hold it): the app's own words, with no runtime's
+            # name (the validator's read of Grok's round 4, SHOULD 4)
             return (409, {"error": CHAT_UNAVAILABLE_SHELL_OFF})
-        return (409, {"error": f"direct chat with a {runtime_label(a.get('runtime'))} agent is not available yet"})
+        label = runtime_label(a.get("runtime"))
+        article = "an" if label[:1].lower() in "aeiou" else "a"     # "an OpenCode agent" (the chat and files read)
+        return (409, {"error": f"direct chat with {article} {label} agent is not available yet"})
     return None
 
 
@@ -35208,7 +35268,7 @@ def chat_file_welcome(account, acc, sender, sender_alt, t0):
     agent = acc["agents"][0]
     if owner_handle(acc["app"], sender, sender_alt):
         a = agents().get(agent) or {}
-        if not a or not agent_active(agent) or not owner_chat(a):
+        if not a or not agent_active(agent) or not owner_chat(a, agent):
             return f"{agent} cannot chat now"
     else:
         person = person_at(acc["app"], sender, sender_alt)
@@ -36444,7 +36504,7 @@ def chat_route(account, acc, m, t0, hit, preview):
     # all accounts, so a company's people who used up the day's count stopped the owner's own chat too
     agent = acc["agents"][0]
     a = agents().get(agent) or {}
-    if not a or not agent_active(agent) or not owner_chat(a):
+    if not a or not agent_active(agent) or not owner_chat(a, agent):
         chat_reply(account, m["chat"], f"{agent_display(agent)} cannot chat now.", t0)
         return "stored", None
     if hit:
@@ -37655,6 +37715,15 @@ def linked_choice(agent, tid, to, to_task):
     return task, relation, limit
 
 
+def chat_unreadable(agent):
+    """True for an agent of an ACP runtime whose chat, which reads the messages that no task of it takes, does not run
+    on its server now (owner_chat with helper_landlock): such a message would wait unread (the validator's read of
+    Grok's round 4, SHOULD 3)."""
+    conf = agents().get(agent) or {}
+    return conf.get("role") != "manager" and runtime_fact(conf.get("runtime"), "driver") == "acp" and \
+        runtime_fact(conf.get("runtime"), "owner_chat") and not owner_chat(conf, agent)
+
+
 def agent_message_refusal(agent, to, parent_id, t0):
     """(the message that this one answers or None, the refusal of 16.2 or None) for a new message. Inside the lock."""
     conf = agents().get(to)
@@ -37841,9 +37910,14 @@ def t_message_agent(agent, a):
             # answer keeps its own route (agent_delivery). Read before the transaction, as its reads commit.
             linked = None if parent and parent["sender"] == to and parent["sender_task"] else \
                 linked_choice(agent, tid, to, to_task)
-            if not owner_chat(agents().get(to) or {}) and delivers_to_chat(to, parent, linked):
-                # its chat would have its runtime's shell, so it has none (owner_chat): this message would wait for ever
+            if delivers_to_chat(to, parent, linked) and not owner_chat(agents().get(to) or {}, to):
                 label = runtime_label(agents()[to].get("runtime"))
+                if chat_unreadable(to) and not shell_off(to):
+                    # an ACP chat that its server's kernel cannot hold now (owner_chat, helper_landlock): the message
+                    # would wait unread (the validator's read of Grok's round 4, SHOULD 3)
+                    raise ToolError(f"Refused: {to} cannot read messages now, because its chat does not run on its "
+                                    f"server. Give it a task, or ask again later.")
+                # its chat would have its runtime's shell, so it has none (owner_chat): this message would wait for ever
                 raise ToolError(f"Refused: {to} has no session that takes this message now: its Shell box is off on "
                                 f"{label}, whose chat cannot be held to a fixed list of tools, so it runs no chat. "
                                 f"Write to it about a task of its that your task is linked to, or go on without it.")
@@ -43904,7 +43978,7 @@ def chat_result(task_id):
     source = start_task_source(t) if t else None
     kept = bool(t) and not source and kv_get(REMOVAL_KEPT + str(task_id)) is not None
     a = (agents().get(t["owner"]) or {}) if source or kept else {}
-    if not (source or kept) or a.get("role") not in ("worker", "lead") or not owner_chat(a):
+    if not (source or kept) or a.get("role") not in ("worker", "lead") or not owner_chat(a, t["owner"]):
         if kept:            # no chat of the agent takes it: the result stays on the task, and the key goes
             kv_set(REMOVAL_KEPT + str(task_id), None)
         return
@@ -80346,9 +80420,9 @@ def typed_args(agent, name, a):
     return dict(out, outcome=a.get("outcome"), note=typed_line(values, []))
 
 
-def tool_contract(agent, context=None):
+def tool_contract(agent, context=None, names=False):
     """**A short hash of the tool contract a session of this agent would get now**: every tool's name and its input
-    schema, and nothing else.
+    schema, and nothing else. names True: (that hash, the sorted names of the same tools), from the one list.
 
     A tool's description changes with what the fleet holds — who an agent may write to and what each of them looks
     after, which knowledge files it reads — and those words are built at each `tools/list`, so they reach a session
@@ -80356,7 +80430,8 @@ def tool_contract(agent, context=None):
     at `initialize`, and this hub announces no change of it (`listChanged: false`). So this is the part of the list
     that only a new session can learn."""
     shape = sorted((t["name"], json.dumps(t["inputSchema"], sort_keys=True)) for t in tools_for(agent, context))
-    return hashlib.sha256(json.dumps(shape).encode()).hexdigest()[:12]
+    contract = hashlib.sha256(json.dumps(shape).encode()).hexdigest()[:12]
+    return (contract, [name for name, _ in shape]) if names else contract
 
 
 def tools_for(agent, context=None, cut=True):
@@ -80490,6 +80565,12 @@ def tools_for(agent, context=None, cut=True):
         more = {"attach_file": PICTURES_ALSO.format(" or of ".join(takes)), "ask_my_requester": PICTURES_WHEN}
         tools = [dict(t, description=t["description"] + more[t["name"]])
                  if t["name"] in more and (t["name"] in takes or t["name"] == "attach_file") else t for t in tools]
+    # Door's reads of Grok's piece 1, rounds 2 and 3: an owner chat gets its tools with no annotation. A program may
+    # run a tool that says readOnlyHint with no permission request (Grok Build names auto_approve), and an ACP chat's
+    # permission answer is one of its checks; Grok Build 1.0.77 asked for each one all the same (probe RO). Every
+    # chat, so that no record of the agent's runtime decides it while a switch runs (no chat's program needs them).
+    if chat:
+        tools = [{k: v for k, v in t.items() if k != "annotations"} for t in tools]
     return tools
 
 
@@ -89063,6 +89144,12 @@ def locked_versions_reading(value):
 RUNTIME_VERSION_FORM = re.compile(r"\d{1,4}\.\d{1,4}\.\d{1,6}")
 
 
+def landlock_reading(value):
+    """A helper's `landlock`: the Landlock ABI of its kernel, a whole number from 1, or None for anything else (no
+    Landlock, an older helper, a wrong shape). helper_landlock reads it fail-closed."""
+    return value if isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 999 else None
+
+
 def validate_status(data):
     """A helper's machine status report. Unknown fields are dropped; missing fields are null."""
     if not isinstance(data, dict):
@@ -89218,6 +89305,7 @@ def validate_status(data):
             "locked_versions": locked_versions_reading(data.get("locked_versions")),
             "models": model_reading(data.get("models")), "verify": verify_items(data.get("verify")),
             "reading_age": reading_age_of(data.get("reading_age")),
+            "landlock": landlock_reading(data.get("landlock")),
             "load": load_reading(data.get("load")), "use": use_reading(data.get("use")),
             # a server service's reading on Linux (plan 04): only where it sent them, as `agents`; the last start
             # check of a release of either machine (lifecycle.keep_start_check), only where it sent one of its shape;
@@ -97556,7 +97644,7 @@ def agent_first_message_sweep(t0):
         a = agents().get(agent) or {}
         # An agent whose Shell box is off opens no work from its chat and writes no duty (SHELL_OFF_CHAT), so the
         # question would lead the owner to an answer that it cannot act on.
-        if a.get("role") not in ("worker", "lead") or not owner_chat(a) or shell_off(agent) or \
+        if a.get("role") not in ("worker", "lead") or not owner_chat(a, agent) or shell_off(agent) or \
                 q1("SELECT 1 FROM ui_requests WHERE recipient=? LIMIT 1", (agent,)) or \
                 q1("SELECT 1 FROM owner_reports WHERE agent=? LIMIT 1", (agent,)) or \
                 q1("SELECT 1 FROM tasks WHERE owner=? AND NOT (requester=? AND title=?) LIMIT 1",
@@ -121703,12 +121791,15 @@ class Handler(BaseHTTPRequestHandler):
                                    if role_of(agent) in ("worker", "lead") else None,
                                    "rules": rules_parts(agent)})
         if query.get("delivery") == "1" and agent != "owner":
+            chat_held_poll(agent, query.get("chat_held") == "1")    # its owner chat waits for a new message
             deadline, told = now() + wait, None
             # The tool list that a new owner chat of this agent gets now: its helper starts a chat that started with
-            # another one again, between two turns, on the same conversation (Helper.restart_chat_for_tools).
+            # another one again, between two turns, on the same conversation (Helper.restart_chat_for_tools). And its
+            # names, which an ACP chat's hook lets go (fleet.chat_hook_tools; the validator's read of Grok's round 5,
+            # SHOULD 1)
             try:
-                chat_contract = tool_contract(agent, (kv_get("db_id"), "owner-chat", "1")) \
-                    if role_of(agent) in ("worker", "lead") else None
+                chat_contract, chat_names = tool_contract(agent, (kv_get("db_id"), "owner-chat", "1"), names=True) \
+                    if role_of(agent) in ("worker", "lead") else (None, None)
             except KeyError:
                 if agent in agents():
                     raise               # an error of the hub's own
@@ -121915,7 +122006,8 @@ class Handler(BaseHTTPRequestHandler):
                 # Owner feature chat_warm: whether this agent's owner chat should run now, before any message, and
                 # whether its session has its tools. A change ends the wait, so the chat starts as soon as it may.
                 chat = {"warm": chat_wanted(agent, limited or pending or holding or shared),
-                        "ready": chat_session_ready(agent), "tools": chat_contract} if worker else None
+                        "ready": chat_session_ready(agent), "tools": chat_contract, "names": chat_names} \
+                    if worker else None
                 fresh_rows = [r for r in rows if r["id"] not in seen] if seen else rows
                 if fresh_rows or now() >= deadline or told not in (None, chat) or STOPPING.is_set():
                     break
