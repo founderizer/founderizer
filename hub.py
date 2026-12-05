@@ -121281,6 +121281,27 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(403, {"error": "this is no file that the hub gives this agent"})
         return self.blob_out(sha, "this is no file that the hub gives this agent")
 
+    def helper_knowledge(self, agent):
+        """GET /helper/knowledge/<agent>: {"files": {path: text}}, the owner's knowledge files that the agent's profile
+        lists, as read_knowledge gives their text, for that agent's helper, with its key. A session that reads no file
+        has them in its start (fleet.knowledge_texts), and since R15 no checkout holds them. 503 while the profile, the
+        list or a file cannot be read: the helper tries the start again, so no session works without the owner's
+        words."""
+        if not self.helper_reader(agent):
+            return
+        try:
+            listed = profile_knowledge_files(agent, kit_revision(fresh=True), strict=True)
+        except KitUnread:
+            return self.json(503, {"error": "this agent's profile cannot be read now"})
+        catalog = knowledge_entries()
+        if isinstance(catalog, UnreadCatalog):
+            return self.json(503, {"error": "the list of the knowledge files cannot be read now"})
+        files = {k["path"]: knowledge_text(k) for k in catalog if k["scope"] == "owner" and k["path"] in listed}
+        unread = sorted(path for path, text in files.items() if text is None)
+        if unread:
+            return self.json(503, {"error": f"{', '.join(unread)} cannot be read now"})
+        return self.json(200, {"files": {path: mask_secrets(text) for path, text in files.items()}})
+
     def helper_task_files(self, agent, ref):
         """GET /helper/outputs/<agent>/T-<id> (R15; fleet.py fetch-output): the list of a task's delivered files,
         {"task", "stored", "files": [{path, sha256, bytes}]}, for that agent's helper, with its key, by read_output's
@@ -121316,6 +121337,8 @@ class Handler(BaseHTTPRequestHandler):
         parts, query = self.route()
         if len(parts) == 4 and parts[:2] == ["helper", "blobs"]:         # R15: a blob of the hub's store
             return self.helper_blob(parts[2], parts[3])
+        if len(parts) == 3 and parts[:2] == ["helper", "knowledge"]:     # R15: the owner's files of a closed start
+            return self.helper_knowledge(parts[2])
         if len(parts) == 4 and parts[:2] == ["helper", "outputs"]:       # R15: a task's files (fetch-output)
             return self.helper_task_files(parts[2], parts[3])
         if len(parts) == 3 and parts[:2] == ["ui", "blobs"]:             # R15: a blob of the hub's store

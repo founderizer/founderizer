@@ -15,6 +15,7 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest.mock import patch
 
 import hub
 import test_agent_auth
@@ -158,6 +159,29 @@ class Isolation(test_agent_auth.Routes):
         self.assertEqual(self.blob("alpha", self.sha, test_agent_auth.BOX, KEYS["alpha"]), (200, SECRET.encode()))
         self.assertEqual(self.blob("alpha", self.sha, SOLO, KEYS["solo"])[0], 403)
         self.assertEqual(self.blob("solo", self.sha, SOLO, KEYS["alpha"])[0], 403)
+
+    def test_a_helper_gets_the_owner_files_of_its_agents_profile_and_no_other_for_a_closed_start(self):
+        """GET /helper/knowledge: the start of a session that reads no file has the owner's files from here. The bugs:
+        an agent whose profile lists none gets them, and a file that cannot be read now is left out, so the session
+        starts without the owner's rules."""
+        def files(agent, source, key):
+            req = urllib.request.Request(f"{self.base}/helper/knowledge/{agent}", headers={
+                "Authorization": "Bearer " + KEYS[key], "X-Test-Source": source})
+            try:
+                with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=30) as r:
+                    return r.status, json.loads(r.read())
+            except urllib.error.HTTPError as e:
+                with e:
+                    return e.code, json.loads(e.read())
+        self.assertEqual(files("alpha", test_agent_auth.BOX, "alpha"),
+                         (200, {"files": {"knowledge/owner/pricing.md": SECRET}}))
+        self.assertEqual(files("solo", SOLO, "solo"), (200, {"files": {}}))
+        self.assertEqual(files("alpha", SOLO, "solo")[0], 403)
+        with patch.object(hub, "profile_view", side_effect=hub.KitUnread("profiles/alpha.md")):     # git fails for it
+            self.assertEqual(files("alpha", test_agent_auth.BOX, "alpha")[0], 503)
+        os.remove(hub.blob_path(self.sha))
+        self.assertEqual(files("alpha", test_agent_auth.BOX, "alpha"),
+                         (503, {"error": "knowledge/owner/pricing.md cannot be read now"}))
 
     def test_a_send_of_uploaded_bytes_says_nothing_of_whether_an_owner_file_holds_them(self):
         """The bug (the R15 readers' round 2: A's finding 2, B's B2-1): solo's shell holds its helper's key. It uploads

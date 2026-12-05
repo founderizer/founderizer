@@ -3389,10 +3389,31 @@ KNOWLEDGE_LINE = re.compile(r"[-*] (knowledge/[A-Za-z0-9._/-]+\.md)")    # one l
 KNOWLEDGE_FILE_MAX = 65536      # characters of one knowledge file that a closed start carries
 
 
+OWNER_KNOWLEDGE = "knowledge/owner/"        # hub.OWNER_KNOWLEDGE: the owner's files, which no checkout holds since R15
+
+
+def owner_texts(agent):
+    """{path: text} of the owner's knowledge files that this agent's profile lists, from the hub's store, or None when
+    the hub gives none: a hub of before this route, whose files are in the checkout, or an agent with no key. Raises
+    OwnerFilesUnread while the hub cannot give them: the start waits, because a session without them does not know the
+    owner's rules (89 sessions of one agent, 2 to 4 December 2026)."""
+    try:
+        code, data = http("GET", f"/helper/knowledge/{agent}", timeout=15)
+    except (OSError, ValueError) as e:          # URLError and a time-out are OSErrors
+        raise OwnerFilesUnread(f"the hub gave no answer on the owner's knowledge files: {type(e).__name__}") from None
+    if code == 404 or code == 403 and data.get("auth") == "key_required":
+        return None
+    files = data.get("files") if code == 200 else None
+    if not isinstance(files, dict):
+        raise OwnerFilesUnread(f"the hub cannot give the owner's knowledge files ({code}): "
+                               f"{str(data.get('error') or '')[:160]}")
+    return files
+
+
 def knowledge_texts(agent):
     """Support plan F1: the files that the "Knowledge files" section of this agent's profile lists, each whole, as a
-    closed session reads them in its start: it has no file tool. A file that this checkout lacks, or one longer than
-    KNOWLEDGE_FILE_MAX, says so in its place."""
+    closed session reads them in its start: it has no file tool. The owner's come from the hub (owner_texts). A file
+    that is not there, or one longer than KNOWLEDGE_FILE_MAX, says so in its place."""
     try:
         with open(os.path.join(KIT, "profiles", f"{agent}.md"), encoding="utf-8") as f:
             lines = f.read().replace("\r\n", "\n").split("\n")
@@ -3407,13 +3428,16 @@ def knowledge_texts(agent):
         found = KNOWLEDGE_LINE.fullmatch(line.strip()) if inside else None
         if found and ".." not in found.group(1).split("/") and found.group(1) not in paths:
             paths.append(found.group(1))
-    texts = []
+    texts, owner = [], owner_texts(agent) if any(path.startswith(OWNER_KNOWLEDGE) for path in paths) else None
     for path in paths[:32]:
-        try:
-            with open(os.path.join(KIT, path), encoding="utf-8") as f:
-                text = f.read().strip()
-        except (OSError, UnicodeDecodeError):
-            text = f"({path} is not in this checkout.)"
+        if owner is not None and path in owner:
+            text = str(owner[path]).strip()
+        else:
+            try:
+                with open(os.path.join(KIT, path), encoding="utf-8") as f:
+                    text = f.read().strip()
+            except (OSError, UnicodeDecodeError):
+                text = f"({path} is not in this checkout.)"
         if len(text) > KNOWLEDGE_FILE_MAX:
             text = text[:KNOWLEDGE_FILE_MAX] + f"\n\n({path} goes on beyond what a start carries.)"
         texts.append(f"Knowledge file {path}:\n\n{text}")
@@ -4733,6 +4757,11 @@ CLOSED_INSTALLS_LOCK = threading.Lock()
 
 class Installing(Refused):
     """A closed conversation waits for the helper's install of its pinned version (closed_program)."""
+
+
+class OwnerFilesUnread(Installing):
+    """A start whose owner's knowledge files the hub cannot give now (owner_texts): it waits as for an install, so a
+    conversation's start guard does not count it, and no version of a locked runtime is held back for it."""
 
 
 def claude_platform():

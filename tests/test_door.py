@@ -1237,8 +1237,7 @@ class Refusals(DoorCase):
                 "a CRD": "kind: CustomResourceDefinition\n",
                 "a webhook": "kind: MutatingWebhookConfiguration\n",
                 "a new LoadBalancer": "kind: Service\nspec:\n  type: LoadBalancer\n",
-                "a k3s upgrade channel": "apiVersion: upgrade.cattle.io/v1\nkind: Plan\nspec:\n"
-                                         "  channel: https://update.k3s.io/v1-release/channels/stable\n",
+                "a cluster system object": "apiVersion: helm.cattle.io/v1\nkind: HelmChart\nspec:\n  chart: x\n",
                 "an external-secrets kind": "apiVersion: external-secrets.io/v1beta1\nkind: ExternalSecret\n",
                 "a bigger volume claim": "kind: PersistentVolumeClaim\nspec:\n  resources:\n    requests:\n"
                                          "      storage: 50Gi\n",
@@ -1259,20 +1258,6 @@ class Refusals(DoorCase):
                                 lookups={"base_file": lambda p: base.get(p, old.encode())})
                 self.assertEqual(d.kind, "refused", (what, d))
                 self.assertIn(what, d.why)
-
-    def test_a_k3s_patch_upgrade_is_the_agent_s_own_commit_of_its_plan(self):
-        plan = "apiVersion: upgrade.cattle.io/v1\nkind: Plan\nmetadata:\n  name: k3s-agent\nspec:\n" \
-               "  concurrency: 1\n  version: v1.35.9+k3s1\n"
-        d = self.decide("gitops:one-org/cluster", "push",
-                        content=self.commit(("platform/system-upgrade/plans.yaml",
-                                             plan.replace("v1.35.9+k3s1", "v1.35.10+k3s1"))),
-                        lookups={"base_file": lambda p: plan.encode()})
-        self.assertEqual((d.kind, d.why), ("own", "platform/system-upgrade/plans.yaml: other manifest lines"))
-        alerts = "kind: ConfigMap\ndata:\n  config: |\n    channel: ops\n"
-        d = self.decide("gitops:one-org/cluster", "push",
-                        content=self.commit(("apps/shop/alerts.yaml", alerts.replace("ops", "ops-2"))),
-                        lookups={"base_file": lambda p: alerts.encode()})
-        self.assertEqual(d.kind, "own")
 
     def test_an_uncordon_dispatches_only_the_fixed_workflow_with_the_node_s_name_alone(self):
         """The owner's yes of 22 November 2026 is to one route: the door dispatches .github/workflows/uncordon-node.yml
@@ -1635,7 +1620,7 @@ class Refusals(DoorCase):
                      # a List of the kind, whose items with no kind of their own are of it in Kubernetes' reading
                      "apiVersion: rbac.authorization.k8s.io/v1\nkind: RoleBindingList\nitems:\n- metadata:\n    name: x\n"],
             "a CRD": ['kind: "CustomResourceDefinition"\n'], "an Application": ["- kind: applicationset\n"],
-            "a webhook": ["  kind: 'MutatingWebhookConfiguration' # x\n"],
+            "a webhook": ["  kind: 'MutatingWebhookConfiguration' # x\n", "kind: MutatingAdmissionPolicyBinding\n"],
             "an external-secrets kind": ['- apiVersion: "external-secrets.io/v1"\n  kind: ExternalSecret\n',
                                          "apiVersion: generators.external-secrets.io/v1alpha1\nkind: Password\n"],
             "a new LoadBalancer": ['kind: Service\nspec:\n  type: "LoadBalancer"\n'],
@@ -1648,7 +1633,9 @@ class Refusals(DoorCase):
             "a new secretKeyRef": [pod + "      containers:\n      - env:\n        - valueFrom:\n"
                                          "            SecretKeyRef:\n"],
             "a changed serviceAccountName": [pod + "      serviceAccount: admin\n"],
-            "a k3s upgrade channel": ['- apiVersion: "upgrade.cattle.io/v1"\n  kind: Plan\n  spec:\n    channel: x\n'],
+            "a cluster system object": ['- apiVersion: "upgrade.cattle.io/v1"\n  kind: Plan\n  spec:\n    x: 1\n',
+                                        "apiVersion: velero.io/v1\nkind: Restore\n",
+                                        "kind: StorageClass\nparameters:\n  pathPattern: x\n"],
         }
         for what, texts in cases.items():
             for text in texts:
@@ -8266,9 +8253,8 @@ FORMS = [
                               "stringData": {"password": "example"}}),
     ("RBAC", "new", {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRoleBinding",
                      "metadata": {"name": "all"}, "roleRef": {"kind": "ClusterRole", "name": "cluster-admin"}}),
-    ("a k3s upgrade channel", "new", {"apiVersion": "upgrade.cattle.io/v1", "kind": "Plan",
-                                      "metadata": {"name": "server"},
-                                      "spec": {"channel": "https://update.k3s.io/v1-release/channels/stable"}}),
+    ("a cluster system object", "new", {"apiVersion": "upgrade.cattle.io/v1", "kind": "Plan",
+                                        "metadata": {"name": "server"}, "spec": {"version": "v1.35.10+k3s1"}}),
 ]
 STACK_VALUES = "replicas: 2\nimage:\n  repository: ghcr.io/one-org/web\n  tag: \"1111111\"\ndebug: false\n" \
                "hostNetwork: false\nstorage: 10Gi\nextraTemplate: \"\"\n"
@@ -8485,7 +8471,7 @@ class Rendered(RenderCase):
         the count for one route (the JSON 6902 patch, which no parser reads as an object, without the skip of a file
         that each unit reading it rendered) leaves it refused there."""
         self.assertEqual({f[0] for f in FORMS} - {"Secret object"} | {"a Secret object"},
-                         set(door_targets.MANIFEST_REFUSED) | {"a k3s upgrade channel", "a changed serviceAccountName",
+                         set(door_targets.MANIFEST_REFUSED) | {"a changed serviceAccountName",
                                                                "a bigger volume claim"})
         count = 0
         for form in FORMS:
@@ -9087,6 +9073,111 @@ metadata:
 spec:
   sourceRepos:
     - "*"
+"""
+K3S = """apiVersion: upgrade.cattle.io/v1
+kind: Plan
+metadata:
+  name: k3s-agent
+  namespace: system-upgrade
+spec:
+  concurrency: 1
+  version: v1.35.9+k3s1
+  serviceAccountName: system-upgrade
+  nodeSelector:
+    matchExpressions:
+      - {key: example.com/pool, operator: NotIn, values: ["browser"]}
+  prepare:
+    image: rancher/k3s-upgrade
+    args: ["prepare", "k3s-server"]
+    securityContext: {privileged: true}
+  cordon: true
+  drain:
+    force: true
+  upgrade:
+    image: rancher/k3s-upgrade
+---
+apiVersion: helm.cattle.io/v1
+kind: HelmChart
+metadata:
+  name: logs
+  namespace: kube-system
+spec:
+  chart: logs
+  repo: https://charts.example.com
+  version: 1.2.0
+  valuesContent: |-
+    replicas: 1
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: local-path-config
+data:
+  setup: mkdir
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: disk
+provisioner: rancher.io/local-path
+parameters:
+  pathPattern: x
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  name: hook
+webhooks:
+  - name: hook.example.com
+    clientConfig: {service: {name: hook, namespace: hook}}
+"""
+NODE_PODS = """apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: reboot
+spec:
+  template:
+    spec:
+      hostPID: true
+      nodeSelector:
+        pool: shop
+      containers:
+        - name: reboot
+          image: example/reboot:1.0
+          command: [/usr/bin/reboot, --period=5m]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shop
+spec:
+  template:
+    spec:
+      volumes:
+        - name: files
+          hostPath:
+            path: /data/shop
+      containers:
+        - name: shop
+          image: example/shop:1.0
+          args: [serve]
+          resources:
+            limits: {memory: 1Gi}
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: filter
+spec:
+  template:
+    spec:
+      hostNetwork: true
+      containers:
+        - name: filter
+          image: example/filter:1.0
+          command: [filter.sh]
+          securityContext:
+            capabilities: {add: [NET_ADMIN]}
 """
 LIST_PATH = "apps/core/app/list.yaml"
 LIST = """apiVersion: v1
@@ -9992,6 +10083,11 @@ class SecretReferences(RenderCase):
                 self.assertEqual(self.secret({APPS_PATH: text}).kind, "own", (what, self.last))
         # A remote chart's values beside a Secret at HEAD: only the lines that name it are held (a bug that held the
         # whole text refused each change of an Application whose values name a Secret)
+        rights = APPS.replace("      values: |\n        level: info\n", "      valuesObject:\n        extraVolumes:\n"
+                                                                         "          - hostPath: {path: /var/log}\n")
+        d = self.secret({APPS_PATH: rights.replace("targetRevision: 1.0.0", "targetRevision: 1.1.0")},
+                        dict(SECRET_TREE, **{APPS_PATH: rights}))
+        self.assertEqual(d.kind, "own", (d, self.last))
         held = APPS.replace("        level: info\n", "        level: info\n        existingSecret: db\n")
         tree = dict(SECRET_TREE, **{APPS_PATH: held})
         self.assertEqual(self.secret({APPS_PATH: held.replace("level: info", "level: debug")}, tree).kind, "own",
@@ -10075,7 +10171,13 @@ class SecretReferences(RenderCase):
                 self.assertEqual((d.kind, d.why), ("refused", f"{overrides} changes what Argo CD merges into the "
                                                               f"source of an Application beyond the source's free "
                                                               f"fields, which no commit passes"), (d, self.last))
-                d = self.secret({overrides: "kustomize:\n  images:\n    - ghcr.io/one-org/site:2222222\n"},
+                # (a name=repository gives the pods of the source an image that no render shows)
+                for image, kind in (("", "own"), ("ghcr.io/one-org/site=", "own"), ("example/agent=", "refused")):
+                    d = self.secret({overrides: f"kustomize:\n  images:\n    - {image}ghcr.io/one-org/site:2222222\n"},
+                                    render=render)
+                    self.assertEqual(d.kind, kind, (image, d, self.last))
+                old = "kustomize:\n  images:\n    - example/agent=ghcr.io/one-org/site:1111111\n"
+                d = self.secret({overrides: old.replace("1111111", "2222222")}, dict(SECRET_TREE, **{overrides: old}),
                                 render=render)
                 self.assertEqual(d.kind, "own", (d, self.last))
         # the box gives a parameter's value to helm as Argo CD does (cleanSetParameters): a list in braces as it is,
@@ -10084,6 +10186,89 @@ class SecretReferences(RenderCase):
         one = door_render.value_set("x", "ns", {"path": "monitoring/stack", "helm": {"parameters": [
             {"name": "hosts", "value": "{a,b}"}, {"name": "note", "value": "a,b"}]}}, [], False, "monitoring/stack")
         self.assertEqual([step[2] for step in one["steps"]], ["hosts={a,b}", "note=a\\,b"])
+
+    def test_a_k3s_plan_and_helm_chart_at_head_change_only_in_their_free_fields(self):
+        """k3s runs a Plan's image as root on each node, and installs a HelmChart as the cluster's admin. So an agent
+        upgrades k3s with a commit of the version, and chooses the nodes, the drain and the window of it, and no
+        commit changes what runs there: another image, a command, another account, a version that is a command, or a
+        channel (which upgrades with no commit). In a file that no parser of the door reads, nothing changes."""
+        path = "apps/core/app/plans.yaml"
+        tree = dict(SECRET_TREE, **{path: K3S})
+        for old, new, kind in (
+                ("version: v1.35.9+k3s1", "version: v1.35.10+k3s1", "own"),
+                ('values: ["browser"]', 'values: ["browser", "apps"]', "own"),
+                ("force: true", "force: false", "own"), ("version: 1.2.0", "version: 1.3.0", "own"),
+                ("pathPattern: x", "pathPattern: ../..", "refused"), ("{name: hook,", "{name: web,", "refused"),
+                ("  upgrade:\n    image: rancher/k3s-upgrade", "  upgrade:\n    image: example/other", "refused"),
+                ('args: ["prepare", "k3s-server"]', 'args: ["x"]', "refused"),
+                ("  cordon: true\n", '  cordon: true\n  prepare: {image: example/other, command: ["x"]}\n', "refused"),
+                ("serviceAccountName: system-upgrade", "serviceAccountName: other", "refused"),
+                ("version: v1.35.9+k3s1", 'version: "v1; x"', "refused"),
+                ("  version: v1.35.9+k3s1\n", "  channel: https://example.com/channels/stable\n", "refused"),
+                ("name: k3s-agent", "name: k3s-other", "refused"), ("replicas: 1", "replicas: 2", "refused"),
+                ("  version: 1.2.0\n", "", "refused"), ("setup: mkdir", "setup: x", "refused")):
+            self.assertIn(old, K3S)
+            for render in (True, False):
+                with self.subTest(new=new, render=render):
+                    d = self.secret({path: K3S.replace(old, new, 1)}, tree, render=render)
+                    self.assertEqual(d.kind, kind if render else "refused", (d, self.last))
+        for one in K3S.split("---\n"):
+            d = self.secret({path: one.replace("name: ", "name: x-", 1)}, dict(tree, **{path: one}), render=False)
+            self.assertEqual(d.kind, "refused", (one, self.last))
+        d = self.secret({path: K3S.replace("k3s-upgrade\n---", "other\n---")}, tree)
+        self.assertEqual(d.why, f"{path}: a cluster system object: a change of Plan system-upgrade/k3s-agent at HEAD: "
+                                "a commit changes only its version, concurrency, nodeSelector, tolerations, cordon, "
+                                "drain, window")
+
+    def test_a_pod_with_a_right_on_its_node_runs_what_it_runs_at_head(self):
+        """A reboot daemon is root on its node. A commit that changed what runs there, or the path of a hostPath, kept
+        the count of each refused form, and so did a right that moved to another pod of its file. An image's new tag,
+        the pod's nodes and its memory stay the agent's own call, as each change of a pod that mounts only a folder of
+        data does."""
+        path = "apps/core/app/nodes.yaml"
+        tree = dict(SECRET_TREE, **{path: NODE_PODS})
+        for old, new, kind in (
+                ("image: example/reboot:1.0", "image: example/reboot:1.1", "own"),
+                ("pool: shop", "pool: other", "own"), ("memory: 1Gi", "memory: 2Gi", "own"),
+                ("      nodeSelector:", "      tolerations: [{operator: Exists}]\n      nodeSelector:", "own"),
+                ("path: /data/shop", "path: /data/shop/x", "refused"), ("args: [serve]", "args: [serve, -v]", "own"),
+                ("image: example/reboot:1.0", "image: example/other:1.0", "refused"),
+                ("--period=5m", "--reboot-command=x", "refused"), ("filter.sh", "other.sh", "refused"),
+                ("  template:\n", "  template:\n    metadata:\n      annotations: {restartedAt: x}\n", "own"),
+                ("  template:\n", "  template:\n    metadata:\n      annotations:\n"
+                                   "        pre.hook.backup.velero.io/command: x\n", "refused"),
+                ("path: /data/shop", "path: /", "refused"), ("path: /data/shop", "path: /var/lib", "refused"),
+                ("resources:", "securityContext: {capabilities: {add: [SYS_ADMIN]}}\n          resources:", "refused")):
+            self.assertIn(old, NODE_PODS)
+            with self.subTest(new=new):
+                d = self.secret({path: NODE_PODS.replace(old, new, 1)}, tree)
+                self.assertEqual(d.kind, kind, (d, self.last))
+        for name in ("hostPID", "hostNetwork"):
+            line = f"      {name}: true\n"
+            pods = NODE_PODS.replace("      hostPID: true\n", line)
+            d = self.secret({path: pods.replace(line, "", 1).replace("      volumes:\n", line + "      volumes:\n")},
+                            dict(tree, **{path: pods}))
+            self.assertEqual((d.kind, d.why), ("refused", f"{path}: a host namespace ({name}) of Deployment shop, a new"
+                                                          f" right on its node, which no commit passes"), self.last)
+        # a new object: a node's folder, a pod on each node (which can have the name of one that Helm installed, whose
+        # rights the cluster keeps), and a custom resource that gives its pods the right
+        disk = "apiVersion: v1\nkind: PersistentVolume\nmetadata:\n  name: x\nspec:\n  local:\n    path: /data/new\n"
+        plain = NODE_PODS.split("---")[0].replace("      hostPID: true\n", "")
+        agent = "apiVersion: example.com/v1\nkind: Agent\nmetadata:\n  name: x\nspec:\n  image: x:1\n" \
+                "  pod:\n    containers:\n      - securityContext: {capabilities: {add: [ALL]}}\n"
+        for new in (disk, plain, agent):
+            for render in (True, False):
+                with self.subTest(new=new, render=render):
+                    d = self.secret({"apps/core/app/x.yaml": new}, tree, render=render)
+                    self.assertEqual(d.kind, "refused", (d, self.last))
+        d = self.secret({"apps/core/app/x.yaml": agent.replace("x:1", "y:1")},
+                        dict(tree, **{"apps/core/app/x.yaml": agent}))
+        self.assertEqual(d.kind, "refused", (d, self.last))
+        # and with no box, where no parser reads the file
+        for old, new, kind in (("reboot:1.0", "reboot:1.1", "own"), ("example/reboot:", "example/other:", "refused"),
+                               ("--period=5m", "--period=9m", "refused")):
+            d = self.secret({path: NODE_PODS.replace(old, new)}, tree, render=False)
+            self.assertEqual(d.kind, kind, (d, self.last))
 
     def test_a_service_account_a_list_an_object_with_no_name_and_an_unknown_namespace(self):
         """The pod's old field serviceAccount is an account too, and kind: ServiceAccount is none (a bug that read a

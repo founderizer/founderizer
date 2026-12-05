@@ -281,6 +281,31 @@ class Helper(unittest.TestCase):
         with self.assertRaisesRegex(fleet.Refused, "knowledge files in its start"):
             self.build()
 
+    def test_its_start_takes_the_owners_files_from_the_hub_and_waits_while_the_hub_cannot_read_them(self):
+        """Since R15 no checkout holds the owner's knowledge files, so 89 sessions of one agent started with "is not in
+        this checkout" in the place of the owner's rules (2 to 4 December 2026). The bugs: a start that reads them from
+        the checkout, and one that goes on without them while the hub cannot read them."""
+        profile = self.kit / "profiles" / "desk.md"
+        profile.write_text(profile.read_text().replace("- knowledge/gone.md\n", "- knowledge/owner/policy.md\n"))
+        answer, asked = [(200, {"files": {"knowledge/owner/policy.md": "# Policy\n\nOWNER-POLICY-MARKER\n"}})], []
+
+        def http(method, path, data=None, timeout=40):
+            asked.append((method, path))
+            return answer[0]
+        with patch.object(fleet, "http", http):
+            text = Path(self.parts(self.build())[2]("--append-system-prompt-file")).read_text()
+            self.assertIn("Knowledge file knowledge/owner/policy.md:\n\n# Policy\n\nOWNER-POLICY-MARKER", text)
+            self.assertIn("FLEET-KNOWLEDGE-MARKER", text)               # a shared file stays the checkout's
+            self.assertEqual(asked, [("GET", "/helper/knowledge/desk")])
+            answer[0] = (503, {"error": "the owner's knowledge files cannot be read now"})
+            with self.assertRaisesRegex(fleet.Installing, "cannot be read now"):     # it waits, as for an install
+                self.build()
+            answer[0] = (404, {"error": "not found"})                   # a hub of before R15: the checkout's copy
+            (self.kit / "knowledge" / "owner").mkdir()
+            (self.kit / "knowledge" / "owner" / "policy.md").write_text("OLD-HUB-MARKER\n")
+            text = Path(self.parts(self.build())[2]("--append-system-prompt-file")).read_text()
+            self.assertIn("OLD-HUB-MARKER", text)
+
     def test_its_owner_chat_is_told_only_the_tools_that_it_has(self):
         """The review of 2 November 2026, item 8: the owner chat's words named start_task, message_agent and
         request_secret, which the hub does not give a Shell-off agent's chat."""

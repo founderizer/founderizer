@@ -106,6 +106,16 @@ def kind_line(names):
     return ITEM + r"(?i:kind)[ \t]*:\s*[\"']?(?i:(?:" + names + ")(?:List)?)" + END
 
 
+# What a cluster runs with every right: an upgrade Plan of k3s (its image runs as root on each node), a HelmChart (its
+# chart is installed as the cluster's admin), the ConfigMap with the script that makes a node's volumes, a StorageClass
+# that names their folder, and Velero's objects (a Backup's hook runs a command in any pod, and a Restore writes any
+# object), with the fields of the first two that a commit changes freely. So a k3s upgrade is a commit of the version
+# (DevOps plan 5.5), and a channel, which upgrades with no commit, is none.
+SYSTEM_GROUPS = r"(?:(?:upgrade|helm)\.cattle|velero)\.io"
+SYSTEM_FREE = ("version", "concurrency", "nodeSelector", "tolerations", "cordon", "drain", "window")
+SYSTEM_FORM = "a cluster system object"
+SYSTEM_MAP = "local-path-config"
+SYSTEM_VERSION = re.compile(r"[\w.+-]{1,100}")        # a plain word: a Plan's command can have the version in it
 # The three reference forms take each key that ENDS in secretKeyRef, secretRef or secretName, in any case (a CSI
 # volume's nodePublishSecretRef, a store's tokenSecretRef), and the operator's kinds each group of external-secrets.io
 # (generators.external-secrets.io too). A key's word is read from its start: \w* from each place of a long word would
@@ -119,10 +129,12 @@ MANIFEST_REFUSED = {
     # the group with its version, or alone with no version (no object of the cluster, but a reading of the door's)
     "an external-secrets kind": ITEM + r"apiVersion[ \t]*:\s*[\"']?(?i:(?:[\w-]+\.)*external-secrets\.io)(?:/|" + END + ")",
     "a CRD": kind_line("CustomResourceDefinition"),
-    "a webhook": kind_line("(?:Mutating|Validating)WebhookConfiguration"),
+    "a webhook": kind_line("(?:Mutating|Validating)WebhookConfiguration|MutatingAdmissionPolicy(?:Binding)?"),
     "a new LoadBalancer": r"\btype\s*:\s*[\"']?LoadBalancer\b", "a Secret object": kind_line("Secret"),
     "RBAC": kind_line("Role|ClusterRole|RoleBinding|ClusterRoleBinding"),
     "a Tailscale operator setting": r"tailscale\.com/tags\s*:|" + kind_line("ProxyClass"),
+    SYSTEM_FORM: ITEM + r"(?:apiVersion[ \t]*:\s*[\"']?(?i:" + SYSTEM_GROUPS + r")(?:/|" + END +
+    r")|pathPattern[ \t]*:|name[ \t]*:\s*[\"']?" + SYSTEM_MAP + END + ")",
 }
 SECRET_KIND = re.compile(MANIFEST_REFUSED["a Secret object"], re.M)
 SECRET_TOP = re.compile(r"^(?i:kind)[ \t]*:\s*[\"']?(?i:Secret(?:List)?)" + END, re.M)
@@ -149,7 +161,7 @@ def secret_object(text):
 
 
 # The keys whose value a pattern reads: it stands on the key's own line, with no escape and as no block scalar.
-READ_VALUES = ("kind", "apiVersion", "type", "channel", "serviceAccountName", "storage")
+READ_VALUES = ("kind", "apiVersion", "type", "serviceAccountName", "storage")
 DQ, SQ = r'"(?:[^"\\]|\\.)*"', r"'(?:[^']|'')*'"
 PLAIN = (r"(?:[\w./~+=$^(]|-(?=[\w.$-]))"       # a plain value of a flow sequence: no `: `, no comma, bracket or brace
          r"(?:[^\s,\[\]{}#:]|:(?=[^\s,\[\]{}])|[ \t]+(?=[^\s,\[\]{}#:]))*")
@@ -1458,9 +1470,10 @@ def aliased(pattern, text, anchors=None):
 LOOSE_WORDS = ("secretkeyref", "secretref", "secretname", "hostpath", "privileged", "hostnetwork", "hostpid", "hostipc",
                "applicationset", "appproject", "external-secrets.io", "secrets-store.csi.x-k8s.io",
                "customresourcedefinition", "mutatingwebhookconfiguration", "validatingwebhookconfiguration",
-               "loadbalancer", "clusterrole",
+               "mutatingadmissionpolicy", "mutatingadmissionpolicybinding", "loadbalancer", "pathpattern", SYSTEM_MAP,
+               "clusterrole",
                "rolebinding", "clusterrolebinding", "tailscale.com/tags", "proxyclass", "upgrade.cattle.io",
-               "serviceaccountname", "!!binary", "tag:yaml.org,2002:binary", "%tag")
+               "helm.cattle.io", "serviceaccountname", "!!binary", "tag:yaml.org,2002:binary", "%tag")
 
 
 TRUE_WORD = r"(?:true|yes|on|y)(?![a-z0-9])"
@@ -1640,14 +1653,15 @@ LISTED_LINE = re.compile(r"\s*(?:-\s*)?replicas\s*:\s*\d{1,2}\s*|"
                          r"\s*(?:-\s*)?(?:image|tag|digest|newTag|newName)\s*:\s*[\w./:@-]+\s*")
 # What makes a file that no parser of the door reads one that changes only on listed lines (the rule of references to
 # Secrets, A8): a key that contains secret, with its spaces kept, so that "the secrets of an application:" in a README
-# is no key; an apiVersion of the operator's groups, of the Secrets Store CSI driver, of Argo CD or of RBAC; and, where
-# the door reads no object in the file (a values file, a file of another name), a key that contains serviceaccount.
-# In a manifest of objects the count reads serviceAccountName and serviceAccount by their values (sa_changed).
+# is no key; an apiVersion of the operator's groups, of the Secrets Store CSI driver, of Argo CD, of RBAC, of k3s or of
+# Velero (SYSTEM_GROUPS); and, where the door reads no object in the file (a values file, a file of another name), a
+# key that contains serviceaccount. In a manifest of objects the count reads serviceAccountName and serviceAccount by
+# their values (sa_changed).
 # imagePullSecrets names a Secret that only the node reads, to pull an image: no key of this rule. A group stands with
 # its version or alone: an apiVersion of external-secrets.io with no version makes no object of the cluster, but the
 # store route of the door would read such a decoy as a store.
 HELD_GROUPS = (r"(?:(?:[\w-]+\.)*external-secrets\.io|argoproj\.io|secrets-store\.csi\.x-k8s\.io|"
-               r"rbac\.authorization\.k8s\.io)(?:/|(?![\w./-]))")
+               r"rbac\.authorization\.k8s\.io|" + SYSTEM_GROUPS + r")(?:/|(?![\w./-]))")
 # A key's colon may stand on the next line: in a flow mapping ({"secretKeyRef"\n: ...}) and after YAML's explicit key
 # (? secretKeyRef\n: ...).
 # A key's whole word, at its start, with the word that it must hold looked for ahead: [\w.-]*secret[\w.-]* would try
@@ -1978,21 +1992,11 @@ def manifest_refusal(old_text, new_text):
             continue                    # the kind's name alone, as a reference to it, is no Secret
         if len(re.findall(pattern, new_text, re.M)) > len(re.findall(pattern, old_text, re.M)):
             return what
-    if plan_channels(new_text) > plan_channels(old_text):
-        return "a k3s upgrade channel"
     if sa_changed(old_text, new_text):
         return "a changed serviceAccountName"
     if storage_grew(old_text, new_text):
         return "a bigger volume claim"
     return None
-
-
-def plan_channels(text):
-    """The channel lines of k3s upgrade Plans. A Plan names one version, so each k3s upgrade is one commit, the agent's
-    own call (DevOps plan 5.5), and a channel, which upgrades with no commit, is never the door's."""
-    return sum(len(re.findall(ITEM + r"channel\s*:\s*\S", doc, re.M))
-               for doc in re.split(r"^---(?:[ \t\r].*)?$", text, flags=re.M)
-               if re.search(ITEM + r"apiVersion[ \t]*:\s*[\"']?(?i:upgrade\.cattle\.io)/", doc, re.M))
 
 
 SERVICE_ACCOUNT = re.compile(r"serviceAccount(?:Name)?\s*:\s*(\S+)")      # the pod's field and its old name
@@ -2972,21 +2976,23 @@ def decide_prune(lookups, repo, target, caller, app):
 # - the words of a commit's new references fit the door's record (REFERENCES_MOST). A render's names are a template's
 #   words, and a template can write there what it read: a unit's card names its chart or Kustomize folder, never an
 #   object, and a Secret or a key only where that very word stands in a file of the commit.
-# The holes that stay open: a workload's own Secrets (the agent can change the command or the image of a workload
-# that reads a Secret already and read its log, and it builds the image); the value of its job's own key in a log;
-# the words of a card are the agent's line's words, and the hub checks only the hash, the target and the action; a
-# file that no parser reads and that names a Secret by a key with neither secret nor serviceaccount in it
-# (auth.existing: db); a chart upgrade that changes RBAC rules or the spec of an ExternalSecret has no route (a person
-# makes that commit outside the door); a folder that only an ApplicationSet's template names is in no namespace that
-# the door knows apart; another operator (Argo Events, KEDA) reads a Secret by fields of its own, and can make or copy
-# a Secret from an object that is the agent's own call; in a manifest that no parser reads, the count reads a
-# serviceAccount: whose name: stands on the next line by that next line, not by the account; with no render box, or
-# with Applications of HEAD that the box cannot read, the door knows no file that a chart takes as its values, so one
-# that looks like an object (apiVersion and kind atop the values) is read as an object; an operator or an Application
-# field newer than these lists is refused; a store that the Vault area cannot write has no next stage; an
-# Application that is not in this repository, and a plugin that Argo CD finds by its own discover rule with no
+# The holes that stay open: a workload's own Secrets and what its service account may do (the agent can change the
+# command or the image of a workload that has them already and read its log, and it builds the image); the value of
+# its job's own key in a log; the words of a card are the agent's line's words, and the hub checks only the hash, the
+# target and the action; a file that no parser reads and that names a Secret by a key with neither secret nor
+# serviceaccount in it (auth.existing: db); a chart upgrade that changes RBAC rules or the spec of an ExternalSecret
+# has no route (a person makes that commit outside the door); a folder that only an ApplicationSet's template names is
+# in no namespace that the door knows apart; another operator (Argo Events, KEDA) reads a Secret by fields of its own,
+# and can make or copy a Secret from an object that is the agent's own call; in a manifest that no parser reads, the
+# count reads a serviceAccount: whose name: stands on the next line by that next line, not by the account; with no
+# render box, or with Applications of HEAD that the box cannot read, the door knows no file that a chart takes as its
+# values, so one that looks like an object (apiVersion and kind atop the values) is read as an object; an operator or
+# an Application field newer than these lists is refused; a store that the Vault area cannot write has no next stage;
+# an Application that is not in this repository, and a plugin that Argo CD finds by its own discover rule with no
 # plugin word in the source, can read a file that the box takes as text, as they can read what no render of the door
-# shows; an aggregationRule that selects ClusterRoles by a label of a chart's version (VERSION_LABELS), which is free.
+# shows; an aggregationRule that selects ClusterRoles by a label of a chart's version (VERSION_LABELS), which is free; a
+# pod's rights on its node (node_rights) where they come from no object that the door reads: a chart that it does not
+# render, and a new Deployment with the name of one that Helm installed, whose rights the cluster keeps.
 
 REFERENCE_FORMS = ("a new secretKeyRef", "a new secretRef", "a new secret volume")
 SECRET_ENDS = ("secretkeyref", "secretref", "secretname")      # the endings of a key of another reference
@@ -3004,11 +3010,12 @@ RBAC_KINDS = ("role", "clusterrole", "rolebinding", "clusterrolebinding")
 # The names of the kinds that held_kind holds, and of Secret, a CRD and the webhook configurations, which the commit
 # rules refuse as kinds (MANIFEST_REFUSED), each also as its List: what a helm parameter's value can name (a chart's
 # extraObjects[0].kind=Secret). The operator's kinds stand here by name, its group by HELD_GROUPS: a new kind of the
-# operator that this list lacks is held by its group alone.
+# operator that this list lacks, and the kinds of k3s, are held by their group alone.
 HELD_KIND_NAMES = frozenset(name + end for name in (
     ("secret", "secretproviderclass", "customresourcedefinition", "mutatingwebhookconfiguration",
-     "validatingwebhookconfiguration", "externalsecret", "clusterexternalsecret", "secretstore", "clustersecretstore",
-     "pushsecret", "clusterpushsecret") + RBAC_KINDS + APP_KINDS) for end in ("", "list"))
+     "validatingwebhookconfiguration", "mutatingadmissionpolicy", "mutatingadmissionpolicybinding", "externalsecret",
+     "clusterexternalsecret", "secretstore", "clustersecretstore", "pushsecret",
+     "clusterpushsecret") + RBAC_KINDS + APP_KINDS) for end in ("", "list"))
 AGGREGATION = "rbac.authorization.k8s.io/"      # a ClusterRole's label of this prefix adds its rules to another's
 # The labels of a chart's version, which a version bump changes on each object of the chart: Helm's, and the older
 # chart: <name>-<version> that kube-prometheus-stack sets, and a plain version: 1.2.3 (Kustomize's commonLabels). Every
@@ -3191,8 +3198,8 @@ def fact_id(fact):
 
 def held_kind(obj):
     """The form of an object whose change the door refuses (A4): of the operator's groups, of the Secrets Store CSI
-    driver, an Application, an ApplicationSet or an AppProject of Argo CD, a Role, a ClusterRole or a binding; or
-    None."""
+    driver, an Application, an ApplicationSet or an AppProject of Argo CD, a Role, a ClusterRole or a binding, what
+    changes each new object of the cluster (a mutating webhook or policy), and what SYSTEM_FORM names; or None."""
     # an apiVersion with no "/" is held by its whole text: "external-secrets.io" alone makes no object of the
     # cluster, but the door's other readers (the store route) must never take such a decoy for a store
     version = obj["apiVersion"]
@@ -3205,6 +3212,12 @@ def held_kind(obj):
         return "an Application"
     if group == "rbac.authorization.k8s.io" and kind in RBAC_KINDS:
         return "RBAC"
+    if group == "admissionregistration.k8s.io" and kind.startswith("mutating"):
+        return "a webhook"
+    name = obj["metadata"].get("name") if isinstance(obj.get("metadata"), dict) else None
+    if re.fullmatch(SYSTEM_GROUPS, group) or (kind, name) == ("configmap", SYSTEM_MAP) or \
+            kind == "storageclass" and isinstance(obj.get("parameters"), dict) and "pathPattern" in obj["parameters"]:
+        return SYSTEM_FORM
     return None
 
 
@@ -3313,6 +3326,12 @@ def helm_changed(key, x, y, helm=None):
     return True
 
 
+def renamed(images):
+    "Each image that a source's Kustomize images (name=repository:tag) take from another repository."
+    pairs = [str(i).partition("=") for i in images] if isinstance(images, list) else []
+    return {(name, image_repo(to)) for name, mark, to in pairs if mark and image_repo(to) != name}
+
+
 def source_changed(a, b, rendered=None):
     """True when a source of an Application changes outside what is free: its helm values (a source that a unit of
     the door rendered whole with this Application's own values, rendered(source), is decided by the render; for each
@@ -3331,7 +3350,8 @@ def source_changed(a, b, rendered=None):
             for k in set(x) | set(y):
                 if x.get(k) == y.get(k):
                     continue
-                if k not in free or key == "helm" and not seen and helm_changed(k, x.get(k), y.get(k)):
+                if k not in free or key == "helm" and not seen and helm_changed(k, x.get(k), y.get(k)) or \
+                        k == "images" and not renamed(y.get(k)) <= renamed(x.get(k)):
                     return True
             # the values that the parameters set a part of, whichever field of them changed (helm_values)
             if key == "helm" and not seen and x != y and helm_changed("parameters", x.get("parameters"),
@@ -3374,7 +3394,7 @@ def held_change(old, new, rendered=None):
     each field beside metadata and spec (an operation), and an annotation as above. RBAC: all but labels and
     annotations, and a label of the prefix AGGREGATION is no free label, nor any label of a ClusterRole but
     VERSION_LABELS: an aggregationRule can select ClusterRoles by a label of any name, and adds their rules to its
-    own."""
+    own. A Plan and a HelmChart of k3s: all but labels and annotations, and the fields of SYSTEM_FREE in the spec."""
     form = held_kind(new)
     if form in ("an external-secrets kind", "a SecretProviderClass"):
         versions = {old["apiVersion"].rpartition("/")[2], new["apiVersion"].rpartition("/")[2]}
@@ -3415,6 +3435,11 @@ def held_change(old, new, rendered=None):
             kept = {k: v for k, v in labels.items() if str(k).startswith(AGGREGATION)}
         return dict(without(o, "status", "metadata"), metadata=dict(without(meta, "labels", "annotations"),
                                                                      labels=kept))
+    if form == SYSTEM_FORM:
+        was, version = (o["spec"].get("version") if isinstance(o.get("spec"), dict) else None for o in (old, new))
+        if version != was and not (isinstance(version, str) and SYSTEM_VERSION.fullmatch(version)):
+            return True                 # none: a Plan follows its channel then, and a chart its newest version
+        old, new = (dict(o, spec=without(o.get("spec"), *SYSTEM_FREE)) for o in (old, new))
     return bare(old) != bare(new)
 
 
@@ -3491,6 +3516,97 @@ def rule_basis(before, pool=None, after_all=None):
     return {"heads": at_head(before), "known": rule_known(before if pool is None else pool, present)}
 
 
+# A pod's rights on its node. MANIFEST_REFUSED counts the forms that open a node to a pod, so a commit adds none. But a
+# pod that has one at HEAD (a reboot daemon, the reader of a node's metrics) can be as good as root on its node, and the
+# count reads neither what runs in it nor the path of a hostPath. So the rule reads the objects too: no commit gives a
+# pod another such right, and in a pod that is as good as root it changes an image's tag, what the pod may use and where
+# it runs (POD_FREE, BOX_FREE), and nothing else. In a file that no parser of the door reads, only tags and replica
+# counts change beside such a right (NODE_TEXT).
+NODE_CAPS = {"ALL", "SYS_ADMIN", "SYS_MODULE", "SYS_PTRACE", "SYS_RAWIO", "SYS_BOOT", "DAC_READ_SEARCH", "BPF"}
+# The folders of a node that run it, hold its keys or hold the Secrets of its pods. A folder of data is none: what runs
+# in its pod is free, and the folder stays.
+NODE_DIRS = ("/etc", "/root", "/home", "/boot", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/proc", "/sys", "/run",
+             "/var/run", "/var/lib/kubelet", "/var/lib/rancher", "/var/lib/containerd", "/var/lib/docker",
+             "/var/lib/etcd", "/var/lib/cloud", "/var/spool/cron", "/var/log", "/opt/cni")
+SYSTEM_TEXT = re.compile(SYSTEM_GROUPS + "/v[0-9]|" + SYSTEM_MAP +
+                         "|pathpattern[\"'\\s]*:|mutating(?:webhookconfiguration|admissionpolicy)")
+NODE_TEXT = re.compile(r"(?:hostpath|procmount)[\"'\s]*:|spc_t|net_admin|kind[\"'\s]*:[\"'\s]*(?:daemonset|" +
+                       r"persistentvolume(?!claim))|\badd[\"'\s]*:[\s\w\[\"',-]{0,200}?\b(?:all|bpf)\b|" +
+                       "|".join(sorted(NODE_CAPS - {"ALL", "BPF"})).lower() +
+                       r"|(?:privileged|host(?:pid|ipc|network|process))[\"'\s]*:[\"'\s]*" + TRUE_WORD)
+TEXT_IMAGE = re.compile(r"(?:image|newname)[\"']?\s*:\s*[\"']?([^\s\"',}\]]+)", re.I)
+POD_FREE = ("nodeSelector", "affinity", "tolerations", "topologySpreadConstraints", "priorityClassName",
+            "terminationGracePeriodSeconds", "imagePullSecrets")
+BOX_FREE = ("resources", "ports", "imagePullPolicy")
+WORKLOADS = ("", "apps", "batch")               # the groups of Kubernetes' own objects that run pods
+BOXES = ("initContainers", "containers", "ephemeralContainers")
+
+
+def mappings(node):
+    "Each mapping of an object, at any depth. One that has containers is the spec of a pod."
+    found, rest = [], [node]
+    while rest:
+        node = rest.pop()
+        if isinstance(node, dict):
+            found.append(node)
+            rest.extend(reversed(list(node.values())))
+        elif isinstance(node, list):
+            rest.extend(reversed(node))
+    return found
+
+
+def node_rights(o):
+    """What an object gives a pod on its node (the comment above): {the words of each right: True where the pod is as
+    good as root there, so that what it runs is held too}. A pod's fields count in each mapping: a custom resource has
+    some of them with no containers beside them."""
+    def part(node, name, kind=dict):
+        value = node.get(name) if isinstance(node, dict) else None
+        return value if isinstance(value, kind) else kind()
+
+    def on(node, name):
+        return node.get(name) not in (None, False)
+    out, kind, found = {}, kind_of(o)[1], mappings(o)
+    network = any(on(node, "hostNetwork") for node in found)
+    if kind == "customresourcedefinition":
+        return out                      # its schema has the names of a pod's fields, and it runs nothing
+    if kind == "daemonset":
+        out["a pod on each node"] = False
+    for node in found:
+        for name in ("hostPath", "local") if kind == "persistentvolume" else ("hostPath",):
+            if node.get(name) is not None:
+                path = part(node, name).get("path")
+                at = "/" + posixpath.normpath(path).strip("/") if isinstance(path, str) else "/"
+                out[f"a {name} volume of {at}"] = at in ("/", "/dev") or any(
+                    (d + "/").startswith(at + "/") or at.startswith(d + "/") for d in NODE_DIRS)
+        for name in ("hostPID", "hostNetwork", "hostIPC"):
+            if on(node, name):
+                out[f"a host namespace ({name})"] = name == "hostPID"
+        held = part(node, "securityContext")
+        for name, has in (("privileged", on(held, "privileged")),
+                          ("hostProcess", on(part(held, "windowsOptions"), "hostProcess")),
+                          ("procMount", held.get("procMount") not in (None, "Default")),
+                          ("the SELinux type spc_t", part(held, "seLinuxOptions").get("type") == "spc_t")):
+            if has:
+                out[name] = True
+        for cap in (str(c).upper().removeprefix("CAP_") for c in part(part(held, "capabilities"), "add", list)):
+            if cap in NODE_CAPS or cap == "NET_ADMIN" and network:
+                out[f"the capability {cap}"] = True
+    return out
+
+
+def pod_runs(o):
+    """What the pods of an object run: their specs without what a commit changes freely, and each image with no tag (for
+    an object of no group of WORKLOADS, the whole object, which can name them anywhere); and the commands that Velero
+    runs in a pod, which stand in its annotations."""
+    def box(b):
+        return dict(without(b, *BOX_FREE), image=image_repo(str(b.get("image")))) if isinstance(b, dict) else b
+    found = mappings(o)
+    pods = [{k: [box(b) for b in v] if k in BOXES and isinstance(v, list) else v
+             for k, v in without(spec, *POD_FREE).items()} for spec in found if "containers" in spec]
+    return (kind_of(o)[0] in WORKLOADS and pods or [without(o, "metadata", "status")]) + \
+        [(k, v) for m in found for k, v in m.items() if "velero.io/" in str(k)]
+
+
 def secret_rule(before, after, where, named=True, pool=None, words=None, card_at=None, after_all=None,
                 rendered=None, basis=None):
     """The rule of references to Secrets on the objects of one place (A2 to A6). before: [(object, namespace)] at HEAD;
@@ -3512,13 +3628,26 @@ def secret_rule(before, after, where, named=True, pool=None, words=None, card_at
     for form, o, new in held_objects(before, after, rendered, heads):
         if new:
             return f"{where}: {form}" + ("" if named else ", more than at HEAD") + ", which no commit passes", []
-        return (f"{where}: {form}: a change of {object_words(o) if named else 'the object'} at HEAD, which no commit "
-                f"passes", [])
+        free = f": a commit changes only its {', '.join(SYSTEM_FREE)}" if kind_of(o)[0].endswith(".cattle.io") else \
+            ", which no commit passes"
+        return f"{where}: {form}: a change of {object_words(o) if named else 'the object'} at HEAD{free}", []
     known_others, cards, words = basis["known"], [], words or set()
     for o, ns in after:
         old = heads.get((head_key(o), ns), []) if head_key(o) else []
         if old and all(h == o for h in old):
             continue                # the commit leaves the object as it is at HEAD
+        rights = node_rights(o)
+        if rights:
+            said = f" of {object_words(o)}" if named else ""
+            had = [node_rights(h) for h in old]
+            new = next((r for r in rights if not old or any(r not in h for h in had)), None)
+            if new:
+                return f"{where}: {new}{said}, a new right on its node, which no commit passes", []
+            held = next((r for r in rights if rights[r]), None)
+            if held and not held_kind(o) and any(pod_runs(h) != pod_runs(o) for h in old):
+                free = "image tags, resources, ports, nodes and tolerations" if kind_of(o)[0] in WORKLOADS else "labels"
+                return (f"{where}: {held}{said}: a commit changes only its {free}, and a person makes each other "
+                        f"change outside the door"), []
         known = None                # the references that each version of it at HEAD holds, and how often
         for h in old:
             found = collections.Counter(fact_id(f) for f in secret_facts(h, ns))
@@ -3921,7 +4050,7 @@ def gitops_files(lookups, op, target, plan, files, report):
             not any(fnmatch.fnmatchcase(path, v["path"]) for v in report["values"])
         check = not prose and (named or not (whole and not runs) and
                                not (read is not None and all(is_object(d) for d in read)))
-        unparsed = False
+        unparsed = nodes = False
         if check and read is not None and (old is None or reading[1] is not None):
             def pick(docs):
                 return [d for d in docs or [] if named or not is_object(d)]
@@ -3929,11 +4058,17 @@ def gitops_files(lookups, op, target, plan, files, report):
                 return refused(held, target=target)
         elif check:
             accounts = not (object_keys(path, data) or object_keys(path, old))
-            unparsed = names_secret(data.decode("utf-8", "replace"), accounts) or \
-                names_secret((old or b"").decode("utf-8", "replace"), accounts)
+            texts = [(b or b"").decode("utf-8", "replace") for b in (data, old)]
+            unparsed = any(names_secret(t, accounts) for t in texts)
+            if any(SYSTEM_TEXT.search(view) for t in texts for view in loose_views(t)):
+                return refused(f"{path} names {SYSTEM_FORM}, and no parser of the door reads it, so no "
+                               f"commit changes it{unrendered}", target=target)
+            nodes = path.lower().endswith(MANIFEST_ENDS + (".tpl",)) and \
+                any(NODE_TEXT.search(view) for t in texts for view in loose_views(t))
+        node = f"{path} names a right of a pod on its node, and no parser of the door reads it: "
         if old is None:
-            if unparsed:
-                return refused(held, target=target)
+            if unparsed or nodes:
+                return refused(held if unparsed else f"{node}no commit adds it{unrendered}", target=target)
             own = own or f"{path} is a new manifest"
             continue
         changed = changed_lines(old, data)
@@ -3949,6 +4084,9 @@ def gitops_files(lookups, op, target, plan, files, report):
                            f"{unrendered}", target=target)
         if unparsed and not listed:
             return refused(held, target=target)
+        if nodes and not (listed and len({tuple(map(image_repo, TEXT_IMAGE.findall(t))) for t in texts}) == 1):
+            return refused(f"{node}only a tag, a replica count and a restart time change in it{unrendered}",
+                           target=target)
         if changed is None or not kept or not (lines or listed):
             # in a file that code does not read by lines, a line can hold more than its first key: a rule call
             # there is a change of listed lines only

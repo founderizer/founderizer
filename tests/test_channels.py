@@ -836,8 +836,8 @@ class DiscordTests(Base):
         self.gw.interval = 100                       # three beats and the zombie check within the waits
         self.ready()
         first = self.gw.peers[0]
-        beats = self.wait_for(lambda: len(self.gw.ops(1, first)) >= 3 and self.gw.ops(1, first), "three heartbeats")
-        self.assertEqual(beats[0]["d"], 1)          # the last sequence number (READY)
+        # Three with the last sequence number (READY's). On a busy machine the first beat goes before READY, with none.
+        self.wait_for(lambda: [b["d"] for b in self.gw.ops(1, first)].count(1) >= 3, "three heartbeats")
         reads = self.config_reads()
         self.gw.ack = False                          # a zombie connection: the client must drop it and resume
         resume = self.wait_for(lambda: self.gw.ops(6), "RESUME")[0]["d"]
@@ -2238,6 +2238,21 @@ class WhatsAppTests(Base):
                         "reply_to": None, "prefix": None})
         self.assertEqual(self.result(90)["state"], "sent")
         self.assertEqual(self.commands("send")[0]["pid"], self.commands("start")[1]["pid"])
+
+    def test_a_bridge_that_stops_while_it_reads_its_accounts_starts_none_and_takes_no_item(self):
+        """Such an account would run on with nothing to stop it, and start a second wa-link beside the next bridge's.
+        And an item that the hub gives to a bridge that has stopped is lost."""
+        self.bridge = channels.Bridge(self.folder, self.hub.url, gateway=self.gw.url, api=self.rest.url)
+        real = self.bridge.hub.call
+
+        def call(method, path, *args, **kwargs):
+            answer = real(method, path, *args, **kwargs)
+            self.bridge.stop()
+            return answer
+        with patch.object(self.bridge.hub, "call", call):
+            self.bridge.out_loop()
+        self.assertEqual((self.bridge.configured, self.bridge.accounts), (True, {}))
+        self.assertEqual(self.hub.calls, [("GET", "/bridge/config")])
 
     def test_no_wa_link_binary_is_an_error_state(self):
         with patch.dict(os.environ, {"FLEET_WA_LINK": os.path.join(self.ctl, "missing")}):

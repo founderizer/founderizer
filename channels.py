@@ -3003,7 +3003,9 @@ class Bridge:
             for account in stopped:
                 del self.accounts[account.id]
                 self.states.pop(account.id, None)
-            started = [APPS[conf["app"]](self, conf) for aid, conf in want.items() if aid not in self.accounts]
+            # A bridge that stops while it reads this starts no account: nothing ends one that starts after its stop.
+            started = [] if self.stopping.is_set() else \
+                [APPS[conf["app"]](self, conf) for aid, conf in want.items() if aid not in self.accounts]
             for account in started:
                 self.accounts[account.id] = account
             self.configured, self.version = True, config.get("version")
@@ -3033,6 +3035,8 @@ class Bridge:
             if not self.configured and not self.refresh():
                 self.stopping.wait(backoff.next())
                 continue
+            if self.stopping.is_set():      # the hub counts what it gives now as sent or lost: a stop takes nothing
+                return
             # files=1: this bridge sends the files of a message (CHAT-APPS.md 20); the hub keeps an item with files
             # back from a bridge that does not say so, which would send its words alone and report it sent
             code, answer = self.hub.call("GET", f"/bridge/out?wait={OUT_WAIT}&files=1", timeout=OUT_WAIT + 15)
