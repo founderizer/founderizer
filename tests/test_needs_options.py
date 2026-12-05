@@ -2,10 +2,14 @@
 presses one, and its own words become the item's answer on the path every answer already takes. An in-process hub
 with the owner API's harness; no fleet, no network and no AI call."""
 import base64
+import email
+import email.policy
 import hashlib
+import itertools
 import json
 import os
 import re
+import threading
 import time
 import unittest
 import urllib.error
@@ -39,7 +43,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 def load_tests(loader, _tests, _pattern):
     """Only this file's checks: the harness comes from OwnerAPI, its own tests stay in its own file."""
     suite = unittest.TestSuite()
-    for cls in (Options, Choice, Board, Talk, Steps, Later, Proposal):
+    for cls in (Options, Choice, Board, Talk, Steps, Later, Proposal, DraftEmail):
         suite.addTests(cls(name) for name in cls.__dict__ if name.startswith("test_"))
     return suite
 
@@ -1518,12 +1522,13 @@ class Later(NeedsCase):
 
 class Proposal(NeedsCase):
     """Owner feature `need_proposal` (API 1.429): proposal box gated behind X-Fleet-Draws, immutable through
-    ask_my_requester -> pass_up -> raise_needs_you, and hub-executed once-only Gmail send for `draft`."""
+    ask_my_requester -> pass_up -> raise_needs_you. DraftEmail has the email that the hub sends."""
 
-    def draw_proposal(self):
+    def draw_proposal(self, *more):
+        """The computer's app says that it draws a proposal, and each of `more`."""
         code, body = self.request("/ui/state?head=1", headers={"Content-Type": "application/json",
                                                                "X-Fleet-Client": "founderizer-swift/1/test",
-                                                               "X-Fleet-Draws": hub.NEED_PROPOSAL})
+                                                               "X-Fleet-Draws": ",".join((hub.NEED_PROPOSAL, *more))})
         self.assertEqual(code, 200, body)
         self.assertTrue(hub.apps_draw(hub.NEED_PROPOSAL))
 
@@ -1579,160 +1584,520 @@ class Proposal(NeedsCase):
         self.assertEqual(item["proposal"]["where"], "Acme /pricing")
         self.assertEqual(item["proposal"]["changes"][0]["new"], "$39/mo")
 
-    def test_draft_proposal_hub_executes_edited_gmail_send_once_and_screens_secrets(self):
-        """A draft proposal requires a connected Gmail account, refuses AI sessions and registered secrets, keeps the
-        card open on clean Gmail 4xx failure, sends edited body once on option 0, and never double-sends on replay.
-        While the hub's send is held (NEED_PROPOSAL_SENDS, the reader of 3 December 2026), a draft is refused at its
-        raise, and the press of a card raised before the hold sends nothing and leaves it open. The bugs: a hold that
-        refuses the raise only, so a card of before it still sends the email at a press; or a hold that never lets
-        the send run again once the faults are fixed."""
-        self.draw_proposal()
-        saved = {"accounts": {"support@shop.test": {"refresh_token": "rt", "scopes": [hub.GOOGLE_SCOPES["gmail"]]}}}
-        draft = {"kind": "draft", "account": "support@shop.test", "to": ["alice@example.com"],
-                 "subject": "Invoice update", "text": "Original draft body."}
-        with mock.patch.object(hub, "google_saved", return_value=(saved, None)):
-            with self.assertRaisesRegex(hub.ToolError, "does not send a draft email from a card now"):
-                self.raise_item(options=["Send it", "No"], recommended="Send it", proposal=draft)
-            with mock.patch.object(hub, "NEED_PROPOSAL_SENDS", True):
-                self.raise_item(options=["Send it", "No"], recommended="Send it", proposal=draft)
-        with mock.patch.object(hub, "google_access", return_value="tok"), \
-                mock.patch.object(hub.google, "gmail_send", return_value={"id": "msg-1", "thread": "th-1"}) as held:
-            code, body = self.request("/ui/needs/1", {"request_id": str(uuid.uuid4()), "db": hub.kv_get("db_id"),
-                                                      "choice": 0})
-        self.assertEqual((code, held.call_count), (409, 0), body)
-        self.assertIn("does not send a draft email from a card now", body["error"])
-        self.assertIsNone(self.row(1)["answer"])
-        sends = mock.patch.object(hub, "NEED_PROPOSAL_SENDS", True)     # the send once its faults are fixed
-        sends.start()
-        self.addCleanup(sends.stop)
-        item = self.item(1)
-        self.assertEqual(item["proposal"]["kind"], "draft")
-        self.assertTrue(item["proposal"]["hub_exec"])
-        # AI session refused
-        code, body = self.request("/ui/needs/1", {"request_id": str(uuid.uuid4()), "db": hub.kv_get("db_id"),
-                                                  "choice": 0}, headers=TOOL)
-        self.assertEqual(code, 409, body)
-        # Registered secret in edited proposal_text refused with 422
-        self.register("sk-secret-token-99999")
-        code, body = self.request("/ui/needs/1", {"request_id": str(uuid.uuid4()), "db": hub.kv_get("db_id"),
-                                                  "choice": 0, "proposal_text": "Key is sk-secret-token-99999"})
-        self.assertEqual(code, 422, body)
-        # Clean Google 4xx leaves card open with 502
-        with mock.patch.object(hub, "google_access", return_value="tok"), \
-             mock.patch.object(hub.google, "gmail_send",
-                               side_effect=hub.google.GoogleError("bad recipient", status=400, unknown=False)):
-            code, body = self.request("/ui/needs/1", {"request_id": str(uuid.uuid4()), "db": hub.kv_get("db_id"),
-                                                      "choice": 0})
-        self.assertEqual(code, 502, body)
-        self.assertIsNone(self.row(1)["answer"])
-        # Edited body sends once via google.gmail_send, closes card, and replay never sends twice
-        rid = str(uuid.uuid4())
-        with mock.patch.object(hub, "google_access", return_value="tok"), \
-             mock.patch.object(hub.google, "gmail_send", return_value={"id": "msg-42", "thread": "th-9"}) as send_mock:
-            code, body = self.request("/ui/needs/1", {"request_id": rid, "db": hub.kv_get("db_id"),
-                                                      "choice": 0, "proposal_text": "Edited final body."})
-            self.assertEqual(code, 200, body)
-            self.assertEqual(send_mock.call_count, 1)
-            # Replay same request_id returns 200 replayed without calling gmail_send again
-            code2, body2 = self.request("/ui/needs/1", {"request_id": rid, "db": hub.kv_get("db_id"),
-                                                        "choice": 0, "proposal_text": "Edited final body."})
-            self.assertEqual(code2, 200, body2)
-            self.assertTrue(body2.get("replayed"))
-            self.assertEqual(send_mock.call_count, 1)
-        done = self.item(1)
-        self.assertEqual(done["proposal"]["sent"]["gmail_id"], "msg-42")
-        self.assertTrue(done["proposal"]["sent"]["edited"])
-        self.assertEqual(done["proposal"]["sent"]["text"], "Edited final body.")
-        mgr_msg = hub.q1("SELECT text FROM events WHERE agent='manager' AND kind='say' ORDER BY id DESC LIMIT 1")["text"]
-        self.assertIn("Do not send it again.", mgr_msg)
-        self.assertIn("Edited final body.", mgr_msg)
 
-    def test_while_the_send_is_held_no_draft_reaches_a_card_and_no_answer_reads_as_a_send(self):
-        """The hold of the hub's send of a draft email (NEED_PROPOSAL_SENDS, readers of 3 December 2026) on the paths
-        that its first commit left open: a draft that a question of before the hold carries is refused at the raise;
-        the board, which sends no email, refuses a draft's first option; each answer of a draft card tells its raiser
-        and the asker of its question what the hub did with the email, by the hub's own send record (sent, no known
-        outcome, or not sent by the hub); and only that record answers a press as sent. The bugs: a card that offers a
-        Send which nothing sends, an agent that takes the owner's typed "Send it" for a sent email, a sent email that
-        the asker is not told of, and an agent's own gmail_send record that closes the card as sent."""
-        self.draw_proposal()
-        saved = {"accounts": {"support@shop.test": {"refresh_token": "rt", "scopes": [hub.GOOGLE_SCOPES["gmail"]]}}}
-        draft = {"kind": "draft", "account": "support@shop.test", "to": ["alice@example.com"],
-                 "subject": "Invoice update", "text": "Original draft body."}
-        google = mock.patch.object(hub, "google_saved", return_value=(saved, None))
-        google.start()
-        self.addCleanup(google.stop)
-        team = mock.patch.dict(hub.TEAM["agents"], {"scout": {"role": "worker", "runtime": "claude",
-                                                               "machine": "hub", "reports_to": "manager"}})
+class DraftEmail(Proposal):
+    """The draft email of a Needs-you card, which the hub sends at the owner's press of "Send it" (owner API 1.432).
+    The send is held (NEED_PROPOSAL_SENDS), so each test here turns it on. Google is a stand-in that records each call;
+    google.mime_message is the real one, so the raw that the stand-in gets is what Gmail would get."""
+
+    BOX, TO, BODY = "support@example.com", "Ana <ana@example.com>", "Hello Ana,\n\nYour order leaves on Monday."
+    SEND = ["Send it", "No"]
+
+    def setUp(self):
+        super().setUp()
+        self.draw_proposal(hub.NEED_DRAFT_DRAWN)
+        # in_sent: what Sent holds for the next look; refuse: the fault of each send; during: a call inside a send
+        self.calls, self.drafts, self.in_sent, self.refuse, self.during = [], set(), None, None, None
+        numbers = itertools.count(1)
+
+        def drafted(_access, _raw, thread=None, draft_id=None):
+            draft_id = draft_id or f"r-{next(numbers)}"
+            self.drafts.add(draft_id)
+            return {"draft_id": draft_id, "message_id": "md-1", "thread": thread or "th-new"}
+
+        def sent(_access, raw, thread=None):
+            self.calls.append(("send", raw, thread))
+            during, self.during = self.during, None
+            if during:
+                during()
+            if self.refuse is not None:
+                raise self.refuse
+            return {"id": f"sent-{len(self.sends())}", "thread": thread or "th-new"}
+
+        for target, name, to in (
+                (hub, "NEED_PROPOSAL_SENDS", True), (hub, "google_access", lambda email, service: "access-of-" + email),
+                (hub.google, "gmail_draft", drafted), (hub.google, "gmail_send", sent),
+                (hub.google, "gmail_sent_with", lambda _access, mid: self.calls.append(("look", mid)) or self.in_sent),
+                (hub.google, "gmail_draft_exists", lambda _access, draft_id: draft_id in self.drafts),
+                (hub.google, "gmail_draft_delete", lambda _access, draft_id: self.drafts.discard(draft_id)),
+                (hub.google, "gmail_message", lambda _access, mid: {
+                    "id": mid, "thread": "th-ana", "subject": "Late order", "message_id": "<ana-1@example.com>",
+                    "references": ""})):
+            p = mock.patch.object(target, name, to)
+            p.start()
+            self.addCleanup(p.stop)
+        team = mock.patch.dict(hub.TEAM["agents"], {name: {"role": "worker", "runtime": "claude", "machine": "hub",
+                                                           "reports_to": "manager"} for name in ("scout", "nova")})
         team.start()
         self.addCleanup(team.stop)
-        tid = hub.ins("INSERT INTO tasks(title,details,owner,requester,state,attempt,created) "
-                      "VALUES(?,?,?,?,'working',1,?)", ("Invoice", "Send it", "scout", "manager", hub.now()))
-        old_ctx = getattr(hub.CALL, "context", None)
-        hub.CALL.context = (hub.kv_get("db_id"), f"T-{tid}", "1")
+        looks = mock.patch.dict(hub.W1_SENT, {"flying": set(), "passes": {}})
+        looks.start()
+        self.addCleanup(looks.stop)
+        self.grant("scout", "write")
+        self.task = self.work("scout")
+
+    def grant(self, agent, level, box=None):
+        hub.TEAM["agents"][agent]["google"] = {"gmail": {"account": box or self.BOX, "level": level}}
+
+    def work(self, agent):
+        return hub.ins("INSERT INTO tasks(title,details,owner,requester,state,attempt,created) "
+                       "VALUES('Answer Ana','Her order is late',?,'manager','working',1,?)", (agent, hub.now()))
+
+    def call(self, tool, agent="scout", task=None, **a):
+        """One tool call of a worker from the session of its task."""
+        task, old = task or self.task, getattr(hub.CALL, "context", None)
+        hub.CALL.context = (hub.kv_get("db_id"), f"T-{task}", "1")
         try:
-            with mock.patch.object(hub, "NEED_PROPOSAL_SENDS", True):      # two questions of before the hold
-                for _ in range(2):
-                    hub.t_ask_my_requester("scout", {"task_id": f"T-{tid}", "question": "Send the invoice email?",
-                                                     "proposal": draft})
+            return tool(agent, dict({"task_id": f"T-{task}"}, **a))
         finally:
-            hub.CALL.context = old_ctx
-        old_q, new_q = [r["id"] for r in hub.DB.execute("SELECT id FROM questions ORDER BY id")][-2:]
-        self.assertIn("does not send from a card now",
-                      hub.need_proposal_summary(hub.q1("SELECT proposal FROM questions WHERE id=?", (new_q,))[0]))
-        with self.assertRaisesRegex(hub.ToolError, f"Q-{new_q} carries a draft email from scout"):
-            self.raise_item(question_id=f"Q-{new_q}", options=["Send it", "No"], recommended="Send it")
-        with mock.patch.object(hub, "NEED_PROPOSAL_SENDS", True):               # cards of before the hold
-            self.raise_item(question_id=f"Q-{old_q}", options=["Send it", "No"], recommended="Send it")
-            for title in ("Send the invoice?", "Send the reminder?", "Send the receipt?", "Send the quote?"):
-                self.raise_item(title=title, options=["Send it", "No"], recommended="Send it", proposal=draft)
-        asked, typed, board, other, sending = [
-            r["id"] for r in hub.DB.execute("SELECT id FROM needs WHERE proposal IS NOT NULL ORDER BY id")]
+            hub.CALL.context = old
 
-        def receipt(nid, agent, rec):
-            hub.DB.execute("INSERT INTO tool_commands(agent, request_id, tool, digest, receipt, created) "
-                           "VALUES(?,?,?,?,?,?)", (agent, f"need-proposal-{nid}", "gmail_send", "d", json.dumps(rec),
-                                                   hub.now()))
+    def write(self, body=None, agent="scout", task=None, **a):
+        """The worker's gmail_draft: its Draft ID."""
+        text = self.call(hub.t_gmail_draft, agent, task, **dict(
+            {"to": [self.TO], "subject": "Your order", "body": body or self.BODY, "request_id": str(uuid.uuid4())}, **a))
+        return re.search(r"Draft ID (\S+),", text).group(1)
 
-        def last(agent):
-            return hub.q1("SELECT text FROM events WHERE agent=? AND kind='say' ORDER BY id DESC LIMIT 1",
-                          (agent,))["text"]
+    def ask(self, draft, agent="scout", task=None, **more):
+        """The worker's question with that draft: its id."""
+        self.call(hub.t_ask_my_requester, agent, task, question="Shall the email to Ana go?",
+                  proposal=dict({"kind": "draft", "draft": draft}, **more))
+        return hub.q1("SELECT MAX(id) m FROM questions")["m"]
 
-        def answer(nid, **fields):
-            return self.request(f"/ui/needs/{nid}", dict({"request_id": str(uuid.uuid4()), "db": hub.kv_get("db_id")},
-                                                         **fields))
+    def card(self, draft=None, **more):
+        """A card of the owner's with a draft email of scout's: (the Draft ID, the question's id, the card's id)."""
+        draft = draft or self.write()
+        qid = self.ask(draft)
+        if hub.q1("SELECT 1 FROM needs WHERE answer IS NULL"):
+            more = dict(more, also="It is another email.")
+        self.raise_item(**dict({"question_id": f"Q-{qid}", "options": self.SEND, "recommended": "Send it"}, **more))
+        return draft, qid, hub.q1("SELECT MAX(id) m FROM needs")["m"]
 
-        sent = {"state": "sent", "gmail_id": "msg-7", "account": "support@shop.test", "to": ["alice@example.com"],
-                "edited": False, "text": "Original draft body."}
-        with mock.patch.object(hub.google, "gmail_send") as send:
-            # the hub's own record of a send of before the hold, whose answer did not commit: the press answers it as
-            # sent, and the asker of the card's question reads it too
-            receipt(asked, "manager", {"state": "done", "proposal_sent": sent})
-            code, body = answer(asked, choice=0)
-            self.assertEqual((code, send.call_count), (200, 0), body)
-            self.assertIn("The hub already sent this email", last("manager"))
-            self.assertIn("The hub already sent this email", last("scout"))
-            # an agent's own gmail_send under the card's request_id is no send of the hub's, and neither is a record
-            # of the raiser's with no proposal_sent of the hub's: the press is held
-            receipt(other, "scout", {"state": "done", "text": "Sent", "proposal_sent": sent})
-            receipt(other, "manager", {"state": "done", "text": "Sent"})
-            code, body = answer(other, choice=0)
-            self.assertEqual((code, send.call_count), (409, 0), body)
-            self.assertIn("does not send a draft email from a card now", body["error"])
-            self.assertIsNone(self.row(other)["answer"])
-            # his typed words, the recommended option's own: the agent reads that the hub did not send it
-            code, body = answer(typed, answer="Send it")
-            self.assertEqual((code, send.call_count), (200, 0), body)
-            self.assertIn("The hub did not send the draft email of this card", last("manager"))
-            # a send of the hub's with no known outcome is never "not sent"
-            receipt(sending, "manager", {"state": "sending"})
-            code, body = answer(sending, choice=1)
-            self.assertEqual(code, 200, body)
-            self.assertIn("has no known outcome", last("manager"))
-            # the board sends no email: its press of the first option is refused, and the card stays open
-            self.assertEqual(Board.form(self, f"/needs/{board}", {"choice": "0"}), 303)
-            self.assertIsNone(self.row(board)["answer"])
-            self.assertEqual(Board.form(self, f"/needs/{board}", {"choice": "1"}), 303)
-            self.assertEqual(self.row(board)["answer"], "No")
-            self.assertEqual(send.call_count, 0)
-        self.assertIn("The hub did not send the draft email of this card", last("manager"))
+    def press(self, nid, rid=None, headers=None, **fields):
+        """The owner's press of "Send it" in an app (or another answer, by `fields`): (status, answer)."""
+        return self.request(f"/ui/needs/{nid}", dict({"request_id": rid or str(uuid.uuid4()), "db": hub.kv_get("db_id")},
+                                                     **(fields if {"answer", "choice"} & set(fields) else
+                                                        dict(fields, choice=0))), headers=headers)
+
+    def sends(self):
+        return [c for c in self.calls if c[0] == "send"]
+
+    def mail(self):
+        """The one email that went to Gmail, as Gmail reads it, and its text."""
+        self.assertEqual(len(self.sends()), 1)
+        got = email.message_from_bytes(base64.urlsafe_b64decode(self.sends()[0][1]), policy=email.policy.default)
+        return got, got.get_content().replace("\r\n", "\n").rstrip("\n")
+
+    def told(self, agent, words):
+        return [e["text"] for e in hub.q("SELECT text FROM events WHERE agent=? AND text LIKE ? ORDER BY id",
+                                         (agent, f"%{words}%"))]
+
+    def refused(self, call, words):
+        with self.assertRaisesRegex(hub.ToolError, words):
+            call()
+
+    def test_one_press_sends_the_email_that_the_card_shows_once_and_tells_both_agents(self):
+        """The card shows the hub's own text of the agent's draft, a press of "Send it" sends exactly that from the
+        mailbox and in the thread of the email that it answers, the card's answer and the question's say that it went,
+        the draft leaves Drafts, and the same press again sends nothing and answers as the first. The bugs: an app that
+        repeats its press after a lost answer sends the customer two emails; an agent that was not told of the send
+        sends it again; an email outside its thread."""
+        draft, qid, nid = self.card(self.write(reply_to="m-ana", subject=""))
+        self.assertEqual(self.item(nid)["proposal"], {
+            "kind": "draft", "hub_exec": True, "account": self.BOX, "to": [self.TO],
+            "subject": "Re: Late order", "text": self.BODY})
+        rid = str(uuid.uuid4())
+        for replayed in (False, True):
+            code, body = self.press(nid, rid)
+            self.assertEqual((code, body.get("replayed"), body.get("chosen")), (200, replayed, 0), body)
+        mail, text = self.mail()
+        self.assertEqual((mail["From"], mail["To"], mail["Cc"], mail["Subject"], mail["In-Reply-To"], text,
+                          self.sends()[0][2]),
+                         (self.BOX, self.TO, None, "Re: Late order", "<ana-1@example.com>", self.BODY, "th-ana"))
+        self.assertEqual((self.row(nid)["answer"], self.row(nid)["chosen"], draft in self.drafts),
+                         ("Send it", 0, False))
+        self.assertEqual(self.item(nid)["proposal"]["sent"], {
+            "state": "sent", "gmail_id": "sent-1", "thread": "th-ana", "account": self.BOX, "to": [self.TO],
+            "edited": False, "text": self.BODY})
+        self.assertIsNotNone(hub.q1("SELECT answer FROM questions WHERE id=?", (qid,))["answer"])
+        for agent in ("manager", "scout"):
+            self.assertEqual(len(self.told(agent, "The hub already sent this email")), 1, agent)
+
+    def test_only_the_agents_own_newest_draft_in_its_own_mailbox_goes_on_a_card(self):
+        """What a question can propose as an email: the Draft ID of the asker's own newest gmail_draft, with no Bcc, in
+        the mailbox that it holds now, and no field beside it. The bugs: an agent with no grant, or with a grant of
+        reading, gets an email out of the owner's mailbox by his press; a Bcc that no app shows goes out; an agent that
+        proposes another agent's draft; a text that the agent gives beside the draft stands on the card."""
+        draft = self.write()
+        self.refused(lambda: self.ask(draft, text="Hello"), "nothing else")
+        self.refused(lambda: self.ask(self.write(bcc=["hidden@example.com"])), "no Bcc")
+        self.refused(lambda: self.ask(self.write(body="x" * (hub.PROPOSAL_TEXT_MAX + 1))), "too long for a card")
+        theirs = self.work("nova")
+        self.grant("nova", "write")
+        self.refused(lambda: self.ask(draft, "nova", theirs), "your newest gmail_draft")
+        self.grant("scout", "read")
+        self.refused(lambda: self.ask(draft), "You hold Gmail read")
+        self.grant("scout", "write", "sales@example.com")
+        self.refused(lambda: self.ask(draft), "your newest gmail_draft")
+        self.grant("scout", "write")
+        self.refused(lambda: self.raise_item(options=self.SEND, proposal={"kind": "draft", "draft": draft}),
+                     "no draft is yours to propose")        # the manager holds no mailbox
+        self.assertEqual(hub.q1("SELECT COUNT(*) n FROM questions")["n"], 0)
+        # over a chat's own bound (DRAFT_CHARS_MOST), and within the card's
+        self.assertTrue(self.ask(self.write(body="x" * hub.PROPOSAL_TEXT_MAX)))
+
+    def test_a_session_that_works_for_a_person_proposes_no_email_to_the_owner(self):
+        """Nor does another session of the agent propose what that one wrote, and each refusal names only a route that is
+        there, and none around the rule. Bug: a stranger writes to an agent, so chooses the recipient and the text of an
+        email, and the owner's press sends it from a card that does not say for whom the session works; also after the
+        owner blocked them."""
+        t0 = hub.now()
+        for blocked in (None, t0):
+            person = hub.ins("INSERT INTO people(name,role,blocked,added) VALUES('Ana','customer',?,?)", (blocked, t0))
+            chat = hub.ins("INSERT INTO conversations(person,agent,account,chat,state,created,last) VALUES(?,'scout',"
+                           "'whatsapp-scout',?,'open',?,?)", (person, f"34600{person}@s.whatsapp.net", t0, t0))
+            task = self.work("scout")
+            hub.q("UPDATE tasks SET source_conversation=? WHERE id=?", (chat, task))
+            draft = self.write(task=task)
+            self.refused(lambda: self.ask(draft, task=task), "works for a person.*the owner can send it there. Nothing")
+            self.refused(lambda: self.ask(draft), "cannot go on .* the owner can send it there. Nothing")
+        self.grant("scout", "send")
+        with mock.patch.object(hub, "send_held", lambda: True):
+            self.refused(lambda: self.ask(draft, task=task), "the owner can send it there. Nothing")    # still blocked
+            with mock.patch.object(hub, "mail_reaches", lambda *_: True):
+                self.refused(lambda: self.ask(draft, task=task), "with message_contact")
+
+    def test_only_an_app_that_shows_the_email_sends_it(self):
+        """The owner adds a phone with an older app after the raise: its press sends nothing and says where to press, a
+        repeat of that press sends nothing after the phone's update, and a new press then sends. The computer's press is
+        refused the same way after it went back to an older app. The lock screen's notice of the card has no "Send it",
+        and the card takes no spoken answer. Bug: an email goes out that the owner did not see."""
+        nid, rid = self.card()[2], str(uuid.uuid4())
+        seal = base64.b64encode(SEAL_KEY).decode()
+        notice = json.loads(push.open_sealed(SEAL_KEY, base64.b64decode(
+            hub.ping_payload(self.row(nid), "test-generation", seal=seal)["sealed"])))
+        self.assertEqual((notice["need"], "options" in notice, self.item(nid)["voice"]), (nid, False, False))
+        self.draw_proposal()
+        self.assertEqual(self.press(nid), (409, {"error": hub.NEED_DRAFT_UNSEEN}))
+
+        def phone(rid):
+            return hub.phone_submit({"request_id": rid, "db": hub.kv_get("db_id"), "choice": 0},
+                                    "founderizer-ios/1/test", need_id=nid, address="100.64.0.9", device="phone-1")
+
+        hub.q("INSERT INTO owner_devices(device,sha256,created) VALUES('phone-1',?,?)", ("a" * 64, hub.now()))
+        with mock.patch.dict(hub.TEAM, {"owner_devices": {"phone-1": {"label": "Phone", "address": "100.64.0.9"}}}):
+            self.assertEqual(phone(rid), (409, {"error": hub.NEED_DRAFT_UNSEEN}))
+            hub.draws_heard(hub.device_app("phone-1"), "a" * 64, f"{hub.NEED_PROPOSAL},{hub.NEED_DRAFT_DRAWN}")
+            self.assertEqual((phone(rid), self.sends()), ((409, {"error": hub.NEED_DRAFT_UNSEEN}), []))
+            self.assertEqual((phone(str(uuid.uuid4()))[0], len(self.sends())), (200, 1))
+
+    def test_only_the_option_send_it_sends(self):
+        """"Send it" is the first option of a card with an email, exactly, and its press alone sends: another option and
+        typed words send nothing, and the agents read that. The bugs: "No, wait" as the first option sends the email; an
+        agent that takes the owner's typed "Send it" for a sent email."""
+        _, qid, nid = self.card()
+        for options in (["No, wait", "Send it"], ["Send", "No"]):
+            self.refused(lambda: self.raise_item(question_id=f"Q-{qid}", options=options, replaces=f"N-{nid}"),
+                         "is \"Send it\", exactly")
+        typed = self.card()[2]
+        self.assertEqual((self.press(nid, choice=1)[0], self.press(typed, answer="Send it")[0]), (200, 200))
+        self.assertEqual((self.sends(), self.row(nid)["answer"], self.row(typed)["answer"]), ([], "No", "Send it"))
+        for agent in ("manager", "scout"):
+            self.assertEqual(len(self.told(agent, "The hub did not send the draft email of this card")), 2, agent)
+
+    def test_a_press_that_a_check_refuses_sends_nothing_and_leaves_the_card_open(self):
+        """Each check of the press comes before Google: whose hand it is, the files, the grant, the text on the card, the
+        agent's hold, the daily limit, and a login. The card stays open, its raiser reads each new reason once, and a
+        repeat of a refused press gets the same words after the reason is gone. The bugs: the send before the check, so
+        that the owner reads "not sent" of an email that went; an email that the agent changed after the owner read it;
+        a session that sends in the owner's name; a message of the hub's at each press; an app repeats a press of
+        yesterday, which the daily limit refused, and the email goes out."""
+        draft, _, nid = self.card()
+        refused = []
+
+        def no(words, status=409, **press):
+            rid = str(uuid.uuid4())
+            code, body = self.press(nid, rid, **press)
+            self.assertEqual((code, self.sends(), self.row(nid)["answer"]), (status, [], None), body)
+            self.assertRegex(body["error"], words)
+            if status == 409:
+                refused.append((rid, (code, body)))
+
+        no("Only Founderizer on the owner's computer or phone", headers=TOOL)
+        self.assertEqual(Board.form(self, f"/needs/{nid}", {"choice": "0"}), 303)
+        self.assertIsNone(self.row(nid)["answer"])
+        self.grant("scout", "read")
+        for _ in range(2):
+            no("does not hold the mailbox")
+        self.assertEqual(len(self.told("manager", "the hub sent nothing")), 1)
+        self.grant("scout", "write")
+        with mock.patch.object(hub, "gmail_send_limit", lambda: 1), \
+                mock.patch.object(hub, "gmail_sends_today", lambda agent: 1):
+            no("the daily limit")
+        hold = hub.ins("INSERT INTO outcomes(task,attempt,hold,tool_call_id,title,kind,state,created) VALUES "
+                       "(?,1,0,'call-1','An email','other','unknown',?)", (self.task, hub.now()))
+        no("what an earlier action did")
+        hub.q("DELETE FROM outcomes WHERE id=?", (hold,))
+        hub.q("UPDATE tasks SET state=? WHERE id=?", (hub.TERMINAL[0], self.task))      # a card of several askers stays
+        no("its question waits no more")
+        hub.q("UPDATE tasks SET state='working' WHERE id=?", (self.task,))
+        self.register("sk-secret-token-99999")
+        no("login", status=422, proposal_text="The key is sk-secret-token-99999")
+        with mock.patch.object(hub, "NEED_PROPOSAL_SENDS", False):
+            no("does not send a draft email from a card now")
+        form = self.row(nid)["proposal"]        # a card of before 4 December 2026: the email's fields, and no draft
+        hub.q("UPDATE needs SET proposal=json_remove(proposal, '$.hub') WHERE id=?", (nid,))
+        no("does not send a draft email from a card now")
+        hub.q("UPDATE needs SET proposal=? WHERE id=?", (form, nid))
+        for rid, said in refused:
+            self.assertEqual((self.press(nid, rid), self.sends()), (said, []))
+        self.write("Hello Ana, we close the shop.", draft_id=draft)
+        no("changed the email after this card showed it")
+        self.assertEqual(len(self.told("manager", "the hub sent nothing")), 5)
+
+    def test_while_the_email_goes_out_the_same_press_waits_and_nothing_else_takes_effect(self):
+        """During the send, the same press again waits and then answers as the first one; another press, another answer,
+        Later, its undo, withdraw_need, a replace and the manager's own answer of the question are refused with words
+        that say why. The bugs: the app's repeat sends a second email or reads as refused; the owner's "No" on his phone
+        closes the card as no while the email goes out; a replace leaves an open card with the same email."""
+        _, qid, nid = self.card()
+        got, waits, rid, real = {}, threading.Event(), str(uuid.uuid4()), hub.need_draft_before
+        again = threading.Thread(target=lambda: got.update(again=self.press(nid, rid)))
+
+        def before(*args):
+            said = real(*args)
+            if isinstance(said, dict) and "wait" in said:
+                waits.set()
+            return said
+
+        def meanwhile():
+            for name, fields in (("press", {}), ("no", {"choice": 1}), ("words", {"answer": "Wait"}),
+                                 ("edit", {"rid": rid, "proposal_text": "Other words"})):
+                got[name] = self.press(nid, **fields)
+            got["board"] = Board.form(self, f"/needs/{nid}", {"choice": "1"})
+            for name, until in (("later", hub.now() + 3600), ("undo", None)):
+                got[name] = Later.set_later(self, nid, until)
+            for name, call in (
+                    ("withdraw", lambda: hub.t_withdraw_need("manager", {"need": f"N-{nid}", "why": "Not needed."})),
+                    ("replace", lambda: self.raise_item(question_id=f"Q-{qid}", options=self.SEND,
+                                                        replaces=f"N-{nid}")),
+                    ("answer", lambda: hub.t_answer("manager", {"question_id": f"Q-{qid}", "text": "No."}))):
+                try:
+                    got[name] = call()
+                except hub.ToolError as e:
+                    got[name] = str(e)
+            got["open"] = self.row(nid)["answer"], self.row(nid)["later_until"]
+            again.start()
+            got["waits"] = waits.wait(30)
+
+        self.during = meanwhile
+        with mock.patch.object(hub, "need_draft_before", before):
+            first = self.press(nid, rid)
+            again.join(30)
+        self.assertEqual((first[0], got["waits"], got["again"][0], got["again"][1]["replayed"], len(self.sends())),
+                         (200, True, 200, True, 1), got)
+        for name in ("press", "no", "words", "edit", "later", "undo"):
+            self.assertEqual((got[name][0], got[name][1].get("error")), (409, hub.NEED_DRAFT_GOING), name)
+        for name in ("withdraw", "replace", "answer"):
+            self.assertIn("its email is going out now", got[name])
+        self.assertEqual((got["open"], self.row(nid)["answer"]), ((None, None), "Send it"))
+
+    def test_one_draft_has_one_send_through_any_card(self):
+        """Two cards with one draft send it once, an agent's own gmail_send cannot use the hub's key, and after a restore
+        of the hub's records a press finds the email in Sent and sends nothing. The bugs: the customer gets the email
+        once for each card; an agent that takes the key first, so that the press finds a "sent" that never went; a
+        second email after a restore."""
+        draft, qid, nid = self.card()
+        other = self.card(draft)[2]
+        before = [tuple(r) for r in hub.q("SELECT * FROM questions")], [tuple(r) for r in hub.q("SELECT * FROM needs")]
+        self.assertEqual(self.press(nid)[0], 200)
+        code, body = self.press(other)
+        self.assertEqual((code, len(self.sends()), self.row(other)["answer"]), (409, 1, None), body)
+        self.refused(lambda: self.ask(draft), "went out already")
+        key = hub.q1("SELECT request_id FROM tool_commands WHERE tool='gmail_send'")["request_id"]
+        self.refused(lambda: hub.request_ref({"request_id": key}), "request_id")
+        # the records of before the press come back, and Drafts and Sent are as the send left them
+        with hub.LOCK, hub.transaction():
+            hub.DB.execute("DELETE FROM tool_commands WHERE tool='gmail_send'")
+            hub.DB.execute("DELETE FROM ui_requests")
+            for table, rows in zip(("questions", "needs"), before):
+                hub.DB.execute(f"DELETE FROM {table}")
+                hub.DB.executemany(f"INSERT INTO {table} VALUES({','.join('?' * len(rows[0]))})", rows)
+        self.in_sent = "sent-1"
+        code, body = self.press(nid)
+        self.assertEqual((code, len(self.sends()), self.row(nid)["answer"]), (409, 1, None), body)
+        self.assertIn("its draft is gone from Drafts", body["error"])
+        self.drafts.add(draft)                              # as after a send whose delete of the draft failed
+        code, body = self.press(nid)
+        self.assertEqual((code, len(self.sends())), (200, 1), body)
+        self.assertEqual({c[1] for c in self.calls if c[0] == "look"}, {self.mail()[0]["Message-ID"]})
+        self.assertEqual(self.item(nid)["proposal"]["sent"]["gmail_id"], "sent-1")
+
+    def test_what_google_refuses_leaves_the_card_open_and_only_a_new_press_tries_again(self):
+        """A definite refusal of Google: the press gets 409 (an app sends a 5xx again by itself), the card stays open
+        with nothing recorded as sent, its raiser reads why, the same press again gets the same words and sends
+        nothing, and a new press sends. The bugs: an email that goes out at a repeat which nobody pressed, after the
+        owner read that it did not go; a card that says sent; a card whose email can never go."""
+        _, _, nid = self.card()
+        self.refuse, rid = hub.google.GoogleError("Google answered 400", 400, "invalidArgument"), str(uuid.uuid4())
+        first = self.press(nid, rid)
+        self.assertEqual((first[0], self.row(nid)["answer"]), (409, None), first)
+        self.assertIn("The card stays open", first[1]["error"])
+        self.assertNotIn("sent", self.item(nid)["proposal"])
+        self.assertEqual(len(self.told("manager", "the hub sent nothing")), 1)
+        self.refuse = None
+        self.assertEqual((self.press(nid, rid), len(self.sends())), (first, 1))
+        self.assertEqual((self.press(nid)[0], len(self.sends()), self.row(nid)["answer"]), (200, 2, "Send it"))
+
+    def test_an_email_with_no_known_outcome_answers_the_card_and_the_hub_looks_in_sent(self):
+        """Google's answer is lost: the card is answered, both agents read that they look in Sent before anything sends
+        it again, and no other press sends it. Then the hub looks in Sent itself, also while the task runs, and tells
+        both what it found. The bugs: a second email to the customer; an agent that says "sent" of an email that never
+        went; a task that waits for ever for an outcome that nobody looks up."""
+        with mock.patch.object(hub, "w1_sent_start", hub.w1_sent_look):
+            for found, words, state in (("sent-9", "it went out", "sent"), (None, "it did not go out", "not_sent")):
+                draft, _, nid = self.card()
+                self.refuse, self.in_sent = hub.google.GoogleError("lost", unknown=True), None
+                self.assertEqual((self.press(nid)[0], self.row(nid)["answer"]), (200, "Send it"))
+                self.assertEqual(self.item(nid)["proposal"]["sent"]["state"], "unknown")
+                for agent in ("manager", "scout"):
+                    self.assertIn("Look in Sent before anything sends it again", self.told(agent, "Look in Sent")[-1])
+                self.refused(lambda: self.ask(draft), "went out already")
+                self.refuse, self.in_sent = None, found
+                for _ in range(hub.W1_SENT_PASSES[3]):
+                    hub.w1_sent_sweep(hub.now())
+                for agent in ("manager", "scout"):
+                    self.assertEqual(len(self.told(agent, f"email of N-{nid} %{words}")), 1, (agent, found))
+                sent = self.item(nid)["proposal"]["sent"]
+                self.assertEqual((sent["state"], "does not hold it" in sent.get("error", "")), (state, not found))
+                self.assertFalse(hub.draft_task_held(self.task))
+                self.drafts.clear()
+        self.assertEqual(len(self.sends()), 2)
+
+    def test_each_way_that_settles_a_lost_email_ends_its_card(self):
+        """The asker, the owner or the last look of the hub records what became of an email with no known outcome: the
+        card, the receipt of the send and the other agent say the same at once. After "it did not go", the draft still
+        has no other send, on a card or as a person's. The bugs: the asker finds out before the hub does, and the
+        owner's card says "unknown" for ever and the manager waits for a word that never comes; the asker did not see
+        the email in Sent, and a person's Send of the same draft sends it a second time."""
+        def lost():
+            draft, _, nid = self.card()
+            self.refuse = hub.google.GoogleError("lost", unknown=True)
+            self.assertEqual((self.press(nid)[0], self.item(nid)["proposal"]["sent"]["state"]), (200, "unknown"))
+            return draft, nid, hub.q1("SELECT id FROM outcomes WHERE state='unknown'")["id"]
+
+        def ended(nid, state, receipt, words, *agents):
+            got = hub.q1("SELECT receipt FROM tool_commands WHERE tool='gmail_send' ORDER BY created DESC LIMIT 1")
+            self.assertEqual((self.item(nid)["proposal"]["sent"]["state"], json.loads(got["receipt"])["state"]),
+                             (state, receipt))
+            self.assertEqual([a for a in ("manager", "scout") if self.told(a, f"email of N-{nid} %{words}")],
+                             list(agents))
+
+        draft, nid, outcome = lost()
+        self.call(hub.t_resolve_outcome, outcome_id=f"O-{outcome}", finding="not_done", evidence="Not in Sent.")
+        ended(nid, "not_sent", "unknown", "it did not go out (scout recorded it)", "manager")
+        self.refused(lambda: self.ask(draft), "went out already")
+        self.grant("scout", "send")
+        with hub.LOCK:
+            self.refused(lambda: hub.draft_offer("scout", draft), "went out already")
+        _, nid, outcome = lost()
+        code, body = self.request(f"/ui/outcomes/{outcome}", {
+            "request_id": str(uuid.uuid4()), "db": hub.kv_get("db_id"), "finding": "done"})
+        self.assertEqual(code, 200, body)
+        ended(nid, "sent", "done", "it went out (the owner recorded it)", "manager", "scout")
+        draft, nid, outcome = lost()
+        hub.W1_SENT["passes"][outcome] = hub.W1_SENT_PASSES[-1]
+        with mock.patch.object(hub, "w1_sent_decide", side_effect=OSError), mock.patch.object(hub, "print_fault"):
+            hub.w1_sent_sweep(hub.now())
+        ended(nid, "unknown", "unknown", "could not find out whether it went", "manager", "scout")
+        self.refused(lambda: self.ask(draft), "went out already")
+
+    def test_a_stop_of_the_hub_in_a_send_leaves_no_card_that_waits(self):
+        """The start of the hub settles a press whose send a stop cut: one that no thread claimed did not go, so its
+        card is open again and a new press sends; one that was claimed, or that a restore brought back, can have gone,
+        so its card is answered and both agents read that. A fault of the hub before the send or at the end's own record
+        settles the same way at the press's repeat. The bugs: a card that is "going out" for ever, which nobody can
+        answer; a second email after a restart; a repeat that sends with no check of what changed since."""
+        cards = []
+        for claimed, restored, answer in ((False, False, None), (True, False, "Send it"), (False, True, "Send it")):
+            nid = self.card()[2]
+            with mock.patch.object(hub, "need_draft_send", lambda *_: (503, {"error": "the hub stops here"})):
+                self.assertEqual(self.press(nid)[0], 503)
+            hub.NEED_DRAFTS.clear()                         # a new process
+            if claimed:
+                with hub.transaction():
+                    self.assertTrue(hub.draft_claim_rows("scout", hub.need_draft(self.row(nid))["key"]))
+            hub.settle_stopped_calls(restored=restored)
+            self.assertEqual((self.row(nid)["answer"], self.sends()), (answer, []), (claimed, restored))
+            self.assertEqual(len(self.told("scout", "Look in Sent before anything sends it again")), len(cards))
+            hub.q("UPDATE outcomes SET state='not_done'")
+            cards.append(nid)
+        self.assertEqual((self.press(cards[0])[0], len(self.sends())), (200, 1))
+        # no room on the disk for the end's record: the press has no answer, and its repeat settles the card
+        cards.append(self.card()[2])
+        rid, ask = str(uuid.uuid4()), {"db": hub.kv_get("db_id"), "choice": 0}
+        with mock.patch.object(hub, "need_draft_end_rows", side_effect=OSError(28, "No space left on device")), \
+                mock.patch.object(hub, "print_fault"), self.assertRaises(OSError):
+            hub.phone_submit(dict(ask, request_id=rid), "founderizer-swift/1/test", need_id=cards[3], device=None)
+        self.assertEqual((self.press(cards[3], rid)[0], len(self.sends())), (200, 2))
+        self.assertEqual(self.item(cards[3])["proposal"]["sent"]["state"], "unknown")
+        hub.q("UPDATE outcomes SET state='not_done'")
+        nid, rid = self.card()[2], str(uuid.uuid4())
+        with mock.patch.object(hub, "draft_claim_rows", side_effect=OSError(28, "No space left on device")), \
+                self.assertRaises(OSError):
+            hub.phone_submit(dict(ask, request_id=rid), "founderizer-swift/1/test", need_id=nid, device=None)
+        for _ in range(2):
+            self.assertEqual((self.press(nid, rid)[0], len(self.sends()), self.row(nid)["answer"]), (409, 2, None))
+        self.assertEqual((self.press(nid)[0], len(self.sends())), (200, 3))
+
+    def test_the_owners_edit_is_the_text_that_goes_out(self):
+        """The owner changes the text and presses Send it: that text goes out, once, with no hidden character, and both
+        agents read it, and that the draft is still in Drafts when the hub could not delete it; a repeat of the press
+        with other words is refused, and so is an edit with no words. The bugs: the agent's text goes out in place of
+        the owner's, also after the owner deleted all of it; hidden characters of a paste go to the customer; the agent
+        answers the customer from a text that never went."""
+        _, _, nid = self.card()
+        rid = str(uuid.uuid4())
+        for text in ("", " \r\n ", "\u200b"):
+            self.assertEqual((self.press(nid, proposal_text=text)[0], self.sends(), self.row(nid)["answer"]),
+                             (400, [], None), repr(text))
+        with mock.patch.object(hub.google, "gmail_draft_delete", side_effect=hub.google.GoogleError("No answer")):
+            self.assertEqual(self.press(nid, rid, proposal_text="Hello Ana,\r\n\r\nIt leaves\u200b on Friday.")[0], 200)
+        self.assertEqual(self.mail()[1], "Hello Ana,\n\nIt leaves on Friday.")
+        self.assertTrue(self.item(nid)["proposal"]["sent"]["edited"])
+        for agent in ("manager", "scout"):
+            self.assertEqual(len(self.told(agent, "Its draft stays in Drafts%It leaves on Friday.")), 1, agent)
+        self.assertEqual(self.press(nid, rid, proposal_text="Other words")[0], 409)
+        self.assertEqual((self.press(nid, rid, proposal_text="Hello Ana,\n\nIt leaves on Friday.")[0],
+                          len(self.sends())), (200, 1))
+
+    def test_a_task_that_ends_while_the_email_goes_out_does_not_hide_the_send(self):
+        """The manager cancels the asker's task during the send, which closes the card: the card's answer is the owner's
+        press all the same, and the manager reads that the email went. Bug: a card that says "Closed" of an email that
+        the owner sent, and a manager that asks for it again."""
+        _, _, nid = self.card()
+        self.during = lambda: hub.t_cancel_task("manager", {"task_id": f"T-{self.task}", "reason": "Not needed."})
+        self.assertEqual((self.press(nid)[0], len(self.sends())), (200, 1))
+        self.assertEqual((self.row(nid)["answer"], self.row(nid)["answered_by"]), ("Send it", None))
+        self.assertEqual(len(self.told("manager", "The hub already sent this email")), 1)
+
+    def test_while_the_hub_does_not_send_it_no_draft_email_reaches_a_card(self):
+        """With the switch off, or while one of the owner's apps does not show the email, the two tools do not name the
+        kind, an ask with a draft is refused, and so is the raise of a question from before. With both, only an agent
+        that can make a draft reads of it. The bugs: an agent spends a question on an email that the hub refuses; after
+        the switch went off again, a question of before gives the owner a card whose "Send it" never sends."""
+        draft = self.write()
+        qid = self.ask(draft)
+        for on, shown in ((True, True), (False, True), (True, False)):
+            self.draw_proposal(*([hub.NEED_DRAFT_DRAWN] if shown else []))
+            with mock.patch.object(hub, "NEED_PROPOSAL_SENDS", on):
+                for agent, name, words in (("scout", "ask_my_requester", "gmail_draft"),
+                                           ("nova", "ask_my_requester", None),
+                                           ("manager", "raise_needs_you", "Send it")):
+                    tool = next(t for t in hub.tools_for(agent) if t["name"] == name)
+                    self.assertEqual((words or "gmail_draft") in tool["inputSchema"]["properties"]["proposal"][
+                        "description"], bool(on and shown and words), (agent, on, shown))
+                if not (on and shown):
+                    self.refused(lambda: self.ask(draft), "does not send a draft email from a card now")
+                    self.refused(lambda: self.raise_item(question_id=f"Q-{qid}", options=self.SEND),
+                                 f"Q-{qid} carries a draft email from scout")

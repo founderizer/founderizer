@@ -4040,7 +4040,9 @@ APP_DRAWS = {"need_pictures": "pictures as the options of a Needs-you item",    
              "machine_update_keyed": "a machine update that fetches the configuration with the agent's key",
              "need_steps": "steps on a Needs-you item",         # owner API 1.404: two or three questions, one card
              "pages": "interactive artifacts that an agent keeps",   # artifacts stage 1, piece 1 step A (dormant)
-             "need_proposal": "a proposal box on a Needs-you item"}  # owner API 1.432: draft email or change diff
+             "need_proposal": "a proposal box on a Needs-you item",  # owner API 1.432: draft email or change diff
+             # not need_proposal: the apps of 2 December 2026 say that one, with the layout for which the send is held
+             "need_proposal_send": "the whole email of a Needs-you item wherever its Send it can be pressed"}
 DRAWS_NAME = re.compile(r"[a-z_]{1,40}")
 DRAWS_NAMES_MOST = 16           # names in one header
 DRAWS_CHARS = 512               # characters of one header
@@ -4175,14 +4177,16 @@ def pages_open():
     return bool(held and held.get("sha256") and computer_draws("pages"))
 
 
-def computer_draws(name):
+def computer_draws(name, device=None):
     """True only while the app on the owner's computer said that it draws `name`, with its key of now and in this
     generation (app_not_drawing, for the computer alone): what only the Mac does, such as the owner key's signature at
-    the press of a key's Give (need_give_key_refusal). read_rows only."""
-    held = owner_key()
-    key = "" if held is None else (held["sha256"] or None)
+    the press of a key's Give (need_give_key_refusal). device: the app of that enrolled owner device in its place, for
+    a press that only an app which shows the thing may make (need_draft_hand). read_rows only."""
+    held = owner_key() if device is None else read_row("SELECT sha256 FROM owner_devices WHERE device=?", (device,))
+    key = (held["sha256"] or None) if held else "" if device is None else None
     generation = read_row("SELECT v FROM kv WHERE k='db_id'")
-    row = read_row("SELECT key, db, names FROM app_draws WHERE app=?", (DRAWS_COMPUTER,))
+    row = read_row("SELECT key, db, names FROM app_draws WHERE app=?",
+                   (DRAWS_COMPUTER if device is None else device_app(device),))
     said = draws_row(row) if row else None
     return bool(said and key is not None and generation and said[:2] == (key, generation["v"]) and name in said[2])
 
@@ -4435,9 +4439,10 @@ def ping_payload(need, generation, seal=None, badge=None, reply=None):
     # owner API 1.404: and none for a card with steps, whose options are step 1's: a press of one that goes on would be
     # refused, and a tap opens the card at its first question
     stepped = "step_list" in need.keys() and need["step_list"]
+    # owner API 1.432: and none for a card with a draft email, whose "Send it" sends a text that a notice does not show
     if 2 <= len(options) <= NEED_OPTIONS_MAX and all(len(o) <= PUSH_BUTTON for o in options) \
             and scrub(options) == options and need_give_view(need) is None and not door_run and not pictured \
-            and not on_mac and not stepped:
+            and not on_mac and not stepped and not need_proposal_draft(need):
         said["options"] = options         # the phone's notification content extension draws one button for each
     return sealed_ping(payload, said, seal)
 
@@ -5384,12 +5389,13 @@ def need_voice(row):
     """needs[].voice (owner feature voice_notes): True when the item takes a spoken answer, so that the phone shows
     its microphone. Never on an item of NEED_UNSPOKEN_KINDS or NEED_UNSPOKEN_COLUMNS, one with Give, or one whose words
     speak of money (NEED_MONEY): a key, a sign-in, access and money never go by voice (the voice study, section 6).
+    Never on a card with a draft email either: Siri and a live talk read the option back, not the email that it sends.
     The hub ignores `spoken` on an item without it (phone_submit)."""
     keys = row.keys() if hasattr(row, "keys") else ()
     if "answer" in keys and row["answer"] is not None:     # an answered item takes no answer at all (phone_submit)
         return False
     if ("kind" in keys and row["kind"] in NEED_UNSPOKEN_KINDS) or need_give_view(row) is not None or \
-            any(row[k] for k in NEED_UNSPOKEN_COLUMNS if k in keys):
+            any(row[k] for k in NEED_UNSPOKEN_COLUMNS if k in keys) or (keys and need_proposal_draft(row)):
         return False
     words = [row[k] for k in ("title", "why", "todo", "details", "recommended") if k in keys and row[k]]
     return not NEED_MONEY.search("\n".join(map(str, words + need_options(row) + need_asked_texts(row))))
@@ -16664,6 +16670,18 @@ def restart_sweep(t0):
         restart_continue(r["hold"])
 
 
+def outcome_settle_rows(o, finding, by, note, t0, found=None, known=True):
+    """Inside the caller's transaction: unknown outcome row `o` is settled, by an agent, the owner or the hub. For the
+    email of a Needs-you card, its card, its receipt and its two agents get the end in the same write
+    (need_draft_look_rows). found: its Gmail ID, when the hub saw it in Sent; known: False when the hub could not find
+    out whether it went."""
+    in_transaction("outcome_settle_rows")
+    DB.execute("DELETE FROM kv WHERE k=?", (f"w1_sent:{o['id']}",))     # the count of the hub's looks in Sent
+    if DB.execute("UPDATE outcomes SET state=?, resolved=?, by=?, note=? WHERE id=? AND state='unknown'",
+                  (finding, t0, by, note, o["id"])).rowcount and need_draft_outcome(o):
+        need_draft_look_rows(o, finding, by, found, known, t0)
+
+
 def settle_outcome(outcome_id, finding, by, note="", task_id=None):
     o = q1("SELECT * FROM outcomes WHERE id=?", (outcome_id,))
     if not o or (task_id is not None and o["task"] != task_id):
@@ -16672,7 +16690,8 @@ def settle_outcome(outcome_id, finding, by, note="", task_id=None):
         raise ToolError("finding must be done or not_done.")
     if o["state"] != "unknown":
         raise ToolError(f"O-{outcome_id} is already settled as {o['state']}.")
-    q("UPDATE outcomes SET state=?, resolved=?, by=?, note=? WHERE id=?", (finding, now(), by, note or None, outcome_id))
+    with transaction():
+        outcome_settle_rows(o, finding, by, note or None, now())
     if o["asked"] and not q1("SELECT 1 FROM outcomes WHERE asked=? AND state='unknown' LIMIT 1", (o["asked"],)):
         kv_set(f"outcome_seen:{o['asked']}", None)      # the mark of its question goes with the last row that it asked
     log(by, f"O-{outcome_id} on {tref(o['task'])}: {finding}")
@@ -18547,7 +18566,7 @@ def t_ask_my_requester(agent, a):
             raise ToolError(PROPOSAL_NOT_DRAWN)
         if assumed:
             raise ToolError("A question with a proposal waits for approval: leave default out.")
-        prop_json = json.dumps(need_proposal_given(prop_raw, agent))
+        prop_json = json.dumps(need_proposal_given(prop_raw, agent, tid))
     guard(agent, question, assumed)
     t = get_task(tid, owner=agent)
     if t["state"] in TERMINAL:
@@ -21507,6 +21526,9 @@ def t_answer(agent, a):
             by = qu["answered_by"] or qu["requester"]
             raise ToolError(f"Q-{qid} is already answered" + ("" if by == agent else f", by {by}") + ": an answer "
                             f"holds, and the first one wins.")
+        going = need_draft_question_going(qid)
+        if going:
+            raise ToolError(NEED_DRAFT_GOING_AGENT.format(id=going))
         with transaction():
             done = answer_rows(qu, t, text, agent, now())
     if t and t["state"] in TERMINAL:
@@ -27726,15 +27748,27 @@ def t_raise_needs_you(agent, a):
         if q_props and prop_arg is not None:
             raise ToolError(f"Q-{q_props[0][0]['id']} already carries a proposal from {q_props[0][0]['asker']}: leave "
                             f"proposal out so the owner sees their exact proposal.")
-        if q_props and not NEED_PROPOSAL_SENDS and need_proposal_draft(q_props[0][0]):
-            asked = q_props[0][0]
-            account = need_proposal_data(asked).get("account")
-            raise ToolError(f"Not raised: Q-{asked['id']} carries a draft email from {asked['asker']}, and the hub "
-                            f"does not send a draft email from a card now. Answer it with answer(question_id=\"Q-"
-                            f"{asked['id']}\", text=...): ask {asked['asker']} to ask again with the email's sender, "
-                            f"recipients, subject and text in its question. After the yes, the agent that holds the "
-                            f"Gmail grant of {account} sends it with gmail_send.")
-        proposal_json = q_props[0][1] if q_props else (json.dumps(mgr_proposal) if mgr_proposal is not None else None)
+        proposer = q_props[0][0] if q_props else None
+        draft = need_draft(proposer) if proposer else None
+        if proposer and need_proposal_draft(proposer) and not need_draft_on():
+            account, asker = need_proposal_data(proposer).get("account"), proposer["asker"]
+            raise ToolError(f"Not raised: Q-{proposer['id']} carries a draft email from {asker}, and the hub does not "
+                            f"send a draft email from a card now. Answer it "
+                            f"with answer(question_id=\"Q-{proposer['id']}\", text=...): ask {asker} to ask again with "
+                            f"the email's sender, recipients, subject and text in its question. After the yes, the "
+                            f"agent that holds the Gmail grant of {account} sends it with gmail_send.")
+        proposal_json = proposer["proposal"] if proposer else \
+            json.dumps(mgr_proposal) if mgr_proposal is not None else None
+        if draft:
+            stale = need_draft_refusal(draft, proposer)    # what a press would refuse, before the owner reads the card
+            if stale:
+                raise ToolError(f"Not raised: the hub does not send the draft email of Q-{proposer['id']}: {stale}. "
+                                f"Answer Q-{proposer['id']}, so that {proposer['asker']} asks again with a new draft.")
+            if not options or json.loads(options)[0] != NEED_DRAFT_OPTION:
+                raise ToolError(f"The first option of a card with a draft email is \"{NEED_DRAFT_OPTION}\", exactly: "
+                                f"its press sends the email, and no other option does. Give options "
+                                f"[\"{NEED_DRAFT_OPTION}\", \"No\"]. Nothing was raised.")
+            proposal_json = json.dumps(dict(need_proposal_data(proposer), hub=dict(draft, question=proposer["id"])))
         if proposal_json is not None:
             if not apps_draw(NEED_PROPOSAL):
                 raise ToolError(PROPOSAL_NOT_DRAWN)
@@ -27929,6 +27963,9 @@ def t_raise_needs_you(agent, a):
                    f"{'its asker waits' if one else 'their askers wait'} with no card. Answer "
                    f"{'it' if one else 'them'}, or raise N-{nid} again with replaces and "
                    f"{'it' if one else 'them'} in question_ids.")
+    if draft:
+        linked += (f" Its press of \"{NEED_DRAFT_OPTION}\" sends the draft email of {proposer['asker']}, and the hub "
+                   f"tells you and {proposer['asker']} that it went: nobody sends it again.")
     later = "" if qu or github_key or key_swap_server else (" If nothing needs it any more before the owner answers, "
                                                             "close it at once with withdraw_need.")
     return f"Raised N-{nid}. The owner's answer will arrive as a message in this session.{linked}{later}{door}{picks}"
@@ -27952,6 +27989,8 @@ def need_replaced(agent, nid, door_host=None):
         raise ToolError(f"N-{nid} is {need['by']}'s: you replace only an item that you raised.")
     if need["answer"] is not None:
         raise ToolError(f"N-{nid} is closed already: {clip(need['answer'], 200)}")
+    if need_draft_going(need):
+        raise ToolError(NEED_DRAFT_GOING_AGENT.format(id=nid))
     door_card = need["door_call"] and door_host is not None and need["door_host"] == door_host
     if need["conversation"] or need["kind"] == "secret" or (need["door_call"] and not door_card) or \
             need["github_app"] or need["add_device"] or need["github_key"] or need["key_swap_server"] or \
@@ -28202,6 +28241,8 @@ def t_withdraw_need(agent, a):
                             f"exception is another agent's key or login request that no task waits on.")
         if need["answer"] is not None:
             raise ToolError(f"N-{nid} is closed already: {clip(need['answer'], 200)}")
+        if need_draft_going(need):
+            raise ToolError(NEED_DRAFT_GOING_AGENT.format(id=nid))
         # the card of a question with a default is the owner's decision, and the asker does not wait for it: when the
         # owner decided it another way, its raiser closes it with that in why, and the question stays (round 4). A
         # card of several askers (P7 4.3) is refused while one of its questions blocks a task that runs
@@ -28894,6 +28935,8 @@ def need_later_set(body, hand=None):
         raise Refusal(404, code="request_unknown")
     if need["answer"] is not None:
         raise Refusal(409, code="request_answered")
+    if need_draft_going(need):
+        raise Refusal(409, NEED_DRAFT_GOING)
     t0 = now()
     until = body["until"]
     if until is not None and not (t0 < until <= t0 + NEED_LATER_MAX):
@@ -42904,7 +42947,8 @@ def removed_words_rows(tids):
                                           REMOVED_WORDS, *tids))
     DB.execute(f"UPDATE notes SET text=? WHERE task IN ({marks})", (REMOVED_WORDS, *tids))
     DB.execute(f"UPDATE questions SET text=?, answer=CASE WHEN answer IS NULL THEN NULL ELSE ? END, assumed=NULL, "
-               f"access=NULL "         # the thing that a question named as the access that it needs, in free words
+               f"access=NULL, "        # the thing that a question named as the access that it needs, in free words
+               f"proposal=NULL "       # and the email or the change that it proposed to the owner
                f"WHERE task IN ({marks})", (REMOVED_WORDS, REMOVED_WORDS, *tids))
     removed_receipts_rows(f"task IN ({marks})", tuple(tids))        # while their calls' arguments are there
     DB.execute(f"UPDATE calls SET args='{{}}', detail=? WHERE task IN ({marks})", (REMOVED_WORDS, *tids))
@@ -43354,7 +43398,8 @@ def removed_call_records(tid, said):
 def removed_receipts_rows(where, args):
     """Inside the caller's transaction, before the calls that `where` names lose their arguments: the receipt of each
     write among those calls (tool_commands, which a repeat of the call answers with, and which can name the person or
-    quote what the session wrote) loses its words, which are its `text`. Every other value of a receipt stays: other
+    quote what the session wrote) loses its words, which are its `text`, and the hub's own text of a gmail_draft's email
+    (`send` and `card`), so that it goes out only after a new gmail_draft. Every other value of a receipt stays: other
     flows read them (a day's count of sent mail, an agent's own draft, a rule's revision). The receipt is found by the
     call's own request id in the record of its arguments, in its stored form (wakeups.request_ref), for the same
     tool, and only for a call that was done (an exact repeat of another session's write is that same write). A refused
@@ -43376,8 +43421,9 @@ def removed_receipts_rows(where, args):
         except ValueError:
             continue
         if isinstance(receipt, dict) and isinstance(receipt.get("text"), str):
+            mail = [k for k in ("send", "card") if k in receipt and c["name"] == "gmail_draft"]
             DB.execute("UPDATE tool_commands SET receipt=? WHERE agent=? AND request_id=? AND tool=?",
-                       (json.dumps(dict(receipt, text=REMOVED_WORDS)), *key))
+                       (json.dumps(dict(receipt, text=REMOVED_WORDS, **dict.fromkeys(mail, "removed"))), *key))
 
 
 def removed_record_call(data):
@@ -44776,6 +44822,20 @@ def draft_record(agent, draft_id):
     return dict(json.loads(row["receipt"]), request=row["request_id"])
 
 
+def draft_newest(agent, draft_id, account):
+    """draft_record of a draft that the agent offers, to a person (draft_offer) or on a card of the owner's
+    (need_draft_given), or a ToolError: its newest gmail_draft call of that draft ended done, in `account`."""
+    found = draft_record(agent, draft_id)
+    if found is not None and found.get("state") != "done":
+        raise ToolError("Your newest gmail_draft of that draft did not end done, so the hub does not know what Drafts "
+                        "holds now: write it again with gmail_draft and its draft_id, then offer it. Nothing was "
+                        "sent.")
+    if found is None or found.get("account") != account:
+        raise ToolError(f"draft must be the Draft ID that your newest gmail_draft of that draft gave, in {account}. "
+                        f"Nothing was sent.")
+    return found
+
+
 def draft_offer(agent, draft_id):
     """(mail, record) of a draft that the agent offers with message_contact (p1-today.md section 5, points 1 and 3), or
     a ToolError: only an agent that holds Gmail `send` on that mailbox offers a Send (one with `write` makes drafts
@@ -44788,14 +44848,7 @@ def draft_offer(agent, draft_id):
         raise ToolError(f"You hold Gmail {level or 'nothing'}" + (f" on {account}" if account else "") +
                         ", not send: a person's Send gives no more than you hold, so the hub offers no Send for a "
                         "draft of yours. Nothing was sent.")
-    found = draft_record(agent, draft_id)
-    if found is not None and found.get("state") != "done":
-        raise ToolError("Your newest gmail_draft of that draft did not end done, so the hub does not know what Drafts "
-                        "holds now: write it again with gmail_draft and its draft_id, then offer it. Nothing was "
-                        "sent.")
-    if found is None or found.get("account") != account:
-        raise ToolError(f"draft must be the Draft ID that your newest gmail_draft of that draft gave, in {account}. "
-                        f"Nothing was sent.")
+    found = draft_newest(agent, draft_id, account)
     send = found.get("send")
     if send == "long":
         raise ToolError(DRAFT_TOO_LONG)
@@ -44815,13 +44868,18 @@ def draft_offer(agent, draft_id):
 
 
 def draft_taken(agent, draft_id, other=None):
-    """True when a person's Send took this draft of the agent's through any act (but `other`): its send is started,
-    being sent, done, or not known. A send that failed (nothing went) takes nothing. Reads only (act_of_agent)."""
+    """True when a person's Send took this draft of the agent's through any act (but `other`), or the owner's through a
+    Needs-you card (need_draft_take, whose receipt alone names its draft): its send is started, being sent, done, or not
+    known (also after somebody found that it did not go: need_draft_look_rows). A send that failed (nothing went) takes
+    nothing. Reads only (act_of_agent)."""
     return DB.execute("SELECT 1 FROM acts a JOIN tool_commands c ON c.agent=a.agent AND c.request_id=a.id AND "
                       "c.tool='gmail_send' WHERE a.agent=? AND a.kind='draft' AND a.started IS NOT NULL AND "
                       "a.id<>? AND json_extract(a.draft, '$.draft_id')=? AND json_valid(c.receipt) AND "
                       "json_extract(c.receipt, '$.state') IN ('started','sending','done','unknown') LIMIT 1",
-                      (agent, other or "", draft_id)).fetchone() is not None
+                      (agent, other or "", draft_id)).fetchone() is not None or \
+        DB.execute("SELECT 1 FROM tool_commands WHERE agent=? AND tool='gmail_send' AND json_valid(receipt) AND "
+                   "json_extract(receipt, '$.draft_id')=? AND json_extract(receipt, '$.state') IN "
+                   "('started','sending','done','unknown') LIMIT 1", (agent, draft_id)).fetchone() is not None
 
 
 DRAFT_MARKS_KEPT = (chr(0x200E), chr(0x200F))     # the left-to-right and right-to-left marks of Arabic and Hebrew text
@@ -44946,8 +45004,9 @@ def draft_receipts_forget_rows(pid):
     for a in DB.execute("SELECT id, agent, draft FROM acts WHERE person=? AND kind='draft'", (pid,)).fetchall():
         request = (json.loads(a["draft"] or "{}") or {}).get("request")
         if request:
-            DB.execute("UPDATE tool_commands SET receipt=json_set(receipt, '$.send', 'removed') WHERE agent=? AND "
-                       "request_id=? AND tool='gmail_draft' AND json_valid(receipt)", (a["agent"], request))
+            DB.execute("UPDATE tool_commands SET receipt=json_remove(json_set(receipt, '$.send', 'removed'), '$.card') "
+                       "WHERE agent=? AND request_id=? AND tool='gmail_draft' AND json_valid(receipt)",
+                       (a["agent"], request))
         DB.execute("UPDATE tool_commands SET receipt=json_remove(receipt, '$.text') WHERE agent=? AND request_id=? AND "
                    "tool='gmail_send' AND json_valid(receipt)", (a["agent"], a["id"]))
 
@@ -44965,6 +45024,13 @@ def draft_line(person, act, words):
     return f"[hub] {' '.join(person['name'].split())} {words} on your draft on {cm_ref(act['cm'])}"
 
 
+def draft_task_held(task):
+    """True while the task of a draft is held or has an earlier action whose outcome is not known (gate's rule for
+    gmail_send): no press sends its draft then. Reads only."""
+    return DB.execute("SELECT 1 FROM holds WHERE task=? AND state<>'released'", (task,)).fetchone() is not None or \
+        DB.execute("SELECT 1 FROM outcomes WHERE task=? AND state='unknown'", (task,)).fetchone() is not None
+
+
 def draft_send_check(act, t0):
     """Inside act_press_rows' transaction: the checks of a Send of a draft at its press, after rule 4's (section 5,
     point 4): the agent still holds Gmail `send` on the act's mailbox, the owner's daily limit of mail of the agent is
@@ -44978,10 +45044,7 @@ def draft_send_check(act, t0):
     cap = gmail_send_limit()
     if cap and gmail_sends_today(agent) >= cap:
         return "not_sent"
-    if DB.execute("SELECT 1 FROM holds WHERE task=? AND state<>'released'", (act["task"],)).fetchone() or \
-            DB.execute("SELECT 1 FROM outcomes WHERE task=? AND state='unknown'", (act["task"],)).fetchone():
-        return "not_sent"
-    return None
+    return "not_sent" if draft_task_held(act["task"]) else None
 
 
 def draft_press_take(act, option, via, request, person, t0, day, drawn):
@@ -45040,54 +45103,63 @@ def draft_sends_run():
     return {key: draft_send(key) for key in keys}
 
 
-def draft_send(key):
-    """The one send of a draft act whose Send was taken (section 5, points 4 and 7), with no lock held during a Google
-    call. First the claim: in one transaction, the send's receipt goes from `started` to `sending`, and only the thread
-    whose change took that one row sends; any other (a repeat of the press, a second thread, a later run) finds no
-    `started` and sends nothing. Then draft_google, and draft_send_end_rows. A fault after the claim is never a second
-    send: an exception of the Google calls is an unknown outcome, a fault of the outcome's record writes the unknown
-    outcome in a transaction of its own, and when that fails too the receipt stays `sending`, which the next start
-    makes unknown (settle_stopped_calls). The outcome ("sent", "unknown" or "failed"), or None when no send of this act
-    waits."""
-    with transaction():
-        act = DB.execute("SELECT * FROM acts WHERE id=? AND kind='draft' AND started IS NOT NULL", (key,)).fetchone()
-        # off means off: with the switch off no send is claimed, also one that a press took before it went off; such a
-        # Send ends at once as not sent, so that the app's repeat of the press gets `not_sent` and not `sending`
-        if act is not None and not send_held():
-            if not DB.execute("UPDATE tool_commands SET receipt=json_set(receipt, '$.state', 'sending') WHERE agent=? "
-                              "AND request_id=? AND tool='gmail_send' AND json_valid(receipt) AND "
-                              "json_extract(receipt, '$.state')='started'", (act["agent"], key)).rowcount:
-                return None
-            draft_send_end_rows(key, act["agent"], "failed", "Send held is off in this fleet now", now())
-            return "failed"
-        if act is None or not DB.execute(
-                "UPDATE tool_commands SET receipt=json_set(receipt, '$.state', 'sending') WHERE agent=? AND "
-                "request_id=? AND tool='gmail_send' AND json_valid(receipt) AND "
-                "json_extract(receipt, '$.state')='started'", (act["agent"], key)).rowcount:
-            return None
-        agent = act["agent"]
+def draft_claim_rows(agent, key):
+    """Inside the caller's transaction: the claim of the one send of a draft, through an act or a Needs-you card. The
+    send's receipt goes from `started` to `sending`, and only the thread whose change took that one row sends; any other
+    (a repeat of the press, a second thread, a later run) finds no `started` and sends nothing. True for that thread."""
+    in_transaction("draft_claim_rows")
+    return DB.execute("UPDATE tool_commands SET receipt=json_set(receipt, '$.state', 'sending') WHERE agent=? AND "
+                      "request_id=? AND tool='gmail_send' AND json_valid(receipt) AND "
+                      "json_extract(receipt, '$.state')='started'", (agent, key)).rowcount == 1
+
+
+def draft_run(key, agent, record, mail, end):
+    """The send of a draft whose claim this thread took (draft_claim_rows), with no lock held during a Google call:
+    draft_google, then end(outcome, detail, t0), which writes the outcome inside this function's transaction. A fault
+    after the claim is never a second send: an exception of the Google calls is an unknown outcome, a fault of the
+    outcome's record writes the unknown outcome in a transaction of its own, and when that fails too the receipt stays
+    `sending`, which the next start makes unknown (settle_stopped_calls). The outcome: "sent", "unknown" or "failed"."""
     try:
-        outcome, detail = draft_google(key, agent, json.loads(act["draft"]), json.loads(act["mail"]))
+        outcome, detail = draft_google(key, agent, record, mail)
     except Exception as e:
         print_fault()
         outcome, detail = "unknown", f"a fault of the hub during the send ({type(e).__name__})"
     try:
         with transaction():
-            draft_send_end_rows(key, agent, outcome, detail, now())
+            end(outcome, detail, now())
     except Exception:
         print_fault()
         why = (f"Gmail took it (Gmail ID {detail.get('id')}), and the hub could not record that at once"
                if outcome == "sent" else "the hub could not record Gmail's answer")
         with transaction():
-            draft_send_end_rows(key, agent, "unknown", why, now())
+            end("unknown", why, now())
         outcome = "unknown"
     return outcome
+
+
+def draft_send(key):
+    """The one send of a draft act whose Send was taken (section 5, points 4 and 7), with no lock held during a Google
+    call. First the claim, in one transaction (draft_claim_rows), then the send and the record of its outcome
+    (draft_run, draft_send_end_rows). The outcome ("sent", "unknown" or "failed"), or None when no send
+    of this act waits."""
+    with transaction():
+        act = DB.execute("SELECT * FROM acts WHERE id=? AND kind='draft' AND started IS NOT NULL", (key,)).fetchone()
+        if act is None or not draft_claim_rows(act["agent"], key):
+            return None
+        agent = act["agent"]
+        # off means off: with the switch off nothing goes, also for a Send that a press took before it went off; such a
+        # Send ends at once as not sent, so that the app's repeat of the press gets `not_sent` and not `sending`
+        if not send_held():
+            draft_send_end_rows(key, agent, "failed", "Send held is off in this fleet now", now())
+            return "failed"
+    return draft_run(key, agent, json.loads(act["draft"]), json.loads(act["mail"]),
+                     lambda outcome, detail, t0: draft_send_end_rows(key, agent, outcome, detail, t0))
 
 
 def draft_google(key, agent, record, mail):
     """The Google calls of one Send, with no lock: (outcome, detail). Two guards first, for a press that a restore of
     the hub's records brought back after its mail went (section 5, point 7): the draft must still be in Drafts (the hub
-    deletes it after each send, so a draft that is gone sends nothing), and Sent must hold no message with the act's
+    deletes it after each send, so a draft that is gone sends nothing), and Sent must hold no message with the send's
     Message-ID (a send whose draft the hub could not delete). sent: detail {id, thread, found, kept}, found when Sent
     had it already, kept when its draft was not deleted (the delete failed, or the agent wrote the draft again after
     the offer); unknown (Google's answer was lost, or a 5xx of the send) or failed: detail the reason."""
@@ -53068,12 +53140,12 @@ def t_gmail_draft(agent, a):
                                                 told=False)[0]) if reply else None
     mail = draft_mail(email, to, cc, bcc, subject, body, shown)
     chars, size = draft_size(mail)
-    send = "long" if chars > DRAFT_CHARS_MOST or size > DRAFT_BYTES_MOST else {
-        "mail": mail, "thread": reply["thread"] if reply else None,
-        "reply": {"message_id": reply.get("message_id") or "", "references": reply.get("references") or ""}
-        if reply else None}
+    whole = {"mail": mail, "thread": reply["thread"] if reply else None,
+             "reply": {"message_id": reply.get("message_id") or "", "references": reply.get("references") or ""}
+             if reply else None}
+    send = "long" if chars > DRAFT_CHARS_MOST or size > DRAFT_BYTES_MOST else whole
     return google_end(command, {"state": "done", "account": email, "draft_id": r.get("draft_id"), "send": send,
-                                "text": (
+                                **need_draft_kept(agent, whole), "text": (
         f"Saved the draft in the Gmail of {email} to {', '.join(to)}, subject \"{subject}\". Draft ID "
         f"{r.get('draft_id')}, message ID {r.get('message_id')}, thread {r.get('thread')}: "
         f"https://mail.google.com/mail/#drafts?compose={r.get('message_id')}" +
@@ -58047,25 +58119,62 @@ PROPOSAL_NOT_DRAWN = ("The owner's apps do not draw a proposal box yet. Nothing 
                       "details instead.")
 
 
-# The hub's own send of a draft email at the owner's press (owner API 1.432, kind 'draft'), held off until the faults
-# that a reader found on 3 December 2026 are fixed (lanes/area-needs-you-and-the-manager.md): a Bcc and a reply_to that
-# no app shows, a send on option 0 whatever its words, an asker that is not told of the send, no check of the agent's
-# own Gmail grant or the person's mail choice, a send record that an agent's request_id can take, a send before the
-# checks under LOCK, a "sending" record that nothing ends, a definite refusal answered 502, attachments that are shown
-# and not sent. While False, a draft is refused at its raise (also one that a question of before the hold carries) and
-# is never sent at a press; kind 'change' is not held. A release that sets it True also gives kind 'draft' back to the
-# `proposal` words of ask_my_requester and raise_needs_you, which name 'change' alone while it is held.
+# The hub's own send of a draft email at the owner's press of "Send it" (owner API 1.432, kind 'draft'). The engine is
+# the one of a person's Send (draft_offer and below): an agent makes the email with gmail_draft and proposes that draft
+# with its question, the card shows the hub's own text of it, and one press sends exactly that, once. While False, a
+# draft is refused at its ask and at its raise, and no press sends one; kind 'change' is not held. With True, it is on
+# while each of the owner's apps says NEED_DRAFT_DRAWN (need_draft_on). Before this is True:
+#   - the owner's apps have their layout for it (lanes/area-needs-you-and-the-manager.md) and say NEED_DRAFT_DRAWN;
+#   - a live check that Gmail keeps the hub's Message-ID, which lanes/p1-t6.md holds open: the hub finds a lost send in
+#     Sent by it, and without it an email that went reads as one that did not go;
+#   - the Door area reads the piece that turns it on, by its hash, before it ships.
 NEED_PROPOSAL_SENDS = False
+NEED_DRAFT_DRAWN = "need_proposal_send"     # the name in APP_DRAWS of an app that shows the whole email
 NEED_PROPOSAL_HELD = ("Not done: the hub does not send a draft email from a card now. Put the email's sender, "
                       "recipients, subject and text in your words, and after the yes the agent that holds the Gmail "
                       "grant sends it with gmail_send.")
 NEED_PROPOSAL_PRESS_HELD = ("The hub does not send a draft email from a card now. Choose another answer, or write "
                             "under the card.")
+NEED_DRAFT_OPTION = "Send it"           # the first option of a card with a draft email, the hub's own: only it sends
+# the key of a draft's one send: random, made by the hub in the receipt of the gmail_draft call that wrote that text,
+# and never shown. Each card of that text has the same key, so the same one row of tool_commands and the same
+# Message-ID, also after a restore. An agent's request_id holds no "/" (wakeups.request_ref), so neither takes the other
+NEED_DRAFT_KEY = "card/"
+NEED_DRAFT_WHERE = "Only Founderizer on the owner's computer or phone sends the email of a card."
+NEED_DRAFT_UNSEEN = ("Not sent: this app does not show the email of this card. Update it, or press Send it in the "
+                     "Founderizer app that shows the email.")
+NEED_DRAFT_FILES = "The email goes out as the card shows it, with no files: leave the files out."
+NEED_DRAFT_GOING = "The email of this card is going out now."
+NEED_DRAFT_GOING_AGENT = ("Not done: the owner pressed Send it on N-{id}, and its email is going out now. Its outcome "
+                          "comes as a message: wait for it.")
+NEED_DRAFT_LONG = ("The mail is too long for a card: its text has at most {most:,} characters. Shorten it with "
+                   "gmail_draft and its draft_id. Nothing was sent.")
+NEED_DRAFT_SHAPE = ("proposal of an email is {kind: \"draft\", draft: \"<Draft ID>\"} and nothing else: make the email "
+                    "with gmail_draft first, whose answer gives the Draft ID.")
+NEED_DRAFT_WORDS = {        # tools_for adds them to the `proposal` words of a tool while the hub sends
+    "ask_my_requester": " Or {kind:'draft',draft:'<Draft ID of your gmail_draft>'}: the hub sends that email at the "
+                        "owner's press.",
+    "raise_needs_you": " A question's draft email goes on the card by itself: the first option is then \"Send it\", "
+                       "and its press sends the email."}
+NEED_DRAFTS = {}            # in this process: the id of each card whose email goes out now, and the Event of its end
+
+
+def need_draft_on():
+    """True while the hub sends draft emails from cards: the switch is on, and each of the owner's apps shows the whole
+    email of such a card. read_rows only."""
+    return NEED_PROPOSAL_SENDS and apps_draw(NEED_DRAFT_DRAWN)
+
+
+def need_draft_session(agent, context=None):
+    """True for a session whose draft email can go on the owner's card: never one that works for a person, also when
+    nobody can ask that person now. A stranger's words can choose the recipients and the text, and no card has a place
+    that says for whom the session works. read_row only."""
+    return not is_person(mail_person(agent, context))
 
 
 def need_proposal_kinds():
     """The kinds of `proposal` that the refusals name: 'change' alone while the hub's send of a draft is held."""
-    return ("kind 'draft' (hub-sent Gmail email) or 'change' (read-only diff)" if NEED_PROPOSAL_SENDS
+    return ("kind 'draft' (hub-sent Gmail email) or 'change' (read-only diff)" if need_draft_on()
             else "kind 'change' (a read-only diff)")
 
 
@@ -58075,54 +58184,86 @@ def need_proposal_draft(row):
     return bool(prop and prop.get("kind") == "draft" and prop.get("hub_exec"))
 
 
-def need_proposal_given(raw, agent):
+def need_draft(row):
+    """The hub's own part of the draft email on a card or a question: {key, mail, thread, reply, account, draft_id,
+    request} and, on a card, the question that it came with. draft_google takes it as its record. None for every other
+    proposal, also for a draft that a card raised before this form shows: no press sends that one."""
+    prop = need_proposal_data(row)
+    kept = prop.get("hub") if prop and prop.get("kind") == "draft" else None
+    return kept if isinstance(kept, dict) else None
+
+
+def need_draft_kept(agent, whole):
+    """t_gmail_draft's part of its receipt for a card, while the hub sends from cards: the mail with the key of its one
+    send, or "long" for a text over a card's bound, which is wider than that of a person's Send ("send"). None of a
+    session that works for a person, so no other session of the agent proposes what that one wrote."""
+    if not NEED_PROPOSAL_SENDS or not need_draft_session(agent):
+        return {}
+    long = len(whole["mail"]["body"]) > PROPOSAL_TEXT_MAX
+    return {"card": "long" if long else dict(whole, key=NEED_DRAFT_KEY + secrets.token_hex(16))}
+
+
+def need_draft_given(agent, draft_id, tid):
+    """The stored proposal of a draft email that `agent` proposes to the owner with its question on task `tid`, or a
+    ToolError. Only an agent with a mailbox grant of drafts (write) or more, and only its own newest gmail_draft of that
+    draft: the owner's press is the authority of the send. The apps draw `account`, `to`, `cc`, `subject` and `text`,
+    the hub's own text of the mail, so a Bcc, which none of them draws, is refused."""
+    account, level = google_grant(agent, "gmail")
+    if not google_allowed(agent, "gmail_draft"):
+        raise ToolError(f"You hold Gmail {level or 'nothing'}" + (f" on {account}" if account else "") + ", so no "
+                        "draft is yours to propose: the agent that makes the email with gmail_draft proposes it with "
+                        "its own question, and the card takes it from there. Nothing was sent.")
+    stays = f"The draft stays in the Drafts of {account}, and the owner can send it there."
+    if not need_draft_session(agent):
+        offers = send_held() and google_allowed(agent, "gmail_send") and mail_reaches(mail_person(agent), agent)
+        raise ToolError(f"This session works for a person, so no email of it goes on the owner's card. {stays}" +
+                        (" Or show it to the person with message_contact and draft: their own Send sends it."
+                         if offers else "") + " Nothing was asked.")
+    with LOCK:
+        found = draft_newest(agent, draft_id, account)
+        kept = found.get("card")
+        if kept == "long":
+            raise ToolError(NEED_DRAFT_LONG.format(most=PROPOSAL_TEXT_MAX))
+        if not isinstance(kept, dict):
+            # one from a person's session among them (need_draft_kept), so no word says how to write it again
+            raise ToolError(f"That draft cannot go on the owner's card. {stays} Nothing was asked.")
+        mail = kept["mail"]
+        if mail["bcc"]:
+            raise ToolError("The owner's card shows no Bcc, so no email with one goes on it: write the draft again "
+                            "with gmail_draft without bcc. Nothing was sent.")
+        if not mail["subject"].strip() or not mail["body"].strip():
+            raise ToolError("An email on a card has a subject and a text: write the draft again with gmail_draft. "
+                            "Nothing was sent.")
+        draft_shown_check(mail)
+        if draft_taken(agent, draft_id):
+            raise ToolError(DRAFT_SENT_BEFORE)
+        if draft_task_held(tid):
+            raise ToolError("First find out what the earlier actions of this task did, and record each finding with "
+                            "resolve_outcome: no email of it goes out before that. Nothing was sent.")
+        guard(agent, *mail.values())
+    out = {"kind": "draft", "hub_exec": True, "account": account, "to": mail["to"].split("\n"),
+           "subject": mail["subject"], "text": mail["body"],
+           "hub": dict(kept, account=account, draft_id=draft_id, request=found["request"])}
+    if mail["cc"]:
+        out["cc"] = mail["cc"].split("\n")
+    return out
+
+
+def need_proposal_given(raw, agent, tid=None):
     """Validate and normalize a `proposal` object for ask_my_requester / raise_needs_you (owner API 1.432).
-    - `draft`: hub-executed Gmail send (`account`, `to`, optional `cc`/`bcc`/`reply_to`/`attachments`, `subject`, `text`;
-      `hub_exec: True`). Refuses an account that is not connected for Gmail. Refused whole while NEED_PROPOSAL_SENDS is
-      False.
-    - `change`: read-only diff (`where` optional, `changes: [{name, old, new}]`; `hub_exec: False`)."""
+    - `draft`: an email that the hub sends at the owner's press, {kind, draft: its Draft ID} (need_draft_given). Refused
+      whole while need_draft_on() is False.
+    - `change`: read-only diff (`where` optional, `changes: [{name, old, new}]`; `hub_exec: False`).
+    tid: the task of the question that carries it."""
     if not isinstance(raw, dict):
         raise ToolError(f"proposal must be an object with {need_proposal_kinds()}.")
     kind = raw.get("kind")
-    if kind == "draft" and not NEED_PROPOSAL_SENDS:
+    if kind == "draft" and not need_draft_on():
         raise ToolError(NEED_PROPOSAL_HELD)
     if kind == "draft":
-        extra = sorted(set(raw) - {"kind", "account", "to", "cc", "bcc", "reply_to", "subject", "text", "attachments"})
-        if extra:
-            raise ToolError(f"proposal draft has unknown field {extra[0]}.")
-        account = str(raw.get("account") or "").strip().lower()
-        if not account or "@" not in account or any(c in account for c in "\r\n "):
-            raise ToolError("proposal draft requires account (the connected Gmail address to send from).")
-        saved, bad = google_saved()
-        entry = None if bad else google_entry(saved, account)
-        if not entry or GOOGLE_SCOPES["gmail"] not in google_scopes(entry):
-            raise ToolError(f"The Google account {account} is not connected for Gmail. Connect it first or use a plain card.")
-        raw_to = raw.get("to")
-        if isinstance(raw_to, str):
-            raw_to = [raw_to]
-        to, cc, bcc, subject, body, reply_to = gmail_parts(agent, {
-            "to": raw_to, "cc": raw.get("cc") or [], "bcc": raw.get("bcc") or [],
-            "subject": raw.get("subject"), "body": raw.get("text"), "reply_to": raw.get("reply_to")})
-        if not subject or len(subject) > 300:
-            raise ToolError("proposal draft requires subject (1 to 300 characters).")
-        if not body or not body.strip() or len(body) > PROPOSAL_TEXT_MAX:
-            raise ToolError(f"proposal draft requires text (1 to {PROPOSAL_TEXT_MAX} characters).")
-        if secret_hit(subject, body):
-            raise ToolError("A registered login cannot be sent in a proposal.")
-        att_ids = raw.get("attachments") or []
-        if not isinstance(att_ids, list) or len(att_ids) > 5 or any(
-                not isinstance(x, str) or not re.fullmatch(r"A-[1-9][0-9]*", x.strip()) for x in att_ids):
-            raise ToolError("proposal draft attachments must be at most 5 attachment IDs like ['A-12'].")
-        out = {"kind": "draft", "hub_exec": True, "account": account, "to": to, "subject": subject, "text": body}
-        if cc:
-            out["cc"] = cc
-        if bcc:
-            out["bcc"] = bcc
-        if reply_to:
-            out["reply_to"] = reply_to
-        if att_ids:
-            out["attachments"] = [x.strip() for x in att_ids]
-        return out
+        if set(raw) != {"kind", "draft"} or not isinstance(raw["draft"], str) or not raw["draft"].strip():
+            raise ToolError(NEED_DRAFT_SHAPE)
+        return need_draft_given(agent, raw["draft"].strip(), tid)
     if kind == "change":
         extra = sorted(set(raw) - {"kind", "where", "changes"})
         if extra:
@@ -58167,17 +58308,31 @@ def need_proposal_data(row):
         return None
 
 
+NEED_PROPOSAL_SENT = ("state", "gmail_id", "thread", "account", "to", "edited", "text", "error")    # fields of `sent`
+
+
+def need_proposal_exec(row):
+    """The hub's own record of the email of a card (needs.proposal_exec), {} for none. Its `state`: sending (a press was
+    taken and its email goes out now), sent, unknown, not_sent (it was unknown, and then somebody found that it did not
+    go) or failed (it did not go, and the card stays open). `refused`: the words of each press that the hub refused, by
+    its request id."""
+    try:
+        got = json.loads(row["proposal_exec"]) if "proposal_exec" in row.keys() and row["proposal_exec"] else {}
+    except (ValueError, TypeError):
+        got = {}
+    return got if isinstance(got, dict) else {}
+
+
 def need_proposal_view(row):
-    """Owner-facing view of a card's proposal (owner API 1.432), including hub send receipt when sent."""
+    """Owner-facing view of a card's proposal (owner API 1.432), with `sent` once the owner's press answered the card:
+    never the hub's own part of it (need_draft)."""
     prop = need_proposal_data(row)
     if prop is None:
         return None
-    view = dict(prop)
-    if "proposal_exec" in row.keys() and row["proposal_exec"]:
-        try:
-            view["sent"] = json.loads(row["proposal_exec"])
-        except (ValueError, TypeError):
-            pass
+    view = {k: v for k, v in prop.items() if k != "hub"}
+    sent = need_proposal_exec(row)
+    if sent.get("state") in ("sent", "unknown", "not_sent"):
+        view["sent"] = {k: sent[k] for k in NEED_PROPOSAL_SENT if k in sent}
     return view
 
 
@@ -58189,14 +58344,14 @@ def need_proposal_summary(prop_json):
         p = json.loads(prop_json)
     except (ValueError, TypeError):
         return ""
-    if p.get("kind") == "draft" and not NEED_PROPOSAL_SENDS:
+    if p.get("kind") == "draft" and not need_draft_on():
         return (f"Includes a draft email (from {p.get('account')} to {', '.join(p.get('to') or [])}, subject "
                 f"\"{clip(p.get('subject') or '', 80)}\"), which the hub does not send from a card now: "
                 f"raise_needs_you refuses this question, so answer it and ask for the email's words in plain text. ")
     if p.get("kind") == "draft":
-        return (f"Includes an immutable draft email proposal (from {p.get('account')} to {', '.join(p.get('to') or [])}, "
-                f"subject \"{clip(p.get('subject') or '', 80)}\"): raise_needs_you(question_id=...) attaches it verbatim "
-                f"and the hub sends it if the owner presses Send. ")
+        return (f"Includes a draft email (from {p.get('account')} to {', '.join(p.get('to') or [])}, subject "
+                f"\"{clip(p.get('subject') or '', 80)}\"): raise_needs_you(question_id=...) shows it on the card, with "
+                f"\"{NEED_DRAFT_OPTION}\" as the first option, whose press sends it. ")
     if p.get("kind") == "change":
         where = f" on {p['where']}" if p.get("where") else ""
         return (f"Includes an immutable change proposal ({len(p.get('changes') or [])} change(s){where}): "
@@ -58204,130 +58359,350 @@ def need_proposal_summary(prop_json):
     return ""
 
 
-def need_proposal_press(need_id, request_id, db, hand, proposal_text):
-    """Before LOCK in phone_submit (owner API 1.432): executes a hub-executed `draft` email proposal once when the owner
-    presses option 0. Returns None if this card has no hub-executed draft, a (status, body) tuple on refusal/failure,
-    or a dict receipt on sent/unknown."""
-    with LOCK:
-        if db != kv_get("db_id"):
-            return None
-        if DB.execute("SELECT 1 FROM ui_requests WHERE request_id=?", (request_id,)).fetchone():
-            return None     # idempotent replay handled under LOCK without re-sending
-        need = DB.execute("SELECT * FROM needs WHERE id=?", (need_id,)).fetchone()
-        if not need or need["answer"] is not None:
-            return None
-        prop = need_proposal_data(need)
-        if not (prop and prop.get("kind") == "draft" and prop.get("hub_exec")):
-            return None
-        if hand not in ("app", "device"):
-            return (409, {"error": NEED_PROPOSAL_PRESS_HELD if not NEED_PROPOSAL_SENDS else
-                          "Only Founderizer on the owner's computer or phone can send a draft email proposal."})
-        final_text = proposal_text if proposal_text is not None else prop["text"]
-        edited = proposal_text is not None and proposal_text != prop["text"]
-        cmd_key = f"need-proposal-{need_id}"
-        agent = need["by"]
-        # the hub's own record only, under the card's raiser (the key is agent and request_id): an agent's own
-        # gmail_send with the same request_id never stands for the hub's send (readers of 3 December 2026)
-        existing = DB.execute("SELECT receipt FROM tool_commands WHERE agent=? AND tool='gmail_send' AND request_id=?",
-                              (agent, cmd_key)).fetchone()
-        if existing:
-            rec = json.loads(existing["receipt"] or "{}")
-            st = rec.get("state")
-            if st == "done" and isinstance(rec.get("proposal_sent"), dict):
-                return rec["proposal_sent"]
-            if st == "sending" or st == "unknown" and isinstance(rec.get("proposal_sent"), dict):
-                return (409, {"error": "This draft email is already being sent or its outcome is unknown."})
-        # A card raised before the hold: its press sends nothing, and the card waits. After the receipt above, so that a
-        # send of before the hold whose answer did not commit is recorded as sent, not refused (review of 3 December)
-        if not NEED_PROPOSAL_SENDS:
-            return (409, {"error": NEED_PROPOSAL_PRESS_HELD})
-        fields = {"account": prop["account"], "to": prop["to"], "cc": prop.get("cc") or [],
-                  "bcc": prop.get("bcc") or [], "subject": prop["subject"], "body": final_text,
-                  "reply_to": prop.get("reply_to")}
-        digest = hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
-        with transaction():
-            DB.execute("INSERT OR REPLACE INTO tool_commands(agent, request_id, tool, digest, receipt, created) "
-                       "VALUES(?,?,?,?,?,?)",
-                       (agent, cmd_key, "gmail_send", digest, json.dumps({"state": "sending"}), now()))
-    # Outside LOCK: Google API call
-    try:
-        access = google_access(prop["account"], "gmail")
-        reply = google_call(google.gmail_message, access, prop["reply_to"]) if prop.get("reply_to") else None
-        mid = draft_message_id(cmd_key, prop["account"])
-        raw = google.mime_message(prop["to"], prop.get("cc") or [], prop.get("bcc") or [], prop["subject"],
-                                  final_text, reply, sender=prop["account"], message_id=mid)
-        got = google.gmail_send(access, raw, thread=reply["thread"] if reply else None)
-    except ToolError as e:
-        with LOCK, transaction():
-            DB.execute("UPDATE tool_commands SET receipt=? WHERE tool='gmail_send' AND request_id=?",
-                       (json.dumps({"state": "failed", "text": str(e)}), cmd_key))
-        return (502, {"error": f"Could not send email: {e}. The card is still open."})
-    except google.GoogleError as e:
-        why = google_why(e)
-        if e.unknown or (e.status or 0) >= 500:
-            sent = {"state": "unknown", "account": prop["account"], "to": prop["to"],
-                    "edited": edited, "text": final_text, "error": why}
-            with LOCK, transaction():
-                DB.execute("UPDATE tool_commands SET receipt=? WHERE tool='gmail_send' AND request_id=?",
-                           (json.dumps({"state": "unknown", "proposal_sent": sent}), cmd_key))
-            return sent
-        with LOCK, transaction():
-            DB.execute("UPDATE tool_commands SET receipt=? WHERE tool='gmail_send' AND request_id=?",
-                       (json.dumps({"state": "failed", "text": why}), cmd_key))
-        return (502, {"error": f"Could not send email: {why}. The card is still open."})
-    sent = {"state": "sent", "gmail_id": got.get("id"), "thread": got.get("thread"),
-            "account": prop["account"], "to": prop["to"], "edited": edited, "text": final_text}
-    with LOCK, transaction():
-        DB.execute("UPDATE tool_commands SET receipt=? WHERE tool='gmail_send' AND request_id=?",
-                   (json.dumps({"state": "done", "text": f"Sent from {prop['account']} to {', '.join(prop['to'])}",
-                                "proposal_sent": sent}), cmd_key))
-    return sent
+def need_draft_refusal(draft, qu):
+    """Why the hub does not send the draft email `draft` (need_draft) of question row `qu` now, in plain words, or None:
+    the checks of a raise and of a press. The question still waits, its asker holds the mailbox that the card names,
+    the draft is as the card shows it, it had no send yet (through any card or any act), and the asker's work is not
+    held. Under LOCK; reads only."""
+    if qu is None or qu["answer"] is not None or question_session_ended(qu["id"]):
+        return "its question waits no more"     # on a card of several askers, the card stays for the others
+    agent = qu["asker"]
+    who = shown_role(agent)
+    if not google_allowed(agent, "gmail_draft") or google_grant(agent, "gmail")[0] != draft["account"]:
+        return f"{who} does not hold the mailbox {draft['account']} now"
+    newest = draft_record(agent, draft["draft_id"])
+    if newest is None or newest.get("state") != "done" or newest["request"] != draft["request"]:
+        return f"{who} changed the email after this card showed it"
+    if draft_taken(agent, draft["draft_id"]):
+        return "an earlier send of it went out, or can have gone out"
+    if draft_task_held(qu["task"]):
+        return f"the work of {who} is held, or it must first find out what an earlier action did"
+    return None
 
 
-def need_proposal_own_receipt(need):
-    """The hub's own send record of the draft email of card `need` (need_proposal_press writes it under the card's
-    raiser), as a dict, or None. read_row only."""
-    row = read_row("SELECT receipt FROM tool_commands WHERE agent=? AND tool='gmail_send' AND request_id=?",
-                   (need["by"], f"need-proposal-{need['id']}"))
-    try:
-        got = json.loads(row["receipt"]) if row else None
-    except (ValueError, TypeError):
+def need_draft_going(need):
+    """True while the email of card row `need` goes out: no other answer, withdraw, replace or Later of it takes effect.
+    The hub's own close of a card whose task ended does; need_draft_end_rows then writes the owner's answer over it."""
+    return need_proposal_exec(need).get("state") == "sending"
+
+
+def need_draft_question_going(qid):
+    """The id of the card that takes question Q-<qid> to the owner and whose email goes out now, or None. read_row
+    only."""
+    row = read_row(f"SELECT id FROM needs n WHERE json_valid(proposal_exec) AND json_extract(proposal_exec, '$.state')="
+                   f"'sending' AND (question=? OR EXISTS (SELECT 1 FROM json_each({need_qs('n')}) j WHERE j.value=?))",
+                   (qid, qid))
+    return row["id"] if row else None
+
+
+def need_draft_given_hash(text):
+    """What the record keeps of the edited text that a press carried, so that its repeat is known: None for no edit."""
+    return None if text is None else hashlib.sha256(text.encode()).hexdigest()
+
+
+def need_draft_turn(nid):
+    """Under LOCK: this thread sends the email of card N-<nid> (need_draft_send), and the same press again waits for the
+    Event of its end. Only this send takes its own Event away, never the one of a new press after a refusal."""
+    NEED_DRAFTS[nid] = threading.Event()
+    return {"need": nid, "event": NEED_DRAFTS[nid]}
+
+
+def need_draft_refused(need, request_id, words, **more):
+    """Under LOCK, the refusal `words` of answer `request_id` of card row `need`, with the fields `more` of its record.
+    It is final: the record keeps it, so a repeat of that request gets the same words and never sends what the owner
+    read as not sent, also after the reason is gone. Only a new press tries again."""
+    kept = need_proposal_exec(need)
+    q("UPDATE needs SET proposal_exec=? WHERE id=?",
+      (json.dumps(dict(kept, refused=dict(kept.get("refused") or {}, **{request_id: words}), **more)), need["id"]))
+    return 409, {"error": words}
+
+
+def need_draft_before(need, request_id, edit):
+    """Under LOCK, before each other check of an answer of card row `need` (phone_submit_once): what an earlier press of
+    "Send it" says to this request. The words of a refusal for a repeat of the refused request (need_draft_refused);
+    while the email goes out, {"wait": Event} for the same press again, whose answer is the first one's, and a refusal
+    for every other answer; else None. A send that a fault of the hub cut ends here (need_draft_cut_rows), and
+    phone_submit then reads this request again, with each check."""
+    kept = need_proposal_exec(need)
+    refused = (kept.get("refused") or {}).get(request_id)
+    if refused:
+        return 409, {"error": refused}
+    if kept.get("state") != "sending":
         return None
-    return got if isinstance(got, dict) else None
+    if need["id"] not in NEED_DRAFTS:
+        with transaction():
+            need_draft_cut_rows(need)
+        again = threading.Event()
+        again.set()
+        return {"wait": again}
+    if kept["press"]["request_id"] != request_id:
+        return need_draft_refused(need, request_id, NEED_DRAFT_GOING)
+    return {"wait": NEED_DRAFTS[need["id"]]} if kept["press"]["given"] == need_draft_given_hash(edit) else \
+        (409, {"error": NEED_DRAFT_GOING})
+
+
+def need_draft_hand(need, hand, files, device):
+    """Why a press of the first option of card row `need`, which shows a draft email, sends nothing whatever the email's
+    own checks say, or None. Only an app that said itself that it shows the whole email sends it: the owner can add an
+    older app after the raise, and it shows the options with no email. device: the owner device whose app pressed it,
+    None for the owner's computer."""
+    if not NEED_PROPOSAL_SENDS or need_draft(need) is None:
+        return NEED_PROPOSAL_PRESS_HELD
+    if hand not in ("app", "device"):
+        return NEED_DRAFT_WHERE
+    if not computer_draws(NEED_DRAFT_DRAWN, device):
+        return NEED_DRAFT_UNSEEN
+    return NEED_DRAFT_FILES if files else None
+
+
+def need_draft_take(need, request_id, client, device, session, place, edit):
+    """Under LOCK, the press of "Send it" after every other check of the answer (phone_submit_once): the last checks,
+    then the send's record in one transaction, with no Google call. need_draft_turn's answer for need_draft_send, which
+    sends it with no lock; or (409, words), which sends nothing: the card stays open, and its raiser reads why, once for
+    each reason. edit: the owner's own text of the email, its hidden characters gone, or None."""
+    draft, t0 = need_draft(need), now()
+    qu = read_row("SELECT * FROM questions WHERE id=?", (draft.get("question"),))
+    mail = draft["mail"] if edit is None else dict(draft["mail"], body=edit)
+    why, cap = need_draft_refusal(draft, qu), gmail_send_limit()
+    if why is None and secret_hit(*mail.values()):
+        why = "it holds a registered login"
+    if why is None and cap and gmail_sends_today(qu["asker"]) >= cap:
+        why = f"{shown_role(qu['asker'])} sent {cap} emails today, the daily limit that you set"
+    kept = need_proposal_exec(need)
+    if why is None:
+        key, agent = draft["key"], qu["asker"]
+        receipt = json.dumps({"state": "started", "account": draft["account"], "draft_id": draft["draft_id"],
+                              "need": need["id"], "message_id": draft_message_id(key, draft["account"]),
+                              "subject": mail["subject"], "to": mail["to"].split("\n")[0]})
+        digest = command_digest("gmail_send", {"need": need["id"], "mail": mail})
+        sending = {"state": "sending", "text": mail["body"], "edited": mail["body"] != draft["mail"]["body"],
+                   "refused": kept.get("refused") or {},
+                   "press": {"request_id": request_id, "client": client, "device": device, "session": session,
+                             "place": place, "given": need_draft_given_hash(edit)}}
+        with transaction():
+            # one row for each text of a draft: a new one, or the one of a send that Google refused (nothing went)
+            taken = DB.execute("INSERT OR IGNORE INTO tool_commands(agent,request_id,tool,digest,receipt,created) "
+                               "VALUES(?,?,'gmail_send',?,?,?)", (agent, key, digest, receipt, t0)).rowcount or \
+                DB.execute("UPDATE tool_commands SET digest=?, receipt=?, created=? WHERE agent=? AND request_id=? AND "
+                           "tool='gmail_send' AND json_extract(receipt, '$.state')='failed'",
+                           (digest, receipt, t0, agent, key)).rowcount
+            if taken:
+                DB.execute("UPDATE needs SET proposal_exec=? WHERE id=?", (json.dumps(sending), need["id"]))
+                draft_ended_rows(t0, agent=agent, draft_id=draft["draft_id"])   # no person's Send of it stays open
+        if taken:
+            return need_draft_turn(need["id"])
+        why = "an earlier send of it went out, or can have gone out"
+    if kept.get("told") != why:
+        emit(need["by"], "say", f"[hub] The owner pressed \"{NEED_DRAFT_OPTION}\" on N-{need['id']} ({need['title']}), "
+             f"and the hub sent nothing: {why}. The card stays open: raise it again with replaces when the email can "
+             f"go, or answer its question when it is not needed.")
+    return need_draft_refused(need, request_id, f"Not sent: {why}. The card stays open.", told=why)
+
+
+def need_draft_receipt(key, agent):
+    """The row of the one send with key `key` of a draft of `agent`, whose delete can have given the row another name.
+    Under LOCK; reads only."""
+    found = "SELECT agent, receipt FROM tool_commands WHERE request_id=?"
+    return DB.execute(found + " AND agent=?", (key, agent)).fetchone() or DB.execute(found, (key,)).fetchone()
+
+
+def need_draft_receipt_rows(row, key, **fields):
+    """Inside the caller's transaction: the receipt of need_draft_receipt's row with `fields`."""
+    in_transaction("need_draft_receipt_rows")
+    DB.execute("UPDATE tool_commands SET receipt=? WHERE agent=? AND request_id=?",
+               (json.dumps(dict(json.loads(row["receipt"]), **fields)), row["agent"], key))
+
+
+def need_draft_asked(draft):
+    """The question that a card's draft email came with, as its row, or None. read_row only."""
+    return read_row("SELECT * FROM questions WHERE id=?", ((draft or {}).get("question"),))
+
+
+def need_draft_send(nid, event):
+    """The one send of the email of card N-<nid>, whose press need_draft_take took, with no lock: the claim, then the
+    engine's run (draft_run), which writes the end (need_draft_end_rows). event: the one of need_draft_turn. The answer
+    of the press: the owner's answer as the hub keeps it, or 409 for an email that did not go, which the owner's apps
+    treat as final."""
+    try:
+        with transaction():
+            need = DB.execute("SELECT * FROM needs WHERE id=?", (nid,)).fetchone()
+            draft, kept = need_draft(need), need_proposal_exec(need)
+            row = need_draft_receipt(draft["key"], need_draft_asked(draft)["asker"])
+            claimed = draft_claim_rows(row["agent"], draft["key"])
+        if claimed:
+            draft_run(draft["key"], row["agent"], draft, dict(draft["mail"], body=kept["text"]),
+                      lambda outcome, detail, t0: need_draft_end_rows(nid, outcome, detail, t0))
+    finally:
+        with LOCK:
+            if NEED_DRAFTS.get(nid) is event:
+                del NEED_DRAFTS[nid]
+        event.set()
+    with LOCK:
+        rid, need = kept["press"]["request_id"], q1("SELECT * FROM needs WHERE id=?", (nid,))
+        refused = (need_proposal_exec(need).get("refused") or {}).get(rid)
+        said = q1("SELECT * FROM ui_requests WHERE need_id=? AND kind='answer' ORDER BY created DESC LIMIT 1", (nid,))
+    if refused or not said:
+        return 409, {"error": refused} if refused else refusal_words.answer("request_answered")
+    return 200, dict(ok=True, request_id=rid, event_id=said["event_id"], created=said["created"], read_at=None,
+                     replayed=False, client=said["client"], edited=False, message_request_id=rid,
+                     recipient=said["recipient"], replaces_request_id=None, attachments=[], chosen=0, mentions=[],
+                     skills=[])
+
+
+def need_draft_tell_rows(need, words, t0, raiser=True, asker=True, by=None):
+    """Inside the caller's transaction: `words` about the email of card row `need`, for the manager, which raised the
+    card (raiser), and for the asker of the email's question while its task runs (asker). Never for `by`, the agent that
+    said it."""
+    in_transaction("need_draft_tell_rows")
+    rows = [(need["by"], "say", None, words, None)] if raiser and need["by"] != by else []
+    qu = need_draft_asked(need_draft(need)) if asker else None
+    if qu and qu["asker"] != by and read_row(f"SELECT 1 FROM tasks WHERE id=? AND {OPEN_TASK}", (qu["task"],)):
+        rows.append((qu["asker"], "say", filed_about(qu["asker"], "say", qu["task"]), words, None))
+    event_rows(rows, t0)
+
+
+def need_draft_end_rows(nid, outcome, detail, t0):
+    """Inside the caller's transaction: the end of the send of card N-<nid>'s email, in the hub's records.
+    failed (nothing went): the card stays open with no answer, the press's words are kept for its repeat, and the raiser
+    reads why. sent and unknown: the owner's press is the card's answer, with what went; the raiser reads it, and the
+    asker of the question too, also when a restart closed that question meanwhile. An unknown one is an unknown outcome
+    of the asker's task, whose checker is the hub: it looks in Sent itself and tells both (w1_sent_sweep)."""
+    in_transaction("need_draft_end_rows")
+    need = DB.execute("SELECT * FROM needs WHERE id=?", (nid,)).fetchone()
+    draft, kept = need_draft(need), need_proposal_exec(need)
+    press, mail, qu = kept["press"], draft["mail"], need_draft_asked(draft)
+    account, to = draft["account"], ", ".join(mail["to"].split("\n"))
+    words = {"sent": f"Sent from {account} to {to}, subject \"{mail['subject']}\", at the owner's press. Gmail ID "
+                     f"{detail.get('id') if outcome == 'sent' else ''}.", "failed": f"Not sent: {detail}."}
+    need_draft_receipt_rows(need_draft_receipt(draft["key"], qu["asker"]), draft["key"],
+                            state="done" if outcome == "sent" else outcome,
+                            **({"text": mask_secrets(words[outcome])} if outcome in words else {}))
+    if outcome == "failed":
+        said = f"The email was not sent: {detail}." + (" The card stays open." if need["answer"] is None else "")
+        DB.execute("UPDATE needs SET proposal_exec=? WHERE id=?", (json.dumps(
+            {"state": "failed", "refused": dict(kept["refused"], **{press["request_id"]: said})}), nid))
+        gone = " Look in Sent with gmail_search before anything sends it again." if detail == DRAFT_GONE else ""
+        stays = "The card closed meanwhile" if need["answer"] is not None else \
+            "The card stays open, and a new press tries again"
+        need_draft_tell_rows(need, f"[hub] The owner pressed \"{NEED_DRAFT_OPTION}\" on N-{nid} ({need['title']}), and "
+                                   f"the hub sent nothing: {detail}. {stays}.{gone}", t0, asker=False)
+        return
+    sent = {"state": outcome, "account": account, "to": mail["to"].split("\n"), "edited": kept["edited"],
+            "text": kept["text"], "given": press["given"]}
+    if outcome == "unknown":
+        sent["error"] = detail
+    else:
+        sent.update(gmail_id=detail.get("id"), thread=detail.get("thread"), kept=detail.get("kept"))
+        if detail.get("found"):         # an earlier send of a restored hub: its text is the one in Sent
+            sent.update(found=True, edited=False, text=mail["body"])
+    # the hub closed the card while the email went out (its task ended): the owner's press is its answer all the same
+    DB.execute("UPDATE needs SET proposal_exec=?, answered_by=NULL WHERE id=?", (json.dumps(sent), nid))
+    need = DB.execute("SELECT * FROM needs WHERE id=?", (nid,)).fetchone()
+    task = read_row("SELECT * FROM tasks WHERE id=?", (qu["task"],))
+    if outcome == "unknown" and task:
+        DB.execute("INSERT OR IGNORE INTO outcomes(task,attempt,hold,tool_call_id,title,kind,state,created,checker) "
+                   "VALUES(?,?,0,?,?,'other','unknown',?,?)",
+                   (task["id"], task["attempt"], f"gmail-{draft['key']}",
+                    f"the owner's send of a draft from {account} to {to[:200]}, subject "
+                    f"\"{cut_whole(mail['subject'], 120)}\": the email can have gone out", t0, W1_CHECKER))
+    rid = press["request_id"]
+    if DB.execute("SELECT 1 FROM ui_requests WHERE request_id=?", (rid,)).fetchone():
+        rid = str(uuid.uuid4())         # another message took that id while the email went out
+    owner_message_rows(rid, "answer", need, NEED_DRAFT_OPTION, press["client"], need["by"], None, t0, chosen=0,
+                       device=press["device"], session=press["session"], place=press["place"],
+                       note=need_proposal_note(sent), pictured=need_picture_note(need, 0))
+    if qu["answer"] is not None:        # read before this answer
+        need_draft_tell_rows(need, f"[hub] The owner pressed \"{NEED_DRAFT_OPTION}\" on the card of your question "
+                                   f"Q-{qu['id']}, which closed meanwhile.{need_proposal_note(sent)}", t0, raiser=False)
+
+
+def need_draft_cut_rows(need, restored=False):
+    """Inside the caller's transaction: the end of the send of card row `need`'s email that a stop or a fault of the
+    hub cut, so that no thread sends it. One that no thread claimed did not go, so its card stays open; one that was
+    claimed, and each one after a restore, has an unknown outcome."""
+    in_transaction("need_draft_cut_rows")
+    draft = need_draft(need)
+    row = need_draft_receipt(draft["key"], need_draft_asked(draft)["asker"])
+    unsent = json.loads(row["receipt"])["state"] == "started" and not restored
+    need_draft_end_rows(need["id"], "failed" if unsent else "unknown",
+                        f"the hub stopped or had a fault {'before' if unsent else 'while'} it sent the email", now())
+
+
+def need_draft_settle(restored):
+    """The start of the hub (settle_stopped_calls): the email of each card whose send a stop cut (need_draft_cut_rows),
+    each in a transaction of its own, so that no fault of one keeps the hub from its start."""
+    for r in q("SELECT * FROM needs WHERE json_valid(proposal_exec) AND json_extract(proposal_exec, '$.state')="
+               "'sending'"):
+        try:
+            with transaction():
+                need_draft_cut_rows(r, restored)
+        except Exception:
+            print_fault()
+
+
+def need_draft_outcome(o):
+    """True for unknown outcome row `o` of the email of a Needs-you card (need_draft_end_rows)."""
+    return str(o["tool_call_id"]).startswith("gmail-" + NEED_DRAFT_KEY)
+
+
+def need_draft_look_rows(o, finding, by, found, known, t0):
+    """Inside outcome_settle_rows' transaction: the end of outcome row `o` of the email of a Needs-you card
+    (need_draft_outcome), from the hub's look in Sent or from an agent or the owner that looked there (by): the card's
+    own record, the send's receipt, and a line for the raiser and the asker. Also after an email that did not go, its
+    draft stays taken (draft_taken): that finding can be wrong, and a person's Send of the same draft has another
+    Message-ID, by which the hub finds no earlier send. known: False when nobody could find out."""
+    in_transaction("need_draft_look_rows")
+    key = str(o["tool_call_id"])[len("gmail-"):]
+    row = need_draft_receipt(key, read_row("SELECT owner FROM tasks WHERE id=?", (o["task"],))["owner"])
+    need = DB.execute("SELECT * FROM needs WHERE id=?", (json.loads(row["receipt"])["need"],)).fetchone()
+    sent = need_proposal_exec(need)
+    why = f"{holder(by)} recorded it" if by != "hub" else f"Sent holds it, Gmail ID {found}" if found else \
+        "Sent does not hold it"
+    if not known:
+        sent["error"] = "the hub could not find out in Sent"
+        said = "the hub could not find out whether it went. Nobody sends it again before a look in Sent."
+    elif finding == "done":
+        sent.pop("error", None)
+        sent.update(state="sent", gmail_id=found)
+        said = f"it went out ({why}). Do not send it again. Its draft can still be in Drafts."
+        need_draft_receipt_rows(row, key, state="done", text=f"Sent: {why}.")
+    else:
+        sent.update(state="not_sent", error=f"it did not go out: {why}")
+        said = f"it did not go out ({why}). If it is still needed, make a new draft with gmail_draft and ask again."
+        need_draft_receipt_rows(row, key, text=f"Not sent: {why}.")
+    DB.execute("UPDATE needs SET proposal_exec=? WHERE id=?", (json.dumps(sent), need["id"]))
+    need_draft_tell_rows(need, f"[hub] The email of N-{need['id']} ({need['title']}): {said}", t0, by=by)
 
 
 def need_proposal_answer_note(need):
     """The hub's words with each answer of a card that holds a draft email, for its raiser (when no press of this
-    answer sent it) and for the asker of its question (need_question_rows), from the hub's own send record: sent, sent
-    with no known outcome, or not sent by the hub. The bugs: his typed words ("Send it") or another option read as a
-    sent email, a sent email that the asker is not told of, and words that say nothing went out when the hub's send has
-    no known outcome (readers of 3 December 2026). read_row only."""
+    answer sent it) and for the asker of its question (need_question_rows), from the hub's own record of the card: sent,
+    sent with no known outcome, or not sent by the hub. The bugs: the owner's typed words ("Send it") or another option
+    read as a sent email, and a sent email that the asker is not told of (readers of 3 December 2026)."""
     if need is None or not need_proposal_draft(need):
         return ""
+    sent = need_proposal_exec(need)
+    if sent.get("state") in ("sent", "unknown"):
+        return need_proposal_note(sent)
     account = need_proposal_data(need).get("account")
-    rec = need_proposal_own_receipt(need) or {}
-    if rec.get("state") in ("done", "unknown") and isinstance(rec.get("proposal_sent"), dict):
-        return need_proposal_note(rec["proposal_sent"])
-    if rec.get("state") == "sending":
-        return (f" The hub's send of this card's draft email from {account} has no known outcome: look in Sent "
-                f"before anything sends it again.")
     return (f" The hub did not send the draft email of this card. If the owner's answer is a yes to it, the agent "
             f"that holds the Gmail grant of {account} sends it with gmail_send, after it looks in Sent.")
 
 
 def need_proposal_note(sent):
-    """Hub note delivered to the manager/asker after a hub-executed draft proposal send."""
-    if not isinstance(sent, dict):
-        return ""
-    to = ", ".join(sent.get("to") or [])
+    """The hub's words about the email of a card that it sent, or whose outcome is not known, after the owner's answer:
+    for the raiser and for the asker of its question."""
+    account, to = sent.get("account"), ", ".join(sent.get("to") or [])
     if sent.get("state") == "unknown":
-        return (f" The hub attempted to send this email from {sent.get('account')} to {to}, but the outcome was "
-                f"unknown ({sent.get('error')}). Check Sent before sending anything again.")
-    gid = sent.get("gmail_id") or ""
-    edited = (f" The owner edited the body before sending; exact sent body:\n{clip(sent.get('text') or '', 2000)}"
+        return (f" The hub sent this email from {account} to {to}, and it does not know whether it went "
+                f"({sent.get('error')}). Look in Sent before anything sends it again. The hub looks there itself too, "
+                f"and what is found comes as a message.")
+    edited = (f" The owner changed its text first, and it went out as:\n{clip(sent.get('text') or '', 2000)}"
               if sent.get("edited") else "")
-    return (f" The hub already sent this email from {sent.get('account')} to {to}"
-            + (f" (Gmail ID {gid})" if gid else "") + f". Do not send it again.{edited}")
+    return (f" The hub already sent this email from {account} to {to} (Gmail ID {sent.get('gmail_id')}). Do not send "
+            f"it again." + (" It was in Sent already, from before a restore of the hub's records: read its text there."
+                            if sent.get("found") else "") +
+            (" Its draft stays in Drafts: the hub did not delete it." if sent.get("kept") else "") + edited)
 
 
 NEED_STEPS = "need_steps"               # the name in APP_DRAWS and in UI_FEATURES
@@ -60183,8 +60558,10 @@ def w1_sent_sweep(t0):
     that its kv row keeps (reader A's S-a and R3-M1 of piece 3): the next look comes the whole gap after the start, so
     a miss counts as late only after its full wait, and frequent releases delay the settle by at most one gap."""
     marks = ",".join("?" * len(TERMINAL))       # the unknown outcomes of the checker by the index state_outcome_checker
+    # the email of a Needs-you card (need_draft_end_rows) is looked for at once: its asker's task can run on
     rows = q(f"SELECT o.id FROM outcomes o JOIN tasks t ON t.id=o.task WHERE o.state='unknown' AND o.checker=? AND "
-             f"t.state IN ({marks}) ORDER BY o.id", (W1_CHECKER, *TERMINAL))
+             f"(t.state IN ({marks}) OR substr(o.tool_call_id, 1, {len('gmail-' + NEED_DRAFT_KEY)})="
+             f"'gmail-{NEED_DRAFT_KEY}') ORDER BY o.id", (W1_CHECKER, *TERMINAL))
     passes = W1_SENT["passes"]
     for gone in set(passes) - {o["id"] for o in rows}:
         passes.pop(gone, None)
@@ -60203,8 +60580,15 @@ def w1_sent_sweep(t0):
                 w1_sent_decide(o["id"], None, True, None, n, last=True)
             except Exception:       # noqa: BLE001 -- a fault that comes back must not hold it: settle with no line
                 print_fault()
-                q("UPDATE outcomes SET state='not_done', resolved=?, by='hub', note=? WHERE id=? AND state='unknown'",
-                  (now(), "Not known whether it went: do not send it again before a look in Sent.", o["id"]))
+                note = "Not known whether it went: do not send it again before a look in Sent."
+                try:                # but for the email of a Needs-you card, whose two agents were told of the look
+                    with transaction():
+                        outcome_settle_rows(q1("SELECT * FROM outcomes WHERE id=?", (o["id"],)), "not_done", "hub",
+                                            note, now(), known=False)
+                except Exception:   # noqa: BLE001 -- the fault is in that card's own record
+                    print_fault()
+                    q("UPDATE outcomes SET state='not_done', resolved=?, by='hub', note=? WHERE id=? AND "
+                      "state='unknown'", (now(), note, o["id"]))
                 kv_set(f"w1_sent:{o['id']}", None)
                 passes.pop(o["id"], None)
 
@@ -60259,14 +60643,13 @@ def w1_sent_decide(oid, found, failed, receipt, n, last=False):
                            ("not_done", f"Not known whether it went: do not send it again before a look in Sent. The "
                                         f"hub could not find it in Sent at {count} looks.", "may not have gone"))
     t = q1("SELECT * FROM tasks WHERE id=?", (o["task"],))
+    # off, it settles with no W1 words to the person; and the owner, no person, pressed the email of a Needs-you card
     conv = (q1("SELECT * FROM conversations WHERE id=?", (t["source_conversation"],))
-            if t and went and own_work_on() else None)   # off, it settles with no W1 words to the person
+            if t and went and own_work_on() and not need_draft_outcome(o) else None)
     person = q1("SELECT * FROM people WHERE id=?", (conv["person"],)) if conv else None
     t0 = now()
     with transaction():
-        DB.execute("UPDATE outcomes SET state=?, resolved=?, by='hub', note=? WHERE id=? AND state='unknown'",
-                   (finding, t0, note, oid))
-        DB.execute("DELETE FROM kv WHERE k=?", (key,))
+        outcome_settle_rows(o, finding, "hub", note, t0, found, went != "may not have gone")
         if person is not None and person_reaches(person, conv["agent"]) is None:
             conversation_post_rows(conv, f"[hub] A reply of {tref(t['id'])} {went}. Tell "
                                          f"{' '.join(person['name'].split())} this in one line, in their language, and "
@@ -80765,6 +81148,13 @@ def tools_for(agent, context=None, cut=True):
         tools = [dict(t, inputSchema=dict(t["inputSchema"], properties={
             k: v for k, v in t["inputSchema"]["properties"].items() if k != "proposal"}))
             if t["name"] in ("ask_my_requester", "raise_needs_you") else t for t in tools]
+    elif need_draft_on():
+        # the kind of a draft email is named only while the hub sends one, and to a session that can propose one
+        named = {"raise_needs_you"} | ({"ask_my_requester"} if need_draft_session(agent, context) and any(
+            t["name"] == "gmail_draft" for t in tools) else set())
+        tools = [dict(t, inputSchema=dict(t["inputSchema"], properties={
+            k: dict(v, description=v["description"] + NEED_DRAFT_WORDS[t["name"]]) if k == "proposal" else v
+            for k, v in t["inputSchema"]["properties"].items()})) if t["name"] in named else t for t in tools]
     if pages and any(t["name"] == "read_page" for t in tools):
         tools = [page_worded(t) for t in tools]
     # A session one of whose tools takes pictures reads where a picture can go, in the words of attach_file and of
@@ -112420,11 +112810,26 @@ def job_message(data, client, request_id, session):
 
 
 def phone_submit(data, client, need_id=None, address=None, connection=None, session=None, *, device):
+    """POST /ui/messages and /ui/needs/<id> after the route's checks: the answer of phone_submit_once. A press that
+    sends the email of its card comes back with no answer yet, once its checks passed and its record is written: the
+    email goes out here, with no lock (need_draft_send), and the same press again waits for its end and then gets its
+    answer."""
+    while True:
+        got = phone_submit_once(data, client, need_id, address, connection, session, device=device)
+        if not isinstance(got, dict):
+            return got
+        if "wait" not in got:
+            return need_draft_send(got["need"], got["event"])
+        got["wait"].wait()
+
+
+def phone_submit_once(data, client, need_id=None, address=None, connection=None, session=None, *, device):
     """POST /ui/messages and /ui/needs/<id> after the route's checks (ui_allowed, the body's type and size):
-    (status, answer). data: the JSON body; client: its X-Fleet-Client, stripped; address: the source address of
-    the request, or None for a caller that is no device; its enrolled owner device (`device`, below) marks the message
-    via=iPhone and decides what a signed yes needs. connection: {id, name} of the connected app that
-    sends it (capp_act), which owner_message_rows writes; None for the owner's Mac and a phone. session: its
+    (status, answer), or a dict for phone_submit, which sends the email of a card. data: the JSON body; client: its
+    X-Fleet-Client, stripped; address: the source address of the request, or None for a caller that is no device; its
+    enrolled owner device (`device`, below) marks the message via=iPhone and decides what a signed yes needs.
+    connection: {id, name} of the connected app that sends it (capp_act), which owner_message_rows writes; None for the
+    owner's Mac and a phone. session: its
     X-Fleet-Session (Handler.request_session), which marks it as an AI session's (request_hand). A message's `skills`
     (owner feature message_skills): its use is read before LOCK (skill_use_kept), and its gifts commit before LOCK
     (message_gifts), so that the turn of the hub's writes and the search for logins never wait under LOCK.
@@ -112512,6 +112917,10 @@ def phone_submit(data, client, need_id=None, address=None, connection=None, sess
     choice = data.get("choice")         # owner feature need_options: the owner pressed one of the agent's buttons
     proposal_text = data.get("proposal_text")  # owner feature need_proposal (API 1.432): edited draft email body
     if proposal_text is not None:
+        if isinstance(proposal_text, str) and len(proposal_text) <= PROPOSAL_TEXT_MAX:
+            # what goes out, and what is searched for a login: with no hidden character, and each line end a line feed
+            proposal_text, _, fault = hidden_checked(proposal_text, "the owner's text of a card's email", told=False)
+            proposal_text = "" if fault else proposal_text.replace("\r\n", "\n").replace("\r", "\n")
         if need_id is None or choice != 0 or not isinstance(proposal_text, str) or not proposal_text.strip() or \
                 len(proposal_text) > PROPOSAL_TEXT_MAX:
             return (400, {"error": f"proposal_text is an edited draft body (1 to {PROPOSAL_TEXT_MAX} characters) "
@@ -112617,7 +113026,7 @@ def phone_submit(data, client, need_id=None, address=None, connection=None, sess
         GIVE_TURN.on, GIVE_TURN.vault = True, vault
         try:
             with kit_lock():
-                return phone_submit(data, client, need_id, address, connection, session, device=device)
+                return phone_submit_once(data, client, need_id, address, connection, session, device=device)
         finally:
             GIVE_TURN.on, GIVE_TURN.vault = False, None
     gave = need_give_press(need_id, request_id, data.get("db"), connection, address,
@@ -112625,11 +113034,6 @@ def phone_submit(data, client, need_id=None, address=None, connection=None, sess
         if need_id is not None and choice == 0 and getattr(GIVE_TURN, "on", False) else None
     if isinstance(gave, tuple):
         return gave
-    # owner feature need_proposal (API 1.432): hub-executed draft Gmail send runs once before LOCK
-    proposal_sent = need_proposal_press(need_id, request_id, data.get("db"), hand, proposal_text) \
-        if need_id is not None and choice == 0 else None
-    if isinstance(proposal_sent, tuple):
-        return proposal_sent
     # owner feature message_skills, before LOCK: the skill to use, whose names git gives once for each revision of the
     # hub checkout, and the gifts, which commit before the message is written (message_gifts). Under LOCK the message is
     # written as before, with them, or its replay answers
@@ -112767,7 +113171,9 @@ def phone_submit(data, client, need_id=None, address=None, connection=None, sess
             # answers what a chat page shows, so it keeps the check of the label alone: the repeat of a message of
             # before ui_requests.device (NO_OWNER_PLACE) still gets its stored answer after the release
             stored = message_skills_read(old["skills"])
-            if (old["kind"], old["need_id"], old["text"], old["client"], old["recipient"], old["replaces_request_id"]) != (kind, need_id, said, client, recipient, replaces) or had != sorted(files + gives):
+            went = need_proposal_exec(need) if need is not None else {}     # and the email of a card with the same text
+            if (old["kind"], old["need_id"], old["text"], old["client"], old["recipient"], old["replaces_request_id"]) != (kind, need_id, said, client, recipient, replaces) or had != sorted(files + gives) or \
+                    went.get("given", need_draft_given_hash(proposal_text)) != need_draft_given_hash(proposal_text):
                 return (409, refusal_words.answer("command_reused_content"))
             read_at = DB.execute("SELECT read_at FROM events WHERE id=?", (old["event_id"],)).fetchone()[0]
             return (200, dict(ok=True, request_id=request_id, event_id=old["event_id"],
@@ -112780,6 +113186,9 @@ def phone_submit(data, client, need_id=None, address=None, connection=None, sess
         # of this same message got its stored answer above
         if DB.execute("SELECT 1 FROM steers WHERE request_id=?", (request_id,)).fetchone():
             return (409, {"error": STEER_ID_WORDS})
+        before = need_draft_before(need, request_id, proposal_text) if need is not None else None
+        if before is not None:          # an email of the card that goes out now, or that this press did not send
+            return before
         if need is not None and need["answer"] is not None:
             return (409, refusal_words.answer("request_answered"))
         if need is not None and need["kind"] == JOIN_KIND:
@@ -112797,6 +113206,10 @@ def phone_submit(data, client, need_id=None, address=None, connection=None, sess
             prop = need_proposal_data(need)
             if not (prop and prop.get("kind") == "draft" and prop.get("hub_exec")):
                 return (400, {"error": "proposal_text only applies to a draft email proposal"})
+        mails = need is not None and choice == 0 and need_proposal_draft(need)      # "Send it" on a draft email's card
+        refused = need_draft_hand(need, hand, files, device) if mails else None
+        if refused is not None:
+            return need_draft_refused(need, request_id, refused)
         if need is not None and not owner_force(hand) and choice is None and ticked is None and ran is None and \
                 not step_pressed and need_options(need):
             # the review of 20 November 2026, issue 4: a session's words closed card N-230, which had three options,
@@ -112886,6 +113299,8 @@ def phone_submit(data, client, need_id=None, address=None, connection=None, sess
         # device's key for this address, so the class comes from the request and not from the client's label:
         # the kind that the device's key was given to (owner API 1.149), "iPhone" or "Windows".
         via = owner_device_class(device)
+        if mails:       # owner API 1.432: every check passed, so the hub sends it, and the answer comes after its end
+            return need_draft_take(need, request_id, client, via, session, owner_place(device), proposal_text)
         given = need_give_note(need, choice, gave)      # its reads commit, so before the transaction
         # The event, receipt, optional answer and the links of the files commit together. No helper ack claims
         # delivery.
@@ -112906,14 +113321,10 @@ def phone_submit(data, client, need_id=None, address=None, connection=None, sess
                                               session=session, place=owner_place(device),
                                               mentions=mentions, unsure=unsure, skills=skills, ask=card,
                                               note=need_run_note(need, ran["status"], ran_output) if ran is not None
-                                              else need_proposal_note(proposal_sent) if proposal_sent is not None
                                               else (team_answer_note(need, choice, stepped) or given or
                                                     need_words_note(need, choice, ticked, value, hand, step_pressed)
                                                     or "") + need_proposal_answer_note(need),
                                               pictured=need_picture_note(need, choice, ticked), voice=voice)
-                if proposal_sent is not None and need is not None:
-                    DB.execute("UPDATE needs SET proposal_exec=? WHERE id=?",
-                               (json.dumps(proposal_sent), need["id"]))
                 if isinstance(pressed, dict):       # owner API 1.214: kept for the plan's steps after this transaction
                     team_plan_pressed_rows(need, pressed, created)
                 elif need is not None and choice is not None and team_card(need) and \
@@ -122930,10 +123341,13 @@ class Handler(BaseHTTPRequestHandler):
                     # the lane "Give on a card": the board makes no grant, so Give is pressed in Founderizer (Mac, PC)
                     log("owner", f"REFUSED Give on the board for N-{nid}: it is pressed in Founderizer")
                 elif row and answer and row["answer"] is None and need_proposal_draft(row) and \
-                        door_answer_words(answer) == door_answer_words((need_options(row) or [""])[0]):
+                        (need_draft_going(row) or door_answer_words(answer) ==
+                         door_answer_words((need_options(row) or [""])[0])):
                     # a draft email's first option sends it, and the board sends no email: the card would close with
-                    # its words and nothing sent (review of 3 December 2026)
-                    log("owner", f"REFUSED the draft email's send on the board for N-{nid}: the board sends no email")
+                    # its words and nothing sent (review of 3 December 2026); and while its email goes out, no other
+                    # answer of the card takes effect
+                    log("owner", f"REFUSED an answer on the board to N-{nid}, a card with a draft email: " +
+                        ("the email goes out now" if need_draft_going(row) else "the board sends no email"))
                 elif row and answer and row["answer"] is None and row["conversation"] and \
                         q1("SELECT 1 FROM conversations WHERE id=?", (row["conversation"],)):
                     # A question of a person's conversation: the answer goes back there, as owner_message_rows sends it.
@@ -125571,6 +125985,7 @@ def settle_stopped_calls(restored=False):
                                     "the hub stopped while it sent the mail", now())
             else:
                 draft_send_end_rows(r["id"], r["agent"], "failed", "the hub stopped before it sent the mail", now())
+    need_draft_settle(restored)         # and the email of a Needs-you card, which no card waits for after this
 
 
 HUB_LOCK = []           # the open lock file of this process's records (hub_lock), held until the process ends

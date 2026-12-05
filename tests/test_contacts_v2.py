@@ -1448,6 +1448,17 @@ class Conversations(Base):
                                                                "account": "shop@example.com"}), t0))
         hub.ins("INSERT INTO calls(ts,agent,task,attempt,name,args,ok,detail) VALUES(?,'studio',?,1,'gmail_send',?,1,"
                 "'Sent.')", (t0, w, json.dumps({"request_id": mailed})))
+        # ... the receipt of a mail that it drafted, with the hub's own text of it for a Send and for a card of the
+        # owner's, and what one of its questions proposed to the owner
+        drafted, mail = str(uuid.uuid4()), {"mail": {"to": "ana@example.com", "body": "It goes to Calle Zafiro."}}
+        hub.ins("INSERT INTO tool_commands(agent,request_id,tool,digest,receipt,created) VALUES('studio',?,"
+                "'gmail_draft','d',?,?)", (drafted, json.dumps({"text": "Saved.", "state": "done", "draft_id": "r-7",
+                                                                "send": mail, "card": mail}), t0))
+        hub.ins("INSERT INTO calls(ts,agent,task,attempt,name,args,ok,detail) VALUES(?,'studio',?,1,'gmail_draft',?,1,"
+                "'Saved.')", (t0, w, json.dumps({"request_id": drafted})))
+        hub.ins("INSERT INTO questions(task,asker,requester,text,asked,proposal) VALUES(?,'studio','desk',?,?,?)",
+                (w, "Shall it go?", t0,
+                 json.dumps({"kind": "change", "changes": [{"name": "Street", "new": "Calle Zafiro 7"}]})))
         # ... a message of her task's session to another person, which is a line of that person's conversation
         self.reads(("test-generation", hub.tref(w), "1"), "Pat")
         self.ok("message_contact", ("test-generation", hub.tref(w), "1"), person="Pat", request_id=str(uuid.uuid4()),
@@ -1618,9 +1629,11 @@ class Conversations(Base):
         self.assertEqual(hub.q1("SELECT text FROM reports WHERE from_task=? AND event_id=?", (w, line))["text"],
                          "That street floods.")                     # the agent's own record, which a removal keeps
         self.assertEqual([json.loads(hub.q1("SELECT receipt FROM tool_commands WHERE request_id=?", (rid,))["receipt"])
-                          for rid in (reported.lower(), mailed)],
+                          for rid in (reported.lower(), mailed, drafted)],
                          [{"text": hub.REMOVED_WORDS},
-                          {"text": hub.REMOVED_WORDS, "state": "sent", "account": "shop@example.com"}])
+                          {"text": hub.REMOVED_WORDS, "state": "sent", "account": "shop@example.com"},
+                          {"text": hub.REMOVED_WORDS, "state": "done", "draft_id": "r-7", "send": "removed",
+                           "card": "removed"}])
         self.assertEqual(json.loads(hub.q1("SELECT receipt FROM tool_commands WHERE request_id=?",
                                            (reminded,))["receipt"])["text"], hub.REMOVED_WORDS)    # her window's write
         self.assertEqual([tuple(r) for r in hub.q("SELECT title, why, todo, answer, answered_by FROM needs ORDER BY "
