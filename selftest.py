@@ -5,7 +5,7 @@
     python3 selftest.py -v     # prints every check
 
 Needs nothing but Python. The sealed-handover checks are skipped when `age` is not installed.
-Takes about a minute because it waits for the hub's timers. It tests hub.py only: fleet.py needs
+Takes about a minute because it waits for the hub's timers. It tests the hub only: fleet.py needs
 tmux and real sessions, which is what the pilot itself is for.
 """
 import ast, atexit, base64, gc, hashlib, json, os, re, shlex, shutil, signal, socket, subprocess, sys, tempfile, threading
@@ -336,9 +336,10 @@ AMBIGUOUS = ("answer", "reply", "recall", "remember", "forget")
 NO_PROMPT = {}
 
 
-def bound_twice(body, where="", first=None):
+def bound_twice(body, where="", first=None, file=""):
     """Each name that this body binds a second time, with the lines of both (check 0c says why). `first` holds the
-    names that the pieces before this one bound, when the body is one piece of a module's."""
+    names that the pieces before this one bound, when the body is one piece of a module's; `file` names the file of
+    the body before each of its lines, for a module in several files (the hub package)."""
     first, out = {} if first is None else first, []
     for node in body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -358,9 +359,9 @@ def bound_twice(body, where="", first=None):
             continue
         for name, to in bound:
             if name not in first:
-                first[name] = (node.lineno, to)
+                first[name] = (f"{file}{node.lineno}", to)
             elif to is None or first[name][1] != to:
-                out.append(f"{where}{name} (lines {first[name][0]} and {node.lineno})")
+                out.append(f"{where}{name} (lines {first[name][0]} and {file}{node.lineno})")
     return out
 
 
@@ -408,7 +409,7 @@ def prose_of(tree, whole):
     return [t for t in out if " " in t.strip() and not SQL_VERB.match(t.strip())]
 
 
-MODULES = {}        # path: what module_read kept of it
+MODULES = {}        # path, or a tuple of the paths of a module in several files: what module_read kept of it
 
 
 def memory_given_back():
@@ -426,31 +427,59 @@ def module_read(path):
     """What the checks of the source read of one module, from one pass over its pieces (source_pieces): its lines,
     the lines of each top-level assignment by the name that it binds, the prose that an agent can end up reading, and
     the names that it binds twice at its top level or in the body of one of its classes. No tree outlives the pass.
-    A module that cannot be read raises at each call, so each check that reads it says so."""
+    A module that cannot be read raises at each call, so each check that reads it says so. `path` is a file, or a
+    tuple of the files of one module in their order (the hub package, hub_paths): their names are one namespace, so
+    a name that two of them bind is bound twice, said with each file's name before its line."""
+    paths = (path,) if isinstance(path, str) else tuple(path)
     if path not in MODULES:
-        assigned, said, twice, in_classes, first, whole = {}, [], [], [], {}, True
-        for tree in source_pieces(path):
-            for node in tree.body:
-                if isinstance(node, ast.Assign):
-                    for name in {t.id for t in node.targets if isinstance(t, ast.Name)}:
-                        assigned.setdefault(name, []).append((node.lineno, node.end_lineno))
-            said += prose_of(tree, whole)
-            twice += bound_twice(tree.body, "", first)
-            in_classes += [one for node in ast.walk(tree) if isinstance(node, ast.ClassDef)
-                           for one in bound_twice(node.body, f"{node.name}.")]
-            whole = whole and not tree.body         # a piece of comments only comes before the docstring
-        MODULES[path] = {"lines": open(path).read().split("\n"), "assigned": assigned, "prose": said,
-                         "twice": twice + in_classes}
+        assigned, said, twice, in_classes, first, lines = {}, [], [], [], {}, {}
+        for source in paths:
+            whole, file = True, (os.path.relpath(source, KIT) + ":" if len(paths) > 1 else "")
+            for tree in source_pieces(source):
+                for node in tree.body:
+                    if isinstance(node, ast.Assign):
+                        for name in {t.id for t in node.targets if isinstance(t, ast.Name)}:
+                            assigned.setdefault(name, []).append((source, node.lineno, node.end_lineno))
+                said += prose_of(tree, whole)
+                twice += bound_twice(tree.body, "", first, file)
+                in_classes += [one for node in ast.walk(tree) if isinstance(node, ast.ClassDef)
+                               for one in bound_twice(node.body, f"{node.name}.", None, file)]
+                whole = whole and not tree.body         # a piece of comments only comes before the docstring
+            lines[source] = open(source).read().split("\n")
+        MODULES[path] = {"lines": lines, "assigned": assigned, "prose": said, "twice": twice + in_classes}
         memory_given_back()
     return MODULES[path]
+
+
+def hub_paths():
+    """The files of the hub package (R16), in the order in which the hub runs them: hub/__init__.py, then each part
+    of its PARTS, which is read with ast. The checks of the source read them as one module (module_read). A kit from
+    before the package has no hub/__init__.py: then its one hub.py, which module_read reads as it read it before."""
+    folder = os.path.join(KIT, "hub")
+    if not os.path.isfile(os.path.join(folder, "__init__.py")):
+        return (os.path.join(KIT, "hub.py"),)
+    with open(os.path.join(folder, "__init__.py")) as f:
+        tree = ast.parse(f.read())
+    parts = next(ast.literal_eval(node.value) for node in tree.body if isinstance(node, ast.Assign)
+                 and any(getattr(target, "id", None) == "PARTS" for target in node.targets))
+    return (os.path.join(folder, "__init__.py"),) + tuple(os.path.join(folder, f"{name}.py") for name in parts)
+
+
+def hub_text():
+    """The hub's whole source as one text: the files of hub_paths, in that order."""
+    texts = []
+    for path in hub_paths():
+        with open(path) as f:
+            texts.append(f.read())
+    return "\n".join(texts)
 
 
 def assigned(path, name):
     """The value of each top-level assignment to one name of a module, in the file's order, each as a tree of its
     own statement."""
     read, values = module_read(path), []
-    for first, last in read["assigned"].get(name, ()):
-        for node in ast.parse("\n".join(read["lines"][first - 1:last])).body:
+    for file, first, last in read["assigned"].get(name, ()):
+        for node in ast.parse("\n".join(read["lines"][file][first - 1:last])).body:
             if isinstance(node, ast.Assign) and any(getattr(t, "id", "") == name for t in node.targets):
                 values.append(node.value)
     return values
@@ -567,8 +596,8 @@ def constants(path, name):
     return None
 
 def owner_api_routes():
-    """Every owner command route of hub.py, by the label its own ui_command call gives, with the fields it takes."""
-    src, found = open(os.path.join(KIT, "hub.py")).read(), {}
+    """Every owner command route of the hub, by the label its own ui_command call gives, with the fields it takes."""
+    src, found = hub_text(), {}
     for m in re.finditer(r"\n    def (ui_\w+)\(self[^)]*\):(.*?)(?=\n    def |\Z)", src, re.S):
         name, body = m.group(1), m.group(2)
         label = re.search(r'ui_command\(\s*f?"([^"]+)"', body)
@@ -614,7 +643,7 @@ try:
         return bool(re.search(r"parts\[:%d\]\s*==\s*\[%s\]" % (k, re.escape(", ".join(f'"{s}"' for s in segs[:k])))
                               + "".join(r".*parts\[%d\]\s*==\s*\"%s\"" % (i, re.escape(s))
                                         for i, s in enumerate(segs) if i > k and s != "{}"), src))
-    hub_src = open(os.path.join(KIT, "hub.py")).read()
+    hub_src = hub_text()
     gone = sorted(r for r in owner_mcp.NOT_TOOLS if r not in API and not dispatched(r, hub_src))
     check("every route the owner's MCP server leaves out is still a route of the owner API", not gone,
           f"NOT_TOOLS names routes the hub no longer has: {gone}")
@@ -643,7 +672,7 @@ try:
     for name, repeated in owner_mcp.FROM_THE_HUB.items():
         module, _, attribute = name.partition(".")
         real = getattr(lifecycle, attribute, None) if module == "lifecycle" else \
-            constants(os.path.join(KIT, "hub.py"), attribute)
+            constants(hub_paths(), attribute)
         if real is None or tuple(real) != tuple(repeated):
             said = (lambda value: value if isinstance(value, str) else value and tuple(value))
             stale.append(f"{name}: it says {said(repeated)!r}, the hub says {said(real)!r}")
@@ -694,7 +723,7 @@ try:
           and len(built) == sum(1 for t in listed if getattr(t["run"], "kind", None))
           and all(e["route"].startswith("/ui/") and isinstance(e["fields"], list) for e in built),
           f"{len(built)} built tools")
-    hub_features = set(constants(os.path.join(KIT, "hub.py"), "UI_FEATURES") or ())
+    hub_features = set(constants(hub_paths(), "UI_FEATURES") or ())
     odd = sorted(f"{n}: {f}" for n, f in owner_mcp.FEATURES.items()
                  if f not in hub_features or n not in {e["name"] for e in built})
     check("each feature that the app's table names is one that every hub lists, for a tool that the table builds",
@@ -709,8 +738,8 @@ try:
           f"call would take {sorted(call_reads)}")
     # The media types that both programs give a file with no `mime` (owner_mcp.py MEDIA_TYPES, in the table): only the
     # hub's own types, each of them (ATTACH_TYPES, and the owner's Office files of ATTACH_OFFICE).
-    hub_types = set(constants(os.path.join(KIT, "hub.py"), "ATTACH_TYPES") or ()) | \
-        set(constants(os.path.join(KIT, "hub.py"), "ATTACH_OFFICE") or ())
+    hub_types = set(constants(hub_paths(), "ATTACH_TYPES") or ()) | \
+        set(constants(hub_paths(), "ATTACH_OFFICE") or ())
     check("the media types of attach_file are the hub's own", set(dumped["MEDIA_TYPES"].values()) == hub_types,
           f"the table gives {sorted(set(dumped['MEDIA_TYPES'].values()))}, the hub takes {sorted(hub_types)}")
 except Exception as owner_mcp_problem:       # a missing file or a changed shape is a failure, never a silent pass
@@ -830,11 +859,11 @@ except Exception as root_rights_problem:     # a changed shape is a failure, nev
 # screen_picture reads (the second read of R17, round 3); this block failed on that fleet.py.
 
 try:
-    twice = list(module_read(os.path.join(KIT, "hub.py"))["twice"])     # bound_twice, over each piece and each class
+    twice = list(module_read(hub_paths())["twice"])     # bound_twice, over each piece of each file and each class
     for name in ("fleet.py", "lifecycle.py"):
         twice += [f"{name}: {one}" for one in module_read(os.path.join(KIT, name))["twice"]]
         MODULES.pop(os.path.join(KIT, name))        # no other check reads them: their lines and prose go now
-    check("no name is bound twice at the top level of hub.py, fleet.py or lifecycle.py or in one of their classes",
+    check("no name is bound twice at the top level of the hub, fleet.py or lifecycle.py or in one of their classes",
           not twice, "the later one replaces the earlier in silence: " + "; ".join(twice))
     # The module is read in pieces, and the two definitions of da272623 were 20,000 lines apart: a check that held
     # each piece by itself would have passed that hub.py. So a module of this run's own, whose two definitions of one
@@ -848,7 +877,7 @@ try:
           found == (True, [f"twin (lines 1 and {PIECE_LINES * 2 + 3})",
                            f"Pair.one (lines {PIECE_LINES * 2 + 6} and {PIECE_LINES * 2 + 7})"]), repr(found))
 except Exception as bound_twice_problem:     # a changed shape is a failure, never a silent pass
-    check("hub.py, fleet.py and lifecycle.py can be read for names bound twice", False, repr(bound_twice_problem))
+    check("the hub, fleet.py and lifecycle.py can be read for names bound twice", False, repr(bound_twice_problem))
 
 # 0d each test class of a module that chooses its tests is in that choice
 #
@@ -1086,12 +1115,12 @@ procL.terminate()
 
 # The universe this check reads: the tool tables as the source has them. Tied to the three tool lists above, so a
 # tool added in a shape the parser cannot see, that an agent can nevertheless call, fails here instead of hiding.
-TOOL_UNIVERSE = sorted(set(tool_table(os.path.join(KIT, "hub.py"), "TOOLS", 1))
+TOOL_UNIVERSE = sorted(set(tool_table(hub_paths(), "TOOLS", 1))
                        | set(tool_table(os.path.join(KIT, "wakeups.py"), "TOOL_SPECS", 0)))
 check("the tool tables this check reads hold every tool a session is offered",
       set(mt) | set(wt) | set(lt) <= set(TOOL_UNIVERSE),
       str(sorted((set(mt) | set(wt) | set(lt)) - set(TOOL_UNIVERSE))))
-CORPUS = prose(os.path.join(KIT, "hub.py")) + prose(os.path.join(KIT, "wakeups.py")) + [opening]
+CORPUS = prose(hub_paths()) + prose(os.path.join(KIT, "wakeups.py")) + [opening]
 unnamed = [t for t in TOOL_UNIVERSE if t not in NO_PROMPT and not named_in_the_moment(t, CORPUS)]
 check("every tool is named in text an agent reads in the moment, not only in the catalog", not unnamed,
       f"named nowhere a session reads: {unnamed}. Name each one where it belongs, in the prompt of the moment it "

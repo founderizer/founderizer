@@ -14,7 +14,7 @@ process that starts them at once (a tmux server), and then removes the folders a
 runs in a session of its own, so that a Ctrl-C or a kill of the test's process group does not reach it, and as the
 child of a process that ends at once, so that the test process leaves no child of its own running when it ends.
 
-It imports nothing of the fleet's own, so a test that takes it pays for no import of hub.py (scratch_home loads
+It imports nothing of the fleet's own, so a test that takes it pays for no import of the hub (scratch_home loads
 fleet.py when a test file calls it). test_ui_api.HubProcesses checks all of it.
 
 And no test reads or writes the home folder of the person who runs it: the helper's side with scratch_home, a hub's
@@ -36,7 +36,38 @@ from unittest.mock import patch
 # tests through TEST_DIR, and never through its own __file__, which names another folder in each of the two places
 # (test_publish.PublishedTests holds that).
 TEST_DIR = os.path.dirname(os.path.abspath(__file__))
-ROOT = TEST_DIR if os.path.isfile(os.path.join(TEST_DIR, "hub.py")) else os.path.dirname(TEST_DIR)
+# The hub: its package hub/ (R16), or the one hub.py of a checkout from before the package.
+ROOT = TEST_DIR if any(os.path.isfile(os.path.join(TEST_DIR, name)) for name in ("hub/__init__.py", "hub.py")) \
+    else os.path.dirname(TEST_DIR)
+
+
+# The hub's code is the package hub/ (R16): hub/__init__.py runs each part of its PARTS, in that order, in the one
+# namespace of `hub`. hub.__file__ names hub/__init__.py alone, and inspect.getsource(hub) gives that file alone, so a
+# test that reads the hub's source reads it through these two. A checkout from before the package has the one hub.py.
+def hub_code_files(root=None):
+    """The files of the hub package of `root` (ROOT), in the order in which the hub runs them: hub/__init__.py, then
+    each part of its PARTS. PARTS is read with ast, so no import of the hub. Without hub/__init__.py: the one hub.py."""
+    import ast
+    folder = os.path.join(root or ROOT, "hub")
+    if not os.path.isfile(os.path.join(folder, "__init__.py")):
+        return [os.path.join(root or ROOT, "hub.py")]
+    with open(os.path.join(folder, "__init__.py"), encoding="utf-8") as f:
+        tree = ast.parse(f.read())
+    parts = next(ast.literal_eval(node.value) for node in tree.body if isinstance(node, ast.Assign)
+                 and any(getattr(target, "id", None) == "PARTS" for target in node.targets))
+    return [os.path.join(folder, "__init__.py")] + [os.path.join(folder, f"{name}.py") for name in parts]
+
+
+def hub_source(root=None):
+    """The hub's whole source as one text: its files (hub_code_files) in that order, each ending with a line end. It
+    parses as one module that holds each top-level statement of the hub; a line number in it is a line of a file only
+    for the one hub.py."""
+    texts = []
+    for path in hub_code_files(root):
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        texts.append(text if text.endswith("\n") else text + "\n")
+    return "".join(texts)
 
 GUARD = """import json, os, shutil, subprocess, sys
 if os.fork():

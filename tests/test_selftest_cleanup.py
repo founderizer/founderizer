@@ -11,7 +11,9 @@ checks of selftest.py itself do not run.
 """
 import ast
 import hashlib
+import importlib.util
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -20,7 +22,7 @@ import tempfile
 import time
 import unittest
 
-from leftovers import ROOT
+from leftovers import ROOT, hub_code_files, hub_source
 
 KIT = ROOT
 WAIT = 120          # seconds for a run to start its first hub, on a Mac where every thread runs its tests
@@ -169,8 +171,8 @@ with open(os.devnull) as g:
 
 
 class ThePiecesOfAModule(unittest.TestCase):
-    """selftest.py reads hub.py in pieces, because a tree of the whole file holds about 280 MB while it lives, and a
-    release runs selftest.py on the fleet's own hub (15 November 2026: a hub with 1 GB had no room for it). The
+    """selftest.py reads the hub's files in pieces, because a tree of the whole hub holds about 280 MB while it lives,
+    and a release runs selftest.py on the fleet's own hub (15 November 2026: a hub with 1 GB had no room for it). The
     pieces are the file's whole tree: `selftest.py --pieces` prints each top-level statement as the pieces give it,
     and a parse of the whole file gives the same ones, at the same lines."""
 
@@ -209,7 +211,13 @@ class ThePiecesOfAModule(unittest.TestCase):
         self.assertEqual(os.listdir(self.tmp), ["margins.py"])          # and the reading starts nothing
 
     def test_the_pieces_of_the_hub_s_own_files_are_their_whole_trees(self):
-        for name, least in (("hub.py", 50), ("wakeups.py", 2), ("selftest.py", 2)):
+        count = 0
+        for path in hub_code_files(KIT):        # the files of the hub's package (or its one hub.py), each in pieces
+            given, pieces = self.pieces(path)
+            self.assertEqual(given, self.whole(path), path)
+            count += pieces
+        self.assertGreaterEqual(count, 50, "the hub's files")    # a reader that never cut gives one piece a file
+        for name, least in (("wakeups.py", 2), ("selftest.py", 2)):
             path = os.path.join(KIT, name)
             given, count = self.pieces(path)
             self.assertEqual(given, self.whole(path), name)
@@ -222,6 +230,71 @@ class ThePiecesOfAModule(unittest.TestCase):
         said, count = self.pieces(path, 2)
         self.assertIsNone(count)
         self.assertIn("SyntaxError", said)
+
+
+def selftest_functions(kit):
+    """The functions of selftest.py that read the hub's source, in a namespace of their own whose KIT is `kit`. An
+    import of selftest.py starts its hubs, so they come from its tree, with the constants that they read."""
+    with open(os.path.join(KIT, "selftest.py")) as f:
+        tree = ast.parse(f.read())
+    wanted = {"PIECE_LINES", "PIECE_GOES_ON", "SQL_VERB", "SQL_CALLS", "MODULES", "source_pieces", "bound_twice",
+              "prose_of", "memory_given_back", "module_read", "hub_paths", "assigned", "constants"}
+    body = [node for node in tree.body if getattr(node, "name", None) in wanted
+            or isinstance(node, ast.Assign) and {getattr(t, "id", None) for t in node.targets} & wanted]
+    namespace = {"ast": ast, "os": os, "re": re, "KIT": kit}
+    exec(compile(ast.Module(body, []), "selftest.py", "exec"), namespace)  # noqa: S102 -- this checkout's own code
+    return namespace
+
+
+class TheHubsCodeInEitherShape(unittest.TestCase):
+    """The readers of the hub's source read the hub package hub/ (R16), in the order of its PARTS, and the one hub.py
+    of a checkout from before the package (R16a: they hold on both sides of the package's change). A reader of one
+    shape reads no hub on the other side: a file that is not there, or the small hub.py beside the package that only
+    starts it, and then a check passes over a hub that it never read (no name bound twice, no route, no feature)."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="selftest-hub-shapes-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.package, self.one_file = os.path.join(self.tmp, "package"), os.path.join(self.tmp, "one-file")
+        self.texts = {"package/hub/__init__.py": 'PARTS = ("zeta", "alpha")\n',       # not the order of the names
+                      "package/hub/zeta.py": "def twin():\n    return 1\n",
+                      "package/hub/alpha.py": 'UI_FEATURES = ["shapes"]\n\n\ndef twin():\n    return 2\n',
+                      "package/hub.py": "import runpy\n",       # the small start by the path, not the hub
+                      "one-file/hub.py": 'UI_FEATURES = ["one_file"]\n\n\ndef twin():\n    return 1\n\n\n'
+                                         "def twin():\n    return 2\n"}
+        for name, text in self.texts.items():
+            os.makedirs(os.path.dirname(os.path.join(self.tmp, name)), exist_ok=True)
+            with open(os.path.join(self.tmp, name), "w") as f:
+                f.write(text)
+
+    def test_leftovers_reads_the_package_in_the_order_of_its_parts_or_the_one_hub_py(self):
+        self.assertEqual(hub_code_files(self.package),
+                         [os.path.join(self.package, "hub", name) for name in ("__init__.py", "zeta.py", "alpha.py")])
+        self.assertEqual(hub_source(self.package), "".join(self.texts[f"package/hub/{name}.py"]
+                                                           for name in ("__init__", "zeta", "alpha")))
+        self.assertEqual(hub_code_files(self.one_file), [os.path.join(self.one_file, "hub.py")])
+        self.assertEqual(hub_source(self.one_file), self.texts["one-file/hub.py"])
+
+    @unittest.skipUnless(os.path.isfile(os.path.join(KIT, "app", "windows", "parity.py")),
+                         "the published repository carries no copy of the apps")
+    def test_parity_reads_the_package_beside_a_hub_py_or_the_one_hub_py(self):
+        spec = importlib.util.spec_from_file_location("parity", os.path.join(KIT, "app", "windows", "parity.py"))
+        parity = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(parity)
+        for name in ("hub", "hub.py"):          # its default --hub, and a hub.py that a caller names
+            self.assertEqual(parity.hub_features(os.path.join(self.package, name)), ["shapes"], name)
+            self.assertEqual(parity.hub_features(os.path.join(self.one_file, name)), ["one_file"], name)
+
+    def test_selftest_finds_a_name_that_two_parts_bind_with_their_files_or_in_the_one_hub_py(self):
+        package = selftest_functions(self.package)
+        paths = package["hub_paths"]()
+        self.assertEqual(package["module_read"](paths)["twice"], ["twin (lines hub/zeta.py:1 and hub/alpha.py:4)"])
+        self.assertEqual(package["constants"](paths, "UI_FEATURES"), ("shapes",))
+        one_file = selftest_functions(self.one_file)
+        paths = one_file["hub_paths"]()
+        self.assertEqual(paths, (os.path.join(self.one_file, "hub.py"),))
+        self.assertEqual(one_file["module_read"](paths)["twice"], ["twin (lines 4 and 8)"])    # as before R16
+        self.assertEqual(one_file["constants"](paths, "UI_FEATURES"), ("one_file",))
 
 
 class AHubThatStartsLate(unittest.TestCase):
