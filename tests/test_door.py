@@ -12,6 +12,7 @@
   refusal as section 3 says. The names are generic.
 
 Everything runs locally: the hosts' sshd and the providers are stubs that record what the door sends."""
+import ast
 import base64
 import builtins
 import calendar
@@ -305,6 +306,13 @@ class Access(DoorCase):
         data["agents"]["ops-two"]["address"] = "8.8.8.8"
         with self.assertRaisesRegex(ValueError, "private network"):
             door.validate_access(data)
+        # an IPv6 address of the range with a scope id, whose text goes into a known_hosts line and a path
+        self.assertTrue(door.tailnet_address("fd7a:115c:a1e0::5"))
+        for scoped in ("fd7a:115c:a1e0::5%x\n100.64.9.9 ssh-ed25519 AAAA", "fd7a:115c:a1e0::5%eth0"):
+            data = json.loads(json.dumps(ACCESS))
+            data["hosts"]["web-1"]["address"] = scoped
+            with self.subTest(scoped=scoped), self.assertRaisesRegex(ValueError, "private network"):
+                door.validate_access(data)
         data = json.loads(json.dumps(ACCESS))
         data["agents"]["ops-two"]["servers"]["web-1"] = "fix"
         with self.assertRaisesRegex(ValueError, "rule-only or nothing"):
@@ -8209,13 +8217,54 @@ class Probe(DoorCase):
         with open(path, encoding="utf-8") as f:
             found = re.search(r'causeWords = try! NSRegularExpression\(pattern: "([^"]+)"\)', f.read())
         self.assertIsNotNone(found, "DoorHosts.causeWords")
-        words = re.compile(found.group(1))
+        # the Swift string's escapes, and ICU's \z (the end of the text alone) as Python's \Z
+        words = re.compile(found.group(1).replace("\\\\", "\\").replace("\\z", "\\Z"))
         causes = [said.format(port=2244) for _, _, said in door.FIRST_LINES if said] + [
             door.FIRST_HOST_KEY, door.FIRST_NO_WORDS, door.FIRST_SLOW, door.FIRST_OTHER]
         self.assertGreaterEqual(len(causes), 12)
         for cause in causes:
             with self.subTest(cause=cause):
                 self.assertRegex(cause, words)
+
+    def test_each_whole_string_pattern_of_the_app_s_door_code_ends_at_the_end_of_the_text(self):
+        """ICU's `$` also matches before one final line end, so on ICU's route (NSRegularExpression, NSString) a name
+        of the hub's with a line end after it passes `^...$`: the door's cause words were such a pattern (3 December
+        2026). String.range goes through Swift Regex, where `$` is the end of the text (measured on macOS 27.0.1; a
+        report places the move in macOS 14), so the app's tests cannot see a `$` there: each whole-string pattern of the app's door code ends in `\\z`. Only the
+        install's and ssh's stop lines keep `$`: they meet the last line of an output that is split at every line end,
+        and Python reads the install's table too (test_host_parts)."""
+        for name in ("DoorAccess.swift", "DoorHosts.swift"):
+            path = os.path.join(ROOT, "app", "Sources", "FleetCore", name)
+            if not os.path.isfile(path):
+                self.skipTest("this clone has no app folder")
+            with open(path, encoding="utf-8") as f:
+                lines = f.read().split("\n")
+            code = [(n, line) for n, line in enumerate(lines, 1) if not line.lstrip().startswith("//")]
+            ends = [n for n, line in code if not line.lstrip().startswith('(#"^')
+                    and re.search(r'#?"\^(?:[^"\\]|\\.)*\$"#?', line)]
+            with self.subTest(name=name):
+                self.assertEqual(ends, [], f"{name}: a pattern that ends in $ on these lines")
+                self.assertGreaterEqual(sum('\\\\z"' in line for _, line in code), 3)     # the scan sees the patterns
+
+    def test_the_app_s_round_writes_the_kinds_of_key_card_that_the_hub_lists(self):
+        """A new kind of door key needs the hub, the door and the Mac app (docs/door-key-makers.md). The app's round
+        writes and removes the kinds that hub.DOOR_PROVIDERS lists, in the hub's forms of an account and of an app key:
+        a kind or a name that the app missed would never reach the door, and the hub would show its card as given."""
+        path = os.path.join(ROOT, "app", "Sources", "FleetCore", "DoorAccess.swift")
+        if not os.path.isfile(path):
+            self.skipTest("this clone has no app folder")
+        with open(os.path.join(ROOT, "hub.py"), encoding="utf-8") as f:
+            text = f.read()
+        kinds = list(ast.literal_eval(re.search(r"^DOOR_PROVIDERS = (\(.*\))$", text, re.M).group(1)))
+        account = re.search(r'^DOOR_CREDENTIAL = .*r"\):(.+?)\|" \+ DOOR_APP_KEY\)$', text, re.M).group(1)
+        app_key = re.search(r'^DOOR_APP_KEY = r"(.+)"$', text, re.M).group(1)
+        with open(path, encoding="utf-8") as f:
+            swift = f.read()
+        listed = re.search(r"static let cardProviders = \[(.*)\]", swift).group(1)
+        self.assertEqual([kind.strip().strip('"').removesuffix(":") for kind in listed.split(",")], kinds)
+        # and an account's form and an app key's form are the hub's: a round removes each name of another form
+        self.assertIn('"^(' + "|".join(kinds) + "):" + account + '\\\\z"', swift)
+        self.assertIn('"^' + app_key + '\\\\z"', swift)
 
 
 
@@ -11740,16 +11789,14 @@ class StoreFacts(Served):
         self.write_access(data)
         self.assertEqual(self.post(self.body(repo="other-org/cluster"), self.secrets["token"])[0], 502)
 
+    @unittest.skipUnless((pathlib.Path(door.__file__).parent / "app").is_dir(),
+                         "the apps' folder app/ is not in this tree (the published repository has none)")
     def test_the_forms_are_the_mac_s(self):
         """The forms of the body and of the answer are the owner's Mac's own (StoreForm and StoreUUID in
         app/Sources/FleetCore/StoreKeys.swift), which the hub's form follows too. Bug: the door refuses a store or a
         path that the Mac and the hub take, or answers a word or an id that the Mac's NeedSecret.store refuses, so the
         owner gets no card for a store that the door read."""
-        import pathlib
-        app = pathlib.Path(door.__file__).parent / "app"
-        if not app.is_dir():
-            self.skipTest("the apps' folder app/ is not in this tree (the published repository has none)")
-        text = (app / "Sources" / "FleetCore" / "StoreKeys.swift").read_text()
+        text = (pathlib.Path(door.__file__).parent / "app/Sources/FleetCore/StoreKeys.swift").read_text()
         literal = r'"((?:[^"\\]|\\.)*)"'
         limit = r"(?:text\.count <= \d+ && !text\.contains\(\"\.\.\"\) && )?"     # StoreForm.path's own checks
         forms = {name: pattern.replace("\\\\", "\\") for name, pattern in re.findall(

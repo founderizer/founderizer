@@ -837,7 +837,7 @@ class SignedOut(test_agent_auth.Routes):
         for words in (en["button"], en["again"]):
             self.assertIn(f'String(l10n: "{words}")', button)
         self.assertIn("FormRow(card ? providerName(runtime)", section)         # the row is the runtime's own name
-        self.assertIn('isFailure: Bool { state == "failed" && timed_out != true }',     # when the button says Try again
+        self.assertIn('isFailure: Bool { phase == .failed && timed_out != true }',     # when the button says Try again
                       source("FleetCore", "MachineSignin.swift"))
         names = dict(re.findall(r'case "(\w+)": "([^"]+)"', source("FleetCore", "RuntimeSwitch.swift")
                                 .split("func providerName", 1)[1].split("\n}", 1)[0]))

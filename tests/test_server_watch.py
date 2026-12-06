@@ -861,7 +861,6 @@ class BrowserRead(unittest.TestCase):
 
     PARTS = {"ports": "fleet-alpha 9300 5910\nfleet-beta 9301 5911\n", "table": "the table\n", "unit": "u",
              "dropin": "n", "default": "d", "origin": "o", "fixed": "f", "policy": "p", "source": "s", "key": "k"}
-    APP = Path(leftovers.ROOT) / "app"      # the apps' folder, which the published repository never has
     NO_APP = "the apps' folder app/ is not in this tree (the published repository has none)"
 
     def setUp(self):
@@ -946,11 +945,11 @@ class BrowserRead(unittest.TestCase):
         self.extra, self.show_code = "", 1                  # a systemctl that did not answer proves nothing
         self.assertEqual((self.read()["state"], self.read()["files"]["dropin"]), ("missing", None))
 
-    @unittest.skipUnless(APP.is_dir(), NO_APP)
+    @unittest.skipUnless((Path(leftovers.ROOT) / "app").is_dir(), NO_APP)    # the published repository has no app/
     def test_the_app_and_the_server_name_the_same_files(self):
         """The owner's Mac writes the parts at the paths of ServerBrowser.swift, and the server reads them at those
         of BROWSER_PARTS: a path that differs reads as missing at every reading, and the Mac installs at every round."""
-        swift = (self.APP / "Sources/FleetCore/ServerBrowser.swift").read_text()
+        swift = (Path(leftovers.ROOT) / "app/Sources/FleetCore/ServerBrowser.swift").read_text()
         paths = dict(re.findall(r'public static let (\w+)Path = "([^"]+)"', swift))
         names = re.search(r"public static let parts = \[(.*?)\]", swift, re.S).group(1)
         parts = {key: paths[name] for key, name in re.findall(r'"(\w+)": (\w+)Path', names)}

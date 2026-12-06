@@ -208,9 +208,10 @@ class Program:
         because each session has its own."""
         return {}
 
-    def files(self, system, account):
+    def files(self, system, account, form=None):
         """{name: text} of the files of a new session's folder. system: the session's stable text; account: what the
-        helper knows of the agent's model account (fleet.acp_account), or None for an agent with none."""
+        helper knows of the agent's model account (fleet.acp_account), or None for an agent with none. form: optional
+        standing form ("chat" for owner chat)."""
         return {}
 
     def carries_system(self):
@@ -218,7 +219,7 @@ class Program:
         folder is the text's road, and the runner then gets none."""
         return True
 
-    def prepare(self, session, system=None, account=None):
+    def prepare(self, session, system=None, account=None, form=None):
         """Make the session's folder new, of mode 700, with its files. Raises FileExistsError for a folder that is
         there: a folder of an earlier session is never taken, whatever it holds."""
         folder = self.folder(session)
@@ -226,7 +227,7 @@ class Program:
             return None
         os.makedirs(os.path.dirname(folder), mode=0o700, exist_ok=True)
         os.mkdir(folder, 0o700)
-        for name, text in self.files(system, account).items():
+        for name, text in self.files(system, account, form=form).items():
             with open(os.open(os.path.join(folder, name), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w",
                       encoding="utf-8") as f:
                 f.write(text)
@@ -382,6 +383,10 @@ class Program:
         """True when `meta` (standing_meta of a form with a lock) holds that lock: the runner starts no such session
         with a lock that would take nothing away (Door's read of piece 1, SHOULD 6)."""
         return bool(meta)
+
+    def is_locked(self, meta, session_folder=None, form=None):
+        """True when this adapter's standing-form lock is active (either via `_meta` or via session config file)."""
+        return self.locked(meta)
 
     def standing_env(self, form):
         """The variables of a standing session of this form, beside the start's own."""
@@ -768,13 +773,20 @@ class OpenCode(Program):
     def carries_system(self):
         return False                # AGENTS.md of its configuration folder is in its system message
 
-    def files(self, system, account):
+    CHAT_DENY_TAIL = (
+        {"action": "execute", "resource": "*", "effect": "deny"},
+        {"action": "opencode_*", "resource": "*", "effect": "deny"},
+        {"action": "webfetch", "resource": "*", "effect": "deny"},
+        {"action": "websearch", "resource": "*", "effect": "deny"},
+    )
+
+    def files(self, system, account, form=None):
         files = {"AGENTS.md": system} if system else {}
         if account:
-            files["opencode.json"] = json.dumps(self.config(account), indent=1) + "\n"
+            files["opencode.json"] = json.dumps(self.config(account, form=form), indent=1) + "\n"
         return files
 
-    def config(self, account):
+    def config(self, account, form=None):
         """The session's configuration, with the exact keys of OpenCode 2.2.5. account: {provider, the provider's
         name in the program; model, "<provider>/<model>" or None; key_env, the variable that holds the key, or None
         for a server with no key; address, title and models (the names of its own models), of the owner's own model
@@ -784,11 +796,10 @@ class OpenCode(Program):
         key, and each provider whose key is in the environment under the program's own name. The last line that
         matches decides, so the order of the two lines matters.
 
-        The rules (`permissions`, the coordinator's decision D32): a rule that wholly denies `execute` turns the
-        program's Code Mode off, and each tool then reaches the model as a tool of its own (at 2.2.5 its tool list keeps
-        Code Mode while no rule denies `execute`). The pattern `opencode_*` denies the program's own tools that Code Mode
-        kept in its namespace `opencode` (models, sessions, worktrees, an MCP server's resources), which no fleet session
-        needs: one pattern, so that a later pin's tools of that namespace are denied too."""
+        The rules (`permissions`, the coordinator's decision D32 + Wave 4A V5-M3): for full task sessions, a rule
+        that wholly denies `execute` turns Code Mode off, `opencode_*` denies internal tools, and `webfetch` keeps
+        web fetches inside `fleet_web`. For `form == "chat"`, permissions default-deny `*` first, then allow ONLY
+        the exact `fleet_<tool>` tools in `self.chat_tools`, followed by the explicit deny tail."""
         provider, model = account["provider"], account.get("model")
         settings = {"apiKey": "{env:%s}" % account["key_env"]} if account.get("key_env") else {}
         entry = {"settings": settings}
@@ -802,13 +813,89 @@ class OpenCode(Program):
                      "models": {name: {"name": name, "limit": {"context": account.get("context") or self.CONTEXT,
                                                                "output": self.OUTPUT}}
                                 for name in dict.fromkeys(names) if name}}
+        if form == "chat":
+            allowed_tools = sorted(t for t in self.chat_tools if isinstance(t, str) and t)
+            if not allowed_tools:
+                raise ValueError("OpenCode chat lock requires a non-empty chat_tools allowlist")
+            permissions = (
+                [{"action": "*", "resource": "*", "effect": "deny"}]
+                + [{"action": f"fleet_{t}", "resource": "*", "effect": "allow"} for t in allowed_tools]
+                + [dict(r) for r in self.CHAT_DENY_TAIL]
+            )
+        else:
+            permissions = [
+                {"action": "execute", "resource": "*", "effect": "deny"},
+                {"action": "opencode_*", "resource": "*", "effect": "deny"},
+                {"action": "webfetch", "resource": "*", "effect": "deny"},
+            ]
         config = {"update": "disable", "providers": {provider: entry},
-                  "permissions": [{"action": "execute", "resource": "*", "effect": "deny"},
-                                  {"action": "opencode_*", "resource": "*", "effect": "deny"},
-                                  {"action": "webfetch", "resource": "*", "effect": "deny"}],
+                  "permissions": permissions,
                   "policies": [{"action": "provider.use", "resource": "*", "effect": "deny"},
                                {"action": "provider.use", "resource": provider, "effect": "allow"}]}
         return dict({"model": model}, **config) if model else config
+
+    def is_locked(self, meta, session_folder=None, form=None):
+        """Verify OpenCode's on-disk `opencode.json` enforces default-deny `*` with only `fleet_<chat_tools>` allowed."""
+        if form != "chat" or not session_folder or not self.chat_tools:
+            return False
+        path = os.path.join(session_folder, "opencode.json")
+        try:
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            with os.fdopen(fd, "r", encoding="utf-8") as fh:
+                if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                    return False
+                data = json.loads(fh.read(1 << 20))
+        except (OSError, ValueError):
+            return False
+        perms = data.get("permissions") if isinstance(data, dict) else None
+        if not isinstance(perms, list) or not perms:
+            return False
+        if perms[0] != {"action": "*", "resource": "*", "effect": "deny"}:
+            return False
+        expected_allowed = {f"fleet_{t}" for t in self.chat_tools if isinstance(t, str) and t}
+        if not expected_allowed:
+            return False
+        allowed_seen = set()
+        for rule in perms[1:]:
+            if not isinstance(rule, dict) or rule.get("resource") != "*":
+                return False
+            effect, action = rule.get("effect"), rule.get("action")
+            if effect == "allow":
+                if not isinstance(action, str) or action not in expected_allowed:
+                    return False
+                allowed_seen.add(action)
+            elif effect != "deny":
+                return False
+        if not allowed_seen:
+            return False
+        return all(req in perms for req in self.CHAT_DENY_TAIL)
+
+    def outside_config(self):
+        found = []
+        for root in ("/etc/opencode",):
+            try:
+                found += [os.path.join(root, n) for n in sorted(os.listdir(root))]
+            except OSError:
+                pass
+        return ("a configuration of OpenCode outside its session's own folder could undo the chat's lock: "
+                + ", ".join(found)) if found else None
+
+    def permits(self, tool_call, policy):
+        if policy == "full":
+            return True
+        if policy != "chat" or not isinstance(tool_call, dict) or not self.chat_tools:
+            return False
+        title = tool_call.get("title")
+        if not isinstance(title, str):
+            return False
+        allowed = {f"fleet_{t}" for t in self.chat_tools} | {f"fleet: {t}" for t in self.chat_tools}
+        return title in allowed
+
+    def reads_messages(self, update):
+        if not isinstance(update, dict):
+            return False
+        title = update.get("title")
+        return title in ("fleet_read_messages", "fleet: read_messages")
 
     def usage(self, result, model):
         """`usage` of the answer. Its inputTokens and outputTokens have neither the cached nor the reasoning tokens in

@@ -3869,6 +3869,16 @@ class ShellOffQuestion(Apart):
             self.assertNotIn(self.PLANT, flat(text), name)
         self.assertIn(self.PLANT, hub.overview_text(hub.OWNER_VIEW))
         self.assertIn(self.PLANT, flat(full(self.at(tid))))         # Luis's own session of studio
+        # AUD-05 (Z3 INV-13A/B): apart_hides must enforce ANSWER_KEY parity with task_label_sql for staff readers
+        aid = self.question(tid)["answer_task"]
+        ans_owner = self.task(aid)["owner"]
+        with patch.object(hub, "reader_staff", return_value=True):
+            # Mark answer task closed=1 for another person (simulating closed-role customer's question passed up)
+            luis_label, _ = hub.task_read_label(aid)
+            other_reader = (luis_label or 1) + 999
+            hub.q("INSERT OR REPLACE INTO task_labels(task,label,closed) VALUES(?,?,1)", (aid, luis_label))
+            self.assertTrue(hub.apart_hides(other_reader, aid, ans_owner))
+            self.assertFalse(hub.apart_hides(luis_label, aid, ans_owner))
 
     def test_a_follow_up_that_the_manager_gave_asks_a_typed_question_and_reads_none(self):
         """The manager gives a follow-up of Luis's task to lead1, which answered his question, and to studio, which

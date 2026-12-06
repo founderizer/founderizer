@@ -1943,6 +1943,29 @@ class ChatStop(test_ui_api.OwnerAPI):
         interrupt_gate.set()
         self.assertTrue(helper.wait_windows(timeout=2.0))
 
+    def test_non_manager_before_task_report_still_returns_message_unread_on_stop(self):
+        """CEX-26: chat_stop_unread only treats owner_reports.turn as an answer for the manager (and only when
+        r.agent == o.recipient), matching chat_stop_act so a worker's before_task line never drops a cut message."""
+        ev = hub.ins("INSERT INTO events(agent, kind, text, created, read_at) VALUES('leo','chat','fix X',100,105)")
+        hub.ins("INSERT INTO ui_requests(request_id, kind, text, event_id, created, client, recipient) "
+                "VALUES('req-worker-bt','chat','fix X',?,100,'app','leo')", (ev,))
+        hub.ins("INSERT INTO owner_reports(text, about, created, agent, in_reply_to, turn) "
+                "VALUES('Starting work', '', 106, 'leo', NULL, 'req-worker-bt')")
+        with hub.write_tx():
+            self.assertEqual(hub.chat_stop_unread("leo", [ev]), [ev])
+        # Manager: a report from a different agent sharing turn does not hide manager's own message; manager's own does.
+        ev_mgr = hub.ins("INSERT INTO events(agent, kind, text, created, read_at) VALUES('manager','say','check Y',110,115)")
+        hub.ins("INSERT INTO ui_requests(request_id, kind, text, event_id, created, client, recipient) "
+                "VALUES('req-mgr-turn','say','check Y',?,110,'app','manager')", (ev_mgr,))
+        hub.ins("INSERT INTO owner_reports(text, about, created, agent, in_reply_to, turn) "
+                "VALUES('Other agent turn', '', 116, 'leo', NULL, 'req-mgr-turn')")
+        with hub.write_tx():
+            self.assertEqual(hub.chat_stop_unread("manager", [ev_mgr]), [ev_mgr])
+        hub.ins("INSERT INTO owner_reports(text, about, created, agent, in_reply_to, turn) "
+                "VALUES('Manager handled it', '', 117, 'manager', NULL, 'req-mgr-turn')")
+        with hub.write_tx():
+            self.assertEqual(hub.chat_stop_unread("manager", [ev_mgr]), [])
+
 
 if __name__ == "__main__":
     unittest.main()

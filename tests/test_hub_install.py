@@ -303,17 +303,28 @@ class Template(unittest.TestCase):
         self.assertIn("owner", str(refused.exception))
 
     def test_it_refuses_what_it_cannot_write(self):
+        """A runtime of the table that runs no manager (manager_access None), and a name that no table knows, are
+        refused: a team.json with either would give the hub a manager that it cannot start."""
+        no_manager = sorted(n for n, e in hubsetup.lifecycle.RUNTIMES.items() if not e["manager_access"])
         for bad in ({"hub_ip": "not-an-address"}, {"hub_ip": HUB_IP, "owner": "100.90.3"},
-                    {"hub_ip": HUB_IP, "timezone": "Mars/Olympus"}, {"hub_ip": HUB_IP, "runtime": "grok"}):
-            with self.assertRaises(hubsetup.Stop):
+                    {"hub_ip": HUB_IP, "timezone": "Mars/Olympus"}, {"hub_ip": HUB_IP, "runtime": "no-such-runtime"},
+                    *({"hub_ip": HUB_IP, "runtime": n} for n in no_manager)):
+            with self.assertRaises(hubsetup.Stop, msg=bad):
                 hubsetup.template(**bad)
 
     def test_the_runtime_start_carries_no_key(self):
+        """A manager's start holds no key, token or sign-in. A command-line runtime takes its brief in {prompt}; an
+        ACP runtime (Grok Build since Wave 4B) starts as its acp_command, and fleet.acp_standing_command gives its
+        runner (acp_runner.py) the brief in a --prompt-file."""
         for runtime, start in hubsetup.STARTS.items():
             self.assertNotIn("KEY", start.upper().replace("{PROMPT}", ""))
             self.assertNotIn("TOKEN", start.upper())
             self.assertNotIn("login", start)
-            self.assertIn("{prompt}", start, runtime)
+            acp = hubsetup.lifecycle.RUNTIMES[runtime]["acp_command"]
+            if acp:
+                self.assertEqual(start, acp, runtime)
+            else:
+                self.assertIn("{prompt}", start, runtime)
 
     def test_write_team_refuses_a_team_the_hub_could_not_run_and_leaves_the_old_file(self):
         with tempfile.TemporaryDirectory() as tmp:

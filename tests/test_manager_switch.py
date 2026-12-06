@@ -523,6 +523,20 @@ class ManagerSwitch(OwnerAPI):
         self.assertEqual(self.switch("claude")[0], 200)                 # the next switch hands over only what its
         self.report("claude")                                           # helper reports: here nothing
         self.assertNotIn("did not finish", hub.t_read_messages("manager", {}))
+        # Grok runs a manager's session too (Wave 4B), so a start's hand-over can have a "grok" list
+        # (fleet.start_handover). Bug: the hub refuses each status report that has it, so the switch back from Grok
+        # never ends, the manager stays held, and the message that Grok's stopped turn read stays read by nobody.
+        real = hub.agents
+        self.say("Order more stock.")
+        with patch.object(hub, "agents", lambda: {**real(), "manager": dict(real()["manager"], runtime="grok")}):
+            self.assertIn("Order more stock.", hub.t_read_messages("manager", {}))     # Grok reads; its turn stops
+        mid = self.message("Order more stock.")
+        self.assertEqual(json.loads(hub.q1("SELECT extra FROM events WHERE id=?", (mid,))["extra"])["read_by"], "grok")
+        self.assertEqual(self.switch("codex")[0], 200)
+        code, answer = self.report("codex", manager_handover={"grok": [mid]})
+        self.assertEqual((code, answer.get("handover_done")), (200, True), answer)
+        self.assertFalse(hub.manager_held("manager"))
+        self.assertIn("[owner] Order more stock.", hub.t_read_messages("manager", {}))
 
     def test_the_hand_over_shows_what_the_previous_session_already_told_the_owner(self):
         hub.t_tell_owner("manager", {"text": "An earlier answer."})    # before it read the message: not shown
@@ -700,8 +714,8 @@ class ManagerSwitch(OwnerAPI):
         self.assertEqual(hub.t_read_messages("manager", {}), HELD)
 
     def test_a_status_with_a_bad_hand_over_is_refused(self):
-        for bad in ("12", [7], {"grok": [1]}, {"claude": "1"}, {"claude": [True]}, {"claude": [0]}, {"codex": ["12"]},
-                    {"claude": list(range(1, hub.HANDOVER_MAX + 2))}):
+        for bad in ("12", [7], {"other": [1]}, {"claude": "1"}, {"claude": [True]}, {"claude": [0]},
+                    {"codex": ["12"]}, {"claude": list(range(1, hub.HANDOVER_MAX + 2))}):
             with self.subTest(bad=bad):
                 self.assertEqual(self.report(manager_handover=bad)[0], 400)
         self.assertEqual(self.report(manager_handover={"claude": list(range(1, hub.HANDOVER_MAX + 1)),

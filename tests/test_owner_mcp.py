@@ -810,7 +810,11 @@ class FromNothing(WithServer):
         reads the whole copy into memory again, under a limit of its size, which a fleet passes (the owner, 22 November
         2026: "why is there a backup limit? it shouldn't?"); a copy past the time of one tool call that the agent reads
         as a lost call, with no way on; a copy with no key that clears the hub's warning, or that the agent takes for
-        one that gives a new Mac the servers back."""
+        one that gives a new Mac the servers back; a rename of the copy that fails and leaves the name that the tool
+        made new as an empty file with a copy's name, which the Mac app's retention counted as one of the seven copies
+        (the audit's finding 2, 24 November 2026); a cleanup that removes a file that another program put at that name;
+        the copy removed when the replace of a file that the agent named fails after the disk took that file away (an
+        SMB share removes it first), so no copy is left (the reader A's M1 and S4 of 3 December 2026)."""
         client = self.started()
         where = pathlib.Path(tempfile.mkdtemp(prefix="fleet-copy-"))
         self.addCleanup(shutil.rmtree, str(where), True)
@@ -857,8 +861,50 @@ class FromNothing(WithServer):
             self.direct("take_backup", path=str(where))
         self.assertEqual(str(slow.exception), owner_mcp.COPY_SLOW)
         self.assertIn("has no such limit of time.", owner_mcp.COPY_SLOW)    # and no claim of size: 2 GB is a bound
-        self.assertEqual(confirmed(), taken["sha256"])
+        again = where / "again"     # a folder of its own: the hub's name in this second can be the first copy's
+        again.mkdir()
+        replace = os.replace
+
+        def refused(coming, place, *rest, **named):     # the rename of the copy onto its new name in `again` fails
+            if pathlib.Path(place).parent.resolve() == again.resolve():
+                raise OSError(5, "Input/output error")
+            return replace(coming, place, *rest, **named)
+        with patch.object(owner_mcp.os, "replace", refused), self.assertRaises(Refused) as failed:
+            self.direct("take_backup", path=str(again))
+        self.assertIn("could not be written on this Mac: Input/output error.", str(failed.exception))
+        self.assertEqual(list(again.iterdir()), [])                     # no empty file with the copy's name
+        again.rmdir()
+        other = where / "other"     # another program puts its file at the name before the rename fails: it stays
+        other.mkdir()
+
+        def taken_meanwhile(coming, place, *rest, **named):
+            if pathlib.Path(place).parent.resolve() == other.resolve():
+                os.remove(place)
+                pathlib.Path(place).write_bytes(b"another program's file")
+                raise OSError(5, "Input/output error")
+            return replace(coming, place, *rest, **named)
+        with patch.object(owner_mcp.os, "replace", taken_meanwhile), self.assertRaises(Refused):
+            self.direct("take_backup", path=str(other))
+        self.assertEqual([path.read_bytes() for path in other.iterdir()], [b"another program's file"])
+        shutil.rmtree(other)
+        self.assertEqual(confirmed(), taken["sha256"])                  # and no confirmation
         self.assertEqual(sorted(path.name for path in where.iterdir()), sorted([first.name, "larger.zip"]))
+
+        def taken_first(coming, place, *rest, **named):     # an SMB share removes the old file, then its rename fails
+            if pathlib.Path(place).resolve() == saved.resolve():
+                os.remove(place)
+                raise OSError(5, "Input/output error")
+            return replace(coming, place, *rest, **named)
+        with patch.object(owner_mcp.os, "replace", taken_first), self.assertRaises(Refused) as aside:
+            self.direct("take_backup", path=str(saved))
+        kept = [path for path in where.iterdir() if path.name.startswith("founderizer-copy-")]
+        said = re.fullmatch(r".+/larger\.zip could not be written on this Mac: Input/output error \((.+)\)\.",
+                            str(aside.exception))
+        self.assertEqual((len(kept), bool(said)), (1, True))
+        self.assertTrue(os.path.samefile(said.group(1), kept[0]))       # the refusal names where the copy stays
+        self.assertIsNone(owner_mcp.copy_fault(str(kept[0])))           # whole
+        self.assertEqual(confirmed(), taken["sha256"])                  # and no confirmation
+        kept[0].unlink()
         self.assertLess(owner_mcp.COPY_TOTAL, 30 * 60)          # under the 30 minutes of one tool call
 
     def test_a_machine_check_and_an_update_reach_the_machine_and_the_release_channel_is_asked(self):

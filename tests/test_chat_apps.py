@@ -228,6 +228,119 @@ class ChatApps(OwnerAPI):
         self.assertEqual((response.status, json.loads(response.read())["db"]), (413, "test-generation"))
         conn.close()
 
+    def test_bridge_key_rotates_on_restore_and_stale_generation_is_fenced_on_bridge_and_helper(self):
+        """AUD-08: restoring a backup rotates bridge.key (invalidating pre-restore bearer tokens with 403), and
+        /bridge/* and mutating /helper/* routes reject a mismatched db generation with 409 without mutating DB."""
+        old_key = self.key
+        hub.ensure_bridge_key(rotate=True)
+        new_key, problem, form = hub.bridge_key_read()
+        self.assertIsNone(problem)
+        self.assertEqual(form, "sealed")
+        self.assertNotEqual(new_key, old_key)
+        self.assertEqual(self.bridge("/bridge/config", key=old_key)[0], 403)
+        self.key = new_key
+        self.assertEqual(self.bridge("/bridge/config")[0], 200)
+
+        # /bridge/* generation fencing via X-Fleet-Db header, ?db= query, and JSON body "db".
+        oid = hub.ins("INSERT INTO chat_out(account,chat,kind,text,state,created,updated) "
+                      "VALUES('discord-studio','dm-1','message','hi','sending',100,100)")
+        hub.kv_set("bridge_seen", None)
+        for path, body, hdr in (
+            ("/bridge/config?db=stale-gen", None, {}),
+            ("/bridge/out?wait=0", None, {"X-Fleet-Db": "stale-gen"}),
+            (f"/bridge/out/{oid}", {"state": "sent", "parts": 1, "platform_ids": ["p1"], "db": "stale-gen"}, {}),
+            ("/bridge/inbound", {"db": "stale-gen"}, {}),
+            ("/bridge/status", {"accounts": [], "db": "stale-gen"}, {}),
+        ):
+            req = urllib.request.Request(
+                f"{self.base}{path}",
+                data=None if body is None else json.dumps(body).encode(),
+                method="GET" if body is None else "POST",
+                headers={"X-Test-Source": BRIDGE, "Authorization": f"Bearer {self.key}",
+                         **({"Content-Type": "application/json"} if body is not None else {}), **hdr},
+            )
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=5)
+            with cm.exception as e:
+                self.assertEqual(e.code, 409, path)
+                self.assertEqual(json.load(e)["db"], "test-generation")
+        self.assertEqual(hub.q1("SELECT state FROM chat_out WHERE id=?", (oid,))["state"], "sending")
+        self.assertIsNone(hub.kv_get("bridge_seen"))
+
+        # Mutating /helper/* routes reject stale X-Fleet-Db, ?db=, and JSON db/generation with 409.
+        studio_src = hub.address_of("studio") or BRIDGE
+        tid = hub.ins("INSERT INTO tasks(title,owner,requester,state,created,attempt) VALUES('T','studio','manager','working',100,1)")
+        hid = hub.ins("INSERT INTO holds(task,kind,by,state,created,attempt) VALUES(?,'pause','owner','requested',100,1)", (tid,))
+        for path, body, hdr in (
+            ("/helper/control/studio", {"hold": hid, "confirmed": True, "generation": "stale-gen"}, {}),
+            ("/helper/control/studio", {"hold": hid, "confirmed": True}, {"X-Fleet-Db": "stale-gen"}),
+            ("/helper/control/studio?db=stale-gen", {"hold": hid, "confirmed": True}, {}),
+            ("/helper/limit/studio", {"resets_at": 9999999999.0, "db": "stale-gen"}, {}),
+            ("/helper/turn/studio", {"ended": 100.0, "generation": "stale-gen"}, {}),
+            ("/helper/presence/studio", {"step": "working", "age": 1.0, "db": "stale-gen"}, {}),
+        ):
+            req = urllib.request.Request(
+                f"{self.base}{path}",
+                data=json.dumps(body).encode(),
+                method="POST",
+                headers={"X-Test-Source": studio_src, "Content-Type": "application/json", **hdr},
+            )
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=5)
+            with cm.exception as e:
+                self.assertEqual(e.code, 409, path)
+        self.assertEqual(hub.q1("SELECT state FROM holds WHERE id=?", (hid,))["state"], "requested")
+        self.assertIsNone(hub.q1("SELECT id FROM agent_limits WHERE agent='studio'"))
+
+        # Deferred rotation on startup OSError + google_vault_turn() must not raise NameError or re-trust old key.
+        pre_fail_key = self.key
+        with patch.object(hub, "bridge_key_store", side_effect=OSError("vault not ready")):
+            hub.ensure_bridge_key(rotate=True)
+        self.assertIsNone(hub.kv_get("bridge_key_sha256"))
+        self.assertEqual(hub.kv_get("bridge_key_rotate"), "1")
+        # Plain ensure_bridge_key() (and google_vault_turn()) must rotate instead of re-trusting pre_fail_key on disk.
+        hub.ensure_bridge_key()
+        rotated_key, problem, _ = hub.bridge_key_read()
+        self.assertIsNone(problem)
+        self.assertNotEqual(rotated_key, pre_fail_key)
+        self.assertIsNone(hub.kv_get("bridge_key_rotate"))
+        self.assertEqual(self.bridge("/bridge/config", key=pre_fail_key)[0], 403)
+        self.key = rotated_key
+        self.assertEqual(self.bridge("/bridge/config")[0], 200)
+        # Exercise google_vault_turn() branch directly when bridge_key_sha256 is None and bridge_key_rotate is set.
+        hub.kv_set("bridge_key_sha256", None)
+        hub.kv_set("bridge_key_rotate", "1")
+        with patch.dict(hub.CENTRAL, {"status": {"hub_keys": True}, "read_at": 123.0}), \
+                patch.dict(hub.GOOGLE_OPENED, {"vault": b"k" * 32, "done_for": None, "dropped_for": None, "last": None}), \
+                patch.object(hub, "central_ok", return_value=True), \
+                patch.object(hub, "google_vault_due", return_value=False), \
+                patch.object(hub, "sealed_part_files", return_value=([], None)), \
+                patch.object(hub, "sealed_hub_files", return_value=([("bridge.key", "x", ("plain", ""))], None)), \
+                patch.object(hub, "google_turn_drop"):
+            hub.google_vault_turn()
+        turned_key, _, _ = hub.bridge_key_read()
+        self.assertNotEqual(turned_key, rotated_key)
+        self.assertIsNone(hub.kv_get("bridge_key_rotate"))
+        self.key = turned_key
+
+        # HTTP/1.1 keep-alive: stale db body on Request 1 must NOT poison file_route() Request 2 on the same socket.
+        u = urllib.parse.urlsplit(self.base)
+        conn = http.client.HTTPConnection(u.hostname, u.port, timeout=5)
+        try:
+            conn.request("POST", "/helper/turn/studio", json.dumps({"ended": 100.0, "db": "stale-gen"}),
+                         {"Host": u.netloc, "X-Test-Source": studio_src, "Content-Type": "application/json"})
+            r1 = conn.getresponse()
+            r1.read()
+            self.assertEqual(r1.status, 409)
+            conn.request("POST", "/helper/outputs/studio",
+                         json.dumps({"outputs": "missing-token", "task": "T-999", "files": []}),
+                         {"Host": u.netloc, "X-Test-Source": studio_src, "Content-Type": "application/json"})
+            r2 = conn.getresponse()
+            r2.read()
+            self.assertNotEqual(r2.status, 409)
+        finally:
+            conn.close()
+
     def test_inbound_bad_bodies_and_unknown_accounts(self):
         good = dict(account="discord-studio", id="m1", chat="dm-1", group=False, sender=OWNER_DISCORD, sender_alt=None,
                     sender_name="miguel", bot=False, from_me=False, kind="text", text="hi", ts=1.5)

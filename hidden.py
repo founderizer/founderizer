@@ -112,7 +112,7 @@ FIRST = re.compile(f"[{_CLASS}\ud800-\udfff]|\\\\u")
 UNIT = re.compile(f"[{_CLASS}]|{_PAIR}|{_ONE}")
 RAW = re.compile(f"[{_CLASS}]")
 _RAW_TAG = re.compile("[\U000E0000-\U000E007F]")
-_BEFORE = re.compile(f"(?:{_PAIR}|{_ONE})$")
+_BEFORE = re.compile(f"(?:{_PAIR}|{_ONE})\\Z")     # \Z: `$` also matches before a "\n" that ends at `at`
 _AFTER = re.compile(f"{_PAIR}|{_ONE}")
 _JOINED_CHAR = re.compile("[" + "".join(f"{re.escape(chr(a))}-{re.escape(chr(b))}" for a, b in _JOINED) + "]")
 # skeleton: the raw invisible characters and the control characters but tab, line feed and carriage return

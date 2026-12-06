@@ -809,7 +809,8 @@ class VaultBroker(OwnerAPI):
                          {"label": "pilot-site-a", "salt": "ab", "hash": "cd", "len": 24, "username": "pilot-a"})
 
     def test_a_broker_machine_hands_logins_only_to_broker_machines_with_pinned_keys(self):
-        with patch.dict(hub.CFG, {"job_wait": 0.05}), patch.object(hub, "profile_logins", return_value={REF}):
+        with patch.dict(hub.CFG, {"job_wait": 0.05}), patch.object(hub, "profile_logins", return_value={REF}), \
+                patch.object(hub.CALL, "context", (hub.kv_get("db_id"), hub.tref(self.task), "1")):
             jobs = self.count("jobs")
             with self.assertRaises(hub.ToolError) as refused:
                 hub.helper_job("vps", self.task, "handover", REF, "filey")
@@ -870,7 +871,8 @@ class VaultBroker(OwnerAPI):
 
         def profiles(agent, rev):
             return sender if agent == "vps" else {"sections": []}
-        with patch.object(hub, "profile_view", side_effect=profiles), patch.dict(hub.CFG, {"job_wait": 0.05}):
+        with patch.object(hub, "profile_view", side_effect=profiles), patch.dict(hub.CFG, {"job_wait": 0.05}), \
+                patch.object(hub.CALL, "context", (hub.kv_get("db_id"), hub.tref(self.task), "1")):
             jobs = self.count("jobs")
             with self.assertRaises(hub.ToolError) as refused:
                 hub.helper_job("vps", self.task, "handover", REF, "studio")
@@ -922,7 +924,8 @@ class VaultBroker(OwnerAPI):
 
     def test_an_isolated_agent_may_ask_only_for_logins_in_its_profile(self):
         sections = {"sections": [{"key": "logins", "title": "Logins it may use", "text": f"The test site: {REF}."}]}
-        with patch.object(hub, "profile_view", return_value=sections), patch.dict(hub.CFG, {"job_wait": 0.05}):
+        with patch.object(hub, "profile_view", return_value=sections), patch.dict(hub.CFG, {"job_wait": 0.05}), \
+                patch.object(hub.CALL, "context", (hub.kv_get("db_id"), hub.tref(self.task), "1")):
             jobs = self.count("jobs")
             with self.assertRaises(hub.ToolError) as refused:
                 hub.helper_job("vps", self.task, "handover", OTHER, "studio")

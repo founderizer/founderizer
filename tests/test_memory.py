@@ -688,6 +688,12 @@ class CloseFromWork(Base):
 
     def setUp(self):
         super().setUp()
+        hub.kv_set(hub.MEMORY_COUNT_FROM, "0")
+        every = patch.object(hub, "MEMORY_COUNT_EVERY", 0)
+        every.start()
+        self.addCleanup(every.stop)
+        hub.MEMORY_COUNTED.clear()
+        self.addCleanup(hub.MEMORY_COUNTED.clear)
         self.remember()                                             # M-1: LESSON
 
     def deliver(self, task=None, **lesson):
@@ -705,6 +711,10 @@ class CloseFromWork(Base):
 
     def test_the_next_review_lists_the_pair_by_ids_and_never_their_words(self):
         self.deliver(learned=AGAIN, prevents=PREVENTS)
+        self.assertIsNone(self.review())                            # decision 56: one pair starts no worker review
+        self.lessons(26)                                            # M-1, M-2, 26 new + 1 pair = 29: still none
+        self.assertIsNone(self.review())
+        self.lessons(1, words="the release step")                   # 30 events: pair joined the count and starts it
         t = self.review()
         self.assertEqual((t["title"], t["owner"]), (hub.MEMORY_REVIEW_TASK["title"], "vps"))
         self.assertIn("The lessons of yours that this review lists:\nM-1 and M-2 say much the same: keep one, and "
@@ -765,16 +775,20 @@ class CloseFromWork(Base):
 
     def test_a_pair_listed_and_kept_starts_no_second_review_and_a_new_pair_does(self):
         self.deliver(learned=AGAIN, prevents=PREVENTS)
+        self.lessons(27)                                            # M-1, M-2, 27 new + 1 pair = 30
         t = self.review()
         self.finish(t)
-        self.assertEqual(self.review()["id"], t["id"])              # kept as it was: no second review by itself
+        self.clock += 60
+        self.lessons(29, words="the cache step")                    # kept M-1+M-2 does not rejoin the count (29 < 30)
+        self.assertEqual(self.review()["id"], t["id"])
+        # Delivering one close lesson adds 1 new lesson + 2 new pairs (with M-1 and M-2), pushing past 30
         self.deliver(task=self.new_task(), prevents=PREVENTS,
                      learned="npm run smoke is the deploy check of acme/web; the CI job called deploy passes with "
                              "the smoke skipped.")
         second = self.review()
         self.assertNotEqual(second["id"], t["id"])
         self.assertIn("M-1 and M-2 say much the same", second["details"])     # it still needs looking at
-        self.assertIn("M-1 and M-3 say much the same", second["details"])
+        self.assertIn("M-1 and M-59 say much the same", second["details"])
         self.assertEqual(self.reviews(), 2)
 
     def test_the_manager_reads_the_pair_in_its_review_message(self):
@@ -1126,16 +1140,16 @@ class Dream(Base):
         line = next(x for x in self.records(task).split("\n") if x.startswith("Lessons that your work wrote"))
         return line.split(": ", 1)[1].split(". ")[0].split(" and ")[0].split(", ")
 
-    def test_ten_new_lessons_start_a_review_and_nine_do_not(self):
-        self.lessons(9)
+    def test_thirty_new_lessons_start_a_review_and_twenty_nine_do_not(self):
+        self.lessons(29)
         self.assertIsNone(self.review())
         self.clock += 60
         self.lessons(1, words="the release step")
         t = self.review()
         self.assertEqual((t["title"], t["owner"], t["requester"]), (hub.MEMORY_REVIEW_TASK["title"], "vps",
                                                                     "manager"))
-        self.assertIn("needed doing again 10 times since its last review", t["why"])
-        self.assertEqual(self.new_listed(t), [f"M-{n}" for n in range(10, 0, -1)])     # the newest first
+        self.assertIn("needed doing again 30 times since its last review", t["why"])
+        self.assertEqual(self.new_listed(t), [f"M-{n}" for n in range(30, 0, -1)])     # all 30 named, newest first
         self.assertIn(hub.MEMORY_DREAM_WHAT, t["details"])
         self.assertNotIn("Lesson 0 on", t["details"])               # its requester reads it: ids, never the words
         self.assertIn("checked against those records", t["done_when"])
@@ -1143,60 +1157,60 @@ class Dream(Base):
         self.assertEqual(self.reviews(), 1)
 
     def test_tasks_that_needed_doing_again_count_and_name_what_their_start_showed(self):
-        mine = self.lessons(6)                                      # M-1..M-6, on the deploy step
-        self.lessons(1, about="stripe", words="refunds")            # M-7: no word of the deploy
+        mine = self.lessons(26)                                     # M-1..M-26, on the deploy step
+        self.lessons(1, about="stripe", words="refunds")            # M-27: no word of the deploy
         failed = self.ended("Fix the deploy step", state="failed", outcome="failed")
-        self.show(1, 2, 7, task=failed)                             # its start showed these whole
+        self.show(1, 2, 27, task=failed)                            # its start showed these whole
         refused = self.ended("Write the report", accepted=0, checked_at=self.clock)
         second = self.ended("Check the backups", attempt=2, restarts=1)      # a reminder or a limit: not rework
         followed = self.ended("Ship the release")
         fix = self.new_task(title="Ship the release again")
         hub.q("UPDATE tasks SET follows=? WHERE id=?", (followed, fix))
         self.remember(about="releases", text="The release needs the tag pushed before the build.",
-                      prevents="A build of the old tag.", task=followed)          # M-8, in a task that needed rework
+                      prevents="A build of the old tag.", task=followed)          # M-28, in a task that needed rework
         hub.q("UPDATE tasks SET state='completed' WHERE id=?", (followed,))
         review = self.ended(hub.MEMORY_REVIEW_TASK["title"], state="failed")  # a review counts for nothing
         clean = self.ended("Answer the customer")                   # a clean one neither
         self.assertTrue(all(mine))
         self.assertEqual(len(hub.memory_rework_tasks("vps", 0)), 3)
-        t = self.review()                                           # 8 lessons and 3 tasks: 11
+        t = self.review()                                           # 28 lessons and 3 tasks: 31
         said = self.records(t)
-        self.assertIn(f"{hub.tref(followed)} needed doing again ({hub.tref(fix)} follows it); it wrote M-8.", said)
+        self.assertIn(f"{hub.tref(followed)} needed doing again ({hub.tref(fix)} follows it); it wrote M-28.", said)
         self.assertIn(f"{hub.tref(refused)} needed doing again (refused by its requester); it wrote no lesson.", said)
         for absent in (second, review, clean):
             self.assertNotIn(hub.tref(absent) + " ", said)
         line = next(x for x in said.split("\n") if x.startswith(hub.tref(failed) + " "))
         self.assertTrue(line.startswith(f"{hub.tref(failed)} needed doing again (failed); its start showed M-"), line)
-        self.assertNotIn("M-7", line)                               # shown beside the cause, not matched by it
+        self.assertNotIn("M-27", line)                              # shown beside the cause, not matched by it
         self.assertTrue(line.endswith("; it wrote no lesson."), line)
         self.assertNotIn("tag pushed", t["details"])
 
     def test_a_canceled_review_keeps_its_records_and_is_not_started_again_at_once(self):
-        self.lessons(10)
+        self.lessons(30)
         first = self.review()
         hub.q("UPDATE tasks SET state='canceled' WHERE id=?", (first["id"],))
         self.clock += 60
         self.assertEqual(self.review()["id"], first["id"])          # nothing new since it started
-        self.lessons(10, words="the release step")                  # M-11..M-20
+        self.lessons(30, words="the release step")                  # M-31..M-60
         second = self.review()
         self.assertNotEqual(second["id"], first["id"])
-        self.assertIn("M-1", self.new_listed(second))               # the canceled one's records are not lost
+        self.assertIn("and 30 more", self.records(second))          # the canceled one's records are not lost
         self.assertEqual(hub.duty_review_last("vps")["dreamed"], 0)
         self.finish(second)
         self.clock += 60
-        self.lessons(12, words="the backup step", task=second["id"])  # written in a review: not counted
+        self.lessons(32, words="the backup step", task=second["id"])  # written in a review: not counted
         self.assertEqual(self.review()["id"], second["id"])
-        self.lessons(10, words="the cache step")                    # M-33..M-42
+        self.lessons(30, words="the cache step")                    # M-93..M-122
         third = self.review()
         self.assertNotEqual(third["id"], second["id"])
         listed = self.new_listed(third)
         self.assertNotIn("M-1", listed)                             # the window moved with the review that ended well
-        self.assertNotIn("M-21", listed)                            # and what the review wrote is not its record
-        self.assertEqual((listed[0], listed[-1]), ("M-42", "M-33"))  # M-21..M-32 were written in the review
+        self.assertNotIn("M-61", listed)                            # and what the review wrote is not its record
+        self.assertEqual((listed[0], listed[-1]), ("M-122", "M-93"))  # M-61..M-92 were written in the review
         self.assertEqual(hub.duty_review_last("vps")["dreamed"], second["created"])
 
     def test_the_hub_counts_what_a_review_did_and_decides_nothing(self):
-        self.lessons(10)
+        self.lessons(30)
         t = self.review()
         self.remember(text="The deploy step needs the cache warmed first; seen in three runs.",
                       prevents="A cold deploy.", instead_of="M-1", task=t["id"])
@@ -1208,26 +1222,28 @@ class Dream(Base):
         self.review()
         done = hub.duty_review_last("vps")["done"]
         self.assertEqual({k: done[k] for k in ("state", "new", "again", "removed", "records", "standing")},
-                         {"state": "completed", "new": 0, "again": 1, "removed": 1, "records": 1, "standing": 9})
+                         {"state": "completed", "new": 0, "again": 1, "removed": 1, "records": 1, "standing": 29})
         said = hub.q1("SELECT what FROM log WHERE what LIKE 'review of vps (%' ORDER BY id DESC LIMIT 1")["what"]
         self.assertIn(f"review of vps ({hub.tref(t['id'])}, completed) did: 0 new lesson(s), 1 written again, 1 removed",
                       said)
         self.review()
         self.assertEqual(hub.q1("SELECT COUNT(*) n FROM log WHERE what LIKE 'review of vps (%'")["n"], 1)   # once
-        self.assertEqual(self.count("dropped IS NULL"), 9)          # and the hub removed nothing itself
+        self.assertEqual(self.count("dropped IS NULL"), 29)         # and the hub removed nothing itself
 
     def test_only_lessons_that_stand_count_and_the_count_starts_at_the_release(self):
-        self.lessons(10)
+        self.lessons(30)
         self.ok("vps", "forget", request_id=str(uuid.uuid4()), memory="M-3", reason="It was wrong.")
-        self.assertIsNone(self.review())                            # nine stand: nothing to review is no review
+        self.assertIsNone(self.review())                            # 29 stand: nothing to review is no review
         hub.kv_set(hub.MEMORY_COUNT_FROM, str(self.clock))         # the release came after all of them
         self.clock += 1
-        self.lessons(9, words="the release step")
+        self.lessons(29, words="the release step")
         self.assertIsNone(self.review())
         self.clock += 60
         self.lessons(1, words="the cache step")
-        listed = self.new_listed(self.review())
-        self.assertEqual((listed[0], listed[-3:]), ("M-20", ["M-4", "M-2", "M-1"]))     # M-3 was removed
+        t = self.review()
+        listed = self.new_listed(t)
+        self.assertEqual((listed[0], listed[-1]), ("M-60", "M-31"))
+        self.assertIn("and 29 more", self.records(t))               # M-3 was removed: 29 earlier lessons stand
 
     def test_a_key_that_keeps_coming_back_counts_the_case_before_it_once(self):
         r = self.duty()
@@ -1246,7 +1262,7 @@ class Dream(Base):
         self.assertEqual(back[0][0]["duty_case"], cases[-1])        # the case just before it, and only that one
 
     def test_the_manager_is_never_reviewed_by_the_count(self):
-        self.lessons(12, who="manager")
+        self.lessons(32, who="manager")
         with hub.LOCK:
             hub.duty_reviews(self.clock)
         self.assertEqual(hub.duty_review_last("manager"), {})
@@ -1292,7 +1308,7 @@ class Dream(Base):
     def test_an_agent_is_counted_at_most_every_ten_minutes(self):
         with patch.object(hub, "MEMORY_COUNT_EVERY", 600):
             self.assertIsNone(self.review())                        # counted now: nothing yet
-            self.lessons(10)
+            self.lessons(30)
             self.clock += 599
             self.assertIsNone(self.review())                        # not counted again yet
             self.clock += 1

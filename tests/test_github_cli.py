@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """The GitHub CLI of the task sessions (fleet.ensure_gh, 10 November 2026): the helper puts the pinned gh in
 ~/.local/bin of its own OS user, from GitHub's release archive, held to the archive's SHA-256 and to its program's,
-with no root. Temporary folders, archives and stand-in programs made here only: no download, no real ~/.local/bin,
-no hub."""
+with no root; and its gh shim (fleet.ensure_gh_shim, 5 December 2026), which runs `fleet.py gh` as plain gh. Temporary
+folders, archives and stand-in programs made here only: no download, no real ~/.local/bin, no hub."""
 import hashlib
 import inspect
 import io
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -21,9 +22,14 @@ import zipfile
 from unittest.mock import patch
 
 import fleet
+from leftovers import scratch_home
 
 PROGRAM = b"#!/bin/sh\necho 'gh version test'\n"
 PINNED = dict(fleet.GH_BUILDS)          # the real pins, before a test puts its own archive's in their place
+
+
+def setUpModule():
+    scratch_home()      # no test of this file reads or writes the real ~/.fleet (leftovers.scratch_home)
 
 
 def sha(data):
@@ -449,6 +455,155 @@ class GitHubCLI(unittest.TestCase):
             done = subprocess.run([sys.executable, script, "gh", *words], env=dict(env, FLEET_GIT_TOKENS_FILE=held),
                                   cwd=self.empty, capture_output=True, text=True, timeout=60)
             self.assertEqual((done.returncode, done.stdout.strip()), (0, f"{token}|{' '.join(words)}"), done.stderr)
+
+    def test_the_helper_puts_its_gh_shim_in_a_folder_of_its_own_once(self):
+        """The helper's gh shim (fleet.ensure_gh_shim), written at each start of the helper: a program in
+        ~/.local/bin/fleet-gh that runs this checkout's `fleet.py gh` with every word, written whole at mode 755 and
+        left as it is at the next start. Its folder is its own, so only a session whose PATH names it
+        (integration_env) runs it as plain gh, and no Mac box writes it (MAC_NO_WRITE holds ~/.local/bin)."""
+        shim = os.path.join(self.bin, "fleet-gh", "gh")
+        self.assertEqual(fleet.gh_shim_folder(), os.path.dirname(shim))
+        mask = os.umask(0o077)                  # a strict umask still leaves the shim runnable by its own user
+        try:
+            self.assertTrue(fleet.ensure_gh_shim())
+        finally:
+            os.umask(mask)
+        with open(shim) as f:
+            self.assertEqual(f.read(), "#!/bin/sh\nexec " + shlex.join(
+                [sys.executable, os.path.join(fleet.KIT, "fleet.py"), "gh"]) + ' "$@"\n')
+        self.assertEqual(os.stat(shim).st_mode & 0o777, 0o755)
+        before = os.stat(shim)
+        self.assertFalse(fleet.ensure_gh_shim())                # the next start writes nothing
+        self.assertEqual((os.stat(shim).st_ino, os.stat(shim).st_mtime_ns), (before.st_ino, before.st_mtime_ns))
+        self.assertEqual(os.listdir(os.path.dirname(shim)), ["gh"])     # no .new file left behind
+        os.chmod(shim, 0o644)                                   # one that cannot run is written again
+        self.assertTrue(fleet.ensure_gh_shim())
+        self.assertEqual(os.stat(shim).st_mode & 0o777, 0o755)
+        self.assertIn(".local/bin", fleet.MAC_NO_WRITE)
+        source = inspect.getsource(fleet.cmd_run)
+        self.assertLess(source.index("ensure_ops()"), source.index("ensure_gh_shim()"))
+
+    def test_plain_gh_through_the_shim_runs_the_real_gh_with_the_renewed_token_and_never_itself(self):
+        """A session whose PATH has the shim's folder first runs plain gh: the shim runs `fleet.py gh` (fleet.cmd_gh),
+        which passes over the shim's folder and every gh that is the shim itself (a link to it in another folder),
+        runs the next gh with the renewed token of the repository that the call is for, and gives it a PATH without
+        the shim's folder. With no gh but the shim, it says so and ends: it never runs itself again, which a wait
+        that ends at its timeout would show."""
+        self.assertTrue(fleet.ensure_gh_shim())
+        folder = fleet.gh_shim_folder()
+        links = os.path.join(self.root, "links")
+        os.makedirs(links)
+        os.symlink(os.path.join(folder, "gh"), os.path.join(links, "gh"))
+        with open(self.target, "w") as f:
+            f.write('#!/bin/sh\necho "$GH_TOKEN|$*|$PATH"\n')
+        os.chmod(self.target, 0o755)
+        start = {"acme/deploys": "ghs_" + "a" * 36, "acme/web": "ghs_" + "b" * 36}
+        renewed = {"acme/deploys": "ghs_" + "c" * 36, "acme/web": "ghs_" + "d" * 36}
+        held = os.path.join(self.root, "dev.T-3.0123456789abcdef.tokens")
+        with open(held, "w") as f:
+            json.dump({"tokens": renewed, "first": renewed["acme/deploys"]}, f)
+        rest = [links, self.bin, "/usr/bin", "/bin"]
+        env = dict(os.environ, PATH=os.pathsep.join([folder, *rest]), GH_TOKEN=start["acme/deploys"],
+                   FLEET_GIT_TOKENS=json.dumps(start), FLEET_GIT_TOKENS_FILE=held)
+        env.pop("GH_REPO", None)
+        for words, token in ((["-R", "acme/web", "run", "list", "--limit", "1"], renewed["acme/web"]),
+                             (["api", "graphql"], renewed["acme/deploys"])):
+            done = subprocess.run(["gh", *words], env=env, cwd=self.empty, capture_output=True, text=True, timeout=60)
+            self.assertEqual((done.returncode, done.stdout.strip()),
+                             (0, f"{token}|{' '.join(words)}|{os.pathsep.join(rest)}"), done.stderr)
+            self.assertNotIn("ghs_", done.stderr)
+        alone = dict(env, PATH=os.pathsep.join([folder, links, self.empty]))         # no gh but the shim
+        done = subprocess.run(["gh", "auth", "status"], env=alone, cwd=self.empty, capture_output=True, text=True,
+                              timeout=60)
+        self.assertEqual((done.returncode, done.stdout), (1, ""), done.stderr)
+        self.assertIn("gh is not on this machine's PATH", done.stderr)
+
+    def start(self, window):
+        """integration_env of a task start of dev, whose two repositories GitHub gives two tokens (the hub sends the
+        highest access first), from a stand-in hub."""
+        repos = {"acme/web": "write", "acme/lib": "read"}
+        groups = [{"token": "ghs_" + "a" * 36, "access": "write", "repos": ["acme/web"]},
+                  {"token": "ghs_" + "b" * 36, "access": "read", "repos": ["acme/lib"]}]
+        with patch.object(fleet, "checkout_conf", return_value={"repos": repos}), \
+                patch.object(fleet, "http", return_value=(200, {"repos": repos, "tokens": groups, "errors": []})), \
+                patch.object(fleet, "prepare_repos", return_value={}), patch.object(fleet, "refresh_shared"), \
+                patch.object(fleet, "SESSIONS", os.path.join(self.home, ".fleet", "sessions")), \
+                patch("sys.stdout", io.StringIO()):
+            return fleet.integration_env("dev", {"role": "worker", "runtime": "claude"}, window=window)
+
+    def test_only_a_session_whose_tokens_the_helper_renews_gets_the_shim_first_on_its_path(self):
+        """integration_env puts the shim's folder first on the PATH of a task window's session, whose tokens the helper
+        renews in the file that FLEET_GIT_TOKENS_FILE names, once, and only while the shim is in place: a start with
+        no window, or before the helper wrote the shim, keeps its PATH and the start text that names `fleet.py gh`.
+        With the shim, the start says in one sentence that gh and git get the renewed tokens, and its note names
+        only what the GitHub tool, which keeps GH_TOKEN of the start, works for."""
+        shim = fleet.gh_shim_folder()
+        old = ("GH_TOKEN (plain gh and the GitHub tool) works for acme/web; for acme/lib run gh as the start says "
+               "(fleet.py gh).")
+        command = shlex.join([sys.executable, os.path.join(fleet.KIT, "fleet.py"), "gh"]) + " <gh arguments>"
+        renewing = ("gh and git get each repository's own token, renewed while this window is open; the GitHub tool "
+                    "keeps GH_TOKEN of this start, which stops working after one hour. Never show the tokens or put "
+                    "them in a note, a file, a command or a commit.")
+        for window in ("T-3", None):
+            with self.subTest(window=window, shim=False):
+                values = self.start(window)
+                self.assertEqual(("PATH" in values, "FLEET_GIT_TOKENS_FILE" in values), (False, bool(window)))
+                self.assertEqual(values["FLEET_GITHUB_NOTE"], old)
+                text = fleet.github_text(values, [])
+                self.assertIn(f"run gh as `{command}`", text)
+                self.assertNotIn(renewing, text)
+        self.assertTrue(fleet.ensure_gh_shim())
+        self.assertNotIn("PATH", self.start(None))          # no window: no file that the helper renews
+        values = self.start("T-3")
+        self.assertTrue(values["FLEET_GIT_TOKENS_FILE"])
+        self.assertEqual(values["PATH"], os.pathsep.join([shim, self.bin, self.empty]))
+        self.assertEqual(values["FLEET_GITHUB_NOTE"], "The GitHub tool works for acme/web; for acme/lib use gh.")
+        text = fleet.github_text(values, [])
+        self.assertIn(renewing, text)
+        self.assertNotIn("fleet.py gh", text)
+        self.assertNotIn("one hour after this start", text)
+        with patch.dict(os.environ, {"PATH": os.pathsep.join([self.bin, shim, self.empty])}):
+            self.assertEqual(self.start("T-4")["PATH"], os.pathsep.join([shim, self.bin, self.empty]))
+
+    def test_a_codex_shell_keeps_the_shim_first_on_its_path_and_its_tokens_file(self):
+        """Codex runs each shell command after its snapshot of the user's login shell, whose PATH takes the place of
+        the session's: Codex 0.172 with the shim's folder first on its PATH ran /opt/homebrew/bin/gh (measured on 5
+        December 2026). A PATH that its shell_environment_policy sets comes back after the snapshot, so a session's
+        PATH goes in as that setting too (fleet.codex_path): in a Codex task of the agent's own start policy among
+        its env file's words, and in an app-server or a screen task after its runner's "--". FLEET_GIT_TOKENS_FILE,
+        FLEET_REPOS and GH_TOKEN stay out of what Codex hides from its shell."""
+        path = os.pathsep.join([fleet.gh_shim_folder(), self.bin])
+        env = {"PATH": path, "FLEET_GIT_TOKENS_FILE": "/x/dev.T-4.0123456789abcdef.tokens",
+               "FLEET_REPOS": "acme/web:write", "GH_TOKEN": "ghs_" + "a" * 36}
+        setting = ["-c", "shell_environment_policy.set.PATH=" + json.dumps(path)]
+
+        def holds(words):
+            return any(words[i:i + 2] == setting for i in range(len(words)))
+        words = fleet.codex_env(env)
+        self.assertTrue(holds(words))
+        self.assertIn("shell_environment_policy.ignore_default_excludes=true", words)
+        hidden = json.loads(next(w for w in words if w.startswith("shell_environment_policy.exclude="))[33:])
+        self.assertFalse(set(env) & set(hidden))
+        plain = {k: v for k, v in env.items() if k != "PATH"}
+        self.assertNotIn("set.PATH", " ".join(fleet.codex_env(plain)))
+        codex = {"role": "worker", "runtime": "codex", "machine": "box", "can": ["shell"]}
+        with patch.object(fleet, "SESSIONS", os.path.join(self.home, ".fleet", "sessions")):
+            for conf, needs in ((codex, "none"), (dict(codex, start=fleet.lifecycle.APP_SERVER), "none"),
+                                (dict(codex, screen_command="screen"), "screen")):
+                with self.subTest(start=conf.get("start"), needs=needs):
+                    start = lambda values: fleet.session_command(
+                        "dev", conf, "Go.", task="T-4", generation="g", session="s", token="s" * 43, env=values,
+                        needs=needs)
+                    command = shlex.split(start(env))
+                    with open(command[1]) as f:             # its env file, which its window's shell reads first
+                        text = f.read()
+                    for name, value in env.items():
+                        self.assertIn(f"export {name}={shlex.quote(value)}\n", text)
+                    given = next((shlex.split(line[len("set -- "):]) for line in text.splitlines()
+                                  if line.startswith("set -- ")), [])
+                    self.assertTrue(holds(given) if conf.get("start") is None and needs == "none" else
+                                    command[-3:] == ["--", *setting])
+                    self.assertNotIn("set.PATH", start(plain))
 
     def test_a_worker_or_a_lead_starts_it_and_a_manager_does_not(self):
         """The roles whose task sessions get GitHub repositories (integration_env). The thread starts at the helper's

@@ -199,6 +199,21 @@ def upgraded_at(path=UPGRADE_STAMP):
         return None
 
 
+OS_UPDATE_STATES = ("running", "done", "pending")
+
+
+def os_updates_state(run, upgraded=None):
+    """Two-state+running patch gate reading for Linux servers: {state, at} (Wave 1D).
+
+    Returns state='running' while apt-daily / apt-daily-upgrade jobs are active, 'done' once upgrade-stamp exists,
+    or 'pending' before the first background security update completes.
+    """
+    code, out, _ = run(["systemctl", "list-jobs", "--no-legend", "apt-daily.service", "apt-daily-upgrade.service"])
+    if code == 0 and out.strip():
+        return {"state": "running", "at": upgraded}
+    return {"state": "done" if upgraded is not None else "pending", "at": upgraded}
+
+
 SSH_UNITS = ("ssh.service", "ssh.socket")      # OpenSSH runs when either is active: the socket starts the service
 
 
@@ -1020,9 +1035,11 @@ RUNTIMES = {
         "acp_command": "grok agent stdio",
         "can": {"shell", "web"},
         "full_access": {"start": "grok agent stdio"},       # Fleet's one worker form: the runner answers each prompt
-        "manager_access": None,
+        # Wave 4B: Grok Build carries continues=True (acp_programs.KEEP_MOST), so it runs a standing Manager session
+        # via acp_standing_command (kind="manager", policy="full") with full conversation continuity across restarts.
+        "manager_access": {"start": "grok agent stdio"},
         "first_worker": "grok agent stdio",
-        "manager": False,
+        "manager": True,
         # Its owner chat runs in the ACP runner with its lock (acp_programs.Grok.standing_meta: an agent profile with
         # only its two MCP tools, and a client hook before each tool), and goes on with its conversation in a new home
         # of each start (continues, below). An agent message that no task of it takes reaches that chat, as a Claude
@@ -1454,10 +1471,56 @@ APP_SERVER_RUNTIME = (runtimes_with("app_server") or (None,))[0]
 def switch_target(runtime):
     """The runtime an owner can switch this one to, or None for one that no switch reaches.
 
-    Today the offer is one target, because exactly two entries carry `switch`: the other one. An offer of several
-    targets is the next step, and it changes this function and nothing else."""
+    Legacy 2-runtime target (codex <-> claude); kept for older callers and test_runtime_table. Multi-runtime
+    callers use switch_targets() and switch_target_blockers()."""
     others = [name for name in SWITCH_RUNTIMES if name != runtime]
     return others[0] if runtime in SWITCH_RUNTIMES and len(others) == 1 else None
+
+
+def switch_target_blockers(to, agent_conf=None, linux=False):
+    """Machine-readable structural reasons why `agent_conf` cannot switch to runtime `to`, or [] when eligible.
+
+    Used by hub.runtime_switch(to=...) and the scalable Model Picker UI to filter and explain per-agent runtime
+    eligibility honestly (Wave 3A: manager, Shell-off, Browser, Screen, Linux-only ACP accounts)."""
+    if to not in RUNTIMES:
+        return ["runtime_not_supported"]
+    conf = agent_conf or {}
+    role = conf.get("role")
+    entry = RUNTIMES[to]
+    blockers = []
+    if role == "manager":
+        if not entry["manager"]:
+            blockers.append("manager_not_supported")
+    elif not entry["full_access"]:
+        blockers.append("runtime_not_supported")
+    if entry["driver"] == "acp" and not linux:
+        blockers.append("linux_only")
+    can = list(conf.get("can") or [])
+    if "screen" in can and "screen" not in entry["can"]:
+        blockers.append("screen_not_supported")
+    if "browser" in can:
+        if linux:
+            stored = (conf.get("runtime_policies") or {}).get(to)
+            pol = stored or entry["full_access"] or {}
+            cand = dict({k: v for k, v in conf.items() if k not in ("start", "allow")}, runtime=to, **pol)
+            if linux_browser_refusal(cand):
+                blockers.append("browser_not_supported")
+        else:
+            stored = (conf.get("runtime_policies") or {}).get(to)
+            pair_ok = bool(entry["app_server"] and role in ("worker", "lead") and stored == {"start": APP_SERVER})
+            if "browser" not in entry["can"] and not pair_ok:
+                blockers.append("browser_not_supported")
+    if role in ("worker", "lead") and isinstance(conf.get("can"), list) and "shell" not in can:
+        if not entry["closed_versions"] or to not in CLOSED_OWNER_CHAT:
+            blockers.append("shell_off_not_supported")
+    return blockers
+
+
+def switch_targets(runtime, agent_conf=None, linux=False):
+    """Every runtime in RUNTIMES (other than `runtime`) structurally eligible as a switch target for `agent_conf`."""
+    if runtime not in RUNTIMES:
+        return []
+    return [to for to in RUNTIMES if to != runtime and not switch_target_blockers(to, agent_conf, linux=linux)]
 
 
 # Where this helper leaves its sign-in reading for `fleet.py verify` to read, in the home of the user whose agents
@@ -6022,7 +6085,8 @@ class Lifecycle:
             if code == 0:
                 s["pending_security"] = len(re.findall(r"^Inst .*[Ss]ecurity", out, re.M))
             s["reboot_required"] = os.path.exists("/var/run/reboot-required")
-            s.update(hardening(self.run), upgraded_at=upgraded_at())   # the hub reads its own server with it too
+            upgraded = upgraded_at()
+            s.update(hardening(self.run), upgraded_at=upgraded, os_updates=os_updates_state(self.run, upgraded))   # the hub reads its own server with it too
             try:
                 with open("/etc/ufw/ufw.conf") as f:
                     m = re.search(r"^ENABLED=(\w+)", f.read(), re.M)

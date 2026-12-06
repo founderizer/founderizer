@@ -531,8 +531,10 @@ class Reads(OwnerAPI):
             hub.TEAM["settings"] = {"checks.lines": on, "checks.reads": True}
             self.save(request_id=f"req-gate-{int(on):05d}")
         self.assertEqual(hub.q1("SELECT COUNT(*) n FROM triggers")["n"], 2)
-        # the release gate of the read itself: off by default, and then no read is saved and Google is not asked
+        # Wave 5B: checks.reads is enabled by default, and turning it off explicitly still refuses new read checks.
         del hub.TEAM["settings"]
+        self.assertTrue(hub.setting("checks.reads"))
+        hub.TEAM["settings"] = {"checks.reads": False}
         self.assertFalse(hub.setting("checks.reads"))
         calls = self.box.calls
         said = self.save(request_id="req-gate-00002", ok=False)
@@ -1261,6 +1263,8 @@ class Reads(OwnerAPI):
         body = {"agent": "support", "text": "Answer the mail."}
         self.assertIn("for a Gmail label a read that the hub makes for you", hub.duty_mechanism_text(body))
         del hub.TEAM["settings"]
+        self.assertIn("for a Gmail label a read that the hub makes for you", hub.duty_mechanism_text(body))
+        hub.TEAM["settings"] = {"checks.reads": False}
         said = hub.duty_mechanism_text(body)
         self.assertNotIn("a read that the hub makes", said)
         self.assertIn("attach that wake-up rule to the duty with attach_watch", said)

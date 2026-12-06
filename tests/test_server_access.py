@@ -3516,16 +3516,14 @@ class DoorCalls(Access):
         with self.assertRaisesRegex(hub.ToolError, "An item with a door_host needs door_script"):
             hub.t_raise_needs_you("manager", dict(base, details="cp -a /srv/app/uploads /root/uploads-copy"))
 
+    @unittest.skipUnless((Path(hub.__file__).parent / "app").is_dir(),
+                         "the apps' folder app/ is not in this tree (the published repository has none)")
     def test_the_app_s_numbers_of_a_door_script_are_the_hub_s(self):
         """The owner's Mac and iPhone check a door card's script by DoorCall.swift (DoorCall.checked) before they sign
         Run it once, with the long bounds of the Mac that says long=1. Bug: the hub takes a card that his Mac
         refuses, so he cannot answer it with Run it once, or refuses one that his Mac signs."""
-        import pathlib
         import re
-        app = pathlib.Path(hub.__file__).parent / "app"
-        if not app.is_dir():
-            self.skipTest("the apps' folder app/ is not in this tree (the published repository has none)")
-        text = (app / "Sources" / "FleetCore" / "DoorCall.swift").read_text()
+        text = (Path(hub.__file__).parent / "app/Sources/FleetCore/DoorCall.swift").read_text()
         numbers = dict(re.findall(r"public static let (\w+) = ([0-9_]+)\n", text))
         self.assertEqual({name: int(numbers[name].replace("_", "")) for name in (
             "scriptCharacters", "scriptLines", "lineCharacters", "runCharacters", "denseCharacters", "gapSpaces",
@@ -3651,8 +3649,18 @@ class PhoneYes(Devices):
         phone = next(d for d in self.call("/ui/owner/devices")[1]["devices"] if d["device"] == "iphone")
         self.assertEqual((phone["signing_key"], phone["binding"], phone["certified"]), (self.KEY, self.BINDING, False))
         for wrong in (self.certificate(key=base64.b64encode(b"\x04" + b"\x33" * 64).decode()),
-                      self.certificate(fleet="another"), self.certificate() + " "):
-            self.assertEqual(self.certify(wrong)[0], 400)
+                      self.certificate(fleet="another"), self.certificate() + " ",
+                      # CEX-18: certify_device must reject bool v=True and non-int at, matching door.py
+                      json.dumps({"v": True, "kind": "owner-device", "fleet": self.fleet, "device": "iphone",
+                                  "key": self.KEY, "at": 1}, sort_keys=True, separators=(",", ":")),
+                      json.dumps({"v": 1, "kind": "owner-device", "fleet": self.fleet, "device": "iphone",
+                                  "key": self.KEY, "at": "1"}, sort_keys=True, separators=(",", ":")),
+                      json.dumps({"v": 1, "kind": "owner-device", "fleet": self.fleet, "device": "iphone",
+                                  "key": self.KEY, "at": True}, sort_keys=True, separators=(",", ":"))):
+            self.assertEqual(self.certify(wrong)[0], 400, wrong)
+        # CEX-12: anchored hub regexes must reject trailing newline with .match()
+        self.assertIsNone(hub.WAIT_REF.match("Q-1\n"))
+        self.assertIsNone(hub.BRANCH_NAME.match("main\n"))
         self.assertEqual(self.certify(self.certificate(), source=PHONE)[0], 403)        # a phone never certifies
         status, answer = self.certify(self.certificate())
         self.assertEqual((status, answer.get("certified")), (200, True), answer)

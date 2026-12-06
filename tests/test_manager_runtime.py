@@ -1970,12 +1970,15 @@ class Handover(StandIn):
         fleet.save_handover("manager", {"codex": list(range(fleet.HANDOVER_MAX + 10, 0, -1)) + [5]})
         self.assertEqual(fleet.load_handover("manager"), {"codex": list(range(11, fleet.HANDOVER_MAX + 11))})  # the hub's
         Path(fleet.handover_file("manager")).write_text(json.dumps(                                           # limit
-            {"claude": [7, 2 ** 63, True, -1, "8"], "codex": [], "grok": [9], "x": "y"}))
-        self.assertEqual(fleet.load_handover("manager"), {"claude": [7]})    # no other value is a message
+            {"claude": [7, 2 ** 63, True, -1, "8"], "codex": [], "grok": [9], "other": [4], "x": "y"}))
+        # no other value is a message, and only a runtime with a manager session has a list: Grok's too (Wave 4B), so
+        # a switch back from Grok gives its stopped turn's reads again
+        self.assertEqual(fleet.load_handover("manager"), {"claude": [7], "grok": [9]})
         for odd in ("{not json", "[7]", "null"):
             Path(fleet.handover_file("manager")).write_text(odd)
             self.assertEqual(fleet.load_handover("manager"), {})
-        self.assertEqual(fleet.HANDOVER_MAX, __import__("hub").HANDOVER_MAX)
+        hub = __import__("hub")     # the hub takes what the helper keeps, or each status report gets 400
+        self.assertEqual((fleet.HANDOVER_MAX, fleet.MANAGER_RUNTIMES), (hub.HANDOVER_MAX, hub.HANDOVER_RUNTIMES))
 
     @staticmethod
     def read_rows(rows):

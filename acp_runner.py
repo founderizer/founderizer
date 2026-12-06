@@ -904,12 +904,12 @@ class Runner:
                 self.end_turn()
             return
         self.records.update(update)
-        if self.keep and kind == "tool_call_update" and update.get("status") in ("completed", "failed"):
+        if (self.keep or self.form == "chat") and kind == "tool_call_update" and update.get("status") in ("completed", "failed"):
             # A standing session's records reach its journal at each tool's end, not only at the turn's: a read of the
             # fleet's messages that a crash, an OOM or a restart ends is in the journal then, and its conversation in
-            # the keep, so that what the hub marked read is not lost (the chat and files read of piece 1)
+            # the keep (when the runtime continues on disk), so that what the hub marked read is not lost
             self.records.send()
-            if update.get("toolCallId") in self.reads:
+            if self.keep and update.get("toolCallId") in self.reads:
                 self.reads.discard(update.get("toolCallId"))
                 threading.Thread(target=self.carry, daemon=True, name="acp-keep").start()
 
@@ -1007,7 +1007,8 @@ class Runner:
         # a standing form's own fields, at its start and again at each resume: a lock that a resume dropped would
         # give a continued owner chat its program's tools again
         meta = self.adapter.standing_meta(self.form) if self.form else {}
-        if self.form and not self.adapter.locked(meta):
+        folder = self.adapter.folder(self.home) if self.home else None
+        if self.form and not self.adapter.is_locked(meta, folder, self.form):
             # a form with a lock that would take nothing away starts no session (Door's read of piece 1, SHOULD 6)
             raise Refused(f"{self.label} has no lock of the form {self.form}, so this session does not start")
         if self.resume:
@@ -1664,10 +1665,12 @@ def main(argv=None):
     token = os.environ.pop("FLEET_SESSION_TOKEN", None)     # only in the MCP headers; the agent's process never sees it
     adapter = acp_programs.adapter(lifecycle.runtime_fact(args.runtime, "acp_adapter"))
     if args.journal:
-        if not args.keep or args.policy == "ask" or (args.form == "chat") != (args.policy == "chat") or \
-                (args.form == "chat" and not args.cwd):
-            ap.error("a standing session takes --keep and the policy full or chat, and --form chat goes with --policy "
-                     "chat and --cwd only")
+        continues = bool(lifecycle.runtime_fact(args.runtime, "continues"))
+        need_keep = continues or args.form != "chat"
+        if (need_keep and not args.keep) or (args.resume and not args.keep) or args.policy == "ask" \
+                or (args.form == "chat") != (args.policy == "chat") or (args.form == "chat" and not args.cwd):
+            ap.error("a standing session takes --keep (unless a chat runtime starts from recap), the policy full or "
+                     "chat, and --form chat goes with --policy chat and --cwd only")
         records = Records(journal_post(args.journal), adapter, output=JOURNAL_OUTPUT)
     else:
         task, attempt, generation = os.environ["FLEET_TASK"], int(os.environ["FLEET_ATTEMPT"]), \

@@ -352,7 +352,7 @@ NOT_TOOLS = {
                               "writes (F17's SP1)",
     "/ui/servers/{}/install-ended": "the owner's app's own word that its install of a server reached its last step, "
                                     "which only the app's install writes (F17's SP1)",
-    "/ui/servers/shape": "the step of the fleet's servers, which the owner chooses on the slider of their app: the "
+    "/ui/servers/shape": "the step of the fleet's servers, which the owner chooses on a page of their app: the "
                          "app moves the agents for it, and for one server it runs root's part on the hub's server "
                          "over the owner's own SSH (hubsetup.py one-server)",
     "/ui/servers/grant": "a server goes with its business: the owner's app gives each server that carries a "
@@ -395,6 +395,13 @@ NOT_TOOLS = {
     "/ui/pages/{}/rows": "interactive writes to an agent artifact's typed lists come only from Founderizer on the "
                          "owner's computer or an enrolled device (hand 'app' or 'device'), never from an AI session "
                          "or program (agent artifacts design 5.2, H14)",
+    "/ui/company/layout": "the places of the agents' cards on the Living Company canvas of the owner's app, which the "
+                          "app writes when the owner drags a card there: a place changes no agent, no work and no "
+                          "access, so it is the state of the app's own screen, and no tool's",
+    "/ui/knowledge/access": "who reads one of the owner's knowledge files (anchors, visibility) and whether "
+                            "customers' conversations see it (customer_visible): the second puts the owner's own "
+                            "words before people outside the company, so no tool sets it until the owner decides "
+                            "that one may (Wave 2B, 5 December 2026); save_knowledge saves the file itself",
 }
 
 # The fields of an owner route that only the owner's own app sends, which no tool here sends, each with its reason:
@@ -419,6 +426,10 @@ FROM_THE_HUB = {**OWNER_TABLE["enums"], "hub.TAILSCALE_INSTALL": TAILSCALE_INSTA
 
 class Refused(Exception):
     """Something the agent must be told instead of a result. Its text is the whole answer and holds no secret."""
+
+
+class KeptAside(Refused):
+    """A refusal after which the file that was on its way stays where it is, never removed (`kept_as`)."""
 
 
 class Cancelled(Exception):
@@ -2258,6 +2269,7 @@ def take_backup(args):
         handle, coming = tempfile.mkstemp(prefix="founderizer-copy-", suffix=".part", dir=folder or place.parent)
     except OSError as e:
         raise Refused(f"{place} could not be written on this Mac: {e.strerror or e}.") from None
+    aside = False
     try:
         with os.fdopen(handle, "wb") as f:
             into, started = Into(f), time.monotonic()
@@ -2276,10 +2288,15 @@ def take_backup(args):
             raise Refused(fault)
         if folder is not None:
             place = into_folder(folder, hub_file_name(answer, f"founderizer-{int(time.time())}.zip"))
-        kept_as(coming, place, folder)          # before the confirmation: a write refused confirms nothing
+        try:
+            kept_as(coming, place, folder)      # before the confirmation: a write refused confirms nothing
+        except KeptAside:
+            aside = True
+            raise
     finally:
-        with contextlib.suppress(FileNotFoundError):
-            os.remove(coming)
+        if not aside:
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(coming)
     # No copy holds the fleet's access key since Q-R01 (VAULT.md, limit 33). The hub counts only a Mac app's confirm
     # (`keyed: true`) for "Your copy is old" (UI-API.md 1.346), so this program's copy is one of an owner command.
     receipt = wire_command(operation("confirm_backup"), {"sha256": digest, "bytes": into.size, "keyed": False, "maker": "command"},
@@ -2395,17 +2412,47 @@ def kept_as(coming, place, folder=None):
     """The file `coming` under its name `place`, in one step (`os.replace`), as `write_here` writes a file: in a folder
     that the agent named (`folder`), the name is made new and only new first (O_CREAT|O_EXCL, which follows no link at
     its last part), so a file, a link or a folder of that name stays as it is and nothing is kept; a file that the agent
-    named is replaced."""
+    named is replaced. When a step fails after the name was made new, that empty file goes again, if it is still the
+    one made here (`made_gone`): until then it stayed with a copy's name and no bytes, and the Mac app's retention
+    counted it as one of the seven copies (the audit's finding 2, 24 November 2026). When the replace fails after the
+    disk took the old file away (an SMB share removes it before it asks the server for the rename, and FAT replaces
+    no file in one step: the reader A's M1 of 3 December 2026), `coming` is the only copy left: it stays where it is,
+    and the refusal (`KeptAside`) names it. Its limits (the reader B's N4 of 3 December 2026), as the app's own program
+    has them: the name stands empty for the moment between its making and the replace; `coming` is not flushed before
+    it gets its name; a quit or a crash leaves `coming` (`founderizer-copy-*.part`) in that folder; and an `os.fstat`
+    that fails after the name was made leaves the empty file after a failed replace."""
+    made = None
+    had = folder is None and os.path.lexists(place)
     try:
         if folder is not None:
             try:
-                os.close(os.open(place, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+                handle = os.open(place, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             except FileExistsError:
                 raise Refused(f"{place.name} is there already in {folder}, so nothing was written. Name the file "
                               f"itself in path to replace it, or name another folder.") from None
+            try:
+                made = os.fstat(handle)
+            finally:
+                os.close(handle)
         os.replace(coming, place)
-    except OSError as e:
-        raise Refused(f"{place} could not be written on this Mac: {e.strerror or e}.") from None
+    except BaseException as e:
+        if made is not None:
+            made_gone(place, made)
+        if isinstance(e, OSError):
+            if had and not os.path.lexists(place):
+                raise KeptAside(f"{place} could not be written on this Mac: {e.strerror or e} ({coming}).") from None
+            raise Refused(f"{place} could not be written on this Mac: {e.strerror or e}.") from None
+        raise
+
+
+def made_gone(place, made):
+    """The empty file that `kept_as` made new at `place` goes, and only that one: the same file (device and inode, read
+    with no link followed) with no bytes. A file that another program put there since stays. Its limit: the system
+    removes by name only, so a file put there between the check and the removal goes."""
+    with contextlib.suppress(OSError):
+        now = os.lstat(place)
+        if (now.st_dev, now.st_ino, now.st_size) == (made.st_dev, made.st_ino, 0):
+            os.remove(place)
 
 
 # ---- the install, over the owner's own SSH, and the claim from this Mac

@@ -356,7 +356,7 @@ def template(hub_ip, port=8765, timezone=None, owner=None, runtime="claude", ssh
     Without it the manager runs beside the hub, as it always did: an app from before has no page that gives the manager
     a server, and a new hub clones the newest release, which reaches it before the app that /download gives does."""
     if runtime not in STARTS:
-        raise Stop(f"the manager runs claude or codex, not {runtime!r}.")
+        raise Stop(f"the manager runs {' or '.join(sorted(STARTS))}, not {runtime!r}.")
     try:
         zoneinfo.ZoneInfo(timezone or "UTC")
     except (ValueError, zoneinfo.ZoneInfoNotFoundError, OSError):

@@ -706,10 +706,14 @@ def write_json(path, data, mode=0o600, group=None, sync=False):
 # ---------------------------------------------------------------- the access file
 
 def tailnet_address(text):
-    """True for an address of the private network: 100.64.0.0/10 or Tailscale's IPv6 range."""
+    """True for an address of the private network: 100.64.0.0/10 or Tailscale's IPv6 range. An IPv6 address with a
+    scope id (`%...`) is none: Python takes almost any text there, a line end included, and the address goes as it is
+    into a known_hosts line and a path of the door's state (Door's reader B, 3 December 2026)."""
     try:
         a = ipaddress.ip_address(text)
     except ValueError:
+        return False
+    if getattr(a, "scope_id", None) is not None:
         return False
     return a in ipaddress.ip_network("100.64.0.0/10") or a in ipaddress.ip_network("fd7a:115c:a1e0::/48")
 

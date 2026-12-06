@@ -298,7 +298,7 @@ class FakeGoogle:
         self.note("gmail_attachment", access, message_id, attachment_id)
         return b"%PDF-1.7 "
 
-    def mime_message(self, to, cc, bcc, subject, body, reply=None, message_id=None):
+    def mime_message(self, to, cc, bcc, subject, body, reply=None, message_id=None, auto_submitted=None):
         self.note("mime_message", to, cc, bcc, subject, body, reply and reply["id"])
         return "raw-" + hashlib.sha256(json.dumps([to, cc, bcc, subject, body]).encode()).hexdigest()[:16]
 
@@ -3245,7 +3245,7 @@ class GoogleHub(OwnerAPI):
         self.ok("drive_read", {"file_id": "pdf1"})
         self.ok("drive_write", {"request_id": str(uuid.uuid4()), "kind": "doc", "name": "Plan", "text": "# Plan"})
         self.ok("gmail_read", {"message_id": "m1"})
-        self.ok("gmail_send", {"request_id": str(uuid.uuid4()), "to": ["a@b.co"], "subject": "Hi", "body": "Hello"})
+        self.ok("gmail_send", {"request_id": str(uuid.uuid4()), "to": ["anna@example.com"], "subject": "Hi", "body": "Hello"})
         self.fake.fail["refresh"] = Err("Google answered 400", 400, "invalid_grant")
         hub.GOOGLE["tokens"].clear()
         self.refused("drive_search", {"words": "plan"})

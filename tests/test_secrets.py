@@ -57,6 +57,34 @@ class Secrets(unittest.TestCase):
         text = json.dumps({"args": 'use ab"cd!efgh\\12 here'})
         self.assertNotIn('ab"cd!efgh\\12', text)
         self.assertTrue(hub.secret_hit(text))
+        # CEX-07 (Z3 INV-07A/B): control/invisible inside a JSON escape must be caught by hit_forms & runs_hold_login
+        register("hunter2hunter2", "cex07")
+        evade = "h\\u\x000075nter2hunter2"
+        self.assertTrue(hub.secret_hit(evade))
+        self.assertTrue(hub.runs_hold_login(evade))
+        self.assertEqual(hub.mask_secrets(evade), hub.MASK)
+        # CEX-08: JSON \b escape decodes to U+0008 (stripped by login_skeleton) and must be caught
+        register("1234567890123456", "cex08")
+        self.assertTrue(hub.secret_hit(r"1234\b567890123456"))
+        self.assertEqual(hub.mask_secrets(r"1234\b567890123456"), hub.MASK)
+        # CEX-09: mask_words must check login_skeleton just like mask_secrets
+        self.assertEqual(hub.mask_words("1234\x07567890123456"), hub.MASK)
+        # CEX-10: masked_cut must still mask when len(text) <= most
+        short = "key=1234567890123456"
+        self.assertNotIn("1234567890123456", hub.masked_cut(short, 100))
+        self.assertIn(hub.MASK, hub.masked_cut(short, 100))
+        # CEX-19: NUL or invisible padding > bytes_overlap across a 256 KiB window boundary must still be caught
+        pad_len = hub.BYTES_OVERLAP + 1000
+        prefix = b"a" * (hub.BYTES_WINDOW - 8)
+        for pad_bytes in (b"\x00" * pad_len, "\u200b".encode("utf-8") * pad_len):
+            data = prefix + b"12345678" + pad_bytes + b"90123456" + b"z" * 100
+            pieces = [data[i:i + 65536] for i in range(0, len(data), 65536)]
+            facts = hub.BytesFacts().update(data).done()
+            self.assertTrue(hub.bytes_hold_login(pieces, facts), len(pad_bytes))
+        # Non-UTF-8 binary/cp1252 file with NUL padding > bytes_overlap across window boundary
+        non_utf8 = b"\xff" + prefix + b"12345678" + (b"\x00" * pad_len) + b"90123456" + b"z" * 100
+        pieces2 = [non_utf8[i:i + 65536] for i in range(0, len(non_utf8), 65536)]
+        self.assertTrue(hub.bytes_hold_login(pieces2, hub.BytesFacts().update(non_utf8).done()))
 
     def test_spans_give_exact_positions_for_masking(self):
         register("Pr4ct!ce-Login#2026")
@@ -1012,6 +1040,87 @@ class TaggedSearch(unittest.TestCase):
         with patch.object(hub, "login_search_child", lambda asks: hub.SEARCH_UNDONE):
             self.assertEqual(hub.searched_by_child([(text, rows[:2])]), [{rows[0]: [(0, len(text))],
                                                                          rows[1]: [(0, len(text))]}])
+
+    def test_seatbelt_review_round2_regressions(self):
+        """Regression tests for MUST-1..4 & SHOULD-1..3 in Batch 3B-1:
+        - MUST-1: JSON \\f escape matches hidden.skeleton stripping in secret_hit/mask_secrets/mask_words.
+        - MUST-2: InboundSearch.forms, chat_file_check, google_secret_in, join_count, and escaped_deep match hit_forms.
+        - MUST-3: LoginSearch.file catches >bytes_overlap padding across cp1252, invalid-UTF8, UTF-16, NUL+bell, and
+                  JSON-escaped invisible/control padding.
+        - MUST-4: masked_cut and masked_words_cut never pull characters past `most` when earlier masking shrinks text."""
+        secret = "1234567890123456"
+        s2 = "SuperSecretTail99"
+        register(secret, "r2s1")
+        register(s2, "r2s2")
+        # MUST-1: \f JSON escape
+        f_payload = '"1234\\f567890123456"'
+        self.assertTrue(hub.secret_hit(f_payload))
+        self.assertEqual(hub.mask_secrets(f_payload), hub.MASK)
+        self.assertEqual(hub.mask_words(r"1234\f567890123456"), hub.MASK)
+        # MUST-2: InboundSearch, chat_file_check, google_secret_in, join_count, escaped_deep, hit_forms dedup
+        split_esc = "1234\\u\u200b003567890123456"
+        self.assertTrue(hub.secret_hit(split_esc))
+        with self.assertRaises(hub.Refusal):
+            hub.inbound_texts_searched([(split_esc, False)])
+        with self.assertRaises(hub.Refusal):
+            hub.chat_file_check(split_esc.encode("utf-8"), "text/plain")
+        self.assertTrue(hub.google_secret_in(split_esc.encode("utf-8")))
+        self.assertLessEqual(hub.join_count("\\u\x000035" * 20), 20)
+        self.assertTrue(hub.escaped_deep("1234\\u\u200b005cu003567890123456"))
+        # SHOULD-1: hit_forms deduplicates
+        forms = hub.hit_forms("a" * 20 + "\\n\u00ad")
+        self.assertEqual(len(forms), len(set(forms)))
+        # MUST-3: LoginSearch.file catches all 5 >BYTES_OVERLAP padding variants
+        over = hub.bytes_overlap(hub.secret_key())
+        pad = over + 1000
+        pre = b"a" * (hub.BYTES_WINDOW - 16)
+        cases = [
+            ("cp1252-bell", b"\xff" + pre + b"12345678" + b"\x07" * pad + b"90123456" + b"z" * 100),
+            ("bad-utf8-zwsp", b"\xff" + pre + b"12345678" + "\u200b".encode() * pad + b"90123456" + b"z" * 100),
+            ("utf16-zwsp", ("\ufeff" + "a" * (hub.BYTES_WINDOW // 2 - 16) + "12345678" + "\u200b" * pad +
+                            "90123456").encode("utf-16")),
+            ("nul-bell", b"\xff\x00" + pre + b"12345678" + b"\x07" * pad + b"90123456" + b"z" * 100),
+            ("json-esc-zwsp", pre + b"12345678" + b"\\u200b" * (over // 6 + 500) + b"90123456"),
+            ("json-esc-bs", pre + b"12345678" + b"\\b" * (over // 2 + 500) + b"90123456"),
+        ]
+        for cname, blob in cases:
+            bf = hub.BytesFacts()
+            bf.update(blob)
+            ls = hub.LoginSearch()
+            ls.file(cname, [blob[i:i + 65536] for i in range(0, len(blob), 65536)], bf.done())
+            ls.flush()
+            self.assertIn(cname, ls.hits, f"LoginSearch missed {cname}")
+        # MUST-4: shrink-pulls-tail exploit in masked_cut & masked_words_cut
+        most = 1000
+        cut = most + hub.MASK_PAST_CUT
+        run1 = "a" * (cut - 10 - len(secret) - 1) + secret
+        payload = run1 + " " + s2 + " tail"
+        mc = hub.masked_cut(payload, most)
+        mwc = hub.masked_words_cut(payload, most)
+        self.assertNotIn("Super", mc)
+        self.assertNotIn("Super", mwc)
+        self.assertLessEqual(len(mc), most)
+        self.assertLessEqual(len(mwc), most)
+        # MUST-R2-1: even backslash pair at chunk boundary before \u200b padding
+        bs_secret = "1234\\567890123456"
+        register(bs_secret, "r2bs")
+        blob_bs = b"a" * (hub.BYTES_WINDOW - 6) + b"1234\\\\" + b"\\u200b" * (over // 6 + 500) + b"567890123456"
+        self.assertTrue(hub.bytes_hold_login([blob_bs[i:i + 65536] for i in range(0, len(blob_bs), 65536)],
+                                             hub.BytesFacts().update(blob_bs).done()))
+        # MUST-R2-2: binary file with printable-ASCII JSON-escape padding (including memoryview pieces)
+        blob_bin = b"\xff" * 40000 + b"a" * (hub.BYTES_WINDOW - 40016) + b"12345678" + b"\\u200b" * (over // 6 + 500) + b"90123456"
+        self.assertTrue(hub.bytes_hold_login([memoryview(blob_bin)[i:i + 65536] for i in range(0, len(blob_bin), 65536)],
+                                             hub.BytesFacts().update(blob_bin).done()))
+        # MUST-R2-3: straddling secrets split by \x0b/\x0c/\x85 or containing unescaped quote + escape
+        q_secret = 'ab"cd!efgh\\12'
+        register(q_secret, "r2q")
+        for sep in ("\x0b", "\x0c", "\x85"):
+            s_sep = "a" * 90 + f" 12345678{sep}90123456" + "z" * 100
+            self.assertNotIn("12345678", hub.masked_cut(s_sep, 100), repr(sep))
+            self.assertNotIn("12345678", hub.masked_words_cut(s_sep, 100), repr(sep))
+        s_quote = "a" * 90 + ' ab"cd\\u0021efgh\\\\12' + "z" * 100
+        self.assertNotIn('ab"cd', hub.masked_cut(s_quote, 100))
+        self.assertNotIn('ab"cd', hub.masked_words_cut(s_quote, 100))
 
 
 if __name__ == "__main__":

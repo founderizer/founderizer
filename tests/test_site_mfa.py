@@ -443,14 +443,15 @@ class SiteMfa(unittest.TestCase):
             self.assertNotIn(value, written)
             self.assertNotIn(value, pages)
         self.assertEqual(sorted(self.visit()), ["site_mfa_count", "site_mfa_state", "site_mfa_token", "site_mfa_user"])
-        # The page writes to no other table. The search indexes of an agent's own memory and of its history are
-        # left out of the comparison and not added to it: FTS5 writes its config and one empty data block when
-        # migrate creates the table, so its shadow tables are non-empty from birth rather than from anything this
-        # page did. The roles table is left out for the same reason: migrate writes its three default roles
-        # (AUTONOMY.md P1). So are the journal of the owner's state (hub.CURSOR_TABLES) and SQLite's count of its ids
-        # (sqlite_sequence): migrate writes its reset, its counts and its one meta row, and a registered login journals
-        # a reset, which names no row (feature ui_state_stream). Their text is in `kept` above, as each table's.
-        self.assertEqual({t for t in tables if not t.startswith(("memory_fts", "history_fts"))
+        # The page writes to no other table. The search indexes of an agent's own memory, of its history and of the
+        # knowledge files (knowledge_fts, Wave 5C) are left out of the comparison and not added to it: FTS5 writes its
+        # config and one empty data block when migrate creates the table, so its shadow tables are non-empty from birth
+        # rather than from anything this page did. The roles table is left out for the same reason: migrate writes its
+        # three default roles (AUTONOMY.md P1). So are the journal of the owner's state (hub.CURSOR_TABLES) and SQLite's
+        # count of its ids (sqlite_sequence): migrate writes its reset, its counts and its one meta row, and a
+        # registered login journals a reset, which names no row (feature ui_state_stream). Their text is in `kept`
+        # above, as each table's.
+        self.assertEqual({t for t in tables if not t.startswith(("memory_fts", "history_fts", "knowledge_fts"))
                           and t not in ("roles", "sqlite_sequence", *hub.CURSOR_TABLES)
                           and hub.q(f"SELECT 1 FROM {t} LIMIT 1")},
                          {"kv", "log", "secrets"})

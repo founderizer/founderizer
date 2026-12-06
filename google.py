@@ -8,6 +8,7 @@ import base64
 import csv
 import email.message
 import email.policy
+import email.utils
 import hashlib
 import html
 import html.parser
@@ -579,17 +580,78 @@ def gmail_search(access, query, page=None):
             "next": found.get("nextPageToken") or None}
 
 
-def gmail_message(access, message_id):
-    """HEAD, message_id, references, text (the text/plain parts; without one, the text/html part as text) and
-    attachments ([{id, name, mime, size}])."""
-    msg = _gmail(access, "GET", "/messages/" + _q(message_id), {"format": "full"})
-    found = _head(msg, {x.get("id"): x.get("name") for x in _labels(access)})
+AUTO_PRECEDENCE = frozenset(("bulk", "list", "junk", "auto_reply", "auto-reply"))
+AUTO_LOCAL_PARTS = frozenset((
+    "mailer-daemon", "postmaster", "noreply", "no-reply", "donotreply", "do-not-reply",
+    "auto-reply", "autoreply", "bounce", "bounces",
+))
+
+
+def extract_addresses(*values):
+    """Parse one or more email header strings or lists into sorted lowercase `user@domain` addresses."""
+    raw = []
+    for v in values:
+        if isinstance(v, str) and v.strip():
+            raw.append(v)
+        elif isinstance(v, (list, tuple)):
+            raw.extend(x for x in v if isinstance(x, str) and x.strip())
+    found = {addr.strip().lower() for _, addr in email.utils.getaddresses(raw)
+             if addr and "@" in addr and not any(c in addr for c in "\r\n\t ")}
+    return sorted(found)
+
+
+def is_automatic_mail(msg):
+    """True when parsed Gmail message `msg` is automated mail (RFC 3834 Auto-Submitted, bulk/list Precedence,
+    X-Auto-Response-Suppress, List-Id, or automated sender local-part like mailer-daemon / no-reply)."""
+    if not isinstance(msg, dict):
+        return False
+    auto_sub = str(msg.get("auto_submitted") or "").strip().lower()
+    if auto_sub and auto_sub != "no":
+        return True
+    if str(msg.get("precedence") or "").strip().lower() in AUTO_PRECEDENCE:
+        return True
+    if str(msg.get("x_auto_response_suppress") or "").strip():
+        return True
+    if str(msg.get("list_id") or "").strip():
+        return True
+    for addr in extract_addresses(msg.get("from")):
+        local = addr.split("@", 1)[0].split("+", 1)[0]
+        if local in AUTO_LOCAL_PARTS:
+            return True
+    return False
+
+
+def _parsed_message(msg, label_names):
+    found = _head(msg, label_names)
     h, plain, rich, files = _headers(msg.get("payload")), [], [], []
     _walk(msg.get("payload") or {}, plain, rich, files)
     found.update({"message_id": h.get("message-id", ""), "references": h.get("references", ""),
                   "text": "\n\n".join(plain) if plain else "\n\n".join(_html_text(x) for x in rich),
                   "attachments": files})
+    for key, header in (("reply_to", "reply-to"), ("auto_submitted", "auto-submitted"),
+                        ("precedence", "precedence"), ("x_auto_response_suppress", "x-auto-response-suppress"),
+                        ("list_id", "list-id")):
+        val = (h.get(header) or "").strip()
+        if val:
+            found[key] = val
     return found
+
+
+def gmail_message(access, message_id):
+    """HEAD, message_id, references, text (the text/plain parts; without one, the text/html part as text),
+    attachments ([{id, name, mime, size}]), and optional loop-brake / reply-to headers when present."""
+    msg = _gmail(access, "GET", "/messages/" + _q(message_id), {"format": "full"})
+    return _parsed_message(msg, {x.get("id"): x.get("name") for x in _labels(access)})
+
+
+def gmail_thread(access, thread_id, limit=25):
+    """Fetch one Gmail thread (up to `limit` newest messages) with each message parsed like gmail_message."""
+    thread = _gmail(access, "GET", "/threads/" + _q(thread_id), {"format": "full"})
+    names = {x.get("id"): x.get("name") for x in _labels(access)}
+    raw = [m for m in (thread.get("messages") or []) if isinstance(m, dict)]
+    if len(raw) > limit:
+        raw = raw[-limit:]
+    return {"id": str(thread.get("id") or thread_id), "messages": [_parsed_message(m, names) for m in raw]}
 
 
 def gmail_system_labels(access, message_id):
@@ -643,18 +705,21 @@ def reply_subject(subject, reply):
     return subject
 
 
-def mime_message(to, cc, bcc, subject, body, reply=None, sender=None, message_id=None):
+def mime_message(to, cc, bcc, subject, body, reply=None, sender=None, message_id=None, auto_submitted=None):
     """The base64url raw of a plain-text UTF-8 email, without From unless `sender` gives it (Gmail then sets the
     account's own address). reply: a dict of gmail_message, which the email answers in its thread. message_id: the
-    email's own Message-ID, "<left@right>" (P1 T6: a person's Send of a draft, which the hub finds in Sent by it). A
-    header value with a line break is a ValueError."""
+    email's own Message-ID, "<left@right>" (P1 T6: a person's Send of a draft, which the hub finds in Sent by it).
+    auto_submitted: RFC 3834 value (e.g. "auto-replied") for automatic wake-triggered replies, also adding
+    X-Auto-Response-Suppress: All to prevent responder loops. A header value with a line break is a ValueError."""
     msg = email.message.EmailMessage(policy=email.policy.SMTP)
     subject = reply_subject(subject, reply)
-    for key, value in (("From", sender), ("Message-ID", message_id)):
+    for key, value in (("From", sender), ("Message-ID", message_id), ("Auto-Submitted", auto_submitted)):
         if value is not None:
             if "\r" in value or "\n" in value:
                 raise ValueError(f"the {key} header has a line break")
             msg[key] = value
+    if auto_submitted:
+        msg["X-Auto-Response-Suppress"] = "All"
     for key, value in (("To", to), ("Cc", cc), ("Bcc", bcc), ("Subject", subject)):
         value = ", ".join(value) if isinstance(value, (list, tuple)) else (value or "")
         if "\r" in value or "\n" in value:

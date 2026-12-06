@@ -290,26 +290,25 @@ class BrokerFill(unittest.TestCase):
         self.assertIsNone(re.search(r"\b(document|[a-z])\.(querySelector|querySelectorAll|action|form|requestSubmit|"
                                     r"submit|dispatchEvent|value|readyState)\b", vault.SIGNIN_DOM))    # the Mac's
 
-    APP = Path(leftovers.ROOT) / "app"      # the apps' folder, which the published repository never has
     NO_APP = "the apps' folder app/ is not in this tree (the published repository has none)"
 
-    @unittest.skipUnless(APP.is_dir(), NO_APP)
+    @unittest.skipUnless((Path(leftovers.ROOT) / "app").is_dir(), NO_APP)    # the published repository has no app/
     def test_the_scripts_dom_is_the_macs_own_byte_for_byte(self):
         """The Linux broker's DOM helpers are the Mac's (VaultBrowser.dom): the Mac's tests run them in a stand-in page
         (a field that form= gives to another form, an `input` inside `<svg>`), so a change of one copy alone fails
         here instead of going out unchecked."""
-        swift = (self.APP / "Sources/FleetVaultCore/VaultBrowser.swift").read_text(encoding="utf-8")
+        swift = (Path(leftovers.ROOT) / "app/Sources/FleetVaultCore/VaultBrowser.swift").read_text(encoding="utf-8")
         body = re.search(r'static let dom = ((?:"(?:[^"\\\n]|\\.)*"\s*\+?\s*)+)', swift).group(1)
         mac = "".join(json.loads(f'"{part}"') for part in re.findall(r'"((?:[^"\\\n]|\\.)*)"', body))
         self.assertEqual(vault.SIGNIN_DOM, mac)
 
-    @unittest.skipUnless(APP.is_dir(), NO_APP)
+    @unittest.skipUnless((Path(leftovers.ROOT) / "app").is_dir(), NO_APP)
     def test_the_fill_the_code_and_the_check_are_the_macs_own(self):
         """The fill, the code and the check are the Mac's scripts (VaultBrowser.fillScript, otpScript, checkScript)
         with the same values in them and no line breaks: the Mac's flow tests run those in a stand-in page (a GET form
         that must go by POST, a field that form= gives to another form, an `input` inside `<svg>`, a form that moves
         while the values are typed, CSS that reads a field), so a change of one copy alone fails here."""
-        swift = (self.APP / "Sources/FleetVaultCore/VaultBrowser.swift").read_text(encoding="utf-8")
+        swift = (Path(leftovers.ROOT) / "app/Sources/FleetVaultCore/VaultBrowser.swift").read_text(encoding="utf-8")
         otp = json.loads(re.search(r'static let otpSelector = ("(?:[^"\\\n]|\\.)*")', swift).group(1))
         self.assertEqual(otp, vault.SIGNIN_OTP)
         origin, code = "https://login.example", "135790"

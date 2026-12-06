@@ -807,12 +807,20 @@ def swap_variables(conf, swap, held):
 def codex_env(names, private=()):
     """Codex hides the variables whose names have KEY, SECRET or TOKEN from its shell commands. A session with read
     variables lets them through, and it keeps hiding the others of such names: the session credential, and those of
-    this helper's environment."""
+    this helper's environment. names: the session's {NAME: value}, whose PATH goes in as Codex's own (codex_path)."""
     if not names:
         return []
     hidden = {"FLEET_SESSION_TOKEN"} | {n for n in os.environ if re.search("KEY|SECRET|TOKEN", n, re.I)}
     return ["-c", "shell_environment_policy.ignore_default_excludes=true",
-            "-c", "shell_environment_policy.exclude=" + json.dumps(sorted((hidden - set(names)) | set(private)))]
+            "-c", "shell_environment_policy.exclude=" + json.dumps(sorted((hidden - set(names)) | set(private)))] + \
+        codex_path(names)
+
+
+def codex_path(values):
+    """A session's PATH of integration_env (the gh shim's folder first) as Codex's own setting: Codex runs each shell
+    command after its snapshot of the user's login shell, whose PATH takes the place of the session's, and a PATH
+    that its policy sets comes back after the snapshot, behind Codex's own folder (Codex 0.172, 5 December 2026)."""
+    return ["-c", "shell_environment_policy.set.PATH=" + json.dumps(values["PATH"])] if values.get("PATH") else []
 
 
 # A Codex session's fleet server sends the session credential, from FLEET_SESSION_TOKEN, only with this option
@@ -1834,8 +1842,9 @@ def integration_env(agent, conf, keys=None, place=None, closed=False, attempt=No
     no repository or GitHub token. attempt: a later attempt of the task gets, for each clone that the task has, a
     snapshot ref and one line of facts in FLEET_GITHUB_NOTE (attempt_note). window: the task's window (T-<id>): its
     tokens also go into a file of SESSIONS, which FLEET_GIT_TOKENS_FILE names and the helper renews before they end
-    (tokens_file, Helper.renew_tokens); the hub reads the task in the request, and a run of work for one person gets
-    nothing (hub.helper_integrations)."""
+    (tokens_file, Helper.renew_tokens), and its PATH starts with the folder of the helper's gh while that is in place
+    (ensure_gh_shim); the hub reads the task in the request, and a run of work for one person gets nothing
+    (hub.helper_integrations)."""
     mine = checkout_conf(agent)
     if conf.get("role") not in ("worker", "lead") or not (mine.get("tools") or (mine.get("repos") and not closed)):
         return {}
@@ -1850,6 +1859,9 @@ def integration_env(agent, conf, keys=None, place=None, closed=False, attempt=No
         return {"FLEET_GITHUB_NOTE": "The hub gave no GitHub access at this start."}
     repos = {r: v for r, v in data["repos"].items() if isinstance(r, str) and REPO_NAME.fullmatch(r) and v in REPO_ACCESS
              and not closed}
+    # The helper's gh (ensure_gh_shim) goes first on the PATH of a session whose tokens it renews (window, below), when
+    # it is in place: plain gh there gets each repository's renewed token, as git does
+    shim = gh_shim_folder() if window and repos and os.access(os.path.join(gh_shim_folder(), "gh"), os.X_OK) else None
     groups = [{"token": t["token"], "repos": [r for r in t["repos"] if isinstance(r, str) and r in repos],
                "ends": token_end(t.get("expires_at"))}
               for t in data.get("tokens") or [] if isinstance(t, dict) and isinstance(t.get("token"), str)
@@ -1868,10 +1880,12 @@ def integration_env(agent, conf, keys=None, place=None, closed=False, attempt=No
         others = sorted(set(tokens) - set(groups[0]["repos"]))
         if others:
             # not "use git only", as it said until 19 November 2026: each other repository has its own token, which
-            # reads what its level reads, and `fleet.py gh` gives it to gh (cmd_gh; github_text says how)
-            notes.append(f"GH_TOKEN (plain gh and the GitHub tool) works for {few(groups[0]['repos'])}; for " +
-                         (f"{', '.join(others)}" if len(others) <= FEW else
-                          f"your other {len(others)} repositories") + " run gh as the start says (fleet.py gh).")
+            # reads what its level reads, and `fleet.py gh` gives it to gh (cmd_gh), which the shim runs as plain gh
+            # (github_text says how without it)
+            rest = ", ".join(others) if len(others) <= FEW else f"your other {len(others)} repositories"
+            notes.append(f"The GitHub tool works for {few(groups[0]['repos'])}; for {rest} use gh." if shim else
+                         f"GH_TOKEN (plain gh and the GitHub tool) works for {few(groups[0]['repos'])}; for {rest} run "
+                         "gh as the start says (fleet.py gh).")
     if repos and place:
         values["FLEET_WORK"] = place
     held = held_repos(repos, place)
@@ -1930,6 +1944,9 @@ def integration_env(agent, conf, keys=None, place=None, closed=False, attempt=No
             "tokens": tokens, "first": groups[0]["token"] if groups else None, "repos": repos,
             "until": {r: g["ends"] for g in groups for r in g["repos"]}, "ends": ends, "waits": [],
             "asks": ends - TOKENS_RENEW_BEFORE if groups else int(time.time()) + TOKEN_LIFE}, place=place)
+        if shim:
+            values["PATH"] = os.pathsep.join([shim] + [f for f in os.environ.get("PATH", os.defpath).split(os.pathsep)
+                                                       if f != shim])
     if tools:
         values["FLEET_TOOLS"] = " ".join(tools)
     if notes:
@@ -3247,11 +3264,17 @@ def github_text(values, tools):
                  "token may not push at all, and the start of its GitHub Actions runs (gh workflow run, "
                  "gh run rerun). ")
     gh = shlex.join([sys.executable, os.path.join(KIT, "fleet.py"), "gh"]) + " <gh arguments>"
-    if "GH_TOKEN" in values and gh_token_partial(values):
+    # gh is the helper's shim (ensure_gh_shim, integration_env), which runs `fleet.py gh` (cmd_gh) itself
+    shim = values.get("PATH", "").split(os.pathsep)[0] == gh_shim_folder()
+    if "GH_TOKEN" in values and gh_token_partial(values) and not shim:
         text += ("gh holds one token, GH_TOKEN, and yours covers only some of your repositories. For each other one, "
                  f"run gh as `{gh}`: it gives gh the token of the repository that the call is for, which is the one "
                  "that -R names, the one in a repos/<owner>/<name> path of gh api, or the clone that you are in. ")
-    if "GH_TOKEN" in values and values.get("FLEET_GIT_TOKENS_FILE"):
+    if "GH_TOKEN" in values and shim:
+        text += ("gh and git get each repository's own token, renewed while this window is open; the GitHub tool keeps "
+                 "GH_TOKEN of this start, which stops working after one hour. Never show the tokens or put them in a "
+                 "note, a file, a command or a commit. ")
+    elif "GH_TOKEN" in values and values.get("FLEET_GIT_TOKENS_FILE"):
         # the helper renews the tokens of git and of `fleet.py gh` in the window's file (Helper.renew_tokens), and
         # never GH_TOKEN, which the session's environment holds
         text += ("GH_TOKEN (plain gh and the GitHub tool) stops working one hour after this start; git and gh run as "
@@ -3262,8 +3285,8 @@ def github_text(values, tools):
                  "show them or put them in a note, a file, a command or a commit. ")
     elif repos and values.get("FLEET_GIT_TOKENS_FILE"):
         # a start whose every group GitHub refused: a renewal of the window's file can still bring them
-        text += ("This session has no GitHub token yet. The helper asks again within about an hour; git and gh run "
-                 f"as `{gh}` then get the tokens, so a restart is not needed for this. ")
+        text += ("This session has no GitHub token yet. The helper asks again within about an hour; git and gh " +
+                 ("" if shim else f"run as `{gh}` ") + "then get the tokens, so a restart is not needed for this. ")
     paged = WEB_SERVER in tools
     if paged:
         tools = [t for t in tools if t != WEB_SERVER]
@@ -3404,28 +3427,34 @@ KNOWLEDGE_FILE_MAX = 65536      # characters of one knowledge file that a closed
 OWNER_KNOWLEDGE = "knowledge/owner/"        # hub.OWNER_KNOWLEDGE: the owner's files, which no checkout holds since R15
 
 
-def owner_texts(agent):
-    """{path: text} of the owner's knowledge files that this agent's profile lists, from the hub's store, or None when
-    the hub gives none: a hub of before this route, whose files are in the checkout, or an agent with no key. Raises
-    OwnerFilesUnread while the hub cannot give them: the start waits, because a session without them does not know the
-    owner's rules (89 sessions of one agent, 2 to 4 December 2026)."""
+def owner_texts(agent, required=True):
+    """{path: text} of the owner's knowledge files that this agent's profile lists (plus any customer-visible
+    inherited company/subtree files, V5-M1), from the hub's store, or None when the hub gives none: a hub of before
+    this route, whose files are in the checkout, or an agent with no key. Raises OwnerFilesUnread while the hub cannot
+    give them (or returns 503): the start waits, because a session without them does not know the owner's rules
+    (89 sessions of one agent, 2 to 4 December 2026)."""
     try:
         code, data = http("GET", f"/helper/knowledge/{agent}", timeout=15)
     except (*HUB_AWAY, ValueError) as e:
+        if not required:
+            return None
         raise OwnerFilesUnread(f"the hub gave no answer on the owner's knowledge files: {type(e).__name__}") from None
     if code == 404 or code == 403 and data.get("auth") == "key_required":
         return None
     files = data.get("files") if code == 200 else None
     if not isinstance(files, dict):
+        if not required and code != 503:
+            return None
         raise OwnerFilesUnread(f"the hub cannot give the owner's knowledge files ({code}): "
                                f"{str(data.get('error') or '')[:160]}")
     return files
 
 
 def knowledge_texts(agent):
-    """Support plan F1: the files that the "Knowledge files" section of this agent's profile lists, each whole, as a
-    closed session reads them in its start: it has no file tool. The owner's come from the hub (owner_texts). A file
-    that is not there, or one longer than KNOWLEDGE_FILE_MAX, says so in its place."""
+    """Support plan F1: the files that the "Knowledge files" section of this agent's profile lists, plus any
+    customer-visible inherited owner files the hub returns (owner_texts, V5-M1), each whole, as a closed session
+    reads them in its start: it has no file tool. A file that is not there, or one longer than KNOWLEDGE_FILE_MAX,
+    says so in its place."""
     try:
         with open(os.path.join(KIT, "profiles", f"{agent}.md"), encoding="utf-8") as f:
             lines = f.read().replace("\r\n", "\n").split("\n")
@@ -3441,7 +3470,12 @@ def knowledge_texts(agent):
         if found and ".." not in found.group(1).split("/") and found.group(1) not in paths:
             paths.append(found.group(1))
     texts, missing = [], []
-    owner = owner_texts(agent) if any(path.startswith(OWNER_KNOWLEDGE) for path in paths) else None
+    has_profile_owner = any(path.startswith(OWNER_KNOWLEDGE) for path in paths)
+    owner = owner_texts(agent, required=has_profile_owner)
+    if owner:
+        for path in sorted(owner):
+            if path.startswith(OWNER_KNOWLEDGE) and ".." not in path.split("/") and path not in paths:
+                paths.append(path)
     for path in paths[:32]:
         if owner is not None and path in owner:
             text = str(owner[path]).strip()
@@ -3537,9 +3571,14 @@ def rules_file():
 def standing_opening(conf, rules):
     """How a standing session (the manager's, an owner chat) of this runtime reads its rules when it starts with its
     stable text first (plan P9.2): its runtime's task_opening, or None to start as before."""
-    opening = runtime_fact(conf.get("runtime"), "task_opening")
+    runtime = conf.get("runtime")
+    opening = runtime_fact(runtime, "task_opening")
+    driver = runtime_fact(runtime, "driver")
+    standing_acp = driver == "acp" and opening == "system" and (
+        runtime_fact(runtime, "manager") or runtime_fact(runtime, "owner_chat")
+    )
     return opening if isinstance(rules, list) and opening in STABLE_WHERE and \
-        runtime_fact(conf.get("runtime"), "driver") == "terminal" else None
+        (driver == "terminal" or standing_acp) else None
 
 
 def stable_start(conf, needs, opening, rules):
@@ -3660,7 +3699,7 @@ def acp_command(agent, conf, prompt, task, attempt, generation, session, values,
         os.path.join(KIT, "acp_runner.py"), *arguments, *runner_words(agent, window)])
 
 
-def acp_start(agent, conf, values, what, home, system_of):
+def acp_start(agent, conf, values, what, home, system_of, form=None, chat_tools=None):
     """What each start of an ACP program takes, a task's (acp_command) and a standing session's
     (acp_standing_command) alike: {runtime, command (the program, at its pin), values (the env file's: the key under
     the program's own name, and no read variable of the program's own names), choices (--model, --effort, --auth),
@@ -3675,6 +3714,8 @@ def acp_start(agent, conf, values, what, home, system_of):
     if fact("pinned"):
         words[0] = pinned_program(runtime)      # the file of its pin: no PATH decides which program runs
     adapter = acp_programs.adapter(fact("acp_adapter"), os.path.dirname(HOME))
+    if chat_tools:
+        adapter.chat_tools = frozenset(chat_tools)
     account = lifecycle.model_account(checkout_team() or TEAM, conf)
     if account and account["runtime"] != runtime:
         raise Refused(f"this agent's account is not one that {label} runs")
@@ -3703,7 +3744,7 @@ def acp_start(agent, conf, values, what, home, system_of):
     system = system_of(values)
     try:
         adapter.prepare(home, None if adapter.carries_system() else system,
-                        lifecycle.program_account(account, runtime, model, names))
+                        lifecycle.program_account(account, runtime, model, names), form=form)
     except FileExistsError:
         raise Refused(f"the folder of the session {home} is there already, and a session never takes an old one")
     return {"runtime": runtime, "command": shlex.join(words), "values": values, "adapter": adapter,
@@ -3878,24 +3919,52 @@ def pinned_intact(name):
     return digest.hexdigest() == wanted
 
 
+def acp_keep_conversation(agent, runtime, kind, session, *, say=None):
+    """The program's own id of a standing ACP conversation (owner chat or manager) that a start can continue, or
+    None: its journal names it (`acp_program_session`) and its keep holds it intact (`adapter.carry_in` dry-run)."""
+    if not isinstance(session, str) or not THREAD_ID.fullmatch(session):
+        return None
+    program = acp_program_session(session)
+    if not program:
+        return None
+    keep = acp_keep(agent, kind, session)
+    try:
+        with open(os.open(f"{keep}.lock", os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)) as lock:
+            try:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return program
+            acp_programs.adapter(runtime_fact(runtime, "acp_adapter"), os.path.dirname(HOME)).carry_in(
+                keep, None, program, "chat" if kind == "chat" else None)
+    except (OSError, ValueError, KeyError) as e:
+        if say:
+            say(f"{'owner-chat' if kind == 'chat' else kind}: its conversation {session} is not taken up again: "
+                f"{str(e)[:160]}")
+        return None
+    return program
+
+
 def acp_standing_command(agent, conf, window, url, generation, session, system, values, form, kind, resume=None,
-                         cwd=None, names=None):
+                         cwd=None, names=None, prompt=None):
     """The window command of a standing session of an ACP program: the owner chat (form "chat", kind "chat"), and the
     manager's (kind "manager", Fleet's full form). It is acp_command's start with no task (the parity plan of 30
     November 2026, section 3.1): the route `url` with the session's credential (FLEET_SESSION_TOKEN of `values`, which
     the runner puts into the MCP header and never into the program's environment); its records in its journal
     (acp_journal), not at the hub; a NEW folder of the program at each start, into which the runner takes only the
     conversation of its keep (acp_keep); `resume`, the program's own id of that conversation, or None for a new one,
-    whose system text is `system` and which has no first prompt (the helper's first line is its first prompt). A
-    resumed one keeps the system text that it began with. names: for the form "chat", the names of the tools that the
-    chat's route serves, as the hub's poll gives them (chat_hook_tools)."""
+    whose system text is `system` and which has optional first `prompt` (e.g. the manager's opening brief) or none
+    (for owner chat, where the helper's first line is its first prompt). A resumed one keeps the system text that it
+    began with. names: for the form "chat", the names of the tools that the chat's route serves (chat_hook_tools)."""
     home = str(uuid.uuid4())            # this start's own folder of the program, which its window's end removes
-    start = acp_start(agent, conf, values, window, home, lambda values: None if resume else system)
+    start = acp_start(agent, conf, values, window, home, lambda values: None if resume else system,
+                      form=form, chat_tools=chat_hook_tools(names) if form == "chat" else None)
     arguments = ["--agent-command", start["command"], "--runtime", start["runtime"], "--mcp-url", url,
                  "--session", session, "--home", home, "--journal", acp_journal(session),
-                 "--keep", acp_keep(agent, kind, session),
+                 *(["--keep", acp_keep(agent, kind, session)] if runtime_fact(conf.get("runtime"), "continues") else []),
                  "--usage-file", os.path.join(HOME, "acp", f"{session}.json"),
                  "--policy", "chat" if form == "chat" else "full"] + start["system"](window) + start["choices"]
+    if prompt and not resume:
+        arguments += ["--prompt-file", session_file(agent, window, "md", prompt)]
     arguments += ["--form", form] if form else []
     arguments += ["--chat-tools", ",".join(chat_hook_tools(names))] if form == "chat" else []
     arguments += ["--cwd", cwd] if cwd else []
@@ -3987,6 +4056,15 @@ def session_command(agent, conf, prompt, task=None, needs="none", attempt=1, gen
     if task and stable is None:
         prompt += github_text(values, tools)
     if acp:
+        # Standing ACP manager session (Wave 4B: Grok Build with continues=True and manager=True).
+        if not task and conf.get("role") == "manager" and runtime in MANAGER_RUNTIMES:
+            if not token or not session:
+                raise Refused("an ACP manager session needs its credential and session id")
+            return acp_standing_command(
+                agent, conf, "manager", f"{HUB}/mcp/{agent}", generation, session,
+                None if resume else stable, values, "", "manager",
+                resume=marker if resume else None, prompt=None if resume else prompt,
+            )
         # An ACP agent (Grok Build, OpenCode) runs inside acp_runner.py, with the task-bound fleet tools.
         if not task or not generation or not session:
             raise Refused(f"a {runtime_fact(runtime, 'label', runtime)} agent runs managed task sessions only")
@@ -4021,7 +4099,8 @@ def session_command(agent, conf, prompt, task=None, needs="none", attempt=1, gen
                             f"FLEET_HUB={HUB}", f"FLEET_AGENT={agent}", f"FLEET_TASK={task}", f"FLEET_SESSION={session}",
                             f"FLEET_RULES={','.join(parts)}", f"FLEET_WEB_HOSTS={web}",
                             sys.executable, os.path.join(KIT, "screen_runner.py"), *chosen, *runner_words(agent, task),
-                            "--prompt-file", session_file(agent, task, "md", prompt)])
+                            "--prompt-file", session_file(agent, task, "md", prompt),
+                            *(["--", *codex_path(values)] if values.get("PATH") else [])])     # its shell's PATH
         return env_prefix(agent, window, values) + start
     if runtime == "codex":
         # Every other Codex session runs in screen_runner.py too (architecture item R18), with what its terminal
@@ -4469,11 +4548,11 @@ def minted_token(report):
 
 # The runtimes whose standing session continues its own conversation (lifecycle.RUNTIMES "manager").
 MANAGER_RUNTIMES = tuple(sorted(runtimes_with("manager")))
-# The runtimes whose owner chat keeps a record and goes on with its conversation in a new process (Helper.chat_resume,
-# owner feature runtime_switch): an owner chat (lifecycle.RUNTIMES "owner_chat") whose program continues a
-# conversation of an earlier process ("continues"). Claude and Codex are in both lists; an ACP program's chat is in
-# this one as soon as its kept conversation goes on (acp_programs.KEEP_MOST), before its manager's form is built.
-CHAT_RUNTIMES = tuple(sorted(name for name in runtimes_with("owner_chat") if runtime_fact(name, "continues")))
+# The runtimes whose owner chat keeps a record (owner feature runtime_switch): every owner-chat runtime keeps its
+# journal and start record (tools, rules, profile); runtimes with "continues" resume on disk (Helper.chat_resume),
+# while runtimes without "continues" (Wave 4C, e.g. OpenCode worker/lead chat) start each session fresh from the hub's
+# deterministic recap (chat_recap).
+CHAT_RUNTIMES = tuple(sorted(runtimes_with("owner_chat")))
 # The runtimes of a standing session whose conversation file the helper reads (unfinished_turn).
 STANDING_RUNTIMES = tuple(sorted(set(MANAGER_RUNTIMES) | set(CHAT_RUNTIMES)))
 
@@ -7539,10 +7618,10 @@ def manager_start_lock(agent):
 
 
 def manager_conversation(agent, runtime, record):
-    """(window session, conversation) of a manager record of this runtime: Claude's session for both, or Codex's
-    marker and thread. conversation is None for a Codex start that never began its conversation: no thread is
-    recorded, and no rollout carries its marker, so there is nothing to continue. Refused when the record is not valid
-    or its conversation file is not found."""
+    """(window session, conversation) of a manager record of this runtime: Claude's session for both, Codex's
+    marker and thread, or an ACP manager's Fleet session UUID and program session id. conversation is None for a
+    start that never began its conversation, so there is nothing to continue. Refused when the record is not valid
+    or its conversation file/keep is not found."""
     def valid(value):
         return isinstance(value, str) and bool(THREAD_ID.fullmatch(value))
     path = chat_record_file(agent, runtime, "manager")
@@ -7553,6 +7632,10 @@ def manager_conversation(agent, runtime, record):
     if runtime == "codex":
         found = chat_thread(record)         # the recorded thread, or the one whose first lines carry the marker
         if not found and session is None:
+            return window, None
+    elif acp_runtime(runtime):
+        found = acp_keep_conversation(agent, runtime, "manager", window)
+        if not found and record.get("begun") is False:
             return window, None
     else:
         found = session if claude_chat_file(session) else None
@@ -7603,21 +7686,26 @@ def manager_start(agent, conf, generation, token, fresh=False):
         if found:
             if runtime == "claude":     # its file is there: it began, and a later start that misses that file stops
                 keep = dict(record, begun=True) if record.get("begun") is False else None
+            elif acp_runtime(runtime):
+                keep = dict(record, begun=True, program_session=found) if (
+                    record.get("begun") is False or record.get("program_session") != found) else None
             else:
                 keep = dict(record, session=found) if record.get("session") != found else None
             # A continued conversation gets no first prompt, so it needs no brief either: that session has what it
             # worked out. The brief is for the one that starts cold. A Codex thread takes its rules again with each
             # start, as its developer instructions: the parts that it began with, from its record (codex_instructions).
-            # a Codex thread's runner keeps naming its record file by the window's marker (codex_runner_start)
-            return (session_command(agent, conf, MANAGER_START.format(agent=agent, resume=""), session=found,
+            # An ACP manager resumes by Fleet session UUID (`session=window`) and program conversation id (`marker=found`).
+            return (session_command(agent, conf, MANAGER_START.format(agent=agent, resume=""),
+                                    generation=generation if acp_runtime(runtime) else "",
+                                    session=window if acp_runtime(runtime) else found,
                                     token=token, resume=True, env=env,
                                     rules=opening_rules(record) if runtime == "codex" else None,
-                                    marker=window if runtime == "codex" else None), window, keep,
-                    "it continues its recorded conversation")
+                                    marker=found if acp_runtime(runtime) else (window if runtime == "codex" else None)),
+                    window, keep, "it continues its recorded conversation")
         note = "a new conversation: the recorded start never began one"
     session, new = str(uuid.uuid4()), None
-    if runtime == "claude":
-        # begun: its conversation file was seen (note_begun). Until then a start that does not find that file starts
+    if runtime == "claude" or (runtime in MANAGER_RUNTIMES and acp_runtime(runtime)):
+        # begun: its conversation file/keep was seen (note_begun). Until then a start that does not find it starts
         # a new conversation; after it, or for an older record without the field, it stops instead.
         new = {"generation": generation, "session": session, "started": time.time(), "begun": False}
     elif runtime == "codex":
@@ -7627,7 +7715,8 @@ def manager_start(agent, conf, generation, token, fresh=False):
     prompt, rules = MANAGER_START.format(agent=agent, resume=manager_resume(agent, data)), opening_rules(data)
     if new is not None:     # what this conversation begins with (standing_text): a start after a change leaves it
         new.update(text=standing_text(agent, rules, MANAGER_START), rules=rules)
-    return (session_command(agent, conf, prompt, session=session, token=token, env=env, rules=rules),
+    return (session_command(agent, conf, prompt, generation=generation if acp_runtime(runtime) else "",
+                            session=session, token=token, env=env, rules=rules),
             session, new, note)
 
 
@@ -7662,6 +7751,9 @@ def manager_binding(agent, runtime, window):
         return None
     if runtime == "claude":
         return claude_chat_file(window)
+    if acp_runtime(runtime):
+        path = acp_journal(window)
+        return path if acp_keep_conversation(agent, runtime, "manager", window) and os.path.isfile(path) else None
     # A thread found by its marker is kept here: the record has it only from the next start, and a search reads the
     # first lines of every recent rollout, which this check would otherwise do in each round of the helper.
     thread = None if record.get("session") else MANAGER_THREADS.get(window)
@@ -8065,17 +8157,17 @@ def manager_keeps(agent, runtime, window):
 
 def unnoted(record, runtime, window):
     """True when this manager record names the conversation that runs `window` (its @fleet_session) and does not say
-    yet that it began (note_begun): Claude's "begun": false, or a Codex record with no thread."""
+    yet that it began (note_begun): Claude/ACP's "begun": false, or a Codex record with no thread."""
     if not record or not window:
         return False
-    if runtime == "claude":
+    if runtime == "claude" or acp_runtime(runtime):
         return record.get("session") == window and record.get("begun") is False
     return runtime == "codex" and record.get("marker") == window and not record.get("session")
 
 
 def note_begun(agent, runtime, window):
     """Note in the record of the manager conversation that runs `window` that it began, once a reading found its file:
-    Claude's "begun": true, or the thread of a Codex record (the one that its marker names). A later start of that
+    Claude/ACP's "begun": true, or the thread of a Codex record (the one that its marker names). A later start of that
     runtime that does not find that file then stops with a notice instead of starting a new conversation
     (manager_conversation). The caller holds the start lock."""
     with contextlib.suppress(Refused, OSError):
@@ -8084,6 +8176,11 @@ def note_begun(agent, runtime, window):
             return
         if runtime == "claude":
             save_chat_record(agent, dict(record, begun=True), runtime, "manager")
+            return
+        if acp_runtime(runtime):
+            prog = acp_program_session(window)
+            save_chat_record(agent, dict(record, begun=True, **({"program_session": prog} if prog else {})),
+                             runtime, "manager")
             return
         thread = MANAGER_THREADS.get(window) or chat_thread(record)
         if thread:
@@ -10332,7 +10429,7 @@ class Helper:
         3.3). The manifest is a check against a fault and a half copy, not a seal: a writer of the same OS user can
         change a file and its sum together."""
         runtime = self.conf.get("runtime")
-        if runtime not in CHAT_RUNTIMES:
+        if runtime not in CHAT_RUNTIMES or not runtime_fact(runtime, "continues"):
             return None
         try:
             record = load_chat_record(self.agent, runtime)
@@ -10364,29 +10461,7 @@ class Helper:
         """The program's own id of a standing ACP conversation that a start can go on with, or None: its journal
         names it (acp_program_session), and its keep holds it whole, as its runner left it (carry_in with no copy).
         A keep that does not hold says why, once at each start that leaves it."""
-        if not isinstance(session, str) or not THREAD_ID.fullmatch(session):
-            return None
-        program = acp_program_session(session)
-        if not program:
-            return None
-        keep = acp_keep(self.agent, kind, session)
-        try:
-            # the keep's lock, shared, so that this check never reads a keep in the middle of a copy. A runner that
-            # still makes its last copy holds it (acp_runner.hold_keep): then the helper's loop does not wait for it
-            # (the validator's read of round 2, SHOULD 1), and the new start goes on with the conversation, whose
-            # runner waits for that copy and checks the keep itself (carry_in; a keep that does not hold goes aside)
-            with open(os.open(f"{keep}.lock", os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)) as lock:
-                try:
-                    fcntl.flock(lock.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    return program
-                acp_programs.adapter(runtime_fact(runtime, "acp_adapter"), os.path.dirname(HOME)).carry_in(
-                    keep, None, program, "chat" if kind == "chat" else None)
-        except (OSError, ValueError, KeyError) as e:
-            self.say(f"{'owner-chat' if kind == 'chat' else kind}: its conversation {session} is not taken up again: "
-                     f"{str(e)[:160]}")
-            return None
-        return program
+        return acp_keep_conversation(self.agent, runtime, kind, session, say=self.say)
 
     def chat_changed(self, record):
         """Why the owner chat's recorded conversation is not continued, or "" when it is: "its tools changed", "its
@@ -11699,7 +11774,7 @@ class Helper:
             save_chat_record(self.agent, {"generation": generation, "marker": marker if runtime == "codex" else None,
                                           "session": None if runtime == "codex" else marker, "started": time.time(),
                                           "tools": tools, "text": text, "rules": rules}, runtime)
-            if acp_runtime(runtime):
+            if acp_runtime(runtime) and runtime_fact(runtime, "continues"):
                 # an ACP chat's earlier conversations are never taken up again: their keeps go (acp_keep)
                 folder = os.path.dirname(acp_keep(self.agent, "chat", marker))
                 for name in os.listdir(folder) if os.path.isdir(folder) else ():
@@ -14807,11 +14882,30 @@ def ensure_ops():
     """The door's `ops` command on this box (DevOps plan C1): a wrapper of this checkout's ops.py in ~/.local/bin,
     which the helper's PATH and so every session's carries. Nothing changes when it is there already, and a box whose
     fleet has no door gets the one line that says so."""
-    path = os.path.join(os.path.expanduser("~"), ".local", "bin", "ops")
-    text = f'#!/bin/sh\nexec python3 "{os.path.join(KIT, "ops.py")}" "$@"\n'
+    return own_command(os.path.join(os.path.expanduser("~"), ".local", "bin", "ops"),
+                       f'#!/bin/sh\nexec python3 "{os.path.join(KIT, "ops.py")}" "$@"\n')
+
+
+def gh_shim_folder():
+    """The folder of the helper's gh shim (ensure_gh_shim), its own in ~/.local/bin, which no Mac box writes
+    (MAC_NO_WRITE): only a session whose tokens the helper renews has it on its PATH (integration_env)."""
+    return os.path.join(os.path.expanduser("~"), ".local", "bin", "fleet-gh")
+
+
+def ensure_gh_shim():
+    """gh in gh_shim_folder(): `fleet.py gh` of this checkout (cmd_gh), which gives gh the renewed token of the
+    repository that the call is for, so plain gh works for each repository of a session and past the hour of its
+    GH_TOKEN. True when it was written now."""
+    return own_command(os.path.join(gh_shim_folder(), "gh"), "#!/bin/sh\nexec " + shlex.join(
+        [sys.executable, os.path.join(KIT, "fleet.py"), "gh"]) + ' "$@"\n')
+
+
+def own_command(path, text):
+    """A command of the helper's own: the file at path with text, mode 755, written whole (a .new file, then a
+    rename). True when it was written now; False when it was there already, and when it cannot be written."""
     try:
         with open(path, encoding="utf-8") as f:
-            if f.read() == text:
+            if f.read() == text and os.access(path, os.X_OK):
                 return False
     except OSError:
         pass
@@ -17511,6 +17605,7 @@ def cmd_run(args):
     ready_runtime_config()          # before the first session: nobody is there to answer the runtime's first screen
     ready_codex_trust(conf.get("runtime"))      # and Codex's own; a switch to Codex starts a new helper too
     ensure_ops()                    # DevOps plan C1: the door's command on this box
+    ensure_gh_shim()                # the gh of its sessions with renewed tokens (integration_env)
     start_gh(conf)                  # and the GitHub CLI of its task sessions
     start_programs(agent, conf)     # and the programs of its MCP servers, so that its first session does not wait
     h.manager_due = conf.get("role") == "manager" and h.manager_first()
@@ -19202,9 +19297,16 @@ def cmd_gh(words):
     GH_TOKEN (gh_token); for a call for no repository (gh api graphql), the renewed token of the first group, which
     was GH_TOKEN at the start (session_tokens); else gh as the session has it, and one line on stderr when the call is
     for a repository that the session holds no token for, so that a 404 of gh has its reason beside it. The token goes
-    to gh's own process and nowhere else: nothing here prints it. Plain gh and the GitHub MCP server keep GH_TOKEN of
-    the start, which ends after its hour: only this command and git's credential helper read the renewed tokens."""
-    program = shutil.which("gh")
+    to gh's own process and nowhere else: nothing here prints it. The GitHub MCP server keeps GH_TOKEN of the start,
+    which ends after its hour: only this command and git's credential helper read the renewed tokens. Plain gh is this
+    command where the helper's shim (ensure_gh_shim) is first on the PATH: gh is the first one on the PATH that is not
+    the shim, and its PATH has no shim folder, so this command never runs itself again."""
+    folder = os.path.realpath(gh_shim_folder())
+    shim = os.path.realpath(os.path.join(folder, "gh"))
+    folders = [f for f in os.environ.get("PATH", os.defpath).split(os.pathsep) if os.path.realpath(f) != folder]
+    os.environ["PATH"] = os.pathsep.join(folders)
+    program = next((p for p in (shutil.which("gh", path=f) for f in folders) if p and os.path.realpath(p) != shim),
+                   None)
     if not program:
         die("gh is not on this machine's PATH")
     token, repo = gh_token(words, os.environ)

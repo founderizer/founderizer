@@ -1167,7 +1167,8 @@ class Tools(Fleet):
                     "waits for it); then it comes with remember to the duty that names remember"))
         lists = (set(hub.SHELL_OFF_TOOLS) | set(hub.SHELL_OFF_DUTY_TOOLS) | set(hub.SHELL_OFF_ASKED_TOOLS) |
                  set(hub.SHELL_OFF_CHAT) | set(hub.CONVERSATION_CLOSED_TOOLS) |
-                 {"report_defect", "answer_report", "set_reminder"})         # shell_tools adds them by the task's kind
+                 {"report_defect", "answer_report", "set_reminder", "gmail_read_thread",
+                  "gmail_reply_in_thread"})         # shell_tools adds them by the task's kind
         # a worker's and a lead's (role_offers: its own duty writes, its peer tasks' tools, a lead's team tools), since
         # each one's Shell box can be off
         worker = {name for who, name, *_ in hub.TOOLS

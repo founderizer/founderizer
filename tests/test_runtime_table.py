@@ -82,10 +82,11 @@ BEFORE = {
         "acp_command": "grok agent stdio",
         # Since the AI providers build (its spec, section 3.4): a Grok agent is a worker with a shell and the web, in
         # Fleet's one form for it, and its task sessions load the owner's MCP servers.
-        "can": {"shell", "web"}, "full_access": {"start": "grok agent stdio"}, "manager_access": None,
+        "can": {"shell", "web"}, "full_access": {"start": "grok agent stdio"},
+        "manager_access": {"start": "grok agent stdio"},
         "first_worker": "grok agent stdio",
-        # Since the parity plan of 30 November 2026, piece 1: its owner chat, locked, and its agent messages
-        "manager": False, "owner_chat": True, "agent_messages": True, "conversation": False,
+        # Since Wave 4B: Grok Build also runs as a standing Manager (continues=True via acp_keep).
+        "manager": True, "owner_chat": True, "agent_messages": True, "conversation": False,
         "mcp_servers": True, "app_server": False, "switch": False, "session_settings": False, "token_in_env": True,
         "local_model": None,
         "model_flags": None,
@@ -231,11 +232,14 @@ class TheFacts(unittest.TestCase):
                     self.assertEqual(lifecycle.RUNTIMES[name][fact], want)
         for name in ("grok", "opencode"):
             entry = lifecycle.RUNTIMES[name]
-            for fact in ("manager_access", "sandbox", "cache_seconds", "compact_tokens", "routine", "default_model",
-                         "task_denied", "task_allowed", "conversation_denied", "manager_denied", "conversation_why"):
+            none_facts = ("sandbox", "cache_seconds", "compact_tokens", "routine", "default_model",
+                          "task_denied", "task_allowed", "conversation_denied", "manager_denied", "conversation_why") + (
+                              ("manager_access",) if name == "opencode" else ())
+            for fact in none_facts:
                 self.assertIsNone(entry[fact], f"{name}: {fact}")
-            for fact in ("manager", "conversation", "switch", "app_server", "session_settings", "browser_tabs",
-                         "screen_counter") + (("owner_chat", "agent_messages") if name == "opencode" else ()):
+            false_facts = ("conversation", "switch", "app_server", "session_settings", "browser_tabs",
+                           "screen_counter") + (("manager", "owner_chat", "agent_messages") if name == "opencode" else ())
+            for fact in false_facts:
                 self.assertIs(entry[fact], False, f"{name}: {fact}")
 
     def test_a_pinned_program_has_its_pin_and_no_vendor_installer(self):
@@ -338,14 +342,14 @@ class TheFacts(unittest.TestCase):
         self.assertEqual(lifecycle.SWITCH_RUNTIMES, ("codex", "claude"))
         self.assertEqual(hub.LOGIN_RUNTIMES, ("claude", "codex"))
         self.assertEqual(lifecycle.MCP_RUNTIMES, ("claude", "codex", "grok", "opencode"))
-        self.assertEqual(fleet.MANAGER_RUNTIMES, ("claude", "codex"))
-        # an owner chat that goes on with its conversation: Grok's too, before its manager's form (the parity plan)
+        self.assertEqual(fleet.MANAGER_RUNTIMES, ("claude", "codex", "grok"))
+        # an owner chat that goes on with its conversation: Grok's too
         self.assertEqual(fleet.CHAT_RUNTIMES, ("claude", "codex", "grok"))
         self.assertEqual(lifecycle.APP_SERVER_RUNTIME, "codex")
         self.assertEqual(hub.FULL_ACCESS, {n: BEFORE[n]["full_access"] for n in ("codex", "claude", "grok", "opencode")})
-        self.assertEqual(hub.MANAGER_ACCESS, {n: BEFORE[n]["manager_access"] for n in ("codex", "claude")})
+        self.assertEqual(hub.MANAGER_ACCESS, {n: BEFORE[n]["manager_access"] for n in ("codex", "claude", "grok")})
         self.assertEqual(hub.RUNTIME_CAN, {n: BEFORE[n]["can"] for n in ("codex", "claude", "grok", "opencode")})
-        self.assertEqual(hubsetup.STARTS, {n: BEFORE[n]["manager_access"]["start"] for n in ("codex", "claude")})
+        self.assertEqual(hubsetup.STARTS, {n: BEFORE[n]["manager_access"]["start"] for n in ("codex", "claude", "grok")})
         self.assertEqual(hubsetup.WORKER_STARTS,
                          {n: BEFORE[n]["first_worker"] for n in ("codex", "claude", "grok", "opencode")})
         self.assertEqual(server.LABELS, {"codex": "Codex", "claude": "Claude Code", "grok": "Grok",

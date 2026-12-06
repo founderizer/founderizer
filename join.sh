@@ -144,7 +144,7 @@ fail for a moment: run the line again."
     # steps, which can stop the join. Each step that runs as root runs root's own clone (root_kit).
     firewall "$ROOT_KIT"
     harden "$ROOT_KIT"
-    updates
+    [ "${FLEET_UPDATES_BACKGROUND:-}" = 1 ] || updates
     current "/home/$WORKER/fleet-server" as_worker
     agent_helper "$ROOT_KIT"
     agent_users "$ROOT_KIT"
@@ -152,6 +152,7 @@ fail for a moment: run the line again."
     vault_source "$ROOT_KIT"
     key_swap "$ROOT_KIT"
     egress "$ROOT_KIT"
+    [ "${FLEET_UPDATES_BACKGROUND:-}" != 1 ] || updates
     if [ "${FLEET_VERIFY:-}" = caller ]; then
         # The app runs the checks itself right after the line, in the form it reads (verify --json): a minute saved.
         say "the app goes on from here, and it runs the checks itself"
@@ -574,6 +575,9 @@ updates() {     # unattended security updates on, then the pending ones once; th
     eval "$(apt-config shell AUTO_REBOOT Unattended-Upgrade::Automatic-Reboot/b)"
     if [ "${AUTO_REBOOT:-false}" = true ]; then
         say "security updates are on; this server restarts by itself after updates, so they install in its daily run"
+    elif [ "${FLEET_UPDATES_BACKGROUND:-}" = 1 ]; then
+        say "security updates are on; pending updates run in the background while this server joins"
+        systemctl start --no-block apt-daily.service apt-daily-upgrade.service </dev/null >/dev/null 2>&1 || true
     else
         say "security updates are on; installing the pending ones (this can take some minutes)"
         apt-get -o "DPkg::Lock::Timeout=$APT_LOCK_WAIT" -q install </dev/null >/dev/null 2>&1 || true

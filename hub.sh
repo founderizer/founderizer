@@ -979,6 +979,11 @@ updates() {     # unattended security updates on, then the pending ones once; ne
         say "  security updates are on; this server restarts by itself after updates, so they install in its daily run"
         return 0
     fi
+    if [ "${FLEET_UPDATES_BACKGROUND:-}" = 1 ]; then
+        say "  security updates are on; pending updates run in the background"
+        systemctl start --no-block apt-daily.service apt-daily-upgrade.service </dev/null >/dev/null 2>&1 || true
+        return 0
+    fi
     say "  security updates are on; installing the pending ones (this can take some minutes)"
     apt-get -o "DPkg::Lock::Timeout=$APT_LOCK_WAIT" -q install </dev/null >/dev/null 2>&1 || true
     apt_daily || say "  some security updates did not install now; the daily run tries again"

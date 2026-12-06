@@ -228,6 +228,23 @@ class HostAndOrigin(LocalHub):
         self.assertEqual(self.post("/secrets", "label=", Origin="https://attacker.example")[:2], (403, self.FOREIGN))
         self.assertEqual(self.ask("DELETE", "/mcp", {"Origin": "https://attacker.example"},
                                   host=f"127.0.0.1:{self.port}")[:2], (403, self.FOREIGN))
+        # CEX-11 (Z3 INV-12A/B): empty Origin on /ui/*, duplicate Origin/Sec-Fetch-Site headers, and cross-site GET /site/check
+        port = self.port
+        empty_ui = self.raw(f"GET /ui/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: \r\nConnection: close\r\n\r\n".encode())
+        self.assertTrue(empty_ui.startswith(b"HTTP/1.1 403 "), empty_ui[:120])
+        dup_ui = self.raw((f"GET /ui/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: \r\n"
+                           f"Origin: https://attacker.example\r\nConnection: close\r\n\r\n").encode())
+        self.assertTrue(dup_ui.startswith(b"HTTP/1.1 403 "), dup_ui[:120])
+        dup_post = self.raw((f"POST /say HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\n"
+                             f"Origin: https://attacker.example\r\nContent-Length: 5\r\nConnection: close\r\n\r\ntext=").encode())
+        self.assertTrue(dup_post.startswith(b"HTTP/1.1 403 "), dup_post[:120])
+        dup_sfs = self.raw((f"POST /say HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Site: same-origin\r\n"
+                            f"Sec-Fetch-Site: cross-site\r\nContent-Length: 5\r\nConnection: close\r\n\r\ntext=").encode())
+        self.assertTrue(dup_sfs.startswith(b"HTTP/1.1 403 "), dup_sfs[:120])
+        hub.kv_set(hub.CHECK_KEY, "existing-code-hash")
+        self.assertEqual(self.get("/site/check", f"127.0.0.1:{port}", **{"Sec-Fetch-Site": "cross-site"})[:2],
+                         (403, self.FOREIGN))
+        self.assertEqual(hub.kv_get(hub.CHECK_KEY), "existing-code-hash")
         self.assertEqual(self.said(), [])
 
     def test_the_hub_own_origin_and_no_origin_are_answered(self):
@@ -283,7 +300,7 @@ class HostAndOrigin(LocalHub):
 
     def test_the_get_routes_that_write(self):
         writes = {"events/owner", "sealed/3", "site/logout", "site/mfa/expire", "site/key", "site/blue", "site/orange",
-                  "site/price", "api/price", "bridge/out", "bridge/config", "ui/backup", "helper/login/vps/1",
+                  "site/price", "site/check", "api/price", "bridge/out", "bridge/config", "ui/backup", "helper/login/vps/1",
                   "helper/trigger/vps/1/code", "ui/tasks/7/desktop", "attachment/file/1", "google/file/1"}
         reads = {"", "board", "board.txt", "health", "records", "outbox", "keys/vps", "leakcheck", "site/login",
                  "site/account", "site/mfa", "ui/state", "ui/mobile", "join", "worker/install/vps", "server/s1/jobs",

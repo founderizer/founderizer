@@ -436,6 +436,7 @@ class Profile(unittest.TestCase):
                      self.at("codex-home", "hooks.json"), self.at("codex-home", "AGENTS.override.md"),
                      self.at("codex-home", ".env"), self.at(".local", "bin", "tmux"), self.at(".local", "bin", "git"),
                      self.at(".local", "bin", "security"), self.at(".local", "bin", "other"),
+                     self.at(".local", "bin", "fleet-gh", "gh"),       # the helper's gh shim (fleet.ensure_gh_shim)
                      self.at("codex-home", "packages", "standalone", "current"), self.at(".fleet", "server.json"),
                      self.at(".fleet", "runtimes", "grok", "grok"), self.at(".fleet", "programs", "example", "server"),
                      "/opt/homebrew/bin/tmux", "/opt/homebrew/Cellar/git/2.52.0/bin/git", "/usr/local/bin/git",

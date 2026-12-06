@@ -450,6 +450,60 @@ class Delivery(Outputs):
         self.assertEqual((code, data.get("missing")), (409, other))
         self.assertIsNone(hub.OUTPUTS[token]["answer"])
 
+    def test_hold_or_unknown_outcome_arriving_during_deliver_outputs_refuses_delivery_under_lock(self):
+        """AUD-07: gate() must be re-checked under LOCK after slow pre-lock I/O (deliver_outputs and tool_reads_ahead)
+        so a pause/stop hold or unknown outcome that lands mid-call refuses the mutation and never erases the hold."""
+        # (a) Active hold arrives while deliver_outputs waits.
+        def hold_mid_delivery(agent, t, completed=True, early=False):
+            with hub.LOCK:
+                hub.request_hold(self.task, "pause", "owner")
+            return ""
+
+        with patch.object(hub, "deliver_outputs", side_effect=hold_mid_delivery):
+            text, error = self.deliver()
+        self.assertTrue(error, text)
+        self.assertIn("STOP:", text)
+        self.assertEqual(hub.q1("SELECT state FROM tasks WHERE id=?", (self.task,))["state"], "working")
+        self.assertIsNotNone(hub.active_hold(self.task))
+        # Release hold for (b).
+        hub.q("UPDATE holds SET released=? WHERE task=? AND released IS NULL", (hub.now(), self.task))
+
+        # (b) Unknown outcome arrives while deliver_outputs waits.
+        def unknown_mid_delivery(agent, t, completed=True, early=False):
+            hub.ins("INSERT INTO outcomes(task, attempt, title, checker, state, created, tool_call_id) "
+                    "VALUES(?, 1, 'sent invoice', 'agent', 'unknown', ?, 'tc-mid')", (self.task, hub.now()))
+            return ""
+
+        with patch.object(hub, "deliver_outputs", side_effect=unknown_mid_delivery):
+            text, error = self.deliver(outcome="completed")
+        self.assertTrue(error, text)
+        self.assertIn("STOP:", text)
+        self.assertEqual(hub.q1("SELECT state FROM tasks WHERE id=?", (self.task,))["state"], "working")
+        hub.q("DELETE FROM outcomes WHERE task=?", (self.task,))
+
+        # (c) Regular LOCK-guarded tool (write_notes, which has no internal gate) held during tool_reads_ahead.
+        def hold_during_ahead(name, args):
+            with hub.LOCK:
+                hub.request_hold(self.task, "pause", "owner")
+
+        with patch.object(hub, "tool_reads_ahead", side_effect=hold_during_ahead):
+            text, error = hub.call_tool("vps", "write_notes",
+                                        {"task_id": self.ref, "text": "must not land", "why": "check"},
+                                        ("test-generation", self.ref, "1"))
+        self.assertTrue(error, text)
+        self.assertIn("STOP:", text)
+        self.assertEqual(hub.q("SELECT text FROM agent_notes WHERE agent='vps' AND text='must not land'"), [])
+        hub.q("UPDATE holds SET released=? WHERE task=? AND released IS NULL", (hub.now(), self.task))
+
+        # (d) set_reminder with valid 'minutes' field held mid-call.
+        with patch.object(hub, "tool_reads_ahead", side_effect=hold_during_ahead):
+            text, error = hub.call_tool("vps", "set_reminder",
+                                        {"task_id": self.ref, "minutes": 10, "note": "must not land"},
+                                        ("test-generation", self.ref, "1"))
+        self.assertTrue(error, text)
+        self.assertIn("STOP:", text)
+        self.assertEqual(hub.q("SELECT note FROM reminders WHERE task=? AND note='must not land'", (self.task,)), [])
+
     def test_a_delivery_with_no_files_reads_as_before_and_keeps_nothing(self):
         before = self.head()
         self.helper()
@@ -1300,6 +1354,16 @@ class ReadOutput(Outputs):
         self.assertTrue(big["isError"], big)
         self.assertEqual(self.words(big), f"{out}long.md (39 KB) is larger than 29 KB, the most that a delivery sends, "
                                           f"so read_output does not read it.")
+        # AUD-04: t_read_output must mask BEFORE slicing at ATTACH_SHOWN_TEXT (never leak prefix of straddling secret)
+        out_secret = "OutStr4ddl3-Key#88"
+        straddle_task = self.new_task()
+        self.commit(straddle_task, {"straddle.md": "p" * (hub.ATTACH_SHOWN_TEXT - 8) + " " + out_secret + " end"})
+        hub.ins("INSERT INTO secrets(label,salt,hash,len,username) VALUES(?,?,?,?,?)",
+                ("out-straddle", "ost1", hashlib.sha256(("ost1" + out_secret).encode()).hexdigest(),
+                 len(out_secret), ""))
+        shown_out = self.words(self.read("vps", straddle_task, task=f"T-{straddle_task}", path="straddle.md"))
+        self.assertNotIn("OutStr4", shown_out)
+        self.assertIn(hub.MASK[:6], shown_out)
 
     def test_a_path_that_leaves_the_folder_a_link_and_a_file_not_sent_are_refused_in_plain_words(self):
         """Bugs: a path with .. or a / first reads another task's folder, team.json or knowledge/owner/; a link or a

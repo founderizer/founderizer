@@ -180,6 +180,12 @@ class Rule(unittest.TestCase):
         self.same('path = "C:\\\\u200b\\\\u200c"')       # a backslash, then the letters u200b: no escape
         self.assertEqual(self.strip(json.dumps("a" + chr(0xE0041) + "b")), ('"ab"', 1, 1))   # a tag always goes
 
+    def test_a_joiner_after_a_line_end_goes_when_an_escape_form_stands_before_the_line_end(self):
+        """The character before a joiner is the line end, not the escaped letter before it: a joiner after a line end
+        joins nothing and goes (before, `$` in the escape's pattern also matched before that line end)."""
+        self.assertEqual(self.strip("\\u0627\n\u200d\u0628"), ("\\u0627\n\u0628", 1, 0))
+        self.assertEqual(self.strip("\u0627\n\u200d\u0628"), ("\u0627\n\u0628", 1, 0))   # the raw letter: the same
+
     # ---- the cost
     def test_plain_text_comes_back_as_the_same_object_at_almost_no_cost(self):
         text = "Plain words of an ordinary answer.\n" * 30000                   # about 1 MB

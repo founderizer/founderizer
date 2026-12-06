@@ -55,7 +55,7 @@ An agent that breaks out of its account there can reach every key of the fleet. 
 counts at a hub's first install, and it does not go with `FLEET_MANAGER_SERVER=later`.
 Without it the steps are the seventeen below, and no new agent goes onto the hub's server.
 Founderizer gives the word since version 0.1.249, when the owner chooses "1 server" on the
-first run's page "Your fleet's servers" (the owner approved this layout on 14 November
+first run's page "Your team’s servers" (the owner approved this layout on 14 November
 2026). With `FLEET_SHAPE_STEP=one`, `two` or `each` the first `team.json` also keeps the
 step that the owner chose on that slider (`"shape": {"step"}`, UI-API.md 1.176);
 `FLEET_SHAPE_STEP=one` is `FLEET_HUB_SERVER=shared`, and that word alone keeps the step

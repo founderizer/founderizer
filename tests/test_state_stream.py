@@ -547,6 +547,35 @@ class CursorReads(CursorFixture):
                 phone = self.state(f"?since={at['seq']}&db={at['db']}&view=mobile")
                 self.assertNotIn('owner_work', {item['key'] for item in phone['changes'] if item['kind'] == 'header'})
 
+    def test_external_change_between_flush_and_moment_forces_reset_snapshot(self):
+        """CEX-27: an external change (changed('state', external=True)) that arrives after cursor_flush_external()
+        and before state_moment() must cause cursor_delta() to return None (forcing a reset snapshot) rather than
+        returning reset=False with an advanced token and empty changes."""
+        at = self.state()
+        orig_flush = hub.cursor_flush_external
+
+        def flush_then_external():
+            orig_flush()
+            hub.changed("state", external=True)
+
+        with patch.object(hub, "cursor_flush_external", flush_then_external):
+            delta = hub.cursor_delta({"since": str(at["seq"]), "db": at["db"]})
+        self.assertIsNone(delta)
+        # And the HTTP route recovers cleanly with a full reset snapshot carrying the flushed reset.
+        orig_flush_2 = hub.cursor_flush_external
+        fired = [False]
+
+        def flush_once_then_external():
+            orig_flush_2()
+            if not fired[0]:
+                fired[0] = True
+                hub.changed("state", external=True)
+
+        at2 = self.state()
+        with patch.object(hub, "cursor_flush_external", flush_once_then_external):
+            ans = self.state(f"?since={at2['seq']}&db={at2['db']}")
+        self.assertTrue(ans["reset"])
+
     def test_a_fifth_stream_of_one_key_ends_the_oldest(self):
         """Each open stream holds a thread and builds its own snapshots: one owner key keeps STREAMS_PER_KEY."""
         tid, at = self.insert_task(), self.state()['seq']
