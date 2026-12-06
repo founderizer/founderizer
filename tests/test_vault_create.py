@@ -317,14 +317,16 @@ class BrokerCreates(VaultBroker):
         self.assertEqual([r["label"] for r in self.rows()], [f"bws://{made} password"])
 
     def test_a_use_by_the_tasks_own_creation_needs_this_brokers_record(self):
+        """A handover of a login that the task's own creation made needs this broker's record of it; and the hub's
+        name of the receiving agent is one whole name (Door's `$` triage: match with $ took "studio\\n")."""
         job = self.create_job()
         made = self.ask(job)["login"]
         proof = {"request_id": RID, "db": "test-generation", "agent": "vps", "attempt": 1, "label": "Shop newsletter",
                  "username": "vps@example.com", "url": "https://news.example.com/signup"}
 
-        def confirmed(conf, login, **change):
+        def confirmed(conf, login, target="studio", **change):
             data = {"ok": True, "job": 9, "task": f"T-{self.task}", "kind": "handover", "login": login,
-                    "source": login, "target": "studio", "recipient": "age1" + "s" * 58,
+                    "source": login, "target": target, "recipient": "age1" + "s" * 58,
                     "fingerprint_salts": {"password": "0" * 32, "totp": "1" * 32}, "created_by": dict(proof, **change)}
             with patch.object(vault, "hub", lambda *a, **k: (200, data)):
                 return vault.confirm_job(dict(conf, agent="vps"), 9, "handover")
@@ -337,6 +339,10 @@ class BrokerCreates(VaultBroker):
                 confirmed(conf, login, **change)
             self.assertEqual(str(refused.exception), "This vault did not make this login for that request, so it does "
                                                      "not use it.")
+        # The hub's name of the receiving agent is one whole name (Door's `$` triage, S6: match with $ took "studio\n")
+        with self.assertRaises(vault.Refused) as refused:
+            confirmed(self.writer.conf, made, target="studio\n")
+        self.assertEqual(str(refused.exception), "the hub named no receiving agent with a pinned handover key")
 
 
 class NewPasswords(unittest.TestCase):

@@ -158,7 +158,7 @@ CALLER_KEYS = {"worker_uid", "worker_group"}
 # to a recipient that the owner signed a pin for (handover); without them it hands over nothing. The root step of a
 # machine writes them (hubsetup.py vault --owner-key ... --fleet ...), and nothing the hub sends changes them.
 OWNER_PIN_KEYS = {"owner_keys", "fleet"}
-GROUP_NAME = re.compile(r"^[a-z_][a-z0-9_-]{0,31}\Z")
+GROUP_NAME = re.compile(r"[a-z_][a-z0-9_-]{0,31}\Z")
 # The store, both keys: the fleet's own encrypted file on this machine, and the key that opens it. It is the one store
 # that a configuration names.
 STORE_KEYS = {"store", "store_key"}
@@ -169,7 +169,10 @@ BITWARDEN_KEYS = {"region", "token_file", "bws", "bws_config", "sdk", "sdk_sha25
 NO_BITWARDEN = ("Founderizer has no Bitwarden backend any more, so this vault broker does not start: its "
                 "configuration names {keys}. Give it the fleet's own store: store and store_key, made by store-init, "
                 "and no Bitwarden key. Its values come from the central vault.")
-AGENT_NAME = re.compile(r"^[a-z][a-z0-9-]{1,30}\Z")
+AGENT_NAME = re.compile(r"[a-z][a-z0-9-]{1,30}\Z")         # $ took "ada\n" (Door's triage, 3 December 2026)
+# An agent's name in a record that this vault keeps: an older vault took "ada\n" too, so a record of such a name stays
+# as it is, and its file stays readable. No new statement gets one in (AGENT_NAME), also no ungrant: such a grant stays.
+KEPT_AGENT = re.compile(r"[a-z][a-z0-9-]{1,30}\n?\Z")
 CALLER_KEY = re.compile(r"[A-Za-z0-9_-]{43}")          # an agent key (owner API 1.12): 256 bits, base64url
 # The central vault's own operations, beside status: a central vault serves only these, and a machine's broker none.
 CENTRAL_OPERATIONS = ("intake", "pin", "unpin", "recovery", "grant", "ungrant", "pool", "unpool", "default_pool",
@@ -420,7 +423,7 @@ def load_config(path):
         raise SystemExit(SWAP_KEY + " must be the key swap of this machine: {\"user\": the swap proxy's OS user, "
                          "\"vault\": the vault's OS user, \"port\": the proxy's port on 127.0.0.1, \"openssl\": "
                          "the absolute path of the openssl program}")
-    if "agent" in conf and (not isinstance(conf["agent"], str) or not AGENT_NAME.match(conf["agent"])):
+    if "agent" in conf and (not isinstance(conf["agent"], str) or not AGENT_NAME.fullmatch(conf["agent"])):
         raise SystemExit("agent must be the Fleet name of the one agent whose vault this is, or be left out")
     if OWNER_PIN_KEYS <= given:
         owner_pin_config(conf)
@@ -431,7 +434,7 @@ def load_config(path):
         raise SystemExit("worker_uid must be the worker's user ID, never the vault user's")
     group = conf.get("worker_group")
     if "worker_group" in conf:
-        if not isinstance(group, str) or not GROUP_NAME.match(group):
+        if not isinstance(group, str) or not GROUP_NAME.fullmatch(group):
             raise SystemExit("worker_group must be the name of the group of this machine's agent users")
         try:
             members = grp.getgrnam(group)
@@ -623,7 +626,7 @@ def confirm_job(conf, job, kind):
     source = data.get("source")
     if source is not None and not (isinstance(source, str) and SECRET_REF.fullmatch(source)):
         raise Refused("the hub named no valid source login for this job")
-    if kind == "handover" and not (AGENT_NAME.match(str(data.get("target"))) and
+    if kind == "handover" and not (AGENT_NAME.fullmatch(str(data.get("target"))) and
                                    RECIPIENT.fullmatch(str(data.get("recipient")))):
         raise Refused("the hub named no receiving agent with a pinned handover key")
     salts = data.get("fingerprint_salts")
@@ -5585,7 +5588,7 @@ def signed_statement(conf, req, kind, keys, whose="the owner"):
             or ("machine" in said and not MACHINE.fullmatch(said["machine"])) \
             or ("recipient" in said and not RECIPIENT.fullmatch(said["recipient"])) \
             or ("login" in said and not (SECRET_REF.fullmatch(said["login"]) and said["login"] == said["login"].lower())) \
-            or ("agent" in said and not AGENT_NAME.match(said["agent"])) \
+            or ("agent" in said and not AGENT_NAME.fullmatch(said["agent"])) \
             or (kind in ("client-add", "client-end", "client-first") and not client_fields(said, kind)):
         raise Refused(f"the statement is not a valid {kind} statement")
     if said["fleet"] != conf["fleet"]:
@@ -5677,7 +5680,7 @@ def central_state(conf):
             and (data["recovery"] is None or kept_record(data["recovery"])) \
             and isinstance(data["grants"], dict) and all(
                 SECRET_REF.fullmatch(ref) and isinstance(held, dict) and all(
-                    AGENT_NAME.match(agent) and kept_grant(x) for agent, x in held.items())
+                    KEPT_AGENT.fullmatch(agent) and kept_grant(x) for agent, x in held.items())
                 for ref, held in data["grants"].items()) \
             and isinstance(data["pool"], dict) and all(SECRET_REF.fullmatch(ref) and kept_pool(x)
                                                        for ref, x in data["pool"].items()) \
@@ -6602,7 +6605,7 @@ def held_door_grants(conf):
         good = isinstance(data, dict) and set(data) == {"v", "grants"} and data["v"] == 1 \
             and isinstance(data["grants"], dict) and all(
                 SECRET_REF.fullmatch(ref) and isinstance(held, dict) and all(
-                    AGENT_NAME.match(agent) and isinstance(x, dict)
+                    KEPT_AGENT.fullmatch(agent) and isinstance(x, dict)
                     and set(x) == {"at", "statement", "signature"} and type(x["at"]) is int
                     and isinstance(x["statement"], str) and isinstance(x["signature"], str)
                     for agent, x in held.items())
@@ -14903,7 +14906,7 @@ def main(argv=None):
         if args.central or args.group:
             raise SystemExit("unit --swap takes --config and --user, and no other option.")
         user = args.user or SWAP_USER
-        if not GROUP_NAME.match(user) or user.startswith("fleet-"):
+        if not GROUP_NAME.fullmatch(user) or user.startswith("fleet-"):
             raise SystemExit("The swap proxy's user is a user of its own, with no fleet- name.")
         print(SWAP_UNIT.format(user=user, config=args.config, script=os.path.abspath(__file__)), end="")
         return 0

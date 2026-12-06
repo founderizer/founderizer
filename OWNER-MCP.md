@@ -514,8 +514,9 @@ page, with the store's own state and the windows of that moment (`SetupChannel.s
   `settings.people`, `settings.team`. A place is on the list only when its page does nothing by
   itself when it shows (a read of the hub, or of the app's update channel, is nothing) and makes
   macOS ask nothing; each page's code was read for that. **Left out for what their code does by
-  itself:** `agent.<name>.runs_on` (it carries out a Rename… or a Deactivate that waits in the
-  store, and its part for the AI provider asks this Mac's installer and starts a machine check),
+  itself:** `agent.<name>.runs_on` (it carries out a Deactivate that waits in the store, which
+  the right-click of the agent's row asks, and its part for the AI provider asks this Mac's
+  installer and starts a machine check),
   `settings.servers` (with the connected apps on it makes a code on the hub when it shows, its
   devices make a device's code that a Needs-you answer asked for, and its going ends a stop of
   Turn on) and `settings.backup` (not decided: its row "Where" looks for iCloud Drive on the disk

@@ -1140,11 +1140,22 @@ class CentralVault(CentralFixture, unittest.TestCase):
         self.assertIn("for another fleet", self.refused("grant", statement=other, signature=owner_sign(other)))
         for bad in (grant(REF.upper().replace("BWS", "bws"), "vps", "vps", T3 + 60),
                     grant(REF, "VPS", "vps", T3 + 60), grant("sealed:4", "vps", "vps", T3 + 60),
+                    grant(REF, "vps\n", "vps", T3 + 60),       # match with $ took it (Door's `$` triage, S7)
                     canon({"v": 1, "kind": "grant", "fleet": FLEET, "login": REF, "agent": "vps", "at": T3 + 60}),
                     canon({"v": 1, "kind": "pool", "fleet": FLEET, "login": REF, "machine": "vps", "at": T3 + 60})):
             kind = json.loads(bad)["kind"]
             self.assertIn(f"not a valid {kind} statement", self.refused(kind, statement=bad,
                                                                            signature=owner_sign(bad)), bad)
+        # What an older vault kept for "vps\n" stays, and neither file becomes unreadable for it: a state that cannot be
+        # read holds every request, and a file of the door's grants that cannot be read loses each signed grant in it
+        held = self.state()
+        held["grants"][REF]["vps\n"] = held["grants"][REF]["vps"]
+        Path(self.conf["state"]).write_text(json.dumps(held))
+        entry = {"at": T3, "statement": "kept", "signature": "kept"}
+        vault.keep_file(vault.beside(self.conf, vault.DOOR_GRANTS), {"v": 1, "grants": {REF: {"door\n": entry}}}, "door grants")
+        self.granted(grant(REF, "vps", "vps", T3 + 60))
+        self.assertEqual(set(self.state()["grants"][REF]), {"vps", "vps\n"})
+        self.assertEqual(vault.held_door_grants(self.conf)["grants"], {REF: {"door\n": entry}})
 
     # ---- the typed model-key grant (model_grant)
     GROK = "https://api.x.ai"
