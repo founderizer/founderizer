@@ -863,9 +863,17 @@ class Delivery(Outputs):
         hub.OUTPUTS[token] = {"agent": "vps", "task": self.task, "answer": None, "gave_up": False}
         self.addCleanup(hub.OUTPUTS.pop, token, None)
         deep = "/".join("d" * 6)
+        # and no name that leaves the folder on a disk that ignores case or reads an encoded or another slash (the
+        # design "Only the hub's own commits steer a machine", P2): a Mac holds "OUTPUTS/" and "outputs/t-" as the
+        # folder, and TEAM.JSON or Profiles/ beside it as the fleet's own files
         for path in ("team.json", "outputs/T-99/x.md", f"outputs/{self.ref}/../x.md", f"outputs/{self.ref}/.git/config",
                      f"outputs/{self.ref}/-n", f"outputs/{self.ref}/", f"outputs/{self.ref}//x.md",
-                     f"/outputs/{self.ref}/x.md", f"outputs/{self.ref}/a b.md", f"outputs/{self.ref}/{deep}/x.md"):
+                     f"/outputs/{self.ref}/x.md", f"outputs/{self.ref}/a b.md", f"outputs/{self.ref}/{deep}/x.md",
+                     f"OUTPUTS/{self.ref}/x.md", f"Outputs/{self.ref}/x.md", f"outputs/{self.ref.lower()}/x.md",
+                     f"outputs/{self.ref}/../TEAM.JSON", f"outputs/{self.ref}/../../Profiles/vps.md",
+                     f"outputs/{self.ref}/..%2F..%2Fteam.json", f"outputs/{self.ref}%2F..%2F..%2Fteam.json",
+                     f"outputs/{self.ref}/..\\..\\team.json", f"outputs/{self.ref}\u2215..\u2215team.json",
+                     f"outputs/{self.ref}/\u212anowledge.md", f"outputs/{self.ref}/x.md\n", f"outputs/{self.ref}/x\0.md"):
             with self.subTest(path=path):
                 code, data = self.request("/helper/outputs/vps", {"outputs": token, "task": self.ref,
                                                                   "files": [{"path": path, "data": "eA=="}]}, source=VPS)

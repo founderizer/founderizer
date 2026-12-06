@@ -264,6 +264,68 @@ class Check(Repositories):
         self.assertIsNone(self.may(data))
         self.assertIsNone(self.may(output))
 
+    def index_commit(self, changes, message):
+        """One commit on the configuration ref made in git's index alone ({path: text, or None to remove}): on a disk
+        that ignores case (a Mac's TMPDIR) a work tree holds two names that fold to one as one file, and git would see
+        no second name to commit (Release's readers of round 7)."""
+        work = self.tmp / f"index-{len(list(self.tmp.iterdir()))}"
+        git("clone", "-q", "--no-checkout", "-b", lifecycle.CONFIG_BRANCH, self.fleet.origin, str(work))
+        git("config", "core.precomposeUnicode", "false", cwd=work)     # a Mac's git writes a name in its composed form
+        git("read-tree", "HEAD", cwd=work)
+        for path, text in changes.items():
+            if text is None:
+                git("update-index", "--force-remove", path, cwd=work)
+            else:
+                blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=work, input=text.encode(),
+                                      capture_output=True, check=True).stdout.decode().strip()
+                git("update-index", "--add", "--cacheinfo", f"100644,{blob},{path}", cwd=work)
+        commit = git("commit-tree", git("write-tree", cwd=work), "-p", "HEAD", "-m", message, cwd=work)
+        git("push", "-q", "origin", f"{commit}:refs/heads/{lifecycle.CONFIG_BRANCH}", cwd=work)
+        git("fetch", "-q", "origin", cwd=self.kit)
+        return commit
+
+    def test_a_name_that_a_mac_holds_as_another_name_of_the_tree_is_refused(self):
+        """Door's readers of round 6: on a Mac, a commit that brings profiles/VPS.md beside profiles/vps.md writes one
+        file over the other, and a later move that takes VPS.md away deletes the only file there. Every mover runs
+        may_take, which refuses on every checkout a move that brings a name that folds to another name of the target
+        tree: by case, and by the Unicode form of its letters (git's core.ignorecase misses a checkout moved to another
+        disk: the decision on Release's readers of round 8)."""
+        case = self.index_commit({"profiles/VPS.md": PROFILE}, "A name in two cases")
+        self.assertIn("brings profiles/VPS.md, which a disk that ignores case (a Mac) holds as the same file or "
+                      "folder as profiles/vps.md", self.may(case))
+        composed, decomposed = "knowledge/caf" + chr(0xE9) + ".md", "knowledge/cafe" + chr(0x301) + ".md"
+        form = self.index_commit({"profiles/VPS.md": None, composed: "# Notes\n", decomposed: "# Notes\n"},
+                                 "A name in two Unicode forms")
+        self.assertRegex(self.may(form), "brings knowledge/cafe?.+, which a disk that ignores case")
+
+    def test_a_pair_of_names_that_the_tree_holds_already_takes_an_edit_but_no_third_name(self):
+        """My reader of round 7 (MUST): a fleet whose tree holds such a pair from before (the owner's writes were not
+        checked for case before round 6: knowledge/Suppliers.md beside knowledge/suppliers.md) must still take an edit
+        of either name and the removal of one: a refusal stopped every machine's follow and each later write of the hub
+        for good. Only a pair that the move makes is refused: a third name that folds to the two."""
+        before = self.index_commit({"knowledge/suppliers.md": "# Suppliers\n\nAcme.\n",
+                                    "knowledge/Suppliers.md": "# Suppliers\n\nStripe.\n"}, "A pair from before")
+        git("update-ref", "HEAD", before, cwd=self.kit)                     # the machine holds it already
+        edit = self.index_commit({"knowledge/suppliers.md": "# Suppliers\n\nAcme 2.\n"}, "Owner changed it")
+        self.assertIsNone(self.may(edit))
+        third = self.index_commit({"knowledge/SUPPLIERS.md": "# Suppliers\n"}, "A third name")
+        self.assertIn("brings knowledge/SUPPLIERS.md, which a disk that ignores case", self.may(third))
+        gone = self.index_commit({"knowledge/SUPPLIERS.md": None, "knowledge/Suppliers.md": None}, "One of the two")
+        self.assertIsNone(self.may(gone))
+
+    def test_a_move_that_takes_one_name_of_a_pair_away_writes_the_other_again(self):
+        """Door's readers of round 8 (SHOULD 10): on a Mac the two names of a pair are one file, so a move that removes
+        one deletes that file, and git's fast-forward writes only the paths that changed: the kept name stayed missing
+        on every Mac, also after the owner's removal of the extra name that the hub's note asks for. After the move, the
+        mover writes the kept name again (lifecycle.restore_folded)."""
+        before = self.index_commit({"knowledge/suppliers.md": "# Acme\n", "knowledge/Suppliers.md": "# Stripe\n"},
+                                   "A pair from before")
+        git("reset", "-q", "--hard", before, cwd=self.kit)
+        gone = self.index_commit({"knowledge/Suppliers.md": None}, "The owner keeps one name")
+        os.remove(self.kit / "knowledge/suppliers.md")         # what a Mac's disk does when the other name goes
+        self.assertIsNone(lifecycle.take(str(self.kit), gone, floor=str(self.floor)))
+        self.assertEqual((self.kit / "knowledge/suppliers.md").read_text(), "# Acme\n")
+
     def test_data_that_is_a_program_or_a_link_is_refused(self):
         def program(work):
             (work / "skills/vps/deploy").mkdir(parents=True)
@@ -528,6 +590,36 @@ class StartCheck(Repositories):
         self.assertEqual(lifecycle.read_floor(str(self.floor)), (self.released(four), None))
         self.assertEqual(self.record(), {"result": "passed", "release": "2026.11.4", "revision": self.released(four),
                                          "keeps": "2026.11.3", "reason": None})
+
+    def test_the_copy_runs_no_hook_and_no_filter_of_the_user_s_gitconfig(self):
+        """Release's readers: the copy of the start check took the user's template (init.templateDir, whose
+        info/attributes names a filter) and hooks (core.hooksPath), so its clone and its checkout ran a filter and a
+        hook that a session of that user can write, before the release's own check. Now the copy takes no template and
+        runs no hook. A plain clone with the same gitconfig runs both: the gitconfig does what it says."""
+        root = Path(tempfile.mkdtemp(prefix="fleet-hostile-gitconfig-"))
+        self.addCleanup(shutil.rmtree, root, True)
+        ran, hooks, template = root / "ran.log", root / "hooks", root / "template"
+        hooks.mkdir()
+        (template / "info").mkdir(parents=True)
+        (template / "info" / "attributes").write_text("* filter=mark\n")
+        for program, end in ((root / "mark.sh", "exec cat\n"), (hooks / "post-checkout", "")):
+            program.write_text(f'#!/bin/sh\necho "$1 $PWD" >> "{ran}"\n{end}')
+            program.chmod(0o755)
+        config = root / "gitconfig"
+        config.write_text(f"[core]\n\thooksPath = {hooks}\n[init]\n\ttemplateDir = {template}\n"
+                          f'[filter "mark"]\n\tsmudge = {root / "mark.sh"} smudge\n')
+        four = self.fleet.release(4)
+        with patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(config), "GIT_CONFIG_NOSYSTEM": "1"}):
+            self.assertIsNone(self.take(four))
+            plain = root / "plain"
+            subprocess.run(["git", "clone", "-q", "--shared", str(self.kit), str(plain)], capture_output=True,
+                           timeout=120, stdin=subprocess.DEVNULL, check=True)
+        self.assertEqual((self.head(), len(self.copies()), len(self.checks())), (four, 1, 1))
+        lines = ran.read_text().splitlines()
+        here = os.path.realpath(plain)
+        self.assertTrue({"smudge", "0" * 40}.issubset({one.split(" ", 1)[0] for one in lines
+                                                       if os.path.realpath(one.split(" ", 1)[1]) == here}), lines)
+        self.assertEqual([one for one in lines if "fleet-start-check-" in one], [])
 
     def test_a_move_of_data_only_makes_no_copy(self):
         """Each task start syncs the checkout: a change of the owner's files alone pays for no clone."""
@@ -1664,8 +1756,17 @@ class HubMovers(OwnerAPI):
             self.assertEqual(caught.exception.status, 409)
             self.assertEqual(self.head(), self.three)
 
-    def test_a_reload_onto_a_real_release_moves_the_hub(self):
+    def test_a_reload_takes_a_release_only_as_a_commit_of_the_hub_s_own(self):
+        """The design "Only the hub's own commits steer a machine" (P2): a reload takes in only the commits that the
+        hub pushed. A real release that another writer put on the ref is refused; the same commit in the hub's record
+        of its own (a release that its run pushed) moves it."""
         four = self.fleet.release(4)
+        with self.assertRaises(hub.Refusal) as caught:
+            hub.reload_team(four)
+        self.assertEqual(caught.exception.status, 409)
+        self.assertIn("holds commits that this hub did not make", str(caught.exception))
+        self.assertEqual(self.head(), self.three)
+        hub.kit_mark_own(four)
         self.assertEqual(hub.reload_team(four)["revision"], four)
         self.assertEqual(self.head(), four)
 
@@ -1673,35 +1774,37 @@ class HubMovers(OwnerAPI):
 
     def test_an_owner_write_does_not_take_in_a_forged_commit_or_an_old_release(self):
         """A commit of the ref that changes no Python file passed `same_code`, so before the check the hub took a
-        forged key file or an older release.json in with the owner's next write."""
+        forged key file or an older release.json in with the owner's next write. Since the design "Only the hub's own
+        commits steer a machine" (P2) such a commit is another writer's: the write puts the files of the hub's own
+        release back over it with a restore of its own, and lands on that."""
         key = self.fleet.forged(lifecycle.RELEASE_KEYS, base64.b64encode(OTHER_KEY).decode() + "\n")
-        with self.assertRaises(hub.Refusal) as caught:
-            hub.commit_kit_file("team.json", self.team_bytes(can=["shell", "web"]), "Owner changed vps")
-        self.assertEqual(caught.exception.status, 409)
-        self.assertEqual(self.head(), self.three)
-        self.assertEqual(tip(self.fleet), key)                  # and nothing of the owner's write was pushed over it
+        commit = hub.commit_kit_file("team.json", self.team_bytes(can=["shell", "web"]), "Owner changed vps")
+        self.assertEqual((self.head(), tip(self.fleet)), (commit, commit))
+        self.assertEqual(git("rev-parse", commit + "^^1", cwd=self.kit), key)
+        self.assertEqual(git("rev-parse", commit + "^^{tree}", cwd=self.kit),
+                         git("rev-parse", self.three + "^{tree}", cwd=self.kit))
+        self.assertNotIn(base64.b64encode(OTHER_KEY).decode(), (self.kit / lifecycle.RELEASE_KEYS).read_text())
 
     def test_an_owner_write_moves_the_hub_as_data(self):
         commit = hub.commit_kit_file("team.json", self.team_bytes(can=["shell", "web"]), "Owner changed vps")
         self.assertEqual(self.head(), commit)
         self.assertIsNone(lifecycle.may_take(str(self.kit), commit, head=self.three))
 
-    def test_an_owner_write_after_an_older_release_json_is_refused(self):
+    def test_an_owner_write_after_an_older_release_json_takes_none_of_it(self):
         older = git("show", f"{self.two}:{lifecycle.RELEASE_FILE}", cwd=self.kit)
-        self.fleet.commit(lambda work: (work / lifecycle.RELEASE_FILE).write_text(older + "\n"),
-                          "Forged: the manifest of an older release")
-        with self.assertRaises(hub.Refusal):
-            hub.commit_kit_file("team.json", self.team_bytes(can=["shell", "web"]), "Owner changed vps")
-        self.assertEqual(self.head(), self.three)
+        here = (self.kit / lifecycle.RELEASE_FILE).read_text()
+        forged = self.fleet.commit(lambda work: (work / lifecycle.RELEASE_FILE).write_text(older + "\n"),
+                                   "Forged: the manifest of an older release")
+        commit = hub.commit_kit_file("team.json", self.team_bytes(can=["shell", "web"]), "Owner changed vps")
+        self.assertEqual(git("rev-parse", commit + "^^1", cwd=self.kit), forged)
+        self.assertEqual((self.kit / lifecycle.RELEASE_FILE).read_text(), here)
 
     # ---- finish_machine_rename
 
     def renamed(self, more=None):
         """origin's team.json with the server vps renamed worker-9, and anything else of `more`, in one commit."""
-        def write(work):
-            team = json.loads(json.dumps(TEAM))
-            team["addresses"]["worker-9"] = team["addresses"].pop("vps")
-            team["agents"]["vps"]["machine"] = "worker-9"
+        def write(work):            # the bytes that hub.rename_machine writes
+            team = hub.renamed_machine_team(json.loads((work / "team.json").read_text()), "vps", "worker-9")
             (work / "team.json").write_text(json.dumps(team, indent=2) + "\n")
             if more:
                 more(work)
@@ -1724,8 +1827,16 @@ class HubMovers(OwnerAPI):
         self.assertEqual(self.head(), self.three)
         self.assertIsNotNone(hub.kv_get("machine_rename"))
 
-    def test_a_rename_of_data_alone_is_finished(self):
+    def test_a_rename_of_data_alone_is_finished_only_as_a_commit_of_the_hub_s_own(self):
+        """The rename's own commit is the hub's (its record, kit_mark_own, before the push): the same bytes from another
+        writer are not taken in (the design "Only the hub's own commits steer a machine", P2)."""
         commit = self.renamed()
+        self.assertEqual(self.head(), self.three)
+        self.assertIsNotNone(hub.kv_get("machine_rename"))
+        hub.kit_mark_own(commit)
+        hub.MACHINE_NAMES["origin_at"] = 0.0
+        with hub.LOCK:
+            hub.finish_machine_rename(hub.now())
         self.assertEqual(self.head(), commit)
         self.assertIsNone(hub.kv_get("machine_rename"))
 

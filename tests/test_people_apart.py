@@ -3527,7 +3527,8 @@ class ShellOffQuestion(Apart):
         turns in a row that end with an error, two frozen screens, and a card that closed with no answer decline the
         question with a plain line, and the asking task works again; the first of two gets a new attempt, and no pause,
         which no agent could end, also where each start failed once and then worked. A start that its helper refuses
-        twice passes the question up, and at the manager ends it; a runtime that still installs is no such start. A call
+        twice, or once with its final word (a steering file that fails its hash), passes the question up, and at the
+        manager ends it; a runtime that still installs is no such start. A call
         still busy in the background ("busy", decided again at its end), an end_turn at a usage limit that holds the
         task and a wait for the holder's sign-in decline nothing, turn_end_check gives an answer task no line, and it
         decides each stored turn once: a later rest of the same turn declines nothing; the asking task's end cancels the
@@ -3584,6 +3585,18 @@ class ShellOffQuestion(Apart):
                 self.told(aid, "start_failed", reason="its program is not there", **tried)
         lines.append(self.question(tid)["answer"])
         self.assertEqual((lines[-1], self.task(tid)["state"]), (hub.ANSWER_LINES["no_line"], "working"))
+        # a final word (owner API 1.402: a steering file fails its hash) is such a refusal at once: up from lead1,
+        # and no line at the manager; never "no answer" from a holder that could not start, nor a skipped manager
+        hub.q("DELETE FROM questions WHERE task=?", (tid,))
+        self.ask(tid)
+        for holder in ("lead1", "manager"):
+            aid = self.question(tid)["answer_task"]
+            self.assertEqual((self.question(tid)["requester"], self.task(aid)["state"]), (holder, "submitted"))
+            hub.q("UPDATE events SET handed=? WHERE kind='task' AND task=?", (hub.now(), aid))
+            self.told(aid, "start_failed", reason="RULES.md does not match its hash", final=True)
+            self.assertEqual(self.task(aid)["state"], "canceled")
+        self.assertEqual((self.question(tid)["answer"], self.task(tid)["state"]),
+                         (hub.ANSWER_LINES["no_line"], "working"))
         hub.q("DELETE FROM questions WHERE task=?", (tid,))
         qu, here = self.ask(tid)
         hub.q("UPDATE tasks SET restarts=? WHERE id=?", (hub.LOST_IN_A_ROW - 1, qu["answer_task"]))
@@ -4372,7 +4385,8 @@ class ShellOffQuestion(Apart):
         self.assertIsNone(awaits())
         said = lambda: self.request(f"/ui/needs/{lcard['id']}/talk", self.command(text="Still there?"))     # noqa: E731
         # his next message starts it again, with a new count; its window goes after it read that message, so the next
-        # one reads it too; and when that one fails or does not start, the card's wait ends, and the card stays
+        # one reads it too; and when that one fails or does not start (also by its helper's final word), the card's
+        # wait ends, and the card stays
         self.answer_form("lead1", hub.LOCKED_FORM, hub.ANSWER_FEATURE, hub.CONVERSATION_TASKS, hub.START_ONCE)
         for fails in (lambda: hub.turn_end_check(self.task(laid), {"turns": 1, "how": "error"}, hub.now()),
                       lambda: [self.told(laid, "start_failed", reason="its program is not there", tried=True)
@@ -4389,6 +4403,13 @@ class ShellOffQuestion(Apart):
             self.assertIn("Still there?", self.ok("read_messages", self.at(laid), agent="lead1"))
             fails()
             self.assertEqual((awaits(), hub.answer_card(lqu["id"])["id"]), (None, lcard["id"]))
+        self.assertEqual(said()[0], 200)        # a new attempt, which no session of it called yet
+        self.assertIsNotNone(awaits())
+        # its helper's final word (owner API 1.402: a steering file fails its hash) ends only the card's wait too
+        hub.q("UPDATE events SET handed=? WHERE kind='task' AND task=? AND handed IS NULL", (hub.now(), laid))
+        self.told(laid, "start_failed", reason="RULES.md does not match its hash", final=True)
+        self.assertEqual((awaits(), hub.answer_card(lqu["id"])["id"], self.task(laid)["restarts"]),
+                         (None, lcard["id"], hub.LOST_IN_A_ROW))
         self.assertEqual(said()[0], 200)
         self.assertIsNotNone(awaits())
         hub.q("UPDATE agents SET last_seen=? WHERE name='lead1'", (hub.now() - 3600,))

@@ -2447,16 +2447,35 @@ def mint_refused(job, status):
     if question_record(t["id"]):      # the chat of a colleague's question tells them why, in their words
         what += (". The service knows no such record" if status == 404 else
                  ". This question has no access to that record")
-    taken = case_line_task(t)
+    start_never_comes(t, what, f"{tref(t['id'])} failed: the token request of {job['target'][5:]} got no token "
+                               f"(HTTP {status})")
+
+
+def start_never_comes(t, what, logged, tell=False):
+    """The end of task row `t`, whose session cannot start and never will, as `failed` now, in the hub's own words
+    `what`: a mint that its service refused (mint_refused), and a helper's final word that the start cannot come
+    (helper_dialog start_failed with final, owner API 1.402). Its start event is read, so no helper starts it again;
+    its attempt, waits and holds end; the requester reads the hub's result line, as for any delivery, except for a line
+    of a duty's watch, whose case keeps the records (support plan F2), and for a browser step and an answer task, whose
+    results only the hub takes (check_result refuses both). tell: the requester reads the line for a duty's line too,
+    and checks it itself: a checkout that fails its hashes fails each later line of that duty the same way. Called with
+    LOCK held."""
+    hubs = STEP_TAKEN if browser_step(t["id"]) else \
+        ANSWER_TAKEN if answer_question_of(t["id"]) is not None else None
+    taken = hubs is not None or case_line_task(t) and not tell
     q("UPDATE tasks SET state='failed', outcome='failed', what=?, delivered=?, waiting_on=NULL, accepted=?, "
-      "checked_at=? WHERE id=?", (what, now(), 1 if taken else None, now() if taken else None, t["id"]))
+      "checked_at=?, check_note=COALESCE(?, check_note) WHERE id=?",
+      (what, now(), 1 if taken else None, now() if taken else None, hubs, t["id"]))
     q("UPDATE attempts SET ended=? WHERE task=? AND attempt=? AND ended IS NULL", (now(), t["id"], t["attempt"]))
     q("UPDATE events SET read_at=? WHERE task=? AND kind='task' AND read_at IS NULL", (now(), t["id"]))
     unfile_notices(t["id"])
     end_waits(t["id"])
     end_holds(t["id"])
-    log(t["owner"], f"{tref(t['id'])} failed: the token request of {job['target'][5:]} got no token (HTTP {status})")
-    if not taken:               # a requester that checks its tasks reads the hub's line, as for any delivery
+    log(t["owner"], logged)
+    if hubs == STEP_TAKEN:      # as t_deliver: the requester reads a browser step's state only
+        emit(t["requester"], "say", f"[hub] {tref(t['id'])} ({t['title']}) from {t['owner']}: failed. Its result went "
+                                    f"back to its person's conversation: nothing to check.", task=t["id"])
+    elif not taken:             # a requester that checks its tasks reads the hub's line, as for any delivery
         emit(t["requester"], "say", f"[hub] Result for {tref(t['id'])} ({t['title']}) from {t['owner']}: {what}. "
                                     f"-- Check it, then call check_result(task_id=\"{tref(t['id'])}\", accepted=true "
                                     f"or false).", task=t["id"])
@@ -2726,9 +2745,9 @@ def switch_key_site(by, key, to, why):
         raise Refusal(400, str(e)) from None
     data = (json.dumps(team, indent=2) + "\n").encode()
     commit = commit_kit_file("team.json", data, f"{by.capitalize()} switched the table's site of {entry['env']} {to}: "
-                                                f"{why}")
+                                                f"{CONTROL.sub(' ', why)}")     # no control character in a message
     apply_team(team)
-    log(by, f"switched the table's site of {entry['env']} ({ref}) {to} in {commit[:12]}: {why}")
+    log(by, f"switched the table's site of {entry['env']} ({ref}) {to} in {commit[:12]}: {CONTROL.sub(' ', why)}")
     return entry["env"], True, commit
 
 
@@ -2939,6 +2958,8 @@ UI_FEATURES = ["direct_chat", "corrections", "thread_events", "task_controls", "
                                     # of the newest ids, and the older ones in blocks with marks (ended_read); a
                                     # reader goes by `older` of the window's answer, as by `older_tasks`
                "releases", "entitlement",
+               "release_control_hold",      # owner API 1.437: POST /ui/releases/control-hold, the owner's release
+                                            # control hold, which the hub sends to its control signer where one runs
                "teams_claim",       # teams-design-1-shop-and-licence.md 3.11 (H1 step 3): POST /ui/teams/claim takes
                                     # the key of a purchase of Founderizer for Teams, and the hub trades it itself
                "agent_signin", "github_app", "need_options", "restore",
@@ -8885,8 +8906,8 @@ def signin_grants(agent, rev):
     does not have gives no logins: git says so in its own words, which it never translates under LC_ALL=C. The same
     sources as granted_logins (test_vault_signin keeps the two equal)."""
     try:
-        r = subprocess.run(["git", "-C", kit_dir(), "show", f"{rev}:profiles/{agent}.md"], capture_output=True,
-                           timeout=30, stdin=subprocess.DEVNULL, env=dict(os.environ, LC_ALL="C", LANGUAGE="C"))
+        r = subprocess.run([*GIT_PLAIN, "-C", kit_dir(), "show", f"{rev}:profiles/{agent}.md"], capture_output=True,
+                           timeout=30, stdin=subprocess.DEVNULL, env=dict(git_who_env(), LC_ALL="C", LANGUAGE="C"))
     except (OSError, subprocess.TimeoutExpired):
         return None
     if r.returncode != 0 and not re.search(rb"does not exist|exists on disk, but not in", r.stderr):
@@ -35855,7 +35876,7 @@ def skill_names(agent):
     if names is None:
         if len(SKILL_NAMES) > 256:
             SKILL_NAMES.clear()
-        names = SKILL_NAMES[key] = frozenset(r["name"] for r in skill_rows(kit_dir(), agent))
+        names = SKILL_NAMES[key] = frozenset(r["name"] for r in kit_skill_rows(agent))
     return names
 
 
@@ -50157,8 +50178,8 @@ def git_blob(rev, path):
     if isinstance(rev, str) and COMMIT_ID.fullmatch(rev):
         return kit_files(rev, (path,))[path]
     try:
-        r = subprocess.run(["git", "-C", kit_dir(), "show", f"{rev}:{path}"], capture_output=True, timeout=30,
-                           stdin=subprocess.DEVNULL)
+        r = subprocess.run([*GIT_PLAIN, "-C", kit_dir(), "show", f"{rev}:{path}"], capture_output=True, timeout=30,
+                           stdin=subprocess.DEVNULL, env=git_who_env())
     except (OSError, subprocess.TimeoutExpired):
         return None
     return r.stdout if r.returncode == 0 else None
@@ -50246,8 +50267,8 @@ def kit_files(rev, paths):
             found[path] = read[path][1]
             continue
         try:                    # not kept: git's own answer, as before kit_files
-            r = subprocess.run(["git", "-C", folder, "show", f"{rev}:{path}"], capture_output=True, timeout=30,
-                               stdin=subprocess.DEVNULL)
+            r = subprocess.run([*GIT_PLAIN, "-C", folder, "show", f"{rev}:{path}"], capture_output=True, timeout=30,
+                               stdin=subprocess.DEVNULL, env=git_who_env())
             found[path] = r.stdout if r.returncode == 0 else None
         except (OSError, subprocess.TimeoutExpired):
             found[path] = None
@@ -50271,8 +50292,8 @@ def kit_batch(folder, rev, paths):
     "<id> <type> <size>\\n<bytes>\\n", or "<name> missing\\n"."""
     names = [f"{rev}^{{commit}}"] + [f"{rev}:{p}" for p in paths]
     try:
-        r = subprocess.run(["git", "-C", folder, "cat-file", "--batch"], capture_output=True, timeout=30,
-                           input="".join(n + "\n" for n in names).encode())
+        r = subprocess.run([*GIT_PLAIN, "-C", folder, "cat-file", "--batch"], capture_output=True, timeout=30,
+                           input="".join(n + "\n" for n in names).encode(), env=git_who_env())
     except (OSError, subprocess.TimeoutExpired):
         return {}
     if r.returncode != 0:
@@ -50360,12 +50381,14 @@ def same_code(rev, desired):
     if rev == desired:
         return True
     if (rev, desired) not in _code_diffs:
-        code, out, _ = git_kit("diff", "--name-only", rev, desired)
+        # -z: a name as git keeps it, never quoted ("caf\303\251.py" passed for no .py); --no-renames: a rename is the
+        # path that went and the path that came (a hub.py moved to notes.txt passed as notes.txt alone) (Door, r12)
+        code, out, _ = git_kit("diff", "--name-only", "-z", "--no-renames", rev, desired, errors="surrogateescape")
         if code != 0:
             return False            # an unknown commit: not cached, it can arrive later
         if len(_code_diffs) > 512:
             _code_diffs.clear()
-        _code_diffs[(rev, desired)] = not any(fleet_code(p) for p in out.split("\n") if p)
+        _code_diffs[(rev, desired)] = not any(fleet_code(p) for p in out.split("\0") if p)
     return _code_diffs[(rev, desired)]
 
 
@@ -50480,15 +50503,440 @@ def move_kit(target):
     """Fast-forward the hub checkout onto `target` under the one check of every move (lifecycle.may_take), with the
     hub user's floor raised after it. None, or the reason the checkout stays where it is."""
     folder, floor = kit_dir(), kit_floor()
-    keep_floor(folder, floor)
-    problem = may_take(folder, target, floor=floor)
+    keep_floor(folder, floor, run=git_plain_run)
+    problem = may_take(folder, target, run=git_plain_run, floor=floor)
     if problem:
         return problem
+    before = git_kit("rev-parse", "HEAD", folder=folder)[1]
     code, out, err = git_kit("merge", "-q", "--ff-only", target, folder=folder)
     if code != 0:
         return "the fast-forward failed: " + (err or out)[-200:]
-    keep_floor(folder, floor)
+    if COMMIT_ID.fullmatch(before):     # a pair's kept name, which a Mac's disk lost with the other (Door, round 8)
+        lifecycle.restore_folded(folder, git_plain_run, before, target)
+    keep_floor(folder, floor, run=git_plain_run)
+    kit_head_served()       # root's vault program reads the commit that the hub runs now
+    kit_pack_later(["-C", folder], os.path.join(folder, ".git"))
     return None
+
+
+# The hub packs its checkout and its bare origin itself: git's automatic gc and maintenance are off at each git call of
+# the hub's (GIT_OWN_SETTINGS) and at its pushes (GIT_RECEIVE_PACK's receive.autogc), so the loose objects of the
+# fetches and of the writes (hash-object, mktree and commit-tree in the bare origin) and the packs would only grow, and
+# each read of git looks in each pack. A move of the checkout looks at the checkout, a move of the bare origin's ref
+# (kit_ref_move) at the origin (kit_pack_later). When git's own count says that one wants a pack (kit_pack_due: git's
+# own defaults of its automatic gc, gc.auto and gc.autoPackLimit, as a follow packs a helper's repository:
+# lifecycle.FOLLOW_GC_LOOSE and FOLLOW_GC_PACKS), the hub runs the two tasks of git maintenance that read no
+# reachability and so run no gc.recentObjectsHook of the repository's config: loose-objects (the loose copies of
+# objects that a pack holds go, then each other loose object goes into a pack) and incremental-repack (small packs into
+# one, under a multi-pack-index). Neither removes an object that no other pack holds, and git lets them run beside the
+# hub's other git calls. Each task is a process group of its own, which ends whole at KIT_PACK_LIMIT (kit_group_end:
+# SIGTERM first, at which git removes its lock objects/maintenance.lock). Its record (KIT_PACK_GROUP) is in the
+# objects folder from its start until the hub sees its end: at the task's end, or at a later run, which ends a pack
+# that a stop of the hub left running once it is older than the limit (kit_pack_leftovers). A run takes the loose
+# objects into a pack and the next one removes their loose copies, so a pack is at most KIT_PACK_RUNS runs while the
+# count still says so. One pack of the hub's runs at a time (KIT_PACK_ONE), and a repository whose task the limit ended
+# starts no pack at its next KIT_PACK_REST moves that may want one.
+# Known limits:
+#   - only kit_ref_move packs the origin: release_run's push and kit_ref_push (the undo, the set-forward and the
+#     restore) start no pack, so their objects wait for the next write's move (reader B's N5 of e68ace769);
+#   - the expire step of incremental-repack removes packs before it writes the new multi-pack-index: a kill between
+#     the two (a SIGKILL, a stop of the machine; the limit's SIGTERM only in that short step) leaves a multi-pack-index
+#     that names a lost pack, and each later incremental-repack fails, once in the log, until a person removes
+#     objects/pack/multi-pack-index (each pack keeps its own .idx: reader A's NIT 3 of e68ace769);
+#   - a pack that a stop of the hub left is ended only by a later run, which comes when the count wants a pack again:
+#     until then it runs with no limit (CPU only: its own lock keeps the other gits off; reader A's NIT 2 of 15d901fb7);
+#   - the files that earlier packs left are removed only in the repository's own objects folder: not through a linked
+#     objects or objects/pack folder, a commondir file, or a linked worktree's .git file;
+#   - a record can outlive its group (a pack that a stop of the hub left and that ended by itself, until the next run
+#     that wants a pack), and after a full turn of the system's pids a group of the hub's own user whose leader ended
+#     while only gits of that user run (a person's `git gc &` as that user, a push group of the hub's) reads as the
+#     pack's: the next run ends those gits (reader A's NIT 1 and reader B's N4 of 464063d90);
+#   - a file's age is its mtime against the clock, which a step of the clock moves (a record's age is on the boot's
+#     own clock, time.monotonic); a lock that a live git holds stays whatever its age, and a tmp_ file waits a day;
+#   - time.monotonic stops while the system sleeps or is suspended, so a pack that a stop left ends later by that time
+#     (the safe side), and a process in another time namespace of the same boot (a container started again) reads
+#     another zero, which the record's boot check does not see (reader A's NIT 2 of 66b3de03c).
+KIT_PACK_LOOSE = lifecycle.FOLLOW_GC_LOOSE
+KIT_PACK_PACKS = lifecycle.FOLLOW_GC_PACKS
+KIT_PACK_LIMIT = 1800           # seconds of one task of a run (kit_pack_run), then its process group ends; also the age
+#                                 from which a lock of git's packing can be left over, and from which a pack that a stop
+#                                 of the hub left ends
+KIT_PACK_TMP_AGE = 86400        # seconds from which a temporary file of objects/pack (tmp_*) can be left over: a closed
+#                                 one has only its age to keep it (a person's repack with bitmaps renames its tmp_idx_
+#                                 after the bitmaps: reader A's NIT 3 of 15d901fb7); git prune waits two weeks
+KIT_PACK_RUNS = 2
+KIT_PACK_REST = 8               # moves that may want a pack (kit_pack_hint) and start none after a task that the time
+#                                 limit ended
+KIT_PACK_GROUP = "fleet-pack-group"     # the record of the task that runs now, a file in the repository's objects
+#                                         folder (a local clone copies it: it then names a group of this machine's hub,
+#                                         or one that ended, which the next run reads as such)
+KIT_PID_MOST = 4194304          # the largest process number of Linux (PID_MAX_LIMIT); macOS's is smaller
+KIT_PACKERS = {}                # {a repository's git folder: the thread that packs it now} (kit_pack_later)
+KIT_PACK_TOLD = {}              # {a repository's git folder: the last fault of its packing that the log said}
+KIT_PACK_RESTS = {}             # {a repository's git folder: the moves that still start no pack} (KIT_PACK_REST)
+KIT_PACK_TURN = threading.Lock()
+KIT_PACK_ONE = threading.Lock()     # held by the pack that runs: two at once did the same work on the same new objects
+#                                     (a write packs the origin, and its move of the checkout the checkout: reader B's N4)
+
+
+class KitPackLimit(str):
+    """kit_pack_run's answer when the time limit ended a task (kit_pack_later lets the repository rest)."""
+
+
+def kit_pack_hint(gitdir):
+    """git's own estimate from the folders of the git folder `gitdir`, with no git process, as `git gc --auto` makes it
+    (the loose objects of one of the 256 folders, objects/17, and the packs): True when the repository may want a pack,
+    and for a .git that is a file (a linked worktree's), whose objects are elsewhere. The pack's thread then asks git
+    itself (kit_pack_due). False for a folder that holds no git folder."""
+    if os.path.isfile(gitdir):
+        return True
+    objects = os.path.join(gitdir, "objects")
+    if not os.path.isdir(objects):
+        return False
+    try:
+        loose = sum(1 for name in os.listdir(os.path.join(objects, "17")) if len(name) >= 38)
+    except OSError:
+        loose = 0
+    try:
+        packs = sum(1 for name in os.listdir(os.path.join(objects, "pack")) if name.endswith(".pack"))
+    except OSError:
+        packs = 0
+    return loose > -(-KIT_PACK_LOOSE // 256) or packs > KIT_PACK_PACKS
+
+
+def kit_pack_due(git, env):
+    """git's own count (`git count-objects -v`, as lifecycle.pack_due reads it) of the repository that the command
+    `git` names: True when it wants a pack (more than KIT_PACK_LOOSE loose objects or more than KIT_PACK_PACKS packs),
+    False when it does not, or why it could not count in a few words."""
+    try:
+        r = subprocess.run([*git, "count-objects", "-v"], capture_output=True, timeout=60, stdin=subprocess.DEVNULL,
+                           env=env)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return f"git could not count the objects of {git[-1]}: {e}"
+    out = r.stdout.decode("utf-8", "replace")
+    counts = dict(line.split(": ", 1) for line in out.splitlines() if ": " in line) if r.returncode == 0 else {}
+    loose, packs = counts.get("count", ""), counts.get("packs", "")
+    if not (loose.isdigit() and packs.isdigit()):
+        return (f"git could not count the objects of {git[-1]}: "
+                f"{(r.stderr.decode('utf-8', 'replace') or out).strip()[-200:]}")
+    return int(loose) > KIT_PACK_LOOSE or int(packs) > KIT_PACK_PACKS
+
+
+def kit_pack_run(git, env, where):
+    """One run of the two tasks (above) in the repository that the command `git` names, each in a process group of its
+    own that ends whole at KIT_PACK_LIMIT, with its record in the objects folder (kit_pack_record) from its start until
+    the hub sees its end, after what earlier packs left there (kit_pack_leftovers). None, why not in a few words, or a
+    KitPackLimit."""
+    try:
+        r = subprocess.run([*git, "rev-parse", "--git-path", "objects"], capture_output=True, timeout=60,
+                           stdin=subprocess.DEVNULL, env=env)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return f"the hub could not find the objects folder of {where[-1]}: {e}"
+    objects = r.stdout.decode("utf-8", "replace").strip() if r.returncode == 0 else ""
+    if not objects:
+        return (f"the hub could not find the objects folder of {where[-1]}: "
+                f"{r.stderr.decode('utf-8', 'replace').strip()[-200:]}")
+    if not os.path.isabs(objects):        # git gives it from the folder of `-C`
+        objects = os.path.join(where[1] if where[0] == "-C" else os.getcwd(), objects)
+    gitdir = os.path.join(where[1], ".git") if where[0] == "-C" else where[1]
+    try:            # files only in the repository's own objects folder: git follows a commondir file (reader B's N1)
+        problem = kit_pack_leftovers(objects, os.path.normpath(objects) == os.path.join(os.path.normpath(gitdir),
+                                                                                         "objects"))
+    except OSError as e:
+        problem = f"the hub could not read what an earlier pack left in {objects}: {e}"
+    if problem:
+        return problem
+    # each task in a git of its own: git 2.43 wrote no multi-pack-index ("no pack files to index") in the process
+    # whose loose-objects task had made the repository's first pack
+    for task in ("loose-objects", "incremental-repack"):
+        try:
+            p = subprocess.Popen([*git, "-c", "maintenance.autoDetach=false", "-c", "core.multiPackIndex=true",
+                                  "maintenance", "run", "--quiet", f"--task={task}"],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                                 start_new_session=True, env=env)
+        except OSError as e:
+            return f"git could not pack {where[-1]}: {e}"
+        try:
+            kit_pack_record(objects, {"pgid": p.pid, "start": kit_proc_start(p.pid), "boot": kit_boot_id(),
+                                      "t": time.monotonic()})
+            out, err = p.communicate(timeout=KIT_PACK_LIMIT)
+        except subprocess.TimeoutExpired:       # a record whose group may run stays: the next run reads it
+            if kit_group_end(p.pid, leader=p):
+                kit_pack_record(objects, None)      # it names no group of the hub's now (reader B's MUST 1)
+                return KitPackLimit(f"git took longer than {KIT_PACK_LIMIT} seconds to pack {where[-1]}, so the hub "
+                                    f"ended it")
+            return KitPackLimit(f"git took longer than {KIT_PACK_LIMIT} seconds to pack {where[-1]}, and a process "
+                                f"of it still runs after the hub ended it: the hub leaves its files until it ends")
+        except OSError as e:                    # no record (kit_pack_record): no task runs with none
+            kit_group_end(p.pid, leader=p)
+            return f"the hub could not keep the record of its pack of {where[-1]}: {e}"
+        except BaseException:
+            kit_group_end(p.pid, leader=p)
+            raise
+        kit_pack_record(objects, None)
+        if p.returncode != 0:
+            return f"git could not pack {where[-1]}: {(err or out).decode('utf-8', 'replace').strip()[-200:]}"
+    return None
+
+
+def kit_pack_record(objects, row):
+    """The record of the pack's task that runs now in the objects folder `objects` (KIT_PACK_GROUP): `row`, the
+    {"pgid", "start", "boot", "t"} of its process group (its leader's number, start and boot as KIT_PUSH_GROUP keeps a
+    push's, and its start on the boot's own clock, time.monotonic, which no step of the clock moves), or none. Written
+    to a new file of its own, never through a link that is there (reader B's N1 and reader A's NIT 4 of 15d901fb7)."""
+    path = os.path.join(objects, KIT_PACK_GROUP)
+    if row is None:
+        kit_pack_gone(path)
+        return
+    kit_pack_gone(path + ".new")                # a write that a stop cut, a link (it goes as a link), a folder
+    fd = os.open(path + ".new", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(row, f)
+    os.replace(path + ".new", path)
+
+
+def kit_pack_record_read(objects):
+    """The record of the objects folder `objects` (kit_pack_record): None for no record, False for one that is no
+    record of the hub's (no regular file: a link, a FIFO that would block the pack's thread, a folder; a cut write; a
+    pgid that is no process number; a "t" that is no finite number), else its row. It reads no link and waits for no
+    writer. An open that fails for a cause that passes (no file descriptor, no memory, a signal) raises: the record
+    stays (reader A's NIT 4 of 464063d90)."""
+    try:
+        fd = os.open(os.path.join(objects, KIT_PACK_GROUP), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    except OSError as e:                # a link (ELOOP), a socket (ENXIO), one that the hub cannot read: no record
+        if e.errno in (errno.EMFILE, errno.ENFILE, errno.EINTR, errno.EAGAIN, errno.ENOMEM):
+            raise
+        return False
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return False
+        raw = os.read(fd, 4096)
+    finally:
+        os.close(fd)
+    try:
+        row = json.loads(raw)
+        pgid, t = row["pgid"], float(row.get("t", 0))
+    except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        return False
+    if type(pgid) is not int or not 1 < pgid <= KIT_PID_MOST or not math.isfinite(t):    # no init, no killpg(-n), no
+        return False                                                    # OverflowError; no age of inf or nan
+    return {"pgid": pgid, "start": row.get("start"), "boot": row.get("boot"), "t": t}
+
+
+def kit_pack_leftovers(objects, own):
+    """What earlier packs left in the objects folder `objects`, before each run (kit_pack_run, with KIT_PACK_ONE held,
+    so that no other pack of this process runs); `own`: whether it is the repository's own objects folder:
+      - the task of the record (KIT_PACK_GROUP) ends first, when it is still that git and older than KIT_PACK_LIMIT
+        (kit_pack_row_ended): a stop of the hub (its exec at a release, or systemd's KillMode=process) ends the hub's
+        own process alone, and the group ran on with no limit and no one to read its end (both readers of e68ace769,
+        SHOULD 1). A younger one keeps its work: this run leaves its files and does nothing. A record that is no
+        record of the hub's (kit_pack_record_read) goes, with a line in the log;
+      - then, in the repository's own objects folder (`own`, and no linked objects/pack folder), git's locks
+        objects/maintenance.lock and objects/pack/multi-pack-index.lock older than KIT_PACK_LIMIT, and the temporary
+        files of objects/pack (tmp_*, which git prune removes: a pack-objects that a signal ended leaves its partial
+        pack there, and the hub runs no prune) older than KIT_PACK_TMP_AGE, each a regular file of the hub's own user,
+        go when no live process of the hub's own user holds them open (kit_files_held). With a lock that stays, each
+        later `git maintenance run --quiet` exits 0 and packs nothing.
+    A file that such a process holds stays (a person's git maintenance can hold its lock longer than KIT_PACK_LIMIT),
+    and so does each one where the system cannot tell (no KIT_PROC: macOS). There such a file, a lock or an old tmp_*,
+    stops the hub's packing of that repository, with one line in the log, until a person removes it. The age keeps a
+    file that git closed and renames next (a pack, a multi-pack-index). None, or why the hub leaves them, in a few
+    words."""
+    row, record = kit_pack_record_read(objects), os.path.join(objects, KIT_PACK_GROUP)
+    if row is False:
+        if not kit_pack_gone(record):
+            return f"{record} is no record of the hub's packs, and the hub cannot remove it"
+        print(f"The hub removed {record}, which is no record of its packs that it can read.", flush=True)
+    elif row is not None:
+        if not kit_pack_row_ended(row):
+            return (f"a pack that the hub started in {objects} may still run (its process group {row['pgid']}): "
+                    f"the hub leaves its files")
+        kit_pack_record(objects, None)
+    pack, mine, now = os.path.join(objects, "pack"), os.getuid(), time.time()
+    if not own or os.path.islink(objects) or os.path.islink(pack) or not os.path.isdir(pack):
+        return None
+    old = []
+    for name in ["maintenance.lock", "pack/multi-pack-index.lock",
+                 *(f"pack/{each}" for each in os.listdir(pack) if each.startswith("tmp_"))]:
+        path = os.path.join(objects, name)
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            continue
+        age = KIT_PACK_TMP_AGE if name.startswith("pack/tmp_") else KIT_PACK_LIMIT
+        if stat.S_ISREG(st.st_mode) and st.st_uid == mine and now - st.st_mtime > age:
+            old.append(path)
+    if not old:
+        return None
+    held = kit_files_held(old)
+    if held is None:
+        return f"the hub cannot tell whether a live git holds {', '.join(old)} (no {KIT_PROC}), so it leaves them"
+    for path in old:
+        if path not in held:
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(path)
+            print(f"The hub removed {path}, which a pack of git's that never ended cleanly left.", flush=True)
+    return None
+
+
+def kit_pack_row_ended(row):
+    """Whether the process group of a pack's record (kit_pack_record_read) runs no more, after its end (kit_group_end)
+    when it is still that git and older than KIT_PACK_LIMIT. That git: its leader runs with the record's start
+    (kit_proc_start) and is git (kit_proc_command); or its leader ended, the record's boot is the system's, and each
+    member that runs is a git of the hub's own user (kit_group_members). A group of another boot, a leader's number that
+    another program has now (another start, another command), and a group with any other member (a daemon of the hub's
+    user or of an agent's, whose leader ended while its members run: reader B's MUST 1 of 15d901fb7) are no group of
+    the hub's: they end nothing, and the record goes. A member that ps names with no command (a program run from a
+    file named " ") is no git (reader B's MUST 1 of 464063d90). False while it may still run: its end was not
+    confirmed, it is younger than the limit on the boot's own clock, or the system cannot tell (no start or command of
+    the leader, no boot, no ps, or a group that runs while ps names none of its members). Known limit (above): a group
+    of only gits of the hub's user whose leader ended reads as the pack's."""
+    pgid, start, boot = row["pgid"], row["start"], row["boot"]
+    now_boot = kit_boot_id()
+    if boot and now_boot and boot != now_boot or not kit_group_alive(pgid):
+        return True
+    if kit_pid_alive(pgid):
+        now_start = kit_proc_start(pgid)
+        if start is None or now_start is None:
+            return False
+        if now_start != start:
+            return True
+        command = kit_proc_command(pgid)
+        if command != "git":
+            return command is not None                  # another command is another program; none is a doubt
+    elif not (boot and now_boot):
+        return False
+    else:
+        members = kit_group_members(pgid)
+        if not members:                         # no answer, or none named while the group runs: a doubt
+            return False
+        if any(uid != str(os.getuid()) or name != "git" for uid, name in members):
+            return True
+    if time.monotonic() - row["t"] < KIT_PACK_LIMIT:
+        return False
+    return kit_group_end(pgid)
+
+
+def kit_group_members(pgid):
+    """[(its uid, its command's name)] of each member of the process group `pgid` that runs (a zombie does not), from
+    ps (KIT_PS), with "" for a member that ps names with no command (its row has three fields); None when ps gives no
+    answer."""
+    try:
+        r = subprocess.run([KIT_PS, "-A", "-o", "pgid=,uid=,stat=,comm="], capture_output=True, text=True, timeout=10,
+                           stdin=subprocess.DEVNULL, env={"PATH": CODE_PATH, "LC_ALL": "C"})
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
+        return None
+    rows = [line.split(None, 3) for line in r.stdout.splitlines()]
+    return [(row[1], os.path.basename(row[3].strip()) if len(row) == 4 else "") for row in rows
+            if len(row) >= 3 and row[0] == str(pgid) and not row[2].startswith("Z")]
+
+
+def kit_pack_gone(path):
+    """Remove `path`, a file of the hub's packing, or what a writer of the objects folder put at its name (a link goes
+    as a link, a folder whole: reader A's NIT 3 and reader B's N3 of 464063d90): True when nothing is there after."""
+    try:
+        if stat.S_ISDIR(os.lstat(path).st_mode):
+            shutil.rmtree(path)
+        else:
+            os.remove(path)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return False
+    return True
+
+
+def kit_files_held(paths):
+    """The paths of `paths` that a live process of the hub's own user holds open (the links of KIT_PROC/<pid>/fd), or
+    None where the system cannot tell: no KIT_PROC (macOS), or the folder of such a process that cannot be read for
+    another cause than its end. A file of git's packing is the hub's own user's (kit_pack_leftovers), and so is each
+    git that can hold it; a process whose KIT_PROC folder is root's (one that is not dumpable, as ssh) holds none. The
+    links give each file by its real path, so each path is compared by its own (a hub's folder reached by a link)."""
+    if not os.path.isdir(KIT_PROC):
+        return None
+    wanted, held, mine = {os.path.realpath(path): path for path in paths}, set(), os.getuid()
+    try:
+        names = [name for name in os.listdir(KIT_PROC) if name.isdigit()]
+    except OSError:
+        return None
+    for name in names:
+        fds = os.path.join(KIT_PROC, name, "fd")
+        try:
+            if os.stat(os.path.join(KIT_PROC, name)).st_uid != mine:
+                continue
+            numbers = os.listdir(fds)
+        except FileNotFoundError:           # it ended
+            continue
+        except OSError:
+            return None
+        for number in numbers:
+            try:
+                link = os.readlink(os.path.join(fds, number))
+            except FileNotFoundError:       # a file that it closed meanwhile
+                continue
+            if link in wanted:
+                held.add(wanted[link])
+    return held
+
+
+def kit_pack(where):
+    """Pack the repository that git's arguments `where` name (["-C", the hub checkout] or ["--git-dir", the bare
+    origin]) while git's own count says that it wants a pack (above), in the foreground, with kit_git's environment and
+    GIT_OWN_SETTINGS: at most KIT_PACK_RUNS runs (kit_pack_run). None, or why not in a few words (a KitPackLimit for a
+    task that the time limit ended): also when git's count still says so after runs that exited 0, so that the log says
+    it."""
+    program, env = kit_git()
+    git = [program, *GIT_OWN_SETTINGS, *where]
+    for _ in range(KIT_PACK_RUNS):
+        due = kit_pack_due(git, env)
+        if due is not True:
+            return due or None
+        problem = kit_pack_run(git, env, where)
+        if problem:
+            return problem
+    due = kit_pack_due(git, env)
+    if due is True:
+        # many packs come down slowly: incremental-repack combines the packs that are smaller than the second-largest,
+        # and the next run's expire removes them, about one pack at each run (reader A's probe P3 of e68ace769)
+        return (f"git packed {where[-1]} {KIT_PACK_RUNS} times, and its count still says that it wants a pack: more "
+                f"packs than two runs combine, more loose objects than they take, or a lock objects/maintenance.lock "
+                f"of a git that runs now")
+    return due or None
+
+
+def kit_pack_later(where, gitdir):
+    """kit_pack of the repository that git's arguments `where` name, whose git folder is `gitdir`, in a thread of its
+    own when its folders say that it may want a pack (kit_pack_hint): one thread at a time for each repository, one
+    pack at a time of all (KIT_PACK_ONE), and a move never waits for it. After a task that the time limit ended, the
+    repository's next KIT_PACK_REST moves that may want a pack start none (KIT_PACK_RESTS, counted in moves: no clock),
+    so that a pack that needs longer than the limit on this machine is not 30 minutes of work and a partial pack at
+    each move (both readers of e68ace769). A fault is said in the log once, until another one comes."""
+    if not kit_pack_hint(gitdir):
+        return
+    key = os.path.abspath(gitdir)
+
+    def pack():
+        with KIT_PACK_ONE:
+            problem = kit_pack(where)
+        if problem and problem != KIT_PACK_TOLD.get(key):
+            print(f"The hub's packing of its git repositories: {problem}", flush=True)
+        KIT_PACK_TOLD[key] = problem
+        if isinstance(problem, KitPackLimit):
+            with KIT_PACK_TURN:
+                KIT_PACK_RESTS[key] = KIT_PACK_REST
+    with KIT_PACK_TURN:
+        held = KIT_PACKERS.get(key)
+        if held is not None and held.is_alive():
+            return
+        if KIT_PACK_RESTS.get(key):
+            KIT_PACK_RESTS[key] -= 1
+            return
+        KIT_PACKERS[key] = threading.Thread(target=pack, name="kit-pack", daemon=True)
+        KIT_PACKERS[key].start()
 
 
 # kv: the commit of team.json or a profile that commit_kit_file pushes, from before its push until the hub checkout
@@ -50504,6 +50952,18 @@ KIT_PUSHES = set()                  # the leaders (pgids) of this process's push
 #                                     push of before (kit_push_group_ended; the reader's NIT of round 17)
 KIT_TERM_GRACE = 2                  # seconds from a push group's SIGTERM, which lets git leave its ref transaction,
 #                                     to its SIGKILL
+# **The hub's own commits of the configuration ref** (the design "Only the hub's own commits steer a machine", 28
+# November 2026, P2): kv, a JSON list of each commit that the hub pushes there, written before its push (commit_kit_file
+# for each write, undo_kit_push for the commit that undoes a cut write), each one with no cap. With the commits that a
+# release run pushed (release_attempts of release_sent), they are what the hub may take in of a commit that its checkout
+# does not hold: hub_made judges each commit of the ref's line, never only the trees, because a commit of another writer
+# that a second one takes back still stands in the history that a reader of it believes (a skill's gift mark, the
+# author of a knowledge file). In the database, so a restart keeps it; a restore puts the copy's list in its place at
+# the next start, after the restore's own commit was taken in, so no commit of the hub's own waits on the ref then.
+KIT_OWN = "kit_own_commits"
+KIT_TOLD_KEPT = 256                     # the newest incidents told (kit_outside_tell)
+KIT_PAIRS_TOLD = "kit_pairs_told"       # kv: each pair of names that the manager read of (kit_pairs_look), with no cap
+KIT_PAIRS_LOOK_MOST = 5                 # pair notes that one look sends at most; the next look sends the next ones
 
 # The turn of a write of the hub's own files (commit_kit_file). A writer takes KIT before LOCK, so two writes run one
 # after the other, as they did when LOCK held each of them for its whole git work. A thread that holds LOCK never waits
@@ -50605,14 +51065,19 @@ def undo_kit_push(remote):
         program, env = kit_git()
 
         def git(*args, data=None):
-            r = subprocess.run([program, *(["--git-dir", bare] if bare else ["-C", kit_dir()]), *args], input=data,
+            # the hub's own settings (no hook, no signing) and git's own objects, as each git call of the hub's
+            # (GIT_OWN_SETTINGS, kit_ref_lacks: a ref of `git replace` on the origin gives no other commit or tree)
+            r = subprocess.run([program, "--no-replace-objects", *GIT_OWN_SETTINGS,
+                                *(["--git-dir", bare] if bare else ["-C", kit_dir()]), *args], input=data,
                                capture_output=True, timeout=60, stdin=None if data is not None else subprocess.DEVNULL,
                                env=dict(env, GIT_AUTHOR_NAME="Fleet hub", GIT_AUTHOR_EMAIL="hub@fleet.invalid",
                                         GIT_COMMITTER_NAME="Fleet hub", GIT_COMMITTER_EMAIL="hub@fleet.invalid"))
             return r.returncode, r.stdout.decode("utf-8", "replace").strip(), r.stderr.decode("utf-8", "replace")
         try:
             # `remote` is the ref's tip, so the commit that undoes it holds its parent's tree, as `git revert` makes it,
-            # with git revert's own words; made with git's plumbing, with no clone (R15)
+            # with git revert's own words; made with git's plumbing, with no clone (R15). Its tree is the tree before
+            # the write that it undoes and its parent is that write, by commit-tree's own arguments (Door's readers of
+            # rounds 13 and 14)
             code, tree, _ = git("rev-parse", "--verify", "--quiet", f"{remote}^^{{tree}}")
             done, subject, _ = git("log", "-1", "--format=%s", remote)
             if code != 0 or done != 0 or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", tree):
@@ -50621,15 +51086,30 @@ def undo_kit_push(remote):
                                 data=kit_message(f'Revert "{subject}"\n\nThis reverts commit {remote}.'))
             if code != 0 or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", undo):
                 return f"the hub could not prepare the commit that undoes {remote[:12]}"
+            kit_mark_own(remote)        # the write that it undoes is the hub's own too, with no mark from here on
+            kit_mark_own(undo)          # and so is the commit that undoes it, which the next write takes in (hub_made)
             if bare:
                 try:
                     kit_ref_move(bare, branch, undo, remote)
                 except KitFault as e:
+                    # commit-tree wrote the undo's object into the origin: a mark that stayed would let another program
+                    # set the ref onto it as the hub's own (reader 1, 3 December), as kit_commit takes its mark back
+                    if kit_ref_lacks(bare, branch, undo):
+                        kit_unmark_own(undo)
                     return f"the move of the ref onto the commit that undoes {remote[:12]} failed: {e}"
             else:
-                code, _, err = git("push", "-q", url, f"{undo}:refs/heads/{branch}")
+                code, status, _ = kit_ref_push(url, f"{undo}:refs/heads/{branch}")
+                if code is None:        # no answer in time (Door's readers of the merge onto the stack)
+                    return (f"git did not answer in time at the push of the commit that undoes {remote[:12]}, which "
+                            f"may have landed")
                 if code != 0:
-                    return f"the push of the commit that undoes {remote[:12]} failed: " + err.strip()[-200:]
+                    # receive-pack takes the objects in before it judges the ref, so a refused push left the undo in
+                    # the origin: its mark goes when git refused it and the ref lacks it, as kit_write_push's (both
+                    # readers of 80b8964ed, NIT 1 and N2)
+                    if status and (kit_ref_lacks(url, branch, undo) or
+                                   not os.path.isdir(url) and kit_fetched_lacks(undo, branch)):
+                        kit_unmark_own(undo)
+                    return f"the push of the commit that undoes {remote[:12]} failed: " + kit_push_failed(status)
         except subprocess.TimeoutExpired:
             return "git did not answer in time"
         with area("quiet"):
@@ -50638,10 +51118,11 @@ def undo_kit_push(remote):
               f"in, so the steps of its write never ran.", flush=True)
         if git_kit("fetch", "-q", "origin", timeout=60)[0] != 0:
             return f"the hub took {remote[:12]} back on the ref and could not fetch the commit that undoes it"
-        code, undone, _ = git_kit("rev-parse", f"origin/{branch}")
+        # each machine follows the hub's own commit that undoes it, never origin's tip of this moment, which a commit of
+        # another writer can have moved since
         for name in agents():               # a machine that has the undoing commit already is "current"
-            if code == 0 and q1("SELECT 1 FROM machine_status WHERE agent=?", (name,)):
-                request_update(name, undone)
+            if q1("SELECT 1 FROM machine_status WHERE agent=?", (name,)):
+                request_update(name, undo)
     return None
 
 
@@ -50661,7 +51142,9 @@ def kit_leftovers_ended(replaced=None, restored=False):
     """At the hub's start only (main, before settle_kit_push, the timers and the server: no write of this process runs
     yet), what a stop of an earlier process left: its push, which could still land after this start read the ref
     (kit_push_group_ended), first the row of the records that this start's restore replaced (`replaced`, read by
-    kit_push_row_of before take_restore), then this records' own, then its temporary clones (kit_temp_clones_gone).
+    kit_push_row_of before take_restore), then this records' own, then its temporary clones (kit_temp_clones_gone),
+    then the served ref of the hub's own commit, which a move of the checkout while no hub ran left behind (hub.sh, a
+    restore: kit_head_served).
     After a restore (`restored`) this records' own row is the copy's: its pid, its start and its boot are of the
     machine that the copy came from, maybe days ago, so it goes with no kill (the reader's NIT 2 of round 16). Never
     from another thread: a write under LOCK alone (machine_names_sweep) can push and clone beside a release run, which
@@ -50670,7 +51153,7 @@ def kit_leftovers_ended(replaced=None, restored=False):
         with area("quiet"):
             kv_set(KIT_PUSH_GROUP, None)
     steps = ([lambda: kit_push_group_ended(replaced)] if replaced else []) + \
-        [copys_row_gone if restored else kit_push_group_ended, kit_temp_clones_gone]
+        [copys_row_gone if restored else kit_push_group_ended, kit_temp_clones_gone, kit_head_served]
     for step in steps:
         try:
             step()
@@ -50696,16 +51179,22 @@ def kit_push_group_ended(given=None):
     """A push of commit_kit_file runs in a process group of its own, whose leader's pid, start and the system's boot
     the hub keeps while it runs (KIT_PUSH_GROUP: a list of rows, one for each push whose end is not confirmed). The
     hub's unit has KillMode=process, so a stop ends the hub's own process alone, and such a push (its git push, its
-    receive-pack, a hook) could still land after the next start read the ref. At that start (kit_leftovers_ended),
-    before the ref is read, each row (kit_push_row_ended):
+    receive-pack, a hook) could still land after the next start read the ref. That start (kit_leftovers_ended) looks
+    at each row before it reads the ref, and ends a group only where it can tell that the group is that push's; a
+    group that it leaves alone (each doubt below) can still land after that read (kit_push_row_ended):
       - a row of another boot (kit_boot_id) needs nothing: no process of before a boot runs;
       - while the leader runs with the same start (kit_proc_start) and its command is git (kit_proc_command), its group
         ends (kit_group_end: SIGTERM, then SIGKILL);
-      - a leader that ended while members of its group still run (a receive-pack, a hook) is a group that ends too,
-        when the row's boot and the system's are known and the same (Door's SHOULD of round 15): no new process takes
-        the group's number while a member of it runs, so that group is the push's own (the one window: the push's
-        whole group ended once, and a new leader that took its number made a group and ended in turn before this
-        start, which needs a full turn of the system's pids);
+      - a leader that ended while members of its group still run (a receive-pack, an ssh, a git-remote-https, a shell)
+        is a group that ends too, when the row's boot and the system's are known and the same and each member that runs
+        is of the hub's own user (kit_group_members; a group with a member of another user, or whose members ps does
+        not name, is left alone, with one line in the log: reader A's follow-up of 464063d90 and NIT 1 of 66b3de03c)
+        (Door's SHOULD of round 15): no new process takes the group's number while a member of it runs, so that group
+        is the push's own. The one window: the push's whole group ended once, and a new group of the hub's user took
+        its number and lost its leader before this start. After a restart, by exec too (reap_children reaps the
+        push's leader before this start reads the row), that is a full turn of the system's pids in the seconds from
+        the stop to this start; and a row whose end kit_group_end did not confirm stays until the next start, which
+        can come hours later (reader B's N1 of 0ad26cf1d);
       - a pid that the system gave since to another program (another start, another command), or a leader whose start
         or command cannot be read (no KIT_PROC and no KIT_PS), is a doubt, and a doubt kills nothing: one line in the
         log.
@@ -50758,7 +51247,14 @@ def kit_push_row_ended(row):
                 print(f"the hub leaves the push group {pgid} of an earlier process alone: it cannot tell that it is "
                       f"that git (no {KIT_PROC} and no {KIT_PS}, a start or a command of another program)", flush=True)
         elif boot and now_boot and kit_group_alive(pgid):  # its leader ended, members run, and the boot is the
-            ended = kit_group_end(pgid)                     # same: a group of another boot is not it (Door's SHOULD)
+            members = kit_group_members(pgid)               # same: a group of another boot is not it (Door's SHOULD)
+            # By the user alone, not the name (a pack record's check): a push's members are also an ssh, a
+            # git-remote-https or a shell (reader A's NIT 1 of 66b3de03c)
+            if members and all(uid == str(os.getuid()) for uid, _ in members):
+                ended = kit_group_end(pgid)
+            else:
+                print(f"the hub leaves the push group {pgid} of an earlier process alone: a member of it is of another "
+                      f"user, or ps names none", flush=True)
     return ended
 
 
@@ -50825,22 +51321,31 @@ def kit_proc_command(pid):
 def kit_git():
     """git and its environment for commit_kit_file's writes, as code_git's: its plumbing in the bare origin
     (kit_tree_commit, kit_ref_move: no clone since R15) or in the hub checkout's own repository, and the push to an
-    origin that is no bare repository of this machine (kit_ref_push). Made from nothing, with no configuration of the
+    origin that is no bare repository of this machine (kit_write_push). Made from nothing, with no configuration of the
     machine or of its user (no push.followTags, core.hooksPath or author.name of the user's own), and no variable of
     the hub's (GIT_AUTHOR_NAME and the like)."""
     program = shutil.which("git", path=CODE_PATH) or "git"
-    return program, {"PATH": CODE_PATH, "HOME": os.path.expanduser("~"), "GIT_CONFIG_NOSYSTEM": "1",
-                     "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0"}
+    env = {"PATH": CODE_PATH, "HOME": os.path.expanduser("~"), "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0",
+           "GIT_NO_LAZY_FETCH": "1"}        # as git_who_env: no promisor remote of the origin's config runs a program
+    # and from git_who_env (config-head): ssh with no configuration file of the user's (ssh -F /dev/null), or the
+    # GIT_SSH_COMMAND that the hub's own service sets (Door's readers of rounds 15 and 16), and safe.directory for the
+    # hub's checkout, which the clone reads (my reader of rounds 15 and 16)
+    env.update({k: v for k, v in git_who_env().items()
+                if k in ("GIT_SSH_COMMAND", "GIT_SSH", "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0")})
+    return program, env
 
 
 def kit_push(argv):
-    """One push of commit_kit_file (`argv`, the whole git command), in a process group of its own, with kit_git's
-    environment: at its time limit (CODE_PUSH_LIMIT) or at any fault, a Ctrl-C too (which no longer reaches git in its
-    own session), and a fault of the row's write too, the whole group ends, receive-pack and its hooks too
-    (kit_group_end), and the fault goes on. Its leader's pid, start and the system's boot are a row of KIT_PUSH_GROUP
-    while it runs, beside the rows of groups of before whose end was not confirmed, so that the next start ends a push
-    that a stop of the hub left alive (kit_push_group_ended); its row stays after a fault whose end of the group was
-    not confirmed. It refuses no push for a row of before. (its exit code, its stdout, its stderr)."""
+    """One push of the hub's own commit to the configuration ref (`argv`, the whole git command): commit_kit_file's to
+    an origin that is no bare repository of this machine (kit_write_push), and through kit_ref_push the undo's, the
+    set-forward's and the restore's. In a process group of its own, with kit_git's environment: at its time limit
+    (CODE_PUSH_LIMIT) or at any fault, a Ctrl-C too (which no longer reaches git in its own session), and a fault of the
+    row's write too, the whole group ends, receive-pack and its hooks too (kit_group_end), and the fault goes on. Its
+    leader's pid, start and the system's boot are a row of KIT_PUSH_GROUP while it runs, beside the rows of groups of
+    before whose end was not confirmed, so that the next start ends a push that a stop of the hub left alive where it
+    can tell the group is that push's (kit_push_group_ended); its row stays after a fault whose end of the group was not
+    confirmed. It refuses no push for a row of before. (its exit code, its stdout, its stderr)."""
     p, ended, mine = None, True, None
     try:
         p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -50909,17 +51414,23 @@ def kit_ref_lacks(url, branch, commit):
     (merge-base --is-ancestor exits 1). Every other answer (no answer in time, no git, an exit 128, an origin that is
     no folder of this machine) is no such word, so a push whose refusal line came after its commit may have landed
     keeps its "pushing" note (Door's MUST 1 of round 14: a receive-pack that updated the ref and died before its
-    report, under a pressure that also ends git's check in time)."""
+    report, under a pressure that also ends git's check in time). An origin that is no bare repository is read in its
+    .git: `--git-dir` of its work tree exited 128, so a refused push to it kept its marks (reader 1 of 80b8964ed)."""
     if not os.path.isdir(url):
         return False
+    url = url if kit_is_bare(url) else os.path.join(url, ".git")
     # A known limit (Door's NIT of round 15): cat-file -e also exits 1 when git cannot open a pack (EMFILE). It is read
     # here only after the push itself ended with git's refusal line of this branch, so the push and this check would
     # both have to fail in that one way for a push that landed to read as refused.
-    code = code_git("--git-dir", url, "cat-file", "-e", commit, timeout=CODE_GIT_LIMIT)[0]
+    # git's own objects (--no-replace-objects): a refs/replace/<tip> that another program pushed to the origin, with a
+    # rebuilt copy of the hub's commit, made merge-base say that the ref holds a commit that never landed (Door's
+    # readers of the merge onto the stack)
+    code = code_git(*GIT_OWN_SETTINGS, "--no-replace-objects", "--git-dir", url, "cat-file", "-e", commit,
+                    timeout=CODE_GIT_LIMIT)[0]
     if code != 0:
         return code == 1
-    return code_git("--git-dir", url, "merge-base", "--is-ancestor", commit, f"refs/heads/{branch}",
-                    timeout=CODE_GIT_LIMIT)[0] == 1
+    return code_git(*GIT_OWN_SETTINGS, "--no-replace-objects", "--git-dir", url, "merge-base", "--is-ancestor", commit,
+                    f"refs/heads/{branch}", timeout=CODE_GIT_LIMIT)[0] == 1
 
 
 def kit_origin_path(url):
@@ -50987,6 +51498,1039 @@ def kit_own(tip):
         return tip == kv_get(KIT_PUSHED)
 
 
+def kit_mark_own(*commits):
+    """Record `commits` as the hub's own (KIT_OWN), before the push that puts one on the ref. One read and one write
+    under LOCK: a release run marks its pushes from its own thread, and the minute's look and kit_held hold the turn
+    without LOCK, so two marks at once must not drop one (the next look would judge it another writer's). The record
+    has no cap, so a mark adds its ids to the record's text: no filter and dump of the whole list (my reader of round
+    10), and a copy restore marks this machine's commits in one write (Door's readers of round 11). Its base is a read
+    and a parse of the row under LOCK, never the parse that kit_own_state keeps: a reader with no lock can write an
+    older parse there at any time, and a mark on it dropped the commits that came after (Door's readers of round 11)."""
+    if not commits:
+        return
+    with LOCK:
+        row = read_row("SELECT v FROM kv WHERE k=?", (KIT_OWN,))
+        text = row["v"] if row else None
+        try:
+            parsed = json.loads(text or "[]")
+        except ValueError:
+            parsed = None
+        if not isinstance(parsed, list):
+            # a text that does not parse is never written over: it is the record of a person to read (my reader of
+            # round 11); the commits stay out of it. It never heals by itself, so the manager reads it once for each
+            # such text (Door's readers of round 12); the log line and the note in a thread of their own, which waits
+            # for LOCK, since a caller can hold a transaction() open (Door's readers of rounds 13 and 14)
+            told = threading.Thread(target=kit_own_unreadable, args=(text, list(commits)), name="kit-own-unreadable",
+                                    daemon=True)
+            KIT_TELLS[:] = [t for t in KIT_TELLS if t.is_alive()] + [told]
+            told.start()
+            return
+        held = {c for c in parsed if isinstance(c, str)}     # a dict or a list in it: no 500 (my reader, round 12)
+        new = [c for c in dict.fromkeys(commits) if isinstance(c, str) and COMMIT_ID.fullmatch(c) and c not in held]
+        if not new:
+            return
+        ids = ", ".join(json.dumps(c) for c in new)
+        added = text.rstrip()[:-1] + ", " + ids + "]" if parsed else "[" + ids + "]"
+        with area("quiet"):
+            kv_set(KIT_OWN, added)
+        kept = KIT_OWN_READ[0]          # the cache of that same text grows by the same ids; else the next read parses
+        if kept[0] == text:
+            KIT_OWN_READ[0] = (added, kept[1] + new, kept[2] | set(new), True)
+
+
+def kit_own_unreadable(text, commits):
+    """kit_mark_own's word on a record of the hub's own commits whose `text` does not parse: one log line, and one
+    note to the manager for each such text."""
+    try:
+        log("hub", f"the record of the hub's own commits cannot be read; {commits_words(commits)} not written into it")
+        kit_outside_tell(f"own record {hashlib.sha256(str(text).encode('utf-8', 'surrogateescape')).hexdigest()}",
+                         "[hub] The hub's record of its own commits on the fleet's configuration ref cannot be read, "
+                         "so it records no new commit of its own there: the minute's look then takes the hub's own "
+                         "writes for another program's commits, puts its files back over them and says so. A person "
+                         "on the hub's machine must look at that record (the hub's kv row kit_own_commits): tell the "
+                         "owner with raise_needs_you.")
+    except Exception:
+        print_fault()
+
+
+def kit_unmark_own(*commits):
+    """Take `commits` out of the record of the hub's own commits (KIT_OWN): pushes that git refused with an answer and
+    that the ref does not hold, which never landed. A mark that stayed made such a commit the hub's own for good, and
+    another program that rebuilt its bytes and pushed it had its commit taken in (Door's readers of round 12). One read
+    and one write under LOCK, as kit_mark_own; a record that does not parse stays as it is."""
+    drop = {c for c in commits if isinstance(c, str)}
+    if not drop:
+        return
+    with LOCK:
+        row = read_row("SELECT v FROM kv WHERE k=?", (KIT_OWN,))
+        try:
+            parsed = json.loads(row["v"] if row and row["v"] else "[]")
+        except ValueError:
+            return
+        if not isinstance(parsed, list) or not drop & {c for c in parsed if isinstance(c, str)}:
+            return
+        with area("quiet"):
+            kv_set(KIT_OWN, json.dumps([c for c in parsed if not (isinstance(c, str) and c in drop)]))
+        log("hub", f"took {commits_words(sorted(drop))} out of the record of its own commits: git refused or lacks "
+                   f"them")
+
+
+def kit_fetched_lacks(commit, branch):
+    """True when git says for sure that origin's `branch`, fetched now, does not hold `commit`: the fetch worked, and
+    git here has no such object (a fetch of a ref that holds it brings it) or the ref's line does not hold it: since
+    R15 a write to an origin that is no bare repository of this machine is made in the hub checkout's own repository,
+    so its object is here and the ref's line decides. False for any answer that is not git's own "no". For the record
+    of the hub's own commits (kit_unmark_own) with any origin; kit_ref_lacks reads an origin that is a folder here
+    directly, with no fetch."""
+    if git_kit("fetch", "-q", "origin", timeout=60)[0] != 0:
+        return False
+    code, _, err = git_kit("cat-file", "-e", commit)
+    if code == 1 and not err:
+        return True
+    if code != 0:
+        return False
+    code, _, err = git_kit("merge-base", "--is-ancestor", commit, f"origin/{branch}")
+    return code == 1 and not err
+
+
+def kit_own_prune():
+    """After a copy restore (keep_own_server_records): each id of the record of the hub's own commits that git here
+    still lacks after a fetch leaves the record. It never landed on this ref, and another program that built its bytes
+    later would have its commit taken in as the hub's own (Door's readers of round 12). A fetch or a read that fails
+    changes nothing."""
+    listed = kit_own_listed()
+    if not listed or git_kit("fetch", "-q", "origin", timeout=60)[0] != 0:
+        return
+    try:
+        kinds = subprocess.run([*GIT_PLAIN, "-C", kit_dir(), "cat-file", "--batch-check"],
+                               input="".join(c + "\n" for c in listed), capture_output=True, text=True, timeout=120,
+                               env=git_who_env())
+    except (OSError, subprocess.TimeoutExpired):
+        return
+    if kinds.returncode != 0:
+        return
+    kit_unmark_own(*(line.split()[0] for line in kinds.stdout.splitlines() if line.endswith(" missing")))
+
+
+KIT_OWN_READ = [(None, [], frozenset(), True)]  # the parse of KIT_OWN's text, one tuple replaced whole: (text, its
+                                                # commits in order, the same as a set, whether it parsed)
+
+
+def kit_own_parse(text):
+    """(KIT_OWN's `text`, its commits in order, the same as a set, whether the text parses)."""
+    try:
+        parsed = json.loads(text or "[]")
+    except ValueError:
+        parsed = None
+    listed = [c for c in parsed if isinstance(c, str) and COMMIT_ID.fullmatch(c)] if isinstance(parsed, list) else []
+    return text, listed, frozenset(listed), isinstance(parsed, list)
+
+
+def kit_own_state():
+    """(KIT_OWN's text, its commits in order, the same as a set) as this call read them, parsed once for each text:
+    the record has no cap, and outside_commits, kit_waiting, the team plans' and the profile orders' readers ask it at
+    each call. The answer is this call's own read and parse, never the shared KIT_OWN_READ read again after the check:
+    another reader can write an older parse there meanwhile (Door's readers of round 11). read_row, which commits
+    nothing: a start text reads it inside admit_task's transaction too."""
+    row = read_row("SELECT v FROM kv WHERE k=?", (KIT_OWN,))
+    text = row["v"] if row else None
+    kept = KIT_OWN_READ[0]              # one read of the tuple: a reader of another thread replaces it whole
+    if text != kept[0]:
+        kept = kit_own_parse(text)
+        KIT_OWN_READ[0] = kept
+    return kept[0], kept[1], kept[2]
+
+
+def kit_own_listed():
+    return list(kit_own_state()[1])
+
+
+class OwnCommits:
+    """kit_own_commits's answer: a commit is in it when one of its sets holds it, with no copy of the sets, which have
+    no cap (the record, the commits below the floor). `unread`: the floor's commits are not read now (kit_floor_line
+    None), so a commit that is not in it can still be the hub's own: a reader that decides for good waits."""
+    __slots__ = ("sets", "unread")
+
+    def __init__(self, *sets, unread=False):
+        self.sets, self.unread = sets, unread
+
+    def __contains__(self, commit):
+        return any(commit in one for one in self.sets)
+
+
+def kit_own_commits(restores=None):
+    """The commits that the hub pushed to the configuration ref and may take in: KIT_OWN, the write of team.json or a
+    profile that waits to be taken back (KIT_PUSHED, which only the hub writes), each push of a release run whose
+    end nobody saw yet (release_attempts), every restore commit of the hub's (kit_restores), a pending one too; and
+    each commit that the floor holds (kit_floor_line). The one rule of "the hub's own" for every reader:
+    outside_commits, skill_commits, the profile orders and the team plans (Door's readers of round 11: the readers that
+    knew no floor lost each skill's commit, task and mark of outside reads from before this code)."""
+    extra = set(kit_restores() if restores is None else restores)
+    pushed = kv_get(KIT_PUSHED)
+    if isinstance(pushed, str) and COMMIT_ID.fullmatch(pushed):
+        extra.add(pushed)
+    for row in release_sent():
+        extra.update(one["commit"] for one in release_attempts(row) if isinstance(one.get("commit"), str))
+    line = kit_floor_line()
+    return OwnCommits(kit_own_state()[2], extra, line or frozenset(), unread=line is None)
+
+
+KIT_FLOOR_LINES = {}        # {(the hub checkout, a floor): the commits that the floor holds}: read once for each floor
+KIT_FLOOR_FAILED = {}       # {(the hub checkout, a floor): when its read failed}: no new read for KIT_FLOOR_AGAIN
+KIT_FLOOR_AGAIN = 60        # seconds before a floor's line that git could not read is read again (Door's readers, r12)
+
+
+def kit_floor_line():
+    """The commits that the floor (KIT_OWN_FLOOR) holds, read once for each floor id: the commits of a floor are fixed,
+    and a floor moves only where kit_floor_kept sets it again (git here lacks it) or a copy restore keeps the copy's
+    lower one (keep_own_server_records), which is then another key. Empty with no floor, or one that git here does not
+    give; a read that failed is read again after KIT_FLOOR_AGAIN, not at each call (up to 120 s, often under LOCK).
+    Empty with no floor; None for a floor that is set and whose line is not read now (git gives no clear answer about
+    it, git lacks it until the next start sets it again, or its rev-list failed): a reader that would decide for good
+    on "not the hub's own" waits then (my reader of rounds 13 and 14: the pool seed set its mark with nothing
+    kept, and a plan cut before the floor read as not made)."""
+    floor = kv_get(KIT_OWN_FLOOR)
+    if not floor:
+        return frozenset()
+    if kit_floor_known(floor) is not True or kv_get(KIT_FLOOR_WAITS):   # a copy's floor that waits (Door, r17-18)
+        return None
+    key = (kit_dir(), floor)
+    line = KIT_FLOOR_LINES.get(key)
+    if line is None:
+        if time.monotonic() - KIT_FLOOR_FAILED.get(key, -KIT_FLOOR_AGAIN) < KIT_FLOOR_AGAIN:
+            return None
+        code, out, _ = git_kit("rev-list", floor, timeout=120)
+        if code != 0:
+            KIT_FLOOR_FAILED[key] = time.monotonic()
+            return None
+        line = frozenset(out.split())
+        KIT_FLOOR_LINES.clear()
+        KIT_FLOOR_LINES[key] = line
+    return line
+
+
+KIT_OWN_FLOOR = "kit_own_floor"         # kv: the hub checkout's commit at the first start of this code (kit_floor_kept)
+
+
+KIT_FLOORS_KNOWN = set()        # {(the hub checkout, a floor that git has there)}: kit_floor_known asks git once
+KIT_FLOORS_UNKNOWN = {}         # {(the hub checkout, a floor): when git gave no clear answer}: KIT_FLOOR_AGAIN
+
+
+def kit_floor_known(floor):
+    """True when `floor` is a commit that the hub checkout's git has; False for git's own "no" (cat-file -e of the
+    bare id: exit 1 with no words), for a text that is no commit id and for an object that is no commit; None when git
+    gives no clear answer (a timeout, an OSError, a fault): the floor stays, and the next start asks again. Every
+    other answer read as "no" set the floor again at HEAD, which made each commit of another writer that a restore
+    covered the hub's own for good (Door's readers of round 12)."""
+    if not (isinstance(floor, str) and COMMIT_ID.fullmatch(floor)):
+        return False
+    key = (kit_dir(), floor)
+    if key in KIT_FLOORS_KNOWN:
+        return True
+    if time.monotonic() - KIT_FLOORS_UNKNOWN.get(key, -KIT_FLOOR_AGAIN) < KIT_FLOOR_AGAIN:
+        return None                 # a git that hangs costs one cat-file in a while (Door's readers, r13-14)
+    code, _, err = git_kit("cat-file", "-e", floor)
+    if code == 1 and not err:
+        return False
+    code, kind, _ = git_kit("cat-file", "-t", floor) if code == 0 else (code, "", err)
+    if code != 0:
+        KIT_FLOORS_UNKNOWN[key] = time.monotonic()
+        return None
+    if kind != "commit":
+        return False
+    KIT_FLOORS_KNOWN.add(key)
+    return True
+
+
+def kit_floor_kept():
+    """At the hub's start: KIT_OWN_FLOOR, once, the commit that the hub checkout holds then. Every commit that it holds
+    is the hub's own or was handled by the hub's writes before this code, which kept no record of them. A floor that git
+    here does not have (the copy of another hub's records, or a repository of another history) is set again at HEAD
+    (my reader of round 11), with a log line; one that git gives no clear answer about stays, and the next start asks
+    again (Door's readers of round 12)."""
+    floor = kv_get(KIT_OWN_FLOOR)
+    known = kit_floor_known(floor) if floor else False
+    if known:
+        return
+    if known is None:
+        log("hub", f"git gave no clear answer about the floor {floor[:12]} of the hub's own commits; it stays, and "
+                   f"the next start asks again")
+        return
+    head = kit_revision(fresh=True)
+    if floor and head:
+        log("hub", f"the floor {str(floor)[:12]} of the hub's own commits is no commit of this repository; it is set "
+                   f"again at {head[:12]}")
+    if head and COMMIT_ID.fullmatch(head):
+        with area("quiet"):
+            kv_set(KIT_OWN_FLOOR, head)
+
+
+def outside_commits(rev, remote):
+    """The commits of the ref's own line from `rev` to `remote` (its first parents, oldest first) that the hub did not
+    push (kit_own_commits) and that come after the last restore commit of the hub's on that line (kit_restore): [] when
+    each one is the hub's own or handled, None when git cannot list them. The line's first parents only: the second
+    parent of a release's merge is the published code, whose signature the check of every move proves; a merge of
+    another writer is on the line, and is its commit. A commit before a restore commit is handled: that commit put
+    the hub's own tree back over it, so it blocks no write and no release. A commit that the checkout held at the
+    first start of this code (KIT_OWN_FLOOR, kit_floor_kept) is the hub's too: the record of its own commits starts
+    empty there, and a ref set back onto a commit of the day before met each commit of that day as another writer's,
+    so every write and the look stopped for good (Door's readers of round 10)."""
+    floor = kv_get(KIT_OWN_FLOOR)
+    floor = floor if kit_floor_known(floor) is not False else None  # none that git lacks: `^<floor>` fails each read
+    code, out, _ = git_kit("rev-list", "--first-parent", "--reverse", remote, f"^{rev}",
+                           *([f"^{floor}"] if floor else []))
+    if code != 0:
+        return None
+    line, restores = out.split(), kit_restores()
+    own = kit_own_commits(restores)
+    last = max((n for n, c in enumerate(line) if c in restores), default=-1)
+    return [c for c in line[last + 1:] if c not in own]
+
+
+def hub_made(rev, remote):
+    """True when each commit of the ref's line from the hub checkout's `rev` to the ref's tip `remote` is one that the
+    hub pushed, or one over which a restore commit of the hub's put its own tree back (outside_commits): never a
+    judgment of the trees alone (the design "Only the hub's own commits steer a machine", P2)."""
+    return outside_commits(rev, remote) == []
+
+
+def commits_words(found):
+    """The commits of another writer in a few words: each by its short id, or their count and the first and last."""
+    return ", ".join(c[:12] for c in found) if len(found) <= 3 else \
+        f"{len(found)} commits, from {found[0][:12]} to {found[-1][:12]}"
+
+
+# The features of Release's helper and server service (the design "Only the hub's own commits steer a machine"): P3, the
+# checkout follows exactly config_head and restores its tree from a bare copy of its own; P4, the helper compares the
+# steering map before a start and sends the final start_failed on a failed hash. Neither is on main on 28 November 2026,
+# so on today's fleets the hub holds no start. The hub always restores its own files over another writer's commits with
+# a commit of its own (kit_restore), and those commits stay in the history for good: no code moves the history back
+# (Door's decision of round 7: a move back once every machine follows config_head is a later piece, with its own read).
+STEERING_FEATURE = "steering_check"
+KIT_RESTORES = "kit_restores"           # kv: every restore commit of the hub's whose push landed (kit_restore), with
+                                        # no cap: the hub reads Fleet-Passed lines only from these
+KIT_RESTORE_PENDING = "kit_restore_pending"     # kv: {"commit", "names"} of the restore whose push runs, or whose
+                                                # record a stop cut: the hub's own and a restore (kit_restore_pending)
+KIT_PASSED = "kit_passed"               # kv: each commit that a restore of the hub's named, with no cap (kit_passed)
+KIT_RESTORE_MAIL = lifecycle.SKILL_PASSED_MAIL          # the author mail and the subject of a restore commit, which no
+KIT_RESTORE_SUBJECT = lifecycle.SKILL_PASSED_SUBJECT    # other commit of the hub's has (commit_message_refusal)
+KIT_OUTSIDE_SEEN = "kit_outside_seen"   # kv: {"at", "told": [incidents]} (kit_outside_tell)
+KIT_PASSED_ALARM = 1000     # names in one restore above which the manager's note is a size alarm (kit_size_seen)
+KIT_PASSED_TOTAL_ALARM = 20000  # names that KIT_PASSED holds in all above which a restore's note is a size alarm
+KIT_PASSED_FULL = "kit_passed_full_said"    # kv: the alarm of the total went, and the total is still above it
+KIT_OUTSIDE_BYTES = 64 * 1024 * 1024    # added objects of another writer's tip above which the manager's note is a size
+                                        # alarm
+KIT_SWEEP_EVERY = 60                    # seconds between two looks of the tick at the ref's tip (kit_outside_sweep)
+_kit_sweep = {"at": 0.0, "thread": None}
+_kit_sweep_lock = threading.Lock()
+
+
+KIT_RECORDS_READ = {}       # {key: (its text, the value that JSON gave)}: each record is parsed once for each text
+
+
+def kit_record(key, kind):
+    """A record of the hub's own commits in kv, as JSON of `kind`, or None: read with read_row, which commits nothing,
+    so that the start list of a session reads it also inside admit_task's transaction (skills_listed). The records
+    have no cap, so each text is parsed once and kept until it changes (Door's and Release's readers of round 8); a
+    caller gets a copy."""
+    row = read_row("SELECT v FROM kv WHERE k=?", (key,))
+    if not row:
+        return None
+    kept = KIT_RECORDS_READ.get(key)
+    if kept is None or kept[0] != row["v"]:
+        try:
+            kept = (row["v"], json.loads(row["v"]))
+        except ValueError:
+            kept = (row["v"], None)
+        KIT_RECORDS_READ[key] = kept
+    value = kept[1]
+    return (list(value) if isinstance(value, list) else dict(value)) if isinstance(value, kind) else None
+
+
+def kit_restores():
+    """The hub's restore commits: the record (KIT_RESTORES), and the restore whose push runs or whose record a stop cut
+    (kit_restore_pending), so that the hub never judges its own restore as another writer's commit."""
+    pending = kit_restore_pending()
+    return {c for c in kit_record(KIT_RESTORES, list) or [] if isinstance(c, str) and COMMIT_ID.fullmatch(c)} | \
+        ({pending["commit"]} if pending else set())
+
+
+def kit_restore_pending():
+    """{"commit", "names"} of the restore that the hub wrote down before its push (KIT_RESTORE_PENDING), or None. A
+    stop between its push and its record leaves it here: it counts as the hub's own and as a restore, and the next
+    restore records it when the ref holds it, or drops it (kit_restore_settle)."""
+    value = kit_record(KIT_RESTORE_PENDING, dict)
+    names = value.get("names") if value else None
+    if value and isinstance(value.get("commit"), str) and COMMIT_ID.fullmatch(value["commit"]) and \
+            isinstance(names, list) and all(isinstance(c, str) and COMMIT_ID.fullmatch(c) for c in names):
+        return value
+    return None
+
+
+def kit_passed():
+    """Each commit that a restore of the hub's named in a Fleet-Passed trailer (KIT_PASSED), and those of a pending
+    restore: the hub's readers of gifts read them as passed for good, also where git cannot read the restore's message,
+    so an old forged Fleet-Given line never marks a gift again."""
+    pending = kit_restore_pending()
+    return {c for c in kit_record(KIT_PASSED, list) or [] if isinstance(c, str) and COMMIT_ID.fullmatch(c)} | \
+        set(pending["names"] if pending else [])
+
+
+def kit_restore_record(commit, names):
+    """The restore `commit`, whose push landed, as the hub's own, a restore and the names that it passed, in one take
+    of LOCK's own lock (kit_flight says why); and no pending restore any more."""
+    with LOCK.lock:
+        kit_mark_own(commit)
+        with area("quiet"):
+            kv_set(KIT_RESTORES, json.dumps([c for c in kit_record(KIT_RESTORES, list) or []
+                                             if isinstance(c, str) and c != commit] + [commit]))
+            passed = [c for c in kit_record(KIT_PASSED, list) or [] if isinstance(c, str)]
+            held = set(passed)
+            kv_set(KIT_PASSED, json.dumps(passed + [c for c in names if c not in held]))
+            kv_set(KIT_RESTORE_PENDING, None)
+
+
+def kit_restore_settle(remote):
+    """A pending restore (kit_restore_pending), before the next one and at each take-in of the ref: recorded when the
+    ref's tip `remote` or the hub checkout holds it (its push landed and a stop cut its record), else dropped (its push
+    failed). A restore that the checkout holds is never dropped: its names stay passed also when another writer forces
+    a tip without it (Door's readers of round 8). Dropped only on git's own "no" for both (exit 1, no words) and a
+    checkout whose commit git gives: a timeout or a fault of git keeps it pending (Door's readers of round 10). A
+    commit that git here does not have (its own "no", exit 1 with no words) never landed on this ref: the hub made it
+    here, and each fetch of a ref that holds it brings it (a copy of records of before round 12 can name another
+    history's), so a restore is never refused for good on it (kit_restore)."""
+    pending, text = kit_restore_pending(), kv_get(KIT_RESTORE_PENDING)
+    if not pending:
+        return
+    known = git_kit("cat-file", "-e", pending["commit"])
+    if known[0] == 1 and not known[2]:
+        with LOCK.lock, area("quiet"):  # only the value that it read: a restore made meanwhile stays (Door, round 12)
+            q("DELETE FROM kv WHERE k=? AND v=?", (KIT_RESTORE_PENDING, text))
+        return
+    head = kit_revision(fresh=True)
+    answers = [git_kit("merge-base", "--is-ancestor", pending["commit"], one) for one in (remote, head) if one]
+    if any(code == 0 for code, _, _ in answers):
+        kit_restore_record(pending["commit"], pending["names"])
+    elif head and len(answers) == 2 and all(code == 1 and not err for code, _, err in answers):
+        with LOCK.lock, area("quiet"):
+            q("DELETE FROM kv WHERE k=? AND v=?", (KIT_RESTORE_PENDING, text))
+
+
+@contextlib.contextmanager
+def kit_flight():
+    """In the turn of the hub's writes (KIT), for git that writes the ref with no LOCK: this thread's write is the one
+    open write (FLIGHT) while it runs, so a writer that holds LOCK alone (the tick's sweeps) is refused (kit_flying)
+    instead of writing beside it. The mark is set and taken back under LOCK: a write of LOCK alone that runs ends
+    first. A thread that holds LOCK, or whose write is marked already, changes nothing. Its own lock (LOCK.lock), never
+    TeamLock's take for an agent's request: write_knowledge, write_skill and deliver_result come here with CALL.agent
+    set, and an agent that a delete or a rename took away meanwhile raised Left in the finally, which left the mark set
+    until a restart: every write of LOCK alone, the minute's look and undo_kit_push were refused (Door's readers of
+    round 8). The mark goes in a finally of its own, whatever the lock does."""
+    if LOCK._is_owned() or FLIGHT["thread"] == threading.get_ident():
+        yield
+        return
+    with LOCK.lock:
+        FLIGHT["thread"] = threading.get_ident()
+    try:
+        yield
+    finally:
+        try:
+            with LOCK.lock:
+                FLIGHT["thread"] = None
+        finally:
+            FLIGHT["thread"] = None
+
+
+def kit_added_bytes(ref, base):
+    """The bytes of the objects that `ref` brings and `base` does not hold, as git keeps them unpacked, or None when
+    git cannot say (which the manager's note gives as a size alarm). Every machine's fetch takes them (rev-list
+    --objects and cat-file, which every git has). The names of another writer's files need not be UTF-8."""
+    code, out, _ = git_kit("rev-list", "--objects", ref, f"^{base}", timeout=120, errors="surrogateescape")
+    if code != 0:
+        return None
+    names = "".join(line.split(" ", 1)[0] + "\n" for line in out.splitlines() if line)
+    try:
+        r = subprocess.run([*GIT_PLAIN, "-C", kit_dir(), "cat-file", "--batch-check=%(objectsize)"], input=names,
+                           capture_output=True, text=True, timeout=120, env=git_who_env())
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    sizes = r.stdout.split()
+    return sum(int(n) for n in sizes) if r.returncode == 0 and all(n.isdigit() for n in sizes) else None
+
+
+def kit_outside_tell(key, text):
+    """The note `text` to the manager, the first time that the hub meets incident `key` (a tip of another writer, with
+    the hub's own commit that it met it on), and its mark in the record of the incidents told (KIT_OUTSIDE_SEEN), in one
+    transaction: one note for each, none for each write that meets the same one, and a stop between the two loses
+    neither (Door's readers of round 12). With no manager in the team nothing is marked: the next time tells it. A tip
+    that comes again after the hub moved on is a new incident (Door's readers of round 7). True when the note went."""
+    mgr = manager_name()
+    if not mgr:
+        return False
+    filed, about = filed_about(mgr, "say", None)
+    with transaction():
+        row = DB.execute("SELECT v FROM kv WHERE k=?", (KIT_OUTSIDE_SEEN,)).fetchone()
+        try:
+            before = json.loads(row[0]) if row and row[0] else {}
+        except ValueError:
+            before = {}
+        told = [t for t in (before.get("told") or [] if isinstance(before, dict) else []) if isinstance(t, str)]
+        if key in told:
+            return False
+        kv_set_rows(KIT_OUTSIDE_SEEN, json.dumps({"at": now(), "told": (told + [key])[-KIT_TOLD_KEPT:]}))
+        DB.execute(*event_row(mgr, "say", filed, str(text), now(), json.dumps({}), about))
+    return True
+
+
+def kit_outside_seen(found, ref, base):
+    """One log line and one note to the manager in the hub's own lines for each new incident (kit_outside_tell: the tip
+    `ref` of another writer, met on the hub's own commit `base`), whose commits `found` the hub restores its files
+    over: such a commit on the hub's own machine is an intrusion or a broken tool, which the manager judges, and it can
+    ask the owner with a card. At once, before the restore's push: a note that waited for the count of their objects
+    was lost at a restart (Door's readers of round 10), and so was one after the push (Door's readers of round 11); the
+    size comes after it (kit_size_seen). Nothing new on the owner's screen."""
+    count = f"{len(found)} commit{'' if len(found) == 1 else 's'}"
+    # an incident is told only once a manager has its note: with no manager, a next try of the same restore tells it
+    # (Door's readers of round 11)
+    told = kit_outside_tell(f"{ref} {base}", f"[hub] Another program on the hub's machine put {count} on the fleet's "
+                            f"configuration ref, which this hub did not make ({commits_words(found)}). "
+                            "The hub puts its own files back over them with a commit of its own, to which every "
+                            "machine moves, so every machine runs the fleet's own files again; those commits stay in "
+                            "the history for good, and the hub says so when what they add is large. It can be an "
+                            "intrusion or a broken tool on that machine: decide whether the owner must know, and ask "
+                            "with raise_needs_you if so.")
+    log("hub", f"found {count} of another writer on the configuration ref ({commits_words(found)}, tip {ref[:12]}); "
+               f"restoring" + (", and the manager is told" if told else ""))
+
+
+def kit_size_seen(found, ref, size, named=0, total=0):
+    """After a restore, in a thread of its own (kit_put_back): the bytes that another writer's commits `found` add
+    (kit_added_bytes), which every machine fetches and the history keeps, and the count of them that the restore
+    names (`named`: a line or an author mail that a reader of gifts takes), which the hub's records keep for good and
+    write again at each restore, and `total`, the names that the record of what restores passed holds in all (Door's
+    readers of round 12). Above KIT_OUTSIDE_BYTES, KIT_PASSED_ALARM or KIT_PASSED_TOTAL_ALARM, or when git could not
+    count the bytes, one log line and one note to the manager: a size alarm, the first step of a writer that fills the
+    machines' disks or the hub's records, again and again (SECURITY.md). No name is left out above the count: a commit that the restore
+    does not name carries its forged gift line (Door's readers of round 11)."""
+    full = total > KIT_PASSED_TOTAL_ALARM
+    if full != bool(kv_get(KIT_PASSED_FULL)):       # said once until the record is below its bound again (Door, r13-14)
+        with area("quiet"):
+            kv_set(KIT_PASSED_FULL, "1" if full else None)
+    else:
+        full = False
+    many = named > KIT_PASSED_ALARM
+    if size is not None and size <= KIT_OUTSIDE_BYTES and not many and not full:
+        return
+    mib = "a size that git could not count" if size is None else f"{size / (1024 * 1024):.1f} MiB"
+    log("hub", f"size alarm: the commits of another writer ({commits_words(found)}, tip {ref[:12]}) add {mib}, and "
+               f"the restore names {named} of them, of {total} that the hub's records keep")
+    mgr = manager_name()
+    if mgr:
+        emit(mgr, "say", f"[hub] SIZE ALARM: the commits that another program put on the fleet's configuration ref "
+                         f"({commits_words(found)}) add files that every machine fetches and the history keeps: "
+                         + (f"{mib}, more than {KIT_OUTSIDE_BYTES // (1024 * 1024)} MiB. " if size is not None and
+                            size > KIT_OUTSIDE_BYTES else f"{mib}. " if size is not None else
+                            "git could not count them. ")
+                         + (f"{named} of them carry lines or author mails that a reader of the owner's gifts takes, "
+                            f"more than {KIT_PASSED_ALARM}: the hub's records keep each of them for good. "
+                            if many else "")
+                         + (f"The hub's records keep {total} such commits in all, more than {KIT_PASSED_TOTAL_ALARM}, "
+                            f"and write them again at each restore. " if full else "")
+                         + "A writer that pushes such commits again and again fills the disks of the machines: decide "
+                           "whether the owner must know, and ask with raise_needs_you if so.")
+
+
+def kit_named(commit):
+    """The count of the Fleet-Passed lines of the hub's restore `commit`: 0 when git cannot read its message."""
+    code, out, _ = git_kit("show", "-s", "--format=%B", commit, errors="surrogateescape")
+    return sum(line.startswith(f"{lifecycle.SKILL_PASSED_TRAILER}: ") for line in out.splitlines()) if code == 0 else 0
+
+
+def kit_waiting(head):
+    """The newest commit of the hub's own that holds the checkout's `head`, whose line from `head` is the hub's own or
+    handled, and that git still has: the hub's own write that waits on the ref (its push landed, its fast-forward did
+    not), or `head` when there is none. Not a write of team.json or a profile that waits to be taken back (KIT_PUSHED):
+    its steps never ran; nor one that changes Fleet code (a release run's push: its follow takes it in). A restore over
+    a tip forced below it, and a set-back below it, keep it (Door's readers of round 8: a delivery lost with no word).
+    Three calls of git find the few commits of the hub's own that the checkout lacks; each of those gets the checks."""
+    pushed = kv_get(KIT_PUSHED)
+    restores = kit_restores()           # a restore each minute pushes no waiting write out of view (Door, round 10)
+    named = [c for c in kit_own_listed() if c not in restores][-64:]
+    named = [c for c in named if c not in (head, pushed)]         # the newest: a waiting write is there
+    try:
+        kinds = subprocess.run([*GIT_PLAIN, "-C", kit_dir(), "cat-file", "--batch-check=%(objectname) %(objecttype)"],
+                               input="".join(c + "\n" for c in named), capture_output=True, text=True, timeout=60,
+                               env=git_who_env())
+        known = [line.split()[0] for line in kinds.stdout.splitlines() if line.endswith(" commit")]
+    except (OSError, subprocess.TimeoutExpired):
+        known = []
+    code, out, _ = git_kit("rev-list", *known, f"^{head}", timeout=60) if known else (1, "", "")
+    lacked = set(out.split()) if code == 0 else set()
+    best, depth = head, 0
+    for commit in (c for c in named if c in lacked):
+        line = git_kit("rev-list", commit, f"^{head}")
+        if line[0] != 0 or pushed in line[1].split() or \
+                git_kit("merge-base", "--is-ancestor", head, commit)[0] != 0 or outside_commits(head, commit) != [] or \
+                not same_code(head, commit):
+            continue
+        steps = git_kit("rev-list", "--first-parent", "--count", commit, f"^{head}")[1]
+        if steps.isdigit() and int(steps) > depth:
+            best, depth = commit, int(steps)
+    return best
+
+
+def kit_set_forward(branch, head, tip):
+    """The ref's tip `tip` is an older commit that the hub checkout holds, so another writer set the ref back, and a
+    machine that clones or fetches it now gets older files (Door's readers of round 7). When each commit from `tip` to
+    the checkout's `head` on its first-parent line is the hub's own or handled (outside_commits: another writer's commit
+    below a restore that the checkout took in is handled), the hub pushes `head` with a lease on `tip`, and tells the
+    manager once for each such incident, also when it cannot put the commit back (Release's readers of round 8). Returns
+    the ref's tip after it."""
+    def not_back(why):
+        log("hub", f"could not put its own commit {head[:12]} back on the configuration ref, which another writer set "
+                   f"back to {tip[:12]} ({why})")
+        kit_outside_tell(f"not back {tip} {head}", f"[hub] Another program on the hub's machine set the fleet's "
+                         f"configuration ref back to an older commit ({tip[:12]}), and the hub could not put its own "
+                         f"newest commit back ({why}). A machine that fetches the ref gets older files, and the hub's "
+                         f"writes can stop until the ref holds its commit again. It can be an intrusion or a broken "
+                         f"tool on that machine: tell the owner with raise_needs_you, because a person on the hub's "
+                         f"machine must look.")
+        return tip
+    between = outside_commits(tip, head)
+    if between is None:                 # git could not list them: no word of an intrusion (Door's readers of round 10)
+        log("hub", f"could not read the configuration ref's line from {tip[:12]}, which another writer set back, to "
+                   f"its own {head[:12]}: git failed; the next look tries again")
+        return tip
+    if between:
+        return not_back("the line between them holds a commit that it did not make")
+    head = kit_waiting(head)            # the hub's own write that waited on the ref goes back with it
+    code, url, _ = git_kit("remote", "get-url", "origin")
+    code, status, _ = kit_ref_push(kit_origin_path(url), f"{head}:refs/heads/{branch}",
+                                   f"--force-with-lease=refs/heads/{branch}:{tip}") if code == 0 else (1, "", "")
+    if code is None and git_kit("fetch", "-q", "origin", timeout=60)[0] == 0 and \
+            git_kit("rev-parse", f"origin/{branch}")[1] == head:
+        code = 0                        # no answer in time, and the ref, read once, holds it: it landed
+    if code != 0:
+        return not_back("git did not answer in time, and the push may still land" if code is None else
+                        kit_push_failed(status))
+    git_kit("fetch", "-q", "origin", timeout=60)
+    log("hub", f"another writer set the configuration ref back to {tip[:12]}; the hub put {head[:12]} back")
+    kit_outside_tell(f"back {tip} {head}", f"[hub] Another program on the hub's machine set the fleet's configuration "
+                     f"ref back to an older commit ({tip[:12]}), so a machine that fetched it got older files. The "
+                     f"hub put its own newest commit back on the ref. It can be an intrusion or a broken tool on that "
+                     f"machine: decide whether the owner must know, and ask with raise_needs_you if so.")
+    return head
+
+
+KIT_PAIRS_SEEN = {}         # {(checkout, commit): kit_fold_pairs of that commit}: the minute's look reads git once for each
+
+
+def kit_fold_pairs():
+    """The groups of names of the hub checkout's tree (each name and each of its folders) that a Mac's disk holds as
+    one, by case, the Unicode form of letters or a code point that HFS+ ignores (releases.folded), or None when git
+    cannot say. Kept for the checkout's commit: the minute's look asks each minute, and only a commit changes it."""
+    head = head_commit(kit_dir()) or kit_revision(fresh=True)
+    key = (kit_dir(), head)
+    if not head:
+        return None
+    if key in KIT_PAIRS_SEEN:
+        return KIT_PAIRS_SEEN[key]
+    code, out, _ = git_kit("ls-tree", "-r", "-z", "--name-only", head, errors="surrogateescape")
+    if code != 0:
+        return None
+    groups = {}
+    for part in lifecycle.name_parts(out.split("\0")):
+        groups.setdefault(releases.folded(part), set()).add(part)
+    found = sorted(sorted(group) for group in groups.values() if len(group) > 1)
+    KIT_PAIRS_SEEN.clear()
+    KIT_PAIRS_SEEN[key] = found
+    return found
+
+
+def kit_pairs_look():
+    """The pairs of names that the fleet's own tree holds from before the hub refused them at its writes (round 6: the
+    owner's knowledge/Suppliers.md beside knowledge/suppliers.md): one note to the manager for each, in a record of its
+    own with no cap (KIT_PAIRS_TOLD), at most KIT_PAIRS_LOOK_MOST in one look; never a removal by the hub, which could
+    delete the owner's file (Release's readers of round 7 and 8). A Mac's checkout holds the two names as one file, so
+    a change of one of them reaches a Mac wrong, and a removal of one deletes the file there. On a hub whose own disk
+    ignores case, its checkout holds them as one file too and reads as changed, so every write stops there until a
+    person on the hub's machine removes one name: the note says so."""
+    pairs = kit_fold_pairs() or []
+    mgr = manager_name()
+    if not pairs or not mgr:            # no pair is told, and none marked, until a manager reads it (Door's readers of
+        return                          # round 11): the next look tells it then
+    with LOCK.lock:
+        told = set(c for c in kit_record(KIT_PAIRS_TOLD, list) or [] if isinstance(c, str))
+    new = [group for group in pairs if " ".join(group) not in told][:KIT_PAIRS_LOOK_MOST]
+    if not new:
+        return
+    mac = git_kit("config", "--bool", "core.ignorecase")[1].strip() == "true"
+    for group in new:
+        shown = [name.encode("utf-8", "surrogateescape").decode("utf-8", "replace") for name in group]  # SQLite takes
+        names = ", ".join(shown[:-1]) + " and " + shown[-1]                     # no lone surrogate (Door, round 8)
+        log("hub", f"the configuration holds names that a Mac's disk holds as one: {names}")
+        emit(mgr, "say", f"[hub] The fleet's configuration holds names that a Mac's disk holds as one file: "
+                         f"{names}. A Mac keeps only one of them, so a change of either reaches a Mac wrong, and a "
+                         f"removal of one deletes the file there. Ask the owner which name to keep: the other must "
+                         f"go, by the owner's own step for a file of the owner's."
+                         + (" This hub's own disk ignores case too, so its checkout reads as changed and every "
+                            "write stops there: a person on the hub's machine must remove one name with git, and "
+                            "the owner should know." if mac else ""))
+    with LOCK.lock, area("quiet"):      # marked once its notes went (Door's readers of round 10)
+        kept = [c for c in kit_record(KIT_PAIRS_TOLD, list) or [] if isinstance(c, str)]
+        kv_set(KIT_PAIRS_TOLD, json.dumps(kept + [" ".join(group) for group in new]))
+
+
+def kit_take_restore(head, tip):
+    """The look's restore `tip` into the hub checkout, as a write takes the ref in, when it is a restore of the hub's
+    that holds the checkout's `head`, each commit between is the hub's own or handled, none is a write of team.json or
+    a profile that waits to be taken back (KIT_PUSHED: the next write undoes it), and no Fleet code changes (a release
+    run's push: its follow takes it in). The next restore then stands on it, so a machine on it moves on by a
+    fast-forward (Door's readers of round 7 and 8: a tool that forced the ref back twice left every machine on the
+    first restore for good, also when the hub's own data write waited under it). A pending restore that it takes in is
+    recorded (kit_restore_settle)."""
+    if tip == head or tip not in kit_restores() or git_kit("merge-base", "--is-ancestor", head, tip)[0] != 0:
+        return
+    line = git_kit("rev-list", tip, f"^{head}")
+    if line[0] != 0 or kv_get(KIT_PUSHED) in line[1].split() or outside_commits(head, tip) != [] or \
+            not same_code(head, tip):
+        return
+    with kit_lock():                    # the move of the checkout, as a write's, under LOCK (my reader of round 8)
+        problem = move_kit(tip)
+        kit_revision(fresh=True)
+    if problem:
+        log("hub", f"could not take its own restore commit {tip[:12]} into its checkout: {problem}")
+        return
+    kit_restore_settle(tip)
+    if git_kit("rev-parse", f"{head}^{{tree}}")[1] != git_kit("rev-parse", f"{tip}^{{tree}}")[1]:
+        changed()                       # the hub's own data write that it took in with it (live_changes)
+
+
+def kit_keep(rev, remote, own):
+    """The commit that the hub's own files are restored from: the newest of the hub's own
+    commits that `remote` holds whose first-parent line from `rev` is the hub's own (outside_commits, so a commit over
+    which a restore put the hub's tree back counts as handled); else `rev`. Never only the own prefix of the ref's line:
+    a merge of another writer can hold one of the hub's writes by its second parent. Not a write of team.json or a
+    profile that waits to be taken back (KIT_PUSHED): its steps never ran."""
+    code, out, _ = git_kit("rev-list", remote, f"^{rev}")
+    if code != 0:
+        return None
+    keep, depth, pushed = rev, 0, kv_get(KIT_PUSHED)
+    for commit in (c for c in out.split() if c in own and c != pushed):
+        line = git_kit("rev-list", "--first-parent", commit, f"^{rev}")
+        steps = line[1].split() if line[0] == 0 else []
+        if steps and len(steps) > depth and git_kit("merge-base", "--is-ancestor", rev, commit)[0] == 0 and \
+                outside_commits(rev, commit) == []:
+            keep, depth = commit, len(steps)
+    return keep
+
+
+def kit_gift_carriers(remote, keep):
+    """The commits that `remote` holds and `keep` does not that a reader of gifts can take: a message with a line of
+    GIFT_LINES (Fleet-Given, Fleet-Passed), or the author mail of the owner's gift or of the hub's restore (a commit of
+    the owner's mail that renames skills/alice to skills/mallory with the same tree carries alice's marks to mallory
+    with no line at all: Door's readers of round 8). None when git cannot say. A restore names only these, so its
+    message stays small however many commits come. The records are git's own (log -z, lifecycle.log_records), so no
+    message forges another commit's record, and the text need not be UTF-8; when git cannot say, kit_restore names every
+    commit of the other writer."""
+    code, out, _ = git_kit("--no-replace-objects", "log", "-z", "--encoding=none", "--format=%H%x1f%ae%x1f%B", remote,
+                           f"^{keep}", timeout=120, errors="surrogateescape")
+    ids = git_kit("rev-list", remote, f"^{keep}", timeout=120) if code == 0 else (1, "", "")
+    if ids[0] != 0:
+        return None
+    mails = (lifecycle.SKILL_GIFT_MAIL, lifecycle.SKILL_PASSED_MAIL)
+    records = lifecycle.log_records(out, set(ids[1].split()))
+    if records is None:
+        return None
+    # strip(): one more name than the readers take (they compare the mail as git gives it) is no harm
+    return {commit for commit, mail, body, _ in records if GIFT_LINES.search(body) or mail.strip() in mails}
+
+
+def kit_push_failed(status):
+    """A short form of a failed push of the ref, in the hub's own words: never git's text, which a hook of the host can
+    write (Door's readers of round 6). `status`: git's own status line of the push's refspec (kit_ref_push), whose
+    flag "[rejected]" is git's own refusal here, for a lease that the ref no longer meets or a push that is no
+    fast-forward; a remote's "[remote rejected]" carries words of the host, and counts as no such word."""
+    return "the ref moved meanwhile" if any(line.split("\t")[2:3] and line.split("\t")[2].startswith("[rejected]")
+                                            for line in (status or "").split("\n")) else "git could not push it"
+
+
+def kit_ref_push(url, refspec, *options, folder=None):
+    """One push of the hub's own commit to the configuration ref other than commit_kit_file's (kit_write_push):
+    undo_kit_push's to an origin that is no bare repository of this machine, kit_set_forward and kit_restore, as that
+    one runs: through kit_push, so that a push whose time ran out, or that a fault ends, ends with its whole process
+    group, a local receive-pack under it too, and leaves its row for the next start while a member still runs (my reader of the rounds on the stack: under a plain timeout only git ended, and
+    its receive-pack could land later, or keep refs/heads/<branch>.lock); with GIT_OWN_SETTINGS and the receive-pack
+    guard of a local origin (git_receive_pack), from the hub checkout or `folder`. (exit code, git's own status line of
+    `refspec` alone from --porcelain, its stderr); a push whose time ran out is (None, "", why): no answer of git's,
+    so a caller keeps what may have landed (kit_restore keeps its restore pending)."""
+    try:
+        code, said, err = kit_push([kit_git()[0], "-C", folder or kit_dir(), *GIT_OWN_SETTINGS, "push",
+                                    *git_receive_pack(url), "--porcelain", "-q", *options, url, refspec])
+    except subprocess.TimeoutExpired:
+        return None, "", "git did not answer in time"
+    except OSError as e:                # no git to start (kit_push's Popen): a push that never ran
+        return 1, "", str(e)
+    status = "\n".join(line for line in said.split("\n") if line.startswith("!\t") and
+                       line.split("\t")[1:2] == [refspec])
+    return code, status, err
+
+
+def kit_restore(branch, keep, remote, passed):
+    """One commit of the hub's own on top of another writer's tip `remote`, whose tree is exactly that of the hub's
+    `keep`, fleet code included (the design "Only the hub's own commits steer a machine", P2, Door's form C): every
+    machine that took the other writer's commits moves to it by a fast-forward and has the hub's files again, also a
+    helper that follows origin's tip. When `remote` does not hold `keep` (a tip forced onto an older base), `keep` is
+    its second parent, so a machine on `keep` moves to it by a fast-forward too and each later write goes on; its first
+    parent is always `remote`, so it is the last commit of the ref's line (outside_commits). Its author mail and
+    subject are the restore's (KIT_RESTORE_MAIL, KIT_RESTORE_SUBJECT), and it names in a Fleet-Passed trailer each
+    commit of the other writer (`passed`) whose message has a line that a reader of gifts takes (kit_gift_carriers),
+    so no reader takes a Fleet-Given or Fleet-Passed line of theirs (lifecycle.skill_passed, skill_gift_marks). Its
+    push is a fast-forward with a lease on `remote`. Before it, the hub writes it down as pending (a stop after the push
+    leaves it the hub's own: kit_restore_pending); once it landed, it records it as the hub's own, as a restore and the
+    names that it passed (kit_restore_record); a push that failed leaves no record that another writer could later
+    push. Returns the commit. A Refusal (409) when git could not make the commit; a KitFault when the lease or git
+    refused its push, which the next try makes again, and while git cannot say whether the last restore landed
+    (kit_restore_settle keeps it pending): a new one would write over its record (Door's readers of round 11). The
+    caller's words name no ref and no commit: the log has them (Door's readers of round 11)."""
+    kit_restore_settle(remote)
+    held = kit_restore_pending()
+    if held:
+        log("hub", f"could not say whether its restore {held['commit'][:12]} landed on origin/{branch}; no new "
+                   f"restore over {commits_words(passed)} until git can")
+        raise KitFault(502, "The hub's configuration holds changes that this hub did not make, and git could not say "
+                            "whether the hub's last commit that puts its own files back landed. Nothing was written: "
+                            "the next try asks git again")
+    carriers = kit_gift_carriers(remote, keep)
+    code, tree, _ = git_kit("rev-parse", "--verify", f"{keep}^{{tree}}")
+    holds = git_kit("merge-base", "--is-ancestor", keep, remote)[0] == 0
+    names = [c for c in passed if carriers is None or c in carriers]      # git cannot say: each one
+    message = KIT_RESTORE_SUBJECT + "\n" + ("\n" + "".join(f"{lifecycle.SKILL_PASSED_TRAILER}: {c}\n" for c in names)
+                                           if names else "")
+    try:
+        made = subprocess.run(["git", "-C", kit_dir(), *git_who("Fleet hub", KIT_RESTORE_MAIL), "commit-tree", tree,
+                               "-p", remote, *([] if holds else ["-p", keep]), "-F", "-"],
+                              input=message, capture_output=True, text=True, timeout=60, env=git_who_env()) \
+            if code == 0 else None
+    except (OSError, subprocess.TimeoutExpired):
+        made = None
+    commit = made.stdout.strip() if made is not None and made.returncode == 0 else ""
+    if not COMMIT_ID.fullmatch(commit):
+        raise Refusal(409, f"origin/{branch} holds commits that this hub did not make ({commits_words(passed)}), and "
+                           f"git could not make the hub's commit that puts its own files back over them. Nothing "
+                           f"was written")
+    pending = json.dumps({"commit": commit, "names": names})
+    with LOCK.lock, area("quiet"):      # before its push: a stop after the push leaves it the hub's own
+        kv_set(KIT_RESTORE_PENDING, pending)
+    code, url, _ = git_kit("remote", "get-url", "origin")
+    code, status, _ = kit_ref_push(kit_origin_path(url), f"{commit}:refs/heads/{branch}",
+                                   f"--force-with-lease=refs/heads/{branch}:{remote}") if code == 0 else (1, "", "")
+    if code != 0:
+        fetched = git_kit("fetch", "-q", "origin", timeout=60)[0] == 0
+        held = git_kit("merge-base", "--is-ancestor", commit, f"origin/{branch}") if fetched else (128, "", "no fetch")
+        if held[0] == 0:
+            code = 0                    # a push that landed with no answer: the ref holds it (the readers of round 7)
+        elif code is None or not (kit_push_failed(status) == "the ref moved meanwhile" or
+                                  held[0] == 1 and not held[2]):
+            # no clear "no" of git's, from the push or from the ref: it can have landed, so it stays pending and the
+            # hub's own, and the settle decides at the next try (my reader of round 12)
+            log("hub", f"could not say whether its restore {commit[:12]} over {commits_words(passed)} landed on "
+                       f"origin/{branch}; it stays pending")
+            raise KitFault(502, "The hub's configuration holds changes that this hub did not make, and git could not "
+                                "say whether the hub's commit that puts its own files back landed. Nothing was "
+                                "written: the next try asks git again")
+    if code != 0:
+        with LOCK.lock, area("quiet"):  # it never landed: no record that another writer could push later
+            q("DELETE FROM kv WHERE k=? AND v=?", (KIT_RESTORE_PENDING, pending))
+        log("hub", f"the push of its restore {commit[:12]} over {commits_words(passed)} on origin/{branch} failed "
+                   f"({kit_push_failed(status)})")
+        raise KitFault(409, f"The hub's configuration holds changes that this hub did not make, and the push of the "
+                            f"hub's commit that puts its own files back over them failed ({kit_push_failed(status)}). "
+                            f"Nothing was written: the next try makes it again")
+    kit_restore_record(commit, names)   # its push landed: the hub's own, a restore and what it passed
+    git_kit("fetch", "-q", "origin", timeout=60)
+    print(f"The hub put its own files back over {commits_words(passed)}, which it did not make, on origin/{branch} "
+          f"with its commit {commit[:12]}.", flush=True)
+    return commit
+
+
+KIT_TELLS = []              # the threads of kit_put_back's notes (kit_tells_wait)
+
+
+def kit_tells_wait(timeout=60):
+    """Wait for the notes of the restores made so far (kit_put_back's threads): a test reads them after."""
+    for one in list(KIT_TELLS):
+        one.join(timeout)
+
+
+def kit_put_back(branch, rev, remote):
+    """In the turn of the hub's writes, on the configuration ref only: the ref's tip `remote` holds commits that the hub
+    did not make (outside_commits), on top of the hub checkout's `rev` or beside it. The hub restores its own files over
+    them with a commit of its own (kit_restore): each machine moves to it by a fast-forward, and the commits stay in the
+    history for good, handled; no code moves the history back. The write, or the release run, goes on: returns the
+    restore commit. A Refusal or a KitFault from kit_restore."""
+    found = outside_commits(rev, remote)
+    if found is None:
+        raise KitFault(502, f"git could not list the commits of origin/{branch} after {rev[:12]}. Nothing was written")
+    if not found:
+        return remote
+    if LOCK._is_owned():
+        # the restore reads another writer's commits with git (their log, their objects), for as long as they make it
+        # take: never under LOCK, which every request waits for. The minute's look, which holds no LOCK, makes it, and
+        # the write comes again (my reader of round 10)
+        log("hub", f"origin/{branch} holds commits that it did not make ({commits_words(found)}); the minute's look "
+                   f"restores over them, not this write under LOCK")
+        raise KitLater(409, "The hub's configuration holds changes that this hub did not make. The hub puts its own "
+                            "files back over them within a minute, outside this write. Nothing was written: try again "
+                            "then")
+    own = kit_own_commits()
+    keep = kit_keep(rev, remote, own)
+    if keep == rev:                     # a tip forced below the hub's own write that waits on the ref: keep that write
+        keep = kit_waiting(rev)
+    line = git_kit("rev-list", "--reverse", remote, f"^{keep}") if keep else (1, "", "")
+    if line[0] != 0:
+        raise KitFault(502, f"git could not list the commits of origin/{branch} after {rev[:12]}. Nothing was written")
+    # no note while git cannot say whether the last restore landed: kit_restore refuses then, and the restore that
+    # comes later would find the incident told (Door's readers of round 12)
+    kit_restore_settle(remote)
+    held = kit_restore_pending()
+    if held:
+        log("hub", f"could not say whether its restore {held['commit'][:12]} landed on origin/{branch}; no new "
+                   f"restore over {commits_words(found)} until git can")
+        raise KitFault(502, "The hub's configuration holds changes that this hub did not make, and git could not say "
+                            "whether the hub's last commit that puts its own files back landed. Nothing was written: "
+                            "the next try asks git again")
+    # the note before the restore's push: a stop after it, or a fetch that takes long, loses no note (Door's readers
+    # of round 11); a push that fails is made again by the next try, of the same incident, with no second note
+    kit_outside_seen(found, remote, rev)
+    commit = kit_restore(branch, keep, remote, [c for c in line[1].split() if c not in own])
+
+    def tell():
+        try:
+            kit_size_seen(found, remote, kit_added_bytes(remote, keep), kit_named(commit), len(kit_passed()))
+        except Exception:
+            print_fault()
+    # the count of another writer's objects (two calls of git, up to 120 s each) never holds LOCK, the turn or the open
+    # write (Door's readers of round 8): a thread of its own, which kit_tells_wait waits for
+    told = threading.Thread(target=tell, name="config-ref-size", daemon=True)
+    KIT_TELLS[:] = [t for t in KIT_TELLS if t.is_alive()] + [told]
+    told.start()
+    return commit
+
+
+def branch_is_config():
+    return config_branch() == CONFIG_BRANCH
+
+
+def kit_held(tip):
+    """releases.Update's `held`: True when each commit of the ref's line from the hub checkout to `tip` is the hub's
+    own or handled (the checkout holds `tip`, or outside_commits names none); None when the hub cannot read them (its
+    fetch of the tip failed); the ref's new tip when another writer's commits were there and the hub put its own files
+    back over them (kit_put_back, as the one open write: kit_flight), so that the run lands on that
+    commit; False when that failed. Asked in the turn of the hub's writes, so that a write whose push landed and whose
+    fast-forward comes next is held once it ended (the design "Only the hub's own commits steer a machine", P2). The
+    tip's objects come into a ref of its own (refs/fleet/held-<branch>), as release_tip fetches: no FETCH_HEAD and no
+    ref of origin."""
+    with contextlib.nullcontext() if LOCK._is_owned() else KIT:
+        if not (isinstance(tip, str) and COMMIT_ID.fullmatch(tip)):
+            return None
+        if git_kit("cat-file", "-e", f"{tip}^{{commit}}")[0] != 0:
+            branch, (code, url, _) = config_branch(), git_kit("remote", "get-url", "origin")
+            if not branch or code != 0 or git_kit("fetch", "-q", "--no-write-fetch-head", url,
+                                                  f"+refs/heads/{branch}:refs/fleet/held-{branch}",
+                                                  timeout=60)[0] != 0 or \
+                    git_kit("cat-file", "-e", f"{tip}^{{commit}}")[0] != 0:
+                return None
+        head = kit_revision(fresh=True)
+        if not head:
+            return None
+        if kit_holds(tip):              # the ref set back onto an older commit of the checkout's: put the newest back
+            if not branch_is_config() or tip == head and kit_waiting(head) == head:
+                return True
+            with kit_flight():
+                moved = kit_set_forward(CONFIG_BRANCH, head, tip)
+            return moved if moved != tip else False     # a run never merges onto a ref left set back (Door, round 8)
+        outside = outside_commits(head, tip)
+        if outside is None:
+            return None
+        if not outside:
+            return True
+        if not branch_is_config():
+            return False
+        try:
+            with kit_flight():
+                return kit_put_back(CONFIG_BRANCH, head, tip)
+        except (KitFault, Refusal):
+            return False
+
+
+def kit_outside_sweep(t0):
+    """The tick's look at the configuration ref's tip, each KIT_SWEEP_EVERY seconds, in a thread of its own: another
+    writer's commits there get the hub's restore commit at once, and not only at the next write, so that machines run
+    their files for the shortest time; then KIT_HEAD_REF names the hub's commit again (kit_head_served). Only a hub as
+    hub.sh installs one looks (installed_hub, as release_sweep asks):
+    a test's or a scratch hub has its tick in a process that changes CFG and the checkout under it, and its writes and
+    release runs still put the hub's files back (kit_put_back). Returns the thread that it started, or None."""
+    if not installed_hub() or kit_flying():     # a write runs its git without LOCK now: the next tick looks
+        return None
+    with _kit_sweep_lock:
+        busy = _kit_sweep["thread"] is not None and _kit_sweep["thread"].is_alive()
+        if busy or t0 - _kit_sweep["at"] < KIT_SWEEP_EVERY:
+            return None
+        _kit_sweep["at"] = t0
+
+        def run():
+            try:
+                kit_outside_look()
+                kit_pairs_look()
+            except Exception:
+                print_fault()
+            try:
+                kit_head_served()   # a move of the checkout outside the hub, or a ref that another writer moved
+            except Exception:
+                print_fault()
+        _kit_sweep["thread"] = threading.Thread(target=run, name="config-ref-look", daemon=True)
+        _kit_sweep["thread"].start()
+        return _kit_sweep["thread"]
+
+
+def kit_outside_look():
+    """One look of kit_outside_sweep. It fetches the ref's tip into a ref of the look's own (refs/fleet/look-<branch>)
+    before it takes the turn of the hub's writes, and takes the turn only for a tip that is not the hub checkout's
+    commit: a minute's look holds no write back for a fetch. In the turn, it fetches again and, as the one open write
+    (kit_flight): puts the hub's files back over another writer's commits and takes its restore into the checkout
+    (kit_put_back, kit_take_restore), or puts the checkout's commit back on a ref that another writer set back
+    (kit_set_forward). Returns the ref's tip after it, or None."""
+    def fetched():
+        branch = config_branch()
+        code, url, _ = git_kit("remote", "get-url", "origin")
+        if branch != CONFIG_BRANCH or code != 0 or \
+                git_kit("fetch", "-q", "--no-write-fetch-head", url, f"+refs/heads/{branch}:refs/fleet/look-{branch}",
+                        timeout=60)[0] != 0:
+            return None, None
+        code, tip, _ = git_kit("rev-parse", f"refs/fleet/look-{branch}")
+        return branch, (tip if code == 0 and COMMIT_ID.fullmatch(tip) else None)
+    branch, tip = fetched()
+    head = head_commit(kit_dir()) or kit_revision(fresh=True)  # a worktree, reftable: git's word (round 10)
+    if not tip or tip == head and kit_waiting(head) == head:    # a ref set back onto the checkout's own commit, below
+        return tip                                              # the hub's own write that waits on it, is no such tip
+    with KIT:
+        branch, tip = fetched()
+        head = kit_revision(fresh=True)
+        if not tip or not head or tip == head and kit_waiting(head) == head:
+            return tip
+        try:
+            with kit_flight():
+                if kit_holds(tip):
+                    return kit_set_forward(branch, head, tip)
+                tip = kit_put_back(branch, head, tip)
+                kit_take_restore(head, tip)
+                return tip
+        except (KitFault, Refusal) as e:
+            log("hub", f"could not put its own files back over another writer's commits now: {e}")
+            return None
+
+
 def settle_kit_mark():
     """settle_kit_push in its turn."""
     mark = kv_get(KIT_PUSHED)
@@ -51021,24 +52565,27 @@ def kit_names(before, after, written, named):
     part, and the write said that it was done. before, after: {folder: the names in it} of the tree before the write
     and of the tree that it makes, for each folder on the way to a written file ("" for the top).
 
-    named: the paths are an agent's (commit_kit_file's allow), and then each folder and the file of a new one also
-    differ from every other in more than case. A hub on Linux keeps both "a.md" and "A.md", or "a.md" and "A.md/x", and
-    a checkout on a Mac holds the two as one, sees its own change in it and stays where it is
+    Each folder and the file of a new name also differ from every other in more than case and the Unicode form of
+    their letters (releases.folded), for each write (since the design "Only the hub's own commits steer a machine";
+    `named`, an agent's paths, keeps no rule of its own). A hub on Linux keeps both "a.md" and "A.md", or "a.md" and
+    "A.md/x", and a checkout on a Mac holds the two as one, sees its own change in it and stays where it is
     (lifecycle.follow_config_ref), for every release after it. Two folders that differ only in case leave a Mac
-    checkout clean, and are refused all the same. A part that is there already keeps its name, and a restore and the
-    owner's writes keep the names that they give."""
+    checkout clean, and are refused all the same. A part that is there already keeps its name; a restore's copy holds
+    no such pair (read_bundle)."""
     for one in written:
         if any(part in ("", ".", "..") or part.rstrip(". ").lower() == ".git" for part in one.split("/")):
             raise Refusal(422, f"git keeps no file under the name {one}: {KIT_NAME_WORDS}")
-    if not named:
-        return
+    # Each write, the owner's and a restore's too (Release's reader of round 5): a new name that the disk of a Mac holds
+    # as another of the tree, by case or by the Unicode form of its letters (releases.folded), is refused with the
+    # name that is there; knowledge/Suppliers.md beside knowledge/suppliers.md was taken from the owner.
     for one in written:
         steps = one.split("/")
         for n in range(1, len(steps) + 1):
             folder, name, part = "/".join(steps[:n - 1]), steps[n - 1], "/".join(steps[:n])
             if name in before.get(folder, ()):
                 continue
-            other = sorted(m for m in after.get(folder, ()) if m != name and m.lower() == name.lower())
+            other = sorted(m for m in after.get(folder, ()) if m != name and
+                           releases.folded(m) == releases.folded(name))
             if other:
                 where = part if part == one else f"the folder {part} of {one}"
                 raise Refusal(422, f"{where} differs only in case from another file or folder, which a checkout on a "
@@ -51114,9 +52661,12 @@ def kit_tree_commit(where, rev, writes, message, author=None, named=False):
     these bytes already). Nothing moves a ref here (kit_ref_move). A Refusal for a name that git would not keep as it
     is given (kit_names), and for a file whose place is a folder, or a folder whose place is a file."""
     program, env = kit_git()
+    # the hub's own settings (no hook, no signing) and git's own objects, as each git call of the hub's
+    # (GIT_OWN_SETTINGS, kit_ref_lacks: a ref of `git replace` on the origin gives no other tree for `rev`)
+    program = [program, "--no-replace-objects", *GIT_OWN_SETTINGS]
 
     def git(*args, data=None, more=None):
-        return subprocess.run([program, *where, *args], input=data, capture_output=True, timeout=60,
+        return subprocess.run([*program, *where, *args], input=data, capture_output=True, timeout=60,
                               stdin=None if data is not None else subprocess.DEVNULL, env=dict(env, **(more or {})))
     folders = {""}
     for one in writes:
@@ -51153,7 +52703,7 @@ def kit_tree_commit(where, rev, writes, message, author=None, named=False):
               [one for one, data in writes.items() if data is not None], named)
     if not after[""]:
         raise Refusal(409, "the write would leave the configuration ref with no file")
-    maker = subprocess.Popen([program, *where, "mktree", "--batch", "-z"], stdin=subprocess.PIPE,
+    maker = subprocess.Popen([*program, *where, "mktree", "--batch", "-z"], stdin=subprocess.PIPE,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
     made = None
     try:
@@ -51239,9 +52789,12 @@ def kit_ref_move(bare, branch, commit, old):
     (`git update-ref <ref> <new> <old>`), only while it is at `old`: a KitRace when it is not (another write came
     first: nothing moved), a KitFault for a lock file that a stopped git left, or another fault of git."""
     program, env = kit_git()
-    r = subprocess.run([program, "--git-dir", bare, "update-ref", "-m", "Fleet hub write", f"refs/heads/{branch}",
-                        commit, old], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL, env=env)
+    # GIT_OWN_SETTINGS: no reference-transaction hook of the origin runs at the hub's move
+    r = subprocess.run([program, *GIT_OWN_SETTINGS, "--git-dir", bare, "update-ref", "-m", "Fleet hub write",
+                        f"refs/heads/{branch}", commit, old], capture_output=True, text=True, timeout=60,
+                       stdin=subprocess.DEVNULL, env=env)
     if r.returncode == 0:
+        kit_pack_later(["--git-dir", bare], bare)   # its loose objects of the hub's writes (both readers, SHOULD 2)
         return
     told = (r.stderr or r.stdout).strip()
     if "but expected" in told or "reference already exists" in told:
@@ -51250,6 +52803,31 @@ def kit_ref_move(bare, branch, commit, old):
         raise KitFault(409, f"the write failed: {told[-200:]} (if no git of the hub runs, the lock file "
                             f"refs/heads/{branch}.lock in {bare} is left over: remove it)")
     raise KitFault(502, "the write failed: " + told[-200:])
+
+
+# A line of a commit message that a reader of gifts takes (lifecycle.skill_passed, lifecycle.skill_gift_marks)
+GIFT_LINES = re.compile(rf"^(?:{lifecycle.SKILL_PASSED_TRAILER}|{SKILL_GIFT_TRAILER}):", re.M)
+
+
+def commit_message_refusal(message, author):
+    """None when a message of commit_kit_file holds no line that a reader of gifts takes, but the trailer of the owner's
+    gift itself (skill_gift_message, with the owner's mail), and not the subject of the hub's restore commit
+    (kit_restore); else what it holds. Each writer puts the words of a person or an agent after words of its own, on
+    one line (commit_outputs: a task's title), so such a line is a fault of the hub's code, and no write carries it: a
+    task titled "Fleet-Passed: <commit>" would take the mark of the owner's gift away, and a line "Fleet-Given:" in a
+    commit of the owner's mail would make a skill the owner's gift. Nor a control character but the new line, anywhere
+    in the message: a reader of git's records splits on such bytes (Door's readers of round 7)."""
+    if re.search(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]", str(message)):
+        return "a control character"
+    if str(message).split("\n", 1)[0].strip() == lifecycle.SKILL_PASSED_SUBJECT:
+        return "the subject of the hub's restore commit"
+    found = [line for line in str(message).split("\n") if GIFT_LINES.match(line)]
+    if not found:
+        return None
+    gift = re.fullmatch(rf"{SKILL_GIFT_TRAILER}: ({lifecycle.SKILL_AGENT})/({lifecycle.SKILL_NAME})", found[0])
+    if len(found) == 1 and gift and author is None and message == skill_gift_message(*gift.groups()):
+        return None
+    return f"a line that starts with {found[0].split(':', 1)[0]}:"
 
 
 def commit_kit_file(path, data, message, more=None, author=None, allow=None, check=None, pushing=None):
@@ -51266,7 +52844,8 @@ def commit_kit_file(path, data, message, more=None, author=None, allow=None, che
     (write_knowledge); the owner's own writes leave it out. allow: the paths this write may touch, CONFIG_FILES by
     default — an agent's knowledge write passes KNOWLEDGE_WRITE, which is knowledge/ without the owner's own files.
     check: called with the revision the commit is made on, once that revision is final; it raises to refuse the write
-    (seen_check). The ref moves only from that revision, so nothing can land between the check and the commit. Each
+    (seen_check). The ref moves only from where the write found it (that revision, or a set-back of the ref below it
+    that the write takes forward), so nothing can land between the check and the commit. Each
     file goes in whatever a .gitignore says: `allow` is the rule for the paths of a write. kit_names refuses a name that
     git would not keep as it is given.
 
@@ -51311,6 +52890,10 @@ def commit_kit_file(path, data, message, more=None, author=None, allow=None, che
     landed, RELEASE_LANDS, or KIT_BUSY. A write whose bytes the ref holds already makes no commit and returns the
     revision. An origin that is no bare repository of this machine gets the commit by a push from the hub checkout, in
     whose repository it is made then (kit_push)."""
+    refused = commit_message_refusal(message, author)
+    if refused:
+        raise Refusal(500, f"the hub refused its own commit message, which holds {refused}: only the hub's restore "
+                           f"commit and the owner's gift of a skill write such a line. Nothing was written")
     writes = {path: data, **(more or {})}
     for one in writes:
         # a removal of a file that a fleet held before a copy's key names were refused (CONFIG_PLACES): the owner's
@@ -51321,7 +52904,9 @@ def commit_kit_file(path, data, message, more=None, author=None, allow=None, che
                                "owner's knowledge, and nothing else")
     if not KIT._is_owned():
         if not LOCK._is_owned():
-            with KIT:                   # an agent's knowledge or skill, a task's output: after a write in its turn
+            # an agent's knowledge or skill, a task's output: after a write in its turn, as the one open write, so that
+            # a writer of LOCK alone (the tick) is refused meanwhile (kit_flight)
+            with KIT, kit_flight():
                 return commit_kit_file(path, data, message, more, author, allow, check, pushing)
         if kit_flying():                # LOCK alone never waits for KIT: refused, before it reads or writes anything
             raise KitFault(409, KIT_BUSY_RESTORE if FLIGHT["restore"] else KIT_BUSY)
@@ -51390,6 +52975,22 @@ def kit_commit(writes, message, author, allow, check, pushing):
             code, remote, _ = git_kit("rev-parse", f"origin/{branch}")
             if code != 0:
                 raise Refusal(409, f"origin has no {branch} ref: the hub's configuration ref is missing")
+        # Another writer's commits get the hub's restore commit first (kit_put_back), and the write goes on from it.
+        # Not on the code branch of a hub before the split of 17 October 2026, which the developers push: there such a
+        # commit refuses the write, as below.
+        # a ref set back onto an older commit of the hub's own line: each commit between is the hub's own or handled
+        # (outside_commits: another writer's commit below a restore that the checkout took in is handled; a commit
+        # made by hand in this checkout is neither, and refuses the write as before)
+        behind = remote != rev and git_kit("merge-base", "--is-ancestor", remote, rev)[0] == 0 and \
+            outside_commits(remote, rev) == []
+        waiting = None
+        if remote != rev and branch == CONFIG_BRANCH and not behind:
+            remote = kit_put_back(branch, rev, remote)
+        elif branch == CONFIG_BRANCH:
+            # a ref set back onto the checkout's commit or below it, under the hub's own write W that waits on the
+            # ref: W comes into the checkout first, under LOCK below, so the write's commit carries it back (Door's
+            # readers, round 10)
+            waiting = kit_waiting(rev)
         # The hub's own write, whose ref move landed and whose steps after it never ran, is taken back before anything
         # else.
         if remote != rev and remote == kv_get(KIT_PUSHED) and \
@@ -51404,7 +53005,17 @@ def kit_commit(writes, message, author, allow, check, pushing):
             if code != 0:
                 raise Refusal(409, f"origin has no {branch} ref: the hub's configuration ref is missing")
         with kit_lock():    # the take-in moves the checkout, which moves only under LOCK
-            if remote != rev:
+            if waiting and waiting != rev:
+                # the checkout moves where move_kit(remote) moves it below: under LOCK, never in an unlocked owner
+                # command's git with no lock held (my reader and Door's readers of round 11)
+                problem = move_kit(waiting)
+                if problem:
+                    raise KitFault(409, f"the hub could not take in its own commit {waiting[:12]}, which a set-back of "
+                                        f"origin/{branch} left out: {problem}")
+                rev, behind = kit_revision(fresh=True), True
+            # A ref that another writer set back onto an older commit of the hub's own line is behind the checkout: the
+            # write goes on, and its commit is a fast-forward of that ref, which strands no checkout.
+            if remote != rev and not (branch == CONFIG_BRANCH and behind):
                 ahead = git_kit("merge-base", "--is-ancestor", rev, remote)[0] == 0
                 sent = False
                 if not (ahead and same_code(rev, remote)):
@@ -51414,12 +53025,30 @@ def kit_commit(writes, message, author, allow, check, pushing):
                                                                   else "lacks commits that the hub has"))
                     if release_applying():
                         raise KitFault(409, RELEASE_LANDS)
+                else:
+                    # `others`, not `outside`: that is this write's own flag of a write with no LOCK, which the finally
+                    # reads to give the flight back
+                    others = outside_commits(rev, remote)
+                    if others is None:
+                        raise KitFault(502, f"git could not list the commits of origin/{branch} after {rev[:12]}. "
+                                            f"Nothing was written")
+                    if others and branch == CONFIG_BRANCH:      # a commit that came after the restore above (an undo
+                        raise KitFault(409, f"origin/{branch} holds commits that this hub did not make "  # between)
+                                            f"({commits_words(others)}) that came while it wrote. Nothing was "
+                                            f"written: the next write puts the hub's own files back over them")
+                    if others:          # on the code branch of a hub from before the split
+                        raise Refusal(409, f"origin/{branch} holds commits that this hub did not make "
+                                           f"({commits_words(others)}), on the branch {branch} that this hub writes, "
+                                           f"so the hub takes none of them in. Nothing was written. What clears it is "
+                                           f"the move of this hub onto the configuration ref: sh config-ref.sh in its "
+                                           f"checkout")
                 problem = move_kit(remote)
                 if problem:
                     raise Refusal(409, f"the hub could not take in origin/{branch}: {problem}")
                 rev = kit_revision(fresh=True)
                 if rev != remote:
                     raise Refusal(409, f"the hub checkout did not reach origin/{branch}")
+                kit_restore_settle(remote)  # a pending restore that it took in is recorded (Door's readers of round 8)
                 if sent:
                     # The hub's process still runs the code before it: new sessions wait from here, as for a release
                     # that a look found (release_holds_starts), and the look puts it in place at the first tick that
@@ -51433,22 +53062,32 @@ def kit_commit(writes, message, author, allow, check, pushing):
                                      allow is not None)
             same = commit is None
             if not same:
-                if fleet:           # before the move: one that lands with no answer is the hub's own all the same
+                if pushing:         # a restore keeps the commit before the move (config_keyed_restoring),
+                    pushing(commit, "pushing")      # first: a fault there leaves no mark of a commit never moved
+                # before the move: one that lands with no answer is the hub's own all the same (KIT_OWN), which the
+                # next write takes back (KIT_PUSHED, a write of team.json or a profile) or takes in
+                kit_mark_own(commit)
+                if fleet:
                     with area("quiet"):
                         kv_set(KIT_PUSHED, commit)
-                if pushing:         # a restore keeps the commit before the move (config_keyed_restoring)
-                    pushing(commit, "pushing")
                 if bare:
                     try:
-                        kit_ref_move(bare, branch, commit, rev)
+                        # from where the write found the ref: the checkout's commit, or a set-back of the ref below it
+                        # (behind), which the move takes forward
+                        kit_ref_move(bare, branch, commit, remote)
                     except KitFault:
                         # update-ref moved nothing, or its answer was lost after the move: only git's own word that the
-                        # ref lacks the commit tells a restore that it did not land
-                        if pushing and kit_ref_lacks(bare, branch, commit):
-                            pushing(commit, "rejected")
+                        # ref lacks the commit tells a restore that it did not land, and takes its marks back (Door's
+                        # readers of round 12)
+                        if kit_ref_lacks(bare, branch, commit):
+                            if pushing:
+                                pushing(commit, "rejected")
+                            kit_unmark_own(commit)
+                            with area("quiet"):
+                                q("DELETE FROM kv WHERE k=? AND v=?", (KIT_PUSHED, commit))
                         raise
                 else:
-                    kit_ref_push(url, branch, commit, pushing)
+                    kit_write_push(url, branch, commit, pushing)
         except subprocess.TimeoutExpired:
             raise KitFault(502, "git did not answer in time")
         fetched = same or git_kit("fetch", "-q", "origin", timeout=60)[0] == 0
@@ -51473,19 +53112,28 @@ def kit_commit(writes, message, author, allow, check, pushing):
                 FLIGHT["thread"] = flown
 
 
-def kit_ref_push(url, branch, commit, pushing):
+def kit_write_push(url, branch, commit, pushing):
     """The write's commit, made in the hub checkout's own repository, pushed to an origin that is no bare repository of
-    this machine (kit_push), as a fast-forward of the configuration ref."""
+    this machine (kit_push), as a fast-forward of the configuration ref, with GIT_OWN_SETTINGS (no pre-push hook) and
+    the receive-pack guard of a local origin (git_receive_pack). A push that git refused, and whose ref lacks the
+    commit, takes its marks back (kit_mark_own, KIT_PUSHED)."""
     program = kit_git()[0]
-    code, said, err = kit_push([program, "-C", kit_dir(), "push", "--porcelain", "-q", url,
-                                f"{commit}:refs/heads/{branch}"])
+    code, said, err = kit_push([program, "-C", kit_dir(), *GIT_OWN_SETTINGS, "push", *git_receive_pack(url),
+                                "--porcelain", "-q", url, f"{commit}:refs/heads/{branch}"])
     if code == 0:
         return
     # git's status line of this branch alone (stdout): a hook's words, a path, a tag beside it are no refusal of it
     status = "\n".join(line for line in said.split("\n") if line.startswith("!\t") and
                        line.split("\t")[1:2] == [f"{commit}:refs/heads/{branch}"])
-    if pushing and status and kit_ref_lacks(url, branch, commit):
+    lacks = bool(status) and kit_ref_lacks(url, branch, commit)
+    if pushing and lacks:
         pushing(commit, "rejected")     # the push ended, git refused it, and git says the ref lacks it
+    if status and (lacks or not os.path.isdir(url) and kit_fetched_lacks(commit, branch)):
+        # git refused it with an answer, and the ref does not hold it: it never landed, so its marks go (Door's readers
+        # of round 12); an origin that is no folder here, after a fetch of it
+        kit_unmark_own(commit)
+        with area("quiet"):
+            q("DELETE FROM kv WHERE k=? AND v=?", (KIT_PUSHED, commit))
     told = (status + "\n" + err).strip()
     if "[remote rejected]" in status and "cannot lock ref" not in told:
         raise Refusal(409, "the push failed: " + told[-200:])   # the remote refused it: final
@@ -51589,15 +53237,25 @@ def pool_default_keep_seed(t0):
     rev = kit_revision(fresh=True) if not kv_get(POOL_KEPT_SEEDED) else None
     if not rev:
         return
+    # only the hub's own commits (kit_own_commits, the floor's too): another writer's commit with the subject kept a
+    # resource as the owner's for good (Door's readers of round 12). With the floor's commits unread, the seed waits
+    # for the next pass and sets no mark: its mark with nothing kept lost the owner's "Only you" of before for good
+    # (my reader of rounds 13 and 14)
+    own = kit_own_commits()
+    if own.unread:
+        POOL_KEPT_TRIED["start"] = False
+        return
     try:
-        out = subprocess.run(["git", "-C", kit_dir(), "log", "--format=%s", rev, "--", "team.json"],
-                             capture_output=True, text=True, timeout=30)
+        out = subprocess.run([*GIT_PLAIN, "-C", kit_dir(), "log", "-z", "--encoding=none", "--format=%H%x1f%ae%x1f%s",
+                              rev, "--", "team.json"],      # a subject of another encoding stops no start (Door, r11)
+                             capture_output=True, text=True, errors="surrogateescape", timeout=30, env=git_who_env())
     except (OSError, subprocess.TimeoutExpired):
         return
-    if out.returncode != 0:
+    records = lifecycle.log_records(out.stdout) if out.returncode == 0 else None
+    if records is None:
         return
-    said = {line[len(STANDING_SUBJECT):].strip() for line in out.stdout.splitlines()
-            if line.startswith(STANDING_SUBJECT)}
+    said = {words[len(STANDING_SUBJECT):].strip() for commit, _, words, _ in records
+            if commit in own and words.startswith(STANDING_SUBJECT)}
 
     def change(team):
         pool, kept = dict(team.get("resources") or {}), False
@@ -61283,7 +62941,8 @@ def seen_check(key, path, need_read=False):
             base = was if code == 0 and was else "-"
         if (held or "-") == base:
             return
-        code, last, _ = git_kit("log", "-1", "--format=%h %an: %s", rev, "--", path)
+        code, last, _ = git_kit("log", "-1", "--encoding=none", "--format=%h %an: %s", rev, "--", path,
+                                errors="replace")       # words for the agent: another writer's need not be UTF-8
         raise KitMoved(path, held, base, seen is not None or bool(start), last if code == 0 else "")
     return check
 
@@ -69706,7 +71365,7 @@ def t_write_knowledge(agent, a):
                         f"write would pass it ({room // 1024} KiB). Ask your requester: a file that nothing needs any "
                         f"more is the owner's to delete.")
     where, trailers = save_where(agent)
-    message = (f"{agent} changed {path}: {why}\n\n"
+    message = (f"{agent} changed {path}: {CONTROL.sub(' ', why)}\n\n"     # no control character in a message
                f"Written {where}. An agent writes the fleet's shared knowledge files, directly and without asking; it "
                f"never writes the owner's own files. A fact with no repository "
                f"has no other home, and a loop that asks for approval of each fact is not a loop. The owner reads "
@@ -70021,7 +71680,7 @@ def t_write_skill(agent, a):
             raise ToolError(f"A SKILL.md is at most {SKILL_MD_MAX // 1024} KiB with its front matter. Say the steps in "
                             f"fewer words, or put a long part in a file beside it.")
         content.update({folder + p: body.encode() for p, body in (files or {}).items()})
-        if "SKILL.md" not in have and len(skill_rows(kit_dir(), agent)) >= SKILLS_MAX:
+        if "SKILL.md" not in have and len(kit_skill_rows(agent)) >= SKILLS_MAX:
             raise ToolError(f"You have at most {SKILLS_MAX} skills. Retire one that you wrote and that no job needs "
                             f"any more (retire=true), or fold two of yours that do the same job into one.")
         guard(agent, why, description, text, *(files or {}), *(files or {}).values())
@@ -70126,7 +71785,9 @@ def skills_listed(agent):
     if listed is None:                  # another reader's clear can come between a test of the key and its read
         if len(SKILLS_LISTED) > 256:
             SKILLS_LISTED.clear()
-        listed = skills_text(kit_dir(), agent)
+        # the hub's own checkout reads Fleet-Passed lines from its record of its restores (Release's readers)
+        listed = skills_text(kit_dir(), agent, carrier=kit_restores().__contains__, passed=kit_passed(),
+                             env=git_who_env(), settings=GIT_OWN_SETTINGS)  # as kit_skill_rows (my reader, r17)
         # Kept only with the gift marks of that commit (lifecycle.skill_marks_at keeps no failed read): a list that
         # git could not mark is read again at the next start, as a helper's start reads it each time.
         if not listed or (os.path.realpath(kit_dir()), rev) in lifecycle.SKILL_MARKS:
@@ -70139,7 +71800,7 @@ def skill_marks_warm():
     (lifecycle.skill_marks_at), so that the first start text after it, which can run under LOCK in admit_task's
     transaction, reads only the commits after that one and not the whole history of skills/."""
     try:
-        skill_rows(kit_dir(), gifts=True)
+        kit_skill_rows(gifts=True, carrier=kit_restores().__contains__, passed=kit_passed())
     except Exception:           # a fault here stops no start: the first start text reads the marks itself
         print_fault()
 
@@ -70166,18 +71827,23 @@ def skills_start_text(agent, stable):
 
 def skill_commits():
     """{(agent, name): its newest commit} of every skill of the hub checkout's history: the commit, its time, and the
-    task and outside reads that its own trailers name (skill_message), or None where it names none."""
-    code, out, _ = git_kit("log", "-n", "2000", "--format=%x1e%H%x1f%ct%x1f%B%x1f", "--name-only", "HEAD", "--",
-                           SKILLS + "/")
-    found = {}
-    for chunk in (out.split("\x1e") if code == 0 else []):
-        parts = chunk.split("\x1f")
-        if len(parts) != 4 or not parts[1].strip().isdigit():
+    task and outside reads that its own trailers name (skill_message), or None where it names none. git's own records
+    (log -z with --raw: a NUL between two commits and around each path, lifecycle.log_records), so no message or file
+    name forges another commit's record; both sides of a merge (--full-history); another writer's text need not be
+    UTF-8 (Door's readers of round 8)."""
+    code, out, _ = git_kit("log", "-z", "--encoding=none", "-n", "2000", "--full-history",
+                           "--format=%H%x1f%ct%x1f%B%x1f", "--raw", "--no-renames", "--no-abbrev", "HEAD", "--",
+                           SKILLS + "/", errors="surrogateescape")
+    restores = kit_restores()
+    found, own = {}, kit_own_commits(restores)
+    for commit, at, body, raw in ((lifecycle.log_records(out) or []) if code == 0 else []):
+        # another writer's, with a time and a task of its own making (Door's readers of round 10), or a restore of the
+        # hub's, which is no skill's work (Door's readers of round 11)
+        if not at.strip().isdigit() or commit not in own or commit in restores:
             continue
-        commit, at, body, names = parts
         lines = dict(re.findall(r"^(Fleet-Task|Fleet-Outside-Reads): (\S+)$", body, re.M))
         reads = lines.get("Fleet-Outside-Reads")
-        for path in names.split("\n"):
+        for path in (line.partition("\t")[2] for line in raw):
             bits = path.strip().split("/")
             if len(bits) >= 4 and bits[0] == SKILLS:
                 one = found.setdefault((bits[1], bits[2]), {
@@ -70185,6 +71851,12 @@ def skill_commits():
                 if reads and reads.isdigit():   # the largest of its commits: a small rewrite never clears the mark
                     one["outside_reads"] = max(one["outside_reads"] or 0, int(reads))
     return found
+
+
+def kit_skill_rows(agent=None, **how):
+    """lifecycle.skill_rows of the hub's checkout, with the hub's own git settings and environment (GIT_OWN_SETTINGS,
+    git_who_env: Door's readers of rounds 15 and 16)."""
+    return skill_rows(kit_dir(), agent, env=git_who_env(), settings=GIT_OWN_SETTINGS, **how)
 
 
 def skills_view(agent=None):
@@ -70197,7 +71869,7 @@ def skills_view(agent=None):
     return [dict(r, **last.get((r["agent"], r["name"]), {"commit": None, "at": None, "task": None,
                                                            "outside_reads": None}),
                  given=None if given is None else given.get((r["agent"], r["name"]), False))
-            for r in skill_rows(kit_dir(), agent)]
+            for r in kit_skill_rows(agent)]
 
 
 def skill_remove(agent, name):
@@ -70770,8 +72442,19 @@ def skill_took_last(agent, name, rev):
     """True when the newest commit of the skill's folder at rev is the owner's take of the agent's own copy
     (skill_take_subject): the gift after it replaced that copy, whether it landed in the same call or in a later one.
     False for a revision that has no commit of the folder, and where git cannot say (a first commit has no parent)."""
-    code, out, _ = git_kit("log", "-1", "--format=%ae%x1f%s", rev, "--", f"{SKILLS}/{agent}/{name}/")
-    return code == 0 and out.split("\x1f") == [SKILL_GIFT_MAIL, skill_take_subject(agent, name)]
+    code, out, _ = git_kit("log", "-z", "--encoding=none", "-1", "--format=%H%x1f%ae%x1f%s", rev, "--",
+                           f"{SKILLS}/{agent}/{name}/", errors="surrogateescape")    # git's own record (Door, round 8)
+    found = (lifecycle.log_records(out) or []) if code == 0 else []
+    if not (len(found) == 1 and found[0][1:3] == [SKILL_GIFT_MAIL, skill_take_subject(agent, name)]):
+        return False
+    # and a commit of the hub's own: another writer's commit with the owner's mail and the take's subject is no take
+    # (Door's readers of rounds 13 and 14); with the floor's commits unread no answer (my reader of rounds 15 and 16)
+    own = kit_own_commits()
+    if found[0][0] in own:
+        return True
+    if own.unread:
+        raise Refusal(503, code="revision_unreadable")
+    return False
 
 
 def skill_gift_line(gift, task=False):
@@ -70835,7 +72518,11 @@ def skills_given(rev):
     the agent's own with the same bytes under that agent and name reads as given, which is the safe side for the
     owner's words. The trailer is read here and not by git log --grep, so no git setting of the hub's user
     (grep.patternType) can hide a gift; --topo-order puts each gift before the rename that carries it, whatever the
-    shape of the history. No table, and no step in the rename.
+    shape of the history. No table, and no step in the rename. A commit that a restore commit of the hub's names in a
+    Fleet-Passed trailer gives nothing (kit_restore): those trailers come from a read with no path and fixed strings
+    (lifecycle.SKILL_PASSED_LOG), since the read of skills/ does not show a restore that leaves skills/ as it was, and
+    only from a commit of the hub's own record of its restores (kit_restores): a line in any other commit, of an agent,
+    a person or another writer, names nothing.
 
     Kept for the last SKILLS_GIVEN_KEPT revisions read (write_skill, the owner's view and a gift each read a fresh
     one): a new revision reads only the commits after the revision read last, from its marks, and the whole history
@@ -70852,10 +72539,26 @@ def skills_given(rev):
     marks, span = set(), rev
     if known and git_kit("merge-base", "--is-ancestor", base, rev)[0] == 0:
         marks, span = set(known[0]), f"{base}..{rev}"
-    code, out, _ = git_kit(*SKILL_GIFT_LOG, span, "--", SKILLS + "/", timeout=60)
-    if code != 0:
+
+    restores, spans = kit_restores(), {}
+
+    def records(span, log):             # lifecycle.log_records of one read, with the ids of its span
+        if span not in spans:
+            code, out, _ = git_kit("rev-list", span, timeout=60)
+            spans[span] = set(out.split()) if code == 0 else None
+        code, out, _ = git_kit(*log, span, *([] if log is lifecycle.SKILL_PASSED_LOG else ["--", SKILLS + "/"]),
+                               timeout=60, errors="surrogateescape")
+        return lifecycle.log_records(out, spans[span]) if code == 0 and spans[span] is not None else None
+    passed = lifecycle.skill_passed(records(span, lifecycle.SKILL_PASSED_LOG), restores.__contains__)
+    if passed and span != rev:          # a restore of the hub's names a commit whose gift the marks of before can hold
+        marks, span = set(), rev
+        passed = lifecycle.skill_passed(records(span, lifecycle.SKILL_PASSED_LOG), restores.__contains__)
+    found = records(span, SKILL_GIFT_LOG)
+    if found is None or passed is None:
         return None
-    skill_gift_marks(out, marks)        # the one copy of the rule: the start list reads it too (skill_rows)
+    # the one copy of the rule: the start list reads it too (skill_rows); and each commit that a restore of the hub's
+    # named, from the hub's record (kit_passed)
+    skill_gift_marks(found, marks, passed | kit_passed())
     code, out, _ = git_kit("ls-tree", "-r", "-d", "-z", rev, "--", SKILLS + "/")
     if code != 0:
         return None
@@ -74588,11 +76291,17 @@ def profile_order_land():
     except (ValueError, TypeError, KeyError):       # a mark that cannot be read names no order: nothing to record
         kv_set(PROFILE_ORDER_MAKING, None)
         return
-    code, out, _ = git_kit("log", "--reverse", "--format=%H %s", f"{rev0}..{rev}", "--",
-                           *(f"profiles/{n}.md" for n in moves))
+    # git's own records (log -z: a NUL between two commits, which no subject holds), and only the hub's own commits: a
+    # subject with a line break of its own forged "<id> <subject>", and the order was recorded as landed on another
+    # writer's commit (Door's readers of round 8)
+    code, out, _ = git_kit("log", "-z", "--encoding=none", "--reverse", "--format=%H%x1f%ae%x1f%s", f"{rev0}..{rev}",
+                           "--", *(f"profiles/{n}.md" for n in moves), errors="surrogateescape")
     if code != 0:
         return
-    said = [line.partition(" ")[::2] for line in out.splitlines()]
+    own, records = kit_own_commits(), lifecycle.log_records(out)
+    if records is None or own.unread:   # the floor's commits unread: the next pass (my reader, rounds 13-14)
+        return
+    said = [(commit, words) for commit, _, words, _ in records if commit in own]
     at = next((i for i, (_, words) in enumerate(said) if words == subject), None)
     commit = None if at is None or any(words == f'Revert "{subject}"' for _, words in said[at + 1:]) else said[at][0]
     if commit:
@@ -75247,12 +76956,18 @@ def team_plan_commit_of(nid, known=None):
     if not rev:
         raise passing
     head = team_plan_head(nid, plan["digest"])
+    own = kit_own_commits()             # only the hub's own commits name or undo a plan (Door's readers of round 8)
+    if own.unread:                      # the floor's commits unread: no "not made" on that (my reader, rounds 13-14)
+        raise passing
     if known is None:
-        code, out, _ = git_kit("log", "-n", "500", "--format=%H%x00%s", rev)
+        code, out, _ = git_kit("log", "-z", "--encoding=none", "-n", "500", "--format=%H%x1f%ae%x1f%s", rev,
+                               errors="surrogateescape")
         if code != 0:
             raise passing
-        known = next((h for h, subject in (line.split("\0", 1) for line in out.split("\n") if "\0" in line)
-                      if subject.startswith(head)), None)
+        records = lifecycle.log_records(out)
+        if records is None:
+            raise passing
+        known = next((h for h, _, subject, _ in records if h in own and subject.startswith(head)), None)
         if known is None:
             return None
     else:
@@ -75261,12 +76976,17 @@ def team_plan_commit_of(nid, known=None):
             return None                 # not on the ref as it stands, or the ref has no such commit any more
         if code != 0:
             raise passing               # a git fault or a timeout says nothing about the plan
-    code, out, _ = git_kit("log", "--format=%s", f"{known}..{rev}")
+    code, out, _ = git_kit("log", "-z", "--encoding=none", "--format=%H%x1f%ae%x1f%s", f"{known}..{rev}",
+                           errors="surrogateescape")
     if code != 0:
         raise passing
+    records = lifecycle.log_records(out)
+    if records is None:
+        raise passing
+    subjects = [subject for h, _, subject, _ in records if h in own]
     # each revert in the chain since it turns the plan off or on again: the hub's undo, a person's undo of that
     # undo, the hub's undo of that one, ... A revert of a revert says Reapply since git 2.43, and Revert "Revert before
-    flips = sum(bool(re.match(r'(?:(?:Revert|Reapply) ")+' + re.escape(head), x)) for x in out.split("\n"))
+    flips = sum(bool(re.match(r'(?:(?:Revert|Reapply) ")+' + re.escape(head), x)) for x in subjects)
     return None if flips % 2 else known
 
 
@@ -85016,8 +86736,8 @@ def check_rules(value):
 def kit_blob(obj):
     """The exact bytes of one object of the hub checkout, or None."""
     try:
-        r = subprocess.run(["git", "-C", kit_dir(), "cat-file", "blob", obj], capture_output=True, timeout=30,
-                           stdin=subprocess.DEVNULL)
+        r = subprocess.run([*GIT_PLAIN, "-C", kit_dir(), "cat-file", "blob", obj], capture_output=True, timeout=30,
+                           stdin=subprocess.DEVNULL, env=git_who_env())
     except (OSError, subprocess.TimeoutExpired):
         return None
     return r.stdout if r.returncode == 0 else None
@@ -89669,6 +91389,9 @@ def tick():
     step(refused_args_sweep, when=(REFUSED_ARGS_DUE, (REFUSED_ARGS_UNTIL, REFUSED_ARGS_SWEPT)))
     step(action_runs_sweep, t0)         # D143: the run hashes of customers' words, ACTION_RUNS_DAYS after their call
     step(release_sweep, t0)             # owner feature releases: the automatic poll, when the owner opted in
+    step(kit_outside_sweep, t0)         # another writer's commits on the configuration ref, in a thread of its own
+    # the release control state that the control signer did not take yet, on a hub that has one (no LOCK: a thread)
+    step(control_sign_sweep, t0, free=True)
     step(teams_sweep, t0)               # Founderizer for Teams: the package of the code that runs (design 2, 3.5)
     step(names_sweep, t0)               # devops task 1.1: the Tailscale names, when the start found none
     # AUTONOMY.md P6: what was written since the last pass, into the history, one transaction of LOCK at a time
@@ -90257,6 +91980,12 @@ class KitRace(KitFault):
     and then answers it as the KitFault 409 of before."""
 
 
+class KitLater(KitFault):
+    """kit_put_back's refusal of a write that holds LOCK while another writer's commits wait for the restore, which the
+    minute's look makes with no LOCK: a fault that passes by itself within a minute, and that a count of tries ends
+    only when it stays (mac_setup_add, as for any KitFault)."""
+
+
 def refusal_why(message, why, **extra):
     """A 409 with the words of before and `why`, a list of codes that the app reads in place of the words (owner
     feature hub_shared). It is a Refusal and not a Conflict: a caller that catches Conflict takes it for a team.json
@@ -90355,7 +92084,8 @@ def knowledge_git_entries():
     global KNOWLEDGE_CACHE
     repo = CFG.get("artifact_repo", os.path.dirname(os.path.abspath(__file__)))
     def git(*args):
-        return subprocess.run(["git", "-C", repo, *args], check=True, capture_output=True, timeout=5).stdout
+        return subprocess.run([*GIT_PLAIN, "-C", repo, *args], check=True, capture_output=True, timeout=5,
+                              env=git_who_env()).stdout
     try:
         commit = head_commit(repo) or git("rev-parse", "HEAD").decode("ascii").strip()      # no process, mostly
         key, cached = (repo, commit), KNOWLEDGE_CACHE       # one read: another reader can store its own meanwhile
@@ -91319,8 +93049,8 @@ def knowledge_text(entry):
                 return None
     repo = CFG.get("artifact_repo", os.path.dirname(os.path.abspath(__file__)))
     try:
-        return subprocess.run(["git", "-C", repo, "cat-file", "blob", f"{entry['commit']}:{entry['path']}"], check=True,
-                              capture_output=True, timeout=5).stdout.decode("utf-8")
+        return subprocess.run([*GIT_PLAIN, "-C", repo, "cat-file", "blob", f"{entry['commit']}:{entry['path']}"],
+                              check=True, capture_output=True, timeout=5, env=git_who_env()).stdout.decode("utf-8")
     except (OSError, UnicodeError, subprocess.SubprocessError):
         return None
 
@@ -91790,8 +93520,8 @@ def task_artifacts(task):
 
     def git(*args):
         try:
-            return subprocess.run(["git", "-C", repo, *args], check=True, capture_output=True,
-                                  timeout=5).stdout
+            return subprocess.run([*GIT_PLAIN, "-C", repo, *args], check=True, capture_output=True,
+                                  timeout=5, env=git_who_env()).stdout
         except (OSError, subprocess.SubprocessError):
             raise ArtifactError(503, "committed output is unavailable") from None
 
@@ -91966,10 +93696,190 @@ def kit_dir():
     return os.path.dirname(os.path.abspath(team))
 
 
-def git_kit(*args, timeout=30, folder=None):
+# The settings of each git call of the hub's (git_kit, git_plain_run, git_who and the clones of its commit work),
+# over every gitconfig: no hook runs (a hooks path or a template's hooks: a pre-commit hook added files to the index
+# and prepare-commit-msg a Fleet-Given line to the message of a commit that the hub marks as its own), no fsmonitor
+# program runs, and no signing makes a commit or a push ask or fail (Door's readers of rounds 13 and 14; push.gpgSign:
+# reader 2 of 80b8964ed, SHOULD 1). No automatic gc or maintenance runs after a fetch, a merge or a commit (its
+# gc.recentObjectsHook is a program of the repository's config), and no core.alternateRefsCommand runs at a fetch,
+# which reads the refs of an alternate of the checkout's objects (both readers of 80b8964ed): the hub packs its
+# checkout and its bare origin itself (kit_pack_later).
+# The rule that these settings keep is the one of SECURITY.md: no gitconfig of the hub's OS user (its ~/.gitconfig,
+# ~/.config/git/) changes what the hub's git runs or writes. The checkout's own config (.git/config) and the bare
+# origin's are outside it: a party that can write them can write the checkout, the origin and the hub's records too,
+# which changes what the hub runs in any case, and git runs programs of that config that no setting turns off
+# (remote.origin.uploadpack at each fetch, a filter driver, an include). These settings turn off there too what costs
+# nothing to turn off, so that such a program runs at fewer of the hub's calls; the hub still fetches with the
+# checkout's remote.origin.uploadpack.
+GIT_OWN_SETTINGS = ("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=", "-c", "commit.gpgSign=false",
+                    "-c", "push.gpgSign=false",
+                    "-c", "log.showSignature=false",    # no gpg lines in a -z read (my reader of rounds 15 and 16)
+                    "-c", "core.attributesFile=/dev/null",  # read even with no gitconfig (Door's readers, r17-18)
+                    "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-c", "core.alternateRefsCommand=true")
+# git's own objects for a read with no git_kit (no ref of `git replace` in the checkout gives another: Door, round 10),
+# with the hub's own settings, and env=git_who_env() at each call (my reader of rounds 15 and 16)
+GIT_PLAIN = ("git", "--no-replace-objects", *GIT_OWN_SETTINGS)
+
+
+def git_who(name, mail):
+    """The -c settings of one commit of the hub's: its author and its committer are `name` and `mail`. git takes
+    author.* and committer.* over user.*, so with user.* alone an author.email in the gitconfig of the hub's own OS
+    user, which a session of that user can write, changed the author of every commit of the hub's: an agent's write
+    could carry the owner's mail (owner@fleet.invalid), the owner's gift the restore's (Release's readers of round
+    12). Each commit of the hub's takes them: commit_kit_file, kit_restore and undo_kit_push; and GIT_OWN_SETTINGS."""
+    return [*GIT_OWN_SETTINGS, *(arg for key in ("user", "author", "committer")
+                                 for arg in ("-c", f"{key}.name={name}", "-c", f"{key}.email={mail}"))]
+
+
+GIT_WHO_VARIABLES = frozenset({"GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
+                               "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
+                               "GIT_CONFIG_NOSYSTEM", "GIT_TEMPLATE_DIR", "GIT_EXEC_PATH", "GIT_DIR", "GIT_WORK_TREE",
+                               "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                               # the folder of the config, the refs and the objects, under `git -C` too: its
+                               # remote.origin.uploadpack ran at the hub's fetch (reader 2, 3 December)
+                               "GIT_COMMON_DIR",
+                               # a namespace, which the local transport keeps: the hub's fetch read
+                               # refs/namespaces/<name>/refs/heads/<branch> as the origin's ref; and other parents of a
+                               # commit than its own, which outside_commits and merge-base read (reader 1 of 80b8964ed)
+                               "GIT_NAMESPACE", "GIT_GRAFT_FILE", "GIT_SHALLOW_FILE"})
+GIT_CONFIG_PAIR = re.compile(r"GIT_CONFIG_(?:KEY|VALUE)_\d+")
+
+
+def git_who_env():
+    """The environment of each git call of the hub's (git_kit, git_plain_run, its commit work): the hub's own, with
+    none of git's variables of a name or a mail, which win over each -c of git_who, of a setting (GIT_CONFIG_PARAMETERS,
+    GIT_CONFIG_COUNT with its GIT_CONFIG_KEY_n and GIT_CONFIG_VALUE_n: my reader of round 14), of a template or of the
+    folders that git works in; and a gitconfig that only the hub writes: none (GIT_CONFIG_GLOBAL is the null device,
+    GIT_CONFIG_NOSYSTEM). The gitconfig of the hub's own OS user, which a session of that user can write, set hooks,
+    a template, an fsmonitor program, signing and url.insteadOf for the hub's fetches and pushes (Door's readers of
+    rounds 13 and 14). The origin of the hub's checkout is a path of the hub's machine (the installer's form), an
+    address over ssh with what the address and ssh's defaults give (ssh -F /dev/null, or a GIT_SSH_COMMAND that the
+    hub's own service sets), or an https address that needs no credential: an https origin with a credential helper
+    is not supported (SECURITY.md); GIT_TERMINAL_PROMPT=0, as hub.sh sets it."""
+    env = {k: v for k, v in os.environ.items() if k not in GIT_WHO_VARIABLES and not GIT_CONFIG_PAIR.fullmatch(k)}
+    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")     # as hub.sh does
+    env["GIT_NO_LAZY_FETCH"] = "1"      # no object that a repository lacks comes from a promisor remote of its config,
+    #                                     whose remote.<name>.uploadpack is a program (reader 1 of 80b8964ed, M2)
+    env["PATH"] = CODE_PATH     # git, and what git runs (ssh, sh), from the system's folders (Door's readers, r17-18)
+    if "GIT_SSH_COMMAND" not in env and "GIT_SSH" not in env:
+        # ssh with no configuration file of the hub's OS user, which a session of that user can write: no ProxyCommand,
+        # LocalCommand or Match exec runs at the hub's fetch or push (Door's readers of rounds 15 and 16). A
+        # GIT_SSH_COMMAND that the hub's own service sets stays.
+        env["GIT_SSH_COMMAND"] = f"ssh -F {os.devnull}"
+    # safe.directory for the hub's checkout, at the command's own scope (the one that git reads it from beside the
+    # global and system files, which are none now): a checkout of another owner than the one that runs the hub
+    # reads as dubious, as before only through a gitconfig (my reader of rounds 15 and 16)
+    env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="safe.directory", GIT_CONFIG_VALUE_0=kit_dir())
+    return env
+
+
+# A push to a repository that is a path of this machine runs that repository's own hooks in a receive-pack that git
+# starts with none of the pusher's -c settings (the local transport drops GIT_CONFIG_PARAMETERS): the hub's own push
+# to such a repository names a receive-pack with no hooks (Door's readers of rounds 17 and 18), that runs no
+# core.alternateRefsCommand of the repository's config for an alternate of its objects, and that never writes the work
+# tree of a repository that is no bare one (receive.denyCurrentBranch=updateInstead runs its core.fsmonitor and its
+# filters): refuse (reader 2 of the rebase onto main of 3 December, MUST 1 and SHOULD 2: the restore and the
+# set-forward push so). It starts no automatic gc of the repository after the push (receive.autogc: `git maintenance
+# run --auto`, or `git gc --auto` of an older git, runs the gc.recentObjectsHook of the repository's config), and it
+# fetches no object that the repository lacks from a promisor remote of that config (GIT_NO_LAZY_FETCH, in the
+# command itself, so that it holds whatever the transport passes on: its remote.<name>.uploadpack ran at the parse of
+# the ref's old tip): both readers of 80b8964ed. Not over ssh: a host such as a git service takes git-receive-pack
+# alone, and its hooks are its own.
+GIT_RECEIVE_PACK = ("--receive-pack=GIT_NO_LAZY_FETCH=1 git -c core.hooksPath=/dev/null "
+                    "-c core.alternateRefsCommand=true -c receive.denyCurrentBranch=refuse -c receive.autogc=false "
+                    "receive-pack")
+
+
+def git_local_url(url):
+    """True for an address that git reaches on this machine: a path, or file://. An address with "://", or with a
+    colon before its first slash (scp's form, host:repo.git), is another machine's."""
+    url = str(url or "")
+    colon, slash = url.find(":"), url.find("/")
+    return url.startswith("file://") or not ("://" in url or colon > 0 and (slash < 0 or colon < slash))
+
+
+def git_receive_pack(url):
+    """[GIT_RECEIVE_PACK] for a push to `url` on this machine, else []."""
+    return [GIT_RECEIVE_PACK] if git_local_url(url) else []
+
+
+def git_push_guarded(argv):
+    """`argv` of git with GIT_RECEIVE_PACK after its `push`, for a push to an address on this machine (its first
+    argument that is no option)."""
+    if "push" not in argv:
+        return argv
+    at = argv.index("push") + 1
+    url = next((a for a in argv[at:] if not a.startswith("-")), "")
+    return [*argv[:at], *git_receive_pack(url), *argv[at:]]
+
+
+def release_run(argv, timeout=None, cwd=None, input=None, env=None):
+    """releases.Update's runner (`run=`), as releases._run: `input` on the standard input, `env` added, the command in
+    a process group of its own, which its `timeout` ends whole, with releases.TIMED_OUT in its words (timed_out). A git
+    command takes the hub's own settings (GIT_OWN_SETTINGS) and environment (git_who_env, with `env` over it): the
+    release run's clone, checkout, merge, fetch and push, and lifecycle.take's move under it, read the gitconfig of the
+    hub's OS user and ran its hooks (my reader of rounds 15 and 16; Door's readers of rounds 15 and 16, MUST 1). A check
+    (selftest.py, fleet.py verify) runs as releases._run runs it, with `env` and three more over the service's own
+    environment: no gitconfig of the hub's user (GIT_CONFIG_GLOBAL, GIT_CONFIG_NOSYSTEM) and no prompt; it keeps the
+    service's PATH, whose first folder is the user's own (~/.local/bin). The hub's environment gives the merge its
+    author and committer now (no gitconfig of the hub's user reaches it); Release's own piece in releases.py, which is
+    not on main yet, pins them in the merge itself and compares its tree."""
+    timeout = releases.GIT_WAIT if timeout is None else timeout
+    if list(argv[:1]) != ["git"]:
+        # a check (selftest.py, fleet.py verify) runs git too (verify's git status): no gitconfig of the hub's user,
+        # and no prompt, for it either (Door's readers of rounds 17 and 18: an fsmonitor there ran at each release run)
+        return releases._run(argv, timeout=timeout, cwd=cwd, input=input,
+                             env={**(env or {}), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+                                  "GIT_TERMINAL_PROMPT": "0"})
+    argv = git_push_guarded(["git", *GIT_OWN_SETTINGS, *argv[1:]])
     try:
-        r = subprocess.run(["git", "-C", folder or kit_dir(), *args], capture_output=True, text=True, timeout=timeout,
-                           stdin=subprocess.DEVNULL)
+        proc = subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
+                                env={**git_who_env(), **(env or {}), "GIT_NO_REPLACE_OBJECTS": "1"},
+                                start_new_session=True)
+    except (OSError, subprocess.SubprocessError) as e:
+        return 1, "", str(e)[:300]
+    try:
+        out, err = proc.communicate(input, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            proc.kill()
+        try:
+            proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass                    # a process that left the group holds the output: the step ends all the same
+        return 1, "", f"git {releases.TIMED_OUT} {timeout} seconds"
+    return proc.returncode, (out or "").strip(), (err or "").strip()
+
+
+def git_plain_run(argv, timeout=20, cwd=None):
+    """lifecycle's runner (lifecycle._run) for the hub's own calls of lifecycle's git code (may_take, keep_floor,
+    restore_folded): the same, with git's own objects (GIT_NO_REPLACE_OBJECTS), as git_kit (Door's readers of round
+    11), and a name that is not UTF-8 read with surrogateescape, as lifecycle._run (my reader of round 12); with the
+    hub's own settings and environment (GIT_OWN_SETTINGS, git_who_env: Door's readers of rounds 13 and 14)."""
+    if argv[:1] == ["git"]:
+        argv = ["git", *GIT_OWN_SETTINGS, *argv[1:]]
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, errors="surrogateescape", timeout=timeout, cwd=cwd,
+                           stdin=subprocess.DEVNULL, env={**git_who_env(), "GIT_NO_REPLACE_OBJECTS": "1"})
+        return r.returncode, r.stdout, r.stderr
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 1, "", str(e)
+
+
+def git_kit(*args, timeout=30, folder=None, errors="strict"):
+    """(exit code, output, errors) of one git command in the hub checkout. errors: "surrogateescape" for a read of text
+    that another writer can set (a message, a file name), which need not be UTF-8: a strict read raised and stopped
+    each write (Door's readers of round 7). git's own objects, as lifecycle.skill_rows reads: a ref of `git replace` in
+    the checkout gives no commit another author or message (Door's readers of round 8). The hub's own settings and
+    environment (GIT_OWN_SETTINGS, git_who_env): no gitconfig of the hub's OS user moves its fetches and pushes, or
+    runs a hook or a program at them (Door's readers of rounds 13 and 14)."""
+    try:
+        r = subprocess.run(["git", *GIT_OWN_SETTINGS, "-C", folder or kit_dir(), *args], capture_output=True, text=True,
+                           timeout=timeout, stdin=subprocess.DEVNULL, errors=errors,
+                           env={**git_who_env(), "GIT_NO_REPLACE_OBJECTS": "1"})
     except (OSError, subprocess.TimeoutExpired) as e:
         return 1, "", str(e)
     return r.returncode, r.stdout.strip(), r.stderr.strip()
@@ -92083,6 +93993,399 @@ def kit_revision(fresh=False):
                 _revision_cache.update(at=t0, value=value, folder=folder, kept=turn)
         return value
     return _revision_cache["value"]
+
+
+# **The hub's own word on what a machine runs** (the design "Only the hub's own commits steer a machine", Release, 28
+# November 2026, P1 and P4): a helper follows exactly `config_head`, never the tip of origin's configuration ref, which
+# any writer of the bare repository moves; and before it starts a task it compares its checkout's steering files with
+# `steering`, because the agent's own session can write that checkout. Both are new fields: a helper before them reads
+# neither, and keeps its rule of before.
+CONFIG_HEAD = "config_head"         # in a task's start event (its extra), and in the status answers of both services
+STEERING = "steering"               # in a task's start event only: {path: SHA-256, or null for no file} at config_head
+
+
+def config_head():
+    """The commit at the hub checkout's HEAD now: the tip of the configuration ref that the hub itself runs and serves.
+    Read at each call (kit_revision fresh), never the reading of up to 30 seconds before, so a write that the hub
+    made a moment ago is in it. head_commit reads git's own files, and git replaces each of them whole (a lock file,
+    then a rename), so a read during a write gives the commit before the move or the one after it, never a part of
+    either; git answers where those files do not say it plainly. None when neither gives a whole commit id: the answer
+    then has no field, and a helper keeps its rule of before for that one follow."""
+    head = kit_revision(fresh=True)
+    return head if head and COMMIT_ID.fullmatch(head) else None
+
+
+# **The hub's own commit for root's vault program** (Vault's release read; the ref agreed with Vault and Setup on 3
+# December 2026): root takes a release of vault.py only from the commit of the configuration ref that the hub itself
+# runs (config_head), never from the ref's tip, which any writer of the bare repository moves, and it takes no word from
+# its caller. So the hub serves that commit beside the ref, in the repository that it serves, as KIT_HEAD_REF, and
+# root's keyed fetch takes both in one fetch (vault.PROGRAM_HEAD_REF; on the hub's own machine root reads the hub
+# checkout's HEAD itself).
+KIT_HEAD_REF = "refs/fleet/config-head"
+KIT_HEAD_TURN = threading.Lock()    # one write of it at a time, so each move's write comes after the one before it;
+#                                     move_kit, under LOCK, can wait here for the git calls of the tick's look (at most
+#                                     their limits, on a disk that hangs: reader A's NIT 2 of 0ad26cf1d)
+KIT_HEAD_LOCK_AGE = 60              # seconds from which git's lock of the ref is one that a kill left: update-ref holds
+#                                     it for milliseconds, and only the hub writes the ref, one write at a time
+KIT_HEAD_TOLD = {"said": None,      # the last cause that the log said of a ref that does not name the hub's commit,
+                 "shadows": []}     # and the last names of KIT_HEAD_SHADOWS that it said
+KIT_HEAD_SHADOWS = (f"refs/{KIT_HEAD_REF}", f"refs/tags/{KIT_HEAD_REF}", f"refs/heads/{KIT_HEAD_REF}",
+                    f"refs/remotes/{KIT_HEAD_REF}", f"refs/remotes/{KIT_HEAD_REF}/HEAD")
+#                     what git's short rules (refs.c) try after KIT_HEAD_REF itself: a ref of one of them answers a read
+#                     that names KIT_HEAD_REF while it is missing (reader B's N2 of 696647e44)
+
+
+def kit_head_git(git, env, *args):
+    """One git call of kit_head_served on the served repository (`git`: its git command, with `env`), within
+    CODE_GIT_LIMIT. Its output is text, and a byte that is no UTF-8 (a symbolic ref's target, a path) comes as an escape
+    (backslashreplace), so that no decode raises out of move_kit after its merge (reader B's N4 of a0abf03bf)."""
+    return subprocess.run([*git, *args], capture_output=True, text=True, errors="backslashreplace",
+                          timeout=CODE_GIT_LIMIT, stdin=subprocess.DEVNULL, env=env)
+
+
+def kit_head_read(git, env):
+    """(the commit that KIT_HEAD_REF of the served repository names, or None; the names of KIT_HEAD_SHADOWS that are
+    refs there). The ref is read by its full name alone (for-each-ref, and its line by the exact name): `rev-parse`
+    took a ref of KIT_HEAD_SHADOWS while KIT_HEAD_REF was missing or dangling, and the hub's write from that value
+    then failed for good (reader B's N2 of 696647e44); a ref under it (refs/fleet/config-head/<x>) is no answer
+    either. A symbolic ref answers with the commit that it resolves to, a dangling one with nothing, and a ref to an
+    object that the repository lacks with that object's id."""
+    r = kit_head_git(git, env, "for-each-ref", "--format=%(objectname) %(refname)", KIT_HEAD_REF, *KIT_HEAD_SHADOWS)
+    named = {}
+    for line in r.stdout.splitlines() if r.returncode == 0 else ():
+        value, _, name = line.partition(" ")
+        named[name] = value
+    return named.get(KIT_HEAD_REF), [name for name in KIT_HEAD_SHADOWS if name in named]
+
+
+def kit_head_served():
+    """KIT_HEAD_REF of the bare repository that the hub checkout's origin is (the one that the hub serves, and writes
+    with git's plumbing): a direct ref, never a symbolic one, in a folder refs/fleet of the hub's own, to config_head;
+    what stands in place of it goes first (kit_head_cleared). Written after each move of the checkout
+    (move_kit), once at the hub's start (kit_leftovers_ended), and at the tick's look at the ref (kit_outside_sweep),
+    which finds a move of the checkout outside the hub (hub.sh, a person's fast-forward) and a ref that another writer
+    moved. Only by update-ref from the value that it read just before (none: the ref must not be there), so that no
+    write moves the ref from a value that the hub did not read, with GIT_OWN_SETTINGS and kit_git's environment (no hook
+    of the origin's runs). It is served to each reader of refs/heads/config, by the same route and the same check (a
+    reader with a key over /code/; before step (c) also one with no key there and over git://), and tells such a reader
+    no more than the id of a commit of config's history. It names a commit that the hub runs or ran, not always the
+    newest (reader B's N2 of 0ad26cf1d): after a write that git refused, after a move of the checkout while no hub ran
+    (until the start), in the milliseconds between move_kit's merge and its write, and after a restore (which can name
+    an older commit than the one before). The value is read by the ref's full name (kit_head_read: reader B's N2 of
+    696647e44). A ref of KIT_HEAD_SHADOWS, which a reader that names the ref by git's short rules gets while the ref is
+    missing, is said once in the log and left: it is outside refs/fleet, maybe a branch of another writer's, and the
+    hub's write puts the ref back, which those rules take first.
+
+    A known limit (Vault's condition of 3 December 2026): the ref is only as safe as the hub's own user. A process that
+    runs as that user can point it, and config_head (the hub checkout's HEAD), at a commit of its own, as it can move
+    refs/heads/config: it can write the hub's checkout, its bare repository and its records, so no form of the ref keeps
+    it out (SECURITY.md). The defence is that nothing else runs as the hub's user: os_user_sweep holds an agent that
+    does and tells the manager again while nobody acts, and the hub's health warns with manager_hub_user. Nothing is
+    written where the origin is no bare repository of this machine, or where the hub reads no commit at its HEAD (the
+    ref then stays as it was); and a write that git refuses (an origin that lacks the commit, a lock, a ref that moved
+    after the read) leaves it as it was until the next one. A lock that a kill left goes once it is older than
+    KIT_HEAD_LOCK_AGE. The age is the guard: the look in KIT_PROC (kit_files_held) finds only a process that keeps the
+    file open, and git closes the lock's descriptor once it has written it (reader B's N3 and reader A's NIT 3 of
+    a0abf03bf), so a live write is told by its age alone, which holds because only the hub writes the ref, one write at
+    a time, each within CODE_GIT_LIMIT. Where the system has no KIT_PROC (macOS), an old lock stays, and each write
+    fails until a person removes it, with one line in the log for it (KIT_HEAD_TOLD).
+
+    None, or why the ref does not name the hub's commit now, which the log says once for each cause in a row."""
+    problem = None
+    with KIT_HEAD_TURN:
+        head = config_head()
+        code, url, _ = git_kit("remote", "get-url", "origin")
+        bare = kit_origin_path(url) if code == 0 else None
+        if head is None or not kit_is_bare(bare):
+            return None
+        program, env = kit_git()
+        git = [program, *GIT_OWN_SETTINGS, "--no-replace-objects", "--git-dir", bare]
+        try:
+            problem = kit_head_cleared(bare, git, env, head)
+            if problem:
+                raise KitHeadUnclear(problem)
+            served, shadows = kit_head_read(git, env)
+            told, KIT_HEAD_TOLD["shadows"] = KIT_HEAD_TOLD["shadows"], shadows
+            if shadows and shadows != told:     # left: outside refs/fleet, another writer's, and no read of the hub's
+                print(f"{bare} holds {', '.join(shadows)}, which a reader that names {KIT_HEAD_REF} by git's short "
+                      f"rules gets while {KIT_HEAD_REF} is missing; the hub leaves it, and reads and writes "
+                      f"{KIT_HEAD_REF} by its full name.", flush=True)
+            if served != head:
+                w = kit_head_git(git, env, "update-ref", "--no-deref", "-m", "Fleet hub head", KIT_HEAD_REF, head,
+                                 served or "0" * len(head))
+                if w.returncode != 0:
+                    said = next((line.strip() for line in (w.stderr or w.stdout).splitlines() if line.strip()), "")
+                    problem = (f"the hub could not point {KIT_HEAD_REF} of {bare} at its own commit {head[:12]}: "
+                               f"{said[:300]}")    # git's first line names what stopped it (a lock: its path)
+        except (OSError, subprocess.SubprocessError, KitHeadUnclear) as e:
+            problem = f"the hub could not point {KIT_HEAD_REF} of {bare} at its own commit {head[:12]}: {e}"
+        said, KIT_HEAD_TOLD["said"] = KIT_HEAD_TOLD["said"], problem
+    if problem and problem != said:
+        print(problem, flush=True)
+    return problem
+
+
+class KitHeadUnclear(Exception):
+    """kit_head_cleared could not clear the ref's place: nothing is written."""
+
+
+def kit_head_cleared(bare, git, env, head):
+    """Before kit_head_served reads KIT_HEAD_REF of `bare` (`git`: its git command, with `env`; `head`: the hub's
+    commit): what stands in place of a direct ref in a folder of the hub's own goes, each with one line in the log
+    (reader B's MUST 1 and reader A's SHOULD 1 of 0ad26cf1d). The read resolves the ref, and the hub writes only a value
+    that differs, so each of these stayed for good while the tip was the hub's commit, and from then on the ref followed
+    the tip (another writer's push, the hub's own push before its take-in, a release commit that waits), so that root's
+    vault program could take vault.py from a commit that the hub never runs:
+      - refs/fleet that is no folder of the hub's user: a link (git wrote the ref, and its lock, in the link's target,
+        maybe a folder of another user, which could then set the ref and block each write with a lock) goes as a
+        link, never followed; another kind of file, or another user's folder, goes too;
+      - the ref's own file that is no regular file of the hub's user: a link (one with a target that does not start
+        with refs/ git reads as a plain ref, and `symbolic-ref` does not see it), a FIFO (which held each read until
+        its time limit, under LOCK in move_kit: reader B's N3), a folder;
+      - git's lock of the ref that a kill left (KIT_HEAD_LOCK_AGE, which is the guard: kit_files_held sees only a
+        process that keeps the file open, and git does not once it has written the lock: reader A's NIT 1, reader
+        B's N3 of a0abf03bf), before the next step, which needs that lock (reader A's NIT 1 of 9f83c6263);
+      - a symbolic ref (`git symbolic-ref`). One that resolves becomes a direct ref to `head`, from the value that it
+        resolves to (`update-ref --no-deref`, which takes the ref's own lock alone; a delete also takes
+        packed-refs.lock, which a kill of a delete leaves and nothing of the hub's removes: reader B's N1 of a0abf03bf).
+        A dangling one, which no write from a value can replace, goes (`update-ref --no-deref -d`), and so does one
+        whose replace git refuses (an origin that lacks `head`), so that readers get no ref and not one that follows
+        config's tip (reader A's SHOULD 1 and reader B's N1 of 696647e44). Beside such a packed-refs.lock that delete
+        fails too, and the symbolic ref stays: a dangling one gives no reader a ref, and one that resolves (with an
+        origin that lacks `head` as well) follows config's tip. Its target never changes.
+    None, or why the place cannot be cleared: nothing is written then. Two things stay, on the safe side (the ref lags,
+    or no reader gets one, so root takes no release: reader B's N2 of 9f83c6263): a lock that is no regular file of the
+    hub's user, and a ref file of the hub's user that git cannot read. Each write fails while one stays, with one line
+    in the log for each cause in a row (KIT_HEAD_TOLD: reader B's N2 and reader A's NIT 1 of a0abf03bf). Beside a
+    symbolic ref that resolves, a lock of the ref that stays (one of those, or an old one where there is no KIT_PROC)
+    keeps the symbolic ref too, and the ref then follows config's tip until a person removes the lock, with one line in
+    the log: a symbolic ref there needs the hub's own user, which is the limit of kit_head_served (reader B's N1 of
+    a0abf03bf). The folders above refs/fleet (refs/, the repository's own path) are not looked at: a link there moves
+    refs/heads/config too, which is the configuration ref's own limit (reader B's N1 of 9f83c6263). A repository with
+    reftable has none of these files, and git's own check of a symbolic ref still runs there."""
+    fleet = os.path.join(bare, *KIT_HEAD_REF.split("/")[:-1])
+    loose = os.path.join(bare, *KIT_HEAD_REF.split("/"))
+    mine = os.getuid()
+    for path, kind, right in ((fleet, "folder", stat.S_ISDIR), (loose, "ref file", stat.S_ISREG)):
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            return f"the hub cannot read {path}: {e}"
+        if right(st.st_mode) and st.st_uid == mine:
+            continue
+        if not kit_pack_gone(path):
+            return f"{path} is no {kind} of the hub's own, and the hub cannot remove it"
+        print(f"The hub removed {path}, which was no {kind} of its own (a link, another kind of file or another "
+              f"user's): {KIT_HEAD_REF} is a direct ref in a folder of the hub's.", flush=True)
+    lock = loose + ".lock"
+    try:
+        st = os.lstat(lock)
+    except OSError:
+        st = None                       # no lock, or one that the write's own words then name
+    if st and stat.S_ISREG(st.st_mode) and st.st_uid == mine and time.time() - st.st_mtime > KIT_HEAD_LOCK_AGE:
+        held = kit_files_held([lock])
+        if held is not None and lock not in held and kit_pack_gone(lock):
+            print(f"The hub removed {lock}, which a write of its own that a kill cut left.", flush=True)
+    r = kit_head_git(git, env, "symbolic-ref", "-q", KIT_HEAD_REF)
+    if r.returncode == 0:
+        value, d = kit_head_read(git, env)[0], None
+        if value:
+            d = kit_head_git(git, env, "update-ref", "--no-deref", "-m", "Fleet hub head", KIT_HEAD_REF, head, value)
+        if d is None or d.returncode != 0:      # a dangling one, or a replace that git refused: no ref, the safe side
+            d = kit_head_git(git, env, "update-ref", "--no-deref", "-d", KIT_HEAD_REF)
+        if d.returncode != 0:
+            return (f"the symbolic ref {KIT_HEAD_REF} -> {r.stdout.strip()} stays: "
+                    f"{(d.stderr or d.stdout).strip()[-200:]}")
+        print(f"The hub removed the symbolic ref {KIT_HEAD_REF} -> {r.stdout.strip()} of {bare}, as it read it, for a "
+              f"direct ref.", flush=True)
+    return None
+
+
+# One line of a profile's "Knowledge files" by the helper's own rule (fleet.KNOWLEDGE_LINE): the map names exactly the
+# files that the helper puts into a start (fleet.knowledge_texts), also when the section does not parse for the hub's
+# stricter knowledge_list.
+STEERING_KNOWLEDGE = re.compile(r"[-*] (knowledge/[A-Za-z0-9._/-]+\.md)")
+STEERING_READ = collections.OrderedDict()   # {(checkout, commit, agent): the map}: a commit names its files for ever
+STEERING_KEPT = 64
+STEERING_HELD = {}                          # {agent: since}: its task starts wait for a map that the hub can read
+# A read that failed, kept for HEADS_RETRY seconds: {(checkout, its tip or "", agent or ""): when}. While git fails, the
+# long poll of each helper with a waiting start asks again every half second, and many helpers ask in the same second:
+# each of them runs no git again before then (start_heads).
+HEADS_FAILED = {}
+HEADS_RETRY = 5.0
+HEADS_LOCK = threading.Lock()       # HEADS_FAILED, STEERING_HELD, STEERING_HOLDS and STEERING_TOLD: many poll threads
+
+
+def steering_knowledge(text):
+    """The knowledge files that a profile's text lists, as fleet.knowledge_texts reads them: each line "- knowledge/
+    <name>.md" or "* ..." of the section "Knowledge files" (its title line may hold the first), with no "..", each
+    once, the first 32."""
+    paths, inside = [], False
+    for line in text.replace("\r\n", "\n").split("\n"):
+        title = SECTION_LINE.match(line)
+        if title:
+            inside = title.group(1).strip().lower() == "knowledge files"
+            line = title.group(2)
+        found = STEERING_KNOWLEDGE.fullmatch(line.strip()) if inside else None
+        if found and ".." not in found.group(1).split("/") and found.group(1) not in paths:
+            paths.append(found.group(1))
+    return paths[:32]
+
+
+def steering_hashes(agent, head):
+    """{path: the SHA-256 of its bytes at commit `head`, or None where `head` holds no file at that path} of each file
+    of the configuration ref that steers a session of this agent: team.json, RULES.md, every file of rules/, the agent's
+    profile, each knowledge file that the profile's "Knowledge files" lists (by the helper's rule, steering_knowledge),
+    and every file of skills/<agent>/ (fleet.skills_text reads them into each start). Read from git at `head`, never
+    from a working tree. None when git does not give each of them whole now (KitUnread, or a list of rules/ or of the
+    skills that failed): a part of the map would pass a checkout that differs in a file it leaves out."""
+    key = (kit_dir(), head, agent)
+    with KIT_FILES_LOCK:
+        if key in STEERING_READ:
+            STEERING_READ.move_to_end(key)
+            return dict(STEERING_READ[key])
+    listed = {}
+    for folder in ("rules/", f"{SKILLS}/{agent}/"):
+        code, out, _ = git_kit("ls-tree", "-r", "-z", "--name-only", head, "--", folder)
+        if code != 0:
+            return None
+        listed[folder] = sorted(p for p in out.split("\0") if p)
+    try:
+        profile = kit_file(head, f"profiles/{agent}.md")
+        knowledge = steering_knowledge(profile.decode("utf-8", "replace")) if profile is not None else []
+        paths = list(dict.fromkeys(["team.json", "RULES.md", *listed["rules/"], f"profiles/{agent}.md", *knowledge,
+                                    *listed[f"{SKILLS}/{agent}/"]]))
+        found = kit_files(head, paths)
+        found = {path: data if data is not None else kit_file(head, path) for path, data in found.items()}
+    except KitUnread:
+        return None
+    hashes = {path: hashlib.sha256(data).hexdigest() if data is not None else None for path, data in found.items()}
+    with KIT_FILES_LOCK:
+        STEERING_READ[key] = hashes
+        while len(STEERING_READ) > STEERING_KEPT:
+            STEERING_READ.popitem(last=False)
+    return dict(hashes)
+
+
+def start_heads(agent, cached=False):
+    """What an answer that starts a session of this agent adds: {CONFIG_HEAD, STEERING} at the hub's tip of this moment,
+    both or neither: {} when the tip or any steering file cannot be read whole now. A task's start then waits in the
+    hub (the events answer holds it, fail closed, for a helper that checks the map); the other starts say so
+    (open_heads). A read that failed is not tried again for HEADS_RETRY seconds (HEADS_FAILED): no git runs for it
+    meanwhile. cached: the map only from STEERING_READ, which a read before LOCK filled, so that no git runs under LOCK;
+    a tip that moved since that read gives {}, and its start waits for the next poll."""
+    t0, folder = time.monotonic(), kit_dir()
+    if cached:
+        # the checkout's files only, never git (config_head's fallback for a worktree or reftable): under LOCK no git
+        # runs, and a tip that the files do not say holds the start to the next poll
+        head = head_commit(folder)
+        with KIT_FILES_LOCK:
+            steering = STEERING_READ.get((folder, head, agent)) if head else None
+        return {CONFIG_HEAD: head, STEERING: dict(steering)} if steering is not None else {}
+
+    def failed(key):
+        with HEADS_LOCK:
+            at = HEADS_FAILED.get(key)
+        return at is not None and t0 - at < HEADS_RETRY
+
+    def fails(key):
+        with HEADS_LOCK:
+            HEADS_FAILED[key] = t0
+            while len(HEADS_FAILED) > STEERING_KEPT:
+                HEADS_FAILED.pop(next(iter(HEADS_FAILED)), None)
+
+    if failed((folder, "", "")):
+        return {}
+    head = config_head()
+    if not head:
+        fails((folder, "", ""))
+        return {}
+    if failed((folder, head, agent)):
+        return {}
+    steering = steering_hashes(agent, head)
+    if steering is None:
+        fails((folder, head, agent))
+        return {}
+    with HEADS_LOCK:
+        HEADS_FAILED.pop((folder, head, agent), None)
+        HEADS_FAILED.pop((folder, "", ""), None)
+    return {CONFIG_HEAD: head, STEERING: steering}
+
+
+def heads_retry_in(agent):
+    """Seconds until start_heads reads again for `agent`: the soonest end of HEADS_RETRY of a failed read of its (the
+    tip's, or its steering files at a tip) that still holds, else HEADS_RETRY. The events' long poll holds a start
+    until then (R12 wakes it at no row of this)."""
+    t0, folder = time.monotonic(), kit_dir()
+    with HEADS_LOCK:
+        left = [at + HEADS_RETRY - t0 for (place, _head, who), at in HEADS_FAILED.items()
+                if place == folder and who in ("", agent) and at + HEADS_RETRY > t0]
+    return min(left) if left else HEADS_RETRY
+
+
+STEERING_UNREAD = "steering_unread"     # in an answer that starts a session and never waits: the map was not read
+STEERING_HOLD_TELL = 75                 # held polls of one task (about 10 minutes of a helper's 8 s polls), then a line
+STEERING_HOLDS = {}                     # {task id: the polls that held its start}
+STEERING_TOLD = set()                   # the tasks whose requester was told that their start waits
+
+
+def open_heads(agent):
+    """What the answers that start a session and never wait add (the standing manager session and the owner chat, from
+    GET /events/<agent>?after=-1; a conversation's start): start_heads, or STEERING_UNREAD with config_head when the
+    hub knows it. A held manager session would stop the fleet's work, so the helper decides (Release's P4)."""
+    heads = start_heads(agent)
+    if heads:
+        return heads
+    head = config_head()
+    return {STEERING_UNREAD: True, **({CONFIG_HEAD: head} if head else {})}
+
+
+def steering_holds_told(agent, held, gone):
+    """Inside LOCK: one more held poll for each task of `held`; at STEERING_HOLD_TELL of them its requester reads once
+    that its start waits, with the existing words of a start that cannot come yet. `gone`: tasks whose start went out
+    now, whose count ends."""
+    with HEADS_LOCK:
+        for tid in gone:
+            STEERING_HOLDS.pop(tid, None)
+        counted = list(STEERING_HOLDS)
+    for tid in counted:             # a task that ended while its start waited is forgotten
+        row = q1("SELECT state FROM tasks WHERE id=?", (tid,))
+        if not row or row["state"] in TERMINAL:
+            with HEADS_LOCK:
+                STEERING_HOLDS.pop(tid, None)
+                STEERING_TOLD.discard(tid)
+    for tid in held:
+        with HEADS_LOCK:
+            STEERING_HOLDS[tid] = count = STEERING_HOLDS.get(tid, 0) + 1
+            tell = count >= STEERING_HOLD_TELL and tid not in STEERING_TOLD
+        t = q1("SELECT id, title, requester, state FROM tasks WHERE id=?", (tid,))
+        if t and t["state"] not in TERMINAL and tell:
+            with HEADS_LOCK:
+                STEERING_TOLD.add(tid)
+            # an answer task's requester is its own holder, and emit sends it no such line (B5's way up): no log then
+            if emit(t["requester"], "say", f"[hub] The session of {tref(tid)} ({t['title']}) cannot start on {agent}: "
+                    f"the hub cannot read the files that steer {agent} at its own commit. The hub gives the start as "
+                    f"soon as it can read them.", task=tid) is not None:
+                log("hub", f"told the requester of {tref(tid)} that its start waits for the files that steer {agent}")
+
+
+def steering_held(agent, held):
+    """One log line when the task starts of `agent` begin to wait for a map that the hub cannot read, and one when they
+    go out again, with how long they waited: no line at each poll of a git fault that lasts. No card shows it."""
+    with HEADS_LOCK:
+        began = held and agent not in STEERING_HELD
+        if began:
+            STEERING_HELD[agent] = now()
+        since = None if held else STEERING_HELD.pop(agent, None)
+    if began:
+        log("hub", f"holds the task starts of {agent}: it cannot read its own tip or each file that steers {agent} "
+                   f"there; they go out at the first poll at which it can")
+    elif since is not None:
+        waited = now() - since
+        log("hub", f"gives the task starts of {agent} again, after {int(waited)} seconds: it reads the files that steer "
+                   f"{agent} at its tip")
 
 
 SIGNIN_ENDS_RANGE = 400 * 86400        # a sign-in date that a reading may give, either side of now (signin_ends_kept)
@@ -94160,7 +96463,14 @@ def reload_team(revision, hand=None):
     """Fast-forward the hub checkout to an owner-chosen revision of the configuration ref and apply its team.json
     without a restart. The new team is checked before any file changes. A revision that is not on that ref is
     refused: a reload onto the code branch would move the checkout past the code that the hub runs, which turned
-    every machine "behind" twice on 2026-10-16."""
+    every machine "behind" twice on 2026-10-16.
+
+    **On the configuration ref it takes in only the hub's own commits** (outside_commits, per commit; the design "Only
+    the hub's own commits steer a machine", 28 November 2026): a revision whose line from the checkout holds a commit
+    of another writer is refused with words, and nothing changes, unless a restore commit of the hub's follows it on
+    that line. The hub puts its own files back over such commits by itself, with a commit of its own (kit_put_back: the
+    minute's look, or its next write), so a reload is never the way to take one in. A hub before the split of 17
+    October 2026, on the code branch, reloads as before."""
     code, _, err = git_kit("fetch", "-q", "origin", timeout=60)
     if code != 0:
         raise Refusal(502, "the hub could not fetch its repository: " + err[-200:])
@@ -94189,6 +96499,15 @@ def reload_team(revision, hand=None):
     branch = config_ref()
     if git_kit("merge-base", "--is-ancestor", full, f"origin/{branch}")[0] != 0:
         raise Refusal(409, f"that revision is not on origin/{branch}, the hub's configuration ref")
+    if branch == CONFIG_BRANCH:
+        outside = outside_commits(head, full)
+        if outside is None:
+            raise KitFault(502, f"git could not list the commits from {head[:12]} to {full[:12]}. Nothing was changed")
+        if outside:
+            raise Refusal(409, f"{full[:12]} holds commits that this hub did not make ({commits_words(outside)}). A "
+                               f"reload takes in only the hub's own commits, and the hub puts its own files back "
+                               f"over another writer's commits by itself, with a commit of its own. Nothing was "
+                               f"changed")
     if git_kit("status", "--porcelain", "--untracked-files=no")[1]:
         raise Refusal(409, "the hub checkout has local changes")
     old_agents, old_addresses = agents(), TEAM.get("addresses", {})
@@ -94579,8 +96898,8 @@ def vault_source(rev):
         return None
     if rev not in _vault_source:
         try:
-            r = subprocess.run(["git", "-C", kit_dir(), "cat-file", "blob", f"{rev}:{VAULT_PROGRAM}"],
-                               capture_output=True, timeout=30, stdin=subprocess.DEVNULL)
+            r = subprocess.run([*GIT_PLAIN, "-C", kit_dir(), "cat-file", "blob", f"{rev}:{VAULT_PROGRAM}"],
+                               capture_output=True, timeout=30, stdin=subprocess.DEVNULL, env=git_who_env())
         except (OSError, subprocess.SubprocessError):
             return None                     # not kept: a transient failure must not freeze the answer
         if len(_vault_source) > 64:
@@ -95330,6 +97649,9 @@ def mac_setup_add(row, t0):
     except Conflict:
         return                          # team.json moved between the two reads: the next pass reads it again
     except Refusal as e:
+        # KitLater too (a KitFault): its first pass of a reading counts nothing, since the minute's look restores, and
+        # one that stays counts once for each reading, so a look that can never restore ends the setup (Door's readers
+        # of round 12: it went on again at each pass for ever)
         if isinstance(e, KitFault) and mac_setup_fault(row):
             return                      # git's fetch or push failed now: the next pass, with no count
         if row["tries"] + 1 >= MAC_SETUP_READINGS:
@@ -97546,8 +99868,9 @@ def config_app_waits(t0, since, gaps=()):
 
 def config_hub_vault():
     """What step (c) waits for of the vault program of the hub's own machine (CODE_VAULT_PROGRAM, mode 755, which hub.sh
-    puts on every Linux hub with the hub's git:// address), or None. The one text that lets step (c) go is the very
-    text that hubsetup's own template writes for the real path of the repository that the hub serves
+    puts on every Linux hub: in Setup's local form, unless its run of Setup's root step, hubsetup.py vault-source
+    --source local, failed), or None. The one text that lets step (c) go is the very text that hubsetup's own
+    template writes for the real path of the repository that the hub serves
     (config_vault_text), byte for byte, in a file that root owns and that neither its group nor others can write (else
     "owner": that file is what root runs). So no form of the shell can give `$repo` another value: no second `repo=`,
     no here-document, no `read repo`, `for repo in`, `eval`, sourced file or `unset repo`, no break of a line, no
@@ -97645,7 +99968,8 @@ def code_git(*args, timeout=120):
     if program is None:
         return CODE_GIT_NONE, "", "this hub has no git"
     env = {"PATH": CODE_PATH, "HOME": os.path.expanduser("~"), "GIT_CONFIG_NOSYSTEM": "1",
-           "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0"}
+           "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0",
+           "GIT_NO_LAZY_FETCH": "1"}        # as git_who_env: kit_ref_lacks' reads of the origin fetch no object
     try:
         r = subprocess.run([program, *args], env=env, capture_output=True, text=True, timeout=timeout,
                            stdin=subprocess.DEVNULL)
@@ -98252,7 +100576,7 @@ def config_keyed_look(t0):
             log("hub", f"git gave no answer about the setting of git daemon (a fault of git, or none within "
                        f"{CODE_GIT_LIMIT} s), or could not write it, so git daemon "
                        f"may still serve the fleet's repository over git://: the next look tries again")
-        vault = config_hub_vault()          # a repair by hub.sh writes its git:// address there again
+        vault = config_hub_vault()          # Setup's root step did not run or failed, or a release changed the template
         told = kv_get(CODE_VAULT_TOLD)
         if vault and (told is None or not 0 <= t0 - float(told) < CODE_KEYED_TELL):
             with area("quiet"):
@@ -101366,20 +103690,42 @@ def finish_machine_rename(t0):
         MACHINE_NAMES["origin_at"], branch = t0, config_ref()
         if git_kit("fetch", "-q", "origin", timeout=60)[0] != 0:
             return                      # the next pass asks again
+        # The tip once, and each read of that one commit: a fetch of another thread can move origin/<branch> between
+        # two reads of it, and the check would read one commit and take in another.
         code, remote, _ = git_kit("rev-parse", f"origin/{branch}")
-        shown, data, _ = git_kit("show", f"origin/{branch}:team.json")
+        rev = kit_revision(fresh=True)
+        # The rename's own commit is the first of the ref's line from the checkout (commit_kit_file pushes it onto the
+        # checkout's commit), and the checkout moves onto it alone: a commit on top of it is another writer's, which
+        # the restore path handles as any other (kit_put_back). Taking the tip moved every change of such a commit in
+        # beside the rename (Door's readers of rounds 13 and 14).
+        line = git_kit("rev-list", "--first-parent", "--reverse", remote, f"^{rev}") \
+            if code == 0 and COMMIT_ID.fullmatch(remote) and rev else (1, "", "")
+        if line[0] != 0:
+            return                      # the next pass asks again
+        first = (line[1].split() or [None])[0]      # none: the ref holds no commit beyond the checkout, so no rename
         try:
-            there = json.loads(data)["addresses"] if code == 0 and shown == 0 else None
-        except (ValueError, KeyError, TypeError):
+            data = kit_file(first, "team.json") if first else None
+            there = json.loads(data)["addresses"] if data is not None else {}
+        except (KitUnread, ValueError, KeyError, TypeError):
             there = None
-        if there is None:
+        if not isinstance(there, dict):
             return
         if new in there and old not in there:
-            rev = kit_revision(fresh=True)          # origin ahead by the rename's team.json, and by no other code
-            code, out, _ = git_kit("diff", "--name-only", rev, remote)
-            if git_kit("merge-base", "--is-ancestor", rev, remote)[0] != 0 or code != 0 or \
-                    any(fleet_code(p) for p in out.split() if p != "team.json") or move_kit(remote):
+            # That commit is the rename's (the design "Only the hub's own commits steer a machine", P2): the hub's own
+            # (hub_made), on the checkout's commit, with no file but team.json changed, and its bytes are the ones that
+            # rename_machine writes, of the checkout's team (a dict compare lets a duplicate key in). The record is in
+            # the database, so this finishes the rename also after a stop of the hub that kept the commit on the ref.
+            code, out, _ = git_kit("diff", "--no-renames", "--name-only", "-z", rev, first)
+            try:
+                own = data == (json.dumps(renamed_machine_team(team_view(rev)[0], old, new), indent=2) + "\n").encode()
+            except (ValueError, KeyError, TypeError, AttributeError):
+                own = False
+            if git_kit("merge-base", "--is-ancestor", rev, first)[0] != 0 or code != 0 or not own or \
+                    [p for p in out.split("\0") if p] != ["team.json"] or not hub_made(rev, first) or \
+                    move_kit(first):
                 return
+            with area("quiet"):         # the write's steps run now: no take-back of it (undo_kit_push)
+                q("DELETE FROM kv WHERE k=? AND v=?", (KIT_PUSHED, first))
             team, _, _ = team_view(kit_revision(fresh=True))
     if new in team["addresses"] and old not in team["addresses"]:
         with transaction():
@@ -104130,6 +106476,8 @@ def save_integration(base, change, message, by="owner", left=()):
     except ValueError as e:
         raise Refusal(400, str(e)) from None
     data = (json.dumps(team, indent=2) + "\n").encode()
+    # an agent's or the owner's why is in the message (door_hold, door_gitops, door_rollout): no control character
+    message = CONTROL.sub(" ", message)
     commit = commit_kit_file("team.json", data, message)
     apply_team(team, left=left)
     log(by, f"{message} in {commit[:12]}")
@@ -104522,6 +106870,9 @@ def record_status(agent, data):
     # settings and the owner's own button all reach it the same way.
     requested = bool(up and up["state"] in ("requested", "waiting_idle"))
     answer = {"desired_revision": (up["desired"] if requested and up["desired"] else desired), "update_requested": requested}
+    head = config_head()            # P1: the hub's own tip now, beside the revision of the 30 s reading
+    if head:
+        answer[CONFIG_HEAD] = head
     # **The standing session cannot be told that a tool is new**, so its helper starts it again (restart_for_tools).
     # Only when this hub served that session its list: before that there is nothing to compare, and a session that
     # has not asked yet will get the current one anyway.
@@ -108156,6 +110507,14 @@ def bundle_read(path, records_into):
                 raise Refusal(422, f"{name} in this copy is not the file its own manifest describes")
             if name == BACKUP_DB:
                 records_bytes = size
+    # Two files of the copy that the disk of a Mac holds as one (the case or the form of their letters): the restore
+    # would write one over the other there, and a Mac's checkout would hold either (the design "Only the hub's own
+    # commits steer a machine", P2).
+    seen = {}
+    for name in sorted(read):
+        other = seen.setdefault(releases.folded(name), name)
+        if other != name:
+            raise Refusal(422, f"this copy carries {other} and {name}, which the disk of a Mac holds as one file")
     central = read.pop(CENTRAL_MEMBER, None)
     try:
         with records_opened(records_into) as check:
@@ -108328,14 +110687,96 @@ def own_server_records(restored, reset=()):
 
 def keep_own_server_records(own):
     """At the start that took a copy (restored_own): the records of the hub's own server are this machine's again
-    (own_server_records). Each step can run again after a stop in the middle.
+    (keep_own_rows), and then the floor of the hub's own commits (keep_own_floor), last: a fault of git there raises,
+    so that restored_own keeps the file and the next start decides the floor again, with each other step done now
+    (my reader of rounds 15 and 16: they waited, and the hub ran on the copy's server records until its next start).
+    Returns the words for the log, or None."""
+    rows = own.get("id") if isinstance(own, dict) else None
+    # this machine's rows once for each file (KIT_OWN_ROWS): a start after a floor's fault takes them again from the
+    # file's old values over what the hub wrote since (Door's readers of rounds 17 and 18)
+    said = None if rows and kv_get(KIT_OWN_ROWS) == rows else keep_own_rows(own)
+    if rows:
+        kv_set(KIT_OWN_ROWS, rows)
+    try:
+        keep_own_floor(own)
+    except KitFloorUnclear:
+        # the floor reads as unread until the next start decides it (kit_floor_line): the copy's, which waits, makes
+        # no commit the hub's own meanwhile (Door's readers of rounds 17 and 18)
+        with area("quiet"):
+            kv_set(KIT_FLOOR_WAITS, "1")
+        raise
+    with area("quiet"):
+        kv_set(KIT_FLOOR_WAITS, None)
+    return said
+
+
+KIT_OWN_ROWS = "restore_own_rows"   # kv: the id of the restored file whose rows keep_own_rows put back
+KIT_FLOOR_WAITS = "kit_own_floor_waits"     # kv: a copy's floor waits for the next start's answer of git
+
+
+class KitFloorUnclear(RuntimeError):
+    """keep_own_floor's fault: git gave no clear answer about the copy's floor of the hub's own commits."""
+
+
+def keep_own_floor(own):
+    """keep_own_server_records's last step: this machine's floor, or the copy's where git here has it and it is
+    this machine's or below it (or this machine has none). A RuntimeError when git gives no clear answer."""
+    if isinstance(own, dict) and "kit_own_floor" in own:
+        # this machine's floor, or the copy's where git here has it and it is this machine's or below it (or this
+        # machine has none): a fresh install's first start sets its floor at a commit that holds what the copy's
+        # restores covered, and that higher floor made each of those commits the hub's own (Door's readers of round 12).
+        # A copy's floor of another history counts for nothing (my reader of round 11)
+        mine = own["kit_own_floor"]
+        mine = mine if isinstance(mine, str) and COMMIT_ID.fullmatch(mine) else None
+        theirs = kv_get(KIT_OWN_FLOOR)
+        known = kit_floor_known(theirs) if theirs else False
+        below = None if not known else True if not mine or theirs == mine else \
+            git_kit("merge-base", "--is-ancestor", theirs, mine)
+        if known is None or isinstance(below, tuple) and not (below[0] == 0 or below[0] == 1 and not below[2]):
+            # git gave no clear answer: the floor moves nowhere now, and the next start decides again (restored_own
+            # keeps the file): one fault wrote this machine's higher floor for good (Door's readers of rounds 13 and
+            # 14)
+            raise KitFloorUnclear("git gave no clear answer about the copy's floor of the hub's own commits")
+        if not (below is True or isinstance(below, tuple) and below[0] == 0):
+            with area("quiet"):
+                kv_set(KIT_OWN_FLOOR, mine)
+
+
+def keep_own_rows(own):
+    """keep_own_server_records's steps but the floor. Each step can run again after a stop in the middle.
 
     The server service: this machine's record of its key takes the place of the copy's, and so does this machine's
     reading of itself: the copy's is the reading of a machine that can be gone, and the watch would read that
     machine's facts as this server's (server_watch_sweep). An agent of this server: its key of this machine takes the
     place of the copy's, and the copy's session credentials of it stop. The first vault key of this machine: this
     machine's, or none. An agent whose vault the copy's team lost on its way here gets the hub's default again.
-    Returns the words for the log, or None."""
+    Returns the words for the log, or None.
+
+    It writes as it goes, so a fault of the records in a later step raises after the steps before it wrote: the file's
+    id is then not marked (keep_own_server_records), and the next start takes every step again from the file, which
+    puts this machine's values of the copy's time back over what the hub wrote since in those rows. Only a pass to its
+    end marks the file, and no later start takes its rows again (Door's readers of round 19)."""
+    if isinstance(own, dict) and isinstance(own.get("kit_own"), list):
+        # this machine's record of the hub's own commits, beside the copy's (KIT_OWN), in one write
+        kit_mark_own(*(c for c in own["kit_own"] if isinstance(c, str) and COMMIT_ID.fullmatch(c)))
+        kit_own_prune()
+    pending = own.get("kit_restore_pending") if isinstance(own, dict) else None
+    if isinstance(pending, dict) and isinstance(pending.get("commit"), str) and COMMIT_ID.fullmatch(pending["commit"]):
+        # this machine's pending restore, still pending: the settle decides whether it landed (Door's readers of round
+        # 11). With none here, the copy's own stays for the settle: one of another history is dropped there
+        pending = {"commit": pending["commit"], "names": [c for c in pending.get("names") or []
+                                                          if isinstance(c, str) and COMMIT_ID.fullmatch(c)]}
+        with LOCK.lock, area("quiet"):
+            kv_set(KIT_RESTORE_PENDING, json.dumps(pending))
+    for field, key in (("kit_restores", KIT_RESTORES), ("kit_passed", KIT_PASSED)) if isinstance(own, dict) else ():
+        # this machine's restores and what they passed, beside the copy's: a restore made after the copy is the hub's
+        # own, and an old forged gift line stays passed (Door's readers of round 7)
+        mine = [c for c in own.get(field) or [] if isinstance(c, str) and COMMIT_ID.fullmatch(c)]
+        if mine:
+            with LOCK, area("quiet"):
+                theirs = [c for c in kit_record(key, list) or [] if isinstance(c, str)]
+                held = set(theirs)
+                kv_set(key, json.dumps(theirs + [c for c in mine if c not in held]))
     if not isinstance(own, dict) or not own.get("machine"):
         return None
     machine, service, said = own["machine"], own.get("server"), []
@@ -108391,6 +110832,11 @@ def restored_own(db_path):
     stays, and the log says so at each start. Returns the words for the log, or None."""
     path = db_path + OWN_TAKEN
     if not os.path.exists(path):
+        if kv_get(KIT_FLOOR_WAITS):
+            # a copy's floor waited for a file that went another way: no start decides it now, and an unread floor
+            # would stop the pool seed, the team plans and skill_took_last for good (my reader of round 19)
+            with area("quiet"):
+                kv_set(KIT_FLOOR_WAITS, None)
         return None
     try:
         with open(path, encoding="utf-8") as f:
@@ -108400,6 +110846,9 @@ def restored_own(db_path):
             said = keep_own_server_records(own)
             if isinstance(own, dict) and own.get("id"):
                 kv_set("restore_own", own["id"])
+    except KitFloorUnclear:
+        return (f"after the copy, this hub's own records of its server are back, and git gave no clear answer about "
+                f"the floor of its own commits, which the next start decides; {os.path.basename(path)} stays for it")
     except Exception as e:
         return (f"after the copy, this hub's own records of its server could not be put back ({type(e).__name__}); "
                 f"{os.path.basename(path)} stays for the next start")
@@ -108542,10 +110991,18 @@ def take_restore(db_path):
     # moved in under that name took the old pages and was a malformed database. So the old records take their own
     # journal back first, and what is still beside them goes where they go.
     keep = bool(asked.get("keep_replaced")) and os.path.exists(db_path)
+    records = {}                # this machine's records of the hub's own commits, restores and what they passed
     if os.path.exists(db_path):
         with contextlib.suppress(sqlite3.Error):
             with contextlib.closing(sqlite3.connect(db_path)) as old:
                 old.execute("SELECT count(*) FROM sqlite_master").fetchone()
+                for key in (KIT_OWN, KIT_RESTORES, KIT_PASSED, KIT_RESTORE_PENDING):
+                    with contextlib.suppress(sqlite3.Error, ValueError, TypeError):
+                        row = old.execute("SELECT v FROM kv WHERE k=?", (key,)).fetchone()
+                        records[key] = json.loads(row[0]) if row and row[0] else []
+                with contextlib.suppress(sqlite3.Error):   # this machine's floor (kit_floor_kept), as plain text
+                    row = old.execute("SELECT v FROM kv WHERE k=?", (KIT_OWN_FLOOR,)).fetchone()
+                    records[KIT_OWN_FLOOR] = row[0] if row and isinstance(row[0], str) else None
     for side in SQLITE_SIDE:
         if keep:            # a journal of the file an earlier replacement put aside would pair with this one
             with contextlib.suppress(FileNotFoundError):
@@ -108562,6 +111019,28 @@ def take_restore(db_path):
             os.remove(db_path)
     # This machine's own records go with the copy that is taken, under the name that the start reads (restored_own),
     # in front of the copy's move: a stop between the two leaves the copy waiting, and the next start goes on here.
+    if any(records.values()) and os.path.exists(db_path + OWN_SUFFIX):
+        # kept with this machine's own records: a write whose fast-forward failed after the restore's commit, or a
+        # release push whose follow failed, stays the hub's own, and the next write does not restore over it
+        with contextlib.suppress(OSError, ValueError):
+            with open(db_path + OWN_SUFFIX, encoding="utf-8") as f:
+                own = json.load(f)
+            for key, field in ((KIT_OWN, "kit_own"), (KIT_RESTORES, "kit_restores"), (KIT_PASSED, "kit_passed")):
+                kept = [c for c in records.get(key) if isinstance(c, str)] if isinstance(records.get(key), list) else []
+                own[field] = kept
+            # a pending restore (kit_restore_pending) stays pending: the settle after the start decides whether it
+            # landed, so a push that failed is never recorded as the hub's own (Door's readers of round 11)
+            pending = records.get(KIT_RESTORE_PENDING)
+            own["kit_restore_pending"] = pending if isinstance(pending, dict) and \
+                isinstance(pending.get("commit"), str) else None
+            # this machine's floor: the start keeps the copy's where git here has it and it is the lower one, and
+            # never one of another history (my reader of round 11, Door's readers of round 12)
+            own["kit_own_floor"] = records.get(KIT_OWN_FLOOR)
+            with open(db_path + OWN_SUFFIX + ".part", "w", encoding="utf-8") as f:
+                json.dump(own, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(db_path + OWN_SUFFIX + ".part", db_path + OWN_SUFFIX)
     with contextlib.suppress(FileNotFoundError):
         os.replace(db_path + OWN_SUFFIX, db_path + OWN_TAKEN)
     os.replace(staged, db_path)
@@ -110008,15 +112487,48 @@ def set_releases_automatic(on):
     return {"automatic": bool(on)}
 
 
-# ---- release control pull-route signer notification (optional, only active when socket is configured)
+# ---- the release control state for the separate-user control signer (main-on-github-order.md, row 7 and M4)
+#
+# Only a hub whose environment names the signer's socket (CONTROL_SIGN_SOCKET_VAR) sends anything: that is the hub of
+# Founderizer's own release fleet. Every other hub does nothing here, as before.
+#
+# The hub sends its whole control state (release_control_state) after each change of it: the owner's hold
+# (POST /ui/releases/control-hold, set_release_control_hold), a taken release (finish_release) and a newer build of the
+# owner's Mac app (record_mac_build_taken). Each change starts a new count of tries (notify_control_signer). A try runs
+# in a thread of its own (control_sign_run), and it holds no LOCK while it waits on the socket, which can take
+# CONTROL_SIGN_WAIT seconds: it takes LOCK only to read the state and to write a log line. The timers' pass makes the
+# next try of a state that the signer did not take (control_sign_sweep, a step of tick), after a wait that starts at
+# CONTROL_SIGN_GAP and doubles at each try, up to CONTROL_SIGN_GAP_MOST. The first try that the signer takes ends the
+# count. A count of CONTROL_SIGN_TRIES tries that the signer did not take ends too: the hub writes one line in its log,
+# and sends nothing more until the next change. So a COUNT of tries ends the sends, never a clock.
+#
+# What a restart does: the count is in this process only (_control_sign). A restart of the hub (a release's restart in
+# place, a stop of its service, a crash) loses it, and it can stop a try in the middle of its send. So each start of
+# the hub sends its state once, with a new count: the first pass of the timers makes that try (`due` is 0.0 below). The
+# signer signs each state that it takes as a new line with its next counter, so a state that it took before and gets
+# again changes no hold, and adds one line to its state.log.
 CONTROL_SIGN_SOCKET_VAR = "FOUNDERIZER_CONTROL_SIGN_SOCKET"
 CONTROL_HOLD_KEY = "release_control_hold"
 CONTROL_MAC_BUILD_KEY = "release_control_mac_build"
-CONTROL_SIGN_WAIT = 15
+CONTROL_SIGN_WAIT = 15          # seconds that one try waits on the socket at most
+CONTROL_SIGN_TRIES = 12         # tries of one state at most, the first one included; then one log line, and no more
+CONTROL_SIGN_GAP = 60           # seconds from the first try that failed to the next try; the wait doubles at each try
+CONTROL_SIGN_GAP_MOST = 3600    # and is never longer than this: the 12 tries take about 6 hours from the first one
+# The sends of the state: the number of changes that started a count (`change`), the tries of the count that runs now
+# (`tries`), when its next try is due (`due`: a time, or None when no try waits), what the signer said at the last try
+# that it did not take (`said`), and the one thread that makes the tries (`thread`). Its own lock guards it, never LOCK:
+# a caller that holds LOCK (finish_release, an owner command) takes it too, and the thread never holds it while it
+# takes LOCK or waits on the socket.
+_control_sign = {"change": 0, "tries": 0, "due": 0.0, "said": None, "thread": None}
+_control_sign_lock = threading.Lock()
 
 
 def control_sign_socket():
-    """Unix socket path of the separate-user control signer, or None when not configured."""
+    """Unix socket path of the separate-user control signer, or None when not configured.
+
+    It is the environment's value: `CFG` is filled only by main() from the hub's options and fixed values, so no start
+    gives it a `control_sign_socket` (only a test can). A restart in place (exec_again) keeps the environment of the
+    first start of the process, so a new value reaches the hub only with a new start of its service."""
     raw = os.environ.get(CONTROL_SIGN_SOCKET_VAR) or CFG.get("control_sign_socket") or ""
     path = raw.strip()
     return path or None
@@ -110033,14 +112545,10 @@ def release_control_state():
     return hold_word, rev, mac_build
 
 
-def notify_control_signer(socket_path=None, timeout=CONTROL_SIGN_WAIT):
-    """Send current release control state to the separate-user control signer over its Unix socket.
-    No-op when no socket is configured; logs and returns None on any error so hubs are never disrupted."""
-    path = socket_path if socket_path is not None else control_sign_socket()
-    if not path:
-        return None
-    hold_word, rev, mac_build = release_control_state()
-    request = f"state {hold_word} {rev} {mac_build}\n".encode("ascii")
+def control_sign_send(path, request, timeout=CONTROL_SIGN_WAIT):
+    """One send of `request` (the state line) to the control signer at `path`: (True, the signer's signed line) when the
+    signer took it, else (False, why). It takes no lock, and its caller holds none: it can wait on the socket for
+    `timeout` seconds."""
     sock = None
     try:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -110058,29 +112566,117 @@ def notify_control_signer(socket_path=None, timeout=CONTROL_SIGN_WAIT):
             total += len(chunk)
         answer = b"".join(chunks)
     except OSError as e:
-        with LOCK:
-            log("hub", f"release control signer unreachable ({e})")
-        return None
+        return False, f"unreachable ({e})"
     finally:
         if sock is not None:
             sock.close()
     if answer.startswith(b"ok\n"):
-        return answer[3:].decode("utf-8", "replace").strip()
-    said = answer.decode("utf-8", "replace").strip()[:200]
-    with LOCK:
-        log("hub", f"release control signer refused state: {said}")
-    return None
+        return True, answer[3:].decode("utf-8", "replace").strip()
+    return False, "refused state: " + (answer.decode("utf-8", "replace").strip()[:200] or "no answer")
+
+
+def notify_control_signer():
+    """After a change of the release control state: a new count of tries starts, and its first try starts now, in the
+    thread of the tries (control_sign_start). It waits for no send, so a caller may hold LOCK. True, or None on a hub
+    with no signer, which does nothing."""
+    path = control_sign_socket()
+    if not path:
+        return None
+    with _control_sign_lock:
+        _control_sign.update(change=_control_sign["change"] + 1, tries=0, due=0.0, said=None)
+        control_sign_start(path)
+    return True
+
+
+def control_sign_sweep(t0):
+    """A step of tick() with no LOCK (free): the try of the state that is due now, in the thread of the tries. A hub with
+    no signer does nothing."""
+    path = control_sign_socket()
+    if not path:
+        return
+    with _control_sign_lock:
+        if _control_sign["due"] is not None and _control_sign["due"] <= t0:
+            control_sign_start(path)
+
+
+def control_sign_start(path):
+    """Inside _control_sign_lock: the thread of the tries, for the try that is due now. When a thread runs already, it
+    makes that try itself before it ends (control_sign_run). A thread that cannot start leaves the try due, for the
+    next pass of the timers."""
+    if _control_sign["thread"] is not None:
+        return
+    thread = threading.Thread(target=control_sign_run, args=(path,), name="control-sign", daemon=True)
+    _control_sign["thread"] = thread
+    try:
+        thread.start()
+    except RuntimeError:
+        _control_sign["thread"] = None
+        print_fault()
+
+
+def control_sign_run(path):
+    """The thread of the tries: the try that its start found due, and then each try that is due now (a change that came
+    during a send). It ends when no try is due now; the timers' pass starts it again when the next one is due."""
+    try:
+        first = True
+        while True:
+            with _control_sign_lock:
+                due = _control_sign["due"]
+                if due is None or (not first and due > time.time()):
+                    _control_sign["thread"] = None
+                    return
+                first = False
+                change = _control_sign["change"]
+                _control_sign["tries"] += 1
+                tries = _control_sign["tries"]
+            try:
+                with LOCK:      # a moment of LOCK: the state as the change that LOCK held committed it
+                    hold_word, rev, mac_build = release_control_state()
+                took, said = control_sign_send(path, f"state {hold_word} {rev} {mac_build}\n".encode("ascii"))
+            except Exception as e:      # a fault of the read is a try that failed, and the count goes on
+                print_fault()
+                took, said = False, f"the state could not be read ({type(e).__name__})"
+            line = None
+            with _control_sign_lock:
+                if _control_sign["change"] != change:
+                    continue        # a newer change came during the send: its own count makes its try now
+                if took:
+                    _control_sign.update(due=None, said=None)
+                    if tries > 1:
+                        line = f"release control signer took the state at try {tries}"
+                elif tries >= CONTROL_SIGN_TRIES:
+                    _control_sign.update(due=None, said=said)
+                    line = (f"release control signer did not take the state after {tries} tries (the last one: "
+                            f"{said}). So the release server can have an old hold, taken release or Mac build of this "
+                            f"hub. The hub sends the state again at its next change (the owner's hold, a taken "
+                            f"release, a newer build of the Mac app) and at its next start.")
+                else:
+                    _control_sign.update(due=time.time() + min(CONTROL_SIGN_GAP * 2 ** (tries - 1),
+                                                               CONTROL_SIGN_GAP_MOST), said=said)
+                    if tries == 1:
+                        line = (f"release control signer did not take the state ({said}). The hub sends it again, "
+                                f"{CONTROL_SIGN_TRIES} tries at most.")
+            if line:
+                with LOCK:
+                    log("hub", line)
+    finally:
+        with _control_sign_lock:        # an end by an error: the next pass of the timers starts a new thread
+            if _control_sign["thread"] is threading.current_thread():
+                _control_sign["thread"] = None
 
 
 def set_release_control_hold(held):
-    """Toggle the hub's own release control hold and notify the control signer when configured."""
+    """The owner's release control hold (POST /ui/releases/control-hold, owner API 1.437): on or off in the hub's
+    records, and a new count of sends of the state to the control signer where one runs (notify_control_signer). The
+    same value again starts a new count too, so the owner can send the hold again after a count that ended with no
+    take. `signer` says "sending" where the hub sends it, and "none" on a hub with no signer, where the hold is only in
+    the hub's records."""
     on = bool(held)
     word = "on" if on else "off"
     with LOCK:
         kv_set(CONTROL_HOLD_KEY, "1" if on else "0")
         log("owner", f"release control hold is {word}")
-    notify_control_signer()
-    return {"held": on}
+    return {"held": on, "signer": "sending" if notify_control_signer() else "none"}
 
 
 def record_mac_build_taken(build):
@@ -110884,7 +113480,7 @@ def release_probe_work(revision, version):
     its next tick (release_sweep), and `release_reach`, which makes that poll take the release as a new one
     (release_again). A probe that fails tries the second route (release_bundle_work), in this thread too."""
     try:
-        if not releases.reaches(kit_dir(), release_upstream()):
+        if not releases.reaches(kit_dir(), release_upstream(), run=release_run):
             release_bundle_work(revision, version)
             return
         with LOCK:
@@ -110911,11 +113507,11 @@ def release_bundle_work(revision, version):
     about seven times on the first day before its rests (release_rests)."""
     code, origin, _ = git_kit("remote", "get-url", "origin")
     origin = origin if code == 0 else ""
-    if not origin or (releases._host(origin) and not releases.reaches(kit_dir(), origin)):
+    if not origin or (releases._host(origin) and not releases.reaches(kit_dir(), origin, run=release_run)):
         why = f"this fleet's own repository {'does not answer either' if origin else 'is not set'}, so no release " \
               f"could be pushed"
     else:
-        why = releases.take_bundle(kit_dir(), release_channel(), revision)
+        why = releases.take_bundle(kit_dir(), release_channel(), revision, run=release_run)
     if why:
         if _release_probe.get("said") != why:       # the hub's own log once, not at each poll of a day without it
             _release_probe["said"] = why
@@ -111215,7 +113811,7 @@ def release_work(applying, automatic=False, fetch=None, take=False, look=False):
             # meanwhile (release_holds_starts). One that the run would refuse before it touches anything is answered
             # now instead, as the run would answer it, so that nothing waits for it.
             refused = releases.Update(kit_dir(), manifest, origin=origin, upstream=release_upstream(),
-                                      floor=kit_floor(), bundled=bundled).before()
+                                      floor=kit_floor(), bundled=bundled, run=release_run).before()
             with LOCK:
                 if refused:
                     kv_set("release_waits", None)
@@ -111257,11 +113853,13 @@ def release_work(applying, automatic=False, fetch=None, take=False, look=False):
                     log("hub", plain)
             before = release_attempts(row)
             result = releases.Update(kit_dir(), manifest, origin=origin, upstream=release_upstream(),
-                                     database=path, floor=kit_floor(),
-                                     pushing=lambda attempt: sent.append(attempt) or
-                                     release_pushing(row["id"], before, attempt),
+                                     database=path, floor=kit_floor(), run=release_run,
+                                     # the record of the hub's own commits first (kit_mark_own), which no
+                                     # settling of the row takes away
+                                     pushing=lambda attempt: kit_mark_own(attempt["commit"]) or
+                                     sent.append(attempt) or release_pushing(row["id"], before, attempt),
                                      pushed=lambda merged: release_pushed(row["id"], merged),
-                                     own=kit_own, limit=limit, bundled=bundled).apply()
+                                     own=kit_own, held=kit_held, limit=limit, bundled=bundled).apply()
         finally:
             shutil.rmtree(folder, ignore_errors=True)
         release_ends(row["id"], result, automatic, probed, pushed=bool(sent))
@@ -111352,8 +113950,16 @@ def release_attempts(row):
 
 def release_pushing(rid, before, attempt):
     """releases.Update's `pushing`: this run pushes `attempt` next. `before`: the row's pushes of earlier runs. An
-    earlier push of this run was refused because the ref moved, so it can never land, and only its newest is kept."""
+    earlier push of this run was refused because the ref moved, so it can never land, and only its newest is kept;
+    the run asks again only after its read of the ref showed that push not there, so its mark in the record of the
+    hub's own commits goes too (Door's readers of round 12)."""
+    row = q1("SELECT attempted FROM releases WHERE id=?", (rid,))
+    earlier = [one for one in (release_attempts(row) if row else []) if one not in before]
     q("UPDATE releases SET attempted=? WHERE id=?", (json.dumps([*before, attempt][-RELEASE_SENT_MOST:]), rid))
+    # only one that the ref, fetched now, does not hold: a ref set back while the server still holds the earlier push
+    # (Door's readers of rounds 13 and 14)
+    kit_unmark_own(*(one["commit"] for one in earlier if one["commit"] != attempt["commit"] and
+                     kit_fetched_lacks(one["commit"], one["ref"])))
 
 
 def release_sent():
@@ -111382,9 +113988,12 @@ def release_stands(commit, rev):
 
 def release_sent_here(rev, remote):
     """For commit_kit_file, in its turn: True when what the ref's tip `remote` has over the hub's checkout `rev` is a
-    release that a run of this hub sent and that nothing settled yet, with no Fleet file changed after it."""
+    release that a run of this hub sent and that nothing settled yet, with no Fleet file changed after it, and each
+    commit of the line from `rev` the hub's own (hub_made, per commit: another writer's skill, knowledge or output is no
+    data of the hub's). On the configuration ref commit_kit_file moved such commits off before it asks this."""
     return any(kit_holds(one["commit"], remote) and not kit_holds(one["commit"], rev) and
-               kit_holds(rev, one["commit"]) and same_code(one["commit"], remote)
+               kit_holds(rev, one["commit"]) and same_code(one["commit"], remote) and
+               hub_made(rev, remote)        # each commit of the line is the hub's own: no other writer's before or after
                for row in release_sent() for one in release_attempts(row))
 
 
@@ -111526,7 +114135,7 @@ def release_lands(row, place, start=False):
         # The check of every move first (local, and cheap): a follow that it refuses ends now, and holds no start. A
         # follow that failed before waits for nothing either: the first look at a moment that no turn runs tries it
         # again. Else a follow that failed at each try held new sessions for up to RELEASE_POLL at each busy poll.
-        problem = None if here else may_take(kit_dir(), commit, floor=kit_floor())
+        problem = None if here else may_take(kit_dir(), commit, run=git_plain_run, floor=kit_floor())
         if not problem and not start and not (fleet_idle()[0] and not copies_going()):
             if not here and (row["state"], row["step"]) == (releases.FAILED, "follow"):
                 return None     # a write that takes it in (commit_kit_file) waits as a found release: below
@@ -111758,7 +114367,7 @@ def finish_release(rid, state, step, says, automatic, result=None, cause=None, p
     emit(manager_name(), "say", f"[hub] This fleet took release {row['version']} ({row['reached'][:12]}). "
          + rules_news(row["pinned"], row["reached"])
          + (f" {len(asked)} machine(s) update when they are idle." if asked else ""), extra=QUIET_SAY)
-    notify_control_signer()
+    notify_control_signer()     # in a thread of its own, after LOCK: this holds LOCK, and no send waits under it
     if placed != "start":
         restart_hub_soon(row["pinned"], here)
     return row
@@ -112346,6 +114955,7 @@ START_CHECK = "--start-check"           # main(): say which file runs, and stop 
 START_CHECK_WAIT = 120                  # seconds for that proof, which compiles this file (as releases.SCHEMA_WAIT)
 UNIT_STATE = "hub-unit-state"           # beside the records: what this hub did since a start found its unit current
 UNIT_CHECK = "fleet-hub_unit_check.service"     # the new text under a name that nothing starts and no agent has
+GIT_UNIT_STATE = "git-unit-state"   # beside the records: fleet-git's new text is written, and its restart waits
 
 
 def process_started():
@@ -112555,24 +115165,10 @@ def unit_follows_code(run=subprocess.run):
             with contextlib.suppress(OSError):
                 os.remove(kept)
 
-        def own(paths):                 # the drop-ins that count: each but a package's own for every service
-            return [one for one in (paths or "").split()
-                    if not (one.startswith(("/usr/lib/", "/lib/"))
-                            and os.path.basename(os.path.dirname(one)) == "service.d")]
+        own = unit_drop_ins
 
-        def put(text):                  # the whole new text, or the file as it was: never a part of a text
-            try:
-                mode = stat.S_IMODE(os.stat(path).st_mode)
-                with open(path + ".new", "w", encoding="utf-8") as f:
-                    f.write(text)
-                    f.flush()
-                    os.fsync(f.fileno())    # on the disk before it takes the unit's name: a stop of the server
-                os.chmod(path + ".new", mode)                           # now leaves a whole unit, not an empty one
-                os.replace(path + ".new", path)
-            except OSError:
-                with contextlib.suppress(OSError):
-                    os.remove(path + ".new")
-                raise
+        def put(text):
+            unit_put(path, text)
 
         try:
             import pwd
@@ -112671,6 +115267,187 @@ def unit_follows_code(run=subprocess.run):
     except Exception:           # a hub that cannot start cannot be reached: this step never stops a start
         print_fault()
         return "The check of the hub's own unit ended with an error (the journal has it). The hub did not restart."
+
+
+
+def unit_drop_ins(paths):
+    """The drop-in files of systemd's answer DropInPaths that count: each but a package's own for every service (a
+    folder service.d under /usr/lib or /lib, which some systems have)."""
+    return [one for one in (paths or "").split()
+            if not (one.startswith(("/usr/lib/", "/lib/")) and os.path.basename(os.path.dirname(one)) == "service.d")]
+
+
+def unit_put(path, text):
+    """The unit file `path` gets the whole `text`, or stays as it was: never a part of a text. It raises the OSError."""
+    try:
+        mode = stat.S_IMODE(os.stat(path).st_mode)
+        with open(path + ".new", "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())    # on the disk before it takes the unit's name: a stop of the server
+        os.chmod(path + ".new", mode)                           # now leaves a whole unit, not an empty one
+        os.replace(path + ".new", path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.remove(path + ".new")
+        raise
+
+
+def git_unit_follows_code(run=subprocess.run):
+    """At the start of a hub that its own service started with no argument, on Linux: fleet-git's unit (the hub's git
+    service, git daemon) has the text that this code writes (lifecycle.git_unit, which `fleet.py service git` writes
+    at an install), and git daemon runs as that text says.
+
+    A release moves the code and nothing else, and only `fleet.py service git` wrote this unit: so the unit of every
+    hub that an earlier release installed set no gitconfig, and git daemon's upload-pack read the hub user's own,
+    whose uploadpack.packObjectsHook a session of that user can set (Door's readers of round 19). So the hub does it
+    at its start, as for its own unit (unit_follows_code), and before it takes its records: when the file has the
+    exact text of an earlier release (lifecycle.git_unit_of_a_release), the hub writes the new text, tells systemd to
+    read it (daemon-reload), and ends every process of fleet-git, the git daemon that listens and each upload-pack of
+    a connection of before, as step (c) does (`systemctl --user kill --kill-whom=all`): systemd starts git daemon
+    again by the unit's Restart=always, as the new text says, and a connection of before reads no refs of the old
+    process any more. The hub's own service does not restart. A fleet-git that does not run is not started: its next
+    start takes the new text. Nothing here touches a repository's settings, so a `daemon.uploadpack false` of step
+    (c) stays.
+
+    It changes nothing, and says nothing:
+    - for a process that is not the main process of the hub's unit (a test's hub, a hub that somebody starts by
+      hand), and on a system that is not Linux;
+    - where the user has no such unit (a hub whose server runs no git service), or its text is this code's;
+    - for step (c)'s code-only unit (its git daemon serves with lifecycle.CODE_ONLY_WORD), which route 2 writes with
+      an environment of its own and keeps itself.
+    It changes nothing, and says so in the hub's log at each start, for a unit that is somebody's own: a text that no
+    release wrote, a unit with a drop-in file (before the write the hub asks for the drop-ins again, after systemd read
+    its files again), a unit that is a link or that systemd reads from another place. Such a unit keeps its text until
+    somebody writes it again: python3 fleet.py service git.
+
+    GIT_UNIT_STATE, beside the records, says that the new text is written and that fleet-git's end waits: a start
+    that a stop cut after the write asks for the read and the end again, with no write. Returns None when there was
+    nothing to do or when it was done (a line of the log says so), and else one line that says which step did not
+    work: the hub runs on, and the next start tries again."""
+    try:
+        if not sys.platform.startswith("linux") or len(sys.argv) != 1:
+            return None
+        home = os.path.expanduser("~")
+        path = os.path.join(home, ".config", "systemd", "user", lifecycle.GIT_UNIT)
+        kept = os.path.join(os.path.dirname(os.path.expanduser(DB_DEFAULT)), GIT_UNIT_STATE)
+        try:
+            with open(path, encoding="utf-8") as f:
+                before = f.read()
+        except (OSError, ValueError):
+            return None
+        parts = lifecycle.unit_parts(before)
+        if parts and lifecycle.CODE_ONLY_WORD in parts[0]:
+            return None             # step (c)'s code-only unit is route 2's: its own environment, its own steps
+        wanted = lifecycle.git_unit(parts[0], parts[1], lifecycle.service_path(home)) if parts else None
+        wrote = before != wanted
+        if not wrote and not os.path.exists(kept):
+            return None             # every start but the first after a change of the unit: nothing is asked
+
+        def systemctl(*asked):
+            try:
+                done = run(["systemctl", "--user", *asked], capture_output=True, text=True, errors="replace",
+                           timeout=UNIT_WAIT, stdin=subprocess.DEVNULL)
+                return done.returncode, (done.stdout or "").strip(), (done.stderr or "").strip()
+            except (OSError, subprocess.SubprocessError) as e:
+                return 1, "", str(e)
+
+        def said(code, out, err):
+            return releases._line(err or out) or code
+
+        code, out, err = systemctl("show", "-p", "MainPID", "--value", lifecycle.HUB_UNIT)
+        if code != 0:
+            return (f"systemd did not say if this process is the hub's service ({said(code, out, err)}), so the hub "
+                    f"did not change fleet-git's unit {path}. The next start asks again.")
+        if out != str(os.getpid()):
+            return None
+        try:
+            import pwd
+            user = pwd.getpwuid(os.getuid()).pw_name
+        except (ImportError, KeyError):
+            user = os.environ.get("USER") or "fleet"
+        as_user = f"runuser -u {user} -- env XDG_RUNTIME_DIR=/run/user/{os.getuid()}"
+        kit = os.path.realpath(os.path.dirname(os.path.abspath(__file__)))
+        again = (f"To write it again, run as root: {as_user} {shlex.quote(sys.executable)} "
+                 f"{shlex.quote(os.path.join(kit, 'fleet.py'))} service git && {as_user} systemctl --user restart "
+                 f"fleet-git")
+        if wrote and not lifecycle.git_unit_of_a_release(before, kit, home):
+            return (f"The unit {path} does not have the text that an earlier release of Founderizer wrote. The hub "
+                    f"did not change it, so git daemon reads the gitconfig of the hub's user. {again}")
+        code, out, err = systemctl("show", "-p", "FragmentPath", "-p", "DropInPaths", lifecycle.GIT_UNIT)
+        if code != 0:
+            return (f"systemd did not say which files fleet-git's unit has ({said(code, out, err)}). The hub did not "
+                    f"change the unit {path}. The next start asks again.")
+        shown = dict(line.partition("=")[::2] for line in out.split("\n"))
+
+        def with_drop_in(found):
+            return f"The unit {path} has a drop-in file ({' '.join(found)}). The hub did not change it. {again}"
+
+        if unit_drop_ins(shown.get("DropInPaths")):
+            return with_drop_in(unit_drop_ins(shown.get("DropInPaths")))
+        fragment = shown.get("FragmentPath") or ""
+        if os.path.islink(path) or os.path.realpath(fragment or os.sep) != os.path.realpath(path):
+            return (f"The unit {path} is a link, or systemd reads fleet-git's unit from another file "
+                    f"({fragment or 'none'}). The hub did not change it.")
+        if wrote:
+            try:
+                with open(kept + ".new", "w", encoding="utf-8") as f:
+                    f.write(hashlib.sha256(wanted.encode()).hexdigest())
+                os.replace(kept + ".new", kept)
+            except OSError as e:
+                return f"The hub could not write {kept} ({e}). It did not change fleet-git's unit {path}."
+            # systemd read its files again, so a drop-in file that somebody wrote since its last read is in its
+            # answer only now (as for the hub's own unit)
+            code, out, err = systemctl("daemon-reload")
+            if code == 0:
+                code, out, err = systemctl("show", "-p", "DropInPaths", "--value", lifecycle.GIT_UNIT)
+            if code != 0 or unit_drop_ins(out):
+                with contextlib.suppress(OSError):
+                    os.remove(kept)
+                return with_drop_in(unit_drop_ins(out)) if code == 0 else (
+                    f"systemd did not read its units again ({said(code, out, err)}). The hub did not change "
+                    f"fleet-git's unit {path}. The next start asks again.")
+            try:
+                unit_put(path, wanted)
+            except OSError as e:
+                with contextlib.suppress(OSError):
+                    os.remove(kept)
+                return f"The hub could not write the unit {path} ({e}). The unit keeps its text."
+        code, out, err = systemctl("daemon-reload")
+        if code == 0:
+            code, out, err = systemctl("show", "-p", "LoadState", "-p", "ActiveState", lifecycle.GIT_UNIT)
+        if code != 0:
+            return (f"systemd did not read fleet-git's unit {path} again ({said(code, out, err)}). git daemon runs as "
+                    f"it started. The next start asks systemd again.")
+        shown = dict(line.partition("=")[::2] for line in out.split("\n"))
+        if shown.get("LoadState") != "loaded":     # a unit that systemd refuses never starts again
+            if wrote:
+                with contextlib.suppress(OSError):
+                    unit_put(path, before)
+                    systemctl("daemon-reload")
+            with contextlib.suppress(OSError):
+                os.remove(kept)
+            return (f"systemd did not take the new text of fleet-git's unit ({shown.get('LoadState') or 'no word'}). "
+                    f"The unit {path} keeps the text it had. {again}")
+        if shown.get("ActiveState") in ("active", "activating", "reloading", "deactivating"):
+            code, out, err = systemctl("kill", "--kill-whom=all", "--signal=SIGTERM", lifecycle.GIT_UNIT)
+            # step (c)'s fallback where systemd did not end them: each process of fleet-git's cgroup, read by its pidfd
+            # or /proc (config_git_sessions_ended; that function's records are not open yet at this step)
+            if code != 0 and not config_git_cgroup_ended():
+                return (f"fleet-git's unit {path} has the text of this code, but systemd did not end git daemon and "
+                        f"its connections ({said(code, out, err)}). They run with the gitconfig of the hub's user. The "
+                        f"next start tries again.")
+            words = "git daemon starts again with it, and its connections of before ended"
+        else:
+            words = "git daemon does not run now, and its next start uses it"
+        with contextlib.suppress(OSError):
+            os.remove(kept)
+        print(f"The unit {path} has the text of this code{' now' if wrote else ', and systemd read it again'}: "
+              f"{words}.", flush=True)
+        return None
+    except Exception:           # a hub that cannot start cannot be reached: this step never stops a start
+        print_fault()
+        return "The check of fleet-git's unit ended with an error (the journal has it). fleet-git runs as it started."
 
 
 def release_sweep(t0):
@@ -113183,7 +115960,7 @@ def teams_package_for(manifest, origin, bundled=False):
     if not root or not teams_up():
         return None
     run = releases.Update(kit_dir(), manifest, origin=origin, upstream=release_upstream(), floor=kit_floor(),
-                          bundled=bundled)
+                          bundled=bundled, run=release_run)
     refused = run.before()
     if refused:
         return refused
@@ -114981,8 +117758,10 @@ MANAGER_OPS = {
         "/ui/people", "/ui/people/{}/handles", "/ui/people/{}/links", "/ui/roles", "/ui/people/codes",
         "/ui/people/handles",
         "/ui/team/chat-apps", "/ui/chat-apps/pause paused=false", "/ui/chat-apps/{}/{}", "/ui/chat-apps/{}/token",
-        # releases, the claim of Founderizer for Teams, a backup and a restore
-        "/ui/releases/update", "/ui/releases/auto", "/ui/releases/entitlement", "/ui/teams/claim",
+        # releases, the release control hold (a stop of the release server: the owner's decision), the claim of
+        # Founderizer for Teams, a backup and a restore
+        "/ui/releases/update", "/ui/releases/auto", "/ui/releases/control-hold", "/ui/releases/entitlement",
+        "/ui/teams/claim",
         "/ui/backups/confirm", "GET /ui/backup", "/ui/restore",
         # the owner's devices and computer, connected apps, error reports, the GitHub App, the door
         "/ui/owner/devices", "/ui/owner/devices/code", "/ui/owner/devices/{}/code", "/ui/owner/devices/{}/certify",
@@ -118991,6 +121770,19 @@ class Handler(BaseHTTPRequestHandler):
 
         return self.ui_command("releases/auto", read, lambda body: set_releases_automatic(body["automatic"]))
 
+    def ui_release_control_hold(self):
+        """POST /ui/releases/control-hold (owner API 1.437, feature release_control_hold): the owner's release control
+        hold on, or off (set_release_control_hold). The answer is at once: the hub sends the state to the control signer
+        in a thread of its own, and sends it again until the signer takes it, a count of tries at most. It is the
+        owner's alone: the fleet manager's class of it is owner (MANAGER_OPS), and no phone may send it (DEVICE_PATHS
+        has no row for it)."""
+        def read(data):
+            if not isinstance(data.get("held"), bool):
+                raise ValueError("held must be true or false")
+            return {"held": data["held"]}
+
+        return self.ui_command("releases/control-hold", read, lambda body: set_release_control_hold(body["held"]))
+
     def ui_release_entitlement(self):
         """POST /ui/releases/entitlement: the token the website issued for this fleet (PRODUCT.md 4.2). The hub
         keeps it as given and sends it to the channel as a bearer; nothing here refuses work when it expires.
@@ -119643,7 +122435,9 @@ class Handler(BaseHTTPRequestHandler):
             q("INSERT INTO server_status(server,data,reported) VALUES(?,?,?) ON CONFLICT(server) DO UPDATE SET "
               "data=excluded.data, reported=excluded.reported", (name, json.dumps(reading), now()))
         browser_room_seen(name, reading, now())         # build plan 04 (D6): a real shortage takes a place
-        return self.json(200, {"ok": True, "desired_revision": kit_revision(), "server": name})
+        head = config_head()        # P1: the hub's own tip now, beside the revision of the 30 s reading
+        return self.json(200, {"ok": True, "desired_revision": kit_revision(), "server": name,
+                               **({CONFIG_HEAD: head} if head else {})})
 
     def server_egress(self, name):
         """POST /server/<name>/egress (owner feature hosts): the outgoing gate's counts, which the server's own service
@@ -119862,7 +122656,8 @@ class Handler(BaseHTTPRequestHandler):
         return self.json(200, {"ok": True, "state": update["state"]})
 
     def ui_team_reload(self):
-        """Apply team.json from a pushed revision without a restart (the owner MCP's reload_team)."""
+        """Apply team.json again from a revision of the hub's own commits without a restart (the owner MCP's
+        reload_team; reload_team refuses a commit of another writer)."""
         def read(data):
             rev = data.get("revision")
             if not isinstance(rev, str) or not REVISION.match(rev.lower()):
@@ -124386,9 +127181,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.refuse(agent, "os_user_shared", f"{shown_role(agent)} {os_user_hold_reason(agent)}, "
                                                         f"so no session of it starts until it runs in a user "
                                                         f"account of its own")
+        heads = open_heads(agent)           # P4, read before LOCK: a conversation's start never waits for it
         try:
             with LOCK:
                 answer = conversation_start(agent, cid)
+                answer = dict(answer, **heads) if isinstance(answer, dict) else answer
         except Refusal as e:
             return self.json(e.status, refusal_body(e))
         return self.json(200, answer, {"Cache-Control": "no-store"})
@@ -125444,7 +128241,9 @@ class Handler(BaseHTTPRequestHandler):
                                    if role_of(agent) == "manager" else None,
                                    "chat_recap": chat_recap_text(agent)
                                    if role_of(agent) in ("worker", "lead") else None,
-                                   "rules": rules_parts(agent)})
+                                   "rules": rules_parts(agent),
+                                   # P4: the standing manager session and the owner chat start from this answer
+                                   **(open_heads(agent) if agent in agents() else {})})
         if query.get("delivery") == "1" and agent != "owner":
             chat_held_poll(agent, query.get("chat_held") == "1")    # its owner chat waits for a new message
             deadline, told = now() + wait, None
@@ -125474,6 +128273,8 @@ class Handler(BaseHTTPRequestHandler):
             # came back at once with the event in work, several times a second (fleet.Helper.pause)
             seen = {int(i) for i in str(query.get("seen") or "").split(",")[:500] if re.fullmatch(r"[1-9][0-9]{0,17}", i)}
             polled_at = now()
+            checks_steering = STEERING_FEATURE in helper_features(agent)    # P4: this helper checks the map
+            held_starts = set()     # the tasks whose start a round of this call held for its map
             answers = set()     # B5's way up: the answer tasks of the round's events, also the manager's
 
             def tasked(r):
@@ -125664,6 +128465,22 @@ class Handler(BaseHTTPRequestHandler):
                          not (once and r["helper_ack"])}
                 rows = [r for r in keep if not (r["kind"] == "say" and (r["task"] in waiting - starts or
                                                                         r["task"] in gone - fresh))]
+                # The design "Only the hub's own commits steer a machine" (P4), fail closed: a task's start whose heads
+                # the hub cannot read now waits in the hub, as the other holds of this round: so the long poll waits
+                # to its deadline, or to the round that can read them, and never comes back at once with nothing
+                # (start_heads tries a read that failed again only after HEADS_RETRY seconds).
+                # The read runs here, before LOCK (it fills STEERING_READ), for each helper; only one that checks
+                # the map (STEERING_FEATURE) waits for it: an older helper ignores the two fields.
+                starting = {r["task"] for r in rows if r["kind"] == "task"}
+                if starting and not start_heads(agent) and checks_steering:
+                    rows = [r for r in rows if not (r["task"] in starting and (
+                        r["kind"] == "task" or r["kind"] == "say" and r["task"] in waiting))]
+                    held_starts.update(starting)
+                    steering_held(agent, True)
+                    # no row's commit wakes this wait when git can read the heads again (R12): the next round comes
+                    # when start_heads tries the read again, so the start goes out in this same poll; at the failed
+                    # read's own retry, so a round that a change woke before it does not put it off (reader 2)
+                    due = min(due, now() + heads_retry_in(agent))
                 # Owner feature chat_warm: whether this agent's owner chat should run now, before any message, and
                 # whether its session has its tools. A change ends the wait, so the chat starts as soon as it may.
                 chat = {"warm": chat_wanted(agent, limited or pending or holding or shared),
@@ -125698,6 +128515,20 @@ class Handler(BaseHTTPRequestHandler):
                     # and the lines for those tasks wait with their starts, as in the round (waiting - starts)
                     rows = [r for r in rows if not (r["task"] in late and (
                         r["kind"] == "task" or r["kind"] == "say" and r["task"] in waiting))]
+                # The design "Only the hub's own commits steer a machine" (P1, P4): a task's start carries the hub's tip
+                # as it is now and the hashes of the agent's steering files there, read here, after the holds above, so
+                # that no write takes in a release between them; never what the event held when it was written. Fail
+                # closed: a start for which the hub cannot read both waits in the hub for the next poll (steering_held).
+                starting = {r["task"] for r in rows if r["kind"] == "task"}
+                heads = start_heads(agent, cached=True) if starting else {}     # no git under LOCK
+                if starting and not heads and checks_steering:
+                    rows = [r for r in rows if not (r["task"] in starting and (
+                        r["kind"] == "task" or r["kind"] == "say" and r["task"] in waiting))]
+                    held_starts.update(starting)
+                if starting and checks_steering:
+                    steering_held(agent, not heads)
+                steering_holds_told(agent, held_starts - {r["task"] for r in rows if r["kind"] == "task"},
+                                    {r["task"] for r in rows if r["kind"] == "task"})
                 # plan P0: this answer hands out these conversation signals, so a turn of their task may begin now
                 # (conversation_signalled). The helper sends no ack of one: it types it, or starts the window, at
                 # once. So does a task's start, whose ack comes only once its session runs: from here its helper
@@ -125775,7 +128606,8 @@ class Handler(BaseHTTPRequestHandler):
                 **({"hold": "os_user", **({"hold_now": True} if os_user_beside_manager(agent) else {})}
                    if shared else {}),
                 "events": [{"id": r["id"], "kind": r["kind"], "task": tref(r["task"]) if r["task"] else None,
-                            "text": r["text"], "extra": json.loads(r["extra"] or "{}"),
+                            "text": r["text"],
+                            "extra": dict(json.loads(r["extra"] or "{}"), **(heads if r["kind"] == "task" else {})),
                             # plan C6: the helper started this attempt once; only the hub starts it again
                             **({"started": True} if r["kind"] == "task" and r["helper_ack"] else {}),
                             # the proof of a chat message's delivery, its session's read: an owner's message comes
@@ -126099,6 +128931,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.ui_release_update()
         if parts == ["ui", "releases", "auto"]:
             return self.ui_release_auto()
+        if parts == ["ui", "releases", "control-hold"]:      # owner feature release_control_hold
+            return self.ui_release_control_hold()
         if parts == ["ui", "releases", "entitlement"]:      # owner feature entitlement
             return self.ui_release_entitlement()
         if parts == ["ui", "teams", "claim"]:               # owner feature teams_claim
@@ -126606,6 +129440,45 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 tid = parse_task(task)
             except ToolError:
+                return self.json(200, {})
+            if body.get("final") is True:
+                # The design "Only the hub's own commits steer a machine" (P4, owner API 1.402): the helper's word that
+                # this start can never come (a steering file of the hub's own tip fails its hash in its checkout's
+                # object store, the same at each try). Only the JSON true is the word: any other value is a start_failed
+                # as before. It names its attempt, and it ends that attempt's task of this agent only while no session
+                # of the attempt started: no ack of its start event (the helper acks a start after its window runs,
+                # which comes after the check of the hashes) and no call of its session on its own route
+                # (attempts.started). An ended task stays as it is, and a word with no reason ends nothing.
+                if seen is None:
+                    return self.json(400, {"error": "a final start_failed names its attempt"})
+                with LOCK:
+                    t = q1("SELECT * FROM tasks WHERE id=? AND owner=?", (tid, agent)) \
+                        if re.fullmatch(r"T-[1-9][0-9]{0,17}", task) else None
+                    ran = t and (q1("SELECT 1 FROM attempts WHERE task=? AND attempt=? AND started IS NOT NULL",
+                                    (tid, seen)) or
+                                 q1("SELECT 1 FROM events WHERE agent=? AND kind='task' AND task=? AND helper_ack IS "
+                                    "NOT NULL AND COALESCE(json_extract(extra, '$.attempt'), 1)=?", (agent, tid, seen)))
+                    # and only for a start that an answer handed to the helper: a key of the agent's could else end
+                    # each task of it whose start waits (a queue, a hold, a limit)
+                    handed = t and q1("SELECT 1 FROM events WHERE agent=? AND kind='task' AND task=? AND handed IS NOT "
+                                      "NULL AND COALESCE(json_extract(extra, '$.attempt'), 1)=?", (agent, tid, seen))
+                    if t and t["state"] not in TERMINAL and why and seen == t["attempt"] and handed and not ran:
+                        said = why.rstrip(". ").replace('"', "'")
+                        # B5's way up (Q1m): an answer task whose question still waits on it is a start that its
+                        # holder cannot have, as at answer_start_failed's last try: its question goes up the line,
+                        # or its card stays with the owner and only the card's wait for a reply ends (answer_lost)
+                        place = answer_start_refused(tid, "cannot") if answer_question_of(tid) is not None \
+                            else None
+                        if place is not None:
+                            log("hub", f"{tref(tid)} cannot start on {agent}, its helper says for good: {said}")
+                            if place == "card":
+                                answer_lost(t, now())
+                        elif w1_run_task(t):    # as mint_refused: its person reads their own line, not these words
+                            w1_run_end(tid, f'Its session did not start. Its helper says: "{said}"')
+                        else:
+                            start_never_comes(
+                                t, f'failed: the session of {agent} did not start. Its helper says: "{said}"',
+                                f"{tref(tid)} failed: its session cannot start on {agent}: {said}", tell=True)
                 return self.json(200, {})
             t = q1("SELECT * FROM tasks WHERE id=? AND owner=?", (tid, agent))
             if t and answer_question_of(tid) is not None:
@@ -129780,6 +132653,9 @@ def main():
     unit_says = unit_follows_code()     # before the hub takes its records: systemd can start the hub again here
     if unit_says:
         print("WARNING: " + unit_says, flush=True)
+    git_says = git_unit_follows_code()  # fleet-git's unit as this code writes it (Door's readers of round 19)
+    if git_says:
+        print("WARNING: " + git_says, flush=True)
     hub_lock(db_path)           # before anything that takes the records as this process's own
     copy_leftovers_gone(db_path)        # a copy's passing folder that a killed hub left: no copy stays on the host
     replaced_push = kit_push_row_of(db_path)    # a push of the records that a restore may replace now
@@ -129827,6 +132703,8 @@ def main():
         log("hub", restore_says)
     if unit_says:
         log("hub", unit_says)
+    if git_says:
+        log("hub", git_says)
     if own_says:
         log("hub", own_says)
     # owner feature chat_apps: the bridge's key, next to the records (~/.fleet/chat-apps with the default --db), so a
@@ -129862,6 +132740,7 @@ def main():
     settle_talk_hands()         # once: the hand of his words under a card from before need_talk.hand (owner API 1.316)
     settle_history_index()      # once: the index holds only its rows' words (15 November 2026), before the hub answers
     settings_checked()          # the team that this hub starts with: a release that brings the check finds what is there
+    kit_floor_kept()            # once: what the checkout holds at the first start of the record of its own commits
     key_swap_answered()         # an owner's press of a key swap item that a stop cut before it reached team.json
     settle_first_jobs()         # once: a fleet with a worker now is past its first job (P5 piece J)
     team_plans_pressed()        # owner API 1.214: a plan that the owner pressed, whose steps a stop cut

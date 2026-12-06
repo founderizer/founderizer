@@ -151,7 +151,7 @@ refuses that page to the MCP form too (409 `whatsapp_from_tool`, UI-API.md 1.395
 Since 14 November 2026 `call` also takes the setup tools `setup_state` and `setup_show` by
 name (below, "The link to the running app"), and the read `setup_diagnosis` on the same link.
 `write` takes each other tool that the
-program has: the nine below, the 58 of the table, and `save_bot_token`, `prepare_problem_report`,
+program has: the nine below, the 59 of the table, and `save_bot_token`, `prepare_problem_report`,
 `save_secret`, `grant_secret`, `share_secret` and `answer_secret_request` on the link. A read
 through `write` is refused, and a write through `call` is refused, each with words that name the
 right verb; a tool that the program does
@@ -195,7 +195,7 @@ Claude Code's own "always allow" button in its window, and Codex, which has no r
 
 **Its tools in this version.** The tools of this server, with the same names, words, fields and
 `readOnlyHint` (one exception: the program's words of `answer_needs_you` have its sentences about the
-door's card after the table's). The Python server and the app build 58 tools directly from
+door's card after the table's). The Python server and the app build 59 tools directly from
 `owner-tools.json`. Run `python3 api/generate.py` to build this table from `api/owner_schema.py`.
 `python3 owner_mcp.py --dump-tools` prints the installed table. `release.sh` and `run.sh` copy it to
 `Contents/Resources/owner-tools.json`, from the same revision as `onboard.py`. Seventeen are written
@@ -223,7 +223,7 @@ program's own and are not
 in the table or in this server: `setup_state`, `setup_show` and `setup_diagnosis`, on the link to
 the running app (below). Six more, `save_bot_token`, `prepare_problem_report`, `save_secret`,
 `grant_secret`, `share_secret` and `answer_secret_request`, write on the same link (below). So
-`tools/list` gives 84 tools: the 58 of the table, the seventeen, the three reads of the link and its
+`tools/list` gives 85 tools: the 59 of the table, the seventeen, the three reads of the link and its
 six writes. One request more writes on the link and is no tool of its own: `answer_needs_you`'s
 signed press of a door card.
 
@@ -1377,7 +1377,7 @@ hub came through the link. **Not proved:** Codex's own window (only `codex exec`
 provider's server, and the verbs `call` and `write` and the nine writes in a release build (they
 came after that build).
 
-**The parity check** holds the two programs to each other. Each tool that both have (the 58 of the
+**The parity check** holds the two programs to each other. Each tool that both have (the 59 of the
 table, the four reads and the nine writes) runs on one fixed script of arguments against a
 stand-in hub with fixed answers, with more cases for the shared part and the nine: a new
 generation read again once, a 409 with `sha256`, a bad request id and the agent's own, each kind
@@ -1648,7 +1648,7 @@ Agents and their settings.
 | `start_manager_session` | `/ui/machines/<a>/manager` | Ask the manager's machine to start the standing session. |
 | `save_settings` | `/ui/settings` | The fleet's settings in `team.json`, such as `contacts.v2`, and the runtime facts the owner changes (`cache_seconds`, `compact_tokens`, `token_weights`, `routine`); null gives each its default. |
 | `save_company` | `/ui/company` | Founderizer for Teams (owner API 1.349 and 1.398): the company's name (a sentence) and its logo (`logo_file`, the path of a picture on this Mac), which a member's app shows over the company's agents from a later release; null removes each, and a field left out stays. The logo goes as a PNG of 64 × 64 px in at most 12,288 bytes, by one rule in both programs (`company_logo` here, `CompanyLogo` in the app, which the app's Settings rows use too, always with `remake`): a whole PNG of that size, by a walk of its chunks (each CRC, IEND last, no other critical chunk, not both sRGB and iCCP), goes as it is, with its colour profile, which the hub keeps (its name and text reach the members); any other picture is fitted whole, centred on a clear ground (scaled up when small, never cut), turned as its EXIF says, in sRGB, with the chunks IHDR, sRGB, IDAT and IEND alone, with fewer colour bits until it fits. **To a hub that lists `company_large`**, its large one, a PNG of 128 × 128 px in at most 14,336 bytes, goes beside it in the same POST (`png128`): always drawn from the file by the same rule, never from the small one; a ready 64 px PNG goes alone when no large one can be drawn from it. Any other hub gets `png` alone. The tool reads the hub's head once again for this (the features are kept between calls), after the file's own checks and before the picture is drawn. The file is checked here as a picture before any byte leaves this Mac: a text, a key file, a PDF, a PostScript file and an SVG are refused, and nothing is sent, and the hub is not read; a picture of more than 100 million pixels is refused before it is decoded. This server draws with macOS's `sips` (on a copy in a folder of its own, read once for its size and once for each size that it draws, which goes at the end, before the POST); on a computer without it, only a whole PNG of 64 × 64 goes, alone. The answer: the hub's `name`, `logo` and `logo128` (null when the hub gives none: a hub of before owner API 1.373), and in `picture` what went. |
-| `reload_team` | `/ui/team/reload` | Apply `team.json` from a pushed revision without restarting the hub. |
+| `reload_team` | `/ui/team/reload` | Apply `team.json` again from a revision of the hub's own commits without restarting the hub; a commit of another writer is refused, unless the hub's own commit that puts its files back over it follows it (owner API 1.402). |
 
 ### Servers
 
@@ -1710,6 +1710,7 @@ Updates and backup.
 | Tool | Route | What it does |
 | --- | --- | --- |
 | `check_releases` / `take_release` / `automatic_releases` | `/ui/releases/*` | Ask the channel; take the release; turn automatic updates off or on (on by default). |
+| `release_control_hold` | `/ui/releases/control-hold` | The hub's release control hold on or off: a stop for the release server of Founderizer itself, which only a hub with a control signer beside it sends there (feature `release_control_hold`, UI-API.md 1.437). The answer says `held`, and `signer`: `none` (the hold is only in the hub's records) or `sending` (the hub sends it until the signer takes it, a count of tries at most). Not the manager's: its class is owner. |
 | `claim_teams` | `/ui/teams/claim` | Turn Founderizer for Teams on with the key of its purchase, for an owner with no app on this computer: the hub trades the key (feature `teams_claim`). |
 | `take_backup` | `/ui/backup`, `/ui/backups/confirm` | A copy of the fleet into a file on this Mac, checked. |
 

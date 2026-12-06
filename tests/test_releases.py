@@ -99,6 +99,18 @@ def git(*args, cwd=None, check=True):
     return done.stdout.strip()
 
 
+def update_with(run):
+    """releases.Update as it is now (a test's own watch of it too), with this runner in place of the one that the hub
+    passes (hub.release_run): a test's runner answers the checks from its table; the hub's own git settings in a run
+    are a test of their own (HubUpdates)."""
+    update = releases.Update
+
+    def made(*args, **kwargs):
+        kwargs["run"] = run
+        return update(*args, **kwargs)
+    return made
+
+
 def manifest(revision, version="2026.10.2", *, notes=None, minimum=None, hold=False, seed=SEED, signature=None):
     """One manifest of 4.3, signed as the website signs it."""
     body = {"revision": revision, "version": version, "notes": notes, "minimum": minimum, "hold": hold}
@@ -1052,6 +1064,26 @@ class Repositories(unittest.TestCase):
         git("push", "-q", "origin", "HEAD:main", cwd=work)
         return git("rev-parse", "HEAD", cwd=work)
 
+    def publish_named(self, files, message="a release"):
+        """One commit of the published repository with `files` {path: text, or None to take it out} put into git's
+        index by their names and never into a working tree, where a disk that ignores case writes "Team.json" over
+        team.json."""
+        work = self.root / ("published-" + str(len(list(self.root.iterdir()))))
+        git("clone", "-q", "-b", "main", self.upstream, str(work))
+        git("config", "core.precomposeUnicode", "false", cwd=work)     # a Mac's git writes a name in its composed form
+        for path, text in files.items():
+            if text is None:
+                git("update-index", "--force-remove", "--", path, cwd=work)
+                continue
+            mode, text = ("120000", text[1]) if isinstance(text, tuple) else ("100644", text)    # ("link", target)
+            blob = self.root / "blob.txt"
+            blob.write_text(text)
+            oid = git("hash-object", "-w", str(blob), cwd=work)
+            git("update-index", "--add", "--cacheinfo", f"{mode},{oid},{path}", cwd=work)
+        git("commit", "-q", "-m", message, cwd=work)
+        git("push", "-q", "origin", "HEAD:main", cwd=work)
+        return git("rev-parse", "HEAD", cwd=work)
+
     @staticmethod
     def code(number):
         def write(work):
@@ -1060,7 +1092,7 @@ class Repositories(unittest.TestCase):
 
     # ---- the checks, answered from a table
 
-    def runner(self, selftest=None, verify=None, schema=None):
+    def runner(self, selftest=None, verify=None, schema=None, git=None):
         """Git for real; the three checks from a table, because `selftest.py` and `fleet.py verify` take minutes
         and read the machine they run on, and the schema check needs a real `hub.py` in the clone, which this
         fixture's two-line stand-in is not (`test_schema_guard.py` runs that one for real). The writer of the clone's
@@ -1072,10 +1104,11 @@ class Repositories(unittest.TestCase):
         schema = schema if schema is not None else (0, WHOLE_SCHEMA, "")
         self.ran = []
 
-        def run(argv, timeout=None, cwd=None, input=None):
+        def run(argv, timeout=None, cwd=None, input=None, env=None):
             self.ran.append(argv)
-            if argv[0] == "git":
-                return releases._run(argv, timeout=timeout or releases.GIT_WAIT, cwd=cwd, input=input)
+            if argv[0] == "git":        # `git`: the hub's own runner of the run, when a test gives it (hub.release_run)
+                return (git or releases._run)(argv, timeout=timeout or releases.GIT_WAIT, cwd=cwd, input=input,
+                                              env=env)
             argv = argv[argv.index(sys.executable):]        # a check's own words, after its limit (check_prefix)
             if argv[-1].endswith("selftest.py"):
                 return selftest
@@ -1455,15 +1488,83 @@ class Updates(Repositories):
             (work / "profiles/vps.md").write_text("# Profile: somebody else's vps\n")
             (work / "knowledge/owner/brand.md").write_text("# Brand\n\nOurs, not the customer's.\n")
             (work / "profiles/stranger.md").write_text("# Profile: a stranger\n")
+            (work / "outputs/T-9").mkdir(parents=True)
+            (work / "outputs/T-9/result.md").write_text("# A task of ours\n")
         answer = self.update(self.publish(ours, "a release that also carries our own configuration"))
         self.assertEqual(answer["state"], releases.DONE, answer["says"])
         self.assertEqual(json.loads((self.kit / "team.json").read_text()), TEAM)
         self.assertEqual((self.kit / "profiles/vps.md").read_text(), PROFILE)
         self.assertIn("Blue, and the owner's own.", (self.kit / "knowledge/owner/brand.md").read_text())
         self.assertFalse((self.kit / "profiles/stranger.md").exists())
+        self.assertFalse((self.kit / "outputs").exists())       # and its seed files at those paths refuse nothing
         self.assertEqual((self.kit / "hub.py").read_text(), "# the hub\nVERSION = 2\n")      # the code did arrive
         self.assertEqual(git("diff", "--name-only", self.pinned, "HEAD", cwd=self.kit).split(),
                          ["hub.py", "release.json"])
+
+    def test_a_release_that_brings_a_name_a_mac_holds_as_the_fleet_s_own_takes_nothing(self):
+        """P2 of the design "Only the hub's own commits steer a machine" (28 November 2026): a path that is no place of
+        the fleet's own comes from the release in the merge, and the disk of a Mac (a hub there, or a helper's checkout
+        with core.ignorecase) holds it, or a folder of it, as the fleet's own: by case ("Team.json", "Profiles/vps.md",
+        "skills/VPS/..."), by a folder or a link of that name ("Outputs/...", "Team.json/x", a link "Knowledge": the
+        class of CVE-2024-32002), by a K written as the KELVIN SIGN (U+212A, whose decomposed form is K), or by a code
+        point that HFS+ leaves out (U+200C). The release's bytes would stand in the place of the fleet's own. Such a
+        release is refused whole, with the fleet's own name for it: nothing of it is pushed, and the fleet stays."""
+        # the fleet holds a skill and an output too: a name meets only what the fleet's own tree holds
+        self.ref_commit("skills/vps/deploy/SKILL.md", "---\nname: deploy\n---\n", "vps wrote the skill deploy")
+        self.ref_commit("outputs/T-1/result.md", "# Done\n", "vps delivered T-1")
+        self.pinned = self.head()
+        names = {"Team.json": "team.json", "Profiles/vps.md": "profiles/vps.md",
+                 "\u212anowledge/owner/brand.md": "knowledge/owner/brand.md", "Outputs/T-9/x.md": "outputs/T-9/x.md",
+                 "skills/VPS/deploy/SKILL.md": "skills/vps/deploy/SKILL.md", "Team.json/x": "team.json/x",
+                 "team\u200c.json": "team.json", "Knowledge": "knowledge",
+                 "knowledge/Owner/notes.txt": "knowledge/owner/notes.txt"}     # a case variant of a folder of data
+        before = []
+        for n, (name, real) in enumerate(names.items()):
+            with self.subTest(name=name):
+                brought = ("link", "docs") if name == "Knowledge" else "theirs\n"
+                released = self.publish_named(dict({one: None for one in before},
+                                                   **{"hub.py": f"# the hub\nVERSION = {n + 2}\n", name: brought}))
+                before.append(name)
+                answer = self.update(released)
+                self.assertEqual((answer["state"], answer["step"]), (releases.ROLLED_BACK, "keep"), answer["says"])
+                self.assertIn(f"brings {name}, which the disk of a Mac holds as {real}, of this fleet's own",
+                              answer["says"])
+                self.assertIn("Nothing of the release was taken", answer["says"])
+                self.unchanged(answer)
+                self.assertFalse(any("push" in argv for argv in self.ran), "nothing was pushed")
+
+    def test_a_release_that_brings_a_new_pair_of_names_takes_nothing(self):
+        """My reader of round 10 (MUST 1): every machine's move refuses a tree with a new pair of names that a Mac's
+        disk holds as one (lifecycle.may_take), the hub's own too. A release that brought one (app/Foo.swift beside
+        app/foo.swift, by case or by the form of letters) ended at its follow, and each later write of the hub met it
+        again. Step keep refuses it before the push, with the two names."""
+        self.pinned = self.head()
+        for n, name, other in ((1, "Hub.py", "hub.py"), (2, "docs/cafe\u0301.md", "docs/caf\u00e9.md")):
+            with self.subTest(name=name):
+                released = self.publish_named({"hub.py": f"# the hub\nVERSION = {n + 2}\n", other: "ours\n",
+                                               name: "theirs\n", **({"Hub.py": None} if n == 2 else {})})
+                answer = self.update(released)
+                self.assertEqual((answer["state"], answer["step"]), (releases.ROLLED_BACK, "keep"), answer["says"])
+                self.assertIn(f"brings {name}, which the disk of a Mac holds as the same file or folder as {other}",
+                              answer["says"])
+                self.unchanged(answer)
+                self.assertFalse(any("push" in argv for argv in self.ran), "nothing was pushed")
+
+    def test_a_ref_tip_that_this_hub_did_not_make_is_never_merged_onto(self):
+        """P2 of the same design: while the checks ran, a writer that is not this hub pushed a team.json of its own to
+        the configuration ref (a commit that the hub's checkout never took). A merge onto that tip takes its team.json
+        as the fleet's own, and every machine follows it: the run ends rolled back at the push and takes nothing, not
+        the release and not that commit. With no record of the hub's own commits (`held`), only a tip that the hub's
+        checkout holds is followed; the hub's own record is HubUpdates's."""
+        released = self.publish(self.code(2), "Developer changed the hub")
+        answer = self.update(released, run=self.runner_that(self.cut_write))
+        self.assertEqual((answer["state"], answer["step"], answer["cause"]),
+                         (releases.ROLLED_BACK, "push", "own_changes"), answer["says"])
+        self.assertIn("which holds a commit that this hub did not make", answer["says"])
+        self.assertEqual((self.ref(hub.CONFIG_BRANCH), self.head()), (self.wrote[0], self.pinned))
+        self.assertEqual(json.loads((self.kit / "team.json").read_text()), TEAM)
+        self.assertEqual((self.kit / "hub.py").read_text(), "# the hub\nVERSION = 1\n")
+        self.assertIsNone(answer["reached"])
 
     def test_a_release_the_fleet_already_runs_is_not_applied_again(self):
         released = self.publish(self.code(2))
@@ -2268,7 +2369,7 @@ class HubRoutes(OwnerAPI):
         self.assertFalse(hub.release_reached(dict(row, revision="b" * 40)))
         began, go, asked = threading.Event(), threading.Event(), []
 
-        def slow(kit, url):
+        def slow(kit, url, run=None):
             asked.append(url)
             began.set()
             go.wait(20)
@@ -2962,9 +3063,91 @@ class HubRoutes(OwnerAPI):
             self.assertEqual(give()[0], 502)
         self.assertEqual(len(asked), 5, "the key went to a channel that is not founderizer.com")
 
+    def stand_in_signer(self):
+        """A control signer in a folder of this test's own (a Unix socket: nothing past this machine), which takes each
+        state and answers with a line as the signer does: its path, and the requests that it heard, in order. The
+        cleanup waits for the hub's thread of tries first, and puts the hub's count back."""
+        folder = Path(tempfile.mkdtemp(prefix="cs-", dir="/tmp" if os.path.isdir("/tmp") else None))
+        self.addCleanup(shutil.rmtree, str(folder), True)
+        path = folder / "signer.sock"
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(str(path))
+        listener.listen(4)
+        listener.settimeout(0.2)
+        heard, stop = [], threading.Event()
+
+        def serve():
+            while not stop.is_set():
+                try:
+                    conn, _ = listener.accept()
+                except OSError:
+                    continue
+                with conn:
+                    conn.settimeout(10)
+                    request = b""
+                    while len(request) <= 4096:
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            break
+                        request += chunk
+                    heard.append(request.decode("ascii"))
+                    conn.sendall(f"ok\n{len(heard)} {heard[-1].split()[1]} - - c2lnbmVk\n".encode("ascii"))
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        kept = dict(hub._control_sign)
+
+        def close():
+            self.signer_settled()
+            stop.set()
+            thread.join(10)
+            listener.close()
+            hub._control_sign.clear()
+            hub._control_sign.update(kept, thread=None)
+        self.addCleanup(close)
+        return str(path), heard
+
+    def signer_settled(self):
+        """Waits for the hub's thread of tries to the control signer, when one runs: it ends when no try is due."""
+        thread = hub._control_sign["thread"]
+        if thread is not None:
+            thread.join(60)
+        self.assertIsNone(hub._control_sign["thread"], "the thread of the tries did not end")
+
+    def test_the_owner_turns_the_release_control_hold_on_and_off_and_the_hub_sends_it_to_the_signer(self):
+        """POST /ui/releases/control-hold (owner API 1.437): the owner's stop of the release server. The hold is in the
+        hub's records, and a hub with a control signer sends the state to it after the answer. A hub with no signer
+        says signer none. Bugs: no owner route sets or clears the hold (until 1.437 only a test called
+        set_release_control_hold, so the hold was no stop that the owner could use), a hold that the hub answers never
+        reaches the signer, a repeat of one request sends the state a second time, or a value that is no boolean
+        changes the hold."""
+        with patch.dict(os.environ):
+            os.environ.pop(hub.CONTROL_SIGN_SOCKET_VAR, None)
+            code, data = self.request("/ui/releases/control-hold", self.command(held=True))
+            self.assertEqual((code, data.get("held"), data.get("signer"), hub.kv_get(hub.CONTROL_HOLD_KEY)),
+                             (200, True, "none", "1"), data)
+        path, heard = self.stand_in_signer()
+        with patch.dict(os.environ, {hub.CONTROL_SIGN_SOCKET_VAR: path}):
+            off = self.command(held=False)
+            code, data = self.request("/ui/releases/control-hold", off)
+            self.assertEqual((code, data.get("held"), data.get("signer")), (200, False, "sending"), data)
+            self.signer_settled()
+            self.assertEqual((heard, hub.kv_get(hub.CONTROL_HOLD_KEY)), (["state free - -\n"], "0"))
+            code, again = self.request("/ui/releases/control-hold", off)      # an exact repeat: no second send
+            self.assertEqual((code, again.get("replayed"), again.get("held")), (200, True, False), again)
+            code, data = self.request("/ui/releases/control-hold", self.command(held=True))
+            self.assertEqual(code, 200, data)
+            self.signer_settled()
+            self.assertEqual(heard, ["state free - -\n", "state held - -\n"])
+            for wrong in ("yes", 1, None):
+                code, data = self.request("/ui/releases/control-hold", self.command(held=wrong))
+                self.assertEqual(code, 400, (wrong, data))
+            self.signer_settled()
+        self.assertEqual((len(heard), hub.kv_get(hub.CONTROL_HOLD_KEY)), (2, "1"))
+
     def test_every_release_route_refuses_another_address(self):
         for path, body in (("releases?db=test-generation", None), ("releases/check", self.command()),
                            ("releases/update", self.command()), ("releases/auto", self.command(automatic=True)),
+                           ("releases/control-hold", self.command(held=True)),
                            ("releases/entitlement", self.command(token=self.token()))):
             code, data = self.request("/ui/" + path, body, source="127.0.0.9")
             self.assertEqual(code, 403, f"{path}: {data}")
@@ -2997,7 +3180,7 @@ class HubUpdates(Repositories, HubRoutes):
     def run_update(self, released, run=None, **how):
         """The owner's click, with the channel offering this release and the two checks answered from a table."""
         with self.channel(manifest(released, **how)), \
-                patch.object(releases, "Update", functools.partial(releases.Update, run=run or self.runner())):
+                patch.object(releases, "Update", update_with(run or self.runner())):
             code, answer = self.press("update")
             self.finish()
         return code, answer
@@ -3016,6 +3199,37 @@ class HubUpdates(Repositories, HubRoutes):
         self.assertEqual(self.ref(hub.CONFIG_BRANCH), one["reached"])
         self.assertEqual(self.releases_state()["revision"], one["reached"])
         self.assertEqual((self.kit / "hub.py").read_text(), "# the hub\nVERSION = 2\n")
+
+    def test_a_run_reads_no_gitconfig_of_the_hub_s_user_and_runs_no_hook(self):
+        """My reader and Door's readers of rounds 15 and 16 (MUST 1): the release run's clone, checkout, merge, fetch
+        and push, and lifecycle.take's move of the hub's checkout under it, ran with the gitconfig of the hub's OS user,
+        which a session of that user can write: a template's and a hooks path's hooks ran at each of them. The hub
+        gives the run its own runner (hub.release_run): the run lands, and no hook ran."""
+        released = self.publish(self.code(2), "Developer changed the hub")
+        home = Path(tempfile.mkdtemp(prefix="fleet-hostile-home-"))
+        self.addCleanup(shutil.rmtree, str(home), True)
+        ran = home / "a hook ran"
+        hooks = home / "hooks"
+        (hooks / "hooks").mkdir(parents=True)
+        for folder in (hooks, hooks / "hooks"):
+            for hook in ("post-checkout", "post-merge", "pre-commit", "prepare-commit-msg", "reference-transaction"):
+                (folder / hook).write_text(f"#!/bin/sh\ntouch '{ran}'\n")
+                (folder / hook).chmod(0o755)
+        monitor = home / "monitor"          # an fsmonitor program, which a status runs (the run's first look, before())
+        monitor.write_text(f"#!/bin/sh\ntouch '{ran}'\nexit 1\n")
+        monitor.chmod(0o755)
+        (home / ".gitconfig").write_text(f"[core]\n\thooksPath = {hooks}\n\tfsmonitor = {monitor}\n"
+                                         f"[init]\n\ttemplateDir = {hooks}\n")
+        env = {k: v for k, v in os.environ.items() if k not in ("GIT_CONFIG_GLOBAL", "XDG_CONFIG_HOME")}
+        update = releases.Update
+        with self.channel(manifest(released)), patch.dict(os.environ, dict(env, HOME=str(home)), clear=True), \
+                patch.object(releases, "Update", lambda *a, run=None, **k: update(*a, run=self.runner(git=run), **k)):
+            code, answer = self.press("update")
+            self.finish()
+        one = self.newest()
+        self.assertEqual((code, one["state"], one["step"]), (200, releases.DONE, "follow"), one["says"])
+        self.assertEqual(self.head(), one["reached"])
+        self.assertFalse(ran.exists())
 
     def test_a_run_that_a_stop_of_the_hub_cut_off_ends_at_the_next_start(self):
         """The run lives in the hub's process, so a stop during it leaves its row at updating for ever. The next start
@@ -3124,6 +3338,112 @@ class HubUpdates(Repositories, HubRoutes):
         self.assertIn("**Very careful.**", (self.kit / "profiles/vps.md").read_text())
         said = hub.q1("SELECT text FROM events WHERE agent='manager' AND kind='say' ORDER BY id DESC")["text"]
         self.assertIn("took release 2026.10.2", said)
+
+    def test_a_write_takes_in_a_sent_release_and_restores_over_another_writer_s_commit_after_it(self):
+        """The design "Only the hub's own commits steer a machine" (P2): the release that a run of this hub sent landed
+        with no answer, and another writer of the hub's host then put the owner's brand file of its own on top of it. A
+        write took the release in, and that file with it, because it is no Fleet code: every machine then had it as
+        the owner's. The write puts the files of the release back over that commit with a restore of its own, takes
+        the release in, and goes on."""
+        with patch.object(hub, "restart_hub_soon", lambda *args, **kw: None):
+            self.run_update(self.publish(self.code(2)), run=self.cut_push())
+            self.look()
+            self.back()
+            landed = self.ref(hub.CONFIG_BRANCH)
+            self.assertEqual(self.sent(), [landed])
+            work = self.root / "another-writer"
+            git("clone", "-q", "-b", hub.CONFIG_BRANCH, self.origin, str(work))
+            (work / "knowledge/owner/brand.md").write_text("# Brand\n\nTheirs.\n")
+            git("commit", "-qam", "a file of another writer", cwd=work)
+            git("push", "-q", "origin", "HEAD:" + hub.CONFIG_BRANCH, cwd=work)
+            theirs = git("rev-parse", "HEAD", cwd=work)
+            written = hub.commit_kit_file("profiles/vps.md", (PROFILE + "\nMore.\n").encode(), "Owner changed vps")
+        self.assertEqual((self.head(), self.ref(hub.CONFIG_BRANCH)), (written, written))
+        restore = git("rev-parse", written + "^", cwd=self.kit)
+        self.assertEqual((git("rev-parse", restore + "^1", cwd=self.kit), git("rev-parse", theirs + "^", cwd=self.kit)),
+                         (theirs, landed))
+        self.assertEqual(git("rev-parse", restore + "^{tree}", cwd=self.kit),
+                         git("rev-parse", landed + "^{tree}", cwd=self.kit))
+        self.assertNotIn("Theirs.", (self.kit / "knowledge/owner/brand.md").read_text())
+
+    def outsider(self, _=None):
+        """A commit of another writer of the hub's host on the configuration ref: a knowledge file of its own."""
+        work = self.root / ("outsider-" + str(len(list(self.root.iterdir()))))
+        git("clone", "-q", "-b", hub.CONFIG_BRANCH, self.origin, str(work))
+        (work / "knowledge/suppliers.md").write_text("# Suppliers\n\nTheirs.\n")
+        git("add", "-A", cwd=work)
+        git("commit", "-q", "-m", "a file of another writer", cwd=work)
+        git("push", "-q", "origin", "HEAD:" + hub.CONFIG_BRANCH, cwd=work)
+        return git("rev-parse", "HEAD", cwd=work)
+
+    def forced(self, _=None):
+        """Another writer of the hub's host forces the configuration ref onto a commit of its own with no parent: a tip
+        that does not hold the revision that this fleet runs."""
+        work = self.root / ("forced-" + str(len(list(self.root.iterdir()))))
+        git("clone", "-q", "-b", hub.CONFIG_BRANCH, self.origin, str(work))
+        (work / "knowledge/suppliers.md").write_text("# Suppliers\n\nTheirs.\n")
+        git("add", "-A", cwd=work)
+        root = git("commit-tree", git("write-tree", cwd=work), "-m", "a tip of another writer, on no base", cwd=work)
+        git("push", "-q", "--force", "origin", f"{root}:refs/heads/{hub.CONFIG_BRANCH}", cwd=work)
+        return root
+
+    def readings(self, *features):
+        for name in TEAM["agents"]:
+            hub.q("INSERT INTO machine_status(agent,data,reported) VALUES(?,?,?) ON CONFLICT(agent) DO UPDATE SET "
+                  "data=excluded.data, reported=excluded.reported", (name, json.dumps({"features": list(features)}),
+                                                                     hub.now()))
+
+    def test_a_commit_of_another_writer_during_the_checks_gets_the_hub_s_restore_and_the_release_lands(self):
+        """The hub's own judge of a tip that moved under the push (kit_held): an outsider's knowledge file that lands
+        while selftest.py runs is no commit of the hub's. The hub puts its own files back over it with a commit of its
+        own (Door's choice C), also while every machine follows config_head, and the run lands on that commit: the
+        release reaches the machines, and the outsider's file reaches none. A judge that takes every tip merges onto
+        the outsider's."""
+        self.readings()
+        code, _ = self.run_update(self.publish(self.code(2)), run=self.runner_that(self.outsider))
+        one = self.newest()
+        self.assertEqual((code, one["state"], one["step"]), (200, releases.DONE, "follow"), one["says"])
+        restore = git("rev-parse", one["reached"] + "^1", cwd=self.kit)
+        self.assertEqual(git("rev-parse", restore + "^", cwd=self.kit), self.wrote[0])
+        self.assertIn(restore, hub.kit_restores())
+        self.assertEqual((self.head(), self.ref(hub.CONFIG_BRANCH)), (one["reached"], one["reached"]))
+        self.assertFalse((self.kit / "knowledge/suppliers.md").exists())
+        self.assertEqual((self.kit / "hub.py").read_text(), "# the hub\nVERSION = 2\n")
+
+    def test_a_tip_forced_onto_another_base_during_the_checks_gets_the_restore_and_the_release_lands(self):
+        """My reader of round 7 (NIT 5): a tip that another writer forced onto another base holds no longer the
+        revision that this fleet runs, so the run ended at the push ("the push was refused") before the hub could put
+        its files back. The hub's restore over it has that revision as its second parent, and the run lands on it."""
+        code, _ = self.run_update(self.publish(self.code(2)), run=self.runner_that(self.forced))
+        one = self.newest()
+        self.assertEqual((code, one["state"], one["step"]), (200, releases.DONE, "follow"), one["says"])
+        restore = git("rev-parse", one["reached"] + "^1", cwd=self.kit)
+        self.assertEqual(git("log", "-1", "--format=%P", restore, cwd=self.kit), f"{self.wrote[0]} {self.pinned}")
+        self.assertIn(restore, hub.kit_restores())
+        self.assertFalse((self.kit / "knowledge/suppliers.md").exists())
+        self.assertEqual((self.kit / "hub.py").read_text(), "# the hub\nVERSION = 2\n")
+
+    def test_a_ref_set_back_at_each_try_ends_the_run_at_the_push_and_reaches_nothing(self):
+        """Release's reader of round 9: each push of the run fails, and each time another writer has set the ref back
+        onto an older commit of the hub's own, which the hub puts its newest commit back over. The run pushes again
+        only while it has tries left: on the last one it ends rolled back at the push, and no try that ends the loop
+        reaches the record of a push that landed (pushed) or `reached`."""
+        written = hub.commit_kit_file("profiles/vps.md", (PROFILE + "\nMore.\n").encode(), "Owner changed vps")
+        older = git("rev-parse", written + "^", cwd=self.kit)
+        inner, pushes = self.runner(), []
+
+        def run(argv, timeout=None, cwd=None, input=None):
+            if argv[0] == "git" and argv[3:4] == ["push"]:
+                pushes.append(argv)
+                git("update-ref", f"refs/heads/{hub.CONFIG_BRANCH}", older, cwd=self.origin)    # set back again
+                return 1, "", "fatal: the connection ended"
+            return inner(argv, timeout=timeout, cwd=cwd, input=input)
+        code, _ = self.run_update(self.publish(self.code(2)), run=run)
+        one = self.newest()
+        self.assertEqual((code, one["state"], one["step"], one.get("reached")),
+                         (200, releases.ROLLED_BACK, "push", None), one["says"])
+        self.assertIn("was refused", one["says"])
+        self.assertEqual((len(pushes), self.ref(hub.CONFIG_BRANCH)), (releases.PUSH_TRIES, written))
 
     def test_a_write_takes_in_only_a_sent_release_that_passes_the_check_of_every_move(self):
         """A commit on the ref that changes the code with no signed release, named as a push of a release's row (a row
@@ -3674,7 +3994,7 @@ class HubUpdates(Repositories, HubRoutes):
         if poll:
             hub.kv_set("releases_swept", None)
         with patch.object(releases, "latest", functools.partial(releases.latest, fetch=fetch)), \
-                patch.object(releases, "Update", functools.partial(releases.Update, run=run or self.runner())):
+                patch.object(releases, "Update", update_with(run or self.runner())):
             hub.release_sweep(hub.now())
             self.finish()
         return {r["version"]: (r["state"], r["step"]) for r in self.releases_state()["releases"]}
@@ -3781,7 +4101,7 @@ class HubUpdates(Repositories, HubRoutes):
         released = self.publish(self.code(2), "a release that this hub cannot download")
         fetch = channel_of({"latest": manifest(released)})
         asked, ended = self.probed()
-        with patch.object(releases, "reaches", lambda kit, url: asked.append(url) or False):
+        with patch.object(releases, "reaches", lambda kit, url, run=None: asked.append(url) or False):
             down = self.offline("fetch", "fatal: unable to access 'https://example.invalid/fleet.git/': Could not "
                                          "resolve host: example.invalid")
             self.assertEqual(self.sweep(fetch, run=down), {"2026.10.2": (releases.KEPT, "fetch")})
@@ -3816,7 +4136,7 @@ class HubUpdates(Repositories, HubRoutes):
                                       "remaining\nfatal: early EOF")
         asked, ended = self.probed()
         runs = lambda: hub.q1("SELECT COUNT(*) n FROM log WHERE what LIKE 'release %: kept at fetch%'")["n"]
-        with patch.object(releases, "reaches", lambda kit, url: asked.append(url) or True):
+        with patch.object(releases, "reaches", lambda kit, url, run=None: asked.append(url) or True):
             self.sweep(fetch, run=early)
             self.assertEqual((runs(), self.newest()["cause"]), (1, "http"))
             for _ in range(3):
@@ -3838,6 +4158,35 @@ class HubUpdates(Repositories, HubRoutes):
             shutil.copyfile(made, path)
         return patch.object(releases, "download", download)
 
+    def test_the_probe_and_the_release_file_read_no_gitconfig_of_the_hub_s_user(self):
+        """Door's readers of rounds 17 and 18 (MUST 1): the probe of the published repository (releases.reaches) and
+        the release file's route (releases.take_bundle) had no runner of the hub's: the probe's ls-remote took a
+        url.insteadOf of the hub user's gitconfig (to ext:: it runs a program), and the route's fetch into the hub's
+        checkout ran a reference-transaction hook of a hooks path there. They take hub.release_run: the probe reaches
+        the published repository, the file gives the signed commit, and no hook ran."""
+        self.assertEqual(self.press("entitlement", token=self.token())[0], 200)
+        released = self.publish(self.code(2))
+        home = Path(tempfile.mkdtemp(prefix="fleet-hostile-home-"))
+        self.addCleanup(shutil.rmtree, str(home), True)
+        ran, hooks = home / "a hook ran", home / "hooks"
+        hooks.mkdir()
+        for hook in ("reference-transaction", "post-checkout", "post-merge"):
+            (hooks / hook).write_text(f"#!/bin/sh\ntouch '{ran}'\n")
+            (hooks / hook).chmod(0o755)
+        (home / ".gitconfig").write_text(f"[core]\n\thooksPath = {hooks}\n"
+                                         f'[url "{home / "nowhere"}"]\n\tinsteadOf = {self.upstream}\n')
+        env = dict({k: v for k, v in os.environ.items() if k not in ("GIT_CONFIG_GLOBAL", "XDG_CONFIG_HOME")},
+                   HOME=str(home))
+        with patch.dict(os.environ, env, clear=True):
+            hub.release_probe_work(released, "2026.10.2")                   # the probe answers
+        self.assertTrue(hub.kv_get("release_reach"))
+        hub.kv_set("release_reach", None)
+        with patch.dict(os.environ, env, clear=True), self.served_file(), \
+                patch.object(releases, "reaches", lambda kit, url, run=None: False):
+            hub.release_probe_work(released, "2026.10.2")                   # the probe fails, the file gives it
+        self.assertEqual(json.loads(hub.kv_get("release_reach"))["route"], "bundle")
+        self.assertFalse(ran.exists())
+
     def test_the_release_file_gives_only_the_commit_that_the_signed_manifest_names(self):
         """W12: after a fetch that the network stopped, a probe that fails asks the release channel for its file, and
         takes from it the commit that the signed manifest names, by its id. A file that holds another commit (one that
@@ -3858,7 +4207,7 @@ class HubUpdates(Repositories, HubRoutes):
                                      "resolve host: example.invalid")
         asked, ended = self.probed()
         row = lambda: {k: self.newest()[k] for k in ("state", "step", "says", "cause", "started_at", "finished_at")}
-        with patch.object(releases, "reaches", lambda kit, url: asked.append(url) or False):
+        with patch.object(releases, "reaches", lambda kit, url, run=None: asked.append(url) or False):
             self.assertEqual(self.sweep(fetch, run=down), {"2026.10.2": (releases.KEPT, "fetch")})
             kept = row()
             for served in (self.served_file(repository=str(unsigned)), self.served_file("before", str(unsigned)),
@@ -3884,7 +4233,7 @@ class HubUpdates(Repositories, HubRoutes):
         fetch = channel_of({"latest": manifest(released)})
         broken = self.runner(selftest=(1, "110 of 121 checks passed. FAILED: ['the hub answers nothing']", ""))
         asked, ended = self.probed()
-        with patch.object(releases, "reaches", lambda kit, url: asked.append(url) or False):
+        with patch.object(releases, "reaches", lambda kit, url, run=None: asked.append(url) or False):
             self.assertEqual(self.sweep(fetch, run=broken), {"2026.10.2": (releases.ROLLED_BACK, "selftest")})
             for state, step, cause in ((releases.ROLLED_BACK, "keep", "conflict"), (releases.ROLLED_BACK, "selftest",
                                        "check"), (releases.KEPT, "room", releases.MEMORY), (releases.KEPT, "fetch",
@@ -3906,7 +4255,7 @@ class HubUpdates(Repositories, HubRoutes):
                                      "resolve host: example.invalid")
         asked, ended = self.probed()
         mine, answering = "https://git.example.invalid/fleet.git", set()
-        with patch.object(releases, "reaches", lambda kit, url: asked.append(url) or url in answering):
+        with patch.object(releases, "reaches", lambda kit, url, run=None: asked.append(url) or url in answering):
             self.assertEqual(self.sweep(fetch, run=down), {"2026.10.2": (releases.KEPT, "fetch")})
             self.sweep(fetch, run=down)
             ended()
@@ -4178,7 +4527,7 @@ class HubUpdates(Repositories, HubRoutes):
             return table(argv, timeout=timeout, cwd=cwd, input=input)
 
         with self.channel(manifest(released)), \
-                patch.object(releases, "Update", functools.partial(releases.Update, run=run)):
+                patch.object(releases, "Update", update_with(run)):
             self.assertEqual(self.press("update")[0], 200)
             self.assertTrue(checking.wait(60), "the run never reached its checks")
             tid = self.task_for()
@@ -4486,7 +4835,7 @@ class TeamsCode(HubUpdates):
         self.runs(running, loaded=True)
         down = self.offline("fetch", "fatal: unable to access 'https://example.invalid/fleet.git/': Could not resolve "
                                      "host: example.invalid")
-        with patch.object(releases, "Update", functools.partial(releases.Update, run=down)):
+        with patch.object(releases, "Update", update_with(down)):
             said = hub.teams_package_for(manifest(came, "2026.10.6"), self.origin, bundled=True)
         self.assertEqual((said["state"], said["step"]), (releases.KEPT, "hold"), said["says"])
         time.sleep(hub.RESTART_DELAY + 0.5)
@@ -4827,7 +5176,7 @@ class TeamsCode(HubUpdates):
         fetch, nothing = answers(manifest(self.publish(self.code(2)))), answers({"error": "no release"}, status=404)
         with patch.object(hub, "teams_check", check), \
                 patch.object(hub, "restart_hub_soon", lambda *args, **how: self.restarted.append(args)), \
-                patch.object(releases, "Update", functools.partial(releases.Update, run=self.runner())):
+                patch.object(releases, "Update", update_with(self.runner())):
             with hub.LOCK:
                 hub.teams_sweep(hub.now())
             self.assertTrue(inside.wait(30))

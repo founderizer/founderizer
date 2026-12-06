@@ -70,7 +70,7 @@ HEALTHY_VERIFY = (0, json.dumps([{"check": "disk", "state": "ok", "says": "40 Gi
 
 def load_tests(loader, _tests, _pattern):
     suite = unittest.TestSuite()
-    for cls in (CheckSchema, StartingHub, Updates, Unit, UnitFollowsCode, Compiled):
+    for cls in (CheckSchema, StartingHub, Updates, Unit, UnitFollowsCode, GitUnitFollowsCode, Compiled):
         suite.addTests(cls(name) for name in cls.__dict__ if name.startswith("test_"))
     return suite
 
@@ -1428,6 +1428,164 @@ class UnitFollowsCode(unittest.TestCase):
         self.assertLess(first, source.index("sqlite3.connect(db_path"))
         self.assertLess(first, source.index('print("WARNING: " + unit_says, flush=True)'))
         self.assertLess(source.index("sqlite3.connect(db_path"), source.index('log("hub", unit_says)'))
+
+
+
+# fleet-git's unit as `fleet.py service git` wrote it from 18 October until the holder of the hub's ports (24 November
+# 2026), for a folder with no space: the text of the owner's own hub, of 24 October 2026. Written out here a second
+# time, apart from lifecycle.git_units_before.
+def git_unit_of_before(kit, home, start):
+    return ("[Unit]\nDescription=Founderizer git\nAfter=network-online.target\nStartLimitIntervalSec=0\n"
+            "[Service]\nType=simple\nWorkingDirectory=" + kit + "\n"
+            'Environment="PATH=' + home + '/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:'
+            '/sbin"\n'
+            "ExecStart=" + start + "\n"
+            "Restart=always\nRestartSec=5\nKillMode=process\nTimeoutStopSec=15\n"
+            "[Install]\nWantedBy=default.target\n")
+
+
+class GitUnitFollowsCode(unittest.TestCase):
+    """hub.git_unit_follows_code: at the hub's start, fleet-git's unit (git daemon) of an earlier release gets the text
+    of this code, and systemd's calls are a table here. Door's readers of round 19 (MUST): only `fleet.py service git`
+    wrote that unit, so the git daemon of every hub that an earlier release installed read the gitconfig of the hub's
+    user."""
+
+    MAIN = ["show", "-p", "MainPID", "--value", "fleet-hub.service"]
+    FILES = ["show", "-p", "FragmentPath", "-p", "DropInPaths", "fleet-git.service"]
+    RELOAD = ["daemon-reload"]
+    DROP_INS = ["show", "-p", "DropInPaths", "--value", "fleet-git.service"]    # once more, after systemd read
+    STATE = ["show", "-p", "LoadState", "-p", "ActiveState", "fleet-git.service"]
+    END = ["kill", "--kill-whom=all", "--signal=SIGTERM", "fleet-git.service"]  # as step (c) ends fleet-git's processes
+
+    def setUp(self):
+        self.home = os.path.realpath(tempfile.mkdtemp(prefix="fleet-git-unit-"))
+        self.addCleanup(shutil.rmtree, self.home, True)
+        self.path = Path(self.home, ".config/systemd/user", lifecycle.GIT_UNIT)
+        self.path.parent.mkdir(parents=True)
+        Path(self.home, ".fleet").mkdir()
+        self.state = Path(self.home, ".fleet", hub.GIT_UNIT_STATE)
+        self.kit = os.path.dirname(os.path.realpath(hub.__file__))
+        self.argv = ["/usr/bin/git", "daemon", "--reuseaddr", "--listen=100.64.0.1", "--forbid-override=receive-pack",
+                     "--base-path=" + self.home, self.home + "/founderizer.git"]
+        self.before = git_unit_of_before(self.kit, self.home, " ".join(f'"{word}"' for word in self.argv))
+        self.wanted = lifecycle.git_unit(self.argv, self.kit, lifecycle.service_path(self.home))
+        self.path.write_text(self.before)
+        self.asked, self.main_pid, self.active = [], os.getpid(), "active"
+        self.fragment, self.drop_ins, self.drop_ins_after = str(self.path), "", None
+        for one in (patch.dict(os.environ, {"HOME": self.home}), patch.object(hub.sys, "platform", "linux"),
+                    patch.object(hub.sys, "argv", [hub.__file__])):
+            one.start()
+            self.addCleanup(one.stop)
+
+    def run_it(self, argv, **kw):
+        self.assertEqual(argv[:2], ["systemctl", "--user"])
+        self.assertEqual((kw.get("timeout"), kw.get("stdin"), kw.get("text")),
+                         (hub.UNIT_WAIT, subprocess.DEVNULL, True))
+        words = argv[2:]
+        self.asked.append(words)
+        self.seen[tuple(words)] = (self.path.read_text(), self.state.exists())
+        out = {tuple(self.MAIN): f"{self.main_pid}\n",
+               tuple(self.FILES): f"FragmentPath={self.fragment}\nDropInPaths={self.drop_ins}\n",
+               tuple(self.DROP_INS): (self.drop_ins if self.drop_ins_after is None else self.drop_ins_after) + "\n",
+               tuple(self.STATE): f"LoadState=loaded\nActiveState={self.active}\n"}.get(tuple(words), "")
+        return subprocess.CompletedProcess(argv, 0, out, "")
+
+    def started(self, text=None):
+        if text is not None:
+            self.path.write_text(text)
+        self.asked, self.seen, out = [], {}, io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            says = hub.git_unit_follows_code(run=self.run_it)
+        return says, out.getvalue()
+
+    def test_a_git_unit_of_an_earlier_release_takes_git_s_own_environment_and_its_daemon_starts_again(self):
+        """Each text of a release (the owner's hub has the first) gets the text of this code, which keeps git daemon's
+        words and folder: the hub writes it, systemd reads it, and every process of fleet-git ends, as step (c) ends
+        them, so that systemd starts git daemon again by its Restart=always and no connection of before stays. The
+        hub's own service never restarts. A start that a stop cut after the write reads and ends again, with no write;
+        a fleet-git that does not run is not started; each later start asks systemd nothing."""
+        self.assertIn(self.before, lifecycle.git_units_before(self.argv, self.kit, self.home))
+        self.assertEqual(lifecycle.unit_parts(self.wanted), (self.argv, self.kit))
+        for line in ('Environment="GIT_CONFIG_GLOBAL=/dev/null"\n', 'Environment="GIT_CONFIG_NOSYSTEM=1"\n'):
+            self.assertIn(line, self.wanted)
+        for n, text in enumerate(lifecycle.git_units_before(self.argv, self.kit, self.home)):
+            with self.subTest(n=n):
+                says, printed = self.started(text)
+                self.assertIsNone(says, says)
+                self.assertEqual(self.path.read_text(), self.wanted)
+                self.assertEqual(self.asked, [self.MAIN, self.FILES, self.RELOAD, self.DROP_INS, self.RELOAD,
+                                              self.STATE, self.END])
+                self.assertEqual(self.seen[tuple(self.DROP_INS)], (text, True), "asked before the write, with its mark")
+                self.assertEqual(self.seen[tuple(self.END)], (self.wanted, True), "the end comes after the read")
+                self.assertFalse(self.state.exists())
+                self.assertIn("has the text of this code now: git daemon starts again with it", printed)
+        self.state.write_text("cut")            # a stop after the write: the read and the end again
+        self.assertEqual(self.started(), (None, f"The unit {self.path} has the text of this code, and systemd read "
+                                                f"it again: git daemon starts again with it, and its connections of "
+                                                f"before ended.\n"))
+        self.assertEqual(self.asked, [self.MAIN, self.FILES, self.RELOAD, self.STATE, self.END])
+        self.assertFalse(self.state.exists())
+        self.assertEqual(self.started(), (None, ""))
+        self.assertEqual(self.asked, [])
+        self.active = "inactive"
+        says, printed = self.started(self.before)
+        self.assertEqual((says, self.path.read_text()), (None, self.wanted))
+        self.assertNotIn(self.END, self.asked)
+        self.assertIn("git daemon does not run now, and its next start uses it", printed)
+        self.main_pid = 1               # a test's hub, a hub that somebody started by hand
+        self.assertEqual(self.started(self.before), (None, ""))
+        self.assertEqual((self.asked, self.path.read_text()), ([self.MAIN], self.before))
+
+    def test_an_operator_s_own_git_unit_keeps_its_text(self):
+        """A line of the operator's own, a word more for git daemon, a drop-in file (also one that systemd holds only
+        after it read its files again), a unit that is a link: the file keeps its text, no process of fleet-git ends,
+        and the log says why at each start."""
+        for text in (self.before.replace("TimeoutStopSec=15\n", "TimeoutStopSec=15\nNice=5\n"),
+                     self.before.replace('"daemon"', '"daemon" "--verbose"'),
+                     self.before.replace(self.kit, self.home)):
+            with self.subTest(text=text):
+                says, _ = self.started(text)
+                self.assertIn("does not have the text that an earlier release of Founderizer wrote", says)
+                self.assertIn("service git", says)
+                self.assertEqual((self.asked, self.path.read_text()), ([self.MAIN], text))
+        self.drop_ins = str(self.path) + ".d/mine.conf"
+        says, _ = self.started(self.before)
+        self.assertIn(f"has a drop-in file ({self.drop_ins})", says)
+        self.assertEqual((self.asked, self.path.read_text()), ([self.MAIN, self.FILES], self.before))
+        self.drop_ins, self.drop_ins_after = "", str(self.path) + ".d/late.conf"
+        says, _ = self.started(self.before)
+        self.assertIn(f"has a drop-in file ({self.drop_ins_after})", says)
+        self.assertEqual((self.asked, self.path.read_text(), self.state.exists()),
+                         ([self.MAIN, self.FILES, self.RELOAD, self.DROP_INS], self.before, False))
+        self.drop_ins_after, self.fragment = None, "/etc/systemd/user/fleet-git.service"
+        says, _ = self.started(self.before)
+        self.assertIn("is a link, or systemd reads fleet-git's unit from another file", says)
+        self.assertEqual((self.asked, self.path.read_text()), ([self.MAIN, self.FILES], self.before))
+
+    def test_step_c_s_code_only_git_unit_is_route_2_s_own(self):
+        """Door on round 19: after step (c), route 2 writes fleet-git's unit for the code-only repository (git daemon
+        with --strict-paths under its own folder), with an environment of its own, and keeps it itself. The hub's
+        start leaves such a unit as it is, of each text, and asks systemd nothing."""
+        serve = self.home + "/.fleet-code-only/serve"
+        argv = self.argv[:5] + ["--strict-paths", "--forbid-override=upload-archive", "--timeout=60",
+                                "--init-timeout=10", "--max-connections=32", "--base-path=" + serve,
+                                serve + "/founderizer.git"]
+        env = ('Environment="GIT_CONFIG_NOSYSTEM=1" "GIT_CONFIG_GLOBAL=/dev/null" "HOME=/nonexistent"\n'
+               "KillMode=control-group\n")
+        for text in (lifecycle.service_unit("git", argv, self.kit, lifecycle.service_path(self.home), more=env),
+                     git_unit_of_before(self.kit, self.home, " ".join(f'"{word}"' for word in argv))):
+            with self.subTest(text=text):
+                self.assertEqual(self.started(text), (None, ""))
+                self.assertEqual((self.asked, self.path.read_text()), ([], text))
+
+    def test_the_hub_does_it_at_its_start_after_its_own_unit_and_before_it_takes_its_records(self):
+        """In main(): after the hub's own unit (whose restart ends this process, so the next start does this) and
+        before the hub takes its records. What it says goes to the journal at once and to the hub's log."""
+        source = inspect.getsource(hub.main)
+        at = source.index("git_says = git_unit_follows_code()")
+        self.assertLess(source.index("unit_says = unit_follows_code()"), at)
+        self.assertLess(at, source.index("hub_lock(db_path)"))
+        self.assertLess(source.index("sqlite3.connect(db_path"), source.index('log("hub", git_says)'))
 
 
 class Compiled(unittest.TestCase):

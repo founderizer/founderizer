@@ -246,6 +246,103 @@ and file results and native web search on Codex, Grok and OpenCode bypass
 this filter. The four-runtime checks cover the fleet's MCP servers and
 WebFetch. Visible text from those tools still comes from their sources.
 
+## Commits on the configuration ref that the hub did not make
+
+Only the hub writes the configuration ref, but any program with the hub user's rights on the hub's machine can push
+to its bare repository. When the hub finds a commit there that it did not make, it puts its own files back over it
+with one commit of its own, at once (the tick looks at the ref each minute, and each write and each release run looks
+too). Every machine moves to that commit by a fast-forward, also one whose helper took the other commit, and then
+runs the hub's files again. A commit forced onto an older commit of the hub's gets the hub's newest commit as the
+second parent of the hub's commit, so every machine and every later write still moves forward. The hub tells the
+manager once for each such tip, and the manager decides whether the owner must know.
+
+The other commits stay in the ref's history for good: no code moves the history back, so their authors, their
+messages, any line that they forge and their objects stay. That means:
+
+- a reader of the history sees such a commit as it was written: its author, its date and its message are what its
+  writer set. The authors that the history of a knowledge file shows for such commits are false;
+- a skill's gift mark: the hub's commit names each such commit that carries a `Fleet-Given` or a `Fleet-Passed` line in
+  a `Fleet-Passed` trailer, and the readers of gifts take no line of a commit named so. The hub reads `Fleet-Passed`
+  lines only from the commits in its own record of these commits, and keeps what they passed for good; a helper reads
+  them only from a commit with their author mail and subject, from new to old, and a commit that a newer one names
+  carries nothing. So a commit that copies that mail and subject can take a mark away from a real gift in a helper's
+  list of skills until the hub's commit comes (about a minute); the hub's own refusals of a write over the owner's gift
+  never read it. No message that the hub writes for a person or an agent can hold such a line: the hub refuses its own
+  message if one does;
+- every machine's fetch takes the objects of such commits, and they stay. A writer that pushes large commits again and
+  again fills the disks of the machines, each time anew. The manager reads a size alarm for each new tip that adds more
+  than 64 MiB, or whose objects git cannot count, so a disk that fills shows by its first steps. The hub's commit names
+  each commit that a reader of gifts takes, with no cap (a commit that it does not name carries its forged gift line),
+  and the hub's records keep each name for good: a writer that pushes many such commits grows those records and the
+  message, and the manager reads a size alarm when one commit names more than 1000;
+- between the push of such a commit and the hub's commit (at most about a minute), a helper that fetched the ref can run
+  a session on its files. After Release's helper follows exactly the hub's own commit (`config_head`), it never does,
+  and the start's steering hashes can carry the gift marks themselves. Every checkout, the helper's and the hub's own,
+  refuses a move that brings a new name which a Mac's disk holds as another name of the tree (case, the form of
+  letters), so such a commit writes no file over another on a Mac; a pair that a fleet held from before still takes an
+  edit of either name. A move that removes one name of such a pair removes, on a Mac, the one file that both names
+  share, and the mover then writes the kept name again from git; on a hub whose own disk ignores case, such a pair
+  leaves the checkout changed, and each write stops until a person on the hub's machine removes one name. The manager
+  reads of each such pair, so that the owner keeps one name;
+- the hub serves its own commit beside the configuration ref as `refs/fleet/config-head` (a direct ref that only the
+  hub's code writes, after each move of its checkout, at its start and at its look each minute), so that root's vault
+  program on a joined server can take a release of `vault.py` from the hub's own commit and not from the ref's tip,
+  which another writer moves. Before each read, the hub removes what stands in place of that direct ref (a symbolic
+  ref, a link at it or at `refs/fleet`, a file of another kind or of another user), which would otherwise follow the
+  tip. The ref names a commit that the hub runs or ran, not always the newest one: after a write that git refused,
+  after a move of the checkout while no hub ran (until the start), for the milliseconds after a move, and after a
+  restore, which can name an older commit. That ref is only as safe as the hub's own user: a process that runs as that
+  user can point it, and `config_head` (the hub checkout's HEAD), at a commit of its own, as it can move
+  `refs/heads/config`, because it can write the hub's checkout, its bare repository with each folder in it (a link at
+  its `refs/` moves `refs/heads/config` too, and the hub does not look there) and its records. No form of the ref
+  keeps such a process out. The defence is that nothing else runs as the hub's user: the hub holds an agent that does
+  and tells the manager again while nobody acts, and its health warns while the manager runs as that user;
+- a helper reads the gift marks of its list of skills from its own checkout's git folder, which the agent's session
+  can write: only the hub's own refusal of write_skill over the owner's skill keeps that skill, and the list can mark
+  it wrong.
+- the hub's own git calls (its writes, its restores, a release run with its probe, its file route and its checks,
+  and the moves of its checkout) read no gitconfig of the hub's OS user and no ssh configuration of it, and run no
+  hook: the global gitconfig is the null device, no hooks path, attributes file, fsmonitor program, signing,
+  alternate refs command or automatic gc and maintenance is set on each call (the hub packs its checkout and its bare
+  origin with git maintenance's loose-objects and incremental-repack tasks, which need git 2.29 or later), no object
+  comes from a promisor remote (`GIT_NO_LAZY_FETCH`, which git 2.45.0 and later and the fixed releases 2.39.4, 2.40.2, 2.41.1,
+  2.42.2, 2.43.4 and 2.44.1 read: an older git fetches an object that a repository lacks from the promisor remote of its config), the clones take no
+  template, a push to a repository on this machine names a receive-pack with
+  no hooks, no alternate refs command, no automatic gc (whose `gc.recentObjectsHook`, a program, git has since 2.42)
+  and no lazy fetch, which refuses the branch of a work tree, and ssh runs with no configuration file (`ssh -F /dev/null`, but for a `GIT_SSH_COMMAND` that the hub's own
+  service sets). The hub's own git calls run git and what git starts from the system's folders
+  (`/usr/local/bin:/usr/bin:/bin`); a release run's checks (`selftest.py`, `fleet.py verify`) keep the service's
+  `PATH`, whose first folder (`~/.local/bin`) is the user's own. The hub's git service (git daemon) runs with no
+  gitconfig either: `fleet.py service git` writes its unit so, and the hub's first start on this code writes the unit
+  of an earlier release again and ends every process of git daemon, connections of before included. A unit that is
+  somebody's own (a text that no release wrote, a drop-in file, a link) keeps its text, and so its git daemon reads
+  the user's gitconfig: the hub's log says so at each start. The hub's writes are git's plumbing with no clone
+  (hash-object, mktree and commit-tree, then update-ref of the bare repository, or a push to an origin that is no
+  bare repository of this machine), and its undo of a cut write is a commit-tree of the tree before it: each one takes
+  the tree and the parent that the hub gives it, reads git's own objects (no ref of `git replace`), and runs no hook.
+  So an `ssh` Host alias, a port or a key of `~/.ssh/config`, a credential helper and an `http.proxy` of a
+  gitconfig reach none of the hub's fetches and pushes. This guards against a narrow party: a session that can write
+  the hub user's `~/.gitconfig`, `~/.config/git/` or `~/.ssh/config`, and nothing else of that user. One that can
+  write the hub's records (`~/.fleet`), its checkout or its bare repository, a `.pth` file of the user's own Python
+  site (the hub runs as `python3 -m hub`, which reads them), `~/.local/bin` (the first folder of the service's
+  `PATH`), or `~/.config/environment.d` (which can set `GIT_SSH` for the hub's service) changes what the hub runs and
+  writes in any case, which no check of the hub's stops; and the checkout's own `.git/config` still runs code at
+  git's reads of it (a filter driver, an include, `remote.origin.uploadpack`). The origin of the hub's checkout is a
+  path of the hub's machine (the installer's form), an address over ssh with what the address and ssh's defaults
+  give, or an `https://` address that needs no credential and no proxy of a gitconfig: an `https://` origin with a
+  credential helper is not supported;
+- the floor of the hub's own commits (the commit that the hub checkout holds at the first start of this code) trusts
+  what that commit holds: a forged Fleet-Given line in a commit below it stays a gift mark, as before this code. A data
+  write of the hub's own whose push landed and whose fast-forward a restart onto this code cut is above the floor and
+  in no record: the hub restores its files over it and tells the manager of an intrusion, and the write can be made
+  again. The floor moves only on git's own answer that it lacks the floor's commit (a log line says so); a copy
+  restore keeps the copy's floor where git here has it and it is the lower one. A push of the hub's that git refused,
+  and an id of the record that git still lacks after a copy restore, leave the record of the hub's own commits;
+- a restore of a backup copy carries this machine's records of the hub's own commits, its restores and the commits
+  that they passed. When the records that it replaces cannot be read as the copy is taken, those records are lost
+  without a word: a restore made after the copy then reads as another writer's commit, and a Fleet-Given line that it
+  passed counts again until the hub restores over it once more.
+
 ## An agent's own browser on a Linux server
 
 Each agent with its Shell box and its Browser box on a Linux server has a Chrome of its own (build plan 04). The

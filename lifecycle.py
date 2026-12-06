@@ -251,6 +251,10 @@ PORT_SUDOERS = "/etc/sudoers.d/founderizer-ports"           # ports.SUDOERS: the
 # whose folder each user can read: /etc/sudoers.d is root's 0750 on Debian and Ubuntu, so a test of the sudoers file
 # as the hub's user is always false (the Door area's read of 24 November 2026).
 PORT_HOLD = (f'ExecStartPre=-/bin/sh -c "test -x {PORT_HOLDER} && exec /usr/bin/sudo -n {PORT_HOLDER}; exit 0"\n')
+# git daemon's own git (its upload-pack) with no gitconfig of the hub's user, which a session of that user can write:
+# uploadpack.packObjectsHook there ran a program at each fetch of every machine (Door's readers of rounds 17 and 18),
+# as code_environment keeps the http-backend's
+GIT_SERVICE_ENV = 'Environment="GIT_CONFIG_GLOBAL=/dev/null"\nEnvironment="GIT_CONFIG_NOSYSTEM=1"\n'
 
 
 def service_path(home):
@@ -285,7 +289,7 @@ def _unit(name, argv, folder, path_env, more):
             "[Install]\nWantedBy=default.target\n")
 
 
-def service_unit(name, argv, kit, path_env):
+def service_unit(name, argv, kit, path_env, more=""):
     """The text of the systemd user unit fleet-<name>.service: `argv` in the folder `kit`, started again whenever it
     ends.
 
@@ -313,10 +317,11 @@ def service_unit(name, argv, kit, path_env):
     journal (PORT_HOLD). The hub and git daemon stop when their port is taken, and the unit starts them again 5 seconds
     later: that start then finds the port free, also after a crash, a restart and a start of the server (the Door
     area's read of 24 November 2026). A server with no holder (an install from before it) runs nothing, and the start
-    goes on as before."""
+    goes on as before. `more`: lines of this one unit, such as the code-only git service's environment (hub.py
+    CODE_ONLY_UNIT_ENV)."""
     more = ("OOMPolicy=continue\n" if name == "hub" else "") + \
         ("UMask=0077\n" if name == "channels" else "") + \
-        (PORT_HOLD if name in ("hub", "git") else "")
+        (PORT_HOLD if name in ("hub", "git") else "") + more
     return _unit(name, argv, kit.replace("%", "%%"), path_env, more)
 
 
@@ -374,6 +379,97 @@ def unit_of_a_release(text, kit, python, home):
     try:
         return bool(named) and os.path.realpath(named) == os.path.realpath(kit) and \
             text in hub_units_before(named, python, home)
+    except ValueError:          # a name that is no path (a character that no path has)
+        return False
+
+
+# fleet-git, the hub's git service (git daemon), as `fleet.py service git` writes it, and as the hub writes it again at
+# its start over a unit that an earlier release wrote (hub.git_unit_follows_code): the hub's own unit is not the only
+# one whose text a release changes.
+GIT_UNIT = "fleet-git.service"
+CODE_ONLY_WORD = "--strict-paths"   # the mark of step (c)'s code-only git service (hub.py, route 2): its own unit
+
+
+def git_unit(argv, kit, path_env):
+    """The text of fleet-git's unit: git daemon's words `argv` in the folder `kit`, with no gitconfig of the hub's
+    user (GIT_SERVICE_ENV). One function for the installer and for the hub's start, so that the two write one text."""
+    return service_unit("git", argv, kit, path_env, more=GIT_SERVICE_ENV)
+
+
+def unit_parts(text):
+    """(the words of the ExecStart line, the folder of the WorkingDirectory line) of a unit's text as _unit writes
+    them, or None: each word in JSON's quotes with each % doubled, one space between two words, and the folder with
+    each % doubled (a \x20 in it is a space, as the installer of 18 October 2026 wrote one). One line of each, or
+    None."""
+    lines = text.split("\n")
+    start = [one[len("ExecStart="):] for one in lines if one.startswith("ExecStart=")]
+    folder = [one[len("WorkingDirectory="):] for one in lines if one.startswith("WorkingDirectory=")]
+    if len(start) != 1 or len(folder) != 1 or not folder[0]:
+        return None
+    line, words, at, read = start[0], [], 0, json.JSONDecoder()
+    try:
+        while True:
+            word, at = read.raw_decode(line, at)
+            if not isinstance(word, str):
+                return None
+            words.append(word.replace("%%", "%"))
+            if at == len(line):
+                break
+            if line[at] != " " or at + 1 == len(line):
+                return None
+            at += 1
+    except ValueError:
+        return None
+    return words, folder[0].replace(r"\x20", " ").replace("%%", "%")
+
+
+def git_daemon_of_a_release(argv):
+    """Whether `argv` is git daemon as `fleet.py service git` started it in each release: git by its absolute path,
+    daemon --reuseaddr --listen=<address> --forbid-override=receive-pack --base-path=<folder>, and one repository or
+    more by their absolute paths. A word more or less is somebody's own command."""
+    return (len(argv) >= 7 and os.path.isabs(argv[0]) and os.path.basename(argv[0]) == "git"
+            and argv[1:3] == ["daemon", "--reuseaddr"] and argv[3].startswith("--listen=") and len(argv[3]) > 9
+            and argv[4] == "--forbid-override=receive-pack" and argv[5].startswith("--base-path=/")
+            and all(os.path.isabs(one) for one in argv[6:]))
+
+
+def git_units_before(argv, kit, home):
+    """The texts that earlier releases wrote as fleet-git's unit, for git daemon's words `argv` and the folder `kit`
+    as the installer of that time named it. The hub writes the unit again only over one of these
+    (hub.git_unit_follows_code), as it writes its own over hub_units_before: a unit with another text is somebody's
+    own, and the hub leaves it. A change of fleet-git's unit adds the text of before here. Each text is written out
+    word for word as its release wrote it, and not built from the code of today, which changes.
+
+    1. From 18 October 2026 until 16 November 2026: a folder with a space had \x20.
+    2. From 16 November 2026 until the holder of the hub's ports (24 November 2026): a space as a space.
+    3. From the holder until this code: its line before each start, and no environment of git's own, so that git
+       daemon read the gitconfig of the hub's user (Door's readers of rounds 17 to 19)."""
+    def quote(x):
+        return json.dumps(x.replace("%", "%%"))
+    head = ("[Unit]\nDescription=Founderizer git\nAfter=network-online.target\nStartLimitIntervalSec=0\n"
+            "[Service]\nType=simple\nWorkingDirectory=")
+    body = ("\nEnvironment=" + quote("PATH=" + os.pathsep.join([
+        os.path.join(home, ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin",
+        "/sbin"])) + "\nExecStart=" + " ".join(map(quote, argv)) + "\n"
+        "Restart=always\nRestartSec=5\nKillMode=process\nTimeoutStopSec=15\n")
+    hold = ('ExecStartPre=-/bin/sh -c "test -x /usr/local/lib/founderizer-ports/holder && exec /usr/bin/sudo -n '
+            '/usr/local/lib/founderizer-ports/holder; exit 0"\n')
+    end, folder = "[Install]\nWantedBy=default.target\n", kit.replace("%", "%%")
+    return [head + folder.replace(" ", r"\x20") + body + end, head + folder + body + end,
+            head + folder + body + hold + end]
+
+
+def git_unit_of_a_release(text, kit, home):
+    """True when `text` is fleet-git's unit as an earlier release wrote it (git_units_before) for the code's folder
+    `kit`, by any name of that folder (the one that the text's own WorkingDirectory line gives, which must lead to
+    `kit`), with git daemon's words of a release (git_daemon_of_a_release)."""
+    parts = unit_parts(text)
+    if not parts:
+        return False
+    argv, named = parts
+    try:
+        return git_daemon_of_a_release(argv) and os.path.realpath(named) == os.path.realpath(kit) and \
+            text in git_units_before(argv, named, home)
     except ValueError:          # a name that is no path (a character that no path has)
         return False
 
@@ -2705,9 +2801,11 @@ def run_in_group(argv, timeout=20, cwd=None, env=None):
 
 
 def _run(argv, timeout=20, cwd=None, env=None):
+    # surrogateescape: a file name of a tree that is not UTF-8 (git ls-tree, diff --raw) raised in may_take, and each
+    # move stopped (my reader of round 12)
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, cwd=cwd, stdin=subprocess.DEVNULL,
-                           env=env)
+        r = subprocess.run(argv, capture_output=True, text=True, errors="surrogateescape", timeout=timeout, cwd=cwd,
+                           stdin=subprocess.DEVNULL, env=env)
         return r.returncode, r.stdout, r.stderr
     except (OSError, subprocess.TimeoutExpired) as e:
         return 1, "", str(e)
@@ -2733,10 +2831,31 @@ SKILL_AGENT = r"[a-z][a-z0-9-]{1,30}"          # hub.AGENT_NAME
 SKILL_GIVEN_MARK = "[the owner gave it: keep it as it is] "
 SKILL_GIFT_TRAILER = "Fleet-Given"      # the git trailer of a gift's commit: Fleet-Given: <agent>/<name>
 SKILL_GIFT_MAIL = "owner@fleet.invalid"     # hub.commit_kit_file's mail for a commit of the owner's own
+# The trailer of the hub's commit that restores its own files over commits of another writer (hub.kit_restore): one
+# line for each such commit that carries a Fleet-Given or a Fleet-Passed line. A Fleet-Given trailer on a commit that a
+# restore names so marks nothing. Only a restore commit carries such a line that counts (skill_passed): its author mail
+# and its subject, which no other commit of the hub's has (an agent's mail is its name, which has no dot, and every
+# message that the hub writes for a person or an agent starts with other words: hub.commit_kit_file refuses this one).
+SKILL_PASSED_TRAILER = "Fleet-Passed"
+SKILL_PASSED_MAIL = "hub.restore@fleet.invalid"
+SKILL_PASSED_SUBJECT = "Hub put its own files back over commits that it did not make"
+# the git read of those trailers (skill_passed): then a revision or a span, with no path, from new to old. A read of
+# skills/ does not show a restore whose skills/ is the same as that of the commit below it: another writer that took a
+# skill away and gave it back with a Fleet-Given trailer leaves the same skills/, and its gift must still mark nothing.
+# No --first-parent: a restore onto a tip that does not hold the hub's commit has that commit, and the restores before
+# it, as its second parent. --fixed-strings: no grep.patternType of a checkout's config changes what --grep finds. -z:
+# a NUL between two commits, which no message holds (log_records)
+SKILL_PASSED_LOG = ("--no-replace-objects", "log", "-z", "--encoding=none", "--topo-order", "--no-color",
+                    "--fixed-strings", f"--grep={SKILL_PASSED_TRAILER}: ", "--format=%H%x1f%ae%x1f%B")
 # the git read of the gifts (skill_gift_marks): then a revision or a span, "--" and skills/. --no-replace-objects:
-# a ref of `git replace` in a checkout gives no commit another author or message for this read
-SKILL_GIFT_LOG = ("--no-replace-objects", "log", "--reverse", "--topo-order", "--no-color",
-                  "--format=%x1e%H%x1f%ae%x1f%B%x1f", "--raw", "-t", "--no-renames", "--no-abbrev")
+# a ref of `git replace` in a checkout gives no commit another author or message for this read. --full-history: the
+# hub's restore onto a tip that does not hold its commit has two parents and the skills/ of the second, and git's
+# history simplification would follow that parent alone and leave out a gift on the other side (Release's readers of
+# round 7). -z: a NUL between two commits and around each path, which no message holds (log_records)
+SKILL_GIFT_LOG = ("--no-replace-objects", "log", "-z", "--encoding=none", "--reverse", "--topo-order", "--full-history",
+                  "--no-color",
+                  "--format=%H%x1f%ae%x1f%B%x1f", "--raw", "-t", "--no-renames", "--no-abbrev")
+LOG_HEAD = re.compile(r"([0-9a-f]{40})\x1f([^\x1f]*)\x1f(.*)", re.S)     # a record's id, author mail and message
 # one line of git log --raw -t for an agent's folder of skills, or for one skill's folder: its old and new mode, its
 # old and new tree, how it changed, the agent, and the skill's name (None for the agent's whole folder)
 SKILL_GIFT_RAW = re.compile(rf":(\d{{6}}) (\d{{6}}) ([0-9a-f]+) ([0-9a-f]+) ([AMD])\t"
@@ -2766,17 +2885,48 @@ def skill_front(text, key="description"):
     return 0 if key == "outside-reads" else ""
 
 
-def skill_gift_marks(out, marks):
-    """The set `marks` of (agent, name, tree) with the gifts and renames of `out` added: the output of SKILL_GIFT_LOG
-    for skills/, from old to new. hub.skills_given says the rule, and it and skill_rows both read gifts here. Only a
-    commit with the owner's mail counts, so a Fleet-Given line in the message of an agent's own commit marks nothing."""
-    for chunk in out.split("\x1e"):
-        parts = chunk.split("\x1f")
-        if len(parts) != 4 or parts[1].strip() != SKILL_GIFT_MAIL:
+def log_records(out, known=None):
+    """[(commit, author mail, message, [raw lines])] of a read of SKILL_PASSED_LOG or SKILL_GIFT_LOG, in its order. git
+    log -z puts a NUL between two commits and around each path of --raw, and a message holds no NUL, so a record
+    starts only where git starts one, and its id is the 40 hex digits there, never text of a message (Release's readers
+    of round 7: a message with "\\x1e<a restore>\\x1f<its mail>\\x1f<its subject>" was read as a record of that
+    restore). `known`: the ids of the read's span (git rev-list), when given: a record of any other id is left out.
+    None for a read in which one id comes twice, which no read of git's gives: the whole read is refused (Door's
+    readers of round 10)."""
+    records, tokens, at, seen = [], out.split("\0"), 0, set()
+    while at < len(tokens):
+        token, at = tokens[at], at + 1
+        status = token.lstrip("\n")
+        if status.startswith(":"):          # one change of --raw, whose path is the next part
+            path, at = (tokens[at] if at < len(tokens) else ""), at + 1
+            if records:
+                records[-1][3].append(f"{status}\t{path}")
             continue
-        named = set(re.findall(rf"^{SKILL_GIFT_TRAILER}: ({SKILL_AGENT})/({SKILL_NAME})$", parts[2], re.M))
+        head = LOG_HEAD.fullmatch(token)
+        if head:
+            commit, mail, body = head.groups()
+            if commit in seen:
+                return None
+            records.append([commit, mail, body[:-1] if body.endswith("\x1f") else body, [],
+                            known is None or commit in known])
+            seen.add(commit)
+    return [record[:4] for record in records if record[4]]
+
+
+def skill_gift_marks(records, marks, passed=frozenset()):
+    """The set `marks` of (agent, name, tree) with the gifts and renames of `records` added: log_records of a read of
+    SKILL_GIFT_LOG for skills/, from old to new. hub.skills_given says the rule, and it and skill_rows both read gifts
+    here. Only a commit with the owner's mail counts, so a Fleet-Given line in the message of an agent's own commit
+    marks nothing. Nor does a commit of `passed`, which a commit of the hub's names in a Fleet-Passed trailer
+    (skill_passed): another writer's commit, over which the hub restored its own files. A caller that reads a span from
+    marks of before reads the whole history instead when its span holds such a trailer."""
+    for commit, mail, body, raw in records:
+        # the mail as git gives it: strip() takes a U+2028 at its start away too (Release's readers of round 12)
+        if mail != SKILL_GIFT_MAIL or commit in passed:
+            continue
+        named = set(re.findall(rf"^{SKILL_GIFT_TRAILER}: ({SKILL_AGENT})/({SKILL_NAME})$", body, re.M))
         left, added, came = {}, {}, {}      # agent -> the tree of its whole folder; (agent, name) -> a skill's tree
-        for line in parts[3].splitlines():
+        for line in raw:
             m = SKILL_GIFT_RAW.fullmatch(line)
             if not m:
                 continue
@@ -2795,13 +2945,38 @@ def skill_gift_marks(out, marks):
     return marks
 
 
+def skill_passed(records, carrier=None):
+    """The commits that the Fleet-Passed trailers of a read of SKILL_PASSED_LOG name (its log_records, from new to old),
+    or None for no read. A trailer
+    counts only in a carrier: by default a commit with the restore's author mail and subject (SKILL_PASSED_MAIL,
+    SKILL_PASSED_SUBJECT); the hub passes its own record of its restores (hub.kit_restores), which another writer
+    cannot add to. From new to old: a carrier that a newer carrier names carries nothing, so the lines of another
+    writer's commit that copies the mail and the subject stop at the hub's restore over it. Marks read before such a
+    trailer can hold a gift of a commit that it names, so a reader of a span reads the whole history again when the
+    span names one."""
+    if records is None:
+        return None
+    passed = set()
+    for commit, mail, body, _ in records:
+        body = body.strip("\n")            # the mail as git gives it, as skill_gift_marks reads it
+        if commit in passed or not (carrier(commit) if carrier else
+                                    mail == SKILL_PASSED_MAIL and body.split("\n", 1)[0] == SKILL_PASSED_SUBJECT):
+            continue
+        passed.update(re.findall(rf"^{SKILL_PASSED_TRAILER}: ([0-9a-f]{{40}})$", body, re.M))
+    return passed
+
+
 SKILL_MARKS = {}            # {(checkout, commit): the gift marks at that commit} (skill_marks_at)
 SKILL_MARKS_KEPT = 8        # commits that SKILL_MARKS keeps, the one read first going first
+CACHES_LOCK = threading.Lock()      # SKILL_MARKS and TREE_FOLDS: the hub's threads read and add at once (my reader of
+                                    # round 11); held only for a copy of the keys, a pop and an insert
 
 
-def skill_marks_at(kit, rev, git):
+def skill_marks_at(kit, rev, git, carrier=None, named=frozenset()):
     """The gift marks (skill_gift_marks) of commit `rev` of checkout `kit`, or None where git cannot say; git: that of
-    skill_rows. Kept by the checkout and the commit: a helper's checkout moves to a newer commit before nearly every
+    skill_rows. carrier: skill_passed's, the hub's record of its restores for the hub's own checkout; named: the
+    commits that the hub's restores passed, from its record (hub.kit_passed). Kept by the checkout and the commit: a
+    helper's checkout moves to a newer commit before nearly every
     start, so that one reads only the commits after the one read last, from its marks, and the whole history only when
     that one is not in it (a checkout put back). No count of commits bounds a read: a gift of any age marks
     (hub.skills_given). Two threads of the hub may read at once, so each step is one operation on the dict, a kept
@@ -2811,20 +2986,38 @@ def skill_marks_at(kit, rev, git):
     if kept is not None:
         return kept
     # one copy of the keys, then reads of that copy: a commit that another thread drops meanwhile is a full read
-    last = next((r for f, r in reversed(list(SKILL_MARKS)) if f == folder), None)
+    with CACHES_LOCK:
+        held = list(SKILL_MARKS)
+    last = next((r for f, r in reversed(held) if f == folder), None)
     known = SKILL_MARKS.get((folder, last)) if last else None
     after = known is not None and git(["merge-base", "--is-ancestor", last, rev]) is not None
-    out = git([*SKILL_GIFT_LOG, f"{last}..{rev}" if after else rev, "--", f"{SKILLS}/"])
-    if out is None:
+
+    spans = {}
+
+    def records(span, log):             # log_records of one read, with the ids of its span
+        if span not in spans:
+            ids = git(["rev-list", span])
+            spans[span] = None if ids is None else set(ids.decode("ascii", "replace").split())
+        out = git([*log, span, *([] if log is SKILL_PASSED_LOG else ["--", f"{SKILLS}/"])])
+        return None if out is None or spans[span] is None else \
+            log_records(out.decode("utf-8", "replace"), spans[span])
+    span = f"{last}..{rev}" if after else rev
+    passed = skill_passed(records(span, SKILL_PASSED_LOG), carrier)
+    if passed and after:                # a restore names a commit whose gift the marks of before can hold
+        after, span = False, rev
+        passed = skill_passed(records(span, SKILL_PASSED_LOG), carrier)
+    found = records(span, SKILL_GIFT_LOG)
+    if found is None or passed is None:
         return None
-    marks = frozenset(skill_gift_marks(out.decode("utf-8", "replace"), set(known) if after else set()))
-    for old in list(SKILL_MARKS)[:-(SKILL_MARKS_KEPT - 1)]:
-        SKILL_MARKS.pop(old, None)
-    SKILL_MARKS[(folder, rev)] = marks
+    marks = frozenset(skill_gift_marks(found, set(known) if after else set(), passed | set(named)))
+    with CACHES_LOCK:
+        for old in list(SKILL_MARKS)[:-(SKILL_MARKS_KEPT - 1)]:
+            SKILL_MARKS.pop(old, None)
+        SKILL_MARKS[(folder, rev)] = marks
     return marks
 
 
-def skill_rows(kit, agent=None, gifts=False):
+def skill_rows(kit, agent=None, gifts=False, carrier=None, passed=frozenset(), env=None, settings=()):
     """Every skill at the HEAD of checkout `kit`, or one agent's: [{agent, name, description, path, files}], by agent
     and name; files are the paths beside its SKILL.md. Committed regular files only, read from git and not from the
     folder, so a file that a session wrote there by hand is no skill and a hand edit is not what a start lists.
@@ -2834,14 +3027,20 @@ def skill_rows(kit, agent=None, gifts=False):
     tree, file or commit in the list, nor a given skill's tree for the agent's own.
     After a follow of the hub's own commit in this process (follow_hub_commit), every read is of that commit in the
     helper's own bare repository (followed), never of the checkout's HEAD or .git, which a session can change; each
-    read goes through hardened_git."""
+    read goes through hardened_git. carrier and passed: those of skill_marks_at, which the hub gives for its own
+    checkout; env and settings: the hub's own environment and -c settings for its git (hub.git_who_env,
+    hub.GIT_OWN_SETTINGS: Door's readers of rounds 15 and 16), with which a read of the hub's takes them in place of
+    a helper's hardened_git (safe.directory for the hub's checkout is in that environment)."""
     bare, at = followed(kit)
     where = ["--git-dir", bare] if bare else ["-C", kit]
 
     def git(args, given=None):
-        argv, env = hardened_git([*where, *args], dict(os.environ, GIT_NO_REPLACE_OBJECTS="1"))
+        if env is None and not settings:        # a helper's read
+            argv, run_env = hardened_git([*where, *args], dict(os.environ, GIT_NO_REPLACE_OBJECTS="1"))
+        else:                                   # the hub's read of its own checkout
+            argv, run_env = ["git", *settings, *where, *args], dict(env or os.environ, GIT_NO_REPLACE_OBJECTS="1")
         try:
-            done = subprocess.run(argv, capture_output=True, timeout=20, env=env,
+            done = subprocess.run(argv, capture_output=True, timeout=20, env=run_env,
                                   **({"input": given} if given is not None else {"stdin": subprocess.DEVNULL}))
         except (OSError, subprocess.TimeoutExpired):
             return None
@@ -2880,7 +3079,8 @@ def skill_rows(kit, agent=None, gifts=False):
             break
         texts[head[0]] = blobs[end + 1:end + 1 + int(head[2])].decode("utf-8", "replace")
         at = end + 1 + int(head[2]) + 1
-    marks = (skill_marks_at(bare or kit, commit, git) if commit and named else None) or frozenset()
+    marks = (skill_marks_at(bare or kit, commit, git, carrier, passed) if commit and named else None) or \
+        frozenset()
     return [{"agent": owner, "name": name, "description": skill_front(texts.get(s["oid"])),
              "outside_reads": skill_front(texts.get(s["oid"]), "outside-reads"),
              "path": f"{SKILLS}/{owner}/{name}/SKILL.md", "files": sorted(s["files"]),
@@ -2888,14 +3088,15 @@ def skill_rows(kit, agent=None, gifts=False):
             for (owner, name), s in named]
 
 
-def skills_text(kit, agent):
+def skills_text(kit, agent, carrier=None, passed=frozenset(), env=None, settings=()):
     """The list of the agent's own skills that a session's start carries, or "" for an agent with none: each skill's
     name, description and path, by name, inside SKILLS_CHARS, and how many more did not fit. The same commit gives the
     same bytes, so in the stable text of a session (fleet.stable_text) the provider's cache keeps it until a skill is
     written; the hub gives the same words where that text does not carry them (hub.skills_start_text). The row of a
     skill that the owner gave starts with SKILL_GIVEN_MARK, so that the agent does not try to change or retire it; a
-    description's [ and ] are written ( and ), so that the mark's words stand only where the hub puts them."""
-    rows = skill_rows(kit, agent, gifts=True)
+    description's [ and ] are written ( and ), so that the mark's words stand only where the hub puts them. env and
+    settings: those of skill_rows, which the hub gives for its own checkout (my reader of round 17)."""
+    rows = skill_rows(kit, agent, gifts=True, carrier=carrier, passed=passed, env=env, settings=settings)
     if not rows:
         return ""
     shown, room = [], SKILLS_CHARS - len(SKILLS_HEAD) - 120          # the line of what did not fit is under 120
@@ -3068,9 +3269,99 @@ def keep_floor(kit, floor, run=None, head="HEAD"):
             os.close(lock)
 
 
+def name_parts(names):
+    """Each name of `names` and each of its folders: "a", "a/b", "a/b/c.md"."""
+    parts = set()
+    for name in filter(None, names):
+        steps = name.split("/")
+        parts.update("/".join(steps[:n]) for n in range(1, len(steps) + 1))
+    return parts
+
+
+def restore_folded(kit, run, old, new):
+    """After a move of checkout `kit` from `old` to `new`: each file that `new` keeps whose name folds to a file that
+    the move took away (one name of a pair that the tree held: releases.folded). On a disk that ignores case that
+    removal deleted the one file that both names shared, and git's fast-forward writes only the paths that changed,
+    so the kept name stayed missing until a commit changed it (Door's readers of round 8: the owner's removal of the
+    extra name made the kept file vanish on every Mac). git checkout writes those files again. Returns them."""
+    import releases                     # here and not at the top: releases imports this module
+    gone = [path for path, mode in changed_paths(kit, run, old, new) or [] if mode == GONE]
+    code, out, _ = _git(kit, run, "ls-tree", "-r", "-z", "--name-only", new) if gone else (1, "", "")
+    if code != 0:
+        return []
+    kept = {}
+    for name in filter(None, out.split("\0")):
+        kept.setdefault(releases.folded(name), []).append(name)
+    # only a name that is gone (Door's readers of round 10): a running task's newer file in outputs/, which put_back
+    # gave back, is there and stays the agent's work (my reader of round 10), and a kept outputs/ file that the move
+    # deleted comes back (Door's readers of round 11)
+    again = sorted({name for path in gone for name in kept.get(releases.folded(path), [])
+                    if name != path and not os.path.lexists(os.path.join(kit, name))})
+    if again:
+        _git(kit, run, "--literal-pathspecs", "checkout", new, "--", *again)
+    return again
+
+
+def folded_pair(names, brought, before=()):
+    """(a path of `brought` or one of its folders that the tree `before` does not hold, another name of the tree `names`
+    that folds to the same one, by case, the Unicode form of its letters or a code point that HFS+ ignores:
+    releases.folded), or None. On a Mac such a move writes one file over the other, and a later move that takes one
+    name away deletes the only file there (Door's readers of round 6: profiles/VPS.md beside profiles/vps.md). Only a
+    pair that the move makes: a name that is there already keeps it, as hub.kit_names does, so a fleet that holds such
+    a pair from before still takes an edit of either name, and a move that takes one of the two away."""
+    return made_pair(folds_of(name_parts(names)), name_parts(before), brought)
+
+
+def folds_of(parts):
+    """{folded name: the names and folders of `parts` that fold to it} (releases.folded)."""
+    import releases                     # here and not at the top: releases imports this module
+    held = {}
+    for part in parts:
+        held.setdefault(releases.folded(part), set()).add(part)
+    return held
+
+
+def made_pair(held, there, brought):
+    """folded_pair's rule on a tree's folds (`held`, folds_of) and the names and folders that the tree before holds
+    (`there`)."""
+    import releases
+    for path in brought:
+        steps = path.split("/")
+        for part in ("/".join(steps[:n]) for n in range(1, len(steps) + 1)):
+            other = sorted(held.get(releases.folded(part), set()) - {part}) if part not in there else []
+            if other:
+                return part, other[0]
+    return None
+
+
+TREE_FOLDS = {}             # {commit: (the names and folders of its tree, folds_of them)}: tree_folds
+TREE_FOLDS_KEPT = 8
+
+
+def tree_folds(kit, run, rev):
+    """(the names and folders of commit `rev`'s tree, their folds), or None where git cannot list them. Kept for each
+    commit, whose tree never changes: may_take reads the two trees of each move, at each write of the hub's and at each
+    task start of a helper (my reader of round 10: two ls-tree and the fold, some 38 ms a move)."""
+    kept = TREE_FOLDS.get(rev)
+    if kept is not None:
+        return kept
+    code, out, _ = _git(kit, run, "ls-tree", "-r", "-z", "--name-only", rev)
+    if code != 0:
+        return None
+    parts = frozenset(name_parts(out.split("\0")))
+    kept = (parts, folds_of(parts))
+    with CACHES_LOCK:
+        for old in list(TREE_FOLDS)[:-(TREE_FOLDS_KEPT - 1)]:
+            TREE_FOLDS.pop(old, None)
+        TREE_FOLDS[rev] = kept
+    return kept
+
+
 def may_take(kit, target, run=None, floor=None, head="HEAD"):
     """None when the checkout `kit` may move from `head` to `target`, else the one reason why it stays where it is.
 
+    No move passes that brings a new path which a disk that ignores case (a Mac) holds as another name of the target tree
+    (folded_pair), on any checkout.
     A move that changes data only (data_path) passes when each file it brings is a plain file. Any other move passes
     only onto a release: `target` carries a release.json that a key of `head`'s two key files signed, which is not
     held; its revision descends from the release that `head` runs and from the floor; and `target` is that revision's
@@ -3091,6 +3382,18 @@ def may_take(kit, target, run=None, floor=None, head="HEAD"):
     changed = changed_paths(kit, run, old, new)
     if changed is None:
         return f"git could not compare {old[:12]} with {new[:12]}"
+    brought = [path for path, mode in changed if mode != GONE]
+    # on every checkout: git's core.ignorecase misses a checkout moved to another disk, a folder that folds case on
+    # Linux and a .git/config that a session changed (the decision on Release's readers of round 8); a new pair is
+    # refused everywhere, a pair that the tree holds already is no refusal
+    if brought:
+        now, was = tree_folds(kit, run, new), tree_folds(kit, run, old)
+        if now is None or was is None:
+            return f"git could not list the files of {new[:12] if now is None else old[:12]}"
+        pair = made_pair(now[1], was[0], brought)
+        if pair:
+            return (f"{new[:12]} brings {pair[0]}, which a disk that ignores case (a Mac) holds as the same file or "
+                    f"folder as {pair[1]} of that tree")
     plain = [path for path, mode in changed if data_path(path) and mode not in (DATA_MODE, GONE)]
     if plain:
         return f"{new[:12]} brings {plain[0]}, which is not a plain file"
@@ -3152,9 +3455,12 @@ def take(kit, target, run=None, floor=None, starts=None):
         (start_problem(kit, commit, starts, run, floor=floor) if starts else None)
     if problem:
         return problem
+    before = _commit(kit, run, "HEAD")
     code, out, err = _git(kit, run, "merge", "-q", "--ff-only", commit, timeout=120)
     if code != 0:
         return "git merge failed: " + (err or out.strip())[-200:]
+    if before:
+        restore_folded(kit, run, before, commit)
     keep_floor(kit, floor, run)
     return None
 
@@ -4365,6 +4671,9 @@ def _fault(e):
     return f"{type(e).__name__}: {said[0] if said else ''}".strip()[:300]
 
 
+START_COPY_SETTINGS = ("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=")   # releases.HOOKLESS
+
+
 def start_check(kit, commit, role, run=None):
     """Whether the tree of `commit` starts on this machine as `role`, as (a word of START_RESULTS, the reason):
     ("passed", None); ("refused", the reason) when the tree's own `lifecycle.py start-check <role>` ended by itself
@@ -4380,9 +4689,12 @@ def start_check(kit, commit, role, run=None):
     try:
         folder = tempfile.mkdtemp(prefix="fleet-start-check-")
         copy = os.path.join(folder, "kit")
-        code, out, err = run(["git", "clone", "-q", "--shared", kit, copy], timeout=120)
+        # no template and no hook (an init.templateDir's hooks and attributes, a core.hooksPath), and no monitor of
+        # files, in the copy and at each step in it, as releases.Update.in_clone makes its clone (Release's readers)
+        code, out, err = run(["git", "clone", "-q", "--shared", "--template=", *START_COPY_SETTINGS, kit, copy],
+                             timeout=120)
         if code == 0:
-            code, out, err = run(["git", "-C", copy, "checkout", "-q", commit], timeout=120)
+            code, out, err = run(["git", *START_COPY_SETTINGS, "-C", copy, "checkout", "-q", commit], timeout=120)
         if code != 0:
             said = (err or out or "").strip().splitlines()
             return "not_run", (said[-1] if said else "git made no copy")[:300]

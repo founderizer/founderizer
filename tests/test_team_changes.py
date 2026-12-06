@@ -2003,6 +2003,37 @@ class TeamChanges(Remove):
         self.assertEqual([r["kind"] for r in hub.q("SELECT kind FROM server_jobs WHERE agent='nova'")], ["install"])
         self.assertIsNone(hub.kv_get(hub.TEAM_PLAN_MARK + str(self.card()["id"])))
 
+    def test_an_undo_from_before_the_floor_of_the_hubs_own_commits_undoes_the_plan(self):
+        """Door's readers of round 12: only the hub's own commits name or undo a plan (team_plan_commit_of), and the
+        hub's own commits from before the record of them began are its own by the floor (hub.kit_floor_kept): the undo
+        of a plan that the hub made before this code still undoes it after the release."""
+        self.plan([{"kind": "remove", "agent": "scout"}])
+        nid = self.card()["id"]
+        with patch.object(hub, "team_plan_after", side_effect=RuntimeError("the job table is locked")):
+            status, answer = self.press(0)          # its commit is made, and the steps after it wait
+        self.assertEqual(status, 200, answer)
+        made = self.commits_of(nid)[0]
+        git("revert", "--no-edit", "HEAD", cwd=self.kit)    # the hub's undo of before, in no record
+        os.makedirs(os.path.join(str(self.kit), "knowledge"), exist_ok=True)
+        with open(os.path.join(str(self.kit), "knowledge", "later.md"), "w") as f:
+            f.write("# A write after it\n")
+        git("add", "-A", cwd=self.kit)
+        git("commit", "-q", "-m", "a write after it, of before", cwd=self.kit)
+        hub._revision_cache.update(at=0.0, value=None)
+        self.assertEqual(hub.team_plan_commit_of(nid), made)    # no floor yet: no commit of the hub's
+        hub.kit_floor_kept()                                    # the first start of this code
+        real = hub.git_kit
+
+        def unread(*args, **kw):        # the floor's commits cannot be read now: no "not made" on that
+            return (1, "", "the read took too long") if args[:1] == ("rev-list",) and len(args) == 2 else \
+                real(*args, **kw)
+        hub.KIT_FLOOR_LINES.clear()
+        hub.KIT_FLOOR_FAILED.clear()
+        with patch.object(hub, "git_kit", unread), self.assertRaises(hub.TeamPassing):   # my reader, rounds 13-14
+            hub.team_plan_commit_of(nid, made)
+        hub.KIT_FLOOR_FAILED.clear()
+        self.assertEqual((hub.team_plan_commit_of(nid), hub.team_plan_commit_of(nid, made)), (None, None))
+
     def test_the_hubs_own_undo_of_a_plan_is_not_its_commit(self):
         """Bug: the revert that the hub makes of a push that it could not take in is taken for the plan's commit, and
         the steps after it run on a team where the plan never happened. Owner API 1.280: or the end of such a plan
@@ -2016,8 +2047,16 @@ class TeamChanges(Remove):
         self.assertEqual(self.stands(), (hub.TEAM_MAKING, None))
         made = self.commits_of(nid)[0]
         self.assertEqual(hub.team_plan_commit_of(nid), made)
-        for made_now in (False, True, False):       # the hub's undo, a person's undo of it, the hub's undo again
+        git("revert", "--no-edit", "HEAD", cwd=self.kit)    # a person's undo, which is no commit of the hub's own
+        hub._revision_cache.update(at=0.0, value=None)
+        self.assertEqual(hub.team_plan_commit_of(nid), made)    # changes nothing (my reader of round 10)
+        git("reset", "-q", "--hard", "HEAD~1", cwd=self.kit)
+        hub._revision_cache.update(at=0.0, value=None)
+        for made_now in (False, True, False):       # the hub's undo, an undo of it, the hub's undo again
             git("revert", "--no-edit", "HEAD", cwd=self.kit)
+            # each one the hub's own (kit_mark_own, as undo_kit_push writes): another writer's commit names or undoes
+            # no plan, and the hub restores its files over it (the design "Only the hub's own commits steer a machine")
+            hub.kit_mark_own(git("rev-parse", "HEAD", cwd=self.kit))
             hub._revision_cache.update(at=0.0, value=None)
             self.assertEqual(hub.team_plan_commit_of(nid), made if made_now else None)
             self.assertEqual(hub.team_plan_commit_of(nid, made), made if made_now else None)

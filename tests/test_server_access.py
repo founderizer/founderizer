@@ -1731,8 +1731,8 @@ class DoorCalls(Access):
         self.assertIn("until then it acts as before", said)     # agents still reach app-1 until the Mac's next round
         self.assertNotIn(hub.DOOR_EARLY_REFUSAL, said)          # and no word invites work on the server it keeps
         said = hub.t_door_hold("manager", {"request_id": "hold-test-2", "host": "Web-9", "hold": "rule-only",
-                                           "why": "2.14"})
-        self.assertIn("only rule calls run there through the door", said)
+                                           "why": "2.14\tof the plan"})  # a tab: the hub's commit takes no control
+        self.assertIn("only rule calls run there through the door", said)     # character, so the why loses it first
         self.assertNotIn("judge", said)
         self.assertEqual(self.origin_team()["door"]["holds"], {"app-1": "parts", "web-9": "judged"})
         self.assertEqual(self.request("/ui/door?db=test-generation", source=OWNER)[1]["holds"],

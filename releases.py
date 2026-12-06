@@ -64,6 +64,7 @@ import tempfile
 import threading
 import time
 import traceback
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -1385,6 +1386,61 @@ def take_bundle(kit, channel, revision, *, run=None, fetch=None):
         shutil.rmtree(folder, ignore_errors=True)
 
 
+# The code points that HFS+ leaves out of a name when it compares two (git's own list for ".git", is_hfs_dotgit): a name
+# with one of them in it is the same file there as the name without it.
+HFS_IGNORED = frozenset([*range(0x200C, 0x2010), *range(0x202A, 0x202F), *range(0x206A, 0x2070), 0xFEFF])
+
+
+def folded(path):
+    """`path` as a disk that ignores the case, the Unicode form and the ignored code points of a name holds it (a Mac's
+    APFS and HFS+): its decomposed form (NFD), with no code point of HFS_IGNORED, case-folded, and decomposed again.
+    "Team.json", "TEAM.JSON", "team\u200c.json" and a "K" written as the KELVIN SIGN (U+212A, whose decomposed form is
+    K) all come out as the plain lower-case name."""
+    text = "".join(c for c in unicodedata.normalize("NFD", path) if ord(c) not in HFS_IGNORED)
+    return unicodedata.normalize("NFD", text.casefold())
+
+
+# The fleet's own places that every fleet has or makes, also before its tree holds a file there: a release that brings
+# "Outputs/x" into a fleet with no outputs/ yet would make each later delivery to outputs/ meet it on a Mac.
+FLEET_FIXED_PLACES = ("team.json", "profiles", "knowledge", "knowledge/owner", "skills", "outputs")
+
+
+def fleet_places(paths):
+    """{folded name: the fleet's own name} of each path of the fleet's own data among `paths` (a fleet's tree: the base
+    that a release goes onto) and of each folder of one: "team.json", "profiles", "knowledge/owner", "skills/vps"; and
+    of each place of FLEET_FIXED_PLACES."""
+    import lifecycle
+    places = {folded(place): place for place in FLEET_FIXED_PLACES}
+    for path in paths:
+        if lifecycle.data_path(path):
+            steps = path.split("/")
+            for n in range(1, len(steps) + 1):
+                part = "/".join(steps[:n])
+                places.setdefault(folded(part), part)
+    return places
+
+
+def fleet_alias(path, places):
+    """The fleet's own name that `path` stands for on a disk that ignores case and the form of letters, or None: when
+    `path` is no data of the fleet's own, and it, or a folder of it, is another name for a file or a folder that the
+    fleet's tree holds (`places`, fleet_places) once folded (folded). The merge takes such a path from the release, as
+    code, and a checkout on a Mac (core.ignorecase) then writes it over the fleet's own file, or meets the fleet's
+    folder under a folder or a link of that name ("Outputs", "Skills/vps", "skills/VPS", "Team.json/x", a case
+    variant of knowledge/owner: the class of CVE-2024-32002). A name that meets nothing that the fleet holds is no
+    alias, whatever its letters (knowledge/owner/Example.txt). The design "Only the hub's own commits steer a machine",
+    P2, 28 November 2026. The name that it gives is the fleet's: its own folder, and the rest of `path` as it is."""
+    import lifecycle
+    if lifecycle.data_path(path):       # the fleet's own data: the merge takes it from the fleet, never from a release
+        return None
+    steps = path.split("/")
+    for n in range(1, len(steps) + 1):
+        part = "/".join(steps[:n])
+        real = places.get(folded(part))
+        if real is not None and real != part:
+            return "/".join([real, *steps[n:]])
+    return None
+
+
 def followed(version, ref, merged, pinned):
     """The line of a run that ended DONE."""
     return f"release {version} is on {ref} as {merged[:12]}; this fleet moved from {pinned[:12]}"
@@ -1444,6 +1500,13 @@ class Update:
     landed while the rest of it never ran (hub.KIT_PUSHED). The run does not merge onto that tip, which the hub
     takes back; it ends rolled back at the push, and the next run takes the release.
 
+    `held` is called with such a tip too: true when each commit of the ref's line from the hub's own checkout to the
+    tip is the hub's own, false when another writer made one, None when that cannot be read (hub.kit_held, in the turn
+    of the hub's writes, with the hub's record of its own commits: its write whose fast-forward failed, the undo of a
+    cut write, a release that a run of it pushed). With no `held`, the checkout must hold the tip (hub_holds). The merge
+    onto a commit of another writer would carry its team.json or profile, and its history, to every machine: the run
+    ends rolled back at the push, taking nothing (the design "Only the hub's own commits steer a machine", P2).
+
     `limit` is the words that each of the four checks runs under (check_prefix): its priority and its memory scope.
 
     `bundled` is true for a run whose release commit the second route took already, from the release file of the
@@ -1455,11 +1518,13 @@ class Update:
 
     def __init__(self, kit, manifest, *, origin=None, upstream=None, branch=None, remote=REMOTE,
                  run=_run, python=None, database=None, selftest_wait=SELFTEST_WAIT, verify_wait=VERIFY_WAIT,
-                 schema_wait=SCHEMA_WAIT, floor=None, pushed=None, own=None, limit=(), bundled=False, pushing=None):
+                 schema_wait=SCHEMA_WAIT, floor=None, pushed=None, own=None, limit=(), bundled=False, pushing=None,
+                 held=None):
         from lifecycle import CONFIG_BRANCH
         self.kit, self.manifest, self.origin, self.upstream = kit, manifest, origin, upstream
         self.branch, self.remote, self.run, self.database = branch or CONFIG_BRANCH, remote, run, database
         self.floor, self.pushed, self.own, self.limit = floor, pushed, own, list(limit or ())
+        self.held = held
         self.pushing = pushing
         self.bundled = bool(bundled)
         self.python = python or sys.executable
@@ -1602,7 +1667,7 @@ class Update:
         import lifecycle
         base = base or self.pinned
         version, revision = self.manifest["version"], self.manifest["revision"]
-        entries = []
+        entries, held = [], []
         for rev, data in ((revision, False), (base, True)):
             code, out, err = self.clone_git("ls-tree", "-r", "-z", "--full-tree", rev)
             if code != 0:
@@ -1612,6 +1677,8 @@ class Update:
                 path = line.partition("\t")[2]
                 if path and path != lifecycle.RELEASE_FILE and lifecycle.data_path(path) == data:
                     entries.append(line)
+                    if data:
+                        held.append(path)       # the fleet's own data, whose names a Mac must not meet again
         for args, given in ((["hash-object", "-w", "--stdin"], self.release_text()), (["read-tree", "--empty"], None)):
             code, out, err = self.run(["git", "-C", self.clone, *HOOKLESS, *args], timeout=60, input=given)
             if code != 0:
@@ -1659,6 +1726,34 @@ class Update:
             return self.answer(ROLLED_BACK, "keep", f"release {version} changes this fleet's own configuration, which "
                                                     f"a release never does. The fleet stays at {self.pinned[:12]}.",
                                "conflict" if code == 0 else None)
+        # A path that the merge holds as the release's and that a Mac's disk holds as one of the fleet's own (P2 of
+        # the design "Only the hub's own commits steer a machine"): only one that the release brings or changes, so
+        # a release that takes such a path away again is taken. Not the release's own seed files at the fleet's
+        # paths (publish.SEEDED), which the merge leaves out above and which change from one release to the next.
+        code, names, _ = self.clone_git("diff", "--no-renames", "--name-only", "-z", "--diff-filter=d", base, "HEAD")
+        places = fleet_places(held)
+        aliases = sorted((one, fleet_alias(one, places)) for one in names.split("\0")
+                         if one and fleet_alias(one, places)) if code == 0 else []
+        if code != 0 or aliases:
+            return self.answer(ROLLED_BACK, "keep", (
+                f"release {version} brings {aliases[0][0]}, which the disk of a Mac holds as {aliases[0][1]}, of this "
+                f"fleet's own configuration, which a release never changes. Nothing of the release was taken. "
+                if aliases else f"what release {version} brings could not be read. ") +
+                f"The fleet stays at {self.pinned[:12]}.", "conflict" if code == 0 else None)
+        # A new name that a Mac's disk holds as another name of the merged tree, two names of the code among them
+        # (app/Foo.swift beside app/foo.swift): every machine's move refuses such a tree (lifecycle.may_take), the hub's
+        # own too, so a release that brought one ended at its follow, and each later write of the hub met it again
+        # (my reader of round 10). The same rule as the move's, before the push.
+        merged = self.clone_git("rev-parse", "HEAD")[1].strip()
+        now, was = lifecycle.tree_folds(self.clone, self.run, merged), lifecycle.tree_folds(self.clone, self.run, base)
+        pair = lifecycle.made_pair(now[1], was[0], [one for one in names.split("\0") if one]) \
+            if now is not None and was is not None else None
+        if now is None or was is None or pair:
+            return self.answer(ROLLED_BACK, "keep", (
+                f"release {version} brings {pair[0]}, which the disk of a Mac holds as the same file or folder as "
+                f"{pair[1]}, so no machine could take it. Nothing of the release was taken. " if pair else
+                f"the files of release {version} could not be read. ") + f"The fleet stays at {self.pinned[:12]}.",
+                "conflict" if pair else None)
         return None
 
     def release_text(self):
@@ -1807,6 +1902,12 @@ class Update:
         if not self.origin:
             return self.answer(ROLLED_BACK, "push", f"release {version} passed every check, and this fleet has no "
                                                     f"address for its configuration ref, so nothing was pushed")
+
+        def busy():
+            return self.answer(ROLLED_BACK, "push", f"release {version} passed every check, and {self.branch} moved "
+                                                    f"under it {PUSH_TRIES} times while it was pushed, so the fleet "
+                                                    f"stays at {self.pinned[:12]}. Press Update again when this fleet "
+                                                    f"is writing less.", "busy")
         for left in range(PUSH_TRIES - 1, -1, -1):
             if self.pushing:
                 self.pushing({"commit": merged, "base": base, "ref": self.branch})
@@ -1825,20 +1926,53 @@ class Update:
                 return self.answer(UNCONFIRMED, "push", unconfirmed(version))
             if self.clone_git("merge-base", "--is-ancestor", merged, tip)[0] == 0:
                 break
-            if not self.may_follow(tip, merged):
+            put = None
+            if not self.may_follow(tip, merged) and self.held:
+                # a tip that another writer forced onto an older commit holds no longer the revision that this fleet
+                # runs: the hub's restore over it has that revision as its second parent, and the run lands on it; or
+                # the ref was set back onto an older commit of the hub's, and the hub put its own commit back
+                put = self.hub_holds(tip)
+            if isinstance(put, str) and self.may_follow(put, merged):
+                tip = put
+            elif isinstance(put, str) and left and \
+                    self.clone_git("merge-base", "--is-ancestor", put, merged)[0] == 0:
+                continue                    # the hub put its own commit back on a ref set back: push again onto it
+            elif not self.may_follow(tip, merged):
                 return self.answer(ROLLED_BACK, "push", f"release {version} passed every check and the push to "
                                                         f"{self.branch} was refused: {_line(err)}. The fleet stays "
                                                         f"at {self.pinned[:12]}.",
                                    room_cause(code, err) or network_cause(err, _host(self.origin)))
+            held = self.hub_holds(tip)
+            if isinstance(held, str):       # the hub put its own commit over another writer's on the ref: land on it
+                tip, held = held, True
+            if held is None:
+                return self.answer(ROLLED_BACK, "push", f"release {version} passed every check, and while it was "
+                                                        f"pushed {self.branch} moved to {tip[:12]}, whose commits this "
+                                                        f"hub could not read. Nothing of the release was taken. The "
+                                                        f"fleet stays at {self.pinned[:12]}.")
+            if not held and self.clone_git("merge-base", "--is-ancestor", tip, self.pinned)[0] == 0:
+                return self.answer(ROLLED_BACK, "push", f"release {version} passed every check, and while it was "
+                                                        f"pushed {self.branch} was set back onto an older commit of "
+                                                        f"this fleet's ({tip[:12]}), which the hub could not put its "
+                                                        f"own newest commit back over. Nothing of the release was "
+                                                        f"taken. The fleet stays at {self.pinned[:12]}.")
+            if not held:
+                return self.answer(ROLLED_BACK, "push", f"release {version} passed every check, and while it was "
+                                                        f"pushed {self.branch} moved to {tip[:12]}, which holds a "
+                                                        f"commit that this hub did not make. Nothing of the release "
+                                                        f"was taken, and nothing of that commit either: the hub puts "
+                                                        f"its own files back over it. The fleet stays at "
+                                                        f"{self.pinned[:12]}.", "own_changes")
             if not left:
-                return self.answer(ROLLED_BACK, "push", f"release {version} passed every check, and {self.branch} "
-                                                        f"moved under it {PUSH_TRIES} times while it was pushed, "
-                                                        f"so the fleet stays at {self.pinned[:12]}. Press Update "
-                                                        f"again when this fleet is writing less.", "busy")
+                return busy()
+            if self.clone_git("merge-base", "--is-ancestor", tip, merged)[0] == 0:
+                continue                    # the hub moved the ref back below what this run made: push it again
             base = tip
             answer, merged = self.catch_up(tip, merged)
             if answer:
                 return answer
+        else:                           # only a push that landed (break) goes on: no try that ends the loop does
+            return busy()               # (Release's reader of round 9)
         self.reached = merged           # it is on the ref now, so every machine of this fleet follows it
         if self.pushed:
             try:
@@ -1882,6 +2016,22 @@ class Update:
                 and self.clone_git("merge-base", "--is-ancestor", self.pinned, tip)[0] == 0
                 and not (self.own and self.own(tip)))
 
+    def hub_holds(self, tip):
+        """True when each commit of the ref's line to `tip` is the hub's own, False when another writer made one, None
+        when that cannot be read, or the ref's new tip when the hub put its own commit over another writer's there (the
+        run lands on it): `held` (hub.kit_held, which knows the hub's own commits: its writes whose fast-forward
+        failed, the undo of a cut write, a release that a run of it pushed), else git: the hub's checkout holds `tip`.
+        A run with no `held` knows no commit of the hub's own beyond its checkout, so each other tip is another
+        writer's: never a judgment of the trees, which a writer's second commit can put back over its first."""
+        if self.held:
+            held = self.held(tip)
+            return held if held is None or isinstance(held, str) else bool(held)
+        # In the clone, which fetched the tip (ref_now) and reads the checkout's objects (clone --shared).
+        code, head, _ = self.git("rev-parse", "HEAD", timeout=60)
+        if code != 0 or not REVISION.fullmatch(head):
+            return None
+        return self.clone_git("merge-base", "--is-ancestor", tip, head)[0] == 0
+
     def catch_up(self, tip, checked):
         """The released revision merged again, onto the tip the configuration ref moved to, with the proof that
         this is still the code the checks passed. Gives (the answer that ends the run, the revision to push).
@@ -1893,7 +2043,8 @@ class Update:
         for file, and running them again would answer a question already answered while the ref moves once more.
 
         It holds by construction: a merge takes every other path from the release and the data from its base, so
-        what reached the ref meanwhile — the owner's files that `hub.commit_kit_file` writes, a task's output, or
+        what reached the ref meanwhile, and is the hub's own as far as the fleet's files go (publish refuses any other
+        tip, `held`) — the owner's files that `hub.commit_kit_file` writes, a task's output that the hub committed, or
         code that some commit put there by hand — changes nothing the checks read, and code that came without a
         release does not survive this one. The data itself is not re-checked and does not need to be: the fleet
         already runs it, whether this release is taken or not. The comparison stays as the proof, and so does the

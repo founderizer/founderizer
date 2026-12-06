@@ -240,6 +240,73 @@ class Follow(Names):
         self.assertIsNone(hub.kv_get("machine_rename"))
         self.assertEqual(self.fresh("mini")["server"], "danas-mini")
 
+    def test_a_rename_takes_in_its_own_team_json_and_no_commit_of_another_writer(self):
+        """The design "Only the hub's own commits steer a machine" (P2, 28 November 2026): while a rename that stopped
+        after its push waits to be finished, another writer of the hub's host put a commit on the ref, on top of the
+        rename's. A file that is no Fleet code passed the old check, and the hub's checkout then served it to every
+        machine as the hub's own; and the tip's team.json came in whole beside the rename, every change of that commit
+        with it (servers, hosts, marks). The checkout moves onto the rename's own commit alone and finishes it, and the
+        commit on top is another writer's, which the restore path handles (Door's readers of rounds 13 and 14)."""
+        moved, real_git = hub.commit_kit_file, hub.git_kit
+
+        def push_only(*args, **kwargs):
+            with patch.object(hub, "git_kit", side_effect=lambda *a, **k: (1, "", "stopped") if a[:1] == ("merge",)
+                              else real_git(*a, **k)):
+                return moved(*args, **kwargs)
+        with patch.object(hub, "commit_kit_file", push_only), self.assertRaises(hub.Refusal), hub.LOCK:
+            hub.rename_machine("mini", "danas-mini", hub.now())
+        head, branch = git("rev-parse", "HEAD", cwd=self.kit), git("symbolic-ref", "--short", "HEAD", cwd=self.kit)
+        work = self.root / "another-writer"
+        git("clone", "-q", "-b", branch, str(self.root / "origin.git"), str(work))
+        (work / "knowledge").mkdir()
+        (work / "knowledge/suppliers.md").write_text("# Suppliers\n\nOnly ours.\n")
+        renamed = git("rev-parse", "HEAD", cwd=work)                  # the rename's own commit
+        team = json.loads((work / "team.json").read_text())
+        team["addresses"]["elsewhere"] = "100.64.0.99"                  # and a change of theirs beside it
+        (work / "team.json").write_text(json.dumps(team, indent=2) + "\n")
+        git("add", "-A", cwd=work)
+        git("commit", "-q", "-m", "a file of another writer", cwd=work)
+        git("push", "-q", "origin", "HEAD:" + branch, cwd=work)
+        hub.MACHINE_NAMES["origin_at"] = 0.0
+        with hub.LOCK:
+            hub.finish_machine_rename(hub.now())
+        self.assertEqual(git("rev-parse", "HEAD^", cwd=self.kit), head)
+        self.assertEqual(git("rev-parse", "HEAD", cwd=self.kit), renamed)
+        self.assertFalse((self.kit / "knowledge/suppliers.md").exists())
+        addresses = json.loads((self.kit / "team.json").read_text())["addresses"]
+        self.assertEqual([name in addresses for name in ("danas-mini", "mini", "elsewhere")], [True, False, False])
+        self.assertNotIn("elsewhere", hub.TEAM["addresses"])
+        self.assertEqual(hub.q1("SELECT server FROM server_keys WHERE sha256=?", (sha(KEY),))["server"], "danas-mini")
+        self.assertEqual((hub.kv_get("machine_rename"), hub.kv_get(hub.KIT_PUSHED)), (None, None))
+
+    def test_a_rename_takes_in_no_team_json_whose_bytes_are_not_the_rename_s(self):
+        """The rename's own team.json is the bytes that rename_machine writes: a compare of the parsed team took one with
+        a duplicate key (json keeps the last, and a reader of the file can keep the first). Here the commit is in the
+        hub's record of its own (kit_mark_own), so that only this check stands between it and the checkout."""
+        moved, real_git = hub.commit_kit_file, hub.git_kit
+
+        def push_only(*args, **kwargs):
+            with patch.object(hub, "git_kit", side_effect=lambda *a, **k: (1, "", "stopped") if a[:1] == ("merge",)
+                              else real_git(*a, **k)):
+                return moved(*args, **kwargs)
+        with patch.object(hub, "commit_kit_file", push_only), self.assertRaises(hub.Refusal), hub.LOCK:
+            hub.rename_machine("mini", "danas-mini", hub.now())
+        head, branch = git("rev-parse", "HEAD", cwd=self.kit), git("symbolic-ref", "--short", "HEAD", cwd=self.kit)
+        work = self.root / "a-second-key"
+        git("clone", "-q", "-b", branch, str(self.root / "origin.git"), str(work))
+        text = (work / "team.json").read_text()
+        git("reset", "-q", "--soft", head, cwd=work)                   # in place of the rename's own commit
+        (work / "team.json").write_text(text.replace("{\n", '{\n  "hub": {"machine": "elsewhere"},\n', 1))
+        self.assertEqual(json.loads((work / "team.json").read_text()), json.loads(text))     # the same once parsed
+        git("commit", "-q", "-am", "the rename's team, with a second key", cwd=work)
+        git("push", "-q", "--force", "origin", "HEAD:" + branch, cwd=work)
+        hub.kit_mark_own(git("rev-parse", "HEAD", cwd=work))
+        hub.MACHINE_NAMES["origin_at"] = 0.0
+        with hub.LOCK:
+            hub.finish_machine_rename(hub.now())
+        self.assertEqual(git("rev-parse", "HEAD", cwd=self.kit), head)
+        self.assertIsNotNone(hub.kv_get("machine_rename"))
+
     def test_no_second_rename_starts_while_one_is_unfinished(self):
         """Four servers take their names in one pass on the live fleet: one rename that stopped after its push must
         not lose its note to the next."""

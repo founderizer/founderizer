@@ -686,6 +686,21 @@ class Resources(OwnerAPI):
         old_standing(None, "repo:acme/other")                   # no agent holds it: no default, so no row comes back
         self.assertEqual(self.entry("repo:acme/web")["grant"]["by"], "default")
         self.addCleanup(hub.POOL_KEPT_TRIED.update, start=hub.POOL_KEPT_TRIED["start"])
+        # My reader of rounds 13 and 14: with the floor's commits unread now, the seed read none of them as the hub's
+        # own, kept nothing and set its mark, and their "Only you" was lost for good. It waits for the next pass.
+        hub.kit_floor_kept()
+        real = hub.git_kit
+
+        def unread(*args, **kw):
+            return (1, "", "the read took too long") if args[:1] == ("rev-list",) and len(args) == 2 else \
+                real(*args, **kw)
+        hub.KIT_FLOOR_LINES.clear()
+        hub.KIT_FLOOR_FAILED.clear()
+        hub.POOL_KEPT_TRIED["start"] = False
+        with patch.object(hub, "git_kit", unread):
+            hub.pool_default_keep_seed(hub.now())
+        self.assertEqual((hub.kv_get(hub.POOL_KEPT_SEEDED), hub.POOL_KEPT_TRIED["start"]), (None, False))
+        hub.KIT_FLOOR_FAILED.clear()
         hub.POOL_KEPT_TRIED["start"] = False
         hub.pool_default_keep_seed(hub.now())
         self.assertEqual(self.committed()["resources"], {"repo:acme/web": {"owner": True}})
@@ -694,6 +709,23 @@ class Resources(OwnerAPI):
         hub.POOL_KEPT_TRIED["start"] = False
         hub.pool_default_keep_seed(hub.now())                   # once for each database
         self.assertEqual(self.commits(), before)
+
+    def test_a_standing_subject_of_another_writer_keeps_nothing(self):
+        """Door's readers of round 12: the first start's seed of the owner's "Only you" read the subject "Owner changed
+        the standing of ..." from every commit of team.json: another writer's commit with that subject kept a resource
+        as the owner's for good, out of the manager's reach. Only the hub's own commits count (kit_own_commits)."""
+        work = self.root / "theirs"             # another writer's commit, which the hub's checkout took in
+        git("clone", "-q", str(self.root / "origin.git"), str(work))
+        (work / "team.json").write_text((work / "team.json").read_text() + "\n")
+        git("commit", "-q", "-am", "Owner changed the standing of repo:acme/web", cwd=work)
+        git("push", "-q", "origin", "HEAD", cwd=work)
+        git("pull", "-q", "--ff-only", cwd=self.root / "kit")
+        hub._revision_cache.update(at=0.0, value=None)
+        self.addCleanup(hub.POOL_KEPT_TRIED.update, start=hub.POOL_KEPT_TRIED["start"])
+        hub.POOL_KEPT_TRIED["start"] = False
+        hub.pool_default_keep_seed(hub.now())
+        self.assertEqual((self.committed().get("resources") or {}).get("repo:acme/web"), None)
+        self.assertEqual(self.entry("repo:acme/web")["grant"]["by"], "default")
 
     def test_the_owner_takes_the_standing_back_and_the_grant_that_was_made_stays(self):
         self.stand("repo:acme/web", {"max": "write"})

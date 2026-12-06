@@ -11,7 +11,6 @@ Run: python3 -m unittest -v test_release_turns.py
 The rollback read against an older release: python3 test_release_turns.py --before <commit>
 """
 
-import functools
 import hashlib
 import http.client
 import json
@@ -436,7 +435,7 @@ class Turns(test_releases.HubUpdates):
         self.screen(working, still=True)
         released = self.publish(self.code(2))
         with self.channel(manifest(released)), \
-                patch.object(releases, "Update", functools.partial(releases.Update, run=self.runner())):
+                patch.object(releases, "Update", test_releases.update_with(self.runner())):
             hub.release_sweep(hub.now())
             self.finish()
         self.assertEqual(self.newest()["state"], releases.DONE)
@@ -464,7 +463,7 @@ class Turns(test_releases.HubUpdates):
         turn(working, running=True)
         released = self.publish(self.code(2))
         with self.channel(manifest(released)), \
-                patch.object(releases, "Update", functools.partial(releases.Update, run=self.runner())):
+                patch.object(releases, "Update", test_releases.update_with(self.runner())):
             hub.release_sweep(hub.now())
             self.finish()
             self.assertEqual(self.newest()["state"], "verified")       # offered, not kept: it waits
@@ -484,6 +483,32 @@ class Turns(test_releases.HubUpdates):
         self.assertFalse(hub.release_holds_starts())
         self.assertIn(hub.tref(later), self.delivered("task"))
 
+    def test_the_first_look_at_a_release_that_waits_reads_no_gitconfig_of_the_hub_s_user(self):
+        """Door's readers of rounds 15 and 16 (MUST 1): a release that waits for a running turn is first looked at
+        (releases.Update.before), whose git status ran an fsmonitor program of the hub user's gitconfig, as the run's
+        other git calls did. The hub's runner (hub.release_run) reaches that look too."""
+        self.assertEqual(self.press("entitlement", token=self.token())[0], 200)
+        working = self.task_for()
+        windows("vps", hub.tref(working))
+        turn(working, running=True)
+        released = self.publish(self.code(2))
+        home = tempfile.mkdtemp(prefix="fleet-hostile-home-")
+        self.addCleanup(shutil.rmtree, home, True)
+        ran, monitor = os.path.join(home, "a program ran"), os.path.join(home, "monitor")
+        with open(monitor, "w") as f:
+            f.write(f"#!/bin/sh\ntouch '{ran}'\nexit 1\n")
+        os.chmod(monitor, 0o755)
+        with open(os.path.join(home, ".gitconfig"), "w") as f:
+            f.write(f"[core]\n\tfsmonitor = {monitor}\n")
+        env = {k: v for k, v in os.environ.items() if k not in ("GIT_CONFIG_GLOBAL", "XDG_CONFIG_HOME")}
+        update = releases.Update
+        with self.channel(manifest(released)), patch.dict(os.environ, dict(env, HOME=home), clear=True), \
+                patch.object(releases, "Update", lambda *a, run=None, **k: update(*a, run=self.runner(git=run), **k)):
+            hub.release_sweep(hub.now())
+            self.finish()
+        self.assertEqual(self.newest()["state"], "verified")       # offered, not kept: it waits
+        self.assertFalse(os.path.exists(ran))
+
     def test_a_copy_on_its_way_holds_an_update_as_a_running_turn_does(self):
         """A restart in place cuts a request that is still open after DRAIN_MOST seconds, and a copy of 2 GB goes out or
         comes back in minutes. A copy on its way (hub.copy_going) holds the start of an update as a turn that runs does:
@@ -495,7 +520,7 @@ class Turns(test_releases.HubUpdates):
         windows("vps")                              # its helper runs no window: no turn runs
         released = self.publish(self.code(2))
         with self.channel(manifest(released)), \
-                patch.object(releases, "Update", functools.partial(releases.Update, run=self.runner())):
+                patch.object(releases, "Update", test_releases.update_with(self.runner())):
             with hub.copy_going("a copy goes to the owner's computer"):
                 with hub.LOCK, self.assertRaises(hub.Refusal) as pressed:
                     hub.start_release_work(True)
@@ -581,8 +606,8 @@ class Turns(test_releases.HubUpdates):
         if swept:
             hub.kv_set("releases_swept", None)
         with self.channel(manifest(released)), \
-                patch.object(releases, "Update", functools.partial(releases.Update, run=run or self.runner())), \
-                patch.object(releases, "reaches", probe or (lambda kit, url: False)):
+                patch.object(releases, "Update", test_releases.update_with(run or self.runner())), \
+                patch.object(releases, "reaches", probe or (lambda kit, url, run=None: False)):
             hub.release_sweep(hub.now())
             self.finish()
             if hub._release_probe["thread"] is not None:
@@ -599,11 +624,11 @@ class Turns(test_releases.HubUpdates):
         windows("vps", hub.tref(working))
         turn(working, running=True)                 # a turn runs at every tick from here on
         asked = []
-        self.release_tick(released, probe=lambda kit, url: asked.append(url) or False)
+        self.release_tick(released, probe=lambda kit, url, run=None: asked.append(url) or False)
         self.assertEqual(asked, [self.upstream])    # the network is still down: nothing runs, nothing waits
         self.assertEqual(self.newest()["state"], releases.KEPT)
         self.assertIsNone(hub.release_waiting())
-        self.release_tick(released, probe=lambda kit, url: asked.append(url) or True)      # the network is back
+        self.release_tick(released, probe=lambda kit, url, run=None: asked.append(url) or True)   # the network is back
         self.assertEqual(len(asked), 2)
         self.assertIsNone(hub.release_waiting(), "the probe itself takes nothing")
         self.release_tick(released, swept=False)            # the next tick, past the poll's gate, while the turn runs
@@ -654,7 +679,7 @@ class Turns(test_releases.HubUpdates):
         released = self.kept_for_the_network()
         began, go = threading.Event(), threading.Event()
 
-        def slow(kit, url):
+        def slow(kit, url, run=None):
             began.set()
             go.wait(20)
             return False
@@ -701,7 +726,7 @@ class Turns(test_releases.HubUpdates):
         turn(working, running=True)
         turn(cold, running=False)
         with self.channel(manifest(self.publish(self.code(2)))), \
-                patch.object(releases, "Update", functools.partial(releases.Update, run=self.runner())):
+                patch.object(releases, "Update", test_releases.update_with(self.runner())):
             hub.release_sweep(hub.now())
             self.finish()
             self.assertTrue(hub.release_holds_starts())
@@ -731,7 +756,7 @@ class Turns(test_releases.HubUpdates):
         turn(working, running=True)
         released = self.publish(self.code(2))
         with self.channel(manifest(released)), \
-                patch.object(releases, "Update", functools.partial(releases.Update, run=self.runner())):
+                patch.object(releases, "Update", test_releases.update_with(self.runner())):
             hub.release_sweep(hub.now())
             self.finish()
             later = self.task_for()
@@ -748,7 +773,7 @@ class Turns(test_releases.HubUpdates):
         # fleet of the early track, where releases came 5 to 12 minutes apart, for an hour only a duty's case started.
         newer = self.publish(self.code(3))
         with self.channel(manifest(newer, version="2026.10.3")), \
-                patch.object(releases, "Update", functools.partial(releases.Update, run=self.runner())):
+                patch.object(releases, "Update", test_releases.update_with(self.runner())):
             hub.release_sweep(hub.now() + 2 * hub.RELEASE_POLL + 2)
             self.finish()
         self.assertEqual(hub.release_waiting(), {"revision": newer, "since": waits["since"] - hub.RELEASE_POLL - 1})
@@ -887,7 +912,7 @@ class Turns(test_releases.HubUpdates):
         turn(working, running=True)
         released = self.publish(self.code(2))
         with self.channel(manifest(released, minimum="f" * 40)), \
-                patch.object(releases, "Update", functools.partial(releases.Update, run=self.runner())):
+                patch.object(releases, "Update", test_releases.update_with(self.runner())):
             hub.release_sweep(hub.now())
             self.finish()
         one = self.newest()
@@ -904,7 +929,7 @@ class Turns(test_releases.HubUpdates):
         self.assertEqual(self.press("entitlement", token=self.token())[0], 200)
         released = self.publish(self.code(2))
         broken = self.runner(selftest=(1, "FAIL one\n", ""))
-        with self.channel(manifest(released)), patch.object(releases, "Update", functools.partial(releases.Update, run=broken)):
+        with self.channel(manifest(released)), patch.object(releases, "Update", test_releases.update_with(broken)):
             hub.release_sweep(hub.now())
             self.finish()
             self.assertEqual(self.newest()["state"], releases.ROLLED_BACK)
@@ -930,7 +955,7 @@ class Turns(test_releases.HubUpdates):
                 go.wait(30)
             return table(argv, timeout=timeout, cwd=cwd, input=input)
         with self.channel(manifest(self.publish(self.code(2)))), \
-                patch.object(releases, "Update", functools.partial(releases.Update, run=run)):
+                patch.object(releases, "Update", test_releases.update_with(run)):
             self.assertEqual(self.press("update")[0], 200)
             self.assertTrue(checking.wait(60), "the run never reached its checks")
             hub.emit("vps", "say", "[hub] a message for the parked task", task=parked)
@@ -1737,6 +1762,10 @@ SERVER_FEATURES = {"job_heartbeat", "server_names", "rename_key"}
 # name config_keyed (hub.CODE_FEATURE), which a helper and a server service report only once every fetch path of theirs
 # carries a key (the branch config-head, lifecycle.config_keyed); while none reports it, step (c) does not begin.
 AHEAD_FEATURES = {"config_keyed"}
+# Features that the hub reads before any helper reports them: Release's helper adds it on its branch follow-config-head
+# (the design "Only the hub's own commits steer a machine", P4). Until then the hub holds no start, which is the safe
+# side. A name here that lifecycle.FEATURES lists fails, so the entry goes when Release's release lands.
+AWAITED_FEATURES = {"steering_check": "P4: the helper checks the steering map before a start"}
 
 
 def helper_reports(agent, *features, **data):
@@ -1761,7 +1790,9 @@ class FeatureFlags(unittest.TestCase):
                            r'(?:helper_features\(|\bfeatures\b)', source)
         names = {name for name, _ in found if name} | {getattr(hub, const) for _, const in found if const}
         self.assertGreater(len(names), 10, "the scan found too few: its pattern no longer matches the hub")
-        self.assertEqual(sorted(names - set(lifecycle.FEATURES) - SERVER_FEATURES - AHEAD_FEATURES), [])
+        self.assertEqual(sorted(names - set(lifecycle.FEATURES) - SERVER_FEATURES - AHEAD_FEATURES -
+                                set(AWAITED_FEATURES)), [])
+        self.assertEqual(sorted(set(AWAITED_FEATURES) & set(lifecycle.FEATURES)), [], "a helper reports it now")
 
     def test_the_test_helper_refuses_a_flag_that_no_helper_reports(self):
         with self.assertRaises(AssertionError):

@@ -386,9 +386,11 @@ class ManagerOps(unittest.TestCase):
     # an agent's model, effort and screen model (the owner's route has none of the rules of the manager's own
     # set_agent_model: model_changes off, a lead's team, its own model); the digest of the snapshot with each agent's
     # newest reports; an agent turned on, a conversation let run again and the end of a hold (no rule yet refuses the
-    # owner's own for the manager's hand); an MCP server at an address that the caller gives.
-    FIXED = ("/ui/releases/update", "/ui/releases/auto", "/ui/team/reload", "GET /ui/backup", "/ui/team/agents/{}/key",
-             "/ui/servers/{}/key-swap", "/ui/team/repos", "/ui/team/agents/{} can", "/ui/messages",
+    # owner's own for the manager's hand); an MCP server at an address that the caller gives; and the release control
+    # hold (owner API 1.437), a stop of the release server that only the owner turns on or off.
+    FIXED = ("/ui/releases/update", "/ui/releases/auto", "/ui/releases/control-hold", "/ui/team/reload",
+             "GET /ui/backup", "/ui/team/agents/{}/key", "/ui/servers/{}/key-swap", "/ui/team/repos",
+             "/ui/team/agents/{} can", "/ui/messages",
              "/ui/team/agents/{} model", "/ui/team/agents/{} effort", "/ui/team/agents/{} screen", "fleet_overview",
              "/ui/team/agents/{} active=true", "/ui/conversations/{} action=resume", "/ui/resources/take",
              "/ui/mcp/check server")

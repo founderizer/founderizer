@@ -778,6 +778,44 @@ class KitWrites(OwnerAPI):
         self.assertEqual(git("log", "-1", "--format=%s", undo, cwd=self.origin),
                          'Revert "Owner changed the manager profile"')
         self.assertIsNone(hub.kv_get(hub.KIT_PUSHED))
+        # a move of the undo that another program came before: commit-tree wrote the undo into the origin, and its mark
+        # stayed, so a program that can write the origin could set the ref onto it as the hub's own (reader 1 of
+        # 3 December, S1)
+        rev = self.ref()
+        pushed = hub.kit_tree_commit(["--git-dir", str(self.origin)], rev, {"profiles/manager.md": b"# Again\n"},
+                                     "Owner changed the manager profile again")
+        hub.kit_ref_move(str(self.origin), hub.CONFIG_BRANCH, pushed, rev)
+        hub.kit_mark_own(pushed)
+        hub.kv_set(hub.KIT_PUSHED, pushed)
+        git("fetch", "-q", "origin", cwd=self.kit)
+        own, real = set(hub.kit_own_listed()), hub.kit_ref_move
+
+        def first(bare, branch, commit, old):       # another program moves the ref, then the undo's move
+            other = git("--git-dir", bare, "commit-tree", f"{old}^{{tree}}", "-p", old, "-m", "another")
+            git("--git-dir", bare, "update-ref", f"refs/heads/{branch}", other)
+            return real(bare, branch, commit, old)
+        with patch.object(hub, "kit_ref_move", first):
+            self.assertIn("failed", hub.undo_kit_push(pushed))
+        self.assertEqual(set(hub.kit_own_listed()) - own, set())
+
+    def test_a_refused_undo_to_a_checkout_on_this_machine_takes_its_mark_back(self):
+        """Both readers of 80b8964ed (NIT 1, N2): an origin that is no bare repository of this machine refuses a push to
+        the branch of its work tree (GIT_RECEIVE_PACK), and receive-pack took the undo's objects in before it judged
+        the ref. The undo's mark stayed, so a program that can write that origin could set the ref onto it as the
+        hub's own: the undo took no mark back at a refused push, and kit_ref_lacks read the work tree as a git folder
+        (an exit 128, which is no word). A refused undo takes its mark back, as a refused write does."""
+        work = self.root / "work-origin"
+        git("clone", "-q", "-b", hub.CONFIG_BRANCH, str(self.origin), str(work))
+        (work / "profiles/manager.md").write_text("# Pushed\n")
+        git("commit", "-q", "-am", "Owner changed the manager profile", cwd=work)
+        pushed = git("rev-parse", "HEAD", cwd=work)
+        git("remote", "set-url", "origin", str(work), cwd=self.kit)
+        git("fetch", "-q", "origin", cwd=self.kit)
+        hub.kit_mark_own(pushed)
+        hub.kv_set(hub.KIT_PUSHED, pushed)
+        own = set(hub.kit_own_listed())
+        self.assertIn("failed", hub.undo_kit_push(pushed))
+        self.assertEqual((set(hub.kit_own_listed()) - own, git("rev-parse", "HEAD", cwd=work)), (set(), pushed))
 
 
 if __name__ == "__main__":

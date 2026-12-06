@@ -1920,8 +1920,10 @@ class KnowledgeWrite(Base):
         nothing: the write said that it was done. A hub on Linux keeps both names, or a folder knowledge/Suppliers.md
         beside the file, and every checkout on a Mac holds the two as one, sees its own change in it and takes no
         release after it. The index of that Linux hub is
-        checked here from its folders' entries, as the hub's write reads them. A file that is there keeps its name,
-        and a restore (no allow) keeps the names of its copy."""
+        checked here from its folders' entries, as the hub's write reads them. A file that is there keeps its name. The
+        owner's writes and a restore's (no allow) meet the same rule since Release's reader of round 5 of the design
+        "Only the hub's own commits steer a machine" (the owner's write of knowledge/Suppliers.md was taken), and so
+        does a name that a Mac holds as another by the Unicode form of its letters (releases.folded)."""
         said, error = self.write(path="knowledge/Suppliers.md", text="# Suppliers\n\nAcme.\n", why="Acme.")
         self.assertTrue(error, said)
         self.assertIn("knowledge/suppliers.md, so write that name", said)
@@ -1932,12 +1934,17 @@ class KnowledgeWrite(Base):
         # before the write and after it, as a Linux hub's index holds them, where both names can stand
         before = {"": {"knowledge"}, "knowledge": {"suppliers.md"}}
         after = {"": {"knowledge"}, "knowledge": {"suppliers.md", "Suppliers.md"}}
-        with self.assertRaises(hub.Refusal) as refused:
-            hub.kit_names(before, after, ["knowledge/Suppliers.md"], True)
-        self.assertEqual(refused.exception.status, 422)
-        self.assertIn("knowledge/suppliers.md, so write that name", str(refused.exception))
-        hub.kit_names(before, after, ["knowledge/Suppliers.md"], False)
+        for named in (True, False):         # an agent's write, and the owner's or a restore's
+            with self.subTest(named=named), self.assertRaises(hub.Refusal) as refused:
+                hub.kit_names(before, after, ["knowledge/Suppliers.md"], named)
+            self.assertEqual(refused.exception.status, 422)
+            self.assertIn("the other is knowledge/suppliers.md, so write that name", str(refused.exception))
         hub.kit_names(before, after, ["knowledge/suppliers.md"], True)
+        composed, decomposed = "caf" + chr(0xE9) + ".md", "cafe" + chr(0x301) + ".md"
+        with self.assertRaises(hub.Refusal) as refused:     # one name in two Unicode forms: a Mac holds one file
+            hub.kit_names(before, {**after, "knowledge": {"suppliers.md", composed, decomposed}},
+                          ["knowledge/" + decomposed], False)
+        self.assertIn(f"the other is knowledge/{composed}", str(refused.exception))
         # a folder named as the file: a Mac's checkout holds the two as one too
         with self.assertRaises(hub.Refusal) as refused:
             hub.kit_names(before, {"": {"knowledge"}, "knowledge": {"suppliers.md", "Suppliers.md"},

@@ -349,6 +349,26 @@ class MacSetup(Servers):
         self.assertIn("could not be added", heard)
         self.assertNotIn("Only hands", heard)           # no person at a Mac puts this right
 
+    def test_an_add_that_waits_for_the_minute_s_restore_ends_when_it_stays(self):
+        """My reader of round 11: a write under LOCK that meets another writer's commits answers KitLater, and the
+        minute's look puts the hub's files back with no LOCK: its first pass of a reading counts no try. Door's readers
+        of round 12: it counted none at all, so a look that can never restore made the setup try again at each pass
+        for ever. One that stays counts once for each reading, as a fault of git, and the count ends the setup."""
+        self.joined_mac()
+        with patch.object(hub, "add_server_agent", side_effect=hub.KitLater(409, "the restore comes within a minute")):
+            for tries in range(1, hub.MAC_SETUP_READINGS):
+                self.report()
+                self.sweep()
+                self.assertEqual((self.row()["state"], self.row()["tries"]), ("add", tries - 1))
+                self.sweep()
+                self.sweep()            # no new reading: no new try
+                self.assertEqual((self.row()["state"], self.row()["tries"]), ("add", tries))
+            self.report()
+            self.sweep()
+            self.sweep()
+        self.assertEqual(self.row()["state"], "stopped")
+        self.assertIn("could not be added", self.manager_heard()[-1])
+
     def test_a_refused_add_that_passes_goes_on_and_a_failed_push_counts_no_try(self):
         self.joined_mac()
         with patch.object(hub, "add_server_agent", side_effect=hub.Refusal(409, "a release is on its way")):

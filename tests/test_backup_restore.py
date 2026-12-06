@@ -611,6 +611,7 @@ class Copy(Fixture):
             s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))     # a reset: the client is gone
         self.assertEqual(self.copy_files(), [])
         self.assertEqual(self.download()[0], 200)
+        self.assertTrue(self.copy_ended(), "a copy's answer did not end")  # its folder goes after its last byte
         self.assertEqual(self.copy_files(), [])     # that copy's folder went too (after the client's last byte)
         # what a hub that was killed in the middle of a copy leaves, and what has a name like it and stays
         here = os.path.dirname(self.path)
@@ -1279,10 +1280,14 @@ class Restore(Fixture):
             git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "another", cwd=work)
             git("push", "-q", "origin", hub.CONFIG_BRANCH, cwd=work)
             raise hub.Conflict("the configuration moved while the copy was put back")
+        before = git("rev-parse", hub.CONFIG_BRANCH, cwd=served)
         with patch.object(hub, "commit_kit_file", other_then_refused):
             code, answer = self.send(data)
         self.assertEqual(code, 409, answer)
         self.assertEqual(self.keyed_state(served), (False, "", False, None))
+        # the other writer's commit goes, or the hub's next write meets it and puts its own files back over it first
+        # (config-head), and each case below would test that
+        git("--git-dir", served, "update-ref", f"refs/heads/{hub.CONFIG_BRANCH}", before)
         # Since R15 the write moves the served repository's ref itself (hub.kit_ref_move, git update-ref <new> <old>):
         # git's clean refusal is a ref that is not where the write found it, and update-ref moves nothing then
         tip, real_move = git("rev-parse", hub.CONFIG_BRANCH, cwd=served), hub.kit_ref_move
@@ -1290,12 +1295,15 @@ class Restore(Fixture):
         def moved_first(bare, branch, commit, old):     # another writer moved the ref, each time
             other = git("--git-dir", bare, "commit-tree", f"{old}^{{tree}}", "-p", old, "-m", "another")
             git("--git-dir", bare, "update-ref", f"refs/heads/{branch}", other)
-            return real_move(bare, branch, commit, old)
+            try:
+                return real_move(bare, branch, commit, old)
+            finally:        # and its commit goes again, for the same reason (config-head)
+                git("--git-dir", bare, "update-ref", f"refs/heads/{branch}", old)
         with patch.object(hub, "kit_ref_move", moved_first):
             code, answer = self.send(data)              # git's clean refusal: nothing landed
         self.assertEqual(code, 409, answer)
         self.assertEqual(self.keyed_state(served), (False, "", False, None))
-        tip = git("rev-parse", hub.CONFIG_BRANCH, cwd=served)     # the other writer's last commit, which the hub took in
+        tip = git("rev-parse", hub.CONFIG_BRANCH, cwd=served)     # the ref where each write below finds it
         hub._revision_cache.update(at=0.0, value=None)
         real_git, real_run = hub.code_git, subprocess.run
 
@@ -1655,6 +1663,80 @@ class Restore(Fixture):
                                 "has reported"])
         proc.terminate()
         proc.wait(timeout=20)
+
+    def test_the_start_puts_this_machine_s_record_of_the_hub_s_own_commits_back(self):
+        """The other half of the record's way through a restore: the start that took the copy puts the live list back
+        beside the copy's, so the next write takes in the hub's own commit that waited on the ref; and its restores and
+        what they passed (Door's readers of round 7), so a restore made after the copy is no other writer's commit and
+        an old forged gift line stays passed. An id that git here still lacks after a fetch leaves the list: it never
+        landed here, and a commit that another program built with its bytes later would be the hub's own (Door's
+        readers of round 12). The floor: this machine's, or the copy's where git here has it and it is this machine's
+        or below it. A fresh install's first start set its floor at a commit that holds what the copy's restores
+        covered, and that higher floor made those commits the hub's own (Door's readers of round 12); a copy's floor of
+        another history counts for nothing (my reader of round 11)."""
+        def made(n):            # a commit that git here has, which no ref holds
+            return git("commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", f"commit {n}", cwd=self.kit)
+        mine, also, theirs = made(1), made(2), made(3)
+        low, high = git("rev-parse", "HEAD", cwd=self.kit), made(4)           # low is below high
+        hub.kv_set(hub.KIT_OWN, json.dumps([theirs, "a" * 40]))             # the copy's own records
+        hub.kv_set(hub.KIT_RESTORES, json.dumps(["d" * 40]))
+        hub.kv_set(hub.KIT_OWN_FLOOR, "6" * 40)                             # the copy's floor, of another history
+        hub.kv_set(hub.KIT_RESTORE_PENDING, json.dumps({"commit": "5" * 40, "names": []}))     # and its pending one
+        self.assertIsNone(hub.keep_own_server_records({"kit_own": [mine, also], "kit_restores": ["e" * 40],
+                                                       "kit_passed": ["f" * 40], "kit_own_floor": high,
+                                                       "kit_restore_pending": {"commit": "9" * 40,
+                                                                               "names": ["8" * 40]},
+                                                       "machine": None}))
+        self.assertEqual(hub.kv_get(hub.KIT_OWN_FLOOR), high)               # this machine's (round 11)
+        self.assertEqual(hub.kit_own_listed(), [theirs, mine, also])        # git lacks "a" * 40 (round 12)
+        # this machine's pending restore, still pending: the next settle decides (Door's readers of round 11)
+        self.assertEqual(hub.kit_restore_pending(), {"commit": "9" * 40, "names": ["8" * 40]})
+        self.assertEqual((hub.kit_restores(), hub.kit_passed()), ({"d" * 40, "e" * 40, "9" * 40}, {"f" * 40, "8" * 40}))
+        for copy, here, kept in ((low, high, low), (high, low, low), (low, None, low)):
+            with self.subTest(copy=copy, here=here):
+                hub.kv_set(hub.KIT_OWN_FLOOR, copy)                         # the copy's floor
+                hub.keep_own_server_records({"kit_own_floor": here, "machine": None})
+                self.assertEqual(hub.kv_get(hub.KIT_OWN_FLOOR), kept)
+        # git with no clear answer moves the floor nowhere: the start raises, restored_own keeps the file, and the
+        # next start decides again (Door's readers of rounds 13 and 14: one fault wrote the higher floor for good)
+        real = hub.git_kit
+
+        def faulty(*args, **kw):
+            return (128, "", "fatal: a fault of git") if args[:2] == ("merge-base", "--is-ancestor") else \
+                real(*args, **kw)
+        hub.kv_set(hub.KIT_OWN_FLOOR, low)
+        for n, fault in enumerate((patch.object(hub, "git_kit", faulty),
+                                   patch.object(hub, "kit_floor_known", return_value=None))):
+            later = str(n) * 40         # a restore of this machine's, which the floor's fault holds back no more
+            with fault, self.assertRaises(RuntimeError):
+                hub.keep_own_server_records({"kit_own_floor": high, "kit_restores": [later], "kit_passed": [later],
+                                             "machine": None})
+            # the floor alone waits for the next start; this machine's records are back now (my reader and Door's
+            # readers of rounds 15 and 16: they waited behind the floor's fault)
+            self.assertEqual((hub.kv_get(hub.KIT_OWN_FLOOR), later in hub.kit_restores(), later in hub.kit_passed()),
+                             (low, True, True))
+            self.assertIsNone(hub.kit_floor_line())     # the copy's floor reads as unread while it waits (r17-18)
+        # A file's rows go back once: a start after a floor's fault takes them again from the file's old values over
+        # what the hub wrote since (Door's readers of rounds 17 and 18)
+        own = {"id": "f" * 32, "kit_own_floor": high, "kit_restores": ["5" * 40], "machine": None}
+        with patch.object(hub, "git_kit", faulty), self.assertRaises(RuntimeError):
+            hub.keep_own_server_records(own)
+        hub.kv_set(hub.KIT_RESTORES, json.dumps([c for c in hub.kit_record(hub.KIT_RESTORES, list) if c != "5" * 40]))
+        with patch.object(hub, "git_kit", faulty), self.assertRaises(RuntimeError):
+            hub.keep_own_server_records(own)    # the next start, with git's fault still there
+        self.assertNotIn("5" * 40, hub.kit_restores())
+        self.assertIsNone(hub.kit_floor_line())
+        # a start that finds no such file (it went another way): nobody decides that floor now, so it waits no more,
+        # or the pool seed, the team plans and skill_took_last would wait for good (my reader of round 19)
+        self.assertFalse(os.path.exists(self.path + hub.OWN_TAKEN))
+        self.assertIsNone(hub.restored_own(self.path))
+        self.assertIsNotNone(hub.kit_floor_line())
+        with patch.object(hub, "git_kit", faulty), self.assertRaises(RuntimeError):
+            hub.keep_own_server_records(own)    # the file again, and git's fault again
+        self.assertIsNone(hub.kit_floor_line())
+        hub.keep_own_server_records(own)        # git answers: the floor is decided, and it reads again
+        self.assertEqual(hub.kv_get(hub.KIT_OWN_FLOOR), low)
+        self.assertIsNotNone(hub.kit_floor_line())
 
     def test_a_start_that_stopped_before_its_own_records_were_back_puts_them_back_at_the_next_start(self):
         """The copy's move into place and the step that puts this machine's own records back are two steps of one
@@ -2313,6 +2395,14 @@ class Restore(Fixture):
         def no_records(members):
             members.pop("fleet.sqlite3")
 
+        def carries(name):
+            """The copy with one more file, named in its manifest with its true size and SHA-256."""
+            def change(members):
+                members[name] = b"theirs\n"
+                changed(members, files=dict(json.loads(members["fleet.json"])["files"],
+                                            **{name: {"bytes": 7, "sha256": hashlib.sha256(b"theirs\n").hexdigest()}}))
+            return change
+
         def records_stated_as(size):
             def change(members):
                 files = json.loads(members["fleet.json"])["files"]
@@ -2364,6 +2454,18 @@ class Restore(Fixture):
                 ("another format", rebuilt(lambda m: changed(m, format=99))),
                 ("records that do not match the manifest", rebuilt(records_not_as_described)),
                 ("a path outside the owner's own files", rebuilt(a_path_a_restore_may_not_write)),
+                # a restore writes only the paths that the hub itself writes (CONFIG_FILES), by their exact names: here a
+                # file and a folder in other letter case, a folder whose K is the KELVIN SIGN, which a Mac's disk holds
+                # as the fleet's own, and a task's output, which only a delivery commits (the design "Only the hub's own
+                # commits steer a machine", P2)
+                *((f"the file {name}", rebuilt(carries(name)),
+                   f"this copy carries {name}, which is not a file a restore may write")
+                  for name in ("config/Team.json", "config/Profiles/vps.md", "config/\u212anowledge/owner/brand.md",
+                               "config/outputs/T-1/result.md")),
+                # a path that the hub writes, beside the copy's own profiles/vps.md, which a Mac holds as the same file
+                ("two files that a Mac holds as one", rebuilt(carries("config/profiles/VPS.md")),
+                 "this copy carries config/profiles/VPS.md and config/profiles/vps.md, which the disk of a Mac holds as "
+                 "one file"),
                 ("no records at all", rebuilt(no_records)),
                 ("records that are not a database", rebuilt(records_that_are_not_a_database)),
                 ("records one byte longer than stated", rebuilt(one_byte_longer_than_stated("fleet.sqlite3")),
@@ -2499,6 +2601,34 @@ class RecordsFile(unittest.TestCase):
         self.addCleanup(c.close)
         return (c.execute("PRAGMA integrity_check").fetchone()[0],
                 c.execute("SELECT substr(x, 1, 9), count(*) FROM t GROUP BY 1").fetchall())
+
+    def test_the_record_of_the_hub_s_own_commits_goes_with_this_machine_s_records(self):
+        """The copy's records take the place of the live ones, and with them the hub's record of its own commits
+        (hub.KIT_OWN) is the copy's: a write whose fast-forward failed after the restore's own commit, or a release push
+        whose follow failed, would be another writer's to the next write. take_restore keeps the old records' list in
+        the file of this machine's own records, which the start reads (hub.keep_own_server_records)."""
+        own = "c" * 40
+        c = sqlite3.connect(self.path)
+        c.execute("CREATE TABLE kv(k TEXT PRIMARY KEY, v TEXT)")
+        for key, value in ((hub.KIT_OWN, own), (hub.KIT_RESTORES, "d" * 40), (hub.KIT_PASSED, "e" * 40)):
+            c.execute("INSERT INTO kv VALUES(?,?)", (key, json.dumps([value])))
+        c.execute("INSERT INTO kv VALUES(?,?)", (hub.KIT_OWN_FLOOR, "7" * 40))   # this machine's floor (round 11)
+        # and a pending restore, which stays pending, so the start's settle decides whether it landed (Door's readers
+        # of round 10 and 11)
+        c.execute("INSERT INTO kv VALUES(?,?)", (hub.KIT_RESTORE_PENDING, json.dumps({"commit": "9" * 40,
+                                                                                     "names": ["8" * 40]})))
+        c.commit()
+        c.close()
+        self.records(self.path + hub.RESTORE_SUFFIX, "restored", 5)
+        with open(self.path + hub.OWN_SUFFIX, "w", encoding="utf-8") as f:
+            json.dump({"id": "1" * 32, "machine": None}, f)
+        taken, said = hub.take_restore(self.path)
+        self.assertTrue(taken, said)
+        with open(self.path + hub.OWN_TAKEN, encoding="utf-8") as f:
+            kept = json.load(f)
+        self.assertEqual((kept["kit_own"], kept["kit_restores"], kept["kit_passed"], kept["kit_own_floor"],
+                          kept["kit_restore_pending"]),
+                         ([own], ["d" * 40], ["e" * 40], "7" * 40, {"commit": "9" * 40, "names": ["8" * 40]}))
 
     def test_a_journal_of_the_old_records_is_not_played_back_into_the_copy(self):
         """Left beside the copy, SQLite played the old journal into it at the first read: "database disk image is

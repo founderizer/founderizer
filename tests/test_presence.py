@@ -1097,6 +1097,84 @@ class Losses(test_runtime.Runtime):
         hub.restart_continue(hold["id"])
         self.assertEqual(tuple(hub.q1("SELECT attempt, restarts FROM tasks WHERE id=?", (tid,))), (3, 0))
 
+    def test_a_final_start_failure_ends_the_task_failed_once_and_only_from_its_own_helper(self):
+        """The design "Only the hub's own commits steer a machine" (P4, owner API 1.402): a helper's final word that a
+        task's start can never come (a steering file at the hub's tip fails its hash in the checkout's own objects, the
+        same at each try) ends the task failed, as a start that never comes ends: its start read, its attempt ended,
+        and one result line to its requester with the helper's words, quoted as its own. Only the JSON true is that
+        word, and it names its attempt (a late word of a new helper with no attempt would end a newer one). A task of
+        another agent, a post from another machine, another attempt, a word with no reason, a session of the attempt
+        that runs, and a second final word end nothing. A line of a duty's watch is told to its requester too."""
+        tid = self.task()
+        why = "profiles/studio.md of the hub's tip does not match its hash in this checkout's objects"
+        said = f'failed: the session of studio did not start. Its helper says: "{why}"'
+
+        def handed(task):           # as the answer that hands its start out marks it
+            hub.q("UPDATE events SET handed=? WHERE kind='task' AND task=?", (hub.now(), task))
+        handed(tid)
+
+        def word(task=None, agent="studio", **body):
+            return self.call("POST", f"/helper/dialog/{agent}/T-{task or tid}",
+                             dict({"kind": "start_failed", "reason": why}, **body), client=None)
+
+        def state(task=None):
+            return hub.q1("SELECT state FROM tasks WHERE id=?", (task or tid,))["state"]
+
+        def results(task=None):
+            return [t for t in self.said("manager") if t.startswith(f"[hub] Result for T-{task or tid} ")]
+        for final in ("yes", 1, "true"):
+            self.assertEqual(word(final=final, attempt=1), (200, {}))
+        self.assertEqual((state(), results()), ("working", []))
+        self.assertEqual(sum("cannot start on studio" in t for t in self.said("manager")), 1)    # the word of before
+        self.assertEqual(word(final=True)[0], 400)                          # no attempt: refused
+        self.assertEqual(word(agent="vps", final=True, attempt=1), (200, {}))   # a task that is not vps's own
+        self.assertEqual(word(final=True, attempt=2), (200, {}))            # an attempt that is not the current one
+        for empty in ("", "   "):
+            self.assertEqual(word(final=True, attempt=1, reason=empty), (200, {}))  # no reason: nothing ends
+        hub.TEAM["addresses"]["mac-studio"] = "127.0.0.9"                   # studio's machine is another one
+        try:
+            self.assertEqual(word(final=True, attempt=1)[0], 403)
+        finally:
+            del hub.TEAM["addresses"]["mac-studio"]
+        self.assertEqual((state(), results()), ("working", []))
+        queued = self.task()                                                # its start was never handed out
+        self.assertEqual(word(queued, final=True, attempt=1), (200, {}))
+        self.assertEqual((state(queued), results(queued)), ("working", []))
+        running = self.task()
+        handed(running)
+        self.started(running)                                               # its helper started that attempt's session
+        self.assertEqual(word(running, final=True, attempt=1), (200, {}))
+        self.assertEqual((state(running), results(running)), ("working", []))
+        self.assertEqual(word(final=True, attempt=1), (200, {}))
+        row = hub.q1("SELECT state, outcome, what, delivered FROM tasks WHERE id=?", (tid,))
+        self.assertEqual((row["state"], row["outcome"], row["what"]), ("failed", "failed", said))
+        self.assertIsNotNone(hub.q1("SELECT ended FROM attempts WHERE task=? AND attempt=1", (tid,))["ended"])
+        self.assertEqual(hub.q1("SELECT COUNT(*) n FROM events WHERE task=? AND kind='task' AND read_at IS NULL",
+                                (tid,))["n"], 0)
+        told = results()
+        self.assertEqual(len(told), 1)
+        self.assertIn(f"from studio: {said}. -- Check it", told[0])
+        self.assertEqual(word(final=True, attempt=1), (200, {}))            # a second final word: nothing more
+        self.assertEqual((results(), hub.q1("SELECT delivered FROM tasks WHERE id=?", (tid,))["delivered"]),
+                         (told, row["delivered"]))
+        line = self.task()                                                  # a line of a duty's watch
+        handed(line)
+        with patch.object(hub, "case_line_task", lambda t: True):
+            self.assertEqual(word(line, final=True, attempt=1), (200, {}))
+        self.assertEqual((state(line), len(results(line))), ("failed", 1))
+        self.assertIsNone(hub.q1("SELECT accepted FROM tasks WHERE id=?", (line,))["accepted"])     # its requester checks it
+        # a browser step and an answer task whose question waits on it no more: check_result refuses both (one whose
+        # question waits goes on as B5's way up: test_people_apart's U9 and U16)
+        for key in (hub.STEP_KEY, hub.ANSWER_KEY):
+            its = self.task()
+            handed(its)
+            hub.kv_set(f"{key}{its}", "1")
+            self.assertEqual(word(its, final=True, attempt=1), (200, {}))
+            self.assertEqual((state(its), hub.q1("SELECT accepted FROM tasks WHERE id=?", (its,))["accepted"],
+                              results(its)), ("failed", 1, []))
+            self.assertEqual(any(t.startswith(f"[hub] T-{its} ") and t.endswith("nothing to check.")
+                                 for t in self.said("manager")), key == hub.STEP_KEY)      # a lead waits for its step
+
     def parked(self, note="the build ends then"):
         """A task whose started session set a reminder and then lost its window: its helper is online, and its list
         has no window of the task."""

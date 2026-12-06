@@ -71,8 +71,8 @@ def sha(text):
 
 def load_tests(loader, _tests, _pattern):
     return unittest.TestSuite(cls(name) for cls in (Servers, ServerService, TeamAtStartup, InstallRetries,
-                                                    JoinLineStops, CodeOverHubPort, HomeReading, ServerMadeRecords,
-                                                    ServerMadeRoutes)
+                                                    JoinLineStops, CodeOverHubPort, HomeReading, FollowThroughTheHub,
+                                                    ServerMadeRecords, ServerMadeRoutes)
                               for name in cls.__dict__ if name.startswith("test_"))
 
 
@@ -266,8 +266,9 @@ class Servers(OwnerAPI):
             headers["Authorization"] = "Bearer " + key
         return self.request(path, body, headers=headers, source=source)
 
-    def reading(self, name="mini", key=KEY, source=NEW, os_name="macOS 15.6", features=None):
-        return self.service(f"/server/{name}/status", {"revision": hub.kit_revision(fresh=True), "os": {"name": os_name},
+    def reading(self, name="mini", key=KEY, source=NEW, os_name="macOS 15.6", features=None, revision=None):
+        return self.service(f"/server/{name}/status", {"revision": revision or hub.kit_revision(fresh=True),
+                                                     "os": {"name": os_name},
                                                      "runtimes": {"codex": {"version": None, "signed_in": None},
                                                                   "claude": {"version": "2.1.287", "signed_in": True}},
                                                      "access": {"user": "dana"},
@@ -792,9 +793,16 @@ class Servers(OwnerAPI):
 
     # ---- the server service's routes
     def test_server_routes_need_the_address_and_the_key(self):
+        """And the answer of the service's reading names the hub's own tip as git has it at the answer (config_head,
+        the design "Only the hub's own commits steer a machine", P1), never the reading of up to 30 seconds before:
+        the service follows exactly that commit."""
         self.joined()
         status, answer = self.reading()
         self.assertEqual((status, answer["desired_revision"]), (200, hub.kit_revision(fresh=True)))
+        head = git("rev-parse", "HEAD", cwd=self.kit)
+        hub._revision_cache.update(at=hub.now(), value="0" * 40, folder=hub.kit_dir())     # a reading of before
+        status, answer = self.reading(revision=head)
+        self.assertEqual((status, answer.get("config_head")), (200, head), answer)
         for key, source in (("wrong", NEW), (None, NEW), (KEY, OTHER), (KEY, OWNER)):
             self.assertEqual(self.reading(key=key, source=source)[0], 403, (key, source))
             self.assertEqual(self.service("/server/mini/jobs", key=key, source=source)[0], 403)
@@ -1459,6 +1467,12 @@ class ServerService(Servers):
         super().setUp()
         import server
         self.mod = server
+        # The hub names no commit of its own here (config_head), so a new agent's checkout follows the ref's tip, as
+        # before the hub named one: this hub runs from a test's copy, whose origin is no repository that its /code/
+        # route serves, and the follow of the hub's commit through that route has tests of its own (test_signed_code)
+        named = patch.object(hub, "config_head", lambda: None)
+        named.start()
+        self.addCleanup(named.stop)
         self.home = self.root / "home"
         self.home.mkdir()
         for name, value in (("HOME", str(self.home)), ("FLEET", str(self.home / ".fleet")),
@@ -3315,8 +3329,8 @@ class CodeOverHubPort(OwnerAPI):
     def local_template(self, release=None, user=None):
         """Setup's local form of the vault program, as the root step `vault.py configure --source local` writes it:
         vault.program_text(vault.local_source(<the repository that the hub serves>, <user>)) with its own places
-        (default user: the hub's). `release`: program_text's places of another release of vault.py, such as the lock
-        file of the root step's round 3 (/run/fleet-vault-program.lock), whose text is not this release's."""
+        (default user: the hub's). `release`: a place of another release of vault.py for program_text, such as the lock
+        file of the root step's round 3 (/run/fleet-vault-program.lock), so that the text is not this release's."""
         source = hubsetup.vault.local_source(self.served, user or pwd.getpwuid(os.getuid()).pw_name)
         return hubsetup.vault.program_text(source, **(release or {}))
 
@@ -4087,9 +4101,9 @@ class CodeOverHubPort(OwnerAPI):
         """Step (c) does not end: records from before it that come back with a restore (no CODE_KEYED_ONLY) while git
         daemon serves the repository no more, and that repository holds step (c)'s own mark with this fleet's id, get
         its mark again at the next look, before anything else, though a reader is still waited for. And after step
-        (c), while the vault program of the hub's machine cannot fetch (a repair by hub.sh writes its git:// address
-        there again), and while git does not answer within its limit, so that git daemon may still serve, the log says
-        each once a day; step (c) stays."""
+        (c), while the vault program of the hub's machine cannot fetch (Setup's root step did not run or failed, or a
+        release changed the template), and while git does not answer within its limit, so that git daemon may still
+        serve, the log says each once a day; step (c) stays."""
         self.ready()
         t0 = hub.now()
         self.assertEqual(hub.config_daemon_off(str(self.served)), "set")
@@ -4868,6 +4882,112 @@ class HomeReading(ServerService):
         self.assertEqual(hub.homes_view("scout")["agents"][0]["more"], 2)
         self.assertEqual(hub.home_reading_checked({"read": 10 ** 400, "items": []})[0],
                          {"error": "a reading of another shape"})       # no OverflowError for the whole post
+
+
+class FollowThroughTheHub(Servers):
+    """The joint path of the hub's own commit (config_head, Hub core) and a server service's follow of it
+    (lifecycle.follow_config_ref, follow_hub_commit, code_addresses; Release's P3), end to end: a real hub names its
+    commit in the server's status answer, and the follow fetches the configuration ref through the hub's real /code/
+    route (git http-backend) with real git, into a checkout of the server's. ServerService's job tests keep the ref's
+    tip (the hub there runs from a test's copy that /code/ does not serve); this is the path of every real hub (Hub
+    core's reader on config-head on the stack, 29 November 2026)."""
+
+    def setUp(self):
+        super().setUp()
+        lc = hub.lifecycle
+        for one in (patch.dict(os.environ, {"HOME": str(self.root)}),      # the hub user's home: the served name
+                    patch.dict(lc._CODE_ANSWERED, clear=True), patch.dict(lc._FOLLOWED, clear=True),  # and the root
+                    patch.dict(hub.CODE_KEYED, {"unsure": False})):     # that /code/ serves from; a hub whose start
+            one.start()                                                 # got git's answer, before step (c): a fetch
+            self.addCleanup(one.stop)                                   # with no key reads the ref
+        (self.root / "origin.git" / "git-daemon-export-ok").touch()       # served, as hub.sh marks it
+        git("checkout", "-q", "-B", hub.CONFIG_BRANCH, cwd=self.kit)
+        git("push", "-q", "origin", f"{hub.CONFIG_BRANCH}:refs/heads/{hub.CONFIG_BRANCH}", cwd=self.kit)
+        self.checkout = self.root / "server-checkout"         # a server's checkout of one of its agents
+        git("clone", "-q", "-b", hub.CONFIG_BRANCH, str(self.root / "origin.git"), str(self.checkout))
+        self.said = []
+        self.joined()
+
+    def serve_as(self, name):
+        """The hub's origin as hub.sh makes it, a bare repository `name` in the home folder of the hub's user."""
+        if not (self.root / name).exists():
+            os.symlink(self.root / "origin.git", self.root / name)
+        git("remote", "set-url", "origin", str(self.root / name), cwd=self.kit)
+
+    def write(self, name, push=True):
+        """A commit of the hub's checkout on the ref (one file of the owner's knowledge): data, which any move takes."""
+        (self.kit / "knowledge" / "owner").mkdir(parents=True, exist_ok=True)
+        (self.kit / "knowledge" / "owner" / f"{name}.md").write_text(f"# {name}\n")
+        git("add", "-A", cwd=self.kit)
+        git("-c", "user.name=Fleet owner", "-c", "user.email=owner@fleet.invalid", "commit", "-q", "-m", name,
+            cwd=self.kit)
+        if push:
+            git("push", "-q", "origin", f"HEAD:refs/heads/{hub.CONFIG_BRANCH}", cwd=self.kit)
+        return git("rev-parse", "HEAD", cwd=self.kit)
+
+    def named(self):
+        """The hub's own commit, as the server service reads it from its status answer."""
+        status, answer = self.reading()
+        self.assertEqual(status, 200, answer)
+        return answer.get(hub.CONFIG_HEAD)
+
+    def follow(self, head, base=None):
+        """The server service's follow of an agent's checkout (server.Service, the checkout step and update), with its
+        own words: the hub's code at code_addresses of the hub's address."""
+        return hub.lifecycle.follow_config_ref(str(self.checkout), head=head,
+                                               code=hub.lifecycle.code_addresses(base or self.base),
+                                               place=str(self.root / "follow"), tell=self.said.append)
+
+    def at(self):
+        return git("rev-parse", "HEAD", cwd=self.checkout)
+
+    def test_the_named_commit_comes_through_the_hub_s_code_route_under_each_name(self):
+        """Each name that a hub serves its origin under (lifecycle.HUB_REPOSITORIES): the checkout moves to exactly the
+        commit that the hub named, and the name that answered is tried first the next time."""
+        for name in hub.lifecycle.HUB_REPOSITORIES:
+            with self.subTest(name=name):
+                self.serve_as(name)
+                head = self.write(name)
+                self.assertEqual(self.named(), head)
+                self.assertIsNone(self.follow(head), self.said)
+                self.assertEqual(self.at(), head)
+                self.assertTrue(hub.lifecycle.code_addresses(self.base)[0].endswith(f"/code/{name}"))
+
+    def test_a_hub_whose_code_route_does_not_give_the_commit_moves_no_checkout_and_says_why(self):
+        """A hub that serves its origin under neither name (404), one that refuses the fetch (step (c), which wants a
+        key), one that does not answer, and a ref whose fetch lacks the named commit: the checkout stays where it was,
+        with a reason, and never falls back to the ref's tip, git:// or the checkout's own origin, whose tip is newer
+        here. The next follow tries again, and moves once the hub serves; a hub that names no commit has the tip
+        followed as before, with one line that says so."""
+        start = self.at()
+        self.serve_as("origin.git")                 # a bare repository of another name: served under neither
+        head = self.write("unserved")
+        self.assertEqual(self.named(), head)
+        for _ in range(2):                          # each round tries again, and stays
+            self.assertTrue(self.follow(head))
+            self.assertEqual(self.at(), start)
+        self.serve_as("founderizer.git")
+        with patch.object(hub, "config_keyed_only", lambda: True), patch.object(hub, "code_stranded",
+                                                                             lambda *args: None):
+            self.assertTrue(self.follow(head))      # refused: no key after step (c)
+        self.assertEqual(self.at(), start)
+        closed = socket.socket()
+        closed.bind(("127.0.0.1", 0))
+        port = closed.getsockname()[1]
+        closed.close()
+        self.assertTrue(self.follow(head, base=f"http://127.0.0.1:{port}"))       # no answer at all
+        self.assertEqual(self.at(), start)
+        lost = self.write("not-on-the-ref", push=False)       # the hub names a commit that its ref lacks
+        self.assertTrue(self.follow(lost))
+        self.assertEqual(self.at(), start)
+        git("reset", "-q", "--hard", head, cwd=self.kit)
+        self.assertIsNone(self.follow(head), self.said)        # the hub serves it now
+        self.assertEqual(self.at(), head)
+        tip = self.write("the-tip")
+        self.said.clear()
+        self.assertIsNone(self.follow(None))                    # a hub that names no commit of its own
+        self.assertEqual(self.at(), tip)
+        self.assertEqual(len([line for line in self.said if "named no commit of its own" in line]), 1, self.said)
 
 
 class ServerMadeRecords(Servers):

@@ -17717,7 +17717,8 @@ def cmd_service(args):
             argv = [sys.executable, os.path.join(KIT, "channels.py"), "run"]
         else:
             argv = [sys.executable, os.path.join(KIT, "fleet.py"), "run", name]
-        unit = lifecycle.service_unit(name, argv, KIT, path_env)    # the unit's text, and why it says what it says
+        unit = lifecycle.git_unit(argv, KIT, path_env) if name == "git" else \
+            lifecycle.service_unit(name, argv, KIT, path_env)    # the unit's text, and why it says what it says
     folder = os.path.expanduser("~/.config/systemd/user")
     os.makedirs(folder, exist_ok=True)
     path = os.path.join(folder, f"fleet-{name}.service")
