@@ -2880,13 +2880,13 @@ class Look(HostCase):
                 size = struct.unpack_from("<Q", rep, 16 + 40 + 8)[0]
             return nid, size
 
-        def read_fuse_bytes(vpath, chunk_size=65536):
+        def read_fuse_bytes(vpath, chunk_size=65536, want_flags=1):
             nid, attr_sz = walk_fuse(vpath)
             self.assertGreater(nid, 0, vpath)
             ro = fuse.handle_packet(pkt(14, 3, nid, ROOT.FUSE_OPEN_IN.pack(os.O_RDONLY, 0)))
             self.assertEqual(ROOT.FUSE_OUT_HDR.unpack_from(ro, 0)[1], 0)
             fh, open_flags, _ = ROOT.FUSE_OPEN_OUT.unpack_from(ro, 16)
-            self.assertEqual(open_flags, 1)         # FOPEN_DIRECT_IO on all non-binary handles
+            self.assertEqual(open_flags, want_flags, vpath)  # FOPEN_DIRECT_IO on every handle that is not passthrough
             parts, off = [], 0
             while True:
                 rr = fuse.handle_packet(pkt(15, 4, nid, ROOT.FUSE_READ_IN.pack(fh, off, chunk_size, 0)))
@@ -2955,6 +2955,37 @@ class Look(HostCase):
         fh_elf, elf_flags, _ = ROOT.FUSE_OPEN_OUT.unpack_from(ro_elf, 16)
         self.assertEqual(elf_flags, 0)
         fuse.handle_packet(pkt(18, 90, nid_elf, struct.pack("<QQI", fh_elf, 0, 0)))
+        # R-25/C-3088: journalctl maps a journal file with MAP_SHARED, which the kernel refuses with ENODEV on a
+        # FOPEN_DIRECT_IO handle. So a journal file (header LPKSHHRH, *.journal or *.journal~, in a journal folder) is
+        # served as it is, buffered and windowed. The same header elsewhere, another name in the folder, or a text
+        # .journal is still scrubbed.
+        journal_bytes = b"LPKSHHRH" + bytes(range(256)) + f"\nSTRIPE={stripe_sk}\nOK=1\n".encode()
+        journal_paths = (
+            "/var/log/journal/0123abcd/system.journal",
+            "/var/log/journal/0123abcd/system@0005f1e2d3c4b5a6-0123456789abcdef-0005f1e2d3c4b5a6.journal",
+            "/var/log/journal/0123abcd/user-1000@0005f1e2d3c4b5a6-0123456789abcdef-0005f1e2d3c4b5a6.journal~",
+            "/run/log/journal/0123abcd/system.journal",
+        )
+        scrubbed_paths = {
+            "/srv/app/fake.journal": journal_bytes,
+            "/var/log/journal/0123abcd/notes.txt": journal_bytes,
+            "/var/log/journal/0123abcd/text.journal": f"MESSAGE=boot\nSTRIPE={stripe_sk}\nOK=1\n".encode(),
+        }
+        for jp in journal_paths + tuple(scrubbed_paths):
+            os.makedirs(os.path.dirname(self.tmp + jp), exist_ok=True)
+            with open(self.tmp + jp, "wb") as jf:
+                jf.write(scrubbed_paths.get(jp, journal_bytes))
+        for scrub_max in (ROOT.LOOK_SCRUB_MAX, 8):
+            with patch.object(ROOT, "LOOK_SCRUB_MAX", scrub_max):
+                for jp in journal_paths:
+                    got, _ = read_fuse_bytes(jp, chunk_size=64, want_flags=0)
+                    self.assertEqual(got, journal_bytes, (jp, scrub_max))
+                for jp in scrubbed_paths:
+                    got, _ = read_fuse_bytes(jp, chunk_size=64)
+                    self.assertIn(b"[REDACTED BY OPS-ROOT]", got, (jp, scrub_max))
+                    self.assertNotIn(stripe_sk.encode(), got, (jp, scrub_max))
+        for near in ("/var/log/journalx/a.journal", "/var/log/journal/a.journal.txt", "/srv/var/log/journal/a.journal"):
+            self.assertFalse(ROOT.look_passthrough(near, journal_bytes), near)
         # AUD-11a: intermediate symlink race during FUSE_OPEN must fail closed (component-wise O_NOFOLLOW)
         os.makedirs(self.tmp + "/srv/app/real_dir", exist_ok=True)
         self.put("/srv/app/real_dir/note.txt", "SAFE-NOTE\n")

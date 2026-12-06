@@ -2429,6 +2429,23 @@ LOOK_BINARY_MAGIC = (
     b"GIF87a", b"GIF89a", b"\xfd7zXZ\x00", b"\x28\xb5\x2f\xfd",
     b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xfe\xed\xfa\xce", b"\x00asm",
 )
+LOOK_JOURNAL_MAGIC = b"LPKSHHRH"
+LOOK_JOURNAL_DIRS = ("/var/log/journal/", "/run/log/journal/")
+
+
+def look_passthrough(path, head):
+    """True when LookFuse serves a file as it is (open_flags=0, no scrub): a known binary header, or a systemd
+    journal file (header LPKSHHRH, named *.journal or *.journal~) under a journal folder. journalctl maps a journal
+    with MAP_SHARED, and the kernel refuses that with ENODEV on a FOPEN_DIRECT_IO handle (protocol 7.31 has no
+    DIRECT_IO_ALLOW_MMAP). The guard is the header and the place together: a writer there (journald, and also
+    systemd-journal-remote or an nspawn guest's journald) shows only bytes that it already holds, as any file with a
+    binary header already does. The journal header anywhere else, or under another name, is still scrubbed. `path` is
+    the host-absolute path of the FUSE node (LOOKUP builds it from plain names, and _open_nofollow refuses a symlink
+    at each component)."""
+    if head.startswith(LOOK_BINARY_MAGIC):
+        return True
+    return (head.startswith(LOOK_JOURNAL_MAGIC) and path.endswith((".journal", ".journal~"))
+            and path.startswith(LOOK_JOURNAL_DIRS))
 
 
 def _open_dir_nofollow(path):
@@ -3016,7 +3033,7 @@ class LookFuse:
                         fd = -1
                         return 0, self._alloc_handle(("buf", cached), open_flags=1)
                 head = os.pread(fd, min(64, fst.st_size), 0)
-                if head.startswith(LOOK_BINARY_MAGIC):
+                if look_passthrough(path, head):
                     return 0, self._alloc_handle(("fd", fd, False), open_flags=0)
                 if fst.st_size <= LOOK_SCRUB_MAX:
                     with self.lock:
@@ -3030,7 +3047,7 @@ class LookFuse:
                             chunks.append(part)
                             pos += len(part)
                         raw_bytes = b"".join(chunks)
-                        if raw_bytes.startswith(LOOK_BINARY_MAGIC):
+                        if look_passthrough(path, raw_bytes):
                             return 0, self._alloc_handle(("fd", fd, False), open_flags=0)
                         os.close(fd)
                         fd = -1
