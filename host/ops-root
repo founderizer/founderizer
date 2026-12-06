@@ -175,6 +175,30 @@ PROTECTED = ("/usr/local/sbin/ops-root", LIB + "/", ETC + "/", STATE + "/", "/va
 # then make it.
 RUNTIME_ETC = ("/etc/claude-code/", "/etc/codex/", "/etc/gemini-cli/", "/etc/grok/", "/etc/opencode/")
 PROTECTED += RUNTIME_ETC
+# The host's own places where root runs what it finds, later and with no box: systemd's units, their drop-ins and links
+# and what it runs or gives each service at a reload or a boot, the boot's other scripts, cron's tables, logrotate's
+# scripts (the logrotate form runs them), sudo's rules, root's logins and home, root's programs and the libraries that
+# they load (ops-root's own Python, and the release helper that rollback runs), the linker's lists, the hooks of apt,
+# dpkg, a new kernel, the network and certbot (renew-certs runs them), and who may run what as root. No file install
+# writes in them, and the box sees them read-only: an app's unit comes by unit-new, its sudoers line and its release
+# helper by app-new, and the rest by the run form, with the owner's yes. Each box first makes every absent one
+# (hold_root_runs), as for RUNTIME_ETC. Unlike PROTECTED, an exec command names them, and same, covers and drop take
+# them. A root daemon's own settings stay the agent's to write, even where one can load code (nginx's load_module).
+ROOT_RUNS = (
+    "/etc/systemd/system/", "/etc/systemd/system.control/", "/etc/systemd/system.attached/", "/etc/systemd/user/",
+    "/etc/systemd/system.conf", "/etc/systemd/system.conf.d/", "/etc/systemd/user.conf", "/etc/systemd/user.conf.d/",
+    "/etc/systemd/system-generators/", "/etc/systemd/system-environment-generators/", "/etc/systemd/user-generators/",
+    "/etc/systemd/user-environment-generators/", "/run/systemd/", "/etc/tmpfiles.d/", "/run/tmpfiles.d/",
+    "/etc/binfmt.d/", "/run/binfmt.d/", "/etc/init.d/", "/etc/rc.local", "/etc/udev/rules.d/", "/etc/modprobe.d/",
+    "/etc/cloud/", "/var/lib/cloud/", "/etc/acpi/",
+    "/etc/crontab", "/etc/cron.d/", "/etc/cron.hourly/", "/etc/cron.daily/", "/etc/cron.weekly/", "/etc/cron.monthly/",
+    "/etc/anacrontab", "/var/spool/cron/", "/etc/logrotate.conf", "/etc/logrotate.d/",
+    "/etc/sudoers.d/", "/etc/sudo.conf", "/etc/polkit-1/", "/etc/profile", "/etc/profile.d/", "/etc/bash.bashrc",
+    "/etc/environment", "/etc/update-motd.d/", "/root/",
+    "/usr/", "/bin/", "/sbin/", "/lib/", "/lib64/", "/boot/",
+    "/etc/ld.so.conf", "/etc/ld.so.conf.d/", "/etc/ld.so.cache", "/etc/apt/apt.conf", "/etc/apt/apt.conf.d/",
+    "/etc/dpkg/", "/etc/kernel/", "/etc/initramfs-tools/", "/etc/needrestart/", "/etc/network/",
+    "/etc/networkd-dispatcher/", "/etc/dhcp/", "/etc/letsencrypt/renewal/", "/etc/letsencrypt/renewal-hooks/", "/etc/letsencrypt/cli.ini")
 # The app trees and secret paths of every host, beside the host's own list (HIDDEN_FILE). The door's keys and state
 # are in it (its code is under /opt), and the keys and the store of the central vault on a hub's server.
 HIDDEN = ("/var/www", "/srv", "/opt", "/home", "/root", "/etc/letsencrypt", "/etc/ssl/private", "/etc/credstore",
@@ -493,20 +517,37 @@ def check_file(args):
         raise Refused("the owner is a user, or user:group")
     if protected(path):
         raise Refused(f"{path} is protected: no file install writes it")
+    if root_runs(path):
+        raise Refused(root_runs_said(path))
     return [path, mode_text, owner]
 
 
 def protected(path):
     """True when the path, or where it really leads, is one that no install and no exec command writes; also a path
     under where a protected folder really leads (a protected folder that a link made point elsewhere)."""
-    names = {norm_abs(path)}
-    with contextlib.suppress(OSError):
-        names.add(os.path.realpath(P(path))[len(ROOT):] if ROOT else os.path.realpath(path))
+    names = {norm_abs(path), real(path)}
     for name in names:
         base = os.path.basename(name)
         if base.startswith("authorized_keys") or name.startswith(CI_TOOLS) or pristine_path(name):
             return True
-        for p in PROTECTED:
+    return listed(names, PROTECTED)
+
+
+def root_runs(path):
+    """True when the path, or where it really leads, is in one of the places where root runs what it finds
+    (ROOT_RUNS), or under where one of its folders really leads: no file install writes it."""
+    return listed({norm_abs(path), real(path)}, ROOT_RUNS)
+
+
+def root_runs_said(path):
+    return (f"{path} is in a place where root runs what it finds: no file install writes it. An app's unit comes by "
+            f"unit-new, and the rest by the run form, with the owner's yes")
+
+
+def listed(names, paths):
+    "True when one of the names is one of the paths, in one of its folders, or in where one of its folders leads."
+    for name in names:
+        for p in paths:
             if name == p.rstrip("/") or (p.endswith("/") and name.startswith(p)):
                 return True
             if p.endswith("/"):
@@ -551,6 +592,30 @@ def hold_runtime_folders():
         if st.st_mode & 0o022:
             raise Refused(f"{name} has mode {stat.S_IMODE(st.st_mode):04o}, which its group or others can write: "
                           f"{way_out}")
+
+
+def hold_root_runs():
+    """Before each box: each place where root runs what it finds (ROOT_RUNS) that is absent, in a folder that is
+    there, is made as this program's own, so that the box's read-only line for it holds. systemd skips a line whose
+    path is not there, and a box could then make /etc/rc.local, which the next boot runs, or a folder of generators,
+    which each daemon-reload runs. A folder is made 0755, and a file empty and 0644, which runs nothing; an install
+    takes such an empty file away first, so that a package that comes later puts its own there (do_install). The host's
+    top folders (/usr, /root) are always there, and the box never sees a hidden path: neither is made. One that appears
+    meanwhile is there, so its line holds, and one that root cannot make, the box cannot make either."""
+    old = os.umask(0o022)
+    try:
+        for entry in ROOT_RUNS:
+            name = entry.rstrip("/")
+            parent = os.path.dirname(name)
+            if parent == "/" or os.path.lexists(P(name)) or not os.path.isdir(P(parent)) or hidden(name):
+                continue
+            with contextlib.suppress(OSError):
+                if entry.endswith("/"):
+                    os.mkdir(P(name), 0o755)
+                else:
+                    os.close(os.open(P(name), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644))
+    finally:
+        os.umask(old)
 
 
 def pristine_path(path):
@@ -1426,16 +1491,17 @@ def do_health(req, data):
 
 def box(unit):
     """systemd-run's argv for one transient service in the box of exec and script: the host's app trees and secret
-    paths hidden, the protected paths read-only, and the kernel rights dropped that would open them again (DevOps
-    plan, "The host login"). The agent's own copies go to BACKUPS, which the box writes and only root reads: systemd
-    makes it for the service, as its state folder, and names it in $STATE_DIRECTORY. Its callers hold each agent
-    runtime's system folder first (hold_runtime_folders), before any timer: this builds the argv only."""
+    paths hidden, the protected paths and the places where root runs what it finds read-only, and the kernel rights
+    dropped that would open them again (DevOps plan, "The host login"). The agent's own copies go to BACKUPS, which
+    the box writes and only root reads: systemd makes it for the service, as its state folder, and names it in
+    $STATE_DIRECTORY. Its callers hold each agent runtime's system folder and each of those places first
+    (hold_runtime_folders, hold_root_runs), before any timer: this builds the argv only."""
     props = ["PrivateDevices=yes", "NoNewPrivileges=yes", "ProtectKernelModules=yes", "ProtectKernelTunables=yes",
              "ProtectControlGroups=yes", "RestrictSUIDSGID=yes", "LockPersonality=yes",
              "CapabilityBoundingSet=~" + " ".join(CAPS_DROPPED),
              "StateDirectory=" + BACKUPS.removeprefix("/var/lib/"), "StateDirectoryMode=0700"]
     props += [f"InaccessiblePaths=-{p}" for p in hidden_paths()]
-    props += [f"ReadOnlyPaths=-{p.rstrip('/')}" for p in PROTECTED]
+    props += [f"ReadOnlyPaths=-{p.rstrip('/')}" for p in PROTECTED + ROOT_RUNS]
     argv = ["systemd-run", "--pipe", "--wait", "--collect", "--quiet", "--unit", unit]
     for p in props:
         argv += ["--property", p]
@@ -1447,6 +1513,7 @@ def box(unit):
 def do_exec(req, data):
     args = req["args"]
     hold_runtime_folders()          # before the timer: a refusal here arms nothing that the door would not end
+    hold_root_runs()
     said = ""
     if os.path.basename(args[0]) in TIMED_PROGRAMS:
         said = arm_timer() + "\n"
@@ -1474,6 +1541,7 @@ def run_script(name, req, data, boxed):
     data = script_bytes(req, data, name)
     if boxed:
         hold_runtime_folders()      # before the timer: a refusal here arms nothing that the door would not end
+        hold_root_runs()
     said = arm_timer() + "\n"
     path, unit = f"{STATE}/{name}-{os.getpid()}.sh", f"ops-root-{name}-{os.getpid()}"
     os.makedirs(os.path.dirname(P(path)), mode=0o700, exist_ok=True)
@@ -3581,6 +3649,13 @@ def check_hide(args):
 
 @form("install", kind="own", help="apt-get install of packages by name, which goes on if the session ends")
 def do_install(req, data):
+    # An empty file that a box's hold made (hold_root_runs) gives way to the one that a package brings: dpkg keeps a
+    # file that it finds where its own goes (--force-confold), so a later cron would start with an empty /etc/crontab
+    for name in (p for p in ROOT_RUNS if not p.endswith("/")):
+        with contextlib.suppress(OSError):
+            st = os.lstat(P(name))
+            if stat.S_ISREG(st.st_mode) and st.st_size == 0 and st.st_uid == os.geteuid():
+                os.remove(P(name))
     return detached("install", ["apt-get", "install", "-y", "--no-install-recommends", "-o", "DPkg::Lock::Timeout=600",
                                 "-o", "Dpkg::Options::=--force-confold", *req["args"]])
 
@@ -3614,7 +3689,8 @@ def do_passwd_lock(req, data):
     return checked(run(["passwd", "-l", user]), f"the password of {user} is locked")
 
 
-@form("file", kind="own", help="install a file: its bytes on stdin, with their sha256")
+@form("file", kind="own", help="install a file: its bytes on stdin, with their sha256; never in a place where root "
+                                "runs what it finds (a unit comes by unit-new)")
 def do_file(req, data):
     path, mode_text, owner = req["args"]
     if not path.startswith("/") or path.startswith("//") or os.path.normpath(path) != path or path.endswith("/"):
@@ -3630,6 +3706,8 @@ def do_file(req, data):
     real_path = real_parent.rstrip("/") + "/" + os.path.basename(path)
     if protected(path) or protected(real_path):
         raise Refused(f"{path} is protected: no file install writes it")
+    if root_runs(path) or root_runs(real_path):
+        raise Refused(root_runs_said(path))
     said = ""
     if any(target == p.rstrip("/") or target.startswith(p) for target in (path, real_path) for p in TIMED_PATHS):
         said = arm_timer() + "\n"
@@ -3646,10 +3724,6 @@ def do_file(req, data):
                 f.write(data)
             os.chown(temp, uid, gid)
             os.chmod(temp, int(mode_text, 8))
-            if "/etc/sudoers.d" in (parent.rstrip("/"), real_parent.rstrip("/")):
-                status, out = run(["visudo", "-c", "-q", "-f", temp])
-                if status != 0:
-                    raise Refused("visudo refused this sudoers file:\n" + out)
             os.replace(temp, P(path))
         finally:
             with contextlib.suppress(OSError):

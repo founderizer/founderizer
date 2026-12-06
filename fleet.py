@@ -1346,6 +1346,22 @@ def runtime_words(words):
     return out
 
 
+def program_runtime(program):
+    """The runtime of a window's program, the first of its runtime_words: the name of its file, except a program that
+    this helper keeps at the pinned version of closed sessions (closed_program, closed_codex_program:
+    KEPT_RUNTIMES/claude-<version>, KEPT_RUNTIMES/codex-<version>), which is the runtime that it names. So the owner
+    chat of a Claude agent whose Shell box is off, which runs that pinned Claude Code, is a window of the agent's own
+    runtime, where the helper read claude-<version> as the previous runtime's chat and refused each owner message
+    after the first (Helper.other_runtime_windows). Such a name in another folder, and every other program, stays
+    the name of its file: never another program read as the agent's runtime."""
+    folder, name = os.path.split(program)
+    runtime, _, version = name.partition("-")
+    if folder == KEPT_RUNTIMES and (lifecycle.RUNTIMES.get(runtime) or {}).get("closed_versions") \
+            and RUNTIME_VERSION.fullmatch(version):
+        return runtime
+    return name
+
+
 # ---------------------------------------------------------------- sessions
 
 # Claude Code tools whose waits and actions the hub cannot see (plan C4, 26 October 2026): an in-session timer dies with
@@ -4694,7 +4710,7 @@ def started_runs(start, runtime):
         given = dict(zip(launched[2:], launched[3:]))
         return {"runtime": given.get("--runtime"), "model": given.get("--model"), "effort": given.get("--effort")}
     words = runtime_words(launched)
-    out = {"runtime": os.path.basename(words[0]) if words else None, "model": None, "effort": None}
+    out = {"runtime": program_runtime(words[0]) if words else None, "model": None, "effort": None}
     for key, flag in (runtime_fact(runtime, "model_flags") or {}).items():
         shape = re.compile(re.escape(flag[1]).replace(re.escape("{}"), "(.+)") + r"\Z")
         for word, value in zip(words, words[1:]):
@@ -7741,7 +7757,7 @@ def manager_window(session):
                 words = runtime_words(launch_words(start))
             except ValueError:
                 words = []
-            return window, os.path.basename(words[0]) if words else ""
+            return window, program_runtime(words[0]) if words else ""
     return None
 
 
@@ -9189,7 +9205,7 @@ class Helper:
             if not words or runner_start(words):
                 continue
             if window in STANDING_WINDOWS and \
-                    os.path.basename((runtime_words(words) or [""])[0]) != self.conf.get("runtime"):
+                    program_runtime((runtime_words(words) or [""])[0]) != self.conf.get("runtime"):
                 continue                # the previous runtime's: a switch closes it (retire_old_chat and _manager)
             reading, first = self.unrun_reading(window, wid, activity), readings.get(window)
             if reading is None:
@@ -10260,12 +10276,14 @@ class Helper:
         to exactly that commit, from the helper's own repository and the hub's own address (HUB), never the folder's
         origin, and each path that a session changed is logged (lifecycle.follow_hub_commit); without it, the tip.
         Every window of this agent runs in this one folder, so the follow also sets back what a session that still
-        runs here changed outside outputs/ (lifecycle.follow_hub_commit says it)."""
+        runs here changed outside outputs/ (lifecycle.follow_hub_commit says it), and a follow of the tip first sets
+        each tracked file outside outputs/ and pages/ back to the folder's own commit (lifecycle.follow_config_ref,
+        `restore`), as RULES.md ("Where work goes") says: else that one edit kept every later task on old rules."""
         lock = getattr(self, "kit_lock", None)
         with lock if lock is not None else contextlib.nullcontext():
             problem = follow_config_ref(KIT, floor=os.path.join(HOME, FLOOR_FILE),     # DevOps plan 0.1: may_take
                                         starts="helper", head=config_head, code=lifecycle.code_addresses(HUB),
-                                        tell=lambda line: self.say("checkout: " + line))
+                                        tell=lambda line: self.say("checkout: " + line), restore=True)
         if problem:
             self.say("checkout not brought up to date before the task: " + problem)
 
@@ -12918,7 +12936,9 @@ class Helper:
         runtime, from the session's own records: (reuse, why, attempt), or None when the window is no terminal session
         of that runtime, its runner does not say that it is between two turns, or it cannot be read."""
         runtime = self.conf.get("runtime")
-        if runtime_fact(runtime, "driver") != "terminal" or self.window_runtime(window) != runtime:
+        # kept=False: a Shell-off session's pinned program is not its runtime here, so this rule does not reach it yet
+        # (the comment on the room reason below)
+        if runtime_fact(runtime, "driver") != "terminal" or self.window_runtime(window, kept=False) != runtime:
             return None
         r = tmux("display-message", "-p", "-t", target,
                  "#{@fleet_session}\t#{@fleet_attempt}\t#{@fleet_needs}\t#{@fleet_account}\t#{pane_start_command}")
@@ -12947,9 +12967,11 @@ class Helper:
                 # (session_command, decision 50): it compacts and reads its task again (compaction_hooks). A task
                 # session that started without one keeps the room reason, whose fresh start is how it gets the hub's
                 # brief: one that an older helper started, and a Codex session. (A Shell-off task session runs a
-                # pinned program, which window_runtime does not read as its runtime, so this rule never reaches it:
-                # an open gap, lanes/agent-context-size.md.) The room reason started 16 Claude task sessions fresh
-                # from 12 to 19 November 2026, at 162K to 252K tokens, while they had no window.
+                # pinned program, which window_reuse reads by the name of its file (window_runtime, kept=False), so
+                # this rule never reaches it: an open gap, lanes/agent-context-size.md, whose fix is a change of its
+                # own, because the cold-cache and model reasons would then reach it too.) The room reason started 16
+                # Claude task sessions fresh from 12 to 19 November 2026, at 162K to 252K tokens, while they had no
+                # window.
                 facts = dict(facts, compact_tokens=None)
         started = dict(started_runs(start, runtime), account=account or None) if start.strip() else None
         reuse, why = session_reuse(runtime, seen, started, self.reuse_runs(started, runtime), settings, facts=facts)
@@ -13462,10 +13484,12 @@ class Helper:
                 return True
         return False
 
-    def window_runtime(self, window):
-        """The program that a window started (codex, claude, ...), from its launch argv; "" when it cannot be read,
-        None when the window is not there. The window list decides that: tmux can answer a display-message for a
-        missing window with exit status 0 and no output."""
+    def window_runtime(self, window, kept=True):
+        """The runtime of the program that a window started (codex, claude, ...), from its launch argv
+        (program_runtime); "" when it cannot be read, None when the window is not there. The window list decides that:
+        tmux can answer a display-message for a missing window with exit status 0 and no output. kept: False reads a
+        program that this helper keeps for closed sessions by the name of its file (claude-<version>), which is no
+        runtime (window_reuse)."""
         if window not in self.look():
             return None
         r = tmux("display-message", "-p", "-t", f"={self.session}:={window}", "#{pane_start_command}")
@@ -13475,7 +13499,7 @@ class Helper:
             words = []
         if not words and window not in self.look():         # it closed meanwhile
             return None
-        return os.path.basename(words[0]) if words else ""
+        return (program_runtime(words[0]) if kept else os.path.basename(words[0])) if words else ""
 
     def window_generation(self, window):
         return tmux("show-options", "-wv", "-t", f"={self.session}:={window}", "@fleet_attempt").stdout.strip().rpartition(":")[0]

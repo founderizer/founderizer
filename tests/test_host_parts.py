@@ -246,17 +246,45 @@ class Files(HostCase):
             with self.assertRaises(ROOT.Refused):
                 ROOT.check_args("drop", ["//var/www/app/.env"])
 
-    def test_a_sudoers_file_passes_visudo_first(self):
-        data = b"deploy ALL=(root) NOPASSWD: /usr/local/sbin/shop-deploy deploy *\n"
+    def test_no_file_install_writes_where_root_runs_what_it_finds(self):
+        """A file install runs as root with no box: a unit or a drop-in and a restart, a cron table, a logrotate
+        script, /usr/local/sbin/<app>-deploy and `rollback <app>`, a sudoers file that visudo found well formed, an apt
+        hook or ops-root's own Python ran the agent's code as root. The host refuses each one (by its form's check and
+        by do_file itself, through a linked folder too), and so does the door (check_args); the settings of an app or
+        a service stay the agent's, and an app's unit comes by unit-new (AppUnitAndSettings)."""
         me = __import__("pwd").getpwuid(os.getuid()).pw_name
+        data = b"x\n"
+        digest = hashlib.sha256(data).hexdigest()
         ran = []
         with patch.object(ROOT, "mode", lambda: "fix"), \
-                patch.object(ROOT, "run", lambda argv, **kw: (ran.append(argv), (1, "parse error"))[1]):
-            with self.assertRaisesRegex(ROOT.Refused, "visudo refused"):
-                self.call("file", "/etc/sudoers.d/95-app-shop", "0440", me, data=data,
-                          sha256=hashlib.sha256(data).hexdigest())
-        self.assertEqual(ran[0][:4], ["visudo", "-c", "-q", "-f"])
-        self.assertFalse(os.path.exists(self.tmp + "/etc/sudoers.d/95-app-shop"))
+                patch.object(ROOT, "run", lambda argv, **kw: (ran.append(argv), (0, ""))[1]):
+            for path in ("/etc/systemd/system/evil.service", "/etc/systemd/system/nginx.service.d/override.conf",
+                         "/etc/systemd/system-generators/evil", "/run/systemd/transient/evil.service",
+                         "/lib/systemd/system/evil.service", "/usr/lib/systemd/system/evil.service", "/etc/crontab",
+                         "/etc/cron.d/evil", "/etc/cron.daily/evil", "/var/spool/cron/crontabs/root",
+                         "/etc/logrotate.d/evil", "/usr/local/sbin/shop-deploy", "/usr/local/bin/tool",
+                         "/usr/bin/python3.12", "/etc/sudoers.d/95-app-shop", "/etc/apt/apt.conf.d/99evil",
+                         "/etc/profile.d/evil.sh", "/etc/init.d/evil", "/etc/ld.so.conf.d/evil.conf", "/etc/rc.local",
+                         "/etc/tmpfiles.d/evil.conf", "/root/.bashrc"):
+                os.makedirs(self.tmp + os.path.dirname(path), exist_ok=True)
+                with self.subTest(path=path):
+                    with self.assertRaisesRegex(ROOT.Refused, "a place where root runs what it finds.*unit-new"):
+                        ROOT.check_args("file", [path, "0644", "root"])
+                    with self.assertRaisesRegex(ROOT.Refused, "a place where root runs what it finds"):
+                        ROOT.do_file({"args": [path, "0755", me], "sha256": digest}, data)
+                    self.assertFalse(os.path.lexists(self.tmp + path))
+            os.symlink(self.tmp + "/etc/cron.d", self.tmp + "/etc/nginx/jobs")
+            for check in (lambda: self.call("file", "/etc/nginx/jobs/evil", "0644", me, data=data, sha256=digest),
+                          lambda: ROOT.do_file({"args": ["/etc/nginx/jobs/evil", "0644", me], "sha256": digest}, data)):
+                with self.assertRaisesRegex(ROOT.Refused, "a place where root runs what it finds"):
+                    check()
+            self.assertEqual(os.listdir(self.tmp + "/etc/cron.d"), [])
+            for path in ("/etc/nginx/conf.d/shop.conf", "/etc/shop/config.yaml"):
+                os.makedirs(self.tmp + os.path.dirname(path), exist_ok=True)
+                self.assertEqual(self.call("file", path, "0644", me, data=data, sha256=digest),
+                                 f"{path} installed (2 bytes)")
+                self.assertEqual(self.get(path), "x\n")
+        self.assertEqual(ran, [])                   # no visudo, and nothing else either
 
     def test_a_firewall_file_arms_the_rollback_timer_first(self):
         os.makedirs(self.tmp + "/etc/ufw", exist_ok=True)
@@ -719,6 +747,37 @@ class ScriptForms(HostCase):
         (argv, _), = self.ran
         self.assertEqual(argv[:argv.index("--")], ROOT.box(f"ops-root-exec-{os.getpid()}"))
         self.assertEqual(self.armed, [])
+
+    def test_the_box_sees_each_place_where_root_runs_what_it_finds_read_only(self):
+        """A script in the box is root: it wrote a unit, a cron table or /usr/local/sbin/<app>-deploy (which rollback
+        runs), or made /etc/rc.local, which a host has only once something makes it and which the next boot runs.
+        systemd skips a read-only line whose path is not there, so each box first makes every absent one: a folder
+        0755, and a file empty, 0644 and run by nothing; one that is there keeps its bytes. An install takes such an
+        empty file away first, so that a package that comes later puts its own there (dpkg keeps a file it finds)."""
+        crontab = "17 * * * * root cd / && run-parts --report /etc/cron.hourly\n"
+        self.put("/etc/crontab", crontab)
+        for op, args in (("exec", ("ls", "/etc/cron.d")), ("script", ())):
+            with self.subTest(op=op):
+                self.ran.clear()
+                if op == "script":
+                    self.send(op, self.SCRIPT)
+                else:
+                    self.call(op, *args)
+                (argv, _), = self.ran
+                props = [argv[i + 1] for i, a in enumerate(argv) if a == "--property"]
+                for path in ("/etc/systemd/system", "/run/systemd", "/etc/crontab", "/etc/cron.d", "/var/spool/cron",
+                             "/etc/logrotate.d", "/etc/sudoers.d", "/usr", "/etc/profile.d", "/etc/init.d",
+                             "/etc/ld.so.conf.d", "/etc/apt/apt.conf.d", "/etc/rc.local"):
+                    self.assertIn(f"ReadOnlyPaths=-{path}", props)
+        for folder in ("/etc/cron.d", "/etc/logrotate.d", "/etc/profile.d", "/etc/tmpfiles.d", "/run/systemd"):
+            st = os.lstat(self.tmp + folder)
+            self.assertEqual((stat.S_ISDIR(st.st_mode), stat.S_IMODE(st.st_mode)), (True, 0o755), folder)
+        for name in ("/etc/rc.local", "/etc/anacrontab"):
+            self.assertEqual((self.get(name), stat.S_IMODE(os.lstat(self.tmp + name).st_mode)), ("", 0o644), name)
+        with patch.object(ROOT, "detached", lambda name, argv: f"{name} done"):
+            self.assertEqual(self.call("install", "anacron"), "install done")
+        self.assertFalse(os.path.lexists(self.tmp + "/etc/anacrontab"))
+        self.assertEqual(self.get("/etc/crontab"), crontab)
 
     def test_a_run_is_root_with_no_box(self):
         self.assertEqual(self.send("run", self.SCRIPT), "armed\n3\n")
@@ -3758,9 +3817,9 @@ class PristineRunners(HostCase):
             with self.subTest(op=op, path=args[-1] if op == "exec" else args[0]):
                 with self.assertRaisesRegex(ROOT.Refused, "protected"):
                     ROOT.check_args(op, args)
-        # the drop-ins of a runner unit that is not pristine stay as they were
-        self.assertEqual(ROOT.check_args("file", [f"/etc/systemd/system/{self.PLAIN}.d/x.conf", "0644", "root"])[0],
-                         f"/etc/systemd/system/{self.PLAIN}.d/x.conf")
+        # the drop-ins of a runner unit that is not pristine stay as they were: an exec command, same, covers and drop
+        # take them (and a file install refuses them, as each unit's: Files)
+        self.assertFalse(ROOT.protected(f"/etc/systemd/system/{self.PLAIN}.d/x.conf"))
 
     def test_the_egress_proxy_restarts_only_between_jobs(self):
         self.busy.add(self.UNIT)

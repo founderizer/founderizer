@@ -4423,14 +4423,44 @@ def followed(kit):
     return _FOLLOWED.get(os.path.abspath(kit), (None, None))
 
 
-def follow_config_ref(kit, run=None, floor=None, starts=None, head=None, code=None, place=None, tell=None):
+def _set_back(kit, run, tell):
+    """Set each tracked file of checkout `kit` outside outputs/ and pages/ back to the checkout's own HEAD, in its index
+    and on disk, before a follow of the tip (follow_config_ref, `restore`), and tell each path that differed as one
+    line in git's quoting, never its content, as _restore does: a session's edit of team.json, a profile or the rules,
+    staged or not, and a file that it deleted. No untracked file is touched (a file that a session only staged stays as
+    an untracked one), and nothing in outputs/ or pages/, a task's work and the agent's artifacts. Each git runs through
+    hardened_git (_hardened): no hook of the checkout's runs. None, or why the files could not be set back."""
+    hard = _hardened(run)
+    mine = ("--", ".", f":(exclude){OUTPUTS}", ":(exclude)pages/")
+    code, out, err = _git(kit, hard, "-c", "core.quotePath=true", "diff", "--no-ext-diff", "--name-only", "HEAD",
+                          *mine)
+    if code != 0:
+        return f"git could not compare the checkout with its own commit: {err[-200:]}"
+    changed, held = [line for line in out.splitlines() if line], _commit(kit, hard, "HEAD") or "HEAD"
+    if not changed:
+        return None
+    for args in (("reset", "-q", "HEAD", *mine), ("checkout", "-q", "HEAD", *mine)):     # the index, then the files
+        code, out, err = _git(kit, hard, *args, timeout=300)
+        if code != 0:
+            return f"the checkout's own changes could not be set back to its commit {held[:12]}: " + \
+                (err or out.strip())[-200:]
+    lines = [f"{path}: the checkout's own change, set back to its commit {held[:12]}" for path in changed]
+    for line in lines[:FOLLOW_SAID]:
+        tell(line)
+    if len(lines) > FOLLOW_SAID:
+        tell(f"and {len(lines) - FOLLOW_SAID} more paths")
+    return None
+
+
+def follow_config_ref(kit, run=None, floor=None, starts=None, head=None, code=None, place=None, tell=None,
+                      restore=False):
     """Bring this checkout onto the configuration ref and up to date with it, fast-forward only, and only where
     may_take lets it. The hub commits the owner's team.json, profiles and knowledge there, so an agent reads the
     current RULES.md and its profile, while code reaches this machine only with a signed release (the owner's
     knowledge files and a task's delivered files are the hub's own since R15, and no checkout holds them). Returns None
-    when the checkout follows the ref, else the one reason why it stays as it is: a checkout with its own changes is
-    never touched, but for outputs/, where a running task's work stays as it is: no move brings a file there since R15.
-    An origin without the ref is a Fleet before the split of 2026-10-17, and
+    when the checkout follows the ref, else the one reason why it stays as it is: a checkout with its own changes
+    outside outputs/ is never touched (but with `restore`, below); in outputs/ a running task's work stays as it is: no
+    move brings a file there since R15. An origin without the ref is a Fleet before the split of 2026-10-17, and
     is brought up to date as it was before, under the same check. starts: as take's, for each move that this makes,
     the one onto the ref's branch too. A checkout that keeps its revision for a release that did not start here also
     takes no later data of the ref, until a release that starts here.
@@ -4439,7 +4469,14 @@ def follow_config_ref(kit, run=None, floor=None, starts=None, head=None, code=No
     exactly that commit (follow_hub_commit) from `code`, the addresses of the hub's code (code_addresses), with the
     helper's bare repository in `place` (default: FOLLOW_DIR beside the floor), and `tell` hears what changed. With
     none (a hub before that field, a server service with no status answer yet), the rule above holds for this one
-    follow, and `tell` hears that it did."""
+    follow, and `tell` hears that it did.
+
+    restore: the helper's task start (fleet.Helper.sync_checkout), where RULES.md ("Where work goes") sets each file
+    outside outputs/ and pages/ back to the hub's own. With no `head`, each tracked file there is first set back to the
+    checkout's own commit, and each path is said (_set_back): before it, one edit of a session kept the checkout off
+    the ref, and each later task started on that edit and on the rules, profiles, team.json and revocations of before
+    it, with one line in the helper's log. Without it (the server service's own checkout, and a new agent's, whose
+    changes server.Service.checkout_step asks the owner to put away), such a checkout stays as it is."""
     if head:
         return follow_hub_commit(kit, head, code, run, floor, starts, place, tell)
     _FOLLOWED.pop(os.path.abspath(kit), None)
@@ -4451,6 +4488,9 @@ def follow_config_ref(kit, run=None, floor=None, starts=None, head=None, code=No
         code, out, err = run(["git", "-C", kit, *args], timeout=timeout)
         return code, out.strip(), err.strip()
 
+    problem = _set_back(kit, run, tell or (lambda line: None)) if restore else None
+    if problem:
+        return problem
     code, _, err = git("fetch", "-q", "origin")
     if code != 0:
         return "git fetch failed: " + err[-200:]

@@ -920,7 +920,7 @@ class TaskStartSync(Mover):
     """The helper brings the checkout up to date before a task session (lifecycle.follow_config_ref, as
     fleet.Helper.sync_checkout calls it)."""
     def move(self, target):
-        self.said = lifecycle.follow_config_ref(str(self.kit), floor=str(self.floor), starts="helper")
+        self.said = lifecycle.follow_config_ref(str(self.kit), floor=str(self.floor), starts="helper", restore=True)
 
 
 class ServerUpdate(Mover):
@@ -1364,6 +1364,40 @@ class ExactFollow(Repositories):
                                      "as before"])
         (self.kit / "team.json").write_text("{}\n")
         self.assertEqual(self.follow(None), "the checkout has its own changes, so it stays where it is")
+
+    def test_with_no_hub_commit_a_task_start_sets_a_session_s_edits_back_and_keeps_outputs_and_pages(self):
+        """The helper's task start (fleet.Helper.sync_checkout) when the hub names no commit of its own. Bug: one
+        edit of a session's to team.json or a profile, staged or not, kept the checkout where it was with one line
+        in the helper's log, and each later task started on that edit and on the rules, profiles and team.json of
+        before it, where RULES.md ("Where work goes") says that each task start sets them back. A task's work in
+        outputs/, a tracked file too, and the agent's artifacts in pages/ stay as they are."""
+        def delivered(work):
+            (work / "outputs" / "T-0").mkdir(parents=True)      # a delivered task's file, as the ref held before R15
+            (work / "outputs" / "T-0" / "report.md").write_text("The copy that the hub took in.\n")
+        before = self.fleet.commit(delivered, "A task's output")
+        self.assertIsNone(self.follow(None))
+        one = self.owner_write()
+        (self.kit / "team.json").write_text('{"agents": {"vps": {"role": "manager", "can": ["anything"]}}}\n')
+        git("add", "team.json", cwd=self.kit)
+        (self.kit / "profiles" / "vps.md").unlink()
+        own = {"outputs/T-0/report.md": "The task's own work.\n", "outputs/T-1/out.txt": "A running task's work.\n",
+               "pages/board/index.html": "<h1>An artifact's source</h1>\n"}
+        for path, text in own.items():
+            (self.kit / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.kit / path).write_text(text)
+        said, helper = [], fleet.Helper.__new__(fleet.Helper)
+        helper.say = said.append
+        with patch.object(fleet, "KIT", str(self.kit)), patch.object(fleet, "HUB", ""), \
+                patch.object(fleet, "HOME", str(self.home / lifecycle.FLEET_DIR)):
+            helper.sync_checkout()
+        self.assertEqual(self.head(), one)
+        for path in ("team.json", "profiles/vps.md"):
+            self.assertEqual((self.kit / path).read_bytes(), self.at(one, path), path)
+        self.assertEqual({path: (self.kit / path).read_text() for path in own}, own)
+        self.assertEqual(said, ["checkout: the hub named no commit of its own, so the checkout follows the tip of "
+                                "config, as before"] +
+                         [f"checkout: {path}: the checkout's own change, set back to its commit {before[:12]}"
+                          for path in ("profiles/vps.md", "team.json")])
 
     def test_a_session_s_commit_in_the_checkout_is_no_base_and_each_of_its_paths_is_said(self):
         """A session of the agent's user can commit in the checkout, and its commit is in the helper's own repository

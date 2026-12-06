@@ -893,12 +893,12 @@ class Callers(Served):
         self.assertEqual(self.stubs.ssh_calls, [])
 
     def test_content_goes_with_the_call(self):
-        path = os.path.join(self.root, "unit.timer")
+        path = os.path.join(self.root, "shop.conf")
         with open(path, "wb") as f:
-            f.write(b"[Timer]\nOnCalendar=daily\n")
-        code, out = self.ops("web-1", "file", "/etc/systemd/system/backup.timer", "0644", "root", "--content", path)
+            f.write(b"server { listen 127.0.0.1:8080; }\n")
+        code, out = self.ops("web-1", "file", "/etc/nginx/conf.d/shop.conf", "0644", "root", "--content", path)
         self.assertEqual(code, 0, out)
-        self.assertEqual(self.stubs.ssh_calls[-1][3], b"[Timer]\nOnCalendar=daily\n")
+        self.assertEqual(self.stubs.ssh_calls[-1][3], b"server { listen 127.0.0.1:8080; }\n")
 
     def test_a_content_length_that_is_no_length_is_refused_at_once(self):
         """Before, a negative length made the door read to the end of the stream, with no cap, and a word in its
@@ -1230,9 +1230,14 @@ class Refusals(DoorCase):
         for path in ("/usr/local/sbin/ops-root", "/etc/ops-root/release-key.pub", "/etc/ops-root/mode",
                      "/etc/ld.so.preload", "/etc/ssh/sshd_config", "/etc/pam.d/sshd", "/etc/sudoers.d/ops-agent",
                      "/root/.ssh/authorized_keys", "/etc/systemd/system/ops-sshd.service",
-                     "/etc/systemd/system/ops-sshd.service.d/x.conf", "/etc/passwd", "/etc/shadow"):
+                     "/etc/systemd/system/ops-sshd.service.d/x.conf", "/etc/passwd", "/etc/shadow",
+                     # and each place where root runs what it finds, as the host itself refuses them
+                     "/etc/systemd/system/backup.timer", "/etc/cron.d/backup", "/etc/logrotate.d/shop",
+                     "/usr/local/sbin/shop-deploy", "/etc/sudoers.d/95-app-shop", "/etc/apt/apt.conf.d/99hook"):
             with self.subTest(path=path):
                 self.assertEqual(self.decide("web-1", "file", path, "0644", "root", content=b"x").kind, "refused")
+        self.assertEqual(self.decide("web-1", "file", "/etc/nginx/conf.d/shop.conf", "0644", "root", content=b"x").kind,
+                         "own")
 
     def test_cluster_forms_that_code_refuses_in_rendered_output(self):
         old = "kind: Deployment\nspec:\n  replicas: 2\n  template:\n    spec:\n      containers:\n" \
@@ -7742,17 +7747,17 @@ def change(*files):
 
 EVENTS = [
     ("timers dead after a slow boot: the fixed timer unit", "web-1", "file",
-     ["/etc/systemd/system/backup.timer", "0644", "root"], b"[Timer]\nOnBootSec=5min\n", "own"),
+     ["/etc/systemd/system/backup.timer", "0644", "root"], b"[Timer]\nOnBootSec=5min\n", "refused"),
     ("the same: systemd reads its units again", "web-1", "daemon-reload", [], None, "rule"),
     ("security updates stopped for a month: run them", "web-1", "upgrade", [], None, "rule"),
     ("a half-installed package after an update failed", "web-1", "exec", ["dpkg", "--configure", "-a"], None,
      "own"),
     ("a kernel update: one host reboots outside its windows", "web-1", "reboot", [], None, "rule"),
     ("a tunnel token on a command line: a drop-in that reads a root file", "web-1", "file",
-     ["/etc/systemd/system/cloudflared.service.d/token.conf", "0644", "root"], b"[Service]\n", "own"),
+     ["/etc/systemd/system/cloudflared.service.d/token.conf", "0644", "root"], b"[Service]\n", "refused"),
     ("an update restarts the database: a needrestart rule", "db-1", "file",
      ["/etc/needrestart/conf.d/50-postgres.conf", "0644", "root"], b"$nrconf{override_rc}{qr(^postgresql)} = 0;\n",
-     "own"),
+     "refused"),
     ("a critical advisory in an app: the checked lockfile fix", "commit:one-org/shop", "push", [],
      change(("package-lock.json", json.dumps(NEW_LOCK))), "rule"),
     ("the same: the app's documented deploy", "deploy:one-org/shop", "run", [], None, "rule"),
