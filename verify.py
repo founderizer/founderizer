@@ -78,7 +78,17 @@ CLOCK_LIMIT = 60            # seconds: a minute, because token expiry and signat
 DISK_FAIL, DISK_WARN = 1.0, 5.0         # GiB free for the database and the checkouts
 UFW_CONF = "/etc/ufw/ufw.conf"          # readable without root, which `ufw status` is not
 TAILNET = ipaddress.ip_network("100.64.0.0/10")     # the private network every machine of a fleet is on
+# A Founderizer Cloud server (hubsetup.py CLOUD_HUB and CLOUD_WORKER): its private network is the provider's, with no
+# Tailscale, and the file of root's that its first boot or its join wrote names its own address there. The hub's
+# user and the worker's can read it (root:<user> 640).
+CLOUD_FILES = ("/etc/founderizer/cloud/hub.json", "/etc/founderizer/cloud/worker.json")
+CLOUD_OWNER = "cloud-owner"     # the owner of a cloud hub in team.json: a certificate of the owner's device, no address
+CLOUD_GATE = "founderizer-cloud-gate.service"   # the hub's public door on port 443 (hubsetup.py CLOUD_GATE_SERVICE)
+CLOUD_HUB_PORT = 8765
 HUB_SERVICES = ("hub", "git")           # the hub machine's own two, beside the service of each agent on it
+# A cloud hub has no git service (C-S6): hubsetup.py cloud_git_off stops and disables it, and the hub serves the
+# fleet's code over its own port with a key. So the hub's own service is its one there (C2a-M3).
+CLOUD_HUB_SERVICES = ("hub",)
 SERVICE_NAMES = {"hub": "the hub", "git": "the git service"}   # those two as the owner reads them
 
 # The OS user of one agent on Linux, which hubsetup.AGENT_USER makes: its home holds that agent's session, its
@@ -189,6 +199,35 @@ def _passwd(user):
     return found.pw_uid, found.pw_dir
 
 
+def cloud_reading(files=CLOUD_FILES):
+    """The settings of a Founderizer Cloud server, with "kind" "hub" or "worker" by the file that holds them, and
+    "address", its own private address; None on a machine that has neither file. A file that is there and cannot be
+    read, or is not such settings, is a cloud server whose settings are broken (C2a LOW 7): "fault" says why and
+    "address" is None, so its checks fail with that and never read Tailscale, which a cloud server does not have."""
+    for kind, path in zip(("hub", "worker"), files):
+        try:
+            with open(path, "rb") as f:
+                raw = f.read(65537)
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            return {"kind": kind, "address": None, "path": path, "fault": f"cannot be read ({_line(e)})"}
+        try:
+            conf = json.loads(raw) if len(raw) <= 65536 else None
+        except ValueError:
+            conf = None
+        address = conf.get("hub_private_ip" if kind == "hub" else "private_ip") if isinstance(conf, dict) else None
+        try:
+            ip = ipaddress.IPv4Address(address) if isinstance(address, str) else None
+        except ValueError:
+            ip = None
+        if ip is not None and str(ip) == address and type(conf.get("v")) is int and conf["v"] == 1 \
+                and conf.get("cloud_mode") is True:
+            return dict(conf, kind=kind, address=address, path=path)
+        return {"kind": kind, "address": None, "path": path, "fault": "holds no settings of a cloud server"}
+    return None
+
+
 def _me():
     """(the user running this check, its uid)."""
     try:
@@ -203,7 +242,7 @@ class Verify:
 
     def __init__(self, kit, team, hub="", *, agent=None, run=_run, fetch=_fetch, which=exe, usage=shutil.disk_usage,
                  now=time.time, platform=sys.platform, home=None, ufw_conf=UFW_CONF, selftest_wait=SELFTEST_WAIT,
-                 me=None, passwd=_passwd, linger_file=LINGER_FILE):
+                 me=None, passwd=_passwd, linger_file=LINGER_FILE, cloud_files=CLOUD_FILES):
         # conf, not team: the check whose id is `team` reads this same dict, and one name cannot be both
         self.kit, self.conf, self.hub = kit, team or {}, (hub or "").rstrip("/")
         self.run, self.fetch, self.which, self.usage, self.now = run, fetch, which, usage, now
@@ -215,7 +254,9 @@ class Verify:
         self.home = home or os.path.expanduser("~")
         self.addresses = self.conf.get("addresses") or {}
         self.agent = agent              # FLEET_AGENT: the name this machine answers to, when the session has one
-        self.address = self.tailnet_address()
+        # a cloud server is known by the private address that its own settings name, and never asks Tailscale
+        self.cloud = cloud_reading(cloud_files) if platform != "darwin" else None
+        self.address = self.cloud["address"] if self.cloud else self.tailnet_address()
         self.named = self.machine_of(self.agent)            # the machine team.json gives that agent
         self.machine = self.named or self.machine_here()    # which machine of team.json this is, or None
         self.is_hub = self.machine == self.hub_machine() if self.machine else self.hub_service_here()
@@ -310,7 +351,7 @@ class Verify:
     def holders(self):
         """{the fleet service on this machine: the user that holds it, or None when this check cannot know whose it
         is}, in the order the readable lines name them: the hub's own two, then each agent's as its own user."""
-        units = {name: self.service_user() for name in HUB_SERVICES
+        units = {name: self.service_user() for name in (CLOUD_HUB_SERVICES if self.cloud else HUB_SERVICES)
                  if self.is_hub and self.platform != "darwin"}
         units.update({name: self.agent_user(name) for name in self.agents})
         return units
@@ -377,6 +418,14 @@ class Verify:
         if not self.is_hub:
             return None
         owner = (self.addresses.get("owner") or "").strip()
+        if self.cloud:
+            # a cloud hub knows its owner by the certificate that its first boot made (C-M4), never by an address
+            if owner == CLOUD_OWNER:
+                return self.answer(OK, "Your Mac owns this hub through its certificate.")
+            if not owner:
+                return self.answer(FAIL, "No Mac owns this hub yet.", "Report a problem from the Help menu.")
+            return self.answer(WARN, f"This hub names its owner by the address {owner}, and a cloud hub knows it by "
+                                     f"its certificate.", "Report a problem from the Help menu.")
         if not owner:
             return self.answer(FAIL, "No Mac has claimed this hub yet.",
                                "Run the installer's claim step again, and give its code to the app.")
@@ -387,7 +436,14 @@ class Verify:
 
     def tailnet(self):
         """The private network is up and this machine answers to the address team.json gives it. The hub takes a
-        name only from its own machine, so a wrong address here refuses every call this machine makes."""
+        name only from its own machine, so a wrong address here refuses every call this machine makes. A cloud server
+        has the provider's private network in place of Tailscale (cloud_network)."""
+        if self.cloud and self.cloud.get("fault"):
+            return self.answer(FAIL, "This server's settings of its private network cannot be read, so it is not "
+                                     "known which server of your fleet it is.", "Report a problem from the Help menu.",
+                               f"sudo ls -l {self.cloud['path']}")
+        if self.cloud:
+            return self.cloud_network()
         if not self.tailscale():
             return self.answer(FAIL, "Tailscale is not installed, so this server is on no private network.",
                                "Install Tailscale on this server.", "curl -fsSL https://tailscale.com/install.sh | sh")
@@ -408,6 +464,38 @@ class Verify:
             return self.answer(WARN, "Tailscale could not be read.", "Read Tailscale's state by hand on this server.",
                                "tailscale status")
         return self.answer(OK, f"{self.address} is up, and it is {self.machine}'s address.")
+
+    def cloud_network(self):
+        """The `tailnet` check of a Founderizer Cloud server: this server holds the private address that its settings
+        name, team.json gives that address to this server, and the other end answers over the private network: on
+        the hub its gate for the owner's devices (port 443), on a worker the hub's own port at the hub's private
+        address."""
+        _code, out, _err = self.run(["ip", "-4", "-o", "addr", "show"])
+        held = re.findall(r"\binet\s+([0-9.]+)/", out or "")
+        if self.address not in held:
+            return self.answer(FAIL, f"This server does not hold its private address {self.address}.",
+                               "Look at this server's private network at the provider.", "ip -4 addr show")
+        want = self.addresses.get(self.named) if self.named else None
+        if want and want != self.address:
+            return self.answer(FAIL, f"This server is {self.address}, but the hub expects {want} and refuses its "
+                                     f"calls.", ADDRESS_FIX)
+        if not self.machine:
+            return self.answer(FAIL, f"The hub has no server at {self.address}, this server's address.", ADDRESS_FIX)
+        if self.cloud["kind"] == "hub":
+            _code, state, _err = self.run(["systemctl", "is-active", CLOUD_GATE])
+            if (state or "").strip() != "active":
+                return self.answer(FAIL, "The hub's door for your devices is not running, so no device reaches it.",
+                                   "Start it again on this server.", f"sudo systemctl restart {CLOUD_GATE}")
+            return self.answer(OK, f"{self.address} is up on the private network, it is {self.machine}'s address, "
+                                   f"and the door for your devices is open.")
+        hub_ip = self.cloud.get("hub_private_ip")
+        code, _body, _headers = self.fetch((self.hub or f"http://{hub_ip}:{CLOUD_HUB_PORT}") + "/health")
+        if code != 200:
+            return self.answer(FAIL, f"This server does not reach the hub at {hub_ip} on the private network.",
+                               "Look at this server's private network at the provider.",
+                               f"curl -fsS http://{hub_ip}:{CLOUD_HUB_PORT}/health")
+        return self.answer(OK, f"{self.address} is up on the private network, it is {self.machine}'s address, and "
+                               f"the hub answers at {hub_ip}.")
 
     def firewall(self):
         """The firewall is on: only the private network reaches this machine, SSH included. On a Mac an off firewall

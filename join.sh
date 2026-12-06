@@ -26,6 +26,16 @@
 # which check failed and how to fix it, instead of looking finished. The line ends with a failure when a check failed.
 # With FLEET_VERIFY=caller, which the app sets when its own next step is `fleet.py verify --json`, a Linux join runs
 # none, as hub.sh does with the same word: the self-test runs once, not twice.
+#
+# `join.sh --cloud [join.json]`: a worker of a Founderizer Cloud fleet (C-S1, C-S2, C-S6), which its user data made
+# with /etc/founderizer/cloud/join.json and a unit that runs this line every 30 seconds until it succeeds, with no SSH
+# and no Tailscale. The file names the fleet, this server's name and private address, the hub's private address and
+# this server's join code; python3 checks each value against its own pattern before the shell reads one. The hub is
+# http://<its private address>:8765, and the fleet's code comes from its /code/ there with a key, never from git's
+# port 9418: the join code until the join, this server's own key after it, each in the environment of a git command
+# alone. The firewall lets in the hub's private address alone and SSH from nowhere, sshd is off, and worker.json says
+# to verify which private address this server is. Only a join that ended well removes join.json, with its code: a
+# step that stopped leaves it, and the unit tries again.
 set -eu
 
 HUB="__FLEET_HUB__"
@@ -62,6 +72,16 @@ APT_LOCK_WAIT=1200
 
 say() { printf 'Founderizer: %s\n' "$*"; }
 stop() { printf 'Founderizer join stopped: %s\n' "$*" >&2; exit 1; }
+CLOUD=""        # join.sh --cloud: the join.json of a Founderizer Cloud worker; empty for every other join
+CLOUD_WORKER=/etc/founderizer/cloud/worker.json     # a cloud server's settings, for verify (hubsetup.py CLOUD_WORKER)
+unset CLOUD_KEY CLOUD_CALLER    # cloud_key's, never from the environment: an exported name would pass the key on
+case "${1:-}" in
+    "") ;;
+    --cloud)
+        [ "$#" -le 2 ] || stop "join.sh --cloud takes one file at most: its join.json."
+        CLOUD=${2:-/etc/founderizer/cloud/join.json} ;;
+    *) stop "join.sh takes no argument but --cloud [join.json]." ;;
+esac
 # `apt-get update` tries the lock of the package lists once: apt reads DPkg::Lock::Timeout only for the lock of dpkg.
 # The first updates of a new server hold the lock of the lists while they read the lists, so `update` gets up to 10
 # tries, 15 seconds apart. The first 9 say nothing; the words and the exit status of the 10th are the function's.
@@ -132,9 +152,15 @@ fail for a moment: run the line again."
     sshd_folder
     ports=$(sshd -T -C user=root,host=localhost,addr=127.0.0.1 2>/dev/null | awk '$1 == "port" {print $2}' | sort -u)
     first=$(printf '%s\n' "$ports" | head -n 1)
-    checkout "/home/$WORKER/fleet-server" as_worker
+    worker_run=as_worker
+    if [ -n "${CLOUD:-}" ]; then
+        cloud_key "$code" join          # a cloud hub serves its code with a key only (C-S6)
+        worker_run=cloud_as_worker      # and only the git commands of the service's user carry it
+    fi
+    checkout "/home/$WORKER/fleet-server" "$worker_run"
     printf '%s\n' "$code" | as_worker env FLEET_REPO_USED="$REPO" python3 "/home/$WORKER/fleet-server/server.py" join \
         --hub "$HUB" --kind linux --ssh-port "${first:-22}"
+    [ -z "${CLOUD:-}" ] || cloud_joined
     hub_time
     root_kit
     # The firewall and the hardening before the security updates: the first updates of a new server can wait about 9
@@ -144,8 +170,11 @@ fail for a moment: run the line again."
     # steps, which can stop the join. Each step that runs as root runs root's own clone (root_kit).
     firewall "$ROOT_KIT"
     harden "$ROOT_KIT"
+    if [ -n "${CLOUD:-}" ]; then
+        cloud_ssh_off "$ROOT_KIT"
+    fi
     [ "${FLEET_UPDATES_BACKGROUND:-}" = 1 ] || updates
-    current "/home/$WORKER/fleet-server" as_worker
+    current "/home/$WORKER/fleet-server" "$worker_run"
     agent_helper "$ROOT_KIT"
     agent_users "$ROOT_KIT"
     vault_broker "$ROOT_KIT"
@@ -176,6 +205,11 @@ as_mac_user() { # The command as that Mac user, when the installer runs this scr
 }
 
 reach() {
+    if [ -n "${CLOUD:-}" ]; then
+        curl -fsS -m 10 "$HUB/health" >/dev/null 2>&1 || stop "This server cannot reach its fleet's hub at $HUB on the \
+private network yet. The join tries again by itself in 30 seconds."
+        return 0
+    fi
     curl -fsS -m 10 "$HUB/health" >/dev/null 2>&1 || stop "This machine cannot reach the Founderizer hub at $HUB. Check that \
 Tailscale is connected, and the Tailscale access rules for the hub's ports 8765 and 9418."
     code_reach
@@ -647,6 +681,13 @@ apt_daily() {   # apt's two daily services once, to their end: true when both en
 firewall() {    # $1: root's clone. Incoming traffic over the private network only, SSH included: this machine joined it
                 # before this script, and SSH from anywhere else is closed (hubsetup.py firewall). An active firewall
                 # keeps its other rules and its defaults; one that was off keeps open the ports that answered before.
+                # A cloud worker lets in its hub's private address alone, on the interface of its own private
+                # address, and SSH from nowhere (--cloud-worker, --private-ip).
+    if [ -n "${CLOUD:-}" ]; then
+        python3 "$1/hubsetup.py" firewall --cloud-worker "$CLOUD_HUB_IP" --private-ip "$CLOUD_IP" </dev/null \
+            || stop "The firewall of this server could not be set: the line above says why. The join tries again."
+        return 0
+    fi
     python3 "$1/hubsetup.py" firewall </dev/null \
         || stop "The firewall of this machine could not be set: the line above says why. Run the line again."
 }
@@ -709,9 +750,150 @@ mac() {
     say "done. Add an agent to this Mac in Founderizer: Settings, Servers, this Mac, Add agent. Its agents run while this user is logged in."
 }
 
+# The reading of a cloud worker's join.json (cloud_read): python3 checks the file whole and prints its five values, one
+# a line, each one first held to its own pattern, so no value of the file is ever a word of a command here: the
+# fleet's id, a server's name by the hub's rule (never hub), two private addresses of RFC 1918 in their one dotted form,
+# and a join code of 12 to 128 letters, digits, underscores and dashes (CONTRACTS.md, the platform's join code).
+CLOUD_READ='import ipaddress, json, re, sys
+def once(pairs):
+    if len({k for k, _ in pairs}) != len(pairs):
+        raise ValueError("a key comes twice")
+    return dict(pairs)
+def private(value):
+    ip = ipaddress.IPv4Address(value)
+    nets = [ipaddress.IPv4Network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
+    if str(ip) != value or not any(ip in n for n in nets):
+        raise ValueError(value + " is not a private address in its one dotted form")
+    return value
+try:
+    with open(sys.argv[1], "rb") as f:
+        raw = f.read(65537)
+    if len(raw) > 65536:
+        raise ValueError("the file is too large")
+    j = json.loads(raw.decode("utf-8"), object_pairs_hook=once)
+    keys = {"v", "fleet_id", "machine", "private_ip", "hub_private_ip", "join_code"}
+    if not isinstance(j, dict) or set(j) != keys or type(j["v"]) is not int or j["v"] != 1:
+        raise ValueError("its keys are not those of a join of version 1")
+    if not all(isinstance(j[k], str) for k in keys - {"v"}):
+        raise ValueError("a value is not text")
+    if not re.fullmatch(r"[0-9a-f]{16}", j["fleet_id"]):
+        raise ValueError("fleet_id is not 16 lowercase hex characters")
+    if not re.fullmatch(r"[a-z][a-z0-9-]{1,30}", j["machine"]) or j["machine"] == "hub":
+        raise ValueError("machine is not the name of a server")
+    if private(j["private_ip"]) == private(j["hub_private_ip"]):
+        raise ValueError("private_ip is the hub address")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{12,128}", j["join_code"]):
+        raise ValueError("join_code is not a join code")
+except (OSError, ValueError, RecursionError) as e:
+    sys.exit("Founderizer: " + str(e))
+print("\n".join(j[k] for k in ("fleet_id", "machine", "private_ip", "hub_private_ip", "join_code")))'
+
+cloud_read() {  # $1: join.json. Its values into CLOUD_FLEET, CLOUD_NAME, CLOUD_IP, CLOUD_HUB_IP and code; then the hub
+                # at its private address, and the fleet's code on the hub's own port there (C-S6): the repository's name
+                # of the hub that served this script, or the name of a new hub's
+    [ -f "$1" ] || stop "There is no $1, so this server has no join of a Founderizer Cloud fleet."
+    fields=$(python3 -I -c "$CLOUD_READ" "$1" </dev/null) \
+        || stop "$1 is not the join of a Founderizer Cloud server: the line above says why."
+    CLOUD_FLEET=$(printf '%s\n' "$fields" | sed -n 1p)
+    CLOUD_NAME=$(printf '%s\n' "$fields" | sed -n 2p)
+    CLOUD_IP=$(printf '%s\n' "$fields" | sed -n 3p)
+    CLOUD_HUB_IP=$(printf '%s\n' "$fields" | sed -n 4p)
+    code=$(printf '%s\n' "$fields" | sed -n 5p)
+    case "$FLEET" in
+        [0-9a-f]*) [ "$FLEET" = "$CLOUD_FLEET" ] || stop "$1 is the join of another fleet than this hub's." ;;
+    esac
+    repo_name=${REPO##*/}
+    case "$repo_name" in
+        .*|*[!A-Za-z0-9._-]*) repo_name=founderizer.git ;;
+        *.git) ;;
+        *) repo_name=founderizer.git ;;
+    esac
+    HUB="http://$CLOUD_HUB_IP:8765"
+    hub_host=$CLOUD_HUB_IP
+    REPO="$HUB/code/$repo_name"
+    REPO_HTTP=$REPO
+    REPO_GIT="git://$hub_host/$repo_name"
+}
+
+cloud_key() {   # $1: a key; $2: whose key it is (X-Fleet-Caller: join or server). Kept in this shell and never exported
+                # (C2a LOW 3): from here on each git command, and no other command, carries it (git, cloud_as_worker).
+    CLOUD_KEY=$1
+    CLOUD_CALLER=$2
+}
+
+cloud_keyed() { # $@: a command, run in a subshell whose environment alone holds the cloud key's settings of git: each
+                # git request to the fleet's code at REPO carries the key, and git follows no redirect from there. git
+                # reads these settings from its environment (git 2.31 and later), so the key is in no argument and in
+                # no file, and runuser passes them to the service's user.
+    (
+        export GIT_CONFIG_COUNT=3
+        export GIT_CONFIG_KEY_0="http.$REPO.extraHeader" GIT_CONFIG_VALUE_0="Authorization: Bearer $CLOUD_KEY"
+        export GIT_CONFIG_KEY_1="http.$REPO.extraHeader" GIT_CONFIG_VALUE_1="X-Fleet-Caller: $CLOUD_CALLER"
+        export GIT_CONFIG_KEY_2="http.$REPO.followRedirects" GIT_CONFIG_VALUE_2=false
+        "$@"
+    )
+}
+
+git() {         # git itself (as_self runs it in this shell); after cloud_key, with the key in its own environment alone
+    if [ -n "${CLOUD_KEY:-}" ]; then
+        cloud_keyed command git "$@"
+    else
+        command git "$@"
+    fi
+}
+
+cloud_as_worker() { # as_worker for a cloud worker: a git command carries the cloud key (cloud_keyed), no other does
+    if [ "${1:-}" = git ] && [ -n "${CLOUD_KEY:-}" ]; then
+        cloud_keyed as_worker "$@"
+    else
+        as_worker "$@"
+    fi
+}
+
+cloud_ssh_off() { # $1: root's clone. No sshd on a cloud worker and root's password locked (hubsetup.py cloud-ssh-off,
+                  # C2a-S5): the firewall refuses port 22 too, and the operator comes in through the provider's console.
+    python3 "$1/hubsetup.py" cloud-ssh-off </dev/null \
+        || stop "SSH could not be turned off on this server: the line above says why. The join tries again."
+}
+
+cloud_joined() { # After the cloud join: the hub used up the join code, so this server's own key sends each later
+                 # fetch. server.py keeps it in its user's ~/.fleet/server.key, which is read as that user, so no link
+                 # there leads a read of root's elsewhere. Then worker.json (root:fleet 640) names this server's fleet,
+                 # its name and both private addresses, for verify and each later step.
+    key=$(as_worker cat .fleet/server.key </dev/null 2>/dev/null || true)
+    case "$key" in
+        ""|*[!A-Za-z0-9_-]*) stop "This server has no server key after its join, so it cannot fetch its fleet's code. \
+The join tries again." ;;
+    esac
+    cloud_key "$key" server
+    made=$(mktemp "${CLOUD_WORKER%/*}/.worker.XXXXXX") || stop "Could not make a temporary file."
+    if printf '{"cloud_mode": true, "fleet_id": "%s", "hub_private_ip": "%s", "machine": "%s", '\
+'"private_ip": "%s", "v": 1}\n' \
+            "$CLOUD_FLEET" "$CLOUD_HUB_IP" "$CLOUD_NAME" "$CLOUD_IP" > "$made" && chown "root:$WORKER" "$made" \
+            && chmod 640 "$made" && mv -f "$made" "$CLOUD_WORKER"; then
+        say "this server is $CLOUD_NAME, at $CLOUD_IP on its fleet's private network"
+    else
+        rm -f "$made"
+        stop "This server's cloud settings could not be written to $CLOUD_WORKER."
+    fi
+}
+
+cloud_done() {  # The cloud join ended well: its file goes, with its code, so the unit that runs this line starts it no
+                # more (ConditionPathExists) and no copy of the code stays on this server.
+    rm -f -- "$CLOUD" || stop "The join is done, but $CLOUD could not be removed."
+    say "this server joined its fleet, and its join code is gone from it"
+}
+
 main() {
-    [ -n "${FLEET_JOIN:-}" ] || stop "No join code. Copy the whole line from Founderizer: Settings, Servers, Add server."
-    code=$FLEET_JOIN
+    if [ -n "$CLOUD" ]; then
+        [ "$(uname -s)" = Linux ] || stop "A Founderizer Cloud server is Linux: join.sh --cloud runs on Linux only."
+        unset FLEET_VERIFY      # no app runs the checks after a cloud join: the join does
+        cloud_read "$CLOUD"
+    else
+        [ -n "${FLEET_JOIN:-}" ] \
+            || stop "No join code. Copy the whole line from Founderizer: Settings, Servers, Add server."
+        code=$FLEET_JOIN
+    fi
     unset FLEET_JOIN
     REBOOT_TIME=${FLEET_REBOOT_TIME:-}
     case "$(uname -s)" in
@@ -721,6 +903,7 @@ main() {
 later." ;;
     esac
     [ "$ready" = yes ] || exit 1
+    [ -z "$CLOUD" ] || cloud_done
 }
 
 # The whole script is read before main runs: a command that reads standard input cannot take the rest of the script.

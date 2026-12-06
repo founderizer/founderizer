@@ -16,6 +16,7 @@ import datetime
 import fcntl
 import hashlib
 import http.server
+import inspect
 import io
 import itertools
 import json
@@ -2301,10 +2302,23 @@ class Firewall(unittest.TestCase):
         self.assertIn('python3 "$1/hubsetup.py" firewall', join)
         self.assertIn('firewall "$ROOT_KIT"', shell_function(KIT / "join.sh", "linux"))     # root's own clone
         self.assertIn('python3 "$tree/hubsetup.py" firewall', shell_function(SCRIPT, "firewall"))
-        for script in (SCRIPT, KIT / "join.sh", KIT / "hubsetup.py"):
-            self.assertNotRegex(script.read_text(), r"ufw allow [^\n]*/tcp",
-                                f"{script.name} still opens a TCP port to the whole internet")
-            self.assertNotRegex(script.read_text(), r"comment 'fleet ssh'", script.name)
+        # The Tailscale firewall (firewall_script, and firewall that writes it) and both installers: a Founderizer
+        # Cloud hub's gate is the one public port of the code, in cloud_firewall_script, asserted below.
+        tailscale = (inspect.getsource(hubsetup.firewall_script) + inspect.getsource(hubsetup.firewall)
+                     + hubsetup.firewall_script())
+        for name, text in (("hub.sh", SCRIPT.read_text()), ("join.sh", (KIT / "join.sh").read_text()),
+                           ("hubsetup.firewall_script", tailscale)):
+            self.assertNotRegex(text, r"ufw allow [^\n]*/tcp", f"{name} still opens a TCP port to the whole internet")
+            self.assertNotRegex(text, r"comment 'fleet ssh'", name)
+        cloud_hub = hubsetup.cloud_firewall_script("enp7s0", cidr="10.77.0.0/24").splitlines()
+        cloud_worker = hubsetup.cloud_firewall_script("enp7s0", hub_ip="10.77.0.2").splitlines()
+        for lines, public in ((cloud_hub, ["ufw allow 443/tcp comment 'fleet cloud gate' >/dev/null"]),
+                              (cloud_worker, [])):
+            self.assertEqual([line for line in lines if line.startswith("ufw allow") and " in on enp7s0 " not in line],
+                             public, "a cloud server's one public port is the hub's gate on 443")
+            self.assertIn("ufw deny 22/tcp comment 'fleet cloud: no SSH' >/dev/null", lines)
+            self.assertIn("ufw default deny incoming >/dev/null", lines)
+            self.assertFalse([line for line in lines if re.search(r"\bufw allow\b.*\b22\b", line)], lines)
 
     def test_the_hub_installer_still_records_its_ssh_port(self):
         """team.json keeps the SSH port of the hub's machine for the app's connection, read where it is used."""
@@ -6137,8 +6151,8 @@ class CheckMode(unittest.TestCase):
                 self.assertLessEqual({"agents", "agent_helper", "agent_users", "vault_broker", "firewall", "harden"},
                                      root_steps)
                 continue
-            self.assertEqual(root_steps, {"firewall", "harden", "agent_helper", "agent_users", "vault_broker",
-                                          "vault_source", "key_swap", "egress"})
+            self.assertEqual(root_steps, {"firewall", "harden", "cloud_ssh_off", "agent_helper", "agent_users",
+                                          "vault_broker", "vault_source", "key_swap", "egress"})
             linux = shell_function(script, "linux")
             for step in root_steps:
                 self.assertEqual(re.findall(rf"^ +{step} (.*)$", linux, re.M), ['"$ROOT_KIT"'], step)

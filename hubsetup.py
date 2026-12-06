@@ -29,8 +29,30 @@ Standard library only, and it reads no credential of a model provider.
     python3 hubsetup.py vault --hub URL [--kit PATH] [--check]
                                                     this machine's vault broker: its own user keeps the store's key
                                                     and the handover key, so no agent of the machine can read either
-    python3 hubsetup.py firewall [--check]          as root: incoming traffic over the private network only, SSH
-                                                    included, and no public SSH rule of an earlier installer
+    python3 hubsetup.py firewall [--check] [--cloud-hub CIDR | --cloud-worker IP [--private-ip IP]]
+                                 [--private-iface NAME]
+                                                    as root: incoming traffic over the private network only, SSH
+                                                    included, and no public SSH rule of an earlier installer; on a
+                                                    Founderizer Cloud server, no SSH at all and no Tailscale
+    python3 /usr/local/lib/founderizer-kit/hubsetup.py cloud-first-boot [--payload PATH] [--hub-user fleet]
+            [--listen IP] [--skip-hub-health]
+                                                    as root on a new Founderizer Cloud hub: every root step, from the
+                                                    provisioner's user data (the owner's signed statement, the first
+                                                    owner device's CSR), and the certificates to the platform once
+                                                    the hub answers on its socket
+    python3 /usr/local/lib/founderizer-kit/hubsetup.py cloud-reclaim --csr-pem FILE --owner-p256-pub FILE
+            --owner-key-sha256 HEX [--revoke-tbs HEX,...]
+                                                    as root on a cloud hub, by its operator: a new owner, with the
+                                                    hub stopped for it, and every certificate before it revoked
+    python3 /usr/local/lib/founderizer-kit/hubsetup.py cloud-renew-cert
+                                                    as root on a cloud hub (its daily timer): the gate's server
+                                                    certificate, renewed at two thirds of its life
+    python3 /usr/local/lib/founderizer-kit/hubsetup.py cloud-maintain
+                                                    as root on a cloud hub (its maintenance timer): root's clone, the
+                                                    central vault and the gate take the hub's signed release
+    python3 /usr/local/lib/founderizer-kit/hubsetup.py cloud-ssh-off
+                                                    as root on a cloud worker (join.sh --cloud): no sshd, and root's
+                                                    password locked
     python3 hubsetup.py harden [--user NAME] [--check]
                                                     as root: SSH takes keys only with no X11 forwarding, npm takes no
                                                     package version newer than seven days, Tailscale updates itself,
@@ -93,6 +115,7 @@ says that the manager holds no credential of ours.
 import argparse
 import base64
 import contextlib
+import datetime
 import errno
 import fcntl
 import fnmatch
@@ -121,6 +144,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zoneinfo
 
@@ -129,6 +153,11 @@ import zoneinfo
 _running = sys.modules.get(__name__)
 if _running is not None and vars(_running) is globals():
     sys.modules.setdefault("hubsetup", _running)
+# Root runs this program as `python3 -I <root's own clone>/hubsetup.py` (maintain_central_vault, a cloud hub's first
+# boot and its renewal timer), and -I takes the program's own folder out of sys.path: its next lines would then import
+# no hub.py. That folder is the one -I took out, never the working folder or a user's site.
+if __name__ == "__main__" and os.path.dirname(os.path.abspath(__file__)) not in sys.path:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import hub  # noqa: E402
 import lifecycle  # noqa: E402
@@ -1088,10 +1117,14 @@ def sshd_folder(root=""):
         pass
 
 
-def firewall(check=False, run=None):
+def firewall(check=False, run=None, cloud_hub=None, cloud_worker=None, private_iface=None, private_ip=None):
     """The firewall of this Linux machine: incoming traffic over the private network only, SSH included (the owner's
     words, 2 November 2026: SSH reachable only over Tailscale after setup). Both installers call it as their firewall
     step, and a machine that an earlier installer set up takes it as root in its own checkout, once.
+
+    A Founderizer Cloud server has no Tailscale and no SSH: with cloud_hub (the fleet's private range, on the hub) or
+    cloud_worker (the hub's private address, on a worker, with private_ip, its own) the rules are cloud_firewall's,
+    and nothing below runs.
 
     It runs only on a machine that is on the private network, because a firewall that lets SSH in over Tailscale
     alone leaves no way in to a machine that is not on it. Its sign of the private network is an address from
@@ -1102,6 +1135,9 @@ def firewall(check=False, run=None):
     A machine whose firewall was off keeps open the ports that answered from the internet before
     (`public_listeners`): a VPS that a customer already uses keeps its website.
     Safe to run again. Returns "set" or "would set"."""
+    if cloud_hub is not None or cloud_worker is not None:
+        return cloud_firewall(cidr=cloud_hub, hub_ip=cloud_worker, iface=private_iface, own_ip=private_ip,
+                              check=check, run=run)
     run = run or _shell
 
     def off_network(why):
@@ -2141,7 +2177,8 @@ def maintain_machine(hub=False):
     """Run the system settings from root's signed kit. Root never reads or writes a service user's
     .npmrc during a maintenance pass. Install still sets that file when it makes the account. On the
     hub's machine (`hub`: root's own clone is there), the central vault takes the hub's signed release
-    too (maintain_central_vault)."""
+    too (maintain_central_vault), and so does a cloud hub's gate after it (maintain_cloud_gate), whose
+    first hour's restart hold ends here as well (cloud_reboot_release)."""
     steps = (("npm", harden_npm, ("fleet", False, "", False)),
              ("Tailscale", harden_tailscale, (False, _shell)),
              ("swap", harden_swap, (False, _shell)),
@@ -2160,9 +2197,11 @@ def maintain_machine(hub=False):
             if code:
                 say("a required package is still missing: " + one_line(err or out))
     if hub:
-        said = harden_part("the central vault", maintain_central_vault)
-        if said:
-            say(said)
+        for name, part in (("the central vault", maintain_central_vault), ("the cloud gate", maintain_cloud_gate),
+                           ("the cloud hub's restart hold", cloud_reboot_release)):
+            said = harden_part(name, part)
+            if said:
+                say(said)
 
 
 def root_program(argv, timeout=900):
@@ -4199,6 +4238,1742 @@ def connect_off(run=None):
     return {"state": "off"}
 
 
+# ---------------------------------------------------------------- Founderizer Cloud: the hub's root steps (C2a)
+#
+# A cloud hub has no SSH and no Tailscale (founderizer-plans, founderizer-cloud-release-2026-12-06/PLAN-v2.md, and its
+# review's C-M1, C-M2, C-M7 to C-M11, C-S3, C-S4, C-S6 and C-S14). So each root step of the hub is in one command,
+# `cloud-first-boot`, which the provisioner's user data runs as root from a clone of a signed release that root alone
+# can write, and which can run again: each step reads first and keeps what is there. It checks the owner's signed
+# create statement and the first owner device's CSR, waits for the clock, holds the hub's restarts for its first hour,
+# shuts the firewall to all but 443 and the hub's port from the fleet's private range, turns sshd off, makes root's
+# own clone, makes the Hub CA, the server certificate and the first owner certificate once, writes the hub's cloud
+# settings and the owner's handover file, gives the central vault the owner's P-256 key, keeps git's port shut, puts
+# the gate, the server certificate's renewal and root's maintenance in place, and posts the public Hub CA and the
+# owner's certificate to the platform once the hub answers on its socket. Once the platform took them, or after a
+# reclaim, a first boot never touches the owner again. `cloud-reclaim` is the operator's Level 3 recovery on the same
+# code: with the hub stopped, a new owner and their new keys, the certificate before it revoked, and every certificate
+# that the hub issued before the reclaim revoked by the hub at its start. The forms of hub.json and of the owner's
+# handover are frozen in lanes/cloud-bootstrap.md.
+#
+# The hub and the gate read what these steps write byte for byte. The Hub CA's files are cloud_hub.py's own (hub-ca.key
+# and hub-ca.crt, made as its init_ca makes them), in a folder of the hub's user, because the hub issues each device's
+# certificate with that key. A device certificate has cloud_hub.issue_device_cert's extensions, revoked.txt has its
+# writer's form with `# end`, and a certificate's digest is the SHA-256 of its signed tbsCertificate, as
+# cloud_gate.tbs_sha256 makes it. Root never runs or copies a program that the hub's user can change: the gate's program
+# comes from root's own clone, a file of the hub's user is read with no link followed, and root's own files (the
+# handover, the restart hold, its locks) are in root's folders; where root writes in a folder of the hub's user, it sets
+# each mode and owner on the open descriptor (cloud_put, _folder).
+
+CLOUD_ETC = "/etc/founderizer/cloud"                    # root's, 755: the gate reads its server files here
+CLOUD_FIRST_BOOT = CLOUD_ETC + "/first-boot.json"       # the provisioner's user data, root's with mode 600 (C-M2)
+CLOUD_HUB = CLOUD_ETC + "/hub.json"                     # the hub's cloud settings, root:<hub user> 640 (C-M8)
+CLOUD_WORKER = CLOUD_ETC + "/worker.json"               # a worker's, which join.sh --cloud writes
+CLOUD_SERVER_CERT = CLOUD_ETC + "/server.crt"           # the gate's TLS certificate, root's 644
+CLOUD_SERVER_KEY = CLOUD_ETC + "/server.key"            # and its key, root:founderizer-gate 640
+CLOUD_GATE_CA = CLOUD_ETC + "/hub-ca.crt"               # the public Hub CA for the gate, which cannot open CLOUD_CA
+CLOUD_OWNER_CERT = CLOUD_ETC + "/owner.crt"             # the newest owner certificate that root issued, root's 644
+CLOUD_OWNER = CLOUD_ETC + "/owner.json"                 # root's own record of that owner, root's 600
+CLOUD_BOOTSTRAP = CLOUD_ETC + "/bootstrap-owner.json"   # the owner that the hub takes at its start, root:<hub user> 640
+CLOUD_RECLAIMED = CLOUD_ETC + "/reclaimed"              # cloud-reclaim's mark (its revoke_before), root's 644
+CLOUD_GATE_FAILED = CLOUD_ETC + "/gate-failed.sha256"   # the gate program and unit that did not stay up, root's 644
+CLOUD_STATE = "/var/lib/founderizer-cloud"              # <hub user>:founderizer-gate 750: the hub writes revoked.txt
+CLOUD_CA = CLOUD_STATE + "/ca"                          # cloud_hub's CA folder: the hub's user alone, 700
+CLOUD_REVOKED = CLOUD_STATE + "/revoked.txt"            # the revoked certificates' digests, ending with `# end`
+CLOUD_REVOKED_LOCK = CLOUD_STATE + "/revoked.lock"      # each writer of revoked.txt holds its flock: <hub user> 660
+CLOUD_RUN = "/run/founderizer-cloud"                    # the hub socket's folder: <hub user>:founderizer-gate 2750
+CLOUD_SOCKET = CLOUD_RUN + "/hub.sock"
+CLOUD_ROOT_RUN = "/run/founderizer-cloud-root"          # root's alone, 700: nothing of the hub's user is in it
+CLOUD_SETUP_LOCK = CLOUD_ROOT_RUN + "/cloud-setup.lock" # one first boot, reclaim or maintenance at a time
+CLOUD_NO_REBOOT = CLOUD_ROOT_RUN + "/no-reboot-until"   # the end of the first hour's hold, in Unix seconds (C-S3), 600
+CLOUD_GATE_USER = "founderizer-gate"                    # the gate's own user and group: no login, no home, not fleet-*
+CLOUD_GATE_LIB = "/usr/local/lib/founderizer-cloud-gate"
+CLOUD_GATE_PROGRAM = CLOUD_GATE_LIB + "/cloud_gate.py"  # root's 644, from root's own clone only
+CLOUD_GATE_SERVICE = "founderizer-cloud-gate.service"
+CLOUD_UNITS = "/etc/systemd/system"
+CLOUD_TMPFILES = "/etc/tmpfiles.d/founderizer-cloud.conf"
+CLOUD_CERT_SERVICE = "founderizer-cloud-cert.service"
+CLOUD_CERT_TIMER = "founderizer-cloud-cert.timer"
+CLOUD_MAINTAIN_SERVICE = "founderizer-cloud-maintain.service"     # root's maintenance (maintain_machine), C-M9
+CLOUD_MAINTAIN_TIMER = "founderizer-cloud-maintain.timer"
+CLOUD_REBOOT_HOLD = "/etc/apt/apt.conf.d/99founderizer-cloud-reboot-hold"
+CLOUD_SSH_UNITS = ("ssh.socket", "ssh.service")      # sshd on Ubuntu and Debian: a cloud server has none (C-S5)
+CLOUD_HOLD = 3600                   # seconds with no restart after the first boot: the owner's launch window (C-S3)
+CLOUD_PORT = 443                    # the gate's public port
+CLOUD_HUB_PORT = 8765               # the hub's own port, on the private network only
+CLOUD_SOCKET_MODE = 0o660           # the hub's socket: its user and the gate's group; an integer, as hub.py takes it
+CLOUD_CA_NAME = "founderizer-hub-ca"    # cloud_hub.init_ca's CN and life
+CLOUD_CA_DAYS = 3650
+CLOUD_OWNER_CN = "owner-1"          # the first owner device's certificate
+CLOUD_OWNER_DAYS = 90               # cloud_hub.issue_device_cert's own default life
+CLOUD_SERVER_DAYS = 365
+CLOUD_SERVER_MOST = 397             # Apple's most days for a TLS server certificate
+CLOUD_CLOCK_WAIT = 300              # seconds that the first boot waits for network time (C-S4)
+CLOUD_CLOCK_SLACK = 300             # how far behind the owner's statement the clock may be: the vault's launch rule
+# How far ahead of the owner's statement a clock with no network time may be: the platform's hour for the callback
+# token, and an hour more for the provider to make the server and for its first boot (C2a-S2)
+CLOUD_CLOCK_AHEAD = 7200
+CLOUD_CALLBACK_WAIT = 2700          # seconds of posts to the platform, within its callback token's 60 minutes
+CLOUD_CALLBACK_ANSWER = 20          # seconds for one answer of the platform
+CLOUD_CALLBACK_PAUSE = 5            # seconds before the next post when the platform names no time
+CLOUD_HEALTH_WAIT = 300             # seconds that the first boot waits for the hub's GET /health on its socket
+CLOUD_HEALTH_PAUSE = 5              # seconds between two of those reads
+CLOUD_LOCK_WAIT = 30                # seconds that root waits for revoked.txt's lock
+CLOUD_SETTLE = 2                    # seconds before the gate's service is read after its start
+CLOUD_FILE_MOST = 65536             # bytes of a JSON file or a PEM file that these steps read
+CLOUD_CSR_MOST = 16384              # characters of one CSR (cloud_hub.CSR_MAX_BYTES)
+# first-boot.json's keys: cloud_control.render_first_boot_userdata's, which C3's userdata.ts writes byte for byte
+CLOUD_PAYLOAD_KEYS = frozenset(("v", "fleet_id", "hub_hostname", "private_cidr", "hub_private_ip", "create_statement",
+                                "create_signature", "owner_p256_pub", "first_owner_csr_pem", "callback_url",
+                                "callback_token"))
+CLOUD_CREATE_KEYS = frozenset(("v", "kind", "fleet", "csr_sha256", "owner_key_sha256", "region", "size", "at"))
+CLOUD_SLUG = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")      # a region or a size of the platform
+CLOUD_TIMES = (1577836800, 4102444800)                      # an `at` of 2020 to 2100, in whole Unix seconds
+CLOUD_TOKEN = re.compile(r"[A-Za-z0-9_-]{32,128}")
+CLOUD_URL_PATH = re.compile(r"/[A-Za-z0-9._~/-]{1,2047}")
+CLOUD_CN = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")         # cloud_hub.DEVICE_CN
+CLOUD_IFACE = re.compile(r"[A-Za-z0-9_.:-]{1,15}")          # a network interface's name (IFNAMSIZ)
+CLOUD_FILE_PATH = re.compile(r"/[A-Za-z0-9._/-]{1,240}")    # a path that a unit's line names
+CLOUD_HEX64 = re.compile(r"[0-9a-f]{64}")
+CLOUD_REVOKED_END = "# end"
+CLOUD_RFC1918 = tuple(ipaddress.IPv4Network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+# cloud_hub._OPENSSL_CANDIDATES, in its order; then the openssl of PATH
+CLOUD_OPENSSL = ("/opt/homebrew/opt/openssl@3/bin/openssl", "/usr/local/opt/openssl@3/bin/openssl",
+                 "/usr/bin/openssl", "/bin/openssl")
+# The DER head of a P-256 public key: id-ecPublicKey, prime256v1, and a BIT STRING of 66 bytes (vault._P256_HEAD).
+P256_HEAD = bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d030107034200")
+CLOUD_HOLD_TEXT = ("// Founderizer Cloud (hubsetup.py cloud-first-boot): no restart after updates in the hub's\n"
+                   "// first hour, while the owner's launch windows are open (C-S3). Root's maintenance and its\n"
+                   "// daily certificate timer remove this file after that hour.\n"
+                   "Unattended-Upgrade::Automatic-Reboot \"false\";\n")
+
+
+def cloud_account(name):
+    """(uid, gid) of an OS user: its own uid and the gid of its primary group. Stop when there is no such user."""
+    try:
+        info = pwd.getpwnam(name)
+    except KeyError:
+        raise Stop(f"there is no user {name} on this machine.") from None
+    return info.pw_uid, info.pw_gid
+
+
+def cloud_read(path, most=CLOUD_FILE_MOST):
+    """The bytes of one regular file, read with no link followed and at most `most` of them: root reads files in
+    folders of the hub's user here, and a link there must not lead it to a file of its own. OSError otherwise."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", path)
+        data = b""
+        while len(data) <= most:
+            chunk = os.read(fd, most + 1 - len(data))
+            if not chunk:
+                break
+            data += chunk
+    finally:
+        os.close(fd)
+    if len(data) > most:
+        raise OSError(errno.EFBIG, f"more than {most} bytes", path)
+    return data
+
+
+def cloud_openssl(candidates=CLOUD_OPENSSL, which=shutil.which):
+    """The OpenSSL program of the Hub CA's steps: the first of cloud_hub.py's own places, then the openssl of PATH,
+    whose `version` names OpenSSL 3 or later. LibreSSL and an OpenSSL before 3 are refused, as cloud_hub.py refuses
+    them for each signature: their x509 has no `-copy_extensions none`, which keeps a CSR's own extensions out of a
+    certificate. Stop when this machine has none."""
+    places = list(candidates)
+    found = which("openssl")
+    if found and found not in places:
+        places.append(found)
+    for path in places:
+        if not (os.path.isfile(path) and os.access(path, os.X_OK)):
+            continue
+        try:
+            done = subprocess.run([path, "version"], capture_output=True, timeout=10, stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        lines = (done.stdout + done.stderr).decode("utf-8", "replace").strip().splitlines()
+        line = lines[0] if done.returncode == 0 and lines else ""
+        major = re.search(r"\bopenssl\s+(\d+)\.", line, re.IGNORECASE)
+        if major and int(major.group(1)) >= 3 and "libressl" not in line.lower():
+            return path
+    raise Stop("this machine has no OpenSSL 3 or later (LibreSSL is not taken), so no certificate of the fleet can "
+               "be made.")
+
+
+def _ssl(openssl, *args, data=None, timeout=60):
+    """What openssl prints for these arguments; Stop with its own words when it fails."""
+    given = {"input": data} if data is not None else {"stdin": subprocess.DEVNULL}
+    try:
+        done = subprocess.run([openssl, *args], capture_output=True, timeout=timeout, **given)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise Stop(f"openssl {args[0]} could not run: {e}") from None
+    if done.returncode != 0:
+        raise Stop(f"openssl {args[0]} failed: {one_line(done.stderr.decode('utf-8', 'replace'), 300)}")
+    return done.stdout
+
+
+def _der(data, pos, tag=None):
+    """One definite-length DER element at `pos`: (its tag, the start of its value, its end), as cloud_gate.py and
+    cloud_hub.py read one. ValueError for anything else."""
+    if pos + 2 > len(data):
+        raise ValueError("truncated DER")
+    if tag is not None and data[pos] != tag:
+        raise ValueError(f"DER tag 0x{data[pos]:02x} where 0x{tag:02x} belongs")
+    first = data[pos + 1]
+    if first < 0x80:
+        length, start = first, pos + 2
+    elif first == 0x80:
+        raise ValueError("indefinite DER length")
+    else:
+        size = first & 0x7F
+        if size > 4 or pos + 2 + size > len(data):
+            raise ValueError("invalid DER length")
+        length, start = int.from_bytes(data[pos + 2:pos + 2 + size], "big"), pos + 2 + size
+    if start + length > len(data):
+        raise ValueError("truncated DER")
+    return data[pos], start, start + length
+
+
+def cloud_tbs_sha256(cert_der):
+    """A certificate's name in revoked.txt, in the hub's records and in the gate's headers: the SHA-256 of its signed
+    tbsCertificate, which an ECDSA signature's s -> n - s does not change (cloud_gate.tbs_sha256, byte for byte)."""
+    _tag, outer, end = _der(cert_der, 0, 0x30)
+    if end != len(cert_der):
+        raise ValueError("bytes after the certificate")
+    _tag, _start, tbs_end = _der(cert_der, outer, 0x30)
+    return hashlib.sha256(cert_der[outer:tbs_end]).hexdigest()
+
+
+def _tbs_parts(cert_der):
+    """(validity, subjectPublicKeyInfo) of a certificate, each as its whole DER element."""
+    _tag, outer, end = _der(cert_der, 0, 0x30)
+    if end != len(cert_der):
+        raise ValueError("bytes after the certificate")
+    _tag, pos, tbs_end = _der(cert_der, outer, 0x30)
+    if pos < tbs_end and cert_der[pos] == 0xA0:     # [0] version
+        pos = _der(cert_der, pos)[2]
+    for _ in range(3):                              # serialNumber, signature, issuer
+        pos = _der(cert_der, pos)[2]
+    validity_end = _der(cert_der, pos, 0x30)[2]
+    subject_end = _der(cert_der, validity_end, 0x30)[2]
+    spki_end = _der(cert_der, subject_end, 0x30)[2]
+    if spki_end > tbs_end:
+        raise ValueError("a certificate's fields run past its tbsCertificate")
+    return cert_der[pos:validity_end], cert_der[subject_end:spki_end]
+
+
+def _der_time(data, pos):
+    """(Unix seconds, the end) of a UTCTime or a GeneralizedTime in its Z form at `pos`."""
+    tag, start, end = _der(data, pos)
+    text = data[start:end].decode("ascii")
+    if tag == 0x17 and re.fullmatch(r"[0-9]{12}Z", text):
+        year, rest = int(text[:2]), text[2:]
+        year += 1900 if year >= 50 else 2000        # RFC 5280 4.1.2.5.1
+    elif tag == 0x18 and re.fullmatch(r"[0-9]{14}Z", text):
+        year, rest = int(text[:4]), text[4:]
+    else:
+        raise ValueError("not a time of a certificate")
+    month, day, hour, minute, second = (int(rest[i:i + 2]) for i in range(0, 10, 2))
+    moment = datetime.datetime(year, month, day, hour, minute, second, tzinfo=datetime.timezone.utc)
+    return int(moment.timestamp()), end
+
+
+def cert_validity(cert_der):
+    """(notBefore, notAfter) of a certificate, in Unix seconds."""
+    validity, _spki = _tbs_parts(cert_der)
+    _tag, start, end = _der(validity, 0, 0x30)
+    not_before, pos = _der_time(validity, start)
+    not_after, pos = _der_time(validity, pos)
+    if pos != end:
+        raise ValueError("more than two times in a certificate's validity")
+    return not_before, not_after
+
+
+def _pem(text, label, most=CLOUD_FILE_MOST):
+    """The DER bytes of a text that is exactly one PEM block of this label, with nothing else in it but blank space."""
+    if not isinstance(text, str) or not text.isascii() or len(text) > most:
+        raise ValueError(f"not one {label} in PEM")
+    found = re.fullmatch(r"\s*-----BEGIN %s-----\r?\n([A-Za-z0-9+/=\r\n]+?)-----END %s-----\s*" % (label, label), text)
+    if not found:
+        raise ValueError(f"not one {label} in PEM")
+    return base64.b64decode("".join(found.group(1).split()), validate=True)
+
+
+def _pem_text(der, label):
+    """DER bytes as one PEM block, in lines of 64 characters."""
+    body = base64.b64encode(der).decode("ascii")
+    return (f"-----BEGIN {label}-----\n" + "\n".join(body[i:i + 64] for i in range(0, len(body), 64))
+            + f"\n-----END {label}-----\n")
+
+
+def p256_spki(spki):
+    """A DER SubjectPublicKeyInfo that is one P-256 key as an uncompressed point of the curve (the rule of
+    cloud_hub.verify_csr_p256_spki and of the platform for a CSR); ValueError for any other key."""
+    head = len(P256_HEAD)
+    if len(spki) != head + 65 or not spki.startswith(P256_HEAD) or spki[head] != 4:
+        raise ValueError("not a P-256 public key")
+    if not vault.on_curve((int.from_bytes(spki[head + 1:head + 33], "big"),
+                           int.from_bytes(spki[head + 33:head + 65], "big"))):
+        raise ValueError("a P-256 key that is not a point of the curve")
+    return spki
+
+
+def csr_spki(csr_der):
+    """The DER SubjectPublicKeyInfo of a PKCS#10 request: the bytes whose SHA-256 the owner's create statement names
+    (csr_sha256, CONTRACTS.md). ValueError unless it is one P-256 key (p256_spki)."""
+    _tag, outer, end = _der(csr_der, 0, 0x30)
+    if end != len(csr_der):
+        raise ValueError("bytes after the CSR")
+    _tag, info, info_end = _der(csr_der, outer, 0x30)
+    pos = _der(csr_der, info, 0x02)[2]              # version
+    pos = _der(csr_der, pos, 0x30)[2]               # subject
+    spki_end = _der(csr_der, pos, 0x30)[2]          # subjectPKInfo
+    if spki_end > info_end:
+        raise ValueError("a CSR's key runs past its request info")
+    return p256_spki(csr_der[pos:spki_end])
+
+
+def cloud_csr(csr_pem, openssl):
+    """(DER, the SHA-256 of its SubjectPublicKeyInfo) of a device's CSR, after its own checks: one PEM block of at most
+    16 KiB, a P-256 key, and its signature by that key (`openssl req -verify`, read as cloud_hub._verify_csr_pop reads
+    it). Stop for anything else."""
+    try:
+        der = _pem(csr_pem, "CERTIFICATE REQUEST", CLOUD_CSR_MOST)
+        spki = csr_spki(der)
+    except (ValueError, TypeError):
+        raise Stop("the CSR is not one PEM certificate request of a P-256 key.") from None
+    with tempfile.TemporaryDirectory(prefix="founderizer-cloud-csr-") as work:
+        path = os.path.join(work, "device.csr")
+        with open(path, "w", encoding="ascii") as f:
+            f.write(_pem_text(der, "CERTIFICATE REQUEST"))
+        try:
+            done = subprocess.run([openssl, "req", "-in", path, "-verify", "-noout"], capture_output=True, timeout=30,
+                                  stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError) as e:
+            raise Stop(f"openssl req could not run: {e}") from None
+    said = (done.stdout + b"\n" + done.stderr).decode("utf-8", "replace").lower()
+    if done.returncode != 0 or "verify ok" not in said or any(w in said for w in ("does not match", "did not match",
+                                                                                 "failure")):
+        raise Stop("the CSR's own signature does not verify: the key in it did not sign it.")
+    return der, hashlib.sha256(spki).hexdigest()
+
+
+def _once(pairs):
+    """json.loads' object_pairs_hook that refuses a key that comes twice."""
+    if len({key for key, _ in pairs}) != len(pairs):
+        raise ValueError("a key twice")
+    return dict(pairs)
+
+
+def cloud_statement(text, fleet):
+    """The owner's create statement as a dict (CONTRACTS.md, "The owner's statements"): the canonical text
+    (vault.canonical, the bytes that the owner's app signs) of exactly its eight keys, with v 1, its kind, this
+    fleet, two SHA-256 values in lowercase hex, a region and a size, and an `at` in whole seconds between 2020 and
+    2100. Stop for anything else."""
+    try:
+        statement = json.loads(text, object_pairs_hook=_once) if isinstance(text, str) and len(text) <= 4096 else None
+    except (ValueError, RecursionError):
+        statement = None
+    if not isinstance(statement, dict) or set(statement) != CLOUD_CREATE_KEYS or vault.canonical(statement) != text:
+        raise Stop("the owner's create statement is not the canonical text of its eight keys.")
+    if type(statement["v"]) is not int or statement["v"] != 1 or statement["kind"] != "cloud-create" \
+            or statement["fleet"] != fleet:
+        raise Stop("the owner's create statement is not a cloud-create statement of version 1 for this fleet.")
+    if not all(isinstance(statement[k], str) and CLOUD_HEX64.fullmatch(statement[k])
+               for k in ("csr_sha256", "owner_key_sha256")):
+        raise Stop("the owner's create statement names no SHA-256 in lowercase hex for csr_sha256 or owner_key_sha256.")
+    if not all(isinstance(statement[k], str) and CLOUD_SLUG.fullmatch(statement[k]) for k in ("region", "size")):
+        raise Stop("the owner's create statement names no region or no size of the platform.")
+    if type(statement["at"]) is not int or not CLOUD_TIMES[0] <= statement["at"] <= CLOUD_TIMES[1]:
+        raise Stop("the owner's create statement's time is no whole number of seconds between 2020 and 2100.")
+    return statement
+
+
+def cloud_signed(text, signature, owner_key):
+    """Stop unless the owner's P-256 key signed exactly these bytes, by the central vault's own two checks
+    (vault.owner_signed_twice): its ECDSA, and this machine's OpenSSL."""
+    said = vault.owner_signed_twice({"owner_keys": [owner_key]}, text, signature)
+    if said is None:
+        raise Stop("this machine's OpenSSL could not be asked about the owner's signature: run this again.")
+    if said is not True:
+        raise Stop("the owner's key did not sign the create statement, so nothing was made.")
+
+
+def cloud_name(value, what="hub_hostname"):
+    """A full DNS name in lowercase, as the gate takes one for --name."""
+    if not isinstance(value, str) or len(value) > 253 or "." not in value or not hub.HOST_NAME.fullmatch(value):
+        raise Stop(f"{what} is not a full DNS name in lowercase: {value!r}.")
+    return value
+
+
+def cloud_range(cidr):
+    """The fleet's private range: an IPv4 range of RFC 1918 from /16 to /28, in its one written form."""
+    try:
+        net = ipaddress.IPv4Network(cidr) if isinstance(cidr, str) else None
+    except ValueError:
+        net = None
+    if net is None or str(net) != cidr or not 16 <= net.prefixlen <= 28 \
+            or not any(net.subnet_of(one) for one in CLOUD_RFC1918):
+        raise Stop(f"the fleet's private range is an IPv4 range of RFC 1918 from /16 to /28, not {cidr!r}.")
+    return net
+
+
+def cloud_private_ip(address, cidr=None):
+    """A private address in its one dotted form: of RFC 1918, and a host of `cidr` when it is given."""
+    try:
+        ip = ipaddress.IPv4Address(address) if isinstance(address, str) else None
+    except ValueError:
+        ip = None
+    net = cloud_range(cidr) if cidr is not None else None
+    if ip is None or str(ip) != address or not any(ip in one for one in CLOUD_RFC1918) \
+            or (net is not None and (ip not in net or ip in (net.network_address, net.broadcast_address))):
+        raise Stop(f"{address!r} is not a private address in its one dotted form"
+                   + (f" of a host in {cidr}." if cidr else "."))
+    return address
+
+
+def cloud_callback_url(url):
+    """https://<a full DNS name>/<a path>, with no port, no user, no query and no fragment: the one place that the
+    callback token goes to."""
+    try:
+        parts = urllib.parse.urlsplit(url) if isinstance(url, str) and url.isascii() and len(url) <= 2048 else None
+    except ValueError:
+        parts = None
+    if parts is None or parts.scheme != "https" or parts.query or parts.fragment or "?" in url or "#" in url \
+            or parts.netloc != parts.hostname or not CLOUD_URL_PATH.fullmatch(parts.path or ""):
+        raise Stop("callback_url is https://<the platform's name>/<a path>, with no port, user, query or fragment.")
+    cloud_name(parts.hostname, "callback_url's host")
+    return url
+
+
+def cloud_payload(raw):
+    """The first boot's user data (first-boot.json), checked whole before anything is made: cloud_control's keys
+    (C3's userdata.ts writes the same), each once and no other, v 1, the fleet's id, the hub's name, the private
+    range and the hub's address in it, the owner's create statement for this fleet (cloud_statement), the signature's
+    and the owner key's form, the CSR's text, the callback's address, and its token while the platform has not taken
+    the certificates (the first boot takes the token out after that). The values in one form; Stop otherwise."""
+    try:
+        values = json.loads(raw, object_pairs_hook=_once)
+    except (ValueError, RecursionError):
+        values = None
+    if not isinstance(values, dict):
+        raise Stop("the first boot's file is not one JSON object.")
+    unknown = sorted(set(values) - CLOUD_PAYLOAD_KEYS)
+    if unknown:
+        raise Stop(f"the first boot's file has a key that the first boot does not know: {unknown[0]!r}.")
+    missing = sorted(CLOUD_PAYLOAD_KEYS - {"callback_token"} - set(values))
+    if missing:
+        raise Stop(f"the first boot's file has no {', '.join(missing)}.")
+    if type(values["v"]) is not int or values["v"] != 1:
+        raise Stop("the first boot's file is not of version 1.")
+    fleet = values["fleet_id"]
+    if not isinstance(fleet, str) or not FLEET_ID.fullmatch(fleet):
+        raise Stop("the first boot's fleet_id is not 16 lowercase hex characters.")
+    cloud_range(values["private_cidr"])
+    cloud_private_ip(values["hub_private_ip"], values["private_cidr"])
+    try:
+        vault.owner_key(values["owner_p256_pub"])
+    except (ValueError, TypeError):
+        raise Stop("the first boot's owner key is not the base64 of a 65-byte P-256 point of the curve.") from None
+    if not isinstance(values["create_signature"], str) or not values["create_signature"]:
+        raise Stop("the first boot's file has no signature of the create statement.")
+    token = values.get("callback_token")
+    if token is not None and (not isinstance(token, str) or not CLOUD_TOKEN.fullmatch(token)):
+        raise Stop("the first boot's callback token is not 32 to 128 URL-safe characters.")
+    if not isinstance(values["first_owner_csr_pem"], str):
+        raise Stop("the first boot's file has no CSR of the first owner device.")
+    return {"fleet_id": fleet, "hub_hostname": cloud_name(values["hub_hostname"]),
+            "private_cidr": values["private_cidr"], "hub_private_ip": values["hub_private_ip"],
+            "statement_text": values["create_statement"],
+            "statement": cloud_statement(values["create_statement"], fleet),
+            "signature": values["create_signature"], "owner_p256_pub": values["owner_p256_pub"],
+            "csr_pem": values["first_owner_csr_pem"], "callback_url": cloud_callback_url(values["callback_url"]),
+            "callback_token": token}
+
+
+def cloud_clock(at, *, synced=None, run=None, now=time.time, clock=time.monotonic, sleep=time.sleep,
+                wait=CLOUD_CLOCK_WAIT):
+    """The clock before the Hub CA (C-S4): the CA's certificates start at this clock's time, and the central vault
+    refuses a launch statement that is more than 300 seconds ahead of it. So the first boot waits up to `wait` seconds
+    for network time (timedatectl's NTPSynchronized); when that does not come, it goes on only with a clock in the
+    window of the owner's statement: not behind it by more than CLOUD_CLOCK_SLACK seconds, and not ahead of it by more
+    than CLOUD_CLOCK_AHEAD (C2a-S2), so a clock hours or years ahead never makes the 10-year CA. Returns how the clock
+    was taken; Stop when neither holds, before any certificate, and a run again waits again."""
+    run = run or _shell
+    synced = synced or (lambda: run("timedatectl show -p NTPSynchronized --value", timeout=10)[1].strip() == "yes")
+    start = clock()
+    while True:
+        if synced():
+            return "it follows network time"
+        if clock() - start >= wait:
+            break
+        sleep(2)
+    if at - CLOUD_CLOCK_SLACK <= now() <= at + CLOUD_CLOCK_AHEAD:
+        return f"no network time after {wait} seconds, and it is in the window of the owner's statement"
+    side = "behind" if now() < at - CLOUD_CLOCK_SLACK else "ahead of"
+    raise Stop(f"this server's clock is {side} the owner's statement by more than its window ({CLOUD_CLOCK_SLACK} "
+               f"seconds behind to {CLOUD_CLOCK_AHEAD} ahead), and network time did not come in {wait} seconds: no "
+               f"certificate is made with it. Run this again.")
+
+
+def cloud_put(path, text, mode, owner=None):
+    """The whole file at once, as root, also in a folder that the hub's user can write (C2a-S1): a new file beside it
+    that this call alone made (O_CREAT, O_EXCL and O_NOFOLLOW), its mode and owner ((uid, gid)) set on its open
+    descriptor, never by its name, and then renamed over the file. A link that the hub's user puts at the new name
+    gets no mode and no owner of root's: at most it is renamed, a change that this user could make in its own folder
+    anyway."""
+    folder, name = os.path.split(path)
+    data = text if isinstance(text, bytes) else text.encode("utf-8")
+    temp = os.path.join(folder, f".{name}.{secrets.token_hex(8)}")
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view):]
+            os.fchmod(fd, mode)
+            if owner is not None:
+                os.fchown(fd, owner[0], owner[1])
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(temp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temp)
+        raise
+
+
+@contextlib.contextmanager
+def cloud_setup_lock(root, owner, what):
+    """One root step of a cloud hub at a time (C2a-M2, LOW 10): a first boot, a reclaim and root's maintenance each
+    hold the flock of CLOUD_SETUP_LOCK, in root's own folder of /run (700), which the hub's user cannot open. A step
+    that finds it held changes nothing and says so: the step that holds it finishes the work."""
+    _folder(root + CLOUD_ROOT_RUN, 0o700, owner)
+    fd = os.open(root + CLOUD_SETUP_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Stop(f"another first boot, reclaim or maintenance of this cloud hub runs now, so {what} changed "
+                       f"nothing. Run it again when that one has ended.") from None
+        yield
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def cloud_revoked_lock(path, owner=None, wait=CLOUD_LOCK_WAIT, clock=time.monotonic, sleep=time.sleep):
+    """revoked.txt's shared lock (C2a-M2): an exclusive flock of CLOUD_REVOKED_LOCK around each read and write of
+    revoked.txt, by root here and by the hub's writer (hub.py), so neither writes over the other's digests. The file
+    is in the hub's user's folder, so it is opened with no link followed and must be a plain file with one name; root
+    makes it as the hub's user's (`owner`, mode 660). Root waits `wait` seconds at most: a process of the hub's user
+    that holds it for ever stops the step, which changed nothing."""
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o660)
+    except OSError as e:
+        raise Stop(f"the lock of revoked.txt ({path}) cannot be opened: {e}. Nothing was revoked.") from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise Stop(f"{path} is not a plain file of its own, so nothing was revoked.")
+        if owner is not None and info.st_uid == 0 and (info.st_uid, info.st_gid) != tuple(owner):
+            os.fchown(fd, owner[0], owner[1])           # made by this call: it is the hub's user's lock as well
+            os.fchmod(fd, 0o660)
+        end = clock() + wait
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if clock() >= end:
+                    raise Stop(f"another process holds the lock of revoked.txt ({path}) for more than {wait} "
+                               f"seconds, so nothing was revoked. Run this again.") from None
+                sleep(0.5)
+        yield
+    finally:
+        os.close(fd)
+
+
+def cloud_hold_until(root=""):
+    """The end of the first hour's restart hold in Unix seconds, or None when there is no mark of one."""
+    try:
+        text = cloud_read(root + CLOUD_NO_REBOOT, 64).decode("ascii").strip()
+    except (OSError, UnicodeError):
+        return None
+    return int(text) if re.fullmatch(r"[0-9]{1,12}", text) else None
+
+
+def cloud_reboot_hold(root="", now=time.time, hold=CLOUD_HOLD, owner=None):
+    """No restart of the hub after its updates in its first hour (C-S3): a restart closes each launch window that the
+    owner's app opened for new servers. The mark (CLOUD_NO_REBOOT, in root's own folder of /run, 600: the hub's
+    user can neither end the hold nor make it last) holds the hour's end, at most `hold` seconds from now (C2a-S8),
+    and the apt file sets unattended-upgrades' own restart off, after every other file of apt (99), until root's
+    maintenance or the daily certificate timer removes it (cloud_reboot_release). Only a first boot whose platform
+    has not taken the certificates yet arms it. Returns the hold's end."""
+    until = int(now()) + hold
+    _folder(root + CLOUD_ROOT_RUN, 0o700, owner)
+    cloud_put(root + CLOUD_NO_REBOOT, f"{until}\n", 0o600, owner)
+    os.makedirs(os.path.dirname(root + CLOUD_REBOOT_HOLD), exist_ok=True)      # apt's, on each server
+    cloud_put(root + CLOUD_REBOOT_HOLD, CLOUD_HOLD_TEXT, 0o644, owner)
+    return until
+
+
+def cloud_reboot_release(root="", now=time.time, hold=CLOUD_HOLD):
+    """Root's maintenance (maintain_machine) and the daily certificate timer (cloud-renew-cert): the hold's apt file
+    and its mark go once its hour has passed, once the mark is gone (/run is empty after a restart, so the hold has
+    ended), and for a mark that is not one (more than `hold` seconds ahead). None when there is no hold here or it
+    still holds."""
+    until = cloud_hold_until(root)
+    held = until is not None and now() < until <= now() + hold
+    if held:
+        return None
+    if until is not None or os.path.lexists(root + CLOUD_NO_REBOOT):
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(root + CLOUD_NO_REBOOT)
+    if not os.path.lexists(root + CLOUD_REBOOT_HOLD):
+        return None
+    os.remove(root + CLOUD_REBOOT_HOLD)
+    return "the hub restarts after its updates again, as its system's settings say: its first hour has passed"
+
+
+def cloud_user_script(hub_user):
+    """The gate's group and user (a system user with no login, no shell and no home, as the connect gate's), and the
+    hub's own user where it is not there yet, as hub.sh makes it: a locked password, no sudo, and its services after
+    logout. Each line is safe to run again."""
+    return ("getent group %(g)s >/dev/null 2>&1 || groupadd --system %(g)s\n"
+            "id -u %(g)s >/dev/null 2>&1 || useradd --system --gid %(g)s --no-create-home --home-dir /nonexistent "
+            "--shell /usr/sbin/nologin %(g)s\n"
+            "id -u %(h)s >/dev/null 2>&1 || useradd --create-home --shell /bin/bash --user-group %(h)s\n"
+            "passwd -l %(h)s >/dev/null\n"
+            "chmod 700 \"$(getent passwd %(h)s | cut -d: -f6)\"\n"
+            "for g in sudo admin wheel; do gpasswd -d %(h)s \"$g\" >/dev/null 2>&1 || true; done\n"
+            "loginctl enable-linger %(h)s\n") % {"g": CLOUD_GATE_USER, "h": shlex.quote(hub_user)}
+
+
+def _folder(path, mode, owner=None):
+    """A folder at path that is a folder itself (never a link), with this mode and owner ((uid, gid)), each set on
+    the folder's own descriptor (C2a-S1): a link that the hub's user puts in its place between a read and a change
+    never leads root's change to another folder."""
+    with contextlib.suppress(FileExistsError):      # a file or a link there: the open below refuses it
+        os.makedirs(path, mode=mode, exist_ok=True)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        raise Stop(f"{path} is not a folder.") from None
+    try:
+        if owner is not None:
+            os.fchown(fd, owner[0], owner[1])
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+
+
+def render_cloud_tmpfiles(hub_user="fleet", group=CLOUD_GATE_USER):
+    """systemd-tmpfiles' line of the hub's socket folder, made at each start of the server: the hub's user makes
+    hub.sock in it, and the gate's group may only reach it; the setgid bit gives the socket that group."""
+    if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", hub_user) or not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", group):
+        raise Stop(f"{hub_user!r} or {group!r} is no name of an OS user.")
+    return ("# Founderizer Cloud (hubsetup.py cloud-first-boot): the folder of the hub's socket\n"
+            f"d {CLOUD_RUN} 2750 {hub_user} {group} -\n")
+
+
+def render_cloud_gate_unit(*, hostname, cert_path, key_path, ca_path, revoked_path, listen_ip, port=CLOUD_PORT,
+                           socket_path=CLOUD_SOCKET, gate_script=CLOUD_GATE_PROGRAM, user=CLOUD_GATE_USER,
+                           group=CLOUD_GATE_USER):
+    """The gate's service (C-M7), on the connect gate's pattern: its own user, never root; `python3 -I` on a program
+    of root's; the one right to listen on port 443 (AmbientCapabilities, which a user that is not root needs, and the
+    same in CapabilityBoundingSet, which only limits); the whole system read-only, no home and no devices; the system
+    calls of a service alone, of this machine's own architecture, and no memory that is both written and run (C2a
+    LOW 4); and every value as its own flag, with no file of settings (C-S14). The socket's folder and revoked.txt are
+    under /run and /var/lib, because ProtectHome=yes hides /home from it."""
+    cloud_name(hostname)
+    for path in (cert_path, key_path, ca_path, revoked_path, socket_path, gate_script):
+        if not isinstance(path, str) or not CLOUD_FILE_PATH.fullmatch(path) or "/../" in path + "/":
+            raise Stop(f"{path!r} is not a plain absolute path for the gate's service.")
+    try:
+        ip = ipaddress.ip_address(listen_ip)
+    except ValueError:
+        raise Stop(f"the gate's address {listen_ip!r} is not an IP address.") from None
+    if str(ip) != listen_ip or isinstance(port, bool) or not isinstance(port, int) or not 0 < port < 65536:
+        raise Stop(f"the gate listens on one IP address in its one form and one port, not {listen_ip!r}:{port!r}.")
+    if not all(isinstance(n, str) and re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", n) and n != "root"
+               for n in (user, group)):
+        raise Stop("the gate runs as a user of its own, never as root.")
+    return f"""[Unit]
+Description=Founderizer Cloud gate (TLS 1.3 with client certificates, to the hub's own socket)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User={user}
+Group={group}
+ExecStart=/usr/bin/python3 -I {gate_script} --name {hostname} --cert {cert_path} --key {key_path} --ca {ca_path} \
+--revoked {revoked_path} --listen {listen_ip} --port {port} --socket {socket_path}
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+MemoryDenyWriteExecute=yes
+LockPersonality=yes
+RestrictSUIDSGID=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ReadOnlyPaths={CLOUD_ETC} {CLOUD_STATE} {CLOUD_GATE_LIB}
+LimitCORE=0
+ProtectProc=invisible
+ProcSubset=pid
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def render_cloud_cert_renew_units(kit=ROOT_KIT):
+    """(service, timer) of the server certificate's renewal (C-M10): once a day, as root, `cloud-renew-cert` from
+    root's own clone, which renews at two thirds of the certificate's life and starts the gate again, and ends the
+    first hour's restart hold (C2a-S8)."""
+    cloud_kit_path(kit)
+    service = f"""[Unit]
+Description=Founderizer Cloud: renew the gate's server certificate at two thirds of its life
+ConditionPathExists={CLOUD_HUB}
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I {kit}/hubsetup.py cloud-renew-cert
+"""
+    timer = """[Unit]
+Description=Founderizer Cloud: renew the gate's server certificate, once a day
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+"""
+    return service, timer
+
+
+def render_cloud_maintain_units(kit=ROOT_KIT):
+    """(service, timer) of root's maintenance of a cloud hub (C2a-M5, C-M9): a cloud hub has no door, so ops-root's
+    timer never runs maintain_machine there. Every 15 minutes, as root, `cloud-maintain` from root's own clone:
+    root's clone takes the hub's signed release, then the central vault, the gate (maintain_cloud_gate) and the end of
+    the first hour's restart hold, as on every hub (maintain_machine)."""
+    cloud_kit_path(kit)
+    service = f"""[Unit]
+Description=Founderizer Cloud: root's maintenance of the hub (its signed release, the central vault and the gate)
+ConditionPathExists={CLOUD_HUB}
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I {kit}/hubsetup.py cloud-maintain
+# above the central vault's two root steps of 15 minutes each (maintain_central_vault), as ops-root's timer
+TimeoutStartSec=40min
+"""
+    timer = """[Unit]
+Description=Founderizer Cloud: root's maintenance of the hub, every 15 minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitInactiveSec=15min
+
+[Install]
+WantedBy=timers.target
+"""
+    return service, timer
+
+
+def cloud_kit_path(kit):
+    """A clone's folder as a unit's line names it: a plain absolute path (CLOUD_FILE_PATH), never a word more."""
+    if not isinstance(kit, str) or not CLOUD_FILE_PATH.fullmatch(kit) or "/../" in kit + "/" or "/./" in kit + "/":
+        raise Stop(f"{kit!r} is not a plain absolute path of a clone of root's.")
+    return kit
+
+
+def cloud_own_tree(kit, alone=None):
+    """Stop unless the tree that this program runs from is root's alone (roots_alone) and a plain path (C2a-S3): a
+    cloud hub's root steps install vault.py and cloud_gate.py from it and import hub.py from it, so a tree that
+    another user can change would give that user root. Asked before anything is read from it."""
+    cloud_kit_path(kit)
+    if not (alone or roots_alone)(kit):
+        raise Stop(f"this program's tree {kit} is not root's alone (each file and each folder above it root's, with no "
+                   f"write for anyone else and no link), so no root step runs from it.")
+    return kit
+
+
+def cloud_root_kit(kit, root_kit=ROOT_KIT, *, git=None, own=None, alone=None):
+    """Root's own clone (ROOT_KIT) on a cloud hub (C2a-M5): its gate program, its renewal timer, its maintenance
+    timer and the central vault's program come from there, and root's maintenance moves it to each signed release
+    (maintain_central_vault, kit-clone). The first boot runs from the provisioner's clone of a signed release, so it
+    makes root's clone from its own tree at that tree's commit (kit_first), with nothing from the network. A clone that
+    is there stays, when it is root's alone. Returns "there" or "made"; Stop for a clone that is not root's alone."""
+    alone = alone or roots_alone
+    cloud_kit_path(root_kit)
+    if os.path.realpath(kit) == os.path.realpath(root_kit) or os.path.lexists(root_kit):
+        if not (_is_folder(os.path.join(root_kit, ".git")) and alone(root_kit)):
+            raise Stop(f"root's own clone {root_kit} is not a clone that root alone can write: remove it, and run this "
+                       f"again.")
+        return "there"
+    git = git or git_root
+    commit = installer_commit(os.path.realpath(kit), git, alone)
+    if not commit:
+        raise Stop(f"this program's tree {kit} gives no clone of root's: it must be a git checkout with a commit that "
+                   f"root alone can write.")
+    kit_first(root_kit, os.path.realpath(kit), commit, releases.DEFAULT_UPSTREAM, git, own or give_to_root)
+    return "made"
+
+
+def cloud_ca(ca_dir, owner=None, openssl=None):
+    """The fleet's Hub CA in ca_dir, made once as cloud_hub.init_ca makes it: a P-256 key, CN founderizer-hub-ca,
+    CA:TRUE with pathlen:0 and keyCertSign and cRLSign, 3650 days; hub-ca.key 600 and hub-ca.crt 644 in a folder of
+    700, under init_ca's own lock. Then all of it is the hub's user's (owner: (uid, gid)), whose hub issues each
+    device's certificate with it. A folder with both files is kept, and one with only one of them stops, as init_ca
+    stops: a new CA would leave every certificate of the fleet without its CA. Returns "made" or "there"."""
+    key, crt = os.path.join(ca_dir, "hub-ca.key"), os.path.join(ca_dir, "hub-ca.crt")
+    _folder(ca_dir, 0o700)
+    lock = os.open(os.path.join(ca_dir, ".ca-init.lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                   0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(lock).st_mode) or os.fstat(lock).st_nlink != 1:
+            raise Stop(f"the Hub CA's lock in {ca_dir} is not a plain file of its own, so no CA is made.")
+        end = time.monotonic() + CLOUD_LOCK_WAIT     # the hub's user can hold it for ever (C2a LOW 10)
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= end:
+                    raise Stop(f"another process holds the Hub CA's lock in {ca_dir} for more than "
+                               f"{CLOUD_LOCK_WAIT} seconds. Run this again.") from None
+                time.sleep(0.5)
+        has_key, has_crt = os.path.lexists(key), os.path.lexists(crt)
+        if has_key != has_crt:
+            raise Stop(f"the Hub CA's folder {ca_dir} holds only one of hub-ca.key and hub-ca.crt, so no CA is made "
+                       f"again: a new CA would leave every certificate of the fleet without its CA.")
+        state = "there" if has_key else "made"
+        if state == "made":
+            openssl = openssl or cloud_openssl()
+            # made in a folder of root's own, and only then written into the hub's user's folder (cloud_put)
+            with tempfile.TemporaryDirectory(prefix="founderizer-cloud-ca-") as work:
+                conf, new_key, new_crt = (os.path.join(work, n) for n in ("ca.cnf", "hub-ca.key", "hub-ca.crt"))
+                with open(conf, "w", encoding="ascii") as f:
+                    f.write(f"[req]\nprompt = no\ndistinguished_name = dn\nx509_extensions = ext\n"
+                            f"[dn]\nCN = {CLOUD_CA_NAME}\n"
+                            f"[ext]\nbasicConstraints = critical,CA:TRUE,pathlen:0\n"
+                            f"keyUsage = critical,keyCertSign,cRLSign\n")
+                _ssl(openssl, "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", new_key)
+                _ssl(openssl, "req", "-x509", "-new", "-key", new_key, "-sha256", "-days", str(CLOUD_CA_DAYS),
+                     "-config", conf, "-out", new_crt)
+                # the key first, then the certificate, under the lock: never a torn pair
+                cloud_put(key, pathlib.Path(new_key).read_bytes(), 0o600, owner)
+                cloud_put(crt, pathlib.Path(new_crt).read_bytes(), 0o644, owner)
+        if owner is not None:
+            os.fchown(lock, owner[0], owner[1])
+            for one in (key, crt):
+                os.chown(one, owner[0], owner[1], follow_symlinks=False)
+        _folder(ca_dir, 0o700, owner)
+    finally:
+        os.close(lock)
+    return state
+
+
+def _cloud_sign(ca_dir, openssl, work, csr_path, cn, ext_text, days, purpose):
+    """The DER of a certificate of the Hub CA for this CSR, signed as cloud_hub.issue_device_cert signs one: a random
+    128-bit serial, the subject CN given and none of the CSR's, none of its extensions (-copy_extensions none),
+    SHA-256; then `openssl verify` for its purpose with the CA. The CA's two files are read into root's own folder
+    `work` first (cloud_read), so nothing in the hub's user's folder is used as it may change."""
+    ca_key, ca_crt, ext, out = (os.path.join(work, n) for n in ("ca.key", "ca.crt", "cert.ext", "cert.pem"))
+    try:
+        for source, target in (("hub-ca.key", ca_key), ("hub-ca.crt", ca_crt)):
+            put_file(target, cloud_read(os.path.join(ca_dir, source)), 0o600)
+    except OSError as e:
+        raise Stop(f"the Hub CA in {ca_dir} could not be read: {e}") from None
+    with open(ext, "w", encoding="ascii") as f:
+        f.write(ext_text)
+    _ssl(openssl, "x509", "-req", "-in", csr_path, "-CA", ca_crt, "-CAkey", ca_key,
+         "-set_serial", "0x" + secrets.token_hex(16), "-copy_extensions", "none", "-subj", f"/CN={cn}",
+         "-days", str(days), "-sha256", "-extfile", ext, "-out", out)
+    _ssl(openssl, "verify", "-CAfile", ca_crt, "-purpose", purpose, out)
+    try:
+        return _pem(pathlib.Path(out).read_text(encoding="ascii"), "CERTIFICATE")
+    except (OSError, ValueError, UnicodeError):
+        raise Stop("openssl x509 printed no certificate.") from None
+
+
+def issue_server_cert(ca_dir, hostname, out_cert, out_key, *, days=CLOUD_SERVER_DAYS, openssl=None, key_owner=None):
+    """The gate's TLS server certificate (C-M10): a new P-256 key, and a certificate of the Hub CA for the hub's name
+    with what Apple asks of each TLS server certificate, also of a private CA: the name in subjectAltName, the
+    extended key usage serverAuth, and at most 397 days (CLOUD_SERVER_MOST); CA:FALSE and digitalSignature, so it signs
+    nothing else. The key is written first and the certificate after it, each whole (put_file): the key with mode 640
+    and key_owner ((uid, gid): root and the gate's group), the certificate 644. Returns {"cert_pem", "tbs_sha256",
+    "not_after"}."""
+    cloud_name(hostname)
+    if isinstance(days, bool) or not isinstance(days, int) or not 1 <= days <= CLOUD_SERVER_MOST:
+        raise Stop(f"a server certificate lives 1 to {CLOUD_SERVER_MOST} days, not {days!r}.")
+    openssl = openssl or cloud_openssl()
+    with tempfile.TemporaryDirectory(prefix="founderizer-cloud-cert-") as work:
+        key, csr = os.path.join(work, "server.key"), os.path.join(work, "server.csr")
+        _ssl(openssl, "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", key)
+        _ssl(openssl, "req", "-new", "-key", key, "-subj", f"/CN={hostname}", "-out", csr)
+        der = _cloud_sign(ca_dir, openssl, work, csr, hostname,
+                          "basicConstraints = critical,CA:FALSE\nkeyUsage = critical,digitalSignature\n"
+                          f"extendedKeyUsage = serverAuth\nsubjectAltName = DNS:{hostname}\n", days, "sslserver")
+        key_pem = pathlib.Path(key).read_bytes()
+    cert_pem = _pem_text(der, "CERTIFICATE")
+    cloud_put(out_key, key_pem, 0o640, key_owner)
+    cloud_put(out_cert, cert_pem, 0o644)
+    return {"cert_pem": cert_pem, "tbs_sha256": cloud_tbs_sha256(der), "not_after": cert_validity(der)[1]}
+
+
+def cloud_owner_cert(ca_dir, csr_pem, cn, *, days=CLOUD_OWNER_DAYS, openssl=None):
+    """A device certificate of the Hub CA for a CSR, as cloud_hub.issue_device_cert makes it: CA:FALSE,
+    digitalSignature and clientAuth, each critical, the CN given and nothing of the CSR's own subject or extensions,
+    after the CSR's own checks (cloud_csr). {"cert_pem", "tbs_sha256", "cn", "not_after", "spki_sha256"}."""
+    if not isinstance(cn, str) or not CLOUD_CN.fullmatch(cn):
+        raise Stop(f"{cn!r} is not a device certificate's CN.")
+    openssl = openssl or cloud_openssl()
+    der, spki_sha256 = cloud_csr(csr_pem, openssl)
+    with tempfile.TemporaryDirectory(prefix="founderizer-cloud-owner-") as work:
+        csr = os.path.join(work, "device.csr")
+        with open(csr, "w", encoding="ascii") as f:
+            f.write(_pem_text(der, "CERTIFICATE REQUEST"))
+        cert = _cloud_sign(ca_dir, openssl, work, csr, cn,
+                           "basicConstraints = critical,CA:FALSE\nkeyUsage = critical,digitalSignature\n"
+                           "extendedKeyUsage = critical,clientAuth\n", days, "sslclient")
+    return {"cert_pem": _pem_text(cert, "CERTIFICATE"), "tbs_sha256": cloud_tbs_sha256(cert), "cn": cn,
+            "not_after": cert_validity(cert)[1], "spki_sha256": hashlib.sha256(_tbs_parts(cert)[1]).hexdigest()}
+
+
+def cert_needs_renewal(cert_pem_path, *, now_ts=None):
+    """True when the certificate at this path is two thirds through its life or past it (C-M10), and when it cannot be
+    read as one certificate with a life: a renewal then makes a good one."""
+    now_ts = time.time() if now_ts is None else now_ts
+    try:
+        not_before, not_after = cert_validity(_pem(cloud_read(cert_pem_path).decode("ascii"), "CERTIFICATE"))
+    except (OSError, ValueError, UnicodeError, OverflowError):
+        return True
+    if not_after <= not_before:
+        return True
+    return now_ts - not_before >= (not_after - not_before) * 2 / 3
+
+
+def cloud_server_holds(root, hostname, openssl, now_ts=None):
+    """True when the gate's server certificate needs nothing: not due (cert_needs_renewal), for the hub's name, of the
+    Hub CA of now for serverAuth, and the pair of the key beside it."""
+    cert, key = root + CLOUD_SERVER_CERT, root + CLOUD_SERVER_KEY
+    if cert_needs_renewal(cert, now_ts=now_ts):
+        return False
+    try:
+        der = _pem(cloud_read(cert).decode("ascii"), "CERTIFICATE")
+        theirs = _ssl(openssl, "pkey", "-in", key, "-pubout", "-outform", "DER")
+        _ssl(openssl, "verify", "-CAfile", root + CLOUD_GATE_CA, "-purpose", "sslserver", cert)
+        said = _ssl(openssl, "x509", "-noout", "-checkhost", hostname, "-in", cert).decode("utf-8", "replace")
+    except (OSError, ValueError, UnicodeError, Stop):
+        return False
+    return theirs == _tbs_parts(der)[1] and "does match" in said
+
+
+def cloud_hub_settings(root=""):
+    """hub.json as these steps read it again: None when this machine is no cloud hub; Stop when the file is there and
+    is not the settings of a cloud hub."""
+    try:
+        conf = json.loads(cloud_read(root + CLOUD_HUB), object_pairs_hook=_once)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, RecursionError) as e:
+        raise Stop(f"{CLOUD_HUB} cannot be read: {e}") from None
+    if not isinstance(conf, dict) or type(conf.get("v")) is not int or conf["v"] != 1 \
+            or conf.get("cloud_mode") is not True or not isinstance(conf.get("fleet_id"), str) \
+            or not FLEET_ID.fullmatch(conf["fleet_id"]):
+        raise Stop(f"{CLOUD_HUB} is not the settings of a cloud hub.")
+    cloud_name(conf.get("hub_hostname"))
+    return conf
+
+
+def cloud_hub_text(p, gate_uid, listen):
+    """hub.json (C-M8), whose form is frozen in lanes/cloud-bootstrap.md: the hub reads its cloud settings from this
+    file of root's at its start, so its own unit stays `python3 -m hub`, and `fleet.py service hub` or
+    unit_follows_code never takes them away. socket_mode is an integer (0o660, 432), as hub.py takes it (C2a-S7);
+    git_daemon false: the hub serves its code over its own port with a key only (C-S6). listen is the gate's public
+    address, which root's maintenance reads to write the gate's unit again (C2a-S4); revoked_lock is the flock that
+    each writer of revoked.txt holds, and bootstrap_owner the owner that the hub takes at its start."""
+    return json.dumps({"v": 1, "cloud_mode": True, "fleet_id": p["fleet_id"], "hub_hostname": p["hub_hostname"],
+                       "private_cidr": p["private_cidr"], "hub_private_ip": p["hub_private_ip"],
+                       "socket": CLOUD_SOCKET, "socket_mode": CLOUD_SOCKET_MODE, "gate_uid": gate_uid,
+                       "ca_dir": CLOUD_CA, "revoked": CLOUD_REVOKED, "revoked_lock": CLOUD_REVOKED_LOCK,
+                       "bootstrap_owner": CLOUD_BOOTSTRAP, "hosts": [p["hub_hostname"]], "listen": listen,
+                       "git_daemon": False}, indent=2, sort_keys=True) + "\n"
+
+
+def cloud_owner_text(fleet, owner_key_sha256, cert, owner_key, *, reclaimed=False, revoke_before=0):
+    """The owner as the hub takes it at its start (C-M1, C-M2), whose form is frozen in lanes/cloud-bootstrap.md:
+    bootstrap-owner.json, and root's own record of it. The SHA-256 of the owner's bearer key goes to keep_owner_key
+    there, the certificate's digest names the owner's device, and the P-256 key is the owner's signing key. After a
+    reclaim (C2a-M2), reclaimed is true and revoke_before is the reclaim's time in Unix seconds: before the hub opens
+    its socket, it revokes every owner and device certificate that it issued before that time, all but
+    owner_cert_tbs_sha256, once for each value of revoke_before. A first boot writes false and 0."""
+    return json.dumps({"v": 1, "fleet_id": fleet, "owner_key_sha256": owner_key_sha256,
+                       "owner_cert_tbs_sha256": cert["tbs_sha256"], "owner_cert_cn": cert["cn"],
+                       "owner_cert_not_after": int(cert["not_after"]), "owner_p256_pub": owner_key,
+                       "reclaimed": bool(reclaimed), "revoke_before": int(revoke_before)},
+                      indent=2, sort_keys=True) + "\n"
+
+
+def _put_if_other(path, text, mode, owner=None):
+    """cloud_put, only when the file does not hold this text already, or has another mode or owner. True when it
+    wrote."""
+    try:
+        same = cloud_read(path) == (text if isinstance(text, bytes) else text.encode("utf-8"))
+        info = os.lstat(path)
+        same = same and stat.S_IMODE(info.st_mode) == mode and (owner is None or (info.st_uid, info.st_gid) == owner)
+    except OSError:
+        same = False
+    if not same:
+        cloud_put(path, text, mode, owner)
+    return not same
+
+
+def cloud_first_owner(root, p, openssl):
+    """The first owner device's certificate (CN owner-1, 90 days), made once: a certificate in CLOUD_OWNER_CERT whose
+    key is the statement's (csr_sha256) and that the Hub CA verifies is kept. One with another key was made by
+    cloud-reclaim, so the first boot leaves the owner to it: None. Else {"cert_pem", "tbs_sha256", "cn",
+    "not_after", "state": "made"|"there"}."""
+    path, want = root + CLOUD_OWNER_CERT, p["statement"]["csr_sha256"]
+    try:
+        der = _pem(cloud_read(path).decode("ascii"), "CERTIFICATE")
+    except FileNotFoundError:
+        der = None
+    except (OSError, ValueError, UnicodeError):
+        der = None                      # not a certificate: made again below
+    if der is not None:
+        if hashlib.sha256(_tbs_parts(der)[1]).hexdigest() != want:
+            return None
+        try:
+            _ssl(openssl, "verify", "-CAfile", root + CLOUD_GATE_CA, "-purpose", "sslclient", path)
+            return {"cert_pem": _pem_text(der, "CERTIFICATE"), "tbs_sha256": cloud_tbs_sha256(der),
+                    "cn": CLOUD_OWNER_CN, "not_after": cert_validity(der)[1], "state": "there"}
+        except Stop:
+            pass                        # of another CA or out of date: made again
+    cert = cloud_owner_cert(root + CLOUD_CA, p["csr_pem"], CLOUD_OWNER_CN, openssl=openssl)
+    if cert["spki_sha256"] != want:
+        raise Stop("the owner's new certificate does not carry the key that the owner signed for.")
+    cloud_put(path, cert["cert_pem"], 0o644)
+    return dict(cert, state="made")
+
+
+def cloud_git_off(hub_user, run, account):
+    """No git service on a cloud hub (C-S6): git:// on port 9418 can check no key, so the fleet's code is served over
+    the hub's own port with a key only. fleet-git is a user service of the hub's user, stopped and disabled here where
+    it is there; hub.json's git_daemon false keeps the hub from starting it, and the firewall never opens 9418."""
+    uid = account(hub_user)[0]
+    user = f"runuser -u {shlex.quote(hub_user)} -- env XDG_RUNTIME_DIR=/run/user/{uid} systemctl --user"
+    run(f"{user} disable --now fleet-git.service >/dev/null 2>&1 || true", timeout=60)
+    _code, out, _err = run(f"{user} is-active fleet-git.service 2>/dev/null || true", timeout=60)
+    if (out or "").strip() in ("active", "activating", "reloading"):
+        raise Stop("the git service of the hub's user still runs, and a cloud hub serves no code on port 9418.")
+    return "git's own port stays shut: the fleet's code comes over the hub's port, with a key"
+
+
+def cloud_no_login(run):
+    """No way in over the network to a cloud server (C2a-S5): sshd is stopped, disabled and masked, its socket too
+    (Ubuntu 24.04 and later start it from ssh.socket), so no package update starts it again, and root's password is
+    locked, as C3's provisioner says the first boot does (Hetzner answers a password for a server with no SSH key, and
+    C3 drops it). The firewall refuses port 22 as well. Level 3 (the operator) comes in through the provider's console:
+    the provider's own reset of root's password, or its rescue system, then `systemctl unmask` where SSH is needed.
+    Stop while sshd still runs. Safe to run again."""
+    units = " ".join(CLOUD_SSH_UNITS)
+    run(f"systemctl disable --now {units} >/dev/null 2>&1 || true\n"
+        f"systemctl mask {units} sshd.service >/dev/null 2>&1 || true\n"
+        "passwd -l root >/dev/null 2>&1 || true\n", timeout=120)
+    _code, out, _err = run(f"systemctl is-active {units} 2>/dev/null || true", timeout=30)
+    if any(word in ("active", "activating", "reloading") for word in (out or "").split()):
+        raise Stop("sshd still runs on this server, and a Founderizer Cloud server has no SSH.")
+    return "no SSH: sshd is stopped and masked, and root's password is locked"
+
+
+def cloud_hub_service(word, hub_user, run, account):
+    """(exit status, what it said) of `systemctl --user <word> fleet-hub.service` as the hub's user, from root: the hub
+    is a user service of its own user (fleet.py `service hub`), as on every hub."""
+    uid = account(hub_user)[0]
+    code, out, err = run(f"runuser -u {shlex.quote(hub_user)} -- env XDG_RUNTIME_DIR=/run/user/{uid} "
+                         f"systemctl --user {word} {HUB_SERVICE} 2>&1", timeout=120)
+    return code, " ".join(((out or "") + " " + (err or "")).split())
+
+
+def cloud_hub_stop(hub_user, run, account):
+    """The hub stopped for a reclaim (C2a-M2), as `claim --reclaim` stops it (HubPause): it writes revoked.txt from its
+    own records and takes bootstrap-owner.json only at its start, so a hub that ran through the reclaim could write
+    over root's digests and would serve the lost device until its next start. True when it ran and was stopped, False
+    when it did not run; Stop when it still runs, and nothing was reclaimed."""
+    running = ("active", "activating", "deactivating", "reloading", "refreshing")
+    if cloud_hub_service("is-active", hub_user, run, account)[1] not in running:
+        return False
+    code, said = cloud_hub_service("stop", hub_user, run, account)
+    if cloud_hub_service("is-active", hub_user, run, account)[1] in running:
+        raise Stop(f"the hub's service {HUB_SERVICE} did not stop ({said[-200:] or code}), so nothing was reclaimed.")
+    return True
+
+
+def cloud_iface(run, *, cidr=None, peer=None, own=None):
+    """The private network's interface: the one whose IPv4 address is in `cidr` (the hub's), the one that holds `own`
+    (a worker's own private address, from its join: C2a LOW 2), or, with neither, the one of the route to `peer` (a
+    worker's way to the hub), which must hold no public address. Stop when there is no one interface: a rule of the
+    private network never goes on the public interface."""
+    _code, out, _err = run("ip -4 -o addr show", timeout=10)
+    held = []
+    for line in (out or "").splitlines():
+        one = re.match(r"\s*[0-9]+:\s+(\S+)\s+inet\s+([0-9.]+)/", line)
+        try:
+            if one:
+                held.append((one.group(1).split("@", 1)[0], ipaddress.IPv4Address(one.group(2))))
+        except ValueError:
+            continue
+    if cidr is not None:
+        net = cloud_range(cidr)
+        found = {name for name, ip in held if ip in net}
+    elif own is not None:
+        found = {name for name, ip in held if str(ip) == cloud_private_ip(own)}
+    else:
+        _code, out, _err = run(f"ip -4 -o route get {cloud_private_ip(peer)}", timeout=10)
+        found = set(re.findall(r"\bdev\s+(\S+)", out or ""))
+        if any(ip.is_global for name, ip in held if name in found):
+            raise Stop(f"the way to the hub at {peer} goes over this server's public interface "
+                       f"({', '.join(sorted(found))}): give the private one with --private-iface.")
+    if len(found) != 1 or not CLOUD_IFACE.fullmatch(next(iter(found))):
+        raise Stop("this server has no one interface on the fleet's private network"
+                   + (f" ({', '.join(sorted(found))})" if found else "") + ": give it with --private-iface.")
+    return found.pop()
+
+
+def cloud_public_ipv4(run):
+    """This server's public IPv4 address, which the gate listens on: the source address of its route to the internet
+    (`ip route get` asks the kernel and sends nothing)."""
+    _code, out, _err = run("ip -4 -o route get 1.1.1.1", timeout=10)
+    found = re.search(r"\bsrc\s+([0-9.]+)", out or "")
+    try:
+        ip = ipaddress.IPv4Address(found.group(1)) if found else None
+    except ValueError:
+        ip = None
+    if ip is None or not ip.is_global:
+        raise Stop("this server has no public IPv4 address for the gate: give it with --listen.")
+    return str(ip)
+
+
+def cloud_firewall_script(iface, *, cidr=None, hub_ip=None):
+    """The shell of a cloud server's firewall, as root (C-M11, C-S1, C-S5): nothing comes in but what is named, all
+    goes out (a worker installs its packages and reaches the model APIs over its public address), and SSH is
+    refused from everywhere, the private network too. The hub lets in 443 for the gate from anywhere and its own port
+    from the fleet's private range on the private interface alone; a worker lets in the hub's private address alone,
+    on that interface. Each rule that lets SSH in is removed, from the highest number down."""
+    if cidr is not None:
+        allow = (f"ufw allow {CLOUD_PORT}/tcp comment 'fleet cloud gate' >/dev/null\n"
+                 f"ufw allow in on {iface} from {cidr} to any port {CLOUD_HUB_PORT} proto tcp comment 'fleet cloud' "
+                 f">/dev/null\n")
+    else:
+        allow = f"ufw allow in on {iface} from {hub_ip} comment 'fleet cloud hub' >/dev/null\n"
+    ssh = r"(22|22/tcp|OpenSSH)( on [^ ]+)?( \(v6\))? +ALLOW"
+    return ("set -eu\n"
+            "ufw default deny incoming >/dev/null\n"
+            "ufw default allow outgoing >/dev/null\n"
+            "ufw deny 22/tcp comment 'fleet cloud: no SSH' >/dev/null\n"
+            + allow +
+            "ufw --force enable >/dev/null\n"
+            "removed=0\n"
+            f"for n in $(ufw status numbered | grep -E '^\\[ *[0-9]+\\] +{ssh}' | "
+            "sed 's/^\\[ *\\([0-9]*\\)\\].*/\\1/' | sort -rn); do\n"
+            '    ufw --force delete "$n" >/dev/null\n'
+            "    removed=$((removed + 1))\n"
+            "done\n"
+            "ufw status | grep -q '^Status: active' || { echo 'the firewall did not turn on' >&2; exit 1; }\n"
+            f"if ufw status | grep -Eq '^{ssh}'; then echo 'a rule still lets SSH in' >&2; exit 1; fi\n"
+            'echo "removed=$removed"\n')
+
+
+def cloud_firewall(*, cidr=None, hub_ip=None, iface=None, own_ip=None, check=False, run=None):
+    """The firewall of a cloud server: the hub's with `cidr` (the fleet's private range), a worker's with `hub_ip`
+    (the hub's private address) and `own_ip` (its own, from its join). It never asks Tailscale, which a cloud server
+    does not have, and it keeps no public port of before: a cloud server is new. The private interface is found by
+    its address (cloud_iface) unless it is given. Safe to run again. Returns "set" or "would set"."""
+    run = run or _shell
+    if (cidr is None) == (hub_ip is None):
+        raise Stop("a cloud server's firewall is the hub's (--cloud-hub <private range>) or a worker's "
+                   "(--cloud-worker <the hub's private address>).")
+    if cidr is not None:
+        cloud_range(cidr)
+    else:
+        cloud_private_ip(hub_ip)
+    iface = iface or cloud_iface(run, cidr=cidr, peer=hub_ip, own=own_ip if cidr is None else None)
+    if not CLOUD_IFACE.fullmatch(iface):
+        raise Stop(f"{iface!r} is no name of a network interface.")
+    what = (f"port {CLOUD_PORT} from anywhere for the gate and the hub's port {CLOUD_HUB_PORT} from {cidr} on {iface}"
+            if cidr else f"the hub at {hub_ip} on {iface}")
+    if check:
+        say(f"  would refuse SSH and all other incoming traffic, let in {what}, and turn the firewall on")
+        return "would set"
+    code, out, err = run(cloud_firewall_script(iface, cidr=cidr, hub_ip=hub_ip), timeout=120)
+    if code != 0:
+        raise Stop(f"the firewall could not be set: {(err or out or 'no output').strip()[-300:]}")
+    removed = kv(out).get("removed", "0")
+    say(f"the firewall is on: in come only {what}; SSH comes in from nowhere"
+        + (f" ({removed} rules that let SSH in were removed)" if removed != "0" else ""))
+    return "set"
+
+
+def cloud_gate_probe(staged, cert, run, python):
+    """True when a gate program runs as the gate's own user and prints the tbsCertificate digest of the server
+    certificate that this file computes itself (cloud_tbs_sha256): it compiles, it imports, and its digest is the
+    hub's."""
+    try:
+        want = cloud_tbs_sha256(_pem(cloud_read(cert).decode("ascii"), "CERTIFICATE"))
+    except (OSError, ValueError, UnicodeError):
+        return False
+    code, out, _err = run(f"runuser -u {CLOUD_GATE_USER} -- {shlex.quote(python)} -I {shlex.quote(staged)} "
+                          f"--tbs-sha256 {shlex.quote(cert)}", timeout=60)
+    return code == 0 and (out or "").strip() == want
+
+
+def cloud_gate_put(source, *, run, lib, cert, python="/usr/bin/python3"):
+    """A gate program in its folder `lib`, after it proved that it runs (C-M9): it compiles, and cloud_gate_probe takes
+    it as the copy beside the installed one, with the server certificate `cert`, so the gate's user reads the very
+    bytes that are then put in place (root's, 644, by a rename). Returns the bytes from before, or None when there
+    were none. Stop when the program fails, and the installed one stays."""
+    try:
+        compile(source, "cloud_gate.py", "exec", dont_inherit=True)
+    except (SyntaxError, ValueError) as e:
+        raise Stop(f"the new gate program does not compile: {e}") from None
+    _folder(lib, 0o755)
+    target, staged = os.path.join(lib, "cloud_gate.py"), os.path.join(lib, ".cloud_gate.py.new")
+    try:
+        before = cloud_read(target, 4 << 20)
+    except FileNotFoundError:
+        before = None
+    except OSError as e:
+        raise Stop(f"{target} cannot be read: {e}") from None
+    cloud_put(staged, source, 0o644)
+    try:
+        if not cloud_gate_probe(staged, cert, run, python):
+            raise Stop("the new gate program did not run as its own user: it printed no digest of the server "
+                       "certificate, or another one.")
+        os.replace(staged, target)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(staged)
+    return before
+
+
+def cloud_gate_up(run, sleep=time.sleep, service=CLOUD_GATE_SERVICE):
+    """True when the gate's service runs CLOUD_SETTLE seconds after its start."""
+    sleep(CLOUD_SETTLE)
+    return (run(f"systemctl is-active {service}", timeout=30)[1] or "").strip() == "active"
+
+
+def cloud_gate_unit(hostname, listen):
+    """The gate's unit for this hub's name and public address, with the files of this section."""
+    return render_cloud_gate_unit(hostname=hostname, cert_path=CLOUD_SERVER_CERT, key_path=CLOUD_SERVER_KEY,
+                                  ca_path=CLOUD_GATE_CA, revoked_path=CLOUD_REVOKED, listen_ip=listen)
+
+
+def maintain_cloud_gate(kit=ROOT_KIT, *, installed_dir=CLOUD_GATE_LIB, service=CLOUD_GATE_SERVICE, run=None, root="",
+                        owned=None, python="/usr/bin/python3", sleep=time.sleep):
+    """**The cloud gate takes each signed release by itself** (C-M9), from root's maintenance timer, after the central
+    vault's step moved root's own clone to the hub's signed release (maintain_central_vault, kit-clone). Root's clone
+    and never the hub's checkout, which the hub's user can change: root runs the new program's probe and the gate's
+    user runs the program itself. The program and its unit move together (C2a-S4): the unit is written again from
+    hub.json (the hub's name and the gate's address, `listen`) by this release's render_cloud_gate_unit, so a release
+    that changes a flag of the gate changes the unit with it. When either differs from the installed one, the program
+    is compiled and probed (cloud_gate_put), both are put in place, and the gate starts again and is read; a gate that
+    does not stay up gets the program and the unit from before back, starts again with them and is read again. A
+    candidate that failed is kept by its digest (CLOUD_GATE_FAILED), so each later pass leaves the gate alone until
+    the next release, and never restarts it twice for the same program. Nothing on a machine with no cloud hub.
+
+    Returns the line to say, or None when there is nothing to say. run, owned, sleep and python are for the tests."""
+    run, owned = run or _shell, owned or root_owned
+    if not os.path.isfile(root + CLOUD_HUB):
+        return None
+    if not owned(kit):
+        return f"the cloud gate keeps its program: root's own clone {kit} is not root's alone"
+    try:
+        conf = cloud_hub_settings(root)
+        unit = cloud_gate_unit(conf["hub_hostname"], conf.get("listen")).encode("utf-8")
+    except Stop as e:
+        return f"the cloud gate keeps its program: hub.json names no gate that can be written again ({e})"
+    try:
+        source = pathlib.Path(kit, "cloud_gate.py").read_bytes()
+    except OSError:
+        return f"the cloud gate keeps its program: {os.path.join(kit, 'cloud_gate.py')} is not readable"
+    lib, unit_path = root + installed_dir, root + CLOUD_UNITS + "/" + service
+    program_path = os.path.join(lib, "cloud_gate.py")
+    before, unit_before = (_cloud_bytes(path, 4 << 20) for path in (program_path, unit_path))
+    if before == source and unit_before == unit:
+        return None
+    candidate = hashlib.sha256(hashlib.sha256(source).digest() + hashlib.sha256(unit).digest()).hexdigest()
+    if _cloud_bytes(root + CLOUD_GATE_FAILED, 128) == f"{candidate}\n".encode("ascii"):
+        return (f"the cloud gate keeps its program: this release's gate ({candidate[:12]}) did not run on this hub "
+                f"before")
+    try:
+        if before != source:
+            cloud_gate_put(source, run=run, lib=lib, cert=root + CLOUD_SERVER_CERT, python=python)
+    except Stop as e:
+        cloud_put(root + CLOUD_GATE_FAILED, f"{candidate}\n", 0o644)
+        return f"the cloud gate keeps its program: {e}"
+    if unit_before != unit:
+        cloud_put(unit_path, unit, 0o644)
+    run(("systemctl daemon-reload\n" if unit_before != unit else "") + f"systemctl restart {service}", timeout=120)
+    if cloud_gate_up(run, sleep, service):
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(root + CLOUD_GATE_FAILED)
+        return "the cloud gate runs the program of the hub's release"
+    cloud_put(root + CLOUD_GATE_FAILED, f"{candidate}\n", 0o644)
+    if before is None or unit_before is None:
+        return "the cloud gate's new program did not stay up, and there is no program from before"
+    if before != source:
+        cloud_put(program_path, before, 0o644)
+    if unit_before != unit:
+        cloud_put(unit_path, unit_before, 0o644)
+    run(("systemctl daemon-reload\n" if unit_before != unit else "") + f"systemctl restart {service}", timeout=120)
+    if cloud_gate_up(run, sleep, service):
+        return "the cloud gate's new program did not stay up, so the gate runs the program from before again"
+    return (f"the cloud gate's new program did not stay up, and the program from before does not run either: read "
+            f"`journalctl -u {service} -n 30` on this server")
+
+
+def _cloud_bytes(path, most=CLOUD_FILE_MOST):
+    """cloud_read, or None for a file that is not there or cannot be read."""
+    try:
+        return cloud_read(path, most)
+    except OSError:
+        return None
+
+
+def cloud_gate_install(root, p, *, listen, run, kit, python, sleep):
+    """The gate's program and its service (from root's own clone `kit`), the server certificate's renewal timer and
+    root's maintenance timer (C2a-M5), each read first, then the gate started (again when its program or its service
+    changed) and read: Stop when it does not stay up, so the platform gets no certificate of a hub that the owner's
+    devices cannot reach."""
+    try:
+        source = pathlib.Path(kit, "cloud_gate.py").read_bytes()
+    except OSError:
+        raise Stop(f"{os.path.join(kit, 'cloud_gate.py')} is not readable, so the gate cannot be installed.") from None
+    changed = _cloud_bytes(root + CLOUD_GATE_PROGRAM, 4 << 20) != source
+    if changed:
+        cloud_gate_put(source, run=run, lib=root + CLOUD_GATE_LIB, cert=root + CLOUD_SERVER_CERT, python=python)
+    unit = cloud_gate_unit(p["hub_hostname"], listen)
+    renew, renew_timer = render_cloud_cert_renew_units(kit)
+    maintain, maintain_timer = render_cloud_maintain_units(kit)
+    os.makedirs(root + CLOUD_UNITS, exist_ok=True)
+    written = [_put_if_other(root + CLOUD_UNITS + "/" + name, text, 0o644)
+               for name, text in ((CLOUD_GATE_SERVICE, unit), (CLOUD_CERT_SERVICE, renew),
+                                  (CLOUD_CERT_TIMER, renew_timer), (CLOUD_MAINTAIN_SERVICE, maintain),
+                                  (CLOUD_MAINTAIN_TIMER, maintain_timer))]
+    timers = f"{CLOUD_CERT_TIMER} {CLOUD_MAINTAIN_TIMER}"
+    code, out, err = run(("systemctl daemon-reload\n" if any(written) else "")
+                         + f"systemctl enable {CLOUD_GATE_SERVICE} {timers} >/dev/null 2>&1\n"
+                         + f"systemctl start {timers}\n"
+                         + (f"systemctl restart {CLOUD_GATE_SERVICE}\n" if changed or written[0]
+                            else f"systemctl start {CLOUD_GATE_SERVICE}\n"), timeout=120)
+    if code != 0:
+        raise Stop(f"the gate's service could not be started: {(err or out or 'no output').strip()[-300:]}")
+    if not cloud_gate_up(run, sleep):
+        raise Stop(f"the gate is not running {CLOUD_SETTLE} seconds after its start. Read `journalctl -u "
+                   f"{CLOUD_GATE_SERVICE} -n 30` on this server.")
+    return "made" if changed or written[0] else "there"
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect is an answer, never a second request: the callback token goes to its one address alone."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def cloud_post(url, data, timeout=CLOUD_CALLBACK_ANSWER):
+    """(status, the answer's JSON object or None, its Retry-After in seconds or None) of one POST of these JSON bytes,
+    with this machine's own CAs, no proxy and no redirect; status 0 when no answer came."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect,
+                                         urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+    request = urllib.request.Request(url, data=data, method="POST",
+                                     headers={"Content-Type": "application/json", "Accept": "application/json"})
+    try:
+        with opener.open(request, timeout=timeout) as answer:
+            status, body, headers = answer.status, answer.read(CLOUD_FILE_MOST), answer.headers
+    except urllib.error.HTTPError as e:
+        with e:
+            status, body, headers = e.code, e.read(CLOUD_FILE_MOST), e.headers
+    except (urllib.error.URLError, OSError, ValueError):
+        return 0, None, None
+    try:
+        said = json.loads(body.decode("utf-8"))
+    except (ValueError, UnicodeError):
+        said = None
+    later = (headers.get("Retry-After") or "").strip() if headers is not None else ""
+    return status, said if isinstance(said, dict) else None, int(later) if later.isdigit() else None
+
+
+def cloud_callback(url, body, *, post=None, clock=time.monotonic, sleep=time.sleep, wait=CLOUD_CALLBACK_WAIT):
+    """The public Hub CA and the owner's certificate to the platform (C-M2, CONTRACTS.md "The hub's first boot"):
+    posted until the platform takes them (200 with ok, also as a repeat, which is safe at any time). A 503 or a 429 is
+    posted again after its Retry-After (dns_pending: the hub's A record is not made yet, C-S12), and no answer after
+    CLOUD_CALLBACK_PAUSE seconds, until `wait` seconds have passed. Any other refusal stops at once with the
+    platform's own code. Returns the platform's answer."""
+    post = post or cloud_post
+    data = json.dumps(body, sort_keys=True).encode("utf-8")
+    end = clock() + wait
+    while True:
+        status, said, later = post(url, data)
+        if status == 200 and isinstance(said, dict) and said.get("ok") is True:
+            return said
+        if 400 <= status < 500 and status != 429:
+            why = said.get("error") if isinstance(said, dict) and isinstance(said.get("error"), str) else "no code"
+            raise Stop(f"the platform refused the hub's certificates ({status}, {one_line(why, 80)}).")
+        pause = min(max(later or CLOUD_CALLBACK_PAUSE, 1), 60) if status in (429, 503) else CLOUD_CALLBACK_PAUSE
+        if clock() + pause > end:
+            raise Stop(f"the platform did not take the hub's certificates in {wait} seconds (its last answer: "
+                       f"{status or 'none'}). Run this again: a post of the same certificates is safe.")
+        sleep(pause)
+
+
+def cloud_scrub_token(path, raw):
+    """first-boot.json again, without its callback token, once the platform took the certificates: the token can do
+    nothing more, and nothing keeps a credential that it does not need. Each other value stays as it was."""
+    data = json.loads(raw, object_pairs_hook=_once)
+    data.pop("callback_token", None)
+    cloud_put(path, json.dumps(data, indent=2, sort_keys=True) + "\n", 0o600)
+
+
+# One GET /health on the hub's cloud socket, as the gate sends it: the hub answers there only to the gate's own uid
+# (hub.py's cloud socket, gate_uid) and only for its own name (hosts), so it runs as the gate's user, with that name.
+# It prints the status line of the answer.
+CLOUD_HEALTH_PROBE = r'''import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(10)
+s.connect(sys.argv[1])
+s.sendall(b"GET /health HTTP/1.1\r\nHost: " + sys.argv[2].encode("ascii") + b"\r\nConnection: close\r\n\r\n")
+head = b""
+while b"\r\n" not in head and len(head) < 256:
+    chunk = s.recv(256)
+    if not chunk:
+        break
+    head += chunk
+print(head.split(b"\r\n", 1)[0].decode("latin-1"))
+'''
+
+
+def cloud_hub_answers(run, *, socket_path, hostname, python="/usr/bin/python3"):
+    """True when the hub answers 200 to one GET /health on its cloud socket (CLOUD_HEALTH_PROBE), as the gate reaches
+    it: the owner's devices reach the hub only that way."""
+    code, out, _err = run(f"runuser -u {CLOUD_GATE_USER} -- {shlex.quote(python)} -I -c "
+                          f"{shlex.quote(CLOUD_HEALTH_PROBE)} {shlex.quote(socket_path)} {shlex.quote(hostname)}",
+                          timeout=30)
+    return code == 0 and re.fullmatch(r"HTTP/1\.[01] 200(?: .*)?", (out or "").strip()) is not None
+
+
+def cloud_hub_up(health, *, clock=time.monotonic, sleep=time.sleep, wait=CLOUD_HEALTH_WAIT):
+    """True when `health` answers True within `wait` seconds, read every CLOUD_HEALTH_PAUSE seconds."""
+    end = clock() + wait
+    while True:
+        if health():
+            return True
+        if clock() + CLOUD_HEALTH_PAUSE > end:
+            return False
+        sleep(CLOUD_HEALTH_PAUSE)
+
+
+def cloud_reclaimed(root=""):
+    """True when cloud-reclaim gave this hub another owner: its mark (CLOUD_RECLAIMED) or root's own record of the
+    owner says so, each in root's folder. A first boot then leaves the owner as the reclaim made it (C2a-M1)."""
+    if os.path.lexists(root + CLOUD_RECLAIMED):
+        return True
+    try:
+        record = json.loads(cloud_read(root + CLOUD_OWNER), object_pairs_hook=_once)
+    except (OSError, ValueError, RecursionError):
+        return False
+    return isinstance(record, dict) and record.get("reclaimed") is True
+
+
+def cloud_first_boot(payload=CLOUD_FIRST_BOOT, *, hub_user="fleet", root="", run=None, account=None, openssl=None,
+                     now=time.time, clock=time.monotonic, sleep=time.sleep, synced=None, central=None, post=None,
+                     kit=KIT, root_kit=ROOT_KIT, alone=None, own=None, git=None, listen=None,
+                     python="/usr/bin/python3", clock_wait=CLOUD_CLOCK_WAIT, callback_wait=CLOUD_CALLBACK_WAIT,
+                     health=None, health_wait=CLOUD_HEALTH_WAIT, skip_hub_health=False):
+    """`cloud-first-boot`, as root on a new cloud hub (C-M1, C-M2, C-M7 to C-M11, C-S3, C-S4, C-S6, and C2a's audit):
+    every root step of the hub, each one read first, so a run again after any stop finishes the work and changes
+    nothing that is done. One run at a time (cloud_setup_lock), and only from a tree that is root's alone
+    (cloud_own_tree).
+
+    1. The user data: its form (cloud_payload), the owner's signature of the create statement (cloud_signed), and the
+       first owner device's CSR: its own signature, and its key's SHA-256 is the statement's csr_sha256.
+    2. The clock (cloud_clock), then the users, the folders and, while the platform has not taken the certificates,
+       the first hour's restart hold (cloud_reboot_hold).
+    3. The firewall: 443 and the hub's port from the private range, no SSH (cloud_firewall); no sshd and root's
+       password locked (cloud_no_login); root's own clone (cloud_root_kit).
+    4. The Hub CA (cloud_ca), its public certificate for the gate, the server certificate (issue_server_cert) where
+       the one there does not hold, and revoked.txt with `# end`.
+    5. The owner, only while it is the first boot's own (C2a-M1): the first owner certificate (cloud_first_owner),
+       bootstrap-owner.json, root's own record beside it, and the owner's P-256 key in the central vault
+       (central_install). A first-boot.json with no token (the platform took the certificates: the owner is the
+       hub's now) or a reclaimed hub (cloud_reclaimed) gets none of them.
+    6. hub.json, no git service (cloud_git_off), the gate, the renewal timer and root's maintenance timer
+       (cloud_gate_install), all from root's clone.
+    7. The public Hub CA and the owner's certificate to the platform (cloud_callback), once the hub answers GET
+       /health on its socket (C2a-M5; skip_hub_health posts with no read), and then the token goes from the first
+       boot's file. A file with no token was taken already: nothing is posted.
+
+    Returns what each step found or made. run, account, openssl, now, clock, sleep, synced, central, post, alone,
+    own, git and health are for the tests: the system's shell, its users, its OpenSSL, its clocks, timedatectl,
+    central_install, the platform, roots_alone, give_to_root, git_root and the hub's GET /health."""
+    run, account = run or _shell, account or cloud_account
+    cloud_own_tree(kit, alone)
+    central = central or (lambda key, user, fleet: central_install(key, hub_user=user, fleet=fleet, kit=root_kit))
+    with cloud_setup_lock(root, account("root"), "the first boot"):
+        path = root + payload
+        try:
+            raw = cloud_read(path)
+        except OSError as e:
+            raise Stop(f"the first boot's file {payload} cannot be read: {e}") from None
+        p = cloud_payload(raw)
+        openssl = openssl or cloud_openssl()
+        cloud_signed(p["statement_text"], p["signature"], p["owner_p256_pub"])
+        if cloud_csr(p["csr_pem"], openssl)[1] != p["statement"]["csr_sha256"]:
+            raise Stop("the first owner device's CSR is not the one the owner signed for: the SHA-256 of its key is "
+                       "not the statement's csr_sha256.")
+        fleet, done = p["fleet_id"], {"fleet_id": p["fleet_id"]}
+        taken, reclaimed = p["callback_token"] is None, cloud_reclaimed(root)
+        done["clock"] = cloud_clock(p["statement"]["at"], synced=synced, run=run, now=now, clock=clock, sleep=sleep,
+                                    wait=clock_wait)
+        say(f"the clock: {done['clock']}")
+        code, out, err = run(cloud_user_script(hub_user), timeout=120)
+        if code != 0:
+            raise Stop(f"the users {CLOUD_GATE_USER} and {hub_user} could not be made: {(err or out).strip()[-300:]}")
+        hub_ids, gate_ids, root_ids = account(hub_user), account(CLOUD_GATE_USER), account("root")
+        _folder(root + CLOUD_ETC, 0o755, root_ids)
+        _folder(root + CLOUD_STATE, 0o750, (hub_ids[0], gate_ids[1]))
+        os.makedirs(os.path.dirname(root + CLOUD_TMPFILES), exist_ok=True)
+        _put_if_other(root + CLOUD_TMPFILES, render_cloud_tmpfiles(hub_user), 0o644)
+        code, out, err = run(f"systemd-tmpfiles --create {CLOUD_TMPFILES}", timeout=60)
+        if code != 0:
+            raise Stop(f"the folder of the hub's socket could not be made: {(err or out).strip()[-300:]}")
+        if taken:
+            done["hold"] = "not armed"          # the owner's launch windows of the first hour were before (C2a-S8)
+        else:
+            done["hold"] = cloud_reboot_hold(root, now, owner=root_ids)
+            say(f"this hub does not restart after its updates until "
+                f"{time.strftime('%H:%M UTC', time.gmtime(done['hold']))}")
+        done["firewall"] = firewall(cloud_hub=p["private_cidr"], run=run)
+        done["ssh"] = cloud_no_login(run)
+        say(done["ssh"])
+        done["kit"] = cloud_root_kit(kit, root_kit, git=git, own=own, alone=alone)
+        say(f"root's own clone {root_kit}: {done['kit']}")
+        done["ca"] = cloud_ca(root + CLOUD_CA, hub_ids, openssl)
+        try:
+            ca_pem = _pem_text(_pem(cloud_read(root + CLOUD_CA + "/hub-ca.crt").decode("ascii"), "CERTIFICATE"),
+                               "CERTIFICATE")
+        except (OSError, ValueError, UnicodeError) as e:
+            raise Stop(f"the Hub CA's certificate cannot be read: {e}") from None
+        _put_if_other(root + CLOUD_GATE_CA, ca_pem, 0o644, root_ids)
+        say(f"the Hub CA: {done['ca']}")
+        if cloud_server_holds(root, p["hub_hostname"], openssl, now_ts=now()):
+            done["server"] = "there"
+        else:
+            issue_server_cert(root + CLOUD_CA, p["hub_hostname"], root + CLOUD_SERVER_CERT, root + CLOUD_SERVER_KEY,
+                              openssl=openssl, key_owner=(root_ids[0], gate_ids[1]))
+            done["server"] = "made"
+        say(f"the server certificate for {p['hub_hostname']}: {done['server']}")
+        with cloud_revoked_lock(root + CLOUD_REVOKED_LOCK, hub_ids):
+            if not os.path.lexists(root + CLOUD_REVOKED):
+                cloud_put(root + CLOUD_REVOKED, CLOUD_REVOKED_END + "\n", 0o644, (hub_ids[0], gate_ids[1]))
+        listen = listen or cloud_public_ipv4(run)
+        _put_if_other(root + CLOUD_HUB, cloud_hub_text(p, gate_ids[0], listen), 0o640, (root_ids[0], hub_ids[1]))
+        owner = None if taken or reclaimed else cloud_first_owner(root, p, openssl)
+        if owner:
+            text = cloud_owner_text(fleet, p["statement"]["owner_key_sha256"], owner, p["owner_p256_pub"])
+            _put_if_other(root + CLOUD_OWNER, text, 0o600, root_ids)
+            _put_if_other(root + CLOUD_BOOTSTRAP, text, 0o640, (root_ids[0], hub_ids[1]))
+            central(p["owner_p256_pub"], hub_user, fleet)
+            done["owner"] = owner["state"]
+            say(f"the first owner device's certificate: {owner['state']}; the hub takes the owner at its start")
+        elif taken and not reclaimed:
+            done["owner"] = "taken before"
+            say("the platform took the first owner's certificate before: the owner is the hub's, and the first boot "
+                "leaves it as it is")
+        else:
+            done["owner"] = "reclaimed"
+            say("the owner was reclaimed on this hub (cloud-reclaim): the first boot leaves that owner as it is")
+        done["git"] = cloud_git_off(hub_user, run, account)
+        say(done["git"])
+        done["gate"] = cloud_gate_install(root, p, listen=listen, run=run, kit=root_kit, python=python, sleep=sleep)
+        say(f"the gate on port {CLOUD_PORT}: {done['gate']}, as {CLOUD_GATE_USER}")
+        if taken:
+            done["callback"] = "taken before"
+            say("the platform took the hub's certificates before: nothing is posted again")
+            return done
+        if not owner:
+            done["callback"] = "not posted"
+            say("the hub's certificates are not posted: the owner of now was reclaimed, and the platform waits for "
+                "the first owner's")
+            return done
+        if skip_hub_health:
+            done["hub"] = "not read"
+            say("the hub's GET /health is not read (--skip-hub-health): the platform is told that this hub runs")
+        else:
+            health = health or (lambda: cloud_hub_answers(run, socket_path=root + CLOUD_SOCKET,
+                                                          hostname=p["hub_hostname"], python=python))
+            if not cloud_hub_up(health, clock=clock, sleep=sleep, wait=health_wait):
+                raise Stop(f"the hub does not answer GET /health on its socket {CLOUD_SOCKET} after {health_wait} "
+                           f"seconds, so the platform is not told that this hub runs. Run this again once the hub "
+                           f"runs: each step that is done stays done.")
+            done["hub"] = "answers"
+            say("the hub answers on its socket, as the gate reaches it")
+        said = cloud_callback(p["callback_url"], {"fleet_id": fleet, "token": p["callback_token"],
+                                                  "hub_ca_pem": ca_pem, "owner_cert_pem": owner["cert_pem"]},
+                              post=post, clock=clock, sleep=sleep, wait=callback_wait)
+        cloud_scrub_token(path, raw)
+        done["callback"] = "repeat" if said.get("repeat") is True else "taken"
+        say("the platform took the hub's certificates, and the callback token is gone from this server")
+        return done
+
+
+def cloud_revoke(path, digests, *, lock, owner=None, lock_owner=None):
+    """revoked.txt with these digests added, written whole (cloud_put) in its writer's form (cloud_hub
+    .write_revocation_list: one digest a line, sorted, then `# end`), under revoked.txt's shared lock
+    (cloud_revoked_lock: `lock`, the hub's user's lock_owner) from its read to its write. A file that is there and is
+    not in that form stops the step: the gate refuses each device while it is broken, and a guess here could let a
+    revoked one in."""
+    with cloud_revoked_lock(lock, lock_owner):
+        try:
+            text = cloud_read(path, 4 << 20).decode("ascii")
+        except FileNotFoundError:
+            text = CLOUD_REVOKED_END + "\n"
+        except (OSError, UnicodeError) as e:
+            raise Stop(f"{path} cannot be read: {e}") from None
+        kept, ended = set(), False
+        for line in text.splitlines():
+            line = line.strip()
+            if ended and line:
+                raise Stop(f"{path} has lines after its `# end`: nothing was revoked.")
+            if line == CLOUD_REVOKED_END:
+                ended = True
+                continue
+            digest = line.split("#", 1)[0].strip().lower()
+            if digest and not CLOUD_HEX64.fullmatch(digest):
+                raise Stop(f"{path} has a line that is no digest: nothing was revoked.")
+            if digest:
+                kept.add(digest)
+        if not ended:
+            raise Stop(f"{path} has no `# end`: it may be cut short, so nothing was revoked.")
+        cloud_put(path, "".join(f"{d}\n" for d in sorted(kept | set(digests))) + CLOUD_REVOKED_END + "\n", 0o644,
+                  owner)
+    return sorted(set(digests) - kept)
+
+
+def cloud_reclaim(csr_pem, *, owner_key=None, owner_key_sha256=None, revoke=(), hub_user="fleet", root="", run=None,
+                  account=None, openssl=None, now=time.time, central=None, kit=KIT, root_kit=ROOT_KIT, alone=None):
+    """`cloud-reclaim`, the operator's Level 3 recovery (C-M10), as root on a cloud hub through the provider's
+    console, on the first boot's code: the owner lost every device. The new owner's P-256 key and the SHA-256 of
+    their new bearer key are both required (C2a-M2): no key of the lost owner stays. The CSR is checked first; then,
+    with the hub stopped (cloud_hub_stop, as `claim --reclaim` stops it) and under the first boot's lock:
+    a new owner certificate (CN owner-reclaim-<time>); root's last owner certificate and the digests given revoked in
+    revoked.txt (cloud_revoke, under its shared lock); the reclaim's mark (CLOUD_RECLAIMED), so no first boot takes
+    the owner back; root's record and bootstrap-owner.json of the new owner, with reclaimed true and revoke_before:
+    the hub revokes every owner and device certificate that it issued before it, the phones' and the lost device's
+    renewals too, before it opens its socket; and the central vault's owner key (central_config writes this key alone,
+    so the lost owner's key goes). Then the hub starts again, also when a step stopped. Returns {fleet_id, hub_ca_pem,
+    owner_cert_pem, owner_cert_tbs_sha256}: public values only, for the operator to give to the owner."""
+    run, account = run or _shell, account or cloud_account
+    cloud_own_tree(kit, alone)
+    central = central or (lambda key, user, fleet: central_install(key, hub_user=user, fleet=fleet, kit=root_kit))
+    with cloud_setup_lock(root, account("root"), "the reclaim"):
+        conf = cloud_hub_settings(root)
+        if conf is None:
+            raise Stop(f"this server is no cloud hub ({CLOUD_HUB} is not there), so nothing was reclaimed.")
+        if owner_key is None or owner_key_sha256 is None:
+            raise Stop("a reclaim names the new owner's own keys, --owner-p256-pub and --owner-key-sha256: no key of "
+                       "the lost owner stays. Nothing was reclaimed.")
+        owner_public_key(owner_key, "--owner-p256-pub")
+        if not isinstance(owner_key_sha256, str) or not CLOUD_HEX64.fullmatch(owner_key_sha256):
+            raise Stop("--owner-key-sha256 is the SHA-256 of the owner's bearer key, in lowercase hex.")
+        revoke = sorted({d.strip().lower() for d in revoke if d.strip()})
+        if not all(CLOUD_HEX64.fullmatch(d) for d in revoke):
+            raise Stop("--revoke-tbs names certificates by their tbsCertificate SHA-256, in hex, with commas.")
+        openssl = openssl or cloud_openssl()
+        cloud_csr(csr_pem, openssl)             # the new device's CSR, before anything stops
+        try:
+            before = cloud_tbs_sha256(_pem(cloud_read(root + CLOUD_OWNER_CERT).decode("ascii"), "CERTIFICATE"))
+        except FileNotFoundError:
+            before = None
+        except (OSError, ValueError, UnicodeError) as e:
+            raise Stop(f"the owner certificate before ({CLOUD_OWNER_CERT}) cannot be read: {e}") from None
+        try:
+            ca_pem = _pem_text(_pem(cloud_read(root + CLOUD_GATE_CA).decode("ascii"), "CERTIFICATE"), "CERTIFICATE")
+        except (OSError, ValueError, UnicodeError) as e:
+            raise Stop(f"the Hub CA's certificate cannot be read: {e}") from None
+        root_ids, hub_ids, gate_ids = account("root"), account(hub_user), account(CLOUD_GATE_USER)
+        revoke_before = int(now())
+        stopped = cloud_hub_stop(hub_user, run, account)
+        try:
+            cert = cloud_owner_cert(root + CLOUD_CA, csr_pem, f"owner-reclaim-{revoke_before}", openssl=openssl)
+            digests = {*revoke, *([before] if before else [])} - {cert["tbs_sha256"]}
+            revoked = cloud_revoke(root + CLOUD_REVOKED, digests, lock=root + CLOUD_REVOKED_LOCK,
+                                   owner=(hub_ids[0], gate_ids[1]), lock_owner=hub_ids)
+            cloud_put(root + CLOUD_RECLAIMED, f"{revoke_before}\n", 0o644, root_ids)
+            text = cloud_owner_text(conf["fleet_id"], owner_key_sha256, cert, owner_key, reclaimed=True,
+                                    revoke_before=revoke_before)
+            cloud_put(root + CLOUD_OWNER_CERT, cert["cert_pem"], 0o644, root_ids)
+            cloud_put(root + CLOUD_OWNER, text, 0o600, root_ids)
+            cloud_put(root + CLOUD_BOOTSTRAP, text, 0o640, (root_ids[0], hub_ids[1]))
+            central(owner_key, hub_user, conf["fleet_id"])
+            say(f"revoked {len(revoked)} certificates; the new owner certificate {cert['cn']} is the hub's owner at "
+                f"its next start, which revokes each certificate that the hub issued before {revoke_before}")
+        finally:
+            if stopped:
+                code, said = cloud_hub_service("start", hub_user, run, account)
+                say("the hub started again: it takes the new owner at its start" if code == 0 else
+                    f"the hub's service did not start again ({said[-200:] or code}): start it with `runuser -u "
+                    f"{hub_user} -- systemctl --user start {HUB_SERVICE}`")
+    return {"fleet_id": conf["fleet_id"], "hub_ca_pem": ca_pem, "owner_cert_pem": cert["cert_pem"],
+            "owner_cert_tbs_sha256": cert["tbs_sha256"]}
+
+
+def renew_server_cert_if_due(*, root="", run=None, account=None, openssl=None, now_ts=None):
+    """`cloud-renew-cert`, root's daily timer on a cloud hub (C-M10): a new server key and certificate when the one
+    there does not hold (cloud_server_holds: two thirds through its life, past it, unreadable, for another name, of
+    another CA or not the pair of its key), and then the gate starts again, because it reads them only at its start.
+    It also ends the first hour's restart hold once that hour has passed (cloud_reboot_release, C2a-S8). Under the
+    first boot's lock. Returns "renewed", "kept", or None on a machine with no cloud hub."""
+    run, account = run or _shell, account or cloud_account
+    conf = cloud_hub_settings(root)
+    if conf is None:
+        return None
+    with cloud_setup_lock(root, account("root"), "the certificate's renewal"):
+        released = cloud_reboot_release(root, now=time.time if now_ts is None else (lambda: now_ts))
+        if released:
+            say(released)
+        openssl = openssl or cloud_openssl()
+        if cloud_server_holds(root, conf["hub_hostname"], openssl, now_ts=now_ts):
+            return "kept"
+        issue_server_cert(root + CLOUD_CA, conf["hub_hostname"], root + CLOUD_SERVER_CERT, root + CLOUD_SERVER_KEY,
+                          openssl=openssl, key_owner=(account("root")[0], account(CLOUD_GATE_USER)[1]))
+        code, out, err = run(f"systemctl try-restart {CLOUD_GATE_SERVICE}", timeout=120)
+        if code != 0:
+            raise Stop(f"the gate did not start again with its new certificate: {(err or out or '').strip()[-300:]}")
+        return "renewed"
+
+
 def write_team(path, team):
     """Write team.json, after hub.validate_team has taken it. Atomic: a run that stops leaves the old file."""
     try:
@@ -5362,7 +7137,57 @@ def cmd_ports(args):
 
 
 def cmd_firewall(args):
-    firewall(check=args.check)
+    firewall(check=args.check, cloud_hub=args.cloud_hub, cloud_worker=args.cloud_worker,
+             private_iface=args.private_iface, private_ip=args.private_ip)
+
+
+def as_root(what):
+    """Stop unless this runs as root: a cloud hub's root steps write root's own files."""
+    if os.geteuid() != 0:
+        raise Stop(f"{what} runs as root.")
+
+
+def cmd_cloud_first_boot(args):
+    as_root("cloud-first-boot")
+    cloud_own_tree(KIT)         # before anything is read from this tree (C2a-S3); cloud_first_boot asks it again
+    cloud_first_boot(args.payload, hub_user=args.hub_user, listen=args.listen, skip_hub_health=args.skip_hub_health)
+
+
+def cmd_cloud_reclaim(args):
+    """The new owner's public values on standard output, as JSON, and each line of the steps on standard error."""
+    as_root("cloud-reclaim")
+    cloud_own_tree(KIT)
+    try:
+        csr = pathlib.Path(args.csr_pem).read_text(encoding="ascii")
+        key = pathlib.Path(args.owner_p256_pub).read_text(encoding="ascii").strip()
+    except (OSError, UnicodeError) as e:
+        raise Stop(f"a file of the reclaim cannot be read: {e}") from None
+    with contextlib.redirect_stdout(sys.stderr):
+        answer = cloud_reclaim(csr, owner_key=key, owner_key_sha256=args.owner_key_sha256,
+                               revoke=args.revoke_tbs.split(","), hub_user=args.hub_user)
+    print(json.dumps(answer, indent=2, sort_keys=True))
+
+
+def cmd_cloud_maintain(args):
+    """Root's maintenance timer of a cloud hub (C2a-M5): maintain_machine, as ops-root's timer runs it on every other
+    hub, under the first boot's lock."""
+    as_root("cloud-maintain")
+    cloud_own_tree(KIT)
+    with cloud_setup_lock("", cloud_account("root"), "root's maintenance"):
+        maintain_machine(hub=True)
+
+
+def cmd_cloud_ssh_off(args):
+    as_root("cloud-ssh-off")
+    say(cloud_no_login(_shell))
+
+
+def cmd_cloud_renew_cert(args):
+    as_root("cloud-renew-cert")
+    cloud_own_tree(KIT)
+    said = renew_server_cert_if_due()
+    say({None: "this server is no cloud hub: nothing to renew", "kept": "the gate's server certificate holds",
+         "renewed": "the gate has a new server certificate, and runs with it"}[said])
 
 
 def cmd_harden(args):
@@ -5579,7 +7404,40 @@ def main(argv=None):
     po.set_defaults(fn=cmd_ports)
     fw = sub.add_parser("firewall")
     fw.add_argument("--check", action="store_true", help="say what it would do, change nothing")
+    cloud = fw.add_mutually_exclusive_group()
+    cloud.add_argument("--cloud-hub", metavar="PRIVATE_CIDR", help="a Founderizer Cloud hub: 443 from anywhere, the "
+                                                                   "hub's port from this private range, no SSH")
+    cloud.add_argument("--cloud-worker", metavar="HUB_PRIVATE_IP", help="a Founderizer Cloud worker: everything from "
+                                                                        "the hub's private address, no SSH")
+    fw.add_argument("--private-iface", help="the private network's interface; default: found by its address")
+    fw.add_argument("--private-ip", help="a cloud worker's own private address, whose interface is the private one")
     fw.set_defaults(fn=cmd_firewall)
+    cf = sub.add_parser("cloud-first-boot", help="as root on a new cloud hub: every root step, from the provisioner's "
+                                                 "user data; safe to run again")
+    cf.add_argument("--payload", default=CLOUD_FIRST_BOOT, help="the user data's file; default: " + CLOUD_FIRST_BOOT)
+    cf.add_argument("--hub-user", default="fleet", help="the user the hub runs as")
+    cf.add_argument("--listen", help="the gate's public IPv4 address; default: this server's own on its way out")
+    cf.add_argument("--skip-hub-health", action="store_true",
+                    help="post the certificates to the platform with no read of the hub's GET /health on its socket")
+    cf.set_defaults(fn=cmd_cloud_first_boot)
+    cr = sub.add_parser("cloud-reclaim", help="as root on a cloud hub, by its operator: a new owner certificate for a "
+                                              "new device's CSR, and the one before it revoked (Level 3 recovery)")
+    cr.add_argument("--csr-pem", required=True, help="the file of the new owner device's CSR")
+    cr.add_argument("--owner-p256-pub", required=True, help="the file of the new owner key (base64 of 65 bytes)")
+    cr.add_argument("--owner-key-sha256", required=True, help="the SHA-256 of the new owner's bearer key")
+    cr.add_argument("--revoke-tbs", default="", help="more certificates to revoke, by their tbsCertificate SHA-256, "
+                                                     "with commas")
+    cr.add_argument("--hub-user", default="fleet", help="the user the hub runs as")
+    cr.set_defaults(fn=cmd_cloud_reclaim)
+    rc = sub.add_parser("cloud-renew-cert", help="as root on a cloud hub (its daily timer): a new server certificate "
+                                                 "for the gate at two thirds of its life")
+    rc.set_defaults(fn=cmd_cloud_renew_cert)
+    cm = sub.add_parser("cloud-maintain", help="as root on a cloud hub (its maintenance timer): root's clone, the "
+                                               "central vault and the gate take the hub's signed release")
+    cm.set_defaults(fn=cmd_cloud_maintain)
+    co = sub.add_parser("cloud-ssh-off", help="as root on a cloud worker (join.sh --cloud): no sshd, and root's "
+                                              "password locked")
+    co.set_defaults(fn=cmd_cloud_ssh_off)
     hd = sub.add_parser("harden")
     hd.add_argument("--user", default="fleet", help="the user that runs this machine's Founderizer services")
     hd.add_argument("--check", action="store_true", help="say what it would do, change nothing")
