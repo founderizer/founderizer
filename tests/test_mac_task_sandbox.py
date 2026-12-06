@@ -173,10 +173,16 @@ class Profile(unittest.TestCase):
         keys, the fleet's keys (the server service's key too) and vault files, the conversations' folders, the
         Keychains (the login Keychain's file, its copies and its locks with them), the cookies, Chrome or Safari, and
         the keys of the helpers' sockets, from which a session made the token of another window of its agent (ipc_key,
-        Validator A of R17 round 10), in an open box and a confined one, and reaches no socket in them. Its own folder,
-        the rest of the machine and the agent's key (which the session's own permission hook sends, cmd_hook) stay
-        open. Bug: a folder left out of MAC_SECRET_FOLDERS, a deny that a later allow undoes, a Keychain file opened
-        again, a helper's socket key left open, or all of ~/.fleet denied."""
+        Validator A of R17 round 10), the app's folders (a development build's too) with the socket of the owner's
+        tools (app.sock, which acts as the owner), Fleet Vault's store and this Mac's vault socket, in an open box and a
+        confined one, and reaches no socket in them. Its own folder, the rest of the machine and the agent's key (which
+        the session's own permission hook sends, cmd_hook) stay open. Bug: a folder left out of MAC_SECRET_FOLDERS, a
+        deny that a later allow undoes, a Keychain file opened again, a helper's socket key left open, a socket closed
+        to reads but not to connections, or all of ~/.fleet or Application Support denied."""
+        support = ("Library", "Application Support")
+        sockets = [self.at(".founderizer", "app.sock"), self.at(*support, "Founderizer", "app.sock"),
+                   self.at(*support, "Founderizer-Dev", "app.sock"), self.at(*support, "AgentFleet", "vault.sock"),
+                   self.at(".founderizer-dev", "a.sock"), self.at(*support, "Fleet Vault", "a.sock")]
         secrets = [self.at(".founderizer", "owner-keys", "192.0.2.1_8765"), self.at(".fleet", "keys", "canary"),
                    self.at(".fleet", "age.key"), self.at(".fleet", "bws-token"), self.at(".fleet", "server.key"),
                    self.at("fleet-chats", "7", "notes.md"), self.at("Library", "Keychains", "canary"),
@@ -188,16 +194,20 @@ class Profile(unittest.TestCase):
                    self.at("Library", "Cookies", "Cookies.binarycookies"),
                    self.at("Library", "Application Support", "Google", "Chrome", "Default", "Cookies"),
                    self.at("Library", "Safari", "History.db"), self.at(".fleet", "ipc-agent.key"),
-                   self.at(".fleet", "ipc-other.key"), self.at(".fleet", "ipc-agent.key.1a2b3c4d.new")]
+                   self.at(".fleet", "ipc-other.key"), self.at(".fleet", "ipc-agent.key.1a2b3c4d.new"),
+                   self.at(*support, "Fleet Vault", "store.age"),
+                   self.at(*support, "Founderizer", "installs", "a.json"),
+                   self.at(".founderizer-dev", "owner-keys", "192.0.2.1_8765")] + sockets
         for confined in (True, False):
             rules = self.rules(confined=confined)
             for path in secrets:
                 self.assertEqual([decides(rules, operation, path) for operation in
                                   ("file-read-data", "file-write-data", "file-read-metadata", "file-write-unlink",
                                    "file-link", "file-clone")], ["deny"] * 6, (confined, path))
-        self.assertEqual(decides(rules, "network-outbound", self.at(".founderizer", "app.sock")), "deny")
+            for path in sockets:
+                self.assertEqual(decides(rules, "network-outbound", path), "deny", (confined, path))
         for path in (os.path.join(self.work, "repo", "README.md"), self.at(".fleet", "agent-agent.key"),
-                     self.at(".fleet", "screen-x.jsonl"), "/usr/bin/git"):
+                     self.at(".fleet", "screen-x.jsonl"), "/usr/bin/git", self.at(*support, "Code", "User", "a.json")):
             self.assertEqual((reads(rules, path), writes(rules, path)), ("allow", "allow"), path)
 
     def test_a_task_reads_its_own_transcript_and_no_other_sessions(self):

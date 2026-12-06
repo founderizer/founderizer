@@ -11,6 +11,7 @@
 #       sh hub.sh --reclaim                 a hub that has an owner gets a new one: the owner's Mac is lost, or it
 #                                           has a new address (HUB-INSTALL.md, "Run it again, update, remove")
 #       sh hub.sh --manager-name NAME       the manager's own name in a new fleet; without it the name is manager
+#       sh hub.sh --cloud                   a Founderizer Cloud hub, from the first boot's unit (see below)
 #
 # Its steps: base packages, the user fleet with lingering, the private network (Tailscale), the firewall, the bare
 # repository and the hub's checkout on the configuration ref, the first team.json with the owner's own Mac proved by
@@ -47,6 +48,18 @@
 # FLEET_HUB_SERVER=shared, and that word alone keeps the step one. It is a word of a hub's first install: for a hub
 # that runs, the owner's own command changes the step (POST /ui/servers/shape), and `hubsetup.py one-server` is the
 # root part of one server for all there.
+#
+# With --cloud, the first boot's unit of a Founderizer Cloud hub runs this line as root, from root's own clone
+# (/usr/local/lib/founderizer-kit, which the provisioner cloned at the signed release), on a new server whose user data
+# put /etc/founderizer/cloud/first-boot.json there, and again after a stop until it ends with 0. A cloud hub has no
+# Tailscale, no SSH, no git service, no claim and no agent: its root steps are hubsetup.py's cloud-first-boot (the
+# owner's signed statement, the firewall of the private network and of the gate on 443, no sshd, the Hub CA and the
+# certificates, hub.json, the central vault and the gate) in the place of the private network and the firewall; its
+# first team.json names the owner by certificate (hubsetup.py cloud-team); only fleet-hub and fleet-channels run; and
+# once the hub answers on its socket, the second run of cloud-first-boot tells the platform, with the Hub CA and the
+# owner's certificate. It takes none of --reclaim (the operator's cloud-reclaim is the cloud's), --hostname, another
+# --port, --source (root's steps run from root's own clone alone), FLEET_HUB_SERVER=shared and FLEET_OWNER_ACCESS,
+# and it runs no verify: the platform's callback is its end.
 #
 # With FLEET_VERIFY=caller, which the app sets when its own next step is `fleet.py verify`, the last step here runs
 # no verify: the app's step answers for this machine, and the self-test, about a minute, runs one time and not two.
@@ -101,6 +114,9 @@ NEW_HUB_MARK=/root/.founderizer-new-hub
 # libatomic1: the fleet's pinned Node (fleet.py NODE_VERSION), which installs and runs the npm programs of MCP servers,
 # loads libatomic.so.1, and the image of Ubuntu 24.04 does not have it.
 PACKAGES="git tmux python3 curl ca-certificates ufw unattended-upgrades sudo tzdata libatomic1"
+# A cloud hub's packages besides those: openssl, which makes the Hub CA and every certificate of the fleet (hubsetup.py
+# cloud_openssl), and which a minimal image of Ubuntu 24.04 can lack.
+CLOUD_PACKAGES="openssl"
 # The Founderizer files this installer needs in the copy it runs from. The rules, the manager's parts of them and its
 # profile are in the list because the manager reads them at every start: a hub without them runs but has no manager
 # worth the name.
@@ -123,6 +139,9 @@ reclaim=no
 manager_name=""         # the manager's own name in a new fleet, which its owner chose; none: manager
 hostname=""             # its name in Tailscale, which is its name in Fleet: the name its provider gave it
 root=""                 # --check only: a folder that stands in for / so the plan can be read on any machine
+cloud=no                # --cloud: a Founderizer Cloud hub (see the top of this file)
+cloud_fleet=""          # a cloud hub's fleet id and name, from hub.json (cloud_prepare)
+cloud_name=""
 step=0
 ready=yes               # what the last step, verify, answered about this machine
 
@@ -167,7 +186,7 @@ sshd_folder() {
 usage() {
     printf '%s\n' "Usage: sh hub.sh [--check] [--source <git url or path>] [--port N] [--timezone Z]" \
         "              [--runtime claude|codex] [--hostname NAME] [--claim-wait SECONDS] [--reclaim]" \
-        "              [--manager-name NAME]"
+        "              [--manager-name NAME] [--cloud]"
 }
 
 while [ "$#" -gt 0 ]; do
@@ -181,6 +200,7 @@ while [ "$#" -gt 0 ]; do
         --claim-wait) claim_wait=${2:?--claim-wait needs seconds}; shift 2 ;;
         --reclaim) reclaim=yes; shift ;;
         --manager-name) manager_name=${2:?--manager-name needs a name}; shift 2 ;;
+        --cloud) cloud=yes; shift ;;
         -h|--help) usage; exit 0 ;;
         *) usage >&2; stop "unknown option $1" ;;
     esac
@@ -221,6 +241,22 @@ if [ "$hub_shared" = yes ]; then
         *) stop "FLEET_HUB_SERVER=shared is the step one of the fleet's servers, so it does not go with \
 FLEET_SHAPE_STEP=$shape_step" ;;
     esac
+fi
+# A cloud hub (see the top): the words that it does not take stop the line here, before the first step. Its manager has
+# no server yet, as with FLEET_MANAGER_SERVER=later: no agent runs on the server that holds the central vault.
+if [ "$cloud" = yes ]; then
+    [ "$reclaim" = no ] || stop "--cloud does not go with --reclaim: a cloud hub's owner is the certificate of the \
+owner's device, and its operator gives it a new one with hubsetup.py cloud-reclaim"
+    [ -z "$hostname" ] || stop "--cloud does not go with --hostname: a cloud hub has no Tailscale, and its name is the \
+platform's"
+    [ "$port" = "$HUB_PORT" ] || stop "--cloud takes the hub's own port $HUB_PORT: the cloud firewall lets in that \
+port alone from the fleet's private network"
+    [ "$hub_shared" = no ] || stop "--cloud does not go with FLEET_HUB_SERVER=shared or FLEET_SHAPE_STEP=one: no agent \
+runs on a cloud hub's server, which holds the central vault"
+    [ -z "${FLEET_OWNER_ACCESS:-}" ] || stop "--cloud does not go with FLEET_OWNER_ACCESS: a cloud server has no SSH"
+    [ -z "$source" ] || stop "--cloud does not go with --source: a cloud hub's root steps run only from root's own \
+clone, which the provisioner cloned at the signed release, and never from a clone of another address"
+    manager_later=yes
 fi
 if [ "$hub_shared" = yes ] && [ "$manager_later" = yes ]; then
     stop "FLEET_HUB_SERVER=shared puts the manager on this server, so it does not go with FLEET_MANAGER_SERVER=later"
@@ -567,7 +603,9 @@ relink() {  # $1: the links that systemd-networkd marks failed (failed_links). S
 packages() {
     heading "base packages"
     missing=""
-    for p in $PACKAGES; do
+    wanted=$PACKAGES
+    [ "${cloud:-no}" = no ] || wanted="$PACKAGES ${CLOUD_PACKAGES:-}"
+    for p in $wanted; do
         dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q 'install ok installed' || missing="$missing $p"
     done
     if [ -z "$missing" ]; then
@@ -618,6 +656,7 @@ lingering: loginctl show-user $HUB_USER -p Linger"
 }
 
 network() {
+    [ "${cloud:-no}" = no ] || return 0         # a cloud hub has no Tailscale: cloud_prepare
     heading "the private network (Tailscale)"
     if [ "$check" = yes ]; then
         command -v tailscale >/dev/null 2>&1 || plan "install Tailscale from https://tailscale.com/install.sh"
@@ -688,6 +727,7 @@ firewall() {    # before the claim: the owner's Mac must reach port $port while 
                 # connect gate's user and root on 127.0.0.1:8767. Before the claim and before the users' services,
                 # so that an agent's user never answers there as the hub. As root, from the copy this script runs
                 # from, as the firewall.
+    [ "${cloud:-no}" = no ] || return 0         # a cloud hub has no Tailscale: cloud_prepare
     heading "the firewall: the private network only"
     if [ "$check" = yes ]; then
         plan "let everything on tailscale0 in, deny other incoming traffic, remove the public SSH rule of an earlier \
@@ -708,6 +748,44 @@ those ports"
         || stop "the step of the hub's ports for $HUB_USER did not end: the line above says why. Run the line again."
 }
 
+cloud_prepare() {   # --cloud, in the place of the private network and the firewall: the cloud hub's root steps
+                    # before its hub is installed (hubsetup.py cloud-first-boot --no-callback, which posts nothing
+                    # yet), the hub's ports for their own users, as in the firewall step, and then hub.json's private
+                    # address, fleet id and name (cloud-hub-info, which checks each one, so this shell parses no
+                    # JSON). As root, from the copy this script runs from, as the firewall.
+    [ "${cloud:-no}" = yes ] || return 0
+    heading "this cloud hub's root steps: the owner's proof, the firewall, no SSH, its certificates and its gate"
+    if [ "$check" = yes ]; then
+        plan "run: python3 $tree/hubsetup.py cloud-first-boot --hub-user $HUB_USER --no-callback, which checks the \
+owner's signed statement and the first device's request in first-boot.json, then makes the clock, the users, the \
+folders, the first hour's restart hold, the firewall (443 from anywhere for the gate, the hub's port from the fleet's \
+private range, no SSH), no sshd and root's password locked, root's own clone, the Hub CA, the server certificate, \
+hub.json, the first owner certificate, the central vault, no git service, and the gate with its certificate's renewal \
+timer; it posts nothing to the platform yet, and root's maintenance timer waits for the run after the hub's start"
+        plan "run: python3 $tree/hubsetup.py ports --hub-user $HUB_USER --hub-port $port, which keeps the hub's \
+ports for their own users, as on every hub"
+        plan "read this hub's private address, its fleet's id and its name from hub.json: python3 $tree/hubsetup.py \
+cloud-hub-info"
+        address=10.0.0.2
+        say "  check only: the plan below uses $address as this hub's private address"
+        return 0
+    fi
+    python3 "$tree/hubsetup.py" cloud-first-boot --hub-user "$HUB_USER" --no-callback </dev/null \
+        || stop "this cloud hub's root steps did not end: the line above says why. The first boot runs the line again."
+    python3 "$tree/hubsetup.py" ports --hub-user "$HUB_USER" --hub-port "$port" </dev/null \
+        || stop "the step of the hub's ports for $HUB_USER did not end: the line above says why. Run the line again."
+    said=$(python3 "$tree/hubsetup.py" cloud-hub-info </dev/null) \
+        || stop "hub.json of this cloud hub could not be read: the line above says why. Run the line again."
+    address=$(printf '%s\n' "$said" | sed -n 's/^address=//p')
+    cloud_fleet=$(printf '%s\n' "$said" | sed -n 's/^fleet=//p')
+    cloud_name=$(printf '%s\n' "$said" | sed -n 's/^name=//p')
+    case "$address" in ''|*[!0-9.]*) stop "hub.json gave no private address of this hub." ;; esac
+    case "$cloud_fleet" in ''|*[!0-9a-f]*) stop "hub.json gave no fleet id." ;; esac
+    [ "${#cloud_fleet}" -eq 16 ] || stop "hub.json gave no fleet id."
+    case "$cloud_name" in ''|*[!a-z0-9.-]*) stop "hub.json gave no name of this hub." ;; esac
+    say "  this hub is $cloud_name, at $address on its fleet's private network"
+}
+
 repository() {
     heading "the Founderizer repository on this hub: the bare repository and the hub's checkout"
     if [ "$check" = yes ]; then
@@ -715,6 +793,11 @@ repository() {
 every worker and joined server of this fleet fetches from"
         plan "clone it to $kit, the hub's checkout, on the configuration ref config"
         plan "give both to $HUB_USER"
+        if [ "${cloud:-no}" = yes ]; then
+            plan "leave root's own clone $ROOT_KIT to the cloud hub's root steps, which made it, and to root's \
+maintenance timer, which brings it to each signed release"
+            return 0
+        fi
         plan "run: python3 $tree/hubsetup.py kit-clone, which keeps root's own clone of the code in $ROOT_KIT; with \
 --first on a hub that this install makes (it made the user $HUB_USER itself, and has run nothing as that user): the \
 clone is then a clone of $tree at its commit, which root alone can write. \
@@ -732,6 +815,13 @@ change"
     python3 "$tree/hubsetup.py" repository --tree "$tree" --bare "$bare" --kit "$kit" \
         || stop "the hub's own repository could not be made."
     chown -R "$HUB_USER:$HUB_USER" "$bare" "$kit"
+    # A cloud hub's root clone is its root steps' (cloud-first-boot made it, and root's maintenance timer moves it),
+    # so kit-clone has nothing to make here.
+    if [ "${cloud:-no}" = yes ]; then
+        say "  root's own clone of the code is $ROOT_KIT, which this cloud hub's root steps keep"
+        rm -f "$NEW_HUB_MARK"
+        return 0
+    fi
     # Root's own clone of the code (hubsetup.py kit_clone), which each root step of the owner's app runs from. Until
     # 15 November 2026 nothing made the first clone, and each of those steps stopped on a new hub. On a hub that this
     # install makes, --first makes the clone from this script's own tree, at its commit. On any other hub the word
@@ -755,6 +845,10 @@ change"
 }
 
 first_team() {
+    if [ "${cloud:-no}" = yes ]; then
+        cloud_team
+        return 0
+    fi
     heading "the first team.json, and the owner's own Mac"
     if [ "$check" = yes ]; then
         if [ "$manager_later" = yes ]; then
@@ -855,16 +949,57 @@ this hub keeps none" ;;
     fi
 }
 
-services() {
-    heading "the services fleet-hub, fleet-git and fleet-channels"
+cloud_team() {  # --cloud: a cloud hub's first team.json with no claim (hubsetup.py cloud-team), because no address
+                # is the owner's on a cloud hub: the owner is the certificate of the owner's device, through the gate.
+                # As the hub's user, from the hub's own checkout, as the claim runs. A cloud team.json of this hub
+                # that is there stays as it is, with its fleet: a run again never writes a first team.json over it.
+    heading "the first team.json: the owner by certificate, and the manager with no server yet"
     if [ "$check" = yes ]; then
+        plan "write $kit/team.json: the hub machine at $address, the fleet's private address from hub.json, the owner \
+\"cloud-owner\" (the certificate of the owner's device, through the gate), and one manager with no server yet \
+(\"placed\": false), runtime $runtime until its setup in the app chooses one, \"vault\": \"none\", no credential of \
+any kind and no SSH; a cloud team.json of this hub that is there stays as it is"
+        plan "run as $HUB_USER: python3 $kit/hubsetup.py cloud-team --out $kit/team.json --port $port --runtime \
+$runtime --commit"
+        plan "commit team.json on config and push it to $bare"
+        return 0
+    fi
+    more=""
+    [ -z "$timezone" ] || more="--timezone $timezone"
+    [ -z "${manager_name:-}" ] || more="$more --manager-name $manager_name"
+    [ -z "${shape_step:-}" ] || more="$more --shape-step $shape_step"
+    # shellcheck disable=SC2086
+    as_user python3 "$kit/hubsetup.py" cloud-team --out "$kit/team.json" --port "$port" --runtime "$runtime" \
+        --commit $more </dev/null \
+        || stop "the first team.json of this cloud hub could not be written: the line above says why. Run the line \
+again."
+}
+
+services() {
+    if [ "${cloud:-no}" = yes ]; then
+        # A cloud hub serves its code over the hub's own port with a key, and runs no git service (cloud-first-boot
+        # stopped one that was there: hub.json git_daemon false).
+        names="hub channels"
+        heading "the services fleet-hub and fleet-channels"
+    else
+        names="hub git channels"
+        heading "the services fleet-hub, fleet-git and fleet-channels"
+    fi
+    if [ "$check" = yes ]; then
+        if [ "$names" = "hub channels" ]; then
+            plan "run: python3 $kit/fleet.py service hub"
+            plan "run: python3 $kit/fleet.py service channels, the chat apps bridge"
+            plan "run: systemctl --user enable --now fleet-hub fleet-channels, as $HUB_USER"
+            plan "write no git service: a cloud hub serves its code over its own port, with a key"
+            return 0
+        fi
         plan "run: python3 $kit/fleet.py service hub and git"
         plan "run: python3 $kit/fleet.py service channels, the chat apps bridge"
         plan "run: systemctl --user enable --now fleet-hub fleet-git fleet-channels, as $HUB_USER"
         plan "leave each agent to its own user, in the next step: no agent's session runs as $HUB_USER"
         return 0
     fi
-    for name in hub git channels; do
+    for name in $names; do
         as_user python3 "$kit/fleet.py" service "$name" >/dev/null \
             || stop "Could not write the fleet-$name service. Run it by hand to see why: \
 runuser -u $HUB_USER -- python3 $kit/fleet.py service $name"
@@ -880,12 +1015,17 @@ runuser -u $HUB_USER -- python3 $kit/fleet.py service $name"
     done
     as_user systemctl --user is-active -q fleet-hub || stop "fleet-hub is not running. Look at: \
 runuser -u $HUB_USER -- systemctl --user status fleet-hub"
-    say "  fleet-hub, fleet-git and fleet-channels are enabled and running"
+    if [ "$names" = "hub channels" ]; then
+        say "  fleet-hub and fleet-channels are enabled and running"
+    else
+        say "  fleet-hub, fleet-git and fleet-channels are enabled and running"
+    fi
 }
 
 agents() {      # each agent of this machine under its own OS user: its checkout, its runtime and its service, so
                 # that its runtime credential and its vault token are in a home no other agent can open. Root reads
                 # the list with the copy this script runs from, never with the hub user's checkout (agent_users).
+    [ "${cloud:-no}" = no ] || return 0         # a cloud hub runs no agent
     heading "each agent of this machine, under its own OS user"
     if [ "$check" = yes ]; then
         plan "read this machine's agents: python3 $tree/hubsetup.py agent-list --team $kit/team.json"
@@ -951,12 +1091,21 @@ checks() {
     if [ "$check" = yes ]; then
         plan "run: python3 $kit/hubsetup.py check --address $address --port $port --no-selftest (GET /health; \
 verify, the last step, runs selftest.py)"
-        plan "print the hub's address as the line to paste in Founderizer"
+        if [ "${cloud:-no}" = yes ]; then
+            plan "print no address to paste: the owner's devices reach a cloud hub through its gate alone"
+        else
+            plan "print the hub's address as the line to paste in Founderizer"
+        fi
         return 0
     fi
     as_user python3 "$kit/hubsetup.py" check --address "$address" --port "$port" --kit "$kit" --no-selftest \
         || stop "the hub is installed but it does not answer. Look at: \
 runuser -u $HUB_USER -- systemctl --user status fleet-hub"
+    if [ "${cloud:-no}" = yes ]; then
+        say "  the hub answers at http://$address:$port on the fleet's private network; the owner's devices reach it \
+through its gate alone"
+        return 0
+    fi
     # The hub works from here: the owner can paste the address while the last step installs the security updates.
     say "  the hub is yours at http://$address:$port — the next step only hardens this server"
 }
@@ -968,7 +1117,13 @@ updates() {     # unattended security updates on, then the pending ones once; ne
                 # (point 9 of the review of 20 November 2026).
     heading "security updates"
     if [ "$check" = yes ]; then
-        plan "turn unattended security updates on and install the pending ones once, without restarting the server"
+        if [ "${cloud:-no}" = yes ]; then
+            plan "turn unattended security updates on and start the pending ones in the background: the first \
+hour's restart hold keeps the server from a restart after them"
+        else
+            plan "turn unattended security updates on and install the pending ones once, without restarting the \
+server"
+        fi
         return 0
     fi
     printf 'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n' \
@@ -979,7 +1134,9 @@ updates() {     # unattended security updates on, then the pending ones once; ne
         say "  security updates are on; this server restarts by itself after updates, so they install in its daily run"
         return 0
     fi
-    if [ "${FLEET_UPDATES_BACKGROUND:-}" = 1 ]; then
+    # A cloud hub's first boot ends at the platform's callback, and its first hour's restart hold (cloud-first-boot)
+    # keeps the server from a restart after the updates in that hour.
+    if [ "${FLEET_UPDATES_BACKGROUND:-}" = 1 ] || [ "${cloud:-no}" = yes ]; then
         say "  security updates are on; pending updates run in the background"
         systemctl start --no-block apt-daily.service apt-daily-upgrade.service </dev/null >/dev/null 2>&1 || true
         return 0
@@ -1053,6 +1210,8 @@ no such limit itself; and have this server restart by itself 10 seconds after a 
 (/etc/sysctl.d/60-fleet-restart.conf) and when systemd stops for 10 minutes (the kernel's software watchdog, which \
 fleet-watchdog.service loads at each start), each where this server has no such setting or watchdog of its own and \
 is no container. A part that cannot be done leaves this server as it was"
+        [ "${cloud:-no}" = no ] || plan "leave SSH off on this cloud hub: its sshd is stopped and masked, so the SSH \
+part changes nothing, and it has no Tailscale to update"
         return 0
     fi
     # Before the hardening, which then counts it as a key of this server (hubsetup.py has_ssh_key).
@@ -1084,6 +1243,7 @@ agent_helper() { # the two root commands of this machine, and the sudoers file t
                  # from the copy this script runs from, as the firewall does, and never the hub user's checkout: the
                  # release check and the release keys that it copies into root's own folder are the ones that each
                  # later update of the vault broker trusts.
+    [ "${cloud:-no}" = no ] || return 0         # a cloud hub runs no agent
     heading "the root helpers that make an agent's OS user and update this machine's vault broker"
     if [ "$check" = yes ]; then
         plan "run: python3 $tree/hubsetup.py agent-helper --user $HUB_USER --repo git://$address/$repo_name.git"
@@ -1104,6 +1264,7 @@ vault.py reach a vault broker on this machine, which no checkout holds"
 agent_users() {  # one OS user for each agent of this machine, so that no agent's home is readable by another's user.
                  # As root, from the copy this script runs from: of the hub's checkout it reads team.json alone, as
                  # data that the hub's own rule checks (hubsetup.read_team).
+    [ "${cloud:-no}" = no ] || return 0         # a cloud hub runs no agent
     heading "one OS user for each agent of this machine"
     if [ "$check" = yes ]; then
         plan "run: python3 $tree/hubsetup.py agent-users --team $kit/team.json"
@@ -1151,6 +1312,7 @@ vault_broker() { # only where the owner chose one server for all (FLEET_HUB_SERV
                  # each file there, and a program of it that root ran, or a vault.py of it that root installed, would
                  # give that user root. The broker's own update takes each later vault.py of the configuration ref,
                  # checked with root's own copies of the release check and keys (fleet-vault-program).
+    [ "${cloud:-no}" = no ] || return 0         # a cloud hub runs no agent: its central vault is cloud_prepare's
     hub_word || return 0
     heading "this server's vault, kept by its own user: the agents that you add here use it"
     if [ "$check" = yes ]; then
@@ -1185,17 +1347,49 @@ read or changed. Run the line again."
         || say "the install goes on, and the agents of this server connect with no record of their hosts."
 }
 
-fleet_identity() {  # this fleet's own id, after the hub has answered, so its records are there to keep it in
+fleet_identity() {  # this fleet's own id, after the hub has answered, so its records are there to keep it in. A cloud
+                    # hub's id is the platform's, in hub.json (--fleet): the hub keeps that one, and records of another
+                    # fleet stop the line, because the hub then opens no cloud socket.
     heading "this fleet's own id"
     if [ "$check" = yes ]; then
-        plan "run: python3 $kit/hubsetup.py fleet-id"
-        plan "make this fleet's id, sixteen hex characters, once and never again, and keep it in the hub's key \
+        if [ "${cloud:-no}" = yes ]; then
+            plan "run: python3 $kit/hubsetup.py fleet-id --fleet <hub.json's fleet id>"
+            plan "keep the fleet's id that hub.json names, which the platform made, in the hub's key store, and stop \
+when the store names another fleet"
+        else
+            plan "run: python3 $kit/hubsetup.py fleet-id"
+            plan "make this fleet's id, sixteen hex characters, once and never again, and keep it in the hub's key \
 store: it says nothing about its owner (PRODUCT.md 4.2)"
+        fi
         plan "claim no entitlement with it: a claim key works once, so the app is the one caller of the claim \
 (PRODUCT.md 4.5)"
         return 0
     fi
+    if [ "${cloud:-no}" = yes ]; then
+        as_user python3 "$kit/hubsetup.py" fleet-id --fleet "$cloud_fleet" </dev/null \
+            || stop "this fleet's own id could not be kept: the line above says why."
+        return 0
+    fi
     as_user python3 "$kit/hubsetup.py" fleet-id || stop "this fleet's own id could not be made."
+}
+
+cloud_finish() {    # --cloud: the second run of the cloud hub's root steps (hubsetup.py cloud-first-boot), now that the
+                    # hub runs: each step of the first run is done and stays as it is, and once the hub answers GET
+                    # /health on its socket, read as the gate reads it, the platform gets the public Hub CA and the
+                    # owner's certificate, and the callback token goes from first-boot.json. As root, from the copy this
+                    # script runs from.
+    [ "${cloud:-no}" = yes ] || return 0
+    heading "the platform: the Hub CA and the owner's certificate, once the hub answers on its socket"
+    if [ "$check" = yes ]; then
+        plan "run: python3 $tree/hubsetup.py cloud-first-boot --hub-user $HUB_USER, which finds each root step done, \
+starts root's maintenance timer, waits up to 300 seconds for the hub's GET /health on its socket, read as the gate's \
+user, then posts the public Hub CA and the owner's certificate to the platform and takes the callback token out of \
+first-boot.json"
+        return 0
+    fi
+    python3 "$tree/hubsetup.py" cloud-first-boot --hub-user "$HUB_USER" </dev/null \
+        || stop "the platform was not told that this cloud hub runs: the line above says why. The first boot runs the \
+line again."
 }
 
 hub_server() {  # only where the owner chose one server for all (FLEET_HUB_SERVER=shared): this server's own server
@@ -1203,7 +1397,8 @@ hub_server() {  # only where the owner chose one server for all (FLEET_HUB_SERVE
                 # key. The service installs each agent that the owner adds on this server, as a joined server's does:
                 # under the agent's own OS user, through the root helper that the step agent_helper put in place.
     # A hub that is there keeps its rule: one that was installed without the word gets no server service and no
-    # step, and the install goes on (hub_word).
+    # step, and the install goes on (hub_word). A cloud hub runs no agent.
+    [ "${cloud:-no}" = no ] || return 0
     hub_word || return 0
     server_kit="$home/fleet-server"
     heading "the server service of this server: it installs the agents that you add here"
@@ -1239,6 +1434,17 @@ again."
 
 verify_step() {  # the last step: the one health check of the whole product (PRODUCT.md 4.1), in its readable form
     heading "verify: is this machine of the fleet healthy?"
+    if [ "${cloud:-no}" = yes ]; then
+        # A cloud hub's first boot ends at the platform's callback, which the step before made: a check that fails
+        # here would run the whole line again, and the owner's app reads the hub's checks itself.
+        if [ "$check" = yes ]; then
+            plan "run no verify here: the platform's callback ends a cloud hub's first boot, and the owner's app reads \
+the hub's checks (fleet.py verify)"
+        else
+            say "  the platform knows that this cloud hub runs; the owner's app reads its checks"
+        fi
+        return 0
+    fi
     if [ "$caller_verifies" = yes ]; then
         if [ "$check" = yes ]; then
             plan "leave verify to the app that started this install: it runs python3 $kit/fleet.py verify next"
@@ -1263,6 +1469,15 @@ verify_step() {  # the last step: the one health check of the whole product (PRO
 
 done_text() {
     printf '\n'
+    if [ "${cloud:-no}" = yes ]; then
+        if [ "$check" = yes ]; then
+            say "then this cloud hub would be installed, and the platform told that it runs."
+        else
+            say "this cloud hub is installed, and the platform has its certificates: the owner's devices reach it at \
+https://$cloud_name, through its gate."
+        fi
+        return 0
+    fi
     if [ "$check" = yes ]; then
         say "then the hub would be installed, and its address would be the line to paste in Founderizer:"
     elif [ "$ready" = no ]; then
@@ -1303,6 +1518,7 @@ main() {
     preflight
     packages
     hub_user
+    cloud_prepare
     network
     firewall
     repository
@@ -1314,6 +1530,7 @@ main() {
     agents
     checks
     fleet_identity
+    cloud_finish
     hub_server
     updates
     harden

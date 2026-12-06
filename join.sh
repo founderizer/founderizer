@@ -858,8 +858,9 @@ cloud_ssh_off() { # $1: root's clone. No sshd on a cloud worker and root's passw
 
 cloud_joined() { # After the cloud join: the hub used up the join code, so this server's own key sends each later
                  # fetch. server.py keeps it in its user's ~/.fleet/server.key, which is read as that user, so no link
-                 # there leads a read of root's elsewhere. Then worker.json (root:fleet 640) names this server's fleet,
-                 # its name and both private addresses, for verify and each later step.
+                 # there leads a read of root's elsewhere. Then worker.json (root:fleet 644: no secret is in it, and
+                 # verify reads it as an agent's own user too) names this server's fleet, its name and both private
+                 # addresses, for verify and each later step.
     key=$(as_worker cat .fleet/server.key </dev/null 2>/dev/null || true)
     case "$key" in
         ""|*[!A-Za-z0-9_-]*) stop "This server has no server key after its join, so it cannot fetch its fleet's code. \
@@ -870,7 +871,7 @@ The join tries again." ;;
     if printf '{"cloud_mode": true, "fleet_id": "%s", "hub_private_ip": "%s", "machine": "%s", '\
 '"private_ip": "%s", "v": 1}\n' \
             "$CLOUD_FLEET" "$CLOUD_HUB_IP" "$CLOUD_NAME" "$CLOUD_IP" > "$made" && chown "root:$WORKER" "$made" \
-            && chmod 640 "$made" && mv -f "$made" "$CLOUD_WORKER"; then
+            && chmod 644 "$made" && mv -f "$made" "$CLOUD_WORKER"; then
         say "this server is $CLOUD_NAME, at $CLOUD_IP on its fleet's private network"
     else
         rm -f "$made"

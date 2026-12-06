@@ -276,6 +276,90 @@ class Isolation(test_agent_auth.Routes):
             self.assertNotIn(part, raw)
         self.assertEqual(hub.owner_knowledge_bytes("knowledge/owner/pricing.md"), SECRET.encode())
 
+    def on_disk(self, *words):
+        """Each of `words` that the records' file holds, in any case."""
+        data = Path(self.path).read_bytes().lower()
+        return [word for word in words if word.encode() in data]
+
+    def test_a_changed_or_deleted_owner_file_leaves_no_word_in_the_search_index(self):
+        """search_knowledge keeps the whole text of each file that it read in knowledge_fts, in the records' file. The
+        bugs (R15): the owner's change or delete of an owner file left its text there for ever, and each copy of the
+        records took it along; a DELETE of the row leaves its words in the index's older parts; and a search that read
+        the text before the owner's change put it back after it."""
+        hub.secure_delete_on()          # as main sets it at each start
+        path, real = "knowledge/owner/pricing.md", hub.knowledge_text
+
+        def indexed():
+            return "".join(r["body"] for r in hub.q("SELECT body FROM knowledge_fts WHERE path=?", (path,)))
+
+        def search(*meanwhile):         # alpha's search, and the owner's writes after it has read the file
+            todo = list(meanwhile)
+
+            def read(entry):
+                text = real(entry)
+                while entry["path"] == path and todo:
+                    todo.pop()()
+                return text
+            with patch.object(hub, "knowledge_text", read):
+                hub.t_search_knowledge("alpha", {"query": "note"})
+        search()
+        self.assertIn("Margin note 7731", indexed())            # what the owner's change must take out
+        hub.knowledge_replace(path, "Never sell below 46 EUR a seat. Floor note quillmoss.")
+        self.assertEqual((indexed(), self.on_disk("margin")), ("", []))
+        search()
+        self.assertIn("quillmoss", indexed())
+        hub.commit_kit_file(path, None, f"Owner deleted {path}")
+        self.assertEqual((indexed(), self.on_disk("margin", "quillmoss")), ("", []))
+        hub.knowledge_add(path, LATER.replace(b"Juniper-4471", b"thistlewick"))
+        search(lambda: hub.knowledge_replace(path, "Never sell below 48 EUR a seat."))
+        self.assertEqual((indexed(), self.on_disk("thistlewick")), ("", []))
+
+    def test_a_start_and_a_search_take_out_of_the_index_each_owner_text_that_the_store_does_not_hold(self):
+        """The records of a hub of before, and each copy of them, hold in knowledge_fts the text of owner files that
+        the owner changed or deleted after a search had read them. The bug: nothing took them out. The start does
+        (settle_owner_knowledge: knowledge_fts_reconcile), and so does each search; the row of the store's own text
+        and that of a file of the configuration ref stay."""
+        hub.secure_delete_on()
+        hub.knowledge_add("knowledge/owner/brand.md", LATER)
+        blobs = {k["path"]: k["blob"] for k in hub.knowledge_entries()}
+        kept = [(path, blobs[path], text) for path, text in (("knowledge/owner/pricing.md", SECRET),
+                                                             ("knowledge/services.md", "# Services\n\nShared.\n"))]
+        stale = [("knowledge/owner/gone.md", "1" * 40, "Orphanquill."), ("knowledge/owner/brand.md", "2" * 40,
+                                                                         "Stalegrove.")]
+        hub.q("INSERT INTO knowledge_fts(path, blob, title, body) VALUES(?, ?, 't', 'Residuecrumb.')", stale[0][:2])
+        hub.q("DELETE FROM knowledge_fts WHERE path=?", stale[0][:1])   # a search of before: the row goes, its words stay
+        hub.settle_owner_knowledge()
+        self.assertEqual(self.on_disk("residuecrumb"), [])
+        for start in (True, False):
+            hub.q("DELETE FROM knowledge_fts")
+            for row in kept + stale:
+                hub.q("INSERT INTO knowledge_fts(path, blob, title, body) VALUES(?, ?, 't', ?)", row)
+            if start:
+                hub.settle_owner_knowledge()            # the hub's start
+            else:
+                hub.t_search_knowledge("alpha", {"query": "note"})
+            self.assertEqual(sorted((r["path"], r["blob"]) for r in hub.q("SELECT path, blob FROM knowledge_fts")),
+                             sorted(row[:2] for row in kept), start)
+            self.assertEqual(self.on_disk("orphanquill", "stalegrove"), [], start)
+
+    def test_the_calls_record_keeps_the_first_line_of_a_knowledge_read_only(self):
+        """The bug: calls.detail kept GOOGLE_CALL_KEEP characters of each read_knowledge and search_knowledge answer, up
+        to 90 days after its task, also after the owner had deleted the file. It keeps the first line now (which file,
+        and what the session got), and the start cuts each read of before once (settle_knowledge_reads)."""
+        theirs = ("test-generation", f"T-{self.task('alpha')}", 1)
+        said = [hub.call_tool("alpha", name, args, theirs)[0] for name, args in (
+            ("read_knowledge", {"path": "knowledge/owner/pricing.md"}), ("search_knowledge", {"query": "margin note"}))]
+        self.assertTrue(all("Margin note 7731" in text for text in said), said)
+        first = {name: text.split("\n", 1)[0] for name, text in zip(("read_knowledge", "search_knowledge"), said)}
+        self.assertEqual([r["detail"] for r in hub.q("SELECT detail FROM calls WHERE agent='alpha' AND ok=1 ORDER BY id")],
+                         list(first.values()))
+        before = {"read_knowledge": said[0], "search_knowledge": said[1], "see_notes": "Note one.\nNote two."}
+        ids = {name: hub.ins("INSERT INTO calls(ts,agent,name,args,ok,detail) VALUES(?,'alpha',?,'{}',1,?)",
+                             (hub.now(), name, text)) for name, text in before.items()}
+        hub.settle_knowledge_reads()
+        self.assertEqual({name: hub.q1("SELECT detail FROM calls WHERE id=?", (i,))["detail"] for name, i in ids.items()},
+                         dict(first, see_notes=before["see_notes"]))
+
     def test_an_owner_write_never_reaches_the_configuration_ref(self):
         """Every writer of the owner's files goes through commit_kit_file: a change, a new file and a removal keep the
         ref as it is, and the catalog and the readers see the store."""

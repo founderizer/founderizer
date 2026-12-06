@@ -885,6 +885,19 @@ def sshd_denies(run):
     return False, ""
 
 
+def sshd_masked(run):
+    """True when systemd masks ssh.service and it does not run, as on a Founderizer Cloud server after its first boot
+    (hubsetup.py cloud_no_login): no sshd runs or starts there, so no sshd has settings to read again, and systemd
+    refuses every job of a masked unit, try-reload-or-restart too ("Unit ssh.service is masked", systemd 255). A mask
+    does not stop a unit (C2c-S1): an sshd that still runs (active, activating or reloading) keeps the settings of
+    before, so it is not this case."""
+    _code, out, _err = run(["systemctl", "is-enabled", "ssh.service"])
+    if (out or "").strip() != "masked":
+        return False
+    _code, out, _err = run(["systemctl", "is-active", "ssh.service"])
+    return (out or "").strip() not in ("active", "activating", "reloading")
+
+
 def sshd_agents(run, root="", check=False):
     """No agent user logs in by SSH on this server (SSHD_AGENTS, `DenyGroups` of the agents' group): an agent's user
     owns its home and could put a key of its own there, and a login of it would run also when the rule did not load at
@@ -950,9 +963,10 @@ def sshd_agents(run, root="", check=False):
         raise SSHRefused(f"{SSHD_AGENTS} could not be written or taken back ({e}). The rule holds; an agent user may "
                          f"still log in by SSH. Run the step again") from e
     # At each run, not only when the file changed: sshd -T reads the files, not the running sshd, which a reload that
-    # failed or a run that ended before it leaves with the settings of before. A session that is open keeps going.
+    # failed or a run that ended before it leaves with the settings of before. A session that is open keeps going. A
+    # masked sshd has nothing to read again (sshd_masked).
     code, out, err = run(["systemctl", "try-reload-or-restart", "ssh.service"])
-    if code != 0:
+    if code != 0 and not sshd_masked(run):
         raise SSHRefused(f"sshd did not take its settings again (systemctl try-reload-or-restart ssh.service: "
                          f"{sshd_words(code, out, err)}). The rule holds; the running sshd may still let an agent user "
                          f"log in until it starts again. Run the step again")

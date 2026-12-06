@@ -15,6 +15,7 @@ import random
 import re
 import shutil
 import socket
+import stat
 import struct
 import subprocess
 import tempfile
@@ -121,9 +122,10 @@ class HelperFiles(unittest.TestCase):
         os.link(str(self.kit / "elsewhere.md"), str(self.kit / "outputs/T-7/hard.md"))
         files, skipped = self.collect()
         self.assertEqual(files, ["outputs/T-7/ok.md", "outputs/T-7/1/2/3/4/5/deep.md"])
+        # a link is named as one, whatever it points to: the helper never resolves it to tell a folder from a file
         self.assertEqual(skipped, {"outputs/T-7/a b.md": fleet.OUTPUT_BAD_NAME, "outputs/T-7/-n": fleet.OUTPUT_BAD_NAME,
                                    "outputs/T-7/hard.md": "a hard link: send a copy (cp)",
-                                   "outputs/T-7/link.md": "not a regular file", "outputs/T-7/linked/": "a symbolic link",
+                                   "outputs/T-7/link.md": "a symbolic link", "outputs/T-7/linked": "a symbolic link",
                                    "outputs/T-7/1/2/3/4/5/6/": "deeper than 6 names"})
 
     def test_no_name_is_agents_md_in_any_case_of_its_letters(self):
@@ -158,6 +160,64 @@ class HelperFiles(unittest.TestCase):
 
     def test_no_folder_sends_nothing(self):
         self.assertEqual(fleet.collect_outputs(str(self.kit), "T-7"), ([], []))
+
+    def test_a_link_in_place_of_outputs_or_of_the_tasks_folder_sends_nothing(self):
+        """The helper reads outside the session's box, and the session makes these folders: a link in place of
+        outputs or of outputs/T-<id> would give the hub the files of a folder that the box closes (the owner's keys).
+        Bug: a check of the last name alone (os.path.islink of outputs/T-<id>), which a link at outputs passes."""
+        write(self.kit, {"closed/T-7/key.md": "the owner's key"})
+        (self.kit / "outputs").mkdir()
+        os.symlink(str(self.kit / "closed" / "T-7"), str(self.kit / "outputs" / "T-7"))
+        self.assertEqual(fleet.collect_outputs(str(self.kit), "T-7"), ([], []))
+        shutil.rmtree(str(self.kit / "outputs"))
+        os.symlink(str(self.kit / "closed"), str(self.kit / "outputs"))
+        for blobs in (False, True):
+            self.assertEqual(fleet.collect_outputs(str(self.kit), "T-7", blobs=blobs), ([], []))
+        self.assertFalse(fleet.output_folder_held(str(self.kit), "T-7"))     # so the hub keeps what it holds
+
+    def test_a_folder_that_becomes_a_link_while_the_helper_reads_is_named_and_never_followed(self):
+        """A session can put a link in place of one of its folders after the helper listed it, while the helper reads
+        another one. Each folder is opened by its name in the one opened before it, with no link followed: the link is
+        named, and the folder that it points to is never listed or read. Bug: a walk by path (os.walk, and an open of
+        the file's whole path), which lists the folder that the link points to and sends its files."""
+        write(self.kit, {"outputs/T-7/a/first.md": "first", "outputs/T-7/b/second.md": "second",
+                         "closed/key.md": "the owner's key"})
+        real = os.fstat
+
+        def fstat(fd):              # at the read of a/first.md, b becomes a link to a folder that the box closes
+            st = real(fd)
+            if stat.S_ISREG(st.st_mode) and not os.path.islink(str(self.kit / "outputs" / "T-7" / "b")):
+                os.rename(str(self.kit / "outputs" / "T-7" / "b"), str(self.kit / "moved"))
+                os.symlink(str(self.kit / "closed"), str(self.kit / "outputs" / "T-7" / "b"))
+            return st
+        with patch.object(os, "fstat", fstat):
+            files, skipped = fleet.collect_outputs(str(self.kit), "T-7")
+        self.assertEqual([(f["path"], base64.b64decode(f["data"])) for f in files],
+                         [("outputs/T-7/a/first.md", b"first")])
+        self.assertEqual(skipped, [{"path": "outputs/T-7/b/", "why": "a symbolic link"}])
+
+    def test_a_files_bytes_are_sent_from_its_folder_and_never_through_a_link_put_there_after_its_read(self):
+        """R15: the helper reads each file for its SHA-256 and sends its bytes later (send_blob), minutes later on a
+        slow link. A link that the session puts in place of the file's folder meanwhile must not give the hub the
+        file of the same name in a folder that the box closes. Bug: send_blob opened the file again by its whole
+        path, which follows a link at each name but the last."""
+        write(self.kit, {"outputs/T-7/data/rows.csv": "a,b\n", "closed/rows.csv": "the owner's key\n"})
+        files, skipped = fleet.collect_outputs(str(self.kit), "T-7", blobs=True)
+        sent = []
+
+        class Hub:                  # the hub's answer to a PUT, and the bytes that it got
+            def open(self, req, timeout=None):
+                sent.append(req.data.read())
+                return io.BytesIO(b"{}")
+
+        def send():
+            with patch.object(fleet, "HUB", "http://127.0.0.1:9"), patch.object(fleet, "OPENER", Hub()), \
+                    patch.object(fleet, "load_agent_key", lambda agent: None):
+                return fleet.send_blob("vps", files[0]["full"], files[0]["sha256"], files[0]["size"])[0]
+        self.assertEqual((send(), sent, skipped), (200, [b"a,b\n"], []))
+        os.rename(str(self.kit / "outputs" / "T-7" / "data"), str(self.kit / "moved"))
+        os.symlink(str(self.kit / "closed"), str(self.kit / "outputs" / "T-7" / "data"))
+        self.assertEqual((send(), sent), (None, [b"a,b\n"]))
 
     def test_the_helper_sends_each_files_bytes_and_then_their_list_and_base64_to_a_hub_of_before(self):
         """R15: fleet.Helper.send_outputs sends each file's bytes to the hub's store (send_blob, in pieces) and then

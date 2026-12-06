@@ -24516,6 +24516,43 @@ def knowledge_search_probe():
         return KNOWLEDGE_FTS[0]
 
 
+def knowledge_fts_drop(paths, merge=False):
+    """Inside the caller's transaction: the rows of `paths` leave knowledge_fts, which holds the whole text of each file
+    that a search indexed, and their words go with them. A row's DELETE leaves each of its words in the index's older
+    parts until FTS5 merges them (measured with SQLite 3.49 and PRAGMA secure_delete on: a word of the deleted row stayed
+    in the records' file), so the index is merged into one part at once ('optimize'): about 0.1 s for 200 files of 70 KB
+    each. merge: the index is merged also when no path is given (knowledge_fts_reconcile). Nothing on a machine without
+    FTS5, as history_drop_row."""
+    in_transaction("knowledge_fts_drop")
+    paths = sorted(set(paths))
+    if not KNOWLEDGE_FTS[0] or not (paths or merge):
+        return
+    if paths:
+        DB.execute(f"DELETE FROM knowledge_fts WHERE path IN ({','.join('?' * len(paths))})", paths)
+    DB.execute("INSERT INTO knowledge_fts(knowledge_fts) VALUES('optimize')")
+
+
+def knowledge_fts_reconcile():
+    """At the hub's start (settle_owner_knowledge): each row of knowledge_fts of an owner file whose text the hub's store
+    does not hold now (no row of owner_knowledge with its path and git blob id) leaves the index, and the index merges
+    its parts, so that no word of an earlier text stays (knowledge_fts_drop). A hub of before kept there the text of
+    each owner file that the owner changed or deleted after a search had read it, and each copy of the records took it
+    along (R15). The rows of the other files stay: their texts are on the configuration ref. It raises nothing: an
+    error leaves the work to the next start."""
+    if not KNOWLEDGE_FTS[0]:
+        return
+    try:
+        with area("quiet"), transaction():
+            held = {(r["path"], r["oid"]) for r in DB.execute("SELECT path, oid FROM owner_knowledge").fetchall()}
+            knowledge_fts_drop([r["path"] for r in DB.execute("SELECT path, blob FROM knowledge_fts").fetchall()
+                                if owner_store_path(r["path"]) and (r["path"], r["blob"]) not in held], merge=True)
+    except Exception as e:      # a start step never stops the start (main): the hub starts, and says why
+        print_fault()
+        with contextlib.suppress(sqlite3.Error):
+            log("hub", f"the knowledge search index was not checked against the owner's files at this start, and the "
+                       f"next start tries again: {type(e).__name__}: {e}")
+
+
 def search_fold(text):
     """Unicode-folded lowercase text (NFKD minus combining diacritics) preserving newlines for multilingual search."""
     if text.isascii():
@@ -24592,7 +24629,9 @@ def search_excerpt(line, words):
 def knowledge_fts_scores(entries, texts, words):
     """Sync authorized (path, blob) documents into knowledge_fts and return {path: bm25_score} strictly filtered to
     the caller's authorized entries (preserving V5-M1 customer_visible & hierarchy isolation). Returns {} when FTS5
-    is unavailable or query has no safe FTS5 tokens."""
+    is unavailable or query has no safe FTS5 tokens. An owner file's text is indexed only while the hub's store holds
+    that very text (R15), read under LOCK as owner_store_rows writes: a text that this search read before the owner
+    changed or deleted the file never comes back in, and a row of a text that the store no longer holds goes."""
     if not KNOWLEDGE_FTS[0] or not entries:
         return {}
     terms = []
@@ -24607,11 +24646,15 @@ def knowledge_fts_scores(entries, texts, words):
     try:
         with LOCK:
             existing = {r[0]: r[1] for r in DB.execute("SELECT path, blob FROM knowledge_fts").fetchall()}
-            to_update = [k for k in entries if existing.get(k["path"]) != str(k["blob"])]
-            if to_update:
+            held = {r[0]: r[1] for r in DB.execute("SELECT path, oid FROM owner_knowledge").fetchall()}
+            to_update = [k for k in entries if existing.get(k["path"]) != str(k["blob"]) and
+                         (not owner_store_path(k["path"]) or held.get(k["path"]) == str(k["blob"]))]
+            gone = [path for path, blob in existing.items() if owner_store_path(path) and held.get(path) != blob] + \
+                [k["path"] for k in to_update if k["path"] in existing]
+            if to_update or gone:
                 with write_tx():
+                    knowledge_fts_drop(gone)
                     for k in to_update:
-                        DB.execute("DELETE FROM knowledge_fts WHERE path=?", (k["path"],))
                         DB.execute(
                             "INSERT INTO knowledge_fts(path, blob, title, body) VALUES(?, ?, ?, ?)",
                             (k["path"], str(k["blob"]), f"{k['path'].rsplit('/', 1)[-1][:-3]} {k['title']}",
@@ -24815,7 +24858,7 @@ def t_read_knowledge(agent, a):
         size += len(lines[last]) + 1
         last += 1
     # Longer than READ_LIMIT only when it is one line: masked first (masked_cut), so that no login across the cut is
-    # shown in part. The answer is not kept (call_tool keeps the start of a read's answer, which no route shows).
+    # shown in part. The answer is not kept (call_tool keeps its first line only: CALLS_FIRST_LINE).
     body = masked_cut("\n".join(lines[first - 1:last]), READ_LIMIT)
     head = (f'{path} "{entry["title"]}" at {"version" if entry["commit"] == entry["blob"] else "commit"} '
             f'{entry["commit"][:12]}, lines {first} to {last} of {len(lines)}. '
@@ -85422,9 +85465,37 @@ def tool_reads_ahead(name, args):
 # cut_whole's: leak_scan reads calls and finds a login only whole, so a login that the owner registers after the call
 # must not stay there in part (F14, the validator's finding N1).
 CALLS_KEPT_WHOLE = OUTWARD_TOOLS + ("keep_instruction", "set_target", "end_standing")
+# The tools whose done call's record keeps the first line of the answer only (call_tool): which file the session read,
+# and what it got, with no word of the file's text. Each one reads a file that the hub keeps sealed and lets go: an
+# attachment after attachment_keep, a task's delivered file, a page's data, and a knowledge file, whose owner's files
+# leave R15's store at his change or delete. Until 6 December 2026 a read of a knowledge file kept GOOGLE_CALL_KEEP
+# characters of its text here, for RAW_KEEP after its task, also after the owner had deleted the file
+# (settle_knowledge_reads cut those of before).
+CALLS_FIRST_LINE = ("read_attachment", "read_output", "read_page", "page_data", "read_knowledge", "search_knowledge")
+KNOWLEDGE_READS_CUT = "knowledge_reads_cut"     # kv: settle_knowledge_reads cut the knowledge reads of before
 REFUSED_ARG_NAMES, REFUSED_ARG_NAME = 50, 64       # call_refused_args: the names that it keeps, and each name's length
 REFUSED_ID_TOOLS = ("write_notes",)     # the tools whose refused record keeps its request id (call_refused_args)
 REFUSED_DETAIL = 800                    # characters of a refusal's words that its record keeps (call_tool)
+
+
+def settle_knowledge_reads():
+    """At the start, once (kv KNOWLEDGE_READS_CUT), before the hub answers: the record of each done read_knowledge and
+    search_knowledge call of before keeps the first line of its answer only, as call_tool keeps it now
+    (CALLS_FIRST_LINE), so that no text of a knowledge file that the owner changed or deleted stays in calls.detail.
+    A newline is whitespace, which no login holds, so no login is cut in two (cut_whole). One write: an error leaves the
+    work to the next start, and the hub starts."""
+    if kv_get(KNOWLEDGE_READS_CUT):
+        return
+    try:
+        with area("quiet"), transaction():
+            DB.execute("UPDATE calls SET detail=substr(detail, 1, instr(detail, char(10)) - 1) WHERE ok=1 AND "
+                       "name IN ('read_knowledge', 'search_knowledge') AND instr(detail, char(10)) > 0")
+            DB.execute("INSERT OR IGNORE INTO kv(k,v) VALUES(?,?)", (KNOWLEDGE_READS_CUT, str(now())))
+    except Exception as e:      # a start step never stops the start (main): the hub starts, and says why
+        print_fault()
+        with contextlib.suppress(sqlite3.Error):
+            log("hub", f"the knowledge reads of before were not cut to their first line at this start, and the next "
+                       f"start tries again: {type(e).__name__}: {e}")
 
 
 def call_refused_args(name, args):
@@ -85743,12 +85814,11 @@ def call_tool(agent, name, args, context=None):
                         task_started(t)
                 call_record(agent, *(answer_own if answer_own[0] else (tid, attempt)), name, 1,
                             "[blocked]" if secret_hit(json.dumps(args)) else call_record_args(name, args),
-                            # the record keeps the start of the answer only (CALLS_KEPT_WHOLE): a file's text is in
-                            # the configuration ref already, and a repository's stays in GitHub (person access plan,
-                            # section 3). An owner's file keeps its first line only (which file, and what the session
-                            # got): the hub removes the file after attachment_keep, and no copy of its text or of a
-                            # one-time line stays here
-                            text.split("\n", 1)[0] if name in ("read_attachment", "read_output", "read_page", "page_data") else
+                            # the record keeps the start of the answer only (CALLS_KEPT_WHOLE): a repository's text
+                            # stays in GitHub (person access plan, section 3). A read of a file that the hub keeps
+                            # sealed keeps its first line only (CALLS_FIRST_LINE: which file, and what the session
+                            # got), so that no copy of its text or of a one-time line stays here
+                            text.split("\n", 1)[0] if name in CALLS_FIRST_LINE else
                             text if name in CALLS_KEPT_WHOLE else cut_whole(text, GOOGLE_CALL_KEEP), window, own,
                             mark)
                 return text, False
@@ -92258,12 +92328,14 @@ def owner_store_heading(data):
 def owner_store_rows(writes, by, t0):
     """Inside the caller's transaction: the rows of the owner's knowledge files of `writes` ({path: bytes, or None for a
     removal}), whose blobs are stored already (blob_put). The blobs that no longer belong to the file come back, for
-    blob_drop after the commit."""
+    blob_drop after the commit. The search index's text of each file that changes or goes leaves in this same write
+    (knowledge_fts_drop), with every word of it: the records keep no copy of a text that the store let go."""
     in_transaction("owner_store_rows")
-    left = []
+    left, changed = [], []
     for path, data in sorted(writes.items()):
         old = DB.execute("SELECT sha256 FROM owner_knowledge WHERE path=?", (path,)).fetchone()
         if data is None:
+            changed.append(path)
             DB.execute("DELETE FROM owner_knowledge_shares WHERE path=?", (path,))
             if old is not None:
                 DB.execute("DELETE FROM owner_knowledge WHERE path=?", (path,))
@@ -92272,6 +92344,7 @@ def owner_store_rows(writes, by, t0):
         sha = hashlib.sha256(data).hexdigest()
         if old is not None and old["sha256"] == sha:
             continue
+        changed.append(path)
         title, source = owner_store_heading(data)
         if old is None:
             DB.execute("INSERT INTO owner_knowledge(path, sha256, size, oid, title, source, revision, updated_at, by) "
@@ -92281,6 +92354,7 @@ def owner_store_rows(writes, by, t0):
                        "updated_at=?, by=? WHERE path=?",
                        (sha, len(data), git_blob_id(data), title, source, t0, by, path))
             left.append(old["sha256"])
+    knowledge_fts_drop(changed)
     return left
 
 
@@ -92362,7 +92436,8 @@ def owner_restored(taken):
 def settle_owner_knowledge(start=True, restored=False):
     """At the hub's start, before the timers and the server (after settle_kit_push), and at each look of the knowledge
     pages after it (start False): at the start a restore's owner files first (owner_restored: a restore staged them for
-    the records that this start took, `restored`), then each owner's knowledge file that the
+    the records that this start took, `restored`), and the search index's text of each owner file that the store does
+    not hold goes (knowledge_fts_reconcile), then each owner's knowledge file that the
     configuration ref still holds moves into the store (the store's own text wins over the ref's for a file that it
     holds already) and leaves the ref, in one commit. A file whose name no hub write makes stays on the ref, and the
     hub's output names how many. A text of the ref that the hub took in or took off before (owner_knowledge_ref: the
@@ -92374,6 +92449,8 @@ def settle_owner_knowledge(start=True, restored=False):
             owner_restored(restored)
     except Exception:
         print_fault()
+    if start:
+        knowledge_fts_reconcile()
     try:
         with kit_lock():
             rev = kit_revision(fresh=True)
@@ -132725,6 +132802,7 @@ def main():
     #                                                                             the ref is read
     settle_kit_push()           # before the release asks the machines, so they follow the commit that undoes it
     settle_owner_knowledge(restored=bool(restored))     # R15: a restore's owner files, and those still on the ref
+    settle_knowledge_reads()    # once: a knowledge read of before keeps the first line of its answer (CALLS_FIRST_LINE)
     outputs_not_copied(bool(restored))                  # R15: the delivered files that the restored copy did not hold
     settle_releases(ask=not restored)
     with LOCK:

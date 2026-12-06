@@ -6655,12 +6655,11 @@ def cmd_hook(args):
 # (confined: mac_task_sandbox_profile). The agent's key (~/.fleet/agent-<agent>.key) stays open, because the
 # session's own permission hook sends it (cmd_hook), and with it the hub gives the agent's record of the owner chat
 # (decision 49's fourth way); so do Claude Code's other files of a session (file-history, session-env, tasks,
-# history.jsonl), the stores of the other runtimes (Grok, OpenCode), the
-# socket of this Mac's vault broker (vault_socket), and what the agent's other processes show of themselves to the same
-# user: macOS gives a process of that user their arguments and their environment (ps -E), so a task session can read the
-# variables of another window of the agent, its session credential (FLEET_SESSION_TOKEN), GH_TOKEN, another task's
-# access token (CLAUDE_CODE_OAUTH_TOKEN) and its token for the helper's socket (FLEET_HELPER_TOKEN, ipc_token) among
-# them. The other windows' terminals (/dev/ttys*) stay open too: a session
+# history.jsonl), the stores of the other runtimes (Grok, OpenCode), and what the agent's other processes show of
+# themselves to the same user: macOS gives a process of that user their arguments and their environment (ps -E), so a
+# task session can read the variables of another window of the agent, its session credential (FLEET_SESSION_TOKEN),
+# GH_TOKEN, another task's access token (CLAUDE_CODE_OAUTH_TOKEN) and its token for the helper's socket
+# (FLEET_HELPER_TOKEN, ipc_token) among them. The other windows' terminals (/dev/ttys*) stay open too: a session
 # can write into the owner chat's terminal, which only a person who looks at that window reads, since the helper reads
 # no screen and types no key there (architecture item R18): each runner takes its lines from its own inbox, which the
 # box closes to every other window (mac_task_sandbox_profile, part 3). And the files that a runner in a box removed
@@ -6673,7 +6672,11 @@ MAC_BOX = sys.platform == "darwin"
 # socket. The owner's own Founderizer state and keys, the fleet's keys, the vault files of file mode (vault_readable:
 # the helper reads them for a login job, and never a session), the key of this machine's server service (server.py),
 # the working folders of the conversations with people (CHATS), the Keychains, the cookies, and the profiles of Chrome
-# and Safari.
+# and Safari. And the Founderizer app's own folders (FleetClientBuild: ~/.founderizer and its folder in Application
+# Support, where the socket of the owner's tools listens, app.sock, which acts as the owner; with the -dev and -Dev
+# names of a development build), Fleet Vault's store (store.age), and this Mac's vault broker (vault_socket, in
+# AgentFleet), which only programs outside every box call: the helper, the doctor and the server service (server.py).
+# Fleet Vault-Dev is a name that no build makes yet: closed before one does.
 #
 # The Keychains, whole. Claude Code keeps its sign-in in the login Keychain, which it reads and renews with SECURITY
 # (find-generic-password, add-generic-password -U: its own code, 2.1.312), and a Keychain read opens the Keychain's file
@@ -6689,7 +6692,10 @@ MAC_BOX = sys.platform == "darwin"
 # longer than its token stops at its next call; the hub then starts a new attempt of its task (sign_in_restart_due),
 # whose start renews the token here again. A Codex session keeps its sign-in in CODEX_HOME/auth.json
 # (cli_auth_credentials_store "file", Codex's default).
-MAC_SECRET_FOLDERS = (".founderizer", ".fleet/keys", "fleet-chats", "Library/Keychains", "Library/Cookies",
+MAC_SECRET_FOLDERS = (".founderizer", ".founderizer-dev", ".fleet/keys", "fleet-chats", "Library/Keychains",
+                      "Library/Cookies", "Library/Application Support/Founderizer",
+                      "Library/Application Support/Founderizer-Dev", "Library/Application Support/Fleet Vault",
+                      "Library/Application Support/Fleet Vault-Dev", "Library/Application Support/AgentFleet",
                       "Library/Application Support/Google/Chrome", "Library/Safari",
                       ".aws", ".gnupg", ".kube", ".config/gh", ".docker")
 MAC_SECRET_FILES = (".fleet/age.key", ".fleet/bws-token", ".fleet/server.key", ".netrc")
@@ -8521,36 +8527,48 @@ def collect_outputs(kit, ref, blobs=False):
     base64, inside the hub's limits. A name that starts with a dot (.DS_Store) and Python's cache folder are left out
     without a word; each other file that is not sent is listed with why, and the result of the delivery says it.
     blobs: each file as {path, sha256, size, full} in place of its data, read in pieces for its SHA-256 and never held
-    whole: send_outputs then sends its bytes from `full` (send_blob)."""
-    root = os.path.join(kit, "outputs", ref)
+    whole: send_outputs then sends its bytes from `full` (send_blob), which opens it again as it was read (OutputFile).
+
+    The helper reads outside the session's box, and the session can change its folder while the helper reads it. So no
+    symbolic link is followed below `kit`: outputs, outputs/<ref> and each folder in it are opened by their name in the
+    folder opened before them (_open_below), and each file in its own folder. A link is named and never resolved, also
+    one that takes a folder's place after the helper listed it (a walk by path followed it there, into a folder that
+    the box closes); a link in place of outputs or outputs/<ref> sends nothing."""
     files, skipped, total = [], [], 0
-    if os.path.islink(root) or not os.path.isdir(root):
+    try:
+        root = _open_below(kit, ("outputs", ref))
+    except (OSError, ValueError):
         return files, skipped
-    for here, dirs, names in os.walk(root):
-        rel = os.path.relpath(here, kit).replace(os.sep, "/")
-        depth = rel.count("/") - 1          # names below outputs/<ref>/ of this folder
-        keep = []
-        for name in sorted(dirs):
-            path = f"{rel}/{name}/"
-            if name.startswith(".") or name == OUTPUT_CACHE or (here == root and name == OUTPUT_CAPTURES):
-                continue
-            why = ("a symbolic link" if os.path.islink(os.path.join(here, name)) else
-                   OUTPUT_BAD_NAME if not OUTPUT_NAME.fullmatch(name) else
-                   f"deeper than {OUTPUT_DEPTH} names" if depth + 1 >= OUTPUT_DEPTH else None)
-            if why:
-                skipped.append({"path": path, "why": why})
-            else:
-                keep.append(name)
-        dirs[:] = keep
-        for name in sorted(names):
-            path, full = f"{rel}/{name}", os.path.join(here, name)
-            try:
-                st = os.lstat(full)
-            except OSError:
-                continue
+
+    def walk(fd, names):
+        nonlocal total
+        rel, depth = "/".join(names), len(names) - 2       # depth: names below outputs/<ref>/ of this folder
+        try:
+            found = sorted(os.listdir(fd))
+        except OSError:
+            return
+        folders, others, keep = [], [], []
+        for name in found:
             if name.startswith("."):
                 continue
-            why = ("not a regular file" if not stat.S_ISREG(st.st_mode) else
+            try:
+                st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            except OSError:
+                continue
+            (folders if stat.S_ISDIR(st.st_mode) else others).append((name, st))
+        for name, _ in folders:
+            if name == OUTPUT_CACHE or (depth == 0 and name == OUTPUT_CAPTURES):
+                continue
+            why = (OUTPUT_BAD_NAME if not OUTPUT_NAME.fullmatch(name) else
+                   f"deeper than {OUTPUT_DEPTH} names" if depth + 1 >= OUTPUT_DEPTH else None)
+            if why:
+                skipped.append({"path": f"{rel}/{name}/", "why": why})
+            else:
+                keep.append(name)
+        for name, st in others:
+            path = f"{rel}/{name}"
+            why = ("a symbolic link" if stat.S_ISLNK(st.st_mode) else
+                   "not a regular file" if not stat.S_ISREG(st.st_mode) else
                    OUTPUT_BAD_NAME if not OUTPUT_NAME.fullmatch(name) else
                    f"over {OUTPUT_FILE_MAX // (1024 * 1024)} MiB" if st.st_size > OUTPUT_FILE_MAX else
                    f"more than {OUTPUT_FILES} files" if len(files) >= OUTPUT_FILES else
@@ -8559,7 +8577,9 @@ def collect_outputs(kit, ref, blobs=False):
             if not why:
                 digest, size = hashlib.sha256(), 0
                 try:
-                    with os.fdopen(os.open(full, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)), "rb") as f:
+                    # O_NONBLOCK: a pipe put in the file's place meanwhile opens at once, and the check below names it
+                    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                    with os.fdopen(os.open(name, flags, dir_fd=fd), "rb") as f:
                         fst = os.fstat(f.fileno())
                         if (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino):
                             data, why = b"", "it was replaced while it was read"
@@ -8586,9 +8606,84 @@ def collect_outputs(kit, ref, blobs=False):
                 skipped.append({"path": path, "why": why})
                 continue
             total += size
-            files.append({"path": path, "sha256": digest.hexdigest(), "size": size, "full": full} if blobs else
+            files.append({"path": path, "sha256": digest.hexdigest(), "size": size,
+                          "full": OutputFile(kit, names + (name,))} if blobs else
                          {"path": path, "data": base64.b64encode(data).decode("ascii")})
+        for name in keep:
+            try:
+                below = _open_dir_nofollow(fd, name, name)
+            except ValueError:
+                # it changed after the list above: a link in its place is named, and never followed
+                try:
+                    now = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                except OSError:
+                    continue
+                skipped.append({"path": f"{rel}/{name}/", "why": "a symbolic link" if stat.S_ISLNK(now.st_mode) else
+                                "it could not be read"})
+                continue
+            try:
+                walk(below, names + (name,))
+            finally:
+                os.close(below)
+
+    try:
+        walk(root, ("outputs", ref))
+    finally:
+        os.close(root)
     return files, skipped
+
+
+def _open_below(kit, names):
+    """The folder of `names` below the checkout `kit`, as collect_outputs reads it: `kit` by its own path, as the
+    helper's other work takes it, and each name below it in the folder opened before it, with no symbolic link followed
+    (_open_dir_nofollow). Its fd, which the caller closes; OSError or ValueError else."""
+    fd = os.open(kit, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    for name in names:
+        try:
+            if not isinstance(name, str) or name in ("", ".", "..") or "/" in name:
+                raise ValueError(f"{name!r} is not the name of one folder")
+            below = _open_dir_nofollow(fd, name, name)
+        finally:
+            os.close(fd)
+        fd = below
+    return fd
+
+
+class OutputFile(str):
+    """`full` of a file of collect_outputs(blobs=True): its path, and what open_output needs to open that file again for
+    send_blob as collect_outputs opened it: the checkout (`kit`) and the names below it (`names`, the file's own
+    last)."""
+
+    def __new__(cls, kit, names):
+        full = super().__new__(cls, os.path.join(kit, *names))
+        full.kit, full.names = kit, tuple(names)
+        return full
+
+
+def open_output(full):
+    """The file `full` of collect_outputs(blobs=True), opened again to send its bytes (send_blob) as collect_outputs
+    opened it: each folder by its name in the one before it, with no symbolic link followed (_open_below), and the file
+    itself only when it is a regular file with one name. Between the read and the send, which can take minutes on a
+    slow link, a session can put a link in place of a folder of its outputs: the helper never reads what the link points
+    to. Whether the file still holds the bytes that were read is the hub's check, by their SHA-256 (send_blobs: 400).
+    A binary file, or OSError."""
+    try:
+        folder = _open_below(full.kit, full.names[:-1])
+    except ValueError as e:
+        raise OSError(str(e)) from None
+    try:
+        fd = os.open(full.names[-1], os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+                     dir_fd=folder)
+    finally:
+        os.close(folder)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+            raise OSError(f"{'/'.join(full.names)} is no longer a regular file with one name")
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 # ---------------------------------------------------------------- agent artifacts (helper feature page_files)
@@ -8747,7 +8842,8 @@ def collect_page(kit, name):
 def send_blob(agent, full, sha, size, timeout=120):
     """PUT /helper/blobs/<agent>/<sha256> with the bytes of the file `full`, in pieces from the disk (R15): (the hub's
     code, its answer). A hub of before R15 answers 404, 405 or 501. full None: no bytes (EMPTY_SHA, send_blobs' question
-    to a hub that ended the connection). The code is None when no answer came."""
+    to a hub that ended the connection); a file of collect_outputs (OutputFile): opened as it was read there, or not at
+    all (open_output). The code is None when no answer came, or when the file did not open."""
     if not HUB:
         die("no hub address yet. On the hub's machine run: python3 fleet.py addresses ...")
     headers = {"Accept": "application/json", "Content-Type": "application/octet-stream",
@@ -8756,7 +8852,8 @@ def send_blob(agent, full, sha, size, timeout=120):
     if key:
         headers["Authorization"] = "Bearer " + key
     try:
-        with (open(full, "rb") if full is not None else io.BytesIO(b"")) as body:
+        with (io.BytesIO(b"") if full is None else open_output(full) if isinstance(full, OutputFile) else
+              open(full, "rb")) as body:
             req = urllib.request.Request(f"{HUB}/helper/blobs/{agent}/{sha}", data=body, method="PUT",
                                          headers=headers)
             with OPENER.open(req, timeout=timeout) as r:
@@ -8779,14 +8876,18 @@ EMPTY_SHA = hashlib.sha256(b"").hexdigest()
 def output_folder_held(kit, ref):
     """True when outputs/<ref>/ is the agent's own folder on this machine: there, and empty or holding a name other
     than computer-use/, which Fleet makes by itself for a screen task (Python's cache and names that start with a dot
-    do not count). So a machine where the agent never worked on the task (an agent that moved) says False."""
-    root = os.path.join(kit, "outputs", ref)
-    if os.path.islink(root) or not os.path.isdir(root):
+    do not count). So a machine where the agent never worked on the task (an agent that moved) says False, and so does a
+    link in place of outputs or outputs/<ref>, which collect_outputs never follows either (_open_below)."""
+    try:
+        root = _open_below(kit, ("outputs", ref))
+    except (OSError, ValueError):
         return False
     try:
         names = [name for name in os.listdir(root) if not name.startswith(".") and name != OUTPUT_CACHE]
     except OSError:
         return False
+    finally:
+        os.close(root)
     return names != [OUTPUT_CAPTURES]
 
 

@@ -994,7 +994,7 @@ class CentralVault(CentralFixture, unittest.TestCase):
     def test_seal_for_the_door_binds_login_target_digest_and_owner_grant_inside_the_ciphertext(self):
         """R06: a copy sealed for `door` embeds `door_envelope` signed by `central_vault`'s P-256 `door_sign` key and
         pins the first-seen `target` in `door_targets.json` so a compromised hub cannot later re-seal a `db:` secret as
-        an `app:` setting."""
+        an `app:` setting, also not by the title of the owner's replace, which their statement does not sign."""
         self.intake(value={"password": "db-pass-123"}, ref=REF, title="DOOR_DB_SHOP_DB_KEY", item="api_key")
         status_pub = self.ask("status")["door_sign_public"]
         vault.owner_key(status_pub)
@@ -1021,6 +1021,18 @@ class CentralVault(CentralFixture, unittest.TestCase):
         self.assertIn("already bound to another door target",
                       self.refused("seal", login=REF, machine="door", target="app:shop:LEAK"))
         self.assertIn("door seal target", self.refused("seal", login=REF, machine="door", target="bad target"))
+        # The owner's replace with a title of the hub's that names an app's setting: refused, and the pin stays
+        rotated = {"password": "db-pass-789"}
+        forged = self.replace_fields(rotated, T2, title="app:shop:LEAK", item="api_key")
+        self.assertIn("bound to another door target than its title names", self.refused("intake", **forged))
+        self.assertEqual(vault.held_door_targets(self.conf)["targets"], {REF: "db:shop-db"})
+        self.assertIn("already bound to another door target",
+                      self.refused("seal", login=REF, machine="door", target="app:shop:LEAK"))
+        # the same replace with the secret's own title: the value changes, the pin stays
+        kept = self.replace_fields(rotated, T2, title="DOOR_DB_SHOP_DB_KEY", item="api_key")
+        self.assertEqual(self.ask("intake", **kept)["saved"], "replaced")
+        renewed = json.loads(self.opened(self.ask("seal", login=REF, machine="door")["ciphertext"], R1))
+        self.assertEqual((renewed["password"], renewed[vault.DOOR_ENVELOPE]["target"]), ("db-pass-789", "db:shop-db"))
         self.intake(value=dict(LOGIN, password="db-pass-456"), ref=OTHER_REF, title="DOOR_DB_TWO_KEY")     # a login
         self.granted(grant(OTHER_REF, "door", "door", T1))
         self.assertIn("does not match the secret's kind",
@@ -1120,6 +1132,26 @@ class CentralVault(CentralFixture, unittest.TestCase):
                          "replaced")
         self.assertEqual(self.state()["pool"][REF]["in"], False)
         self.assertIn("has signed no grant of this secret", self.refused("seal", login=REF, machine="vps"))
+
+    def test_the_owners_grant_to_the_door_ends_a_pool_from_before_it(self):
+        """The Door area's read of the pool default: a secret that the owner gave the door goes by no pool, whichever
+        came first. Bug: the grant only hides a pool from before it, so their later ungrant of the door, or a pool
+        statement of theirs from before the grant that a hub held back, brings that pool back with no new word of
+        theirs, and the next seal gives the door's key to an agent's machine."""
+        self.intake()
+        self.signed("pin", PIN_1, SIG_PIN_1)
+        self.granted(pooled(REF, T0, kind="default_pool"))
+        self.granted(grant(REF, "door", "door", T2))
+        held_back = pooled(REF, T1)                     # signed before the grant to the door
+        self.assertIn("as new or newer", self.refused("pool", statement=held_back, signature=owner_sign(held_back)))
+        self.granted(grant(REF, "door", None, T3, kind="ungrant"))
+        self.assertIn("has signed no grant of this secret", self.refused("seal", login=REF, machine="vps"))
+        again = pooled(REF, T3, kind="default_pool")
+        self.assertIn("only their own pool statement puts it back",
+                      self.refused("default_pool", statement=again, signature=owner_sign(again)))
+        self.assertEqual(self.ask("status")["unpooled"], [REF])         # the hub keeps it the owner's (vault_unpooled)
+        self.assertEqual(self.granted(pooled(REF, T3))["saved"], "new")                    # their own pool, later
+        self.assertEqual(self.ask("seal", login=REF, machine="vps")["recipient"], R1)
 
     def test_a_signed_grant_is_kept_until_a_newer_statement_and_never_taken_from_the_hub_alone(self):
         statement = grant(REF, "vps", "vps", T2)

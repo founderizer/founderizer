@@ -6117,9 +6117,10 @@ def intake(conf, req):
     come back; the very same statement again is a retry. Its record is kept first and the store is written after it,
     one file that takes the place of the old one whole: a replace that stops between the two leaves the old value
     whole, and the same statement again ends it. With a statement, a login that the store does not hold is saved as
-    new. A new value that names no address keeps the address of the stored one (kept_address). The answer names the
-    fingerprints of the value that the store holds now, which are no secret: the hub compares a delivered copy with
-    them (its helper_deposit_check).
+    new. A new value that names no address keeps the address of the stored one (kept_address). A title of another kind
+    of key than the door target that the secret is bound to is refused: the statement does not sign the title. The
+    answer names the fingerprints of the value that the store holds now, which are no secret: the hub compares a
+    delivered copy with them (its helper_deposit_check).
 
     A reference whose key this vault made (make) takes no value from here, with or without a statement: only make puts
     a new value under it."""
@@ -6148,6 +6149,15 @@ def intake(conf, req):
     held = store.opened().get(m.group(1).lower())
     if held is not None and held["note"] == MADE:   # before the record of a statement: nothing changes here
         raise Refused("this vault made the key under this reference, so it takes no other value under it")
+    if said is not None:
+        # The title is the hub's word: the owner's replace signs the copy, never the title. One of another kind than the
+        # door target that this secret is bound to (door_copy_text) is refused here, and no title ends that binding:
+        # else a hub that is broken into names a provider's or a database's key an app's setting at its next replace.
+        pin, named = held_door_targets(conf)["targets"].get(ref.lower()), door_title_prefix(title)
+        if pin is not None and named is not None and not (
+                pin == named or (named.endswith(":") and pin.startswith(named))):
+            raise Refused("this secret is bound to another door target than its title names, so its value is not "
+                          "replaced")
     read_private(conf["age_key"], "key")            # owner and mode are checked before age reads it
     r = run([conf["age"], "-d", "-i", conf["age_key"]], text)
     if r is None or r.returncode != 0:
@@ -6167,12 +6177,6 @@ def intake(conf, req):
             state["values"][ref.lower()] = record   # first: from here no older statement of this login is taken
             keep_state(conf, state)
     saved = store.put(m.group(1).lower(), title, canonical(value), TAKEN, replace=said is not None)
-    if said is not None and saved == "replaced":
-        old_pin = held_door_targets(conf)["targets"].get(ref.lower())
-        new_pref = door_title_prefix(title)
-        if old_pin is not None and new_pref is not None and not (
-                old_pin == new_pref or (new_pref.endswith(":") and old_pin.startswith(new_pref))):
-            clear_door_target(conf, ref.lower())
     pool = state["pool"].get(ref.lower())
     if pool and pool["in"] and moves_money({"value": canonical(value)}):
         # a key that moves money came into a secret of the pool (a replace): out of the pool, which only the owner's own
@@ -6366,6 +6370,13 @@ def central_signed(conf, req, kind):
     elif kind in ("pool", "unpool", "default_pool"):
         new, old = {"in": kind != "unpool", "at": said["at"]}, state["pool"].get(said["login"])
         was = old is not None and old["in"]
+        if kind == "default_pool" and any(x.get("machine") == DOOR_MACHINE
+                                          for x in state["grants"].get(said["login"], {}).values()):
+            # a key that the owner gave the door (its providers, a production app's settings): no agent's box gets its
+            # value, so no default pools it, also when a hub that is broken into says otherwise. Before the check of an
+            # ended pool, which that grant also makes (below), so that the refusal names the door while it holds the key
+            raise Refused("the owner gave this secret to the door, so only their own pool statement puts it into the "
+                          "pool")
         if kind == "default_pool" and old is not None and not old["in"]:
             raise Refused("the owner took this secret out of the pool, so only their own pool statement puts it back")
         if kind == "default_pool":
@@ -6374,11 +6385,6 @@ def central_signed(conf, req, kind):
                 raise Refused("this vault holds no value of this secret yet, so no default_pool is kept for it")
             if moves_money(held):
                 raise Refused("this secret moves money, so only the owner's own pool statement puts it into the pool")
-            if any(x.get("machine") == DOOR_MACHINE for x in state["grants"].get(said["login"], {}).values()):
-                # a key that the owner gave the door (its providers, a production app's settings): no agent's box
-                # gets its value, so no default pools it, also when a hub that is broken into says otherwise
-                raise Refused("the owner gave this secret to the door, so only their own pool statement puts it into "
-                              "the pool")
     else:
         new = {"recipient": said.get("recipient"), "at": said["at"]}       # an unpin keeps its time, with no recipient
         old = state["recovery"] if kind == "recovery" else state["pins"].get(said["machine"])
@@ -6409,6 +6415,14 @@ def central_signed(conf, req, kind):
                     if cur and cur.get("machine") is not None and cur.get("at") == entry["at"]:
                         state["grants"][said["login"]][agent] = {"machine": None, "at": cur["at"]}
                         log(f"grant: {said['login']} went to the door, so the model_grant for {agent} ended")
+                # Nor by a pool from before (sealable): it ends here, in the same write as the grant, so the owner's
+                # later ungrant of the door gives it back to no agent's machine. Only their own pool, newer than this
+                # grant, puts it back: no default_pool, and no pool statement of theirs from before the grant, which a
+                # hub can hold back. The signers file keeps the signer of the earlier pool: no owner key signed this end
+                pool = state["pool"].get(said["login"])
+                if pool and pool["in"]:
+                    state["pool"][said["login"]] = {"in": False, "at": max(pool["at"], said["at"])}
+                    log(f"grant: {said['login']} went to the door, so it left the pool")
         elif kind in ("pool", "unpool", "default_pool"):
             state["pool"][said["login"]] = new
         else:

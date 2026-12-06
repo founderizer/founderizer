@@ -142,6 +142,14 @@ Known limits (R15):
   ref again, and they stay in its history. The next start of R15 takes them off again, and never takes a text of the
   ref that it took in or off before over the store's text or over a file that the owner deleted.
 - A file whose name no hub write makes stays on the ref, and the hub's output says how many.
+- The hub's records (`hub.db`) hold the text of each owner file that `search_knowledge` read, in its search index
+  (`knowledge_fts`), for as long as the store holds that text. The owner's change or delete of the file takes the text
+  out in the same write, with each of its words (the index merges its parts), and each start takes out a text that the
+  store no longer holds (a hub of before 6 December 2026 kept them). A done `read_knowledge` or `search_knowledge` call
+  keeps only the first line of its answer (`calls.detail`), and the first start of that version cut the calls of
+  before. After a delete, the records still hold: the write-ahead file until SQLite starts it again, the reading
+  agent's own session records of the call (until 90 days after its task ends), and the manager's one-line summary of
+  the file (`knowledge_summaries`).
 
 The names of these files are not private: the profiles and the repository's history name them.
 
@@ -440,8 +448,11 @@ messages with `read_messages`.
 
 On a Mac, every session of an agent runs as the agent's one desktop user. So each task session starts in a Seatbelt
 profile of its own (`/usr/bin/sandbox-exec`, architecture plan R21), and only after a self-test of the box on that
-Mac has passed. In the box, a task session cannot read, write, link, clone or move the owner's Founderizer folder,
-the fleet's keys (`~/.fleet/keys`, `age.key`, `bws-token`, `server.key`), the folders of the conversations,
+Mac has passed. In the box, a task session cannot read, write, link, clone or move the owner's Founderizer folders
+(`~/.founderizer` and `~/Library/Application Support/Founderizer`, with the socket of the owner's tools, and their
+`-dev`/`-Dev` copies of a development build), Fleet Vault's store and this Mac's vault socket
+(`~/Library/Application Support/Fleet Vault`, `~/Library/Application Support/AgentFleet`), or connect to a socket
+there, the fleet's keys (`~/.fleet/keys`, `age.key`, `bws-token`, `server.key`), the folders of the conversations,
 `~/Library/Keychains`, the cookies, Chrome, Safari, the records of the agent's other sessions, the files of another
 window in `~/.fleet/sessions`, or another window's runner folder (`~/.fleet/runners`) and log (`~/.fleet/logs`). It
 cannot write, link or move these files and folders, which a program outside

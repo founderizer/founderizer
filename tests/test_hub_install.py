@@ -447,6 +447,29 @@ class Repository(unittest.TestCase):
         with patch.dict(os.environ, {"GIT_TEST_ASSUME_DIFFERENT_OWNER": "1"}):
             self.assertEqual(hubsetup.repository(str(self.tree), self.bare, self.kit), self.commit)
 
+    def test_a_run_that_fills_the_service_users_bare_repository_runs_none_of_its_programs(self):
+        """Bug (C2c-S3): a run again as root finds the bare repository of the service user without a ref and pushes
+        into it, and git runs that repository's hooks, or a core.alternateRefsCommand of its config, as root: a hub
+        user that is taken gets root (a -c of the push does not reach git's local receive-pack). Or the push is
+        refused as dubious ownership (its safe.directory does not reach it either), and the ref stays missing."""
+        self.make()
+        self.git("update-ref", "-d", f"refs/heads/{hub.CONFIG_BRANCH}", folder=self.bare)
+        ran = self.tmp / "ran-as-root"
+        for name in ("pre-receive", "update", "post-receive", "post-update", "reference-transaction"):
+            hook = Path(self.bare, "hooks", name)
+            hook.write_text(f'#!/bin/sh\necho {name} >> "{ran}"\n')
+            hook.chmod(0o755)
+        self.git("init", "-q", "--bare", str(self.tmp / "other.git"))
+        Path(self.bare, "objects", "info", "alternates").write_text(f"{self.tmp / 'other.git' / 'objects'}\n")
+        self.git("config", "core.alternateRefsCommand", f'echo alternate >> "{ran}"', folder=self.bare)
+        other = dict(os.environ, GIT_TEST_ASSUME_DIFFERENT_OWNER="1")
+        refused = subprocess.run(["git", "-C", self.kit, "rev-parse", "--git-dir"], env=other, capture_output=True)
+        with patch.dict(os.environ, {"GIT_TEST_ASSUME_DIFFERENT_OWNER": "1"} if refused.returncode else {}):
+            self.assertEqual(self.make(), self.commit)
+        self.assertFalse(ran.exists(), ran.read_text() if ran.exists() else "")
+        self.assertEqual(self.git("rev-parse", hub.CONFIG_BRANCH, folder=self.bare), self.commit)
+        self.assertEqual(self.git("symbolic-ref", "HEAD", folder=self.bare), f"refs/heads/{hub.CODE_BRANCH}")
+
     def test_it_refuses_a_copy_of_fleet_without_a_commit(self):
         loose = self.tmp / "loose"
         loose.mkdir()
@@ -6148,8 +6171,8 @@ class CheckMode(unittest.TestCase):
                     self.assertEqual(found.group(1), tree, f"{script.name} {function}: {line.strip()}")
                     root_steps.add(function)
             if script == SCRIPT:
-                self.assertLessEqual({"agents", "agent_helper", "agent_users", "vault_broker", "firewall", "harden"},
-                                     root_steps)
+                self.assertLessEqual({"agents", "agent_helper", "agent_users", "vault_broker", "firewall", "harden",
+                                      "cloud_prepare", "cloud_finish"}, root_steps)
                 continue
             self.assertEqual(root_steps, {"firewall", "harden", "cloud_ssh_off", "agent_helper", "agent_users",
                                           "vault_broker", "vault_source", "key_swap", "egress"})

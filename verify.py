@@ -79,8 +79,8 @@ DISK_FAIL, DISK_WARN = 1.0, 5.0         # GiB free for the database and the chec
 UFW_CONF = "/etc/ufw/ufw.conf"          # readable without root, which `ufw status` is not
 TAILNET = ipaddress.ip_network("100.64.0.0/10")     # the private network every machine of a fleet is on
 # A Founderizer Cloud server (hubsetup.py CLOUD_HUB and CLOUD_WORKER): its private network is the provider's, with no
-# Tailscale, and the file of root's that its first boot or its join wrote names its own address there. The hub's
-# user and the worker's can read it (root:<user> 640).
+# Tailscale, and the file of root's that its first boot or its join wrote names its own address there. Each user of
+# the server can read it, an agent's own user too (root:<user> 644: it holds no secret).
 CLOUD_FILES = ("/etc/founderizer/cloud/hub.json", "/etc/founderizer/cloud/worker.json")
 CLOUD_OWNER = "cloud-owner"     # the owner of a cloud hub in team.json: a certificate of the owner's device, no address
 CLOUD_GATE = "founderizer-cloud-gate.service"   # the hub's public door on port 443 (hubsetup.py CLOUD_GATE_SERVICE)
