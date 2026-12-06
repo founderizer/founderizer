@@ -112585,6 +112585,13 @@ def set_releases_automatic(on):
 # signer signs each state that it takes as a new line with its next counter, so a state that it took before and gets
 # again changes no hold, and adds one line to its state.log.
 CONTROL_SIGN_SOCKET_VAR = "FOUNDERIZER_CONTROL_SIGN_SOCKET"
+# **The signer's socket reaches the hub alone** (6 December 2026). The signer signs each state that a process of the
+# hub's OS user sends, and it does not know which process sends it. So the hub's start takes the socket's name out of
+# its environment (control_sign_take, the first step of main) and keeps it here, and no program that the hub starts
+# gets it: before this, the self-test of release 2026.11.986, which the hub runs in its clone, started hubs that had
+# it, and two of them had the signer sign and push "free - -" (its counters 8 and 9) from their own new records. While
+# the hold is on, such a call frees it. The restart in place (exec_again) gives the name to the new code again.
+CONTROL_SIGN_GIVEN = None
 CONTROL_HOLD_KEY = "release_control_hold"
 CONTROL_MAC_BUILD_KEY = "release_control_mac_build"
 CONTROL_SIGN_WAIT = 15          # seconds that one try waits on the socket at most
@@ -112600,13 +112607,23 @@ _control_sign = {"change": 0, "tries": 0, "due": 0.0, "said": None, "thread": No
 _control_sign_lock = threading.Lock()
 
 
+def control_sign_take(environ=None):
+    """The first step of main(): the control signer's socket leaves the environment (CONTROL_SIGN_GIVEN says why) and
+    stays in this process, before the hub starts any program. Returns its path, or None."""
+    global CONTROL_SIGN_GIVEN
+    environ = os.environ if environ is None else environ
+    CONTROL_SIGN_GIVEN = (environ.pop(CONTROL_SIGN_SOCKET_VAR, None) or "").strip() or None
+    return CONTROL_SIGN_GIVEN
+
+
 def control_sign_socket():
     """Unix socket path of the separate-user control signer, or None when not configured.
 
-    It is the environment's value: `CFG` is filled only by main() from the hub's options and fixed values, so no start
-    gives it a `control_sign_socket` (only a test can). A restart in place (exec_again) keeps the environment of the
-    first start of the process, so a new value reaches the hub only with a new start of its service."""
-    raw = os.environ.get(CONTROL_SIGN_SOCKET_VAR) or CFG.get("control_sign_socket") or ""
+    It is the value that the hub's start took out of its environment (control_sign_take), else the environment's own
+    (a test that calls no main()): `CFG` is filled only by main() from the hub's options and fixed values, so no start
+    gives it a `control_sign_socket` (only a test can). A restart in place (exec_again) gives the new code the value
+    of the first start of the process, so a new value reaches the hub only with a new start of its service."""
+    raw = CONTROL_SIGN_GIVEN or os.environ.get(CONTROL_SIGN_SOCKET_VAR) or CFG.get("control_sign_socket") or ""
     path = raw.strip()
     return path or None
 
@@ -114898,6 +114915,8 @@ def exec_again(server):
     os.set_inheritable(fd, True)
     environ = dict(os.environ, **{LISTEN_FD: str(fd), EXEC_AT: repr(time.time())})
     environ.pop(CHILDREN, None)
+    if CONTROL_SIGN_GIVEN:          # the signer's socket, which this start took out of the environment, to the new code
+        environ[CONTROL_SIGN_SOCKET_VAR] = CONTROL_SIGN_GIVEN
     kids = children_now()
     if kids:
         environ[CHILDREN] = ",".join(str(pid) for pid in kids)
@@ -132646,6 +132665,7 @@ def teams_schema():
 
 def main():
     global DB
+    control_sign_take()     # first, before the hub starts any program: no program of the hub gets the signer's socket
     for name in compiled_checked(code_started()):   # first: the next start reads what this one compiled and kept
         print(f"WARNING: The hub could not read back the compiled file __pycache__/{name} and removed it. The "
               f"next start compiles it again.", file=sys.stderr, flush=True)
