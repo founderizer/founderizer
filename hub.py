@@ -219,7 +219,7 @@ class Call(threading.local):
     mcp = None
     heads = ()              # the conversations whose words this tool call's answer gives (conversation_head)
     hand = None             # the hand of the owner command whose act runs now (command_run, command_actor)
-    mail_kept = False       # P2 piece 2: this gmail_send is the repeat of one whose receipt is kept (mail_send_kept)
+    mail_kept = False       # P2 piece 2: this mail send is the repeat of one whose receipt is kept (mail_send_kept)
     credential = None       # R20: the SHA-256 of the MCP session's credential, for its capability packs (session_packs)
 
 
@@ -22047,8 +22047,8 @@ ANSWER_TAKEN = "taken by the hub: an answer task ends with its question's answer
 ANSWER_TOOLS = ("read_messages", "answer", "read_knowledge", "search_knowledge", "discuss_need")
 ANSWER_CARD_TOOLS = ("read_messages", "discuss_need")      # while its card is with the owner
 # The holder's read tools, only where the asker may use that agent himself (answer_asker_uses) and the agent's levels
-# give them (tools_for's own rules): GOOGLE_READS and these, never a tool of OUTWARD_TOOLS, call_api, repo_change or
-# repo_pull_request.
+# give them (tools_for's own rules): GOOGLE_READS and these (neither for a holder whose Shell box is off), never a
+# tool of OUTWARD_TOOLS, call_api, repo_change or repo_pull_request.
 ANSWER_REPO_READS = ("repo_files", "repo_read", "repo_search", "repo_checks")
 # The parts of the rules beside RULES.md that an answer session reads: none. Each part (the holder's own, as
 # rules/manager.md at the manager) names tools that this session lacks; ANSWER_LINE says what it has.
@@ -22887,16 +22887,19 @@ def answer_asker_uses(qu):
 
 def answer_tool_names(agent, qid):
     """The Fleet tool names of the answer session of marked question Q-<qid> at `agent`: ANSWER_TOOLS and, where
-    answer_asker_uses holds, the holder's read tools that its own levels give it (google_allowed, its repositories).
+    answer_asker_uses holds, the holder's read tools that its own levels give it (google_allowed, its repositories);
+    a holder whose Shell box is off gives none, as its own sessions read no Drive or repository either, and no
+    mailbox but a woken task's own thread.
     The list never changes while a session runs: while its card is open, call_tool refuses each tool but
     ANSWER_CARD_TOOLS (answer_card_words). read_row only."""
     names = list(ANSWER_TOOLS)
     qu = read_row("SELECT * FROM questions WHERE id=?", (qid,))
     if qu is not None and answer_asker_uses(qu):
         a = agents().get(agent) or {}
-        names += [n for n in GOOGLE_READS if google_allowed(agent, n)]
-        if a.get("repos"):
-            names += list(ANSWER_REPO_READS)
+        if not shell_off(agent):        # SHELL_OFF_TOOLS: no mailbox, Drive or repository read
+            names += [n for n in GOOGLE_READS if google_allowed(agent, n)]
+            if a.get("repos"):
+                names += list(ANSWER_REPO_READS)
     return names
 
 
@@ -54230,11 +54233,12 @@ def gmail_send_limit():
 
 
 def gmail_sends_today(agent):
-    """This agent's sends since day_start, in all accounts: its gmail_send receipts done, started or unknown, a
-    person's Send of its draft among them (P1 T6, whose check reads it inside a transaction: read_rows)."""
+    """This agent's sends since day_start, in all accounts: its gmail_send and gmail_reply_in_thread receipts done,
+    started or unknown, a person's Send of its draft among them (P1 T6, whose check reads it inside a transaction:
+    read_rows)."""
     return sum(json.loads(r["receipt"]).get("state") in ("done", "started", "sending", "unknown")
-               for r in read_rows("SELECT receipt FROM tool_commands WHERE agent=? AND tool='gmail_send' AND "
-                                  "created>=?", (agent, day_start(now()))))
+               for r in read_rows("SELECT receipt FROM tool_commands WHERE agent=? AND tool IN ('gmail_send', "
+                                  "'gmail_reply_in_thread') AND created>=?", (agent, day_start(now()))))
 
 
 def t_gmail_send(agent, a):
@@ -54384,7 +54388,10 @@ def record_task_gmail_threads(task_id, lines):
 
 
 def task_waking_gmail_threads(task_id):
-    """Authoritative {thread_id: [message_ids]} that woke task_id via a gmail_label read check. read_row only."""
+    """Authoritative {thread_id: [message_ids]} that woke task_id via a gmail_label read check: the record that
+    check_result wrote with the new lines of each run that opened or joined the task (record_task_gmail_threads), and
+    nothing else. A run's own lines (trigger_runs.lines) hold each mail of the read's window, other people's threads
+    among them, so they never widen it. read_row only."""
     if not task_id:
         return {}
     out = {}
@@ -54398,36 +54405,22 @@ def task_waking_gmail_threads(task_id):
                         out[th] = [m for m in mids if isinstance(m, str) and GOOGLE_ID.fullmatch(m)]
         except ValueError:
             pass
-    run_row = read_row(
-        "SELECT r.lines, t.check_spec FROM trigger_runs r JOIN triggers t ON t.id=r.trigger_id "
-        "WHERE r.task=? AND r.lines IS NOT NULL ORDER BY r.id DESC LIMIT 1",
-        (int(task_id),),
-    )
-    if run_row and run_row["check_spec"]:
-        try:
-            spec = json.loads(run_row["check_spec"])
-            if isinstance(spec, dict) and spec.get("read") == "gmail_label":
-                for th, mids in _gmail_line_pairs(json.loads(run_row["lines"])).items():
-                    cur = out.setdefault(th, [])
-                    for mid in mids:
-                        if mid not in cur:
-                            cur.append(mid)
-        except ValueError:
-            pass
     return out
 
 
 def _frontdesk_message_automatic(msg):
-    """RFC 3834 loop brake for front-desk replies: True for auto-generated, bulk, list, or no-reply mail."""
-    auto_sub = str(msg.get("auto_submitted") or "").strip().lower()
-    if auto_sub and auto_sub != "no":
+    """RFC 3834 loop brake for front-desk replies: what gmail_send refuses (google.is_automatic_mail: Auto-Submitted, a
+    bulk, list, junk or auto-reply Precedence, X-Auto-Response-Suppress, List-Id, an automatic From), and an automatic
+    address in each spelling of _AUTO_SENDER_RE, +tag or not, in each address of the From and of the Reply-To (the reply
+    goes to the Reply-To, else the From). A known limit, as gmail_send's: a contact form's relay (From no-reply@,
+    Reply-To the customer) is refused, because a helpdesk's notice (From noreply@, Reply-To its ticket address) has the
+    same shape and would loop."""
+    if google_is_automatic_mail(msg):
         return True
-    if str(msg.get("precedence") or "").strip().lower() in ("bulk", "list", "junk", "auto_reply"):
-        return True
-    if str(msg.get("list_id") or "").strip() or str(msg.get("auto_response_suppress") or "").strip():
-        return True
-    _, addr = email_parseaddr(str(msg.get("reply_to") or msg.get("from") or ""))
-    return bool(addr and _AUTO_SENDER_RE.match(addr))
+    for addr in google_extract_addresses(msg.get("from"), msg.get("reply_to")):
+        if _AUTO_SENDER_RE.match(addr.split("@", 1)[0].split("+", 1)[0] + "@"):
+            return True
+    return False
 
 
 def email_parseaddr(raw):
@@ -54496,17 +54489,16 @@ def t_gmail_reply_in_thread(agent, a):
     _, target_addr = email_parseaddr(reply.get("reply_to") or reply.get("from") or "")
     if not target_addr or not GOOGLE_EMAIL.fullmatch(target_addr) or target_addr == email_acct.lower():
         raise ToolError("Not sent: waking email has no valid external reply address.")
-    subject = google.reply_subject(str(reply.get("subject") or ""), reply)
-    try:
-        raw = google.mime_message([target_addr], [], [], subject, body, reply=reply)
-        # Stamp RFC 3834 Auto-Submitted: auto-replied cleanly without modifying google.py (zero conflict with Wave 5A).
-        raw_bytes = base64.urlsafe_b64decode(raw + "===")
-        if b"\nAuto-Submitted:" not in raw_bytes and not raw_bytes.startswith(b"Auto-Submitted:"):
-            raw = base64.urlsafe_b64encode(b"Auto-Submitted: auto-replied\r\n" + raw_bytes).decode("ascii").rstrip("=")
+    subject = google.reply_subject("", reply)          # "Re: " and the subject of the mail that it answers, once
+    try:        # RFC 3834: Auto-Submitted: auto-replied and X-Auto-Response-Suppress: All, as gmail_send's woken reply
+        raw = google.mime_message([target_addr], [], [], subject, body, reply=reply, auto_submitted="auto-replied")
     except ValueError as e:
         raise ToolError(str(e)) from None
 
     def limit():
+        why = mail_send_refusal(agent)      # P2 piece 2, as gmail_send's: again under LOCK
+        if why:
+            raise ToolError(why)
         cap = gmail_send_limit()
         if cap and gmail_sends_today(agent) >= cap:
             raise ToolError(f"This agent sent {cap} emails today, the daily limit that the owner set (team.json "
@@ -54622,11 +54614,12 @@ def mail_reaches(person, agent):
 
 
 def mail_send_offered(agent, context=None):
-    """tools_for's gate of gmail_send. While people.apart is on: False for a session that works for a person whose role
-    has its tools off, or for one whom no row names (NO_PERSON). While the mail choice holds too: False for one that
-    works for a person whom this agent cannot ask now (mail_reaches: off its list, blocked, narrowed, with no route),
-    whatever they chose before, and for one whose choice for this agent is show me first. True for the repeat of a
-    gmail_send whose receipt call_tool found (CALL.mail_kept): it only reads its first answer. read_row only."""
+    """tools_for's gate of gmail_send and gmail_reply_in_thread. While people.apart is on: False for a session that
+    works for a person whose role has its tools off, or for one whom no row names (NO_PERSON). While the mail choice
+    holds too: False for one that works for a person whom this agent cannot ask now (mail_reaches: off its list,
+    blocked, narrowed, with no route), whatever they chose before, and for one whose choice for this agent is show me
+    first. True for the repeat of a gmail_send or gmail_reply_in_thread whose receipt call_tool found
+    (CALL.mail_kept): it only reads its first answer. read_row only."""
     if getattr(CALL, "mail_kept", False) or not mail_sends(agent) or not people_apart():
         return True
     person = mail_person(agent, context)
@@ -54640,24 +54633,25 @@ def mail_send_offered(agent, context=None):
     return mail_reaches(person, agent) and mail_choice_of(person, agent) != MAIL_FIRST
 
 
-def mail_send_kept(agent, args):
-    """True when this gmail_send's request_id has a kept receipt of gmail_send (google_begin keeps one before its call
-    to Google): its repeat gets its first answer from t_gmail_send (google_receipt, or the refusal of other fields with
-    the same request_id), and never sends. read_row only."""
+def mail_send_kept(agent, args, tool="gmail_send"):
+    """True when this send's request_id has a kept receipt of the same tool (gmail_send or gmail_reply_in_thread;
+    google_begin keeps one before its call to Google): its repeat gets its first answer from the tool (google_receipt,
+    or the refusal of other fields with the same request_id), and never sends. read_row only."""
     try:
         rid = request_ref(args)
     except ToolError:
         return False
     row = read_row("SELECT tool FROM tool_commands WHERE agent=? AND request_id=?", (agent, rid))
-    return bool(row and row["tool"] == "gmail_send")
+    return bool(row and row["tool"] == tool)
 
 
 def mail_send_refusal(agent, context=None):
-    """call_tool's gate of gmail_send, read at each call with the choice of now, and again under LOCK just before the
-    send (t_gmail_send): None when this session may send an email, else the words of the refusal. While people.apart
-    is on, a session that works for a person whose role has its tools off, or for one whom the hub cannot name, sends
-    none. While the mail choice holds too, a session that works for a person sends only after their press of "send
-    them yourself"; the owner's sessions send until the owner's press of "show me first".
+    """call_tool's gate of gmail_send and gmail_reply_in_thread, read at each call with the choice of now, and again
+    under LOCK just before the send (t_gmail_send, t_gmail_reply_in_thread): None when this session may send an email,
+    else the words of the refusal. While people.apart is on, a session that works for a person whose role has its tools
+    off, or for one whom the hub cannot name, sends none. While the mail choice holds too, a session that works for a
+    person sends only after their press of "send them yourself"; the owner's sessions send until the owner's press of
+    "show me first".
     A session that a list of tools started before a change of the choice is held here, and a name that a model types
     with no offer too. read_row only."""
     if not mail_sends(agent) or not people_apart():
@@ -83138,8 +83132,9 @@ def tools_for(agent, context=None, cut=True):
             (name != "call_api" or agents()[agent].get("vault") == "broker") and
             # owner feature google: the tools of the agent's levels in team.json now
             (name not in GOOGLE_TOOLS or google_allowed(agent, name)) and
-            # P2 piece 2: no gmail_send for a person who chose to see each email first (call_tool holds the call too)
-            (name != "gmail_send" or mail_send_offered(agent, context))]
+            # P2 piece 2: no gmail_send for a person who chose to see each email first (call_tool holds the call too),
+            # and no front-desk reply where gmail_send is refused (Wave 5B's gmail_reply_in_thread)
+            (name not in ("gmail_send", "gmail_reply_in_thread") or mail_send_offered(agent, context))]
     # CHAT-APPS.md 20: a session that can send no file up, other than the owner's own chat, names none, so its message
     # tools have no `files` (a closed or a narrowed conversation, a Shell-off agent's sessions): chat_files_refused
     # refuses it there all the same.
@@ -83612,13 +83607,13 @@ def call_tool(agent, name, args, context=None):
         conversation = conversation_context(agent, context)
         if conversation:
             conv, person = conversation_fence(agent, context)   # a window that the owner closed says STOP, not "no such tool"
-        if name == "gmail_send":
+        if name in ("gmail_send", "gmail_reply_in_thread"):
             # P2 piece 2 (p2-front-door.md section 6): only the hub sends for a person who chose to see each email
             # first, and nothing goes before their choice. Read at the call, with the choice of now, whatever list
             # the session got at its start, and for a name that a model typed with no offer too. A repeat of a send
             # whose receipt is kept reads its first answer (mail_send_kept). The words go to a session with the
             # agent's Gmail tools, whose gmail_draft they name; any other session gets the words of no such tool
-            CALL.mail_kept = mail_send_kept(agent, args)
+            CALL.mail_kept = mail_send_kept(agent, args, name)
             why = None if CALL.mail_kept else mail_send_refusal(agent, context)
             if why:
                 raise ToolError(why if any(t["name"] == "gmail_draft" for t in tools_for(agent, context)) else

@@ -115,7 +115,10 @@ class FrontDeskGmailTests(OwnerAPI):
     def test_gmail_reply_in_thread_locks_recipient_enforces_rfc3834_and_is_idempotent(self):
         tid, ctx = self._new_task("desk")
         with hub.transaction():
-            hub.record_task_gmail_threads(tid, ["th-201 msg-201 1791700000", "th-auto msg-auto 1791700001"])
+            hub.record_task_gmail_threads(tid, ["th-201 msg-201 1791700000", "th-auto msg-auto 1791700001",
+                                                "th-ars msg-ars 1791700002", "th-pre msg-pre 1791700003",
+                                                "th-rto msg-rto 1791700004", "th-form msg-form 1791700005",
+                                                "th-desk msg-desk 1791700006"])
         inbox = {
             "msg-201": {"id": "msg-201", "thread": "th-201", "from": "Clara <clara@example.com>",
                         "to": MAILBOX, "subject": "Order #42", "message_id": "<m201@example.com>",
@@ -123,6 +126,23 @@ class FrontDeskGmailTests(OwnerAPI):
             "msg-auto": {"id": "msg-auto", "thread": "th-auto", "from": "no-reply@alerts.example.com",
                          "to": MAILBOX, "subject": "Automated receipt", "auto_submitted": "auto-generated",
                          "text": "Do not reply."},
+            # an Exchange out-of-office: google.gmail_message keeps its header as x_auto_response_suppress
+            "msg-ars": {"id": "msg-ars", "thread": "th-ars", "from": "Leo <leo@example.com>", "to": MAILBOX,
+                        "subject": "Out of office", "x_auto_response_suppress": "All", "text": "Back Monday."},
+            # an auto-reply Precedence with its hyphen (gmail_send's check), and an automatic Reply-To with a +tag,
+            # which the reply would go to (the front desk's own)
+            "msg-pre": {"id": "msg-pre", "thread": "th-pre", "from": "Leo <leo@example.com>", "to": MAILBOX,
+                        "subject": "Away", "precedence": "auto-reply", "text": "Away until Monday."},
+            "msg-rto": {"id": "msg-rto", "thread": "th-rto", "from": "Shop <shop@example.com>", "to": MAILBOX,
+                        "reply_to": "noreply+t1@example.com", "subject": "Your receipt", "text": "Thanks."},
+            # a known limit, as gmail_send's: a contact form's relay (an automatic From, the customer in its Reply-To)
+            # is refused, as a helpdesk's notice of the same shape, whose Reply-To is its ticket address, would loop
+            "msg-form": {"id": "msg-form", "thread": "th-form", "from": "Shop form <no-reply@forms.example.com>",
+                         "reply_to": "Clara <clara@example.com>", "to": MAILBOX, "subject": "New contact form",
+                         "text": "Where is my order?"},
+            "msg-desk": {"id": "msg-desk", "thread": "th-desk", "from": "Desk <no_reply@helpdesk.example.com>",
+                         "reply_to": "ticket+7@helpdesk.example.com", "to": MAILBOX, "subject": "Ticket 7 updated",
+                         "text": "Your ticket has a new comment."},
         }
         sent_payloads = []
 
@@ -159,6 +179,21 @@ class FrontDeskGmailTests(OwnerAPI):
             )
             self.assertTrue(is_err, err_auto)
             self.assertIn("RFC 3834", err_auto)
+            err_ars, is_err = hub.call_tool(
+                "desk", "gmail_reply_in_thread",
+                {"task_id": f"T-{tid}", "request_id": "req-ars-001", "thread_id": "th-ars", "body": "Thanks!"},
+                ctx,
+            )
+            self.assertTrue(is_err, err_ars)
+            self.assertIn("RFC 3834", err_ars)
+            for thread in ("th-pre", "th-rto", "th-form", "th-desk"):
+                err, is_err = hub.call_tool(
+                    "desk", "gmail_reply_in_thread",
+                    {"task_id": f"T-{tid}", "request_id": f"req-{thread}-001", "thread_id": thread, "body": "Thanks!"},
+                    ctx,
+                )
+                self.assertTrue(is_err, err)
+                self.assertIn("RFC 3834", err)
             self.assertEqual(sent_payloads, [])
 
             # Valid reply goes strictly to clara@example.com in th-201 with Auto-Submitted: auto-replied.
@@ -172,12 +207,70 @@ class FrontDeskGmailTests(OwnerAPI):
             self.assertEqual(sent_thread, "th-201")
             self.assertIn("To: clara@example.com", raw_mime)
             self.assertIn("Auto-Submitted: auto-replied", raw_mime)
+            self.assertIn("X-Auto-Response-Suppress: All", raw_mime)
             self.assertIn("In-Reply-To: <m201@example.com>", raw_mime)
+            self.assertIn("Subject: Re: Order #42", raw_mime)
 
             # Repeated request_id is idempotent (never sends a second email).
             res2, is_err2 = hub.call_tool("desk", "gmail_reply_in_thread", args, ctx)
             self.assertFalse(is_err2, res2)
             self.assertEqual(len(sent_payloads), 1)
+
+    def _woken(self, thread, message):
+        tid, ctx = self._new_task("desk")
+        with hub.transaction():
+            hub.record_task_gmail_threads(tid, [f"{thread} {message} 1791700000"])
+        return tid, ctx
+
+    def test_the_owners_daily_send_limit_counts_the_replies(self):
+        """A reply is an email that the agent sends: it counts in the daily limit that the owner set (team.json
+        "google": max_send_per_day), as gmail_send does, and a reply at the limit is refused. Bug: the count reads
+        gmail_send's receipts only, so a front desk that strangers' mail wakes sends without a limit, a new
+        request_id each time."""
+        limit = patch.dict(hub.TEAM, google={"max_send_per_day": 1})
+        limit.start()
+        self.addCleanup(limit.stop)
+        tid, ctx = self._woken("th-301", "msg-301")
+        inbox = {"msg-301": {"id": "msg-301", "thread": "th-301", "from": "Clara <clara@example.com>", "to": MAILBOX,
+                             "subject": "Order #43", "message_id": "<m301@example.com>", "text": "Any news?"}}
+        sent = []
+        with patch.object(hub, "google_access", return_value="tok"), \
+             patch.object(google, "gmail_message", side_effect=lambda _acc, mid: inbox[mid]), \
+             patch.object(google, "gmail_send", side_effect=lambda _acc, raw, thread=None: sent.append(thread) or
+                          {"id": f"sent-{len(sent)}", "thread": thread}):
+            for rid in ("req-cap-1", "req-cap-2"):
+                text, error = hub.call_tool("desk", "gmail_reply_in_thread",
+                                            {"task_id": f"T-{tid}", "request_id": rid, "thread_id": "th-301",
+                                             "body": "It ships today."}, ctx)
+                self.assertEqual(error, rid == "req-cap-2", text)
+        self.assertIn("daily limit", text)
+        self.assertEqual(sent, ["th-301"])
+
+    def test_a_front_desk_reply_is_held_where_gmail_send_is(self):
+        """With people.apart on, a woken task that works for a person whose role has its tools off (a customer) gets
+        no gmail_reply_in_thread, at the offer and at the call, as it gets no gmail_send (P2 piece 2). Bug: the reply
+        skips mail_send_refusal, so a customer's task sends email by itself on a fleet that keeps people apart."""
+        hub.TEAM.setdefault("settings", {})["people.apart"] = True
+        self.addCleanup(hub.TEAM["settings"].pop, "people.apart", None)
+        tid, ctx = self._woken("th-401", "msg-401")
+        kim = hub.ins("INSERT INTO people(name,role,added) VALUES('Kim Lee','customer',?)", (hub.now(),))
+        hub.q("INSERT INTO task_labels(task,label) VALUES(?,?) ON CONFLICT(task) DO UPDATE SET label=excluded.label",
+              (tid, kim))
+        self.assertTrue(hub.mail_send_refusal("desk", ctx))
+        names = {t["name"] for t in hub.tools_for("desk", ctx)}
+        self.assertIn("gmail_read_thread", names)
+        self.assertNotIn("gmail_reply_in_thread", names)
+        inbox = {"msg-401": {"id": "msg-401", "thread": "th-401", "from": "Kim Lee <kim@example.com>", "to": MAILBOX,
+                             "subject": "Refund", "message_id": "<m401@example.com>", "text": "Refund please."}}
+        sent = []
+        with patch.object(hub, "google_access", return_value="tok"), \
+             patch.object(google, "gmail_message", side_effect=lambda _acc, mid: inbox[mid]), \
+             patch.object(google, "gmail_send", side_effect=lambda _acc, raw, thread=None: sent.append(thread)):
+            text, error = hub.call_tool("desk", "gmail_reply_in_thread",
+                                        {"task_id": f"T-{tid}", "request_id": "req-apart-1", "thread_id": "th-401",
+                                         "body": "Refunded."}, ctx)
+        self.assertTrue(error, text)
+        self.assertEqual(sent, [])
 
 
 def load_tests(loader, _tests, _pattern):

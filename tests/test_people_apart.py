@@ -4005,7 +4005,8 @@ class ShellOffQuestion(Apart):
         server and no web search (the owner's answer of 30 November 2026: "Elsewhere, and always at the manager, the
         agent answers from what the team shares, or says that it cannot check"). The bug: a colleague reaches a mailbox
         that is not his to read, or a write tool, through an answer; an answer that checks on the web where the owner
-        said that it answers from what the team shares."""
+        said that it answers from what the team shares. A holder whose Shell box is off gives no mailbox, Drive or
+        repository read (bug: a colleague's question reads more than the holder's own sessions may)."""
         hub.TEAM["mcp"] = {"crm": {"title": "CRM", "url": "https://crm.example.com/mcp"},
                            "files": {"title": "Files", "command": "files-mcp"}}
         google = {k: {"account": "team@example.com", "level": hub.GOOGLE_LEVELS[k][-1]} for k in ("gmail", "drive")}
@@ -4028,6 +4029,12 @@ class ShellOffQuestion(Apart):
                 extra = hub.closed_extra(holder, task=qu["answer_task"])["shell_off"]
                 self.assertEqual({k: extra[k] for k in ("servers", "built_ins")},
                                  {"servers": servers, "built_ins": list(hub.SHELL_OFF_BUILT_INS) if servers else []})
+        # lead1 with its Shell box off: its own sessions read no mailbox, Drive or repository (Wave 5B gives a woken
+        # one the waking thread alone), so its answer session has ANSWER_TOOLS alone
+        hub.TEAM["agents"]["lead1"]["can"] = ["web"]
+        tid, _ = self.asking(LUIS_WA, "Is my invoice paid, lead1 with its Shell box off?")
+        qu, here = self.ask(tid, holder="lead1")
+        self.assertEqual({t["name"] for t in hub.tools_for("lead1", here)}, set(hub.ANSWER_TOOLS))
 
     def test_an_answer_session_on_codex_searches_the_web_until_its_card(self):
         """lead1 runs on Codex with its Web box on: it holds the question of Luis, who has lead1 on his list, in a locked
