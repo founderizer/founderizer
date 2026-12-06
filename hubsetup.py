@@ -3246,8 +3246,8 @@ def server_known(db, name):
 #    already". Taking release.json away has the same effect and no other: the clone never goes to an older revision,
 #    and never to code of the hub's user.
 #
-# Each move of the clone keeps the rule of above: only to a release that a key of the clone's own files signed, and
-# only forward.
+# Each move of the clone keeps the rule of above: only to a release that a key of the clone's own files signed and
+# that its channel does not hold, and only forward.
 
 def git_root(*args, cwd=None, timeout=releases.GIT_WAIT):
     """(exit status, stdout, stderr) of one git command as root, with no prompt and no hooks of anybody's."""
@@ -3349,8 +3349,8 @@ def kit_clone(hub_user="fleet", source=None, root_kit=None, checkout=None, git=N
     A hub that has taken no release has no release.json. A clone that is there then stays where it is ("kept", and
     "version" is None). Where there is no clone, the run stops as before, but for the installer's own run that makes
     the hub: `first` is its word (hub.sh), and the clone is then made from the installer's tree, at that tree's commit
-    (installer_commit, kit_first). A release.json that is there and cannot be read, or that no release key signed,
-    stops the run as before, and so does a checkout that is not a folder.
+    (installer_commit, kit_first). A release.json that is there and cannot be read, that no release key signed, or
+    whose release is held, stops the run as before, and so does a checkout that is not a folder.
 
     checkout: the hub's own checkout, where release.json is read (default: hub_checkout of the hub user). source: the
     published repository (releases.DEFAULT_UPSTREAM); the signature names the commit, so it is the same commit from
@@ -3392,6 +3392,11 @@ def kit_clone(hub_user="fleet", source=None, root_kit=None, checkout=None, git=N
     except releases.Untrusted as e:
         raise Stop(f"the hub's {RELEASE_FILE} is not a release that this clone can trust: {e}") from None
     revision = manifest["revision"]
+    if manifest["hold"]:
+        # Its channel stopped it, and no machine takes it (lifecycle.may_take, door.take, ops-root's self-update). The
+        # hub writes no release.json for a held release, so this one is its user's, signed as it is.
+        raise Stop(f"release {manifest['version']} ({revision[:12]}) is held: no fleet takes it, so root's own clone "
+                   f"stays where it is")
     if there:
         code, current, _ = git("rev-parse", "HEAD", cwd=root_kit)
         if code != 0:

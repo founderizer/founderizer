@@ -2212,7 +2212,7 @@ class Install(unittest.TestCase):
 
 
 
-SEED, OTHER_SEED = bytes(range(32)), bytes(range(1, 33))         # release keys of this test only
+SEED, OTHER_SEED, EARLY_SEED = bytes(range(32)), bytes(range(1, 33)), bytes(range(2, 34))   # this test's only
 
 
 class KitClone(unittest.TestCase):
@@ -2243,9 +2243,9 @@ class KitClone(unittest.TestCase):
         self.git("commit", "-q", "-m", message, cwd=self.published)
         return self.git("rev-parse", "HEAD", cwd=self.published)
 
-    def release(self, revision, seed=SEED, version="2026.11.200"):
+    def release(self, revision, seed=SEED, version="2026.11.200", hold=False):
         """The hub's release.json: the signed manifest of the release it runs."""
-        body = {"revision": revision, "version": version, "notes": None, "minimum": None, "hold": False}
+        body = {"revision": revision, "version": version, "notes": None, "minimum": None, "hold": hold}
         signature = base64.b64encode(releases.sign(seed, releases.signed_text(body))).decode()
         (self.hub / "release.json").write_text(json.dumps(dict(body, signature=signature)))
 
@@ -2291,6 +2291,44 @@ class KitClone(unittest.TestCase):
             hubsetup.kit_clone(checkout=str(self.hub), source=str(self.published), root_kit=str(self.root_kit),
                                own=self.owned.append, keys=(releases.public_key(OTHER_SEED),))
         self.assertEqual(self.head(), self.revisions[0])
+
+    def test_a_held_release_never_reaches_roots_clone(self):
+        """A release that its channel holds (recalled) is refused by every machine; root runs its clone's code as
+        root, so a hub's user that puts the held manifest, signed as it is, into its checkout gets nothing of it."""
+        self.release(self.revisions[0], hold=True)
+        with self.assertRaises(hubsetup.Stop) as stop:
+            self.clone()
+        self.assertIn(f"release 2026.11.200 ({self.revisions[0][:12]}) is held", str(stop.exception))
+        self.assertFalse(self.root_kit.exists())
+        self.release(self.revisions[0])
+        self.clone()
+        held = self.commit("release 3, held", 3)        # after the clone was made: only a fetch brings it in
+        self.release(held, version="2026.11.201", hold=True)
+        with self.assertRaises(hubsetup.Stop) as stop:
+            self.clone()
+        self.assertIn(f"release 2026.11.201 ({held[:12]}) is held", str(stop.exception))
+        self.assertEqual((self.head(), self.owned), (self.revisions[0], [str(self.root_kit)]))
+        self.assertNotEqual(subprocess.run(["git", "cat-file", "-e", held + "^{commit}"], cwd=self.root_kit,
+                                           capture_output=True).returncode, 0)
+        self.release(held, version="2026.11.201")       # the same release, not held: the hold alone refused it
+        self.assertEqual(self.clone()["state"], "moved")
+        self.assertEqual(self.head(), held)
+
+    def test_a_release_that_the_early_key_signed_is_taken(self):
+        """The owner's fleet takes releases early with no one there, so root's clone trusts the keys of both files
+        (releases.every_key): first those of the program that runs, then those of the clone's own revision. A clone
+        that read release-key.pub alone would refuse every release since, and keep the central vault's old code."""
+        (self.published / "early-key.pub").write_text(base64.b64encode(releases.public_key(EARLY_SEED)).decode() + "\n")
+        first = self.commit("release 3, early", 3)
+        self.release(first, seed=EARLY_SEED)
+        with patch.object(hubsetup, "KIT", str(self.published)):            # the copy of this program that runs
+            made = hubsetup.kit_clone(checkout=str(self.hub), source=str(self.published), root_kit=str(self.root_kit),
+                                      own=self.owned.append)
+        self.assertEqual((made["state"], self.head()), ("made", first))
+        newer = self.commit("release 4, early", 4)
+        self.release(newer, seed=EARLY_SEED, version="2026.11.201")
+        self.assertEqual(self.clone()["state"], "moved")
+        self.assertEqual(self.head(), newer)
 
     def test_a_hub_with_no_signed_release_gets_no_clone(self):
         """From a copy of this program that is not root's alone (here: this checkout, which its user can write), as

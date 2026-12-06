@@ -789,8 +789,9 @@ or from a path that the hub names. `kit-clone` keeps root's own clone of the pub
 repository in `/usr/local/lib/founderizer-kit`, owned by root and writable by nobody else,
 at the revision of the release that the hub runs: the hub's `release.json` is that release's
 signed manifest, and one of the release keys of the clone itself must have signed it. A
-release that does not descend from the clone's own revision is refused, so no older release
-comes back, and a second run with nothing new changes nothing. `--source` names another
+release that its channel holds is refused, signed as it is. A release that does not descend
+from the clone's own revision is refused, so no older release comes back, and a second run
+with nothing new changes nothing. `--source` names another
 copy of the published repository (default: `https://github.com/founderizer/founderizer.git`);
 the signature names the commit, so it is the same commit from any copy. `kit-clone` reads
 the hub's `release.json` in the hub's checkout, which it finds as `~fleet/founderizer` or as
