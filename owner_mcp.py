@@ -402,6 +402,12 @@ NOT_TOOLS = {
                             "customers' conversations see it (customer_visible): the second puts the owner's own "
                             "words before people outside the company, so no tool sets it until the owner decides "
                             "that one may (Wave 2B, 5 December 2026); save_knowledge saves the file itself",
+    "/ui/cloud/certs": "registered Founderizer Cloud mTLS client certificates for the owner's own devices, read only "
+                       "by the owner's app on their computer (Track B · B1/B2b)",
+    "/ui/cloud/certs/enroll": "signs a device P-256 CSR with the hub's cloud CA for the Founderizer Cloud mTLS door, "
+                              "called only by the owner's own app on their computer and never an agent or MCP tool",
+    "/ui/cloud/certs/revoke": "revokes a device mTLS certificate on the hub's cloud CA and updates the door revocation "
+                              "list, called only by the owner's own app on their computer and never an agent or MCP tool",
 }
 
 # The fields of an owner route that only the owner's own app sends, which no tool here sends, each with its reason:

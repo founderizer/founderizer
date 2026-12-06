@@ -89,6 +89,7 @@ from vault import canonical as vault_canonical, owner_key as vault_owner_key, ow
 from vault import SCAN_DOTS, SCAN_FIX, SCAN_KEY, SCAN_MARKS, SCAN_SHIFTS, SCAN_SOUND, SCAN_TAGGED_LEAST, \
     SCAN_TAGS_MOST, SCAN_VERSION, SCAN_WINDOW, scan_key_id, scan_low, scan_marks, scan_mixed, scan_table, scan_tag
 import wakeups
+import cloud_hub            # Track B · B1: Founderizer Cloud Hub CA, Unix-socket auth & atomic revocation sync
 from desktop import Frames
 import atrest       # the cipher that seals the hub's Google file at rest (UI-API.md 1.202)
 import google
@@ -778,6 +779,10 @@ CREATE TABLE IF NOT EXISTS owner_device_codes(id INTEGER PRIMARY KEY, device TEX
   created REAL NOT NULL, expires REAL NOT NULL, used REAL);
 CREATE TABLE IF NOT EXISTS owner_device_tries(id INTEGER PRIMARY KEY, device TEXT NOT NULL, ts REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS owner_device_contacts(device TEXT PRIMARY KEY, ts REAL NOT NULL, auth TEXT);
+-- Track B · B1: per-device P-256 certificates issued by the fleet Hub CA for the Founderizer Cloud mTLS door.
+-- Rows are never deleted on device removal: revoked_at is stamped so every unexpired revoked cert stays in revoked.txt.
+CREATE TABLE IF NOT EXISTS cloud_device_certs(tbs_sha256 TEXT PRIMARY KEY, device TEXT NOT NULL, role TEXT NOT NULL,
+  cn TEXT NOT NULL, not_after REAL NOT NULL, created REAL NOT NULL, revoked_at REAL);
 -- What each of the owner's apps said that it draws (APP_DRAWS, owner API 1.285). app: `computer`, or `device/<name>`.
 -- key: the SHA-256 of the key that the read came with ('' for a computer on a hub with no key file), and db: the hub's
 -- generation then, so a new key, a new enrollment and a restore each end the word. names: a JSON list.
@@ -3432,6 +3437,9 @@ def place_cleared(device):
     that passed ui_allowed before the removal (the review of 24 November 2026, rounds 3 and 4)."""
     in_transaction("place_cleared")
     DB.execute("UPDATE attachments SET device=? WHERE device=? AND message IS NULL", (NO_OWNER_PLACE, device))
+    # Track B · B1 (S-R1): also revoke any active cloud mTLS certs bound to this device name so an old phone's
+    # cert can never reactivate if a new phone later receives the reused device name.
+    cloud_cert_revoke_device_rows(device)
     DB.execute("UPDATE ui_requests SET device=? WHERE device=?", (NO_OWNER_PLACE, device))
 
 
@@ -3706,14 +3714,14 @@ def enroll_device(device, code, signing=None, kind="iphone", address=None, code_
     return {"device": device, "label": label, "key": key, "since": t0}
 
 
-def enroll_new_device(address, code, signing=None, kind="iphone"):
+def enroll_new_device(address, code, signing=None, kind="iphone", bucket=None):
     """POST /ui/owner/enroll from an address that no owner device has (device_by_code): the open code for a new phone
     adds it to team.json as "iPhone" (then "iPhone 2", ...) with the address it calls from, and then gives its key as
     enroll_device does. A PC (kind windows, owner API 1.149) is added as "PC" (then "PC 2", ...) in the same way. validate_team refuses the address of a machine of the fleet, so no agent's machine becomes an
-    owner device; a refusal leaves the code open. Wrong codes count against the address, five in an hour. Run under
+    owner device; a refusal leaves the code open. Wrong codes count against the address (or cloud cert bucket), five in an hour. Run under
     LOCK: the team.json write and the code are one step."""
     raw = re.sub(r"[^A-Z0-9]", "", code.upper()) if isinstance(code, str) else ""
-    t0, tries = now(), "@" + address
+    t0, tries = now(), "@" + (bucket or address)
     if q1("SELECT COUNT(*) n FROM owner_device_tries WHERE device=? AND ts>?", (tries, t0 - 3600))["n"] >= DEVICE_TRIES:
         raise Refusal(429, "too many wrong codes; wait an hour, or make a new code on the owner's Mac")
     row = q1("SELECT id FROM owner_device_codes WHERE device=? AND sha256=? AND used IS NULL AND expires>?",
@@ -3733,6 +3741,7 @@ def enroll_new_device(address, code, signing=None, kind="iphone"):
         return True
     with transaction():         # the name is no device's now, so its rows lose its place before it has one again
         place_cleared(device)
+    cloud_sync_revocations(best_effort=True)
     save_integration(None, change, f"Owner added the device {device} with a code")
     # The code is the new device's now, and the device starts with no wrong code: the count of an earlier device of
     # the same name is not this one's (a removal through git or a restore takes no row of the hub's)
@@ -3752,6 +3761,7 @@ def save_owner_device(body):
     if not body.get("delete") and device not in owner_devices():
         with transaction():     # the name is no device's now (save_integration's turn checks team.json again)
             place_cleared(device)
+        cloud_sync_revocations(best_effort=True)
 
     def change(team):
         devices = dict(team.get("owner_devices") or {})
@@ -3776,9 +3786,297 @@ def save_owner_device(body):
             for table in ("owner_devices", "owner_device_codes", "owner_device_tries", "owner_device_contacts",
                           "owner_device_push", "owner_device_signing", "owner_device_recovery"):
                 DB.execute(f"DELETE FROM {table} WHERE device=?", (device,))
+            cloud_cert_revoke_device_rows(device, now())
             place_cleared(device)
             draws_forget(device)        # and what its app said that it draws
+        cloud_sync_revocations(best_effort=True)
     return dict(result, device=device, deleted=bool(body.get("delete")))
+
+
+CLOUD_REVOKE_LOCK = threading.Lock()
+
+
+def cloud_cert_register(tbs_sha256, device, role, cn, not_after, created=None):
+    """Persist an issued cloud mTLS device certificate in SQLite (`role` is 'owner' or 'device')."""
+    if role not in ("owner", "device"):
+        raise ValueError("cloud cert role must be owner or device")
+    if not isinstance(tbs_sha256, str) or not cloud_hub.HEX64.fullmatch(tbs_sha256.lower()):
+        raise ValueError("invalid tbs_sha256")
+    if not isinstance(cn, str) or not cloud_hub.DEVICE_CN.fullmatch(cn):
+        raise ValueError("invalid cn")
+    ts = now() if created is None else float(created)
+    with transaction():
+        DB.execute(
+            "INSERT INTO cloud_device_certs(tbs_sha256, device, role, cn, not_after, created, revoked_at) "
+            "VALUES(?, ?, ?, ?, ?, ?, NULL)",
+            (tbs_sha256.lower(), device, role, cn, float(not_after), ts),
+        )
+
+
+def cloud_cert_revoke_device_rows(device, ts=None):
+    """Inside an active transaction: mark every non-revoked cloud cert of `device` revoked."""
+    in_transaction("cloud_cert_revoke_device_rows")
+    at = now() if ts is None else float(ts)
+    cur = DB.execute(
+        "UPDATE cloud_device_certs SET revoked_at=? WHERE device=? AND revoked_at IS NULL",
+        (at, device),
+    )
+    return cur.rowcount
+
+
+def cloud_cert_prune_removed_devices(ts=None):
+    """Revoke any active role='device' cloud certificates whose device is no longer in team.json, then sync."""
+    at = now() if ts is None else float(ts)
+    active_devices = set(owner_devices())
+    rows = q("SELECT DISTINCT device FROM cloud_device_certs WHERE role='device' AND revoked_at IS NULL")
+    removed = [r["device"] for r in rows if r["device"] not in active_devices]
+    if not removed:
+        return 0
+    total = 0
+    with transaction():
+        for dev in removed:
+            total += cloud_cert_revoke_device_rows(dev, at)
+    cloud_sync_revocations(best_effort=True)
+    return total
+
+
+def cloud_cert_revoke_tbs(tbs_sha256, ts=None):
+    """Revoke one specific cloud certificate by its 64-hex `tbs_sha256` digest."""
+    if not isinstance(tbs_sha256, str) or not cloud_hub.HEX64.fullmatch(tbs_sha256.lower()):
+        raise ValueError("tbs_sha256 must be 64 lowercase hex characters")
+    at = now() if ts is None else float(ts)
+    with transaction():
+        cur = DB.execute(
+            "UPDATE cloud_device_certs SET revoked_at=? WHERE tbs_sha256=? AND revoked_at IS NULL",
+            (at, tbs_sha256.lower()),
+        )
+    return cur.rowcount
+
+
+CLOUD_SOCKET_ACTIVE = False  # Set True while the cloud Unix socket server is actively serving (Track B · B2b).
+CLOUD = {"server": None, "thread": None, "socket_path": None, "socket_id": None, "revoked_dirty": None}
+# Invariant: NEVER acquire LOCK or call log()/q()/ins() while holding CLOUD_LOCK.
+# Canonical lock order is strictly: LOCK -> CLOUD_REVOKE_LOCK -> CLOUD_LOCK.
+CLOUD_LOCK = threading.Lock()
+
+
+def cloud_configure(*, socket_path=None, ca_dir=None, revoked_path=None, hosts=None, gate_uid=None, socket_mode=None):
+    """Store opt-in Founderizer Cloud runtime settings in CFG (Track B · B2b).
+
+    Passing None leaves an existing key unchanged (so callers cannot reset `gate_uid` or `socket_mode` to None here).
+    """
+    if socket_path is not None:
+        CFG["cloud_socket"] = os.path.expanduser(socket_path) if socket_path else None
+    if ca_dir is not None:
+        CFG["cloud_ca_dir"] = os.path.expanduser(ca_dir) if ca_dir else None
+    if revoked_path is not None:
+        CFG["cloud_revoked_path"] = os.path.expanduser(revoked_path) if revoked_path else None
+    if hosts is not None:
+        CFG["cloud_hosts"] = [h.strip().lower() for h in hosts if isinstance(h, str) and h.strip()]
+    if gate_uid is not None:
+        CFG["cloud_gate_uid"] = gate_uid
+    if socket_mode is not None:
+        CFG["cloud_socket_mode"] = socket_mode
+
+
+def _cloud_detach_locked():
+    """Inside CLOUD_LOCK: clear and return active (server, thread, socket_path, socket_id)."""
+    global CLOUD_SOCKET_ACTIVE
+    CLOUD_SOCKET_ACTIVE = False
+    state = (CLOUD["server"], CLOUD["thread"], CLOUD["socket_path"], CLOUD["socket_id"])
+    CLOUD["server"] = None
+    CLOUD["thread"] = None
+    CLOUD["socket_path"] = None
+    CLOUD["socket_id"] = None
+    return state
+
+
+def _cloud_teardown(srv, th, sock_path, sock_id, unlink=True):
+    """Shut down a detached cloud Unix-socket server outside CLOUD_LOCK and unlink only our own socket inode."""
+    if srv is not None:
+        with contextlib.suppress(Exception):
+            srv.shutdown()
+        with contextlib.suppress(Exception):
+            srv.server_close()
+    if th is not None and th.is_alive():
+        th.join(timeout=2.0)
+    if unlink and sock_path and sock_id is not None:
+        with contextlib.suppress(OSError):
+            st = os.lstat(sock_path)
+            if stat.S_ISSOCK(st.st_mode) and (st.st_dev, st.st_ino) == sock_id:
+                os.unlink(sock_path)
+
+
+def cloud_start():
+    """Start the Founderizer Cloud Unix-socket listener after merging/syncing `revoked.txt` fail-closed (Track B · B2b).
+
+    - Canonical lock order is strictly `LOCK -> CLOUD_REVOKE_LOCK -> CLOUD_LOCK`: `cloud_merge_revocation_file()`
+      runs BEFORE taking `CLOUD_LOCK`.
+    - Dormant (returns None, CLOUD_SOCKET_ACTIVE=False) when neither `cloud_revoked_path` nor `cloud_socket` is set.
+    - Fail-closed for the cloud socket ONLY (B1 R4 nit #4): any error in `cloud_merge_revocation_file()` marks
+      `revoked_dirty` (preventing later syncs from overwriting the unmerged file) and leaves the cloud socket OFF
+      while letting the hub's normal TCP listener run so the owner is never locked out of their hub.
+    """
+    global CLOUD_SOCKET_ACTIVE
+    with CLOUD_LOCK:
+        prev = _cloud_detach_locked()
+    if prev[0] is not None:
+        _cloud_teardown(*prev, unlink=True)
+
+    revoked_path = CFG.get("cloud_revoked_path")
+    socket_path = CFG.get("cloud_socket")
+    if not revoked_path and not socket_path:
+        return None
+    if socket_path and not revoked_path:
+        log("hub", "cloud socket disabled: cloud_revoked_path is required when cloud_socket is set")
+        return None
+    try:
+        cloud_merge_revocation_file(revoked_path)
+    except Exception as e:
+        with CLOUD_LOCK:
+            CLOUD["revoked_dirty"] = os.path.realpath(revoked_path)
+        log("hub", f"cloud socket disabled: startup revocation merge failed ({type(e).__name__}: {e})")
+        return None
+    if not socket_path:
+        return None
+    raw_hosts = CFG.get("cloud_hosts") or ()
+    hosts = frozenset(
+        h.strip().lower() for h in raw_hosts
+        if isinstance(h, str) and h.strip() and not any(c.isspace() for c in h.strip())
+    )
+    if not hosts:
+        log("hub", "cloud socket disabled: at least one valid cloud_hosts entry is required")
+        return None
+    gate_uid = CFG.get("cloud_gate_uid")
+    if gate_uid is not None and (type(gate_uid) is not int or gate_uid < 0):
+        log("hub", "cloud socket disabled: cloud_gate_uid must be a non-negative integer")
+        return None
+    mode = CFG.get("cloud_socket_mode", 0o600)
+    if type(mode) is not int:
+        log("hub", "cloud socket disabled: cloud_socket_mode must be an integer octal mode")
+        return None
+    if (mode & 0o070) != 0 and gate_uid is None:
+        log("hub", "cloud socket disabled: group-accessible socket mode requires --cloud-gate-uid")
+        return None
+
+    bind_err = None
+    srv = None
+    with CLOUD_LOCK:
+        try:
+            srv = cloud_hub.create_cloud_socket(socket_path, CloudUnixHandler, mode=mode, allow_uid=gate_uid)
+        except Exception as e:
+            bind_err = e
+        if bind_err is None:
+            sock_id = None
+            try:
+                st = os.lstat(socket_path)
+                sock_id = (st.st_dev, st.st_ino)
+                srv.cloud_hosts = hosts
+                th = threading.Thread(target=srv.serve_forever, name="cloud-unix", daemon=True)
+                th.start()
+                CLOUD["server"] = srv
+                CLOUD["thread"] = th
+                CLOUD["socket_path"] = socket_path
+                CLOUD["socket_id"] = sock_id
+                CLOUD_SOCKET_ACTIVE = True
+            except BaseException:
+                CLOUD_SOCKET_ACTIVE = False
+                CLOUD["server"] = None
+                CLOUD["thread"] = None
+                CLOUD["socket_path"] = None
+                CLOUD["socket_id"] = None
+                with contextlib.suppress(Exception):
+                    srv.server_close()
+                if sock_id is not None:
+                    with contextlib.suppress(OSError):
+                        st2 = os.lstat(socket_path)
+                        if stat.S_ISSOCK(st2.st_mode) and (st2.st_dev, st2.st_ino) == sock_id:
+                            os.unlink(socket_path)
+                raise
+    if bind_err is not None:
+        log("hub", f"cloud socket disabled: bind failed ({type(bind_err).__name__}: {bind_err})")
+        return None
+    log("hub", f"cloud Unix socket listening on {socket_path} for {', '.join(sorted(hosts))}")
+    return srv
+
+
+def cloud_stop(unlink=True):
+    """Stop the Founderizer Cloud Unix-socket listener cleanly and unlink only our own bound socket inode."""
+    with CLOUD_LOCK:
+        state = _cloud_detach_locked()
+    _cloud_teardown(*state, unlink=unlink)
+
+
+def cloud_device_still_valid(device, tbs_sha256):
+    """Re-verify under LOCK / per stream frame that a cloud certificate is still active (not revoked, not expired)
+    and, for role='device', that its device is still enrolled in team.json owner_devices()."""
+    if not isinstance(tbs_sha256, str) or not cloud_hub.HEX64.fullmatch(tbs_sha256.lower()):
+        return False
+    row = q1("SELECT tbs_sha256, device, role, not_after, revoked_at FROM cloud_device_certs WHERE tbs_sha256=?",
+             (tbs_sha256.lower(),))
+    if not row or row["revoked_at"] is not None or float(row["not_after"]) <= now():
+        return False
+    if device is None:
+        return row["role"] == "owner"
+    return row["role"] == "device" and row["device"] == device and device in owner_devices()
+
+
+def cloud_sync_revocations(revoked_path=None, best_effort=False, now_ts=None):
+    """Atomically rewrite `revoked.txt` (ending in `# end`) with canonical lock order `LOCK -> CLOUD_REVOKE_LOCK -> CLOUD_LOCK`
+    (deadlock-free with callers that hold `LOCK`, such as `save_owner_device` and `apply_team`) and a 24h skew grace."""
+    target = revoked_path or CFG.get("cloud_revoked_path")
+    if not target:
+        return None
+    with LOCK, CLOUD_REVOKE_LOCK:
+        with CLOUD_LOCK:
+            dirty = CLOUD["revoked_dirty"]
+        if dirty and dirty == os.path.realpath(target):
+            log("hub", "cloud revocation list write refused: startup merge failed; preserving unmerged revoked.txt")
+            if best_effort:
+                return None
+            raise OSError("refusing to overwrite unmerged revoked.txt after failed startup merge")
+        rows = q("SELECT tbs_sha256, not_after FROM cloud_device_certs WHERE revoked_at IS NOT NULL")
+        entries = [(r["tbs_sha256"], r["not_after"]) for r in rows]
+        try:
+            return cloud_hub.write_revocation_list(target, entries, now_ts=now() if now_ts is None else now_ts)
+        except OSError as e:
+            log("hub", f"cloud revocation list write failed: {type(e).__name__}")
+            if best_effort:
+                return None
+            raise
+
+
+def cloud_merge_revocation_file(revoked_path=None):
+    """Startup / post-restore safeguard: merge any digests from existing `revoked.txt` into SQLite so an older
+    backup restore can never un-revoke a revoked certificate, prune removed devices, and rewrite `revoked.txt`.
+
+    Unknown digests from `revoked.txt` (certs revoked after a restored backup was taken) are inserted as tombstones
+    with `not_after = now + 365 days`, so they remain in `revoked.txt` for 366 days including `REVOKE_SKEW_GRACE`.
+    Acquires `LOCK` before `CLOUD_REVOKE_LOCK` and `CLOUD_LOCK` to preserve canonical lock ordering."""
+    target = revoked_path or CFG.get("cloud_revoked_path")
+    if not target:
+        return 0
+    with LOCK:
+        ts = now()
+        existing = cloud_hub.read_revocation_list(target)
+        if existing:
+            with transaction():
+                for digest in sorted(existing):
+                    row = DB.execute("SELECT revoked_at FROM cloud_device_certs WHERE tbs_sha256=?", (digest,)).fetchone()
+                    if row is not None:
+                        if row["revoked_at"] is None:
+                            DB.execute("UPDATE cloud_device_certs SET revoked_at=? WHERE tbs_sha256=?", (ts, digest))
+                    else:
+                        DB.execute(
+                            "INSERT INTO cloud_device_certs(tbs_sha256, device, role, cn, not_after, created, revoked_at) "
+                            "VALUES(?, 'restored', 'revoked', 'revoked', ?, ?, ?)",
+                            (digest, ts + 365 * 86400, ts, ts),
+                        )
+        cloud_cert_prune_removed_devices(ts=ts)
+        with CLOUD_LOCK:
+            if CLOUD["revoked_dirty"] == os.path.realpath(target):
+                CLOUD["revoked_dirty"] = None
+        return cloud_sync_revocations(target, best_effort=False, now_ts=ts)
 
 
 def devices_off_machines(team):
@@ -3801,7 +4099,7 @@ def devices_off_machines(team):
     return gone
 
 
-def device_rows(source):
+def device_rows(source, caller_device=None):
     """GET /ui/owner/devices: each device with its key, its last read and its open code, never a code itself."""
     t0, out = now(), []
     for name, d in sorted(owner_devices().items()):
@@ -3819,7 +4117,8 @@ def device_rows(source):
                     "kind": ((row["kind"] if row else None) or "iphone") if key else None,
                     "since": key["created"] if key else None, "last_seen": row["last_seen"] if row else None,
                     "last_contact": seen["ts"] if seen else None, "last_answer": seen["auth"] if seen else None,
-                    "code_expires": code["expires"] if code else None, "this_device": d["address"] == source,
+                    "code_expires": code["expires"] if code else None,
+                    "this_device": (name == caller_device) if caller_device is not None else (d["address"] == source),
                     "push": pings is not None, "signing_key": signing["key"] if signing else None,
                     "binding": signing["binding"] if signing else None,
                     "certified": bool(signing and signing["statement"]),
@@ -27621,7 +27920,7 @@ def need_give_close_rows(r, words, t0):
     return True, asker
 
 
-def need_give_press(need_id, request_id, db, connection, address, signed, device, hand=None):
+def need_give_press(need_id, request_id, db, connection, address, signed, device, hand=None, cloud_tbs=None):
     """The owner's press of Give (phone_submit, in the turn of the hub's writes that it took for this press, before the
     answer's own checks): the item's grant, made through the path of the owner's own grants before his answer is
     written, so that the answer that the manager reads says what is true, and no other write comes between its read of
@@ -27651,7 +27950,10 @@ def need_give_press(need_id, request_id, db, connection, address, signed, device
     if give is None or need["answer"] is not None or db != kv_get("db_id") or signed or \
             q1("SELECT 1 FROM ui_requests WHERE request_id=?", (request_id,)):
         return None
-    if address and owner_device_at(address) != device:     # first: a removed device's row is gone, so its class reads
+    if cloud_tbs is not None:
+        if not cloud_device_still_valid(device, cloud_tbs):
+            return (403, refusal_words.answer("not_owner_device", address="cloud-unix"))
+    elif address and owner_device_at(address) != device:     # first: a removed device's row is gone, so its class reads
         return (403, refusal_words.answer("not_owner_device", address=address))    # "iPhone" whatever it was
     kind = owner_device_class(device)
     key = bool(give["resources"]) and resource_parts(give["resources"][0])[0] == "secret"
@@ -32555,7 +32857,8 @@ def ui_features():
         (["central_vault"] if ok else []) + \
         (["secret_replace"] if central_replaces(ok=ok) else []) + \
         (["contact_roles"] if contacts_v2() else []) + (["connected_apps"] if capp_ready() else []) + \
-        (["connect_offer"] if capp_offer() else []) + (["pages"] if pages_open() else []) + teams_features()
+        (["connect_offer"] if capp_offer() else []) + (["pages"] if pages_open() else []) + \
+        (["cloud_mtls"] if CFG.get("cloud_ca_dir") and CFG.get("cloud_socket") and CLOUD_SOCKET_ACTIVE else []) + teams_features()
 
 
 def central_due():
@@ -93910,6 +94213,7 @@ def reload_team(revision, hand=None):
         if problem:
             raise Refusal(500 if problem.startswith("the fast-forward failed") else 409, problem)
     apply_team(new)
+    cloud_cert_prune_removed_devices()
     learn_tailnet_names()           # devops task 1.1: a hub that started without its names has them after a reload
     log("owner", f"team reloaded at {full[:12]}: added {added}, changed {changed}, removed {removed}")
     return {"revision": full, "agents": sorted(new["agents"]), "added": added, "changed": changed, "removed": removed}
@@ -94016,6 +94320,11 @@ def apply_team(new, left=()):
     key_swap_checked()          # Part B of the key swap: a server whose agents changed can wait for the owner's word
     changed()                   # team.json is not in the database: its change is counted here (live_changes)
     capp_sync_later()           # the connected apps' socket follows hub.connect (nothing runs while it cannot be on)
+    # Track B · B1 (S-R1): revoke cloud certs of any owner device removed by reload, restore, or devices_off_machines.
+    try:
+        cloud_cert_prune_removed_devices()
+    except Exception as e:
+        log("hub", f"cloud cert prune after team apply failed ({type(e).__name__})")
 
 
 def team_view(rev):
@@ -111960,6 +112269,11 @@ def after_serving(server):
     capp = CONNECT["server"]            # once: another thread can set it to None (capp_close)
     if capp is not None:                # the connected apps' socket takes no new request either; its own loop ends
         capp._BaseServer__shutdown_request = True       # as shutdown() ends it, without its wait
+    global CLOUD_SOCKET_ACTIVE
+    CLOUD_SOCKET_ACTIVE = False
+    cloud_srv = CLOUD["server"]         # once: stop accepting cloud Unix-socket connections alongside the hub
+    if cloud_srv is not None:
+        cloud_srv._BaseServer__shutdown_request = True
     if SERVING["exit"]:
         server.socket.close()
     quiet_connections_end(fresh=False)
@@ -111974,6 +112288,7 @@ def after_serving(server):
         error_reports_stopping()        # a stop that the hub planned: its next start sends no early report for it
     if SERVING["exit"]:
         server.socket.close()           # a stop that came during the wait for LOCK
+    cloud_stop(unlink=bool(SERVING["exit"]))    # drain cloud Unix socket thread & release FD cleanly before exec/exit
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
     if SERVING["exec"] and not SERVING["exit"] and not RESTORE_LOCK.locked():   # never an exec beside a restore
         try:
@@ -114676,6 +114991,8 @@ MANAGER_OPS = {
         "/ui/connect/code", "/ui/connect/settings", "/ui/connect/{}/revoke", "/ui/error-reports", "/ui/github-app",
         "/ui/door", "/ui/door/secrets", "/ui/door/github-app", "/ui/door/repo-app", "/ui/door/repo-reach",
         "/ui/door/host", "/ui/door/mode",
+        # Founderizer Cloud mTLS device certificates (Track B · B1/B2b)
+        "/ui/cloud/certs/enroll", "/ui/cloud/certs/revoke",
     ),
 }
 
@@ -115095,13 +115412,13 @@ def job_message(data, client, request_id, session):
     return (200, job_answer(request_id, first, None, False, client, recipient))
 
 
-def phone_submit(data, client, need_id=None, address=None, connection=None, session=None, *, device):
+def phone_submit(data, client, need_id=None, address=None, connection=None, session=None, *, device, cloud_tbs=None):
     """POST /ui/messages and /ui/needs/<id> after the route's checks: the answer of phone_submit_once. A press that
     sends the email of its card comes back with no answer yet, once its checks passed and its record is written: the
     email goes out here, with no lock (need_draft_send), and the same press again waits for its end and then gets its
     answer."""
     while True:
-        got = phone_submit_once(data, client, need_id, address, connection, session, device=device)
+        got = phone_submit_once(data, client, need_id, address, connection, session, device=device, cloud_tbs=cloud_tbs)
         if not isinstance(got, dict):
             return got
         if "wait" not in got:
@@ -115109,7 +115426,7 @@ def phone_submit(data, client, need_id=None, address=None, connection=None, sess
         got["wait"].wait()
 
 
-def phone_submit_once(data, client, need_id=None, address=None, connection=None, session=None, *, device):
+def phone_submit_once(data, client, need_id=None, address=None, connection=None, session=None, *, device, cloud_tbs=None):
     """POST /ui/messages and /ui/needs/<id> after the route's checks (ui_allowed, the body's type and size):
     (status, answer), or a dict for phone_submit, which sends the email of a card. data: the JSON body; client: its
     X-Fleet-Client, stripped; address: the source address of the request, or None for a caller that is no device; its
@@ -115295,7 +115612,7 @@ def phone_submit_once(data, client, need_id=None, address=None, connection=None,
     # the grant and this one: its act cannot run without LOCK (kit_turn), because the press checked that the item is
     # open. A grant that fails writes no answer, and the manager hears every grant
     ahead = None                        # the phone whose yes was checked before LOCK
-    if yes is not None and address and not getattr(GIVE_TURN, "on", False):
+    if yes is not None and (address or cloud_tbs is not None) and not getattr(GIVE_TURN, "on", False):
         # its signature's two checks run here, before LOCK (OpenSSL takes about 15 ms), and their answer is kept for
         # the check under LOCK below (phone_signed)
         ahead = device
@@ -115307,16 +115624,17 @@ def phone_submit_once(data, client, need_id=None, address=None, connection=None,
             github_reach(GITHUB_REACH_WAIT)     # no list: the sweep closes a card whose repository was deleted since
         # a key's Give: the central vault's status of this press, read before LOCK, as each read of it is
         # (need_give_key); a connected app's press gives nothing (TEAM_PRESS_WHERE), so it reads none
-        vault = central_read() if connection is None and not (address and owner_device_at(address)) and \
+        vault = central_read() if connection is None and device is None and not (address and owner_device_at(address)) and \
             not LOCK._is_owned() and need_gives_key(need_id) else None     # only a press from the Mac's address
         GIVE_TURN.on, GIVE_TURN.vault = True, vault
         try:
             with kit_lock():
-                return phone_submit_once(data, client, need_id, address, connection, session, device=device)
+                return phone_submit_once(data, client, need_id, address, connection, session, device=device,
+                                         cloud_tbs=cloud_tbs)
         finally:
             GIVE_TURN.on, GIVE_TURN.vault = False, None
     gave = need_give_press(need_id, request_id, data.get("db"), connection, address,
-                           yes is not None or signed is not None, device, hand) \
+                           yes is not None or signed is not None, device, hand, cloud_tbs=cloud_tbs) \
         if need_id is not None and choice == 0 and getattr(GIVE_TURN, "on", False) else None
     if isinstance(gave, tuple):
         return gave
@@ -115337,7 +115655,10 @@ def phone_submit_once(data, client, need_id=None, address=None, connection=None,
             return (409, refusal_words.answer("hub_changed_sending"))
         if recipient not in agents():       # a delete or a rename took the name while this message waited for it
             return (400, {"error": "recipient must name a configured agent"})
-        if address and owner_device_at(address) != device:
+        if cloud_tbs is not None:
+            if not cloud_device_still_valid(device, cloud_tbs):
+                return (403, refusal_words.answer("not_owner_device", address="cloud-unix"))
+        elif address and owner_device_at(address) != device:
             # a device that the owner removed while this request waited: what it sent changes nothing, as its next
             # request is refused (ui_allowed)
             return (403, refusal_words.answer("not_owner_device", address=address))
@@ -117468,7 +117789,102 @@ class Handler(BaseHTTPRequestHandler):
         self.json(403, {"error": f"{shown_role(agent)} has no server yet. Give it one in its setup in the app."})
         return False
 
+    cloud_socket = False
+
+    def request_device(self):
+        """Return the enrolled companion device name for this request (None for the owner's computer).
+
+        On the cloud Unix socket, uses the device authenticated by the mTLS certificate (`self.ui_device`) rather
+        than `client_address[0]` so every device-aware route (push, recovery, need talk/later, draws, hand) gets
+        the exact same identity isolation as on TCP.
+        """
+        if getattr(self, "cloud_socket", False):
+            return getattr(self, "ui_device", None)
+        return owner_device_at(self.client_address[0])
+
+    def source_bucket(self):
+        """Per-caller rate/refusal bucket key: cert digest prefix on the cloud socket, else caller IP."""
+        if getattr(self, "cloud_socket", False):
+            cert = getattr(self, "_cloud_cert", None)
+            if cert is not None:
+                return f"cloud:{cert['tbs_sha256'][:16]}"
+        return self.client_address[0]
+
+    def _cloud_cert_lookup(self):
+        """Cloud Unix socket only: verify X-Cloud-* headers against active SQLite `cloud_device_certs` and team.json."""
+        cached = getattr(self, "_cloud_cert", None)
+        if cached is not None:
+            return cached
+        try:
+            hdrs = cloud_hub.parse_cloud_headers(self.headers)
+        except ValueError as e:
+            self.json(403, {"error": str(e), "auth": "cloud_cert_invalid"})
+            return None
+        row = q1(
+            "SELECT tbs_sha256, device, role, cn, not_after, revoked_at FROM cloud_device_certs WHERE tbs_sha256=?",
+            (hdrs["tbs_sha256"],),
+        )
+        if row is None or row["cn"] != hdrs["cn"]:
+            self.json(403, {"error": "unknown cloud device certificate", "auth": "cloud_cert_unknown"})
+            return None
+        if row["revoked_at"] is not None:
+            self.json(403, {"error": "this cloud device certificate has been revoked", "auth": "cloud_cert_revoked"})
+            return None
+        if float(row["not_after"]) <= now():
+            self.json(403, {"error": "this cloud device certificate has expired", "auth": "cloud_cert_expired"})
+            return None
+        if row["role"] not in ("owner", "device"):
+            self.json(403, {"error": "invalid cloud certificate role", "auth": "cloud_cert_invalid"})
+            return None
+        # M1: a companion device that left team.json (git edit, reload, restore, devices_off_machines) loses cloud access immediately.
+        if row["role"] == "device" and row["device"] not in owner_devices():
+            self.json(403, {"error": "this device is no longer in this fleet", "auth": "cloud_cert_removed"})
+            return None
+        cert = dict(row, source=hdrs["source"])
+        self._cloud_cert = cert
+        self.ui_device = cert["device"] if cert["role"] == "device" else None
+        return cert
+
+    def cloud_owner_allowed(self):
+        """Cloud Unix socket owner-only gate: requires active role='owner' cert AND valid owner bearer key."""
+        if self.headers.get_all("Origin") or self.headers.get_all("Sec-Fetch-Site"):
+            self.json(403, {"error": "browser requests are not accepted"})
+            return False
+        cert = self._cloud_cert_lookup()
+        if cert is None:
+            return False
+        if cert["role"] != "owner":
+            return self.contact(cert["device"], "device_not_allowed", "this route is on the owner's Mac, not on a device")
+        if owner_key() is None:
+            return self.refuse("owner", "owner_key_required",
+                               "cloud access requires an enrolled owner key alongside the device certificate")
+        self.ui_device = None
+        return self.owner_key_allowed()
+
     def ui_allowed(self):
+        if getattr(self, "cloud_socket", False):
+            if self.headers.get_all("Origin") or self.headers.get_all("Sec-Fetch-Site"):
+                self.json(403, {"error": "browser origins are not accepted"})
+                return False
+            cert = self._cloud_cert_lookup()
+            if cert is None:
+                return False
+            if cert["role"] == "device":
+                self.ui_device = cert["device"]
+                return self.device_allowed(cert["device"])
+            if owner_key() is None:
+                return self.refuse("owner", "owner_key_required",
+                                   "cloud access requires an enrolled owner key alongside the device certificate")
+            self.ui_device = None
+            if not self.owner_key_allowed():
+                return False
+            if self.headers.get(PRESENCE_HEADER) == "1":       # only role=='owner' cert + valid owner bearer key
+                owner_seen_present("cloud:" + cert["tbs_sha256"][:16])
+            if control_sign_socket():
+                mac_ua = QR_OLD_APP.match(self.headers.get("User-Agent", ""))
+                if mac_ua:
+                    record_mac_build_taken(int(mac_ua.group(1)))
+            return True
         # The native app uses the existing owner machine identity. Fail closed if unset.
         if not address_of("owner"):
             self.json(503, {"error": "owner address is not configured"})
@@ -117496,7 +117912,7 @@ class Handler(BaseHTTPRequestHandler):
         one that the read came with, which ui_allowed checked too. Both routes count for both kinds of app: the Mac
         app reads GET /ui/state, a phone GET /ui/mobile, and the PC app GET /ui/mobile alone, also as the owner's
         computer."""
-        device = owner_device_at(self.client_address[0])
+        device = self.request_device()
         token = self.bearer()
         draws_heard(DRAWS_COMPUTER if device is None else device_app(device),
                     hashlib.sha256(token.encode()).hexdigest() if token else "", self.headers.get(DRAWS_HEADER),
@@ -117505,6 +117921,8 @@ class Handler(BaseHTTPRequestHandler):
     def owner_allowed(self):
         """The owner's own computer: its address and its key, both (allowed). The name that the owner's routes outside
         ui_allowed ask by: the board, the records, the leak check and the older writes beside them."""
+        if getattr(self, "cloud_socket", False):
+            return self.cloud_owner_allowed()
         return self.allowed("owner")
 
     def owner_key_allowed(self):
@@ -117540,12 +117958,13 @@ class Handler(BaseHTTPRequestHandler):
         that is left open asks every few seconds, and so does a guest that tries. The log gets a row for the first
         such call of an address, then for each tenth up to the hundredth, then for each hundredth, with the count:
         never one for each call, and never a long silence."""
+        bucket = self.source_bucket()
         with REFUSED_LOCK:
-            count = OWNER_REFUSALS[(code, self.client_address[0])] = OWNER_REFUSALS.get((code, self.client_address[0]), 0) + 1
+            count = OWNER_REFUSALS[(code, bucket)] = OWNER_REFUSALS.get((code, bucket), 0) + 1
         if count == 1:
             return self.refuse(who, code, why)
         if count % 100 == 0 or (count < 100 and count % 10 == 0):
-            log("hub", f"REFUSED {count} calls for {who} from {self.client_address[0]} since this hub started: {code}")
+            log("hub", f"REFUSED {count} calls for {who} from {bucket} since this hub started: {code}")
         self.json(403, {"error": why, "auth": code})
         return False
 
@@ -117667,7 +118086,7 @@ class Handler(BaseHTTPRequestHandler):
         if query.get("db") not in (None, generation):
             return self.json(409, refusal_words.answer("hub_changed"))
         with LOCK:
-            rows = device_rows(self.client_address[0])
+            rows = device_rows(self.client_address[0], caller_device=self.request_device())
         return self.json(200, {"db": generation, "devices": rows, "limit": OWNER_DEVICE_LIMIT},
                          {"Cache-Control": "no-store"})
 
@@ -117806,7 +118225,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if query.get("db") != kv_get("db_id"):
             return self.json(409, refusal_words.answer("hub_changed"))
-        if owner_device_at(self.client_address[0]) != device:
+        if self.request_device() != device:
             return self.json(403, {"error": "a phone reads its own copy, from its own address"})
         row = q1("SELECT sealed FROM owner_device_recovery WHERE device=?", (device,))
         return self.json(200, {"device": device, "sealed": row["sealed"] if row else None},
@@ -117816,7 +118235,7 @@ class Handler(BaseHTTPRequestHandler):
         """POST /ui/owner/devices/<device>/recovery/held (owner feature recovery_copy): that phone holds the code."""
         def read(data):
             self.only(data, ("sealed_sha256",))
-            if owner_device_at(self.client_address[0]) != device:
+            if self.request_device() != device:
                 raise Refusal(403, "a phone says this of its own copy, from its own address")
             if "sealed_sha256" not in data:     # a phone of before: its receipt's body as before 1.436, so that a
                 return {"device": device}       # request_id that it sends again after this release gets its answer
@@ -117836,7 +118255,7 @@ class Handler(BaseHTTPRequestHandler):
 
         def read(data):
             self.only(data, ("token", "environment", "seal"))
-            if owner_device_at(self.client_address[0]) != device:
+            if self.request_device() != device:
                 raise Refusal(403, "a device gives its own push token, from its own address")
             token, environment, seal = data.get("token"), data.get("environment"), data.get("seal")
             if not isinstance(token, str) or not push.DEVICE_TOKEN.fullmatch(token):
@@ -117860,7 +118279,7 @@ class Handler(BaseHTTPRequestHandler):
         address that no device has, only the open code for a new phone (enroll_new_device)."""
         if self.headers.get_all("Origin"):
             return self.json(403, {"error": "browser origins are not accepted"})
-        device = owner_device_at(self.client_address[0])
+        device = self.request_device()
         if device is None and not q1("SELECT 1 FROM owner_device_codes WHERE device=? AND used IS NULL AND expires>?",
                                      (NEW_DEVICE, now())):
             return self.json(403, refusal_words.answer("not_owner_device", address=self.client_address[0]))
@@ -117873,7 +118292,8 @@ class Handler(BaseHTTPRequestHandler):
             kind = device_kind(self.form())             # and so is the kind of app (owner API 1.149)
             if device is None:          # a phone that the owner's Mac added with a code alone (device_by_code)
                 with kit_lock():        # it commits team.json, in the turn of the hub's writes (KIT)
-                    result = enroll_new_device(self.client_address[0], self.form().get("code"), signing, kind)
+                    result = enroll_new_device(self.client_address[0], self.form().get("code"), signing, kind,
+                                               bucket=self.source_bucket())
             else:
                 result = enroll_device(device, self.form().get("code"), signing, kind, self.client_address[0])
         except Refusal as e:
@@ -118166,9 +118586,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def stream_authorized(self):
         # The request passed ui_allowed(). Check its binding again before writing each frame.
+        token = self.bearer()
+        if getattr(self, "cloud_socket", False):
+            cert = getattr(self, "_cloud_cert", None)
+            if not cert or not cloud_device_still_valid(self.ui_device, cert["tbs_sha256"]):
+                return False
+            if self.ui_device is not None:
+                return device_key_matches(self.ui_device, token)
+            return not unplaced("owner") and owner_key_matches(token)
         if not address_of("owner"):
             return False
-        src, token = self.client_address[0], self.bearer()
+        src = self.client_address[0]
         if self.ui_device is not None:
             return owner_device_at(src) == self.ui_device and device_key_matches(self.ui_device, token)
         return address_of("owner") == src and not unplaced("owner") and (
@@ -120126,7 +120554,7 @@ class Handler(BaseHTTPRequestHandler):
                                 q("INSERT INTO ui_controls(request_id,route,body,client,created,result,hand,session) "
                                   "VALUES(?,?,?,?,?,?,?,?)",
                                   (request_id, "restore", asked, client, now(), json.dumps(result),
-                                   request_hand(client, owner_device_at(self.client_address[0]), None, None, session),
+                                   request_hand(client, self.request_device(), None, None, session),
                                    session))
                                 log("owner", f"restored fleet {staged['fleet_id']} from a copy "
                                              f"({staged['records_bytes']} bytes of records, {len(staged['files'])} "
@@ -120222,7 +120650,7 @@ class Handler(BaseHTTPRequestHandler):
             client = self.headers.get("X-Fleet-Client", "").strip()
             session = (self.headers.get("X-Fleet-Session") or "").strip() or None
             if keyed is None and (maker is not None or
-                                  request_hand(client, owner_device_at(self.client_address[0]), None, None,
+                                  request_hand(client, self.request_device(), None, None,
                                                session) != "app"):
                 keyed = False
             return {"sha256": digest, "bytes": size, "keyed": keyed, "maker": maker}
@@ -120431,7 +120859,7 @@ class Handler(BaseHTTPRequestHandler):
         session's form came first, and the device of the address comes from the same lookup as ui_allowed's
         (owner_device_at), made again here."""
         session = (self.headers.get("X-Fleet-Session") or "").strip() or None
-        return request_hand(self.headers.get("X-Fleet-Client", "").strip(), owner_device_at(self.client_address[0]),
+        return request_hand(self.headers.get("X-Fleet-Client", "").strip(), self.request_device(),
                             None, None, session)
 
     def binding_connect_hand(self, what, tool=False):
@@ -121537,7 +121965,7 @@ class Handler(BaseHTTPRequestHandler):
         input", and "Keep Your answer too": it goes to the manager, which replies under the card (discuss_need), and
         the item stays open until he answers it (need_talk_said)."""
         session = (self.headers.get("X-Fleet-Session") or "").strip() or None      # ui_command checks its form
-        hand = request_hand(self.headers.get("X-Fleet-Client", "").strip(), owner_device_at(self.client_address[0]),
+        hand = request_hand(self.headers.get("X-Fleet-Client", "").strip(), self.request_device(),
                             None, None, session)
         return self.ui_command(f"needs/{need_id}/talk", lambda data: need_talk_read(need_id, data),
                                lambda body: need_talk_said(body, hand=hand, session=session))
@@ -121549,7 +121977,7 @@ class Handler(BaseHTTPRequestHandler):
             owners_own_hand(self, NEED_LATER_HAND, "POST /ui/needs/<id>/later")
             return need_later_read(need_id, data)
         session = (self.headers.get("X-Fleet-Session") or "").strip() or None
-        hand = request_hand(self.headers.get("X-Fleet-Client", "").strip(), owner_device_at(self.client_address[0]),
+        hand = request_hand(self.headers.get("X-Fleet-Client", "").strip(), self.request_device(),
                             None, None, session)
         return self.ui_command(f"needs/{need_id}/later", read, lambda body: need_later_set(body, hand=hand))
 
@@ -121746,7 +122174,7 @@ class Handler(BaseHTTPRequestHandler):
         """POST /ui/door/mode (owner feature door_mode_set): the owner's signed mode of one server, Auto or Full
         access, from the server's own row and with no Needs-you item (door_mode_set). Only the owner key of his Mac
         signs a mode, so a phone's call is refused here, as its Full access on the door's card is."""
-        phone = owner_device_at(self.client_address[0])
+        phone = self.request_device()
 
         def read(data):
             extra = sorted(set(data) - {"request_id", "db", "host", "statement", "signature"})
@@ -122338,7 +122766,7 @@ class Handler(BaseHTTPRequestHandler):
         # gives devices GET /ui/knowledge only), and the PC app reads knowledge only
         session = (self.headers.get("X-Fleet-Session") or "").strip() or None
         client = self.headers.get("X-Fleet-Client", "").strip()
-        hand = request_hand(client, owner_device_at(self.client_address[0]), None, None, session)
+        hand = request_hand(client, self.request_device(), None, None, session)
         mac_app = hand == "app" and client.startswith("founderizer-swift/")
 
         def owner_path(path):
@@ -122669,7 +123097,7 @@ class Handler(BaseHTTPRequestHandler):
         client = self.headers.get("X-Fleet-Client", "").strip()
         # ui_command checks who calls first, and then the session's form, so this read stands behind both
         session = (self.headers.get("X-Fleet-Session") or "").strip() or None
-        hand = request_hand(client, owner_device_at(self.client_address[0]), None, None, session)
+        hand = request_hand(client, self.request_device(), None, None, session)
         return self.ui_command(f"chats/{agent}/stop", lambda data: chat_stop_read(agent, data),
                                lambda body: chat_stop_act(agent, body, hand))
 
@@ -122706,8 +123134,11 @@ class Handler(BaseHTTPRequestHandler):
         session = self.request_session()
         if session is False:
             return
+        cloud_tbs = self._cloud_cert["tbs_sha256"] if (getattr(self, "cloud_socket", False) and
+                                                       getattr(self, "_cloud_cert", None)) else None
         return self.json(*phone_submit(data, self.headers.get("X-Fleet-Client", "").strip(), need_id,
-                                       self.client_address[0], session=session, device=self.ui_device))
+                                       None if cloud_tbs else self.client_address[0], session=session,
+                                       device=self.ui_device, cloud_tbs=cloud_tbs))
 
     def request_session(self):
         """X-Fleet-Session of an owner request: the AI session that sends it, as its program names it (the owner tools
@@ -123457,7 +123888,7 @@ class Handler(BaseHTTPRequestHandler):
         goes through the owner tools and an honest program. A program that sends the app's label with no session
         header gets the code, and so does a session with computer use that reads it on the app's screen."""
         session = (self.headers.get("X-Fleet-Session") or "").strip() or None      # ui_command checks its form
-        hand = request_hand(self.headers.get("X-Fleet-Client", "").strip(), owner_device_at(self.client_address[0]),
+        hand = request_hand(self.headers.get("X-Fleet-Client", "").strip(), self.request_device(),
                             None, None, session)
 
         def read(data):
@@ -124800,6 +125231,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.ui_skills(query)
         if parts == ["ui", "profile-orders"]:       # F15 piece 2 (owner API 1.318)
             return self.ui_profile_orders(query)
+        if parts == ["ui", "cloud", "certs"]:       # Track B · B1: Founderizer Cloud mTLS certificates
+            return self.ui_cloud_certs(query)
         if parts == ["ui", "history"]:              # AUTONOMY.md P6
             return self.ui_history(query)
         if parts == ["ui", "company", "templates"]:     # owner feature company_assistant
@@ -125604,6 +126037,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.ui_resource()
         if parts == ["ui", "resources", "take"]:
             return self.ui_resource_take()
+        if parts == ["ui", "cloud", "certs", "enroll"]:
+            return self.ui_cloud_cert_enroll()
+        if parts == ["ui", "cloud", "certs", "revoke"]:
+            return self.ui_cloud_cert_revoke()
         if len(parts) == 3 and parts[:2] == ["ui", "mcp"] and parts[2] in ("connect", "finish", "disconnect", "check",
                                                                          "package", "find"):
             return getattr(self, "ui_mcp_" + parts[2])()
@@ -127112,7 +127549,7 @@ class Handler(BaseHTTPRequestHandler):
         session, not a program that lies."""
         client = self.headers.get("X-Fleet-Client", "").strip()
         session = (self.headers.get("X-Fleet-Session") or "").strip() or None
-        device = owner_device_at(self.client_address[0])
+        device = self.request_device()
         return request_hand(client, device, None, None, session) == "app" and not device and \
             "run" in owner_computer()["can"]
 
@@ -128337,6 +128774,196 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(202, b"")
         self.json(200, out if isinstance(msg, list) else out[0], headers)
 
+    def ui_cloud_certs(self, query):
+        """GET /ui/cloud/certs (owner computer only): list registered cloud mTLS device certificates."""
+        if not self.ui_allowed():
+            return
+        generation = kv_get("db_id")
+        if query.get("db") != generation:
+            return self.json(409, refusal_words.answer("hub_changed"))
+        ts = now()
+        rows = q("SELECT tbs_sha256, device, role, cn, not_after, created, revoked_at "
+                 "FROM cloud_device_certs ORDER BY created DESC")
+        certs = [
+            dict(r, active=r["revoked_at"] is None and float(r["not_after"]) > ts)
+            for r in rows
+        ]
+        return self.json(200, {"certs": certs}, {"Cache-Control": "no-store"})
+
+    def ui_cloud_cert_enroll(self):
+        """POST /ui/cloud/certs/enroll (owner computer only): sign a P-256 device CSR and register it."""
+        if not self.ui_allowed():
+            return
+        if not CFG.get("cloud_ca_dir"):
+            return self.json(503, {"error": "cloud CA is not configured on this hub"})
+        try:
+            data = json.loads((self.body() or b"{}").decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return self.json(400, {"error": "invalid JSON body"})
+        if not isinstance(data, dict):
+            return self.json(400, {"error": "body must be a JSON object"})
+        if data.get("db") != kv_get("db_id"):
+            return self.json(409, refusal_words.answer("hub_changed"))
+        role = data.get("role")
+        device = data.get("device")
+        cn = data.get("cn")
+        csr_pem = data.get("csr_pem")
+        days = data.get("days", 90)
+        if role == "owner":
+            if device != "owner":
+                return self.json(400, {"error": "owner role certificate must use device='owner'"})
+        elif role == "device":
+            if not isinstance(device, str) or device not in owner_devices():
+                return self.json(400, {"error": "device must be an enrolled owner device"})
+        else:
+            return self.json(400, {"error": "role must be owner or device"})
+        before_key_sha = None
+        if role == "device":
+            before_key = owner_device_key(device)
+            if before_key is None:
+                return self.json(400, {"error": "device must hold an active device key before cloud cert enroll"})
+            before_key_sha = before_key["sha256"]
+        try:
+            # Sign outside kit_lock() so OpenSSL subprocess never blocks hub.LOCK; re-verify atomically under kit_lock().
+            issued = cloud_hub.issue_device_cert(
+                CFG["cloud_ca_dir"], csr_pem, cn, days=days,
+                log=lambda msg: log("hub", msg),
+            )
+            with kit_lock():
+                after_key = owner_device_key(device) if role == "device" else None
+                if role == "device" and (
+                    device not in owner_devices()
+                    or after_key is None
+                    or after_key["sha256"] != before_key_sha
+                ):
+                    return self.json(409, {"error": "device was removed or re-keyed while enrolling its cloud certificate"})
+                cloud_cert_register(issued["tbs_sha256"], device, role, issued["cn"], issued["not_after"])
+        except ValueError as e:
+            return self.json(400, refusal_words.refusal_body(e))
+        log("owner", f"enrolled cloud mTLS cert {issued['tbs_sha256'][:12]} for {role}:{device} (cn={issued['cn']})")
+        return self.json(200, issued, {"Cache-Control": "no-store"})
+
+    def ui_cloud_cert_revoke(self):
+        """POST /ui/cloud/certs/revoke (owner computer only): revoke one cert or all certs of a device & sync revoked.txt."""
+        if not self.ui_allowed():
+            return
+        try:
+            data = json.loads((self.body() or b"{}").decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return self.json(400, {"error": "invalid JSON body"})
+        if not isinstance(data, dict):
+            return self.json(400, {"error": "body must be a JSON object"})
+        if data.get("db") != kv_get("db_id"):
+            return self.json(409, refusal_words.answer("hub_changed"))
+        tbs, device = data.get("tbs_sha256"), data.get("device")
+        if bool(tbs) == bool(device):
+            return self.json(400, {"error": "provide exactly one of tbs_sha256 or device"})
+        try:
+            if tbs:
+                count = cloud_cert_revoke_tbs(tbs)
+            else:
+                with transaction():
+                    count = cloud_cert_revoke_device_rows(str(device))
+        except ValueError as e:
+            return self.json(400, refusal_words.refusal_body(e))
+        try:
+            active_revoked = cloud_sync_revocations(best_effort=False)
+        except OSError:
+            return self.json(500, {"error": "revocation_sync_failed"})
+        log("owner", f"revoked {count} cloud mTLS cert(s) ({tbs[:12] if tbs else device})")
+        return self.json(200, {"revoked_count": count, "active_revocations": active_revoked},
+                         {"Cache-Control": "no-store"})
+
+
+class CloudUnixHandler(Handler):
+    """Hub request handler for the dedicated Founderizer Cloud Unix domain socket (Track B · B1).
+
+    Only reachable by the `cloud_gate.py` process over a restricted Unix socket (`0o600` default, optional OS peer
+    UID check). Enforces defense-in-depth route allowlisting (`/health` + `/ui/*`), exact `Host:` matching against
+    the configured cloud hostname, strict browser-header refusal, pre-dispatch certificate verification on every
+    `/ui/*` path (so unauthenticated `/ui/*` routes never answer an unknown/revoked/removed cert), and per-device
+    mTLS certificate + bearer token authorization (never weakening the hub's normal TCP `Handler`).
+    """
+    cloud_socket = True
+
+    def setup(self):
+        super().setup()
+        # Unix stream sockets have no TCP IP; pin a non-IP sentinel so no address_of() rule ever matches.
+        self.client_address = ("cloud-unix", 0)
+
+    def address_string(self):
+        if hasattr(self, "headers") and self.headers:
+            return cloud_hub.sanitize_source_ip(self.headers.get("X-Cloud-Source")) or "cloud-unix"
+        return "cloud-unix"
+
+    def host_allowed(self):
+        allowed = getattr(self.server, "cloud_hosts", frozenset())
+        given = self.headers.get_all("Host") or []
+        if len(given) == 1 and given[0].strip().lower() in allowed:
+            return True
+        self.send(421, b"", headers={"Connection": "close"})
+        return False
+
+    def origin_allowed(self):
+        if self.headers.get_all("Origin") or self.headers.get_all("Sec-Fetch-Site"):
+            self.json(403, {"error": "browser requests are not accepted on the cloud socket"})
+            return False
+        return True
+
+    def _cloud_gate_route(self):
+        try:
+            self._cloud_cert = None
+            self.ui_device = None
+            # S2: verify OS peer UID when configured on the cloud Unix socket server.
+            expected_uid = getattr(self.server, "cloud_gate_uid", None)
+            if expected_uid is not None:
+                actual_uid = cloud_hub.peer_uid(self.connection)
+                if actual_uid != expected_uid:
+                    self.close_connection = True
+                    self.json(403, {"error": "unauthorized local peer on cloud socket", "auth": "cloud_peer_uid"},
+                              headers={"Connection": "close"})
+                    return False
+            if not cloud_hub.cloud_route_allowed(self.command, self.path):
+                self.close_connection = True
+                self.json(404, {"error": "not found"}, headers={"Connection": "close"})
+                return False
+            if not self.host_allowed() or not self.origin_allowed():
+                self.close_connection = True
+                return False
+            # S6: every /ui/* route on the cloud socket MUST present an active, non-revoked, non-removed device cert
+            # BEFORE route dispatch (so open routes like /ui/owner/enroll never answer unknown/revoked callers).
+            if self.path.split("?", 1)[0] != cloud_hub.HEALTH_PATH:
+                if self._cloud_cert_lookup() is None:
+                    self.close_connection = True
+                    return False
+            return True
+        except Exception:
+            print_fault("cloud_gate_route")
+            self.close_connection = True
+            with contextlib.suppress(OSError):
+                self.json(500, {"error": "internal server error"}, headers={"Connection": "close"})
+            return False
+
+    def do_GET(self):
+        if self._cloud_gate_route():
+            super().do_GET()
+
+    def do_HEAD(self):
+        if self._cloud_gate_route():
+            super().do_HEAD()
+
+    def do_POST(self):
+        if self._cloud_gate_route():
+            super().do_POST()
+
+    def do_PUT(self):
+        if self._cloud_gate_route():
+            super().do_PUT()
+
+    def do_DELETE(self):
+        if self._cloud_gate_route():
+            super().do_DELETE()
+
 
 def key_by_server(agent):
     """True for an agent whose machine's own server service registers its key, at an install (INSTALL_KEY): its helper
@@ -129107,6 +129734,13 @@ def main():
                                         "of a hub as hub.sh installs one, and none for any other hub")
     ap.add_argument("--teams-source", action="store_true", help="for a rig of the source repository: the Teams files "
                                                                 "of this code's own folder, which holds no teams.lock")
+    ap.add_argument("--cloud-socket", help="dedicated Unix domain socket for Founderizer Cloud mTLS door (Track B)")
+    ap.add_argument("--cloud-ca-dir", help="folder holding the fleet Hub CA key and certificate for Founderizer Cloud")
+    ap.add_argument("--cloud-revoked", help="revoked.txt path shared with cloud_gate.py")
+    ap.add_argument("--cloud-host", action="append", help="allowed public cloud Host header (repeatable)")
+    ap.add_argument("--cloud-gate-uid", type=int, help="expected OS peer UID of cloud_gate.py on --cloud-socket")
+    ap.add_argument("--cloud-socket-mode", type=lambda v: int(v, 8), default=None,
+                    help="octal permission mode for --cloud-socket (default 0600, never world-accessible)")
     args = ap.parse_args()
     if args.parent_pipe is not None:        # first, before this hub takes its records
         threading.Thread(target=stop_with_parent, args=(args.parent_pipe,), name="parent-pipe", daemon=True).start()
@@ -129118,6 +129752,14 @@ def main():
     read_code_time()            # the lane "Error reports": the time of this code, once, as its id above (git: the kit)
     CFG["release_floor"] = floor_path(os.path.expanduser("~"))      # DevOps plan 0.1: lifecycle.may_take's floor
     CFG["central_vault"] = CENTRAL_SOCKET       # owner feature central_vault: its socket, which hubsetup.py makes
+    cloud_configure(
+        socket_path=args.cloud_socket,
+        ca_dir=args.cloud_ca_dir,
+        revoked_path=args.cloud_revoked,
+        hosts=args.cloud_host,
+        gate_uid=args.cloud_gate_uid,
+        socket_mode=args.cloud_socket_mode,
+    )
     with open(args.team, encoding="utf-8") as f:
         TEAM.update(json.load(f))
     # The file the hub starts with has passed no check of its own: it is read, never validated. So read the rules
@@ -129256,6 +129898,7 @@ def main():
     capp_sync_later()           # the connected apps' socket, with guard 6(b) (nothing runs while it cannot be on)
     server = hub_server(host, port, listener)
     server.daemon_threads = True
+    cloud_start()               # Track B · B2b: bind cloud Unix socket only AFTER TCP bind succeeds (never steal live socket)
     print(f"Founderizer hub on http://{host}:{port}  board: http://{host}:{port}/board")
     print(f"It answers the Host values: {', '.join(sorted(allowed_hosts(server.server_address)))}.", flush=True)
     print(f"Agents: {', '.join(agents())}. Records: {db_path}.")
@@ -129295,6 +129938,7 @@ def main():
     try:
         server.serve_forever()
     except KeyboardInterrupt:
+        cloud_stop()
         with LOCK:
             error_reports_stopping()
         print("\nstopped")
