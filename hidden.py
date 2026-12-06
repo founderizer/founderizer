@@ -252,7 +252,7 @@ def _rule(text, escapes):
     for m in UNIT.finditer(text):
         piece = m.group()
         if piece[0] == "\\":
-            if not _escaped(text, m.start()):
+            if escapes is None or not _escaped(text, m.start()):
                 continue
             point = _escape_point(piece)
             if point not in INVISIBLE or (not escapes and point not in TAGS):
@@ -319,7 +319,9 @@ def strip_hidden(text, escapes=True):
     if not FIRST.search(text):
         return text, 0, 0
     # JSON decodes valid escape pairs as one scalar. Replace each remaining
-    # surrogate before two of them can become adjacent during filtering.
+    # surrogate before two of them can become adjacent during filtering, and
+    # iterate to a fixed point so an invisible char removed inside an escape
+    # (e.g. \udb40\u\u200bdc41) cannot synthesize a surviving hidden escape.
     text, removed = SURROGATES.subn("\ufffd", text)
     tags = 0
     if len(text) > DENSE and not text.isascii():
@@ -328,9 +330,17 @@ def strip_hidden(text, escapes=True):
             tags = len(text) - len(_RAW_TAG.sub("", text))
             removed += n
             text = clean
-    clean, n, t = _rule(text, escapes)
+    clean = text
+    for _ in range(16):
+        clean, n, t = _rule(clean, escapes)
+        removed += n
+        tags += t
+        if not n:
+            break
+    else:
+        raise ValueError("hidden-character filter did not converge")
     clean, replaced = SURROGATES.subn("\ufffd", clean)
-    return clean, removed + n + replaced, tags + t
+    return clean, removed + replaced, tags
 
 
 def skeleton(text):

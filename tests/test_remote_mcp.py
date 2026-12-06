@@ -33,6 +33,14 @@ class OneCopy(unittest.TestCase):
         locked session of the hub then loads a server that the runner refuses, or the reverse."""
         for name in ("mcp_address", "mcp_remote", "LOCAL_NAME_ENDINGS"):
             self.assertIs(getattr(lifecycle, name), getattr(remote_mcp, name), name)
+        # CEX-13: mcp_address & mcp_remote must reject controls, empty userinfo '@', invalid ports, and NAT64
+        for bad in ("https://example.com/\x00a", "https://example.com/\x07a", "https://@example.com/mcp",
+                    "https://:@example.com/mcp", "https://example.com:99999/mcp", "https://example.com:abc/mcp",
+                    "https://example.com:0/mcp"):
+            self.assertIsNone(remote_mcp.mcp_address(bad), bad)
+            self.assertFalse(remote_mcp.mcp_remote({"url": bad}), bad)
+        for nat64 in ("https://[64:ff9b::127.0.0.1]/mcp", "https://[64:ff9b:1::127.0.0.1]/mcp"):
+            self.assertFalse(remote_mcp.mcp_remote({"url": nat64}), nat64)
 
     def test_remote_mcp_imports_the_standard_library_only(self):
         """Door A2, B1 and Amendment 3: the control of a closed session of the direct-API runner is that its process has
@@ -641,9 +649,11 @@ class Remote(unittest.TestCase):
         # One text each, and the parts of one answer. Each part may keep its mark of direction, and the whole text may
         # not: the last clean joins the key.
         parts = [["x" * 199980 + SPLIT], [first + KEY + json.dumps({QUOTED: QUOTED}) + go], [first + HIDDEN + SPLIT],
-                 ["\u05d0 " + KEY[:8] + "\u200e" + KEY[8:]] * 8, [" ".join(place), target]]
+                 ["\u05d0 " + KEY[:8] + "\u200e" + KEY[8:]] * 8, [" ".join(place), target],
+                 [first + KEY[:1] + HIDDEN + KEY[1:]]]
         for answer in (*({"result": {"content": [{"type": "text", "text": text} for text in part]}} for part in parts),
                        {"result": {"structuredContent": {first + KEY: [QUOTED], "id " + place[0]: 1}}},
+                       {"result": {"structuredContent": {first + KEY[:1] + HIDDEN + KEY[1:]: "ok"}}},
                        {"error": {"code": 1, "message": "x" * 480 + SPLIT}}):
             client.server.answers["tools/call"] = events(dict(answer, id="ID"))
             texts.append(client.call("add", {})["text"])

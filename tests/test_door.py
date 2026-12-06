@@ -9889,9 +9889,25 @@ class SecretReferences(RenderCase):
         for url, same in (("ssh://git@github.com/one-org/cluster.git", True), ("http://github.com/one-org/cluster", True),
                           ("git://github.com/one-org/cluster.git", True), ("github.com/one-org/cluster", True),
                           ("file://github.com/one-org/cluster", False), ("evil.com://github.com/one-org/cluster", False),
-                          ("https://evil.com\\@github.com/one-org/cluster", False)):
+                          ("https://evil.com\\@github.com/one-org/cluster", False),
+                          ("https://evil.com?@github.com/one-org/cluster", False),
+                          ("https://evil.com#@github.com/one-org/cluster", False),
+                          ("evil.com:foo@github.com:one-org/cluster", False),
+                          ("ext::sh@github.com:one-org/cluster", False),
+                          ("https://a@evil.com@github.com/one-org/cluster", False),
+                          ("https://evil.com:443@github.com/one-org/cluster", False),
+                          ("https://evil.com\x00@github.com/one-org/cluster", False),
+                          ("https://@github.com/one-org/cluster", False),
+                          ("https://github.com:/one-org/cluster", False),
+                          ("https://github.com/one-org/cluster?", False)):
             with self.subTest(url=url):
                 self.assertEqual(door_targets.same_repository(url, "one-org/cluster"), same)
+        # CEX-33 & CEX-36: vendor strips .git, REPO rejects '..' / '.', tailnet_address rejects IPv6 %scope_id
+        self.assertTrue(door_targets.vendor("founderizer/founderizer.git"))
+        self.assertIsNone(door_targets.REPO.fullmatch("anyorg/.."))
+        self.assertIsNone(door_targets.REPO.fullmatch("anyorg/."))
+        self.assertFalse(door.tailnet_address("fd7a:115c:a1e0::1%foo\n* ssh-ed25519 AAAA"))
+        self.assertFalse(door.tailnet_address("fd7a:115c:a1e0::1%eth0"))
         # The door renders the head of the branch that the commit goes to: at another revision (a tag, another branch,
         # a commit) the cluster reads another chart, and its values are held (security review of 21 November 2026: a
         # bug that read the path alone let them through)
@@ -12461,6 +12477,15 @@ class YamlTags(RenderCase):
         d = self.push({"apps/core/app/zz.json": json.dumps({"apiVersion": "v1", "kind": "ConfigMap",
                                                             "metadata": {"name": "x"}, "data": {"v": "!!python/x"}})})
         self.assertEqual(d.kind, "own", d)
+        # CEX-37: bare-CR, YAML 1.1 Unicode line breaks, UTF-8 BOM, and explicit/quoted flow mappings caught
+        for name, raw in (("bare CR", b"a: 1\r!!python/object/apply:os.system ['id']\n"),
+                          ("quoted flow map", b'{"a":!!python/object/apply:os.system ["id"]}\n'),
+                          ("NEL line break", "---\u0085!!python/object/apply:os.system [\"id\"]\n".encode()),
+                          ("LS line break", "---\u2028!!python/object/apply:os.system [\"id\"]\n".encode()),
+                          ("UTF-8 BOM", "\ufeff!!python/object/apply:os.system [\"id\"]\n".encode()),
+                          ("multiline flow key", b'{\n? "a"\n:!!python/object/apply:os.system ["id"]\n}\n')):
+            with self.subTest(name=name):
+                self.assertIsNotNone(door_targets.tag_text_refusal([("apps/core/app/bad.yaml", raw, "100644")]))
 
     def test_core_tags_and_a_bang_in_a_script_pass(self):
         text = ("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: web\ndata:\n  port: !!str 8080\n"

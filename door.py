@@ -709,6 +709,8 @@ def tailnet_address(text):
     """True for an address of the private network: 100.64.0.0/10 or Tailscale's IPv6 range. An IPv6 address with a
     scope id (`%...`) is none: Python takes almost any text there, a line end included, and the address goes as it is
     into a known_hosts line and a path of the door's state (Door's reader B, 3 December 2026)."""
+    if not isinstance(text, str) or "%" in text or any(c.isspace() for c in text):
+        return False
     try:
         a = ipaddress.ip_address(text)
     except ValueError:
@@ -3973,7 +3975,7 @@ def http_raw(method, url, headers, limit, timeout=120):
     """(status, the bytes of the answer, at most `limit`): a tarball, or the archive of a pinned program."""
     req = urllib.request.Request(url, method=method, headers=dict(headers, **{"User-Agent": "fleet-door"}))
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with door_providers._HTTP_OPENER.open(req, timeout=timeout) as r:
             return r.status, r.read(limit)
     except urllib.error.HTTPError as e:
         return e.code, b""

@@ -344,7 +344,8 @@ def cloudflare(access, agent, account, op, args, content, lookups):
         return own_write("cloudflare", account, args, content, CF_PATH, CF_NEVER,
                          lambda method, path: f"a change of {path.split('/')[3] if path.count('/') > 2 else path}",
                          check=lambda body: "a tunnel to ssh://, tcp://, rdp://, smb:// or a socket is never the door's"
-                         if re.search(r'"service"\s*:\s*"(ssh|tcp|rdp|smb|unix|unix\+tls)://', json.dumps(body or {}))
+                         if re.search(r'"service"\s*:\s*"(?:(?:ssh|tcp|rdp|smb)://|(?:unix|unix\+tls):)',
+                                      json.dumps(body or {}), re.I)
                          else None)
     return refused(f"{op} is not listed for Cloudflare")
 
@@ -375,7 +376,8 @@ def own_write(provider, account, args, content, path, never, why, host=None, fir
         return refused(f"change takes {', '.join(methods)} and the path, with the body as content; a read that is not "
                        f"listed stays refused")
     method, where = args[0], args[1]
-    if ".." in where or not path.fullmatch(where):
+    segs = where.split("/")
+    if ".." in where or where.endswith("/") or "//" in where or "." in segs or not path.fullmatch(where):
         return refused(f"{where} is not a path of this {provider} account that the door changes")
     for pattern, words in never:                # each pattern reads "<METHOD> <path>"
         if re.search(pattern, f"{method} {where}"):
@@ -406,7 +408,7 @@ def json_body(content):
 
 def github(access, agent, owner, op, args, content, lookups):
     repo = args[0] if args else ""
-    if not re.fullmatch(r"[A-Za-z0-9._-]{1,100}", repo or "-"):
+    if repo in (".", "..") or not re.fullmatch(r"[A-Za-z0-9._-]{1,100}", repo or "-"):
         return refused("the repository is its name under this owner")
     full = f"{owner}/{repo}"
     if vendor(full):
@@ -815,7 +817,13 @@ def aws(access, agent, account, op, args, content, lookups):
     if op == "eks-allowlist":
         if not 2 <= len(args) <= 41 or not NAME.fullmatch(args[0]) or not all(CIDR4.fullmatch(a) for a in args[1:]):
             return refused("eks-allowlist takes the cluster and its new list: one to 40 IPv4 ranges")
-        if any(a.endswith("/0") for a in args[1:]):
+        try:
+            nets = [ipaddress.IPv4Network(a, strict=False) for a in args[1:]]
+        except ValueError:
+            return refused("eks-allowlist takes the cluster and its new list: one to 40 IPv4 ranges")
+        collapsed = list(ipaddress.collapse_addresses(nets))
+        if any(a.endswith("/0") for a in args[1:]) or any(n.prefixlen == 0 for n in collapsed) or \
+                sum(n.num_addresses for n in collapsed) >= (1 << 31):
             return refused("an EKS endpoint open to every address is never the door's to set")
         return Decision("own", "a change of the EKS public endpoint allowlist", target=f"aws:{account}",
                         plan={"provider": "aws", "account": account, "steps": [
@@ -865,16 +873,19 @@ def aws_any(account, args, content):
         return refused("the parameters are one JSON object")
     if rest:
         method, path = args[1], args[2]
+        bare = path.partition("?")[0]
+        segs = bare.split("/")
         if method not in ("GET", "POST", "PUT", "DELETE") or \
-                not re.fullmatch(r"/[A-Za-z0-9._~/-]{1,300}(\?[A-Za-z0-9._~=&-]{1,500})?", path) or ".." in path:
+                not re.fullmatch(r"/[A-Za-z0-9._~/-]{1,300}(\?[A-Za-z0-9._~=&-]{1,500})?", path) or ".." in path or \
+                bare.endswith("/") or "//" in bare or "." in segs:
             return refused("the call takes GET, POST, PUT or DELETE and a path")
-        if AWS_NEVER_PATH.search(path.partition("?")[0]):
+        if AWS_NEVER_PATH.search(bare):
             return refused("a person's or a program's access to a cluster is never the door's")
-        if re.fullmatch(r"/clusters/[^/]+/update-config", path.partition("?")[0]) and \
+        if re.fullmatch(r"/clusters/[^/]+/update-config", bare) and \
                 "resourcesvpcconfig" in keys_in(params):
             return refused("the cluster's endpoint and the addresses that reach it change through eks-allowlist, "
                            "which never opens it to every address")
-        s = {"aws": (service, f"{method} {path.partition('?')[0]}"), "method": method, "path": path, "params": params}
+        s = {"aws": (service, f"{method} {bare}"), "method": method, "path": path, "params": params}
     else:
         action = args[1]
         if not re.fullmatch(r"[A-Z][A-Za-z0-9]{1,80}", action):
@@ -2168,12 +2179,55 @@ def aws_call(s, conf, ctx, now=None):
     return status, text
 
 
+_REDIRECT_SENSITIVE = frozenset({
+    "authorization", "proxy-authorization", "cookie", "host", "x-amz-security-token",
+    "x-amz-date", "x-api-key", "x-auth-key", "x-auth-email", "api-key",
+})
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuses non-HTTP(S) or HTTPS->HTTP downgrade redirects and strips auth/Host headers across origins."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old = urllib.parse.urlsplit(req.full_url)
+        nxt = urllib.parse.urlsplit(newurl)
+        old_scheme, nxt_scheme = old.scheme.lower(), nxt.scheme.lower()
+        if nxt_scheme not in ("https", "http") or (old_scheme == "https" and nxt_scheme != "https"):
+            raise urllib.error.HTTPError(newurl, code, "refused redirect scheme", headers, fp)
+        try:
+            old_port = (443 if old_scheme == "https" else 80) if old.port is None else old.port
+            nxt_port = (443 if nxt_scheme == "https" else 80) if nxt.port is None else nxt.port
+        except ValueError:
+            raise urllib.error.HTTPError(newurl, code, "invalid redirect url", headers, fp) from None
+        if nxt_port == 0:
+            raise urllib.error.HTTPError(newurl, code, "invalid redirect url", headers, fp)
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+        same_origin = (
+            old_scheme == nxt_scheme
+            and (old.hostname or "").lower() == (nxt.hostname or "").lower()
+            and old_port == nxt_port
+        )
+        if not same_origin:
+            for hdr in list(new_req.headers):
+                if hdr.lower() in _REDIRECT_SENSITIVE:
+                    del new_req.headers[hdr]
+            for hdr in list(new_req.unredirected_hdrs):
+                if hdr.lower() in _REDIRECT_SENSITIVE:
+                    del new_req.unredirected_hdrs[hdr]
+        return new_req
+
+
+_HTTP_OPENER = urllib.request.build_opener(_SafeRedirectHandler())
+
+
 def http(method, url, headers, data, timeout=30, most=4 * 1024 * 1024):
     """The door's own HTTPS call: (status, the answer as JSON, or text when it is not JSON). most: the bytes of an
     answer that it reads; a longer one is cut, and is no JSON then."""
     req = urllib.request.Request(url, data=data, method=method, headers=dict(headers, **{"User-Agent": "fleet-door"}))
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with _HTTP_OPENER.open(req, timeout=timeout) as r:
             raw, status = r.read(most), r.status
     except urllib.error.HTTPError as e:
         raw, status = e.read(64 * 1024), e.code

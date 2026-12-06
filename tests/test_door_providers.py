@@ -1005,7 +1005,11 @@ class AWS(Provider):
         self.assertEqual(json.loads(change["body"]),
                          {"resourcesVpcConfig": {"publicAccessCidrs": ["203.0.113.37/32", "10.1.0.0/16"]}})
         self.assertRegex(change["headers"]["Authorization"], SIGNED % ("eks", "content-type"))
-        for args, why in ((("prod", "0.0.0.0/0"), "every address"), (("prod", "10.1.0.0/33"), "IPv4 ranges"),
+        for args, why in ((("prod", "0.0.0.0/0"), "every address"), (("prod", "0.0.0.0/1", "128.0.0.0/1"), "every address"),
+                          (("prod", "0.0.0.0/2", "64.0.0.0/2", "128.0.0.0/2", "192.0.0.0/2"), "every address"),
+                          (("prod", "128.0.0.0/1", "0.0.0.0/2", "64.0.0.0/3", "96.0.0.0/4", "112.0.0.0/5",
+                            "120.0.0.0/6", "124.0.0.0/7", "126.0.0.0/8"), "every address"),
+                          (("prod", "10.1.0.0/33"), "IPv4 ranges"),
                           (("prod",), "IPv4 ranges"), (("prod", "2001:db8::/32"), "IPv4 ranges")):
             d = self.decide("eks-allowlist", *args)
             self.assertEqual(d.kind, "refused", args)
@@ -1222,6 +1226,10 @@ class NotListed(Provider):
         account = "b" * 32
         self.kinds([
             ("cloudflare:one", ["POST", f"/accounts/{account}/tokens"], b"{}", "refused", "secret"),
+            ("cloudflare:one", ["POST", f"/accounts/{account}/cfd_tunnel/{TUNNEL}/token/."], b"{}", "refused", None),
+            ("cloudflare:one", ["POST", f"/accounts/{account}/cfd_tunnel/"], b'{"name": "t"}', "refused", None),
+            ("azure:one", ["POST", f"{self.SUB}/resourceGroups/web/providers/Microsoft.Storage/storageAccounts/s/listKeys/.",
+                           "2023-01-01"], None, "refused", None),
             ("cloudflare:one", ["GET", f"/accounts/{account}/cfd_tunnel/{TUNNEL}/token"], None, "refused", None),
             ("cloudflare:one", ["POST", f"/accounts/{account}/r2/temp-access-credentials"], b"{}", "refused", "secret"),
             ("cloudflare:one", ["POST", f"/accounts/{account}/access/service_tokens"], b"{}", "refused", "secret"),
@@ -1327,6 +1335,8 @@ class NotListed(Provider):
         d = self.decide("call", "eks", "POST", "/clusters/prod/update-config", content=open_to_all, target="aws:one")
         self.assertEqual(d.kind, "refused")
         self.assertIn("change through eks-allowlist", d.why)
+        for sneaky in ("/clusters/prod/update-config/.", "/clusters/prod/update-config/", "/clusters/prod/./update-config"):
+            self.assertEqual(self.decide("call", "eks", "POST", sneaky, content=open_to_all, target="aws:one").kind, "refused", sneaky)
         self.assertEqual(self.decide("call", "eks", "POST", "/clusters/prod/update-config", target="aws:one",
                                      content=b'{"logging": {"clusterLogging": []}}').kind, "own")
         self.assertEqual(self.decide("eks-allowlist", "prod", "203.0.113.7/32", target="aws:one").kind, "own")
@@ -1527,9 +1537,32 @@ class NotListed(Provider):
     def test_the_tunnel_rule_holds_also_behind_an_escape_of_json(self):
         path = f"/accounts/{'b' * 32}/cfd_tunnel/{TUNNEL}/configurations"
         for body in (b'{"config": {"ingress": [{"service": "ssh://localhost:22"}]}}',
-                     b'{"config": {"ingress": [{"service": "\\u0073sh://localhost:22"}]}}'):
+                     b'{"config": {"ingress": [{"service": "\\u0073sh://localhost:22"}]}}',
+                     b'{"config": {"ingress": [{"service": "SSH://localhost:22"}]}}',
+                     b'{"config": {"ingress": [{"service": "UNIX:///var/run/docker.sock"}]}}',
+                     b'{"config": {"ingress": [{"service": "unix:/var/run/docker.sock"}]}}',
+                     b'{"config": {"ingress": [{"service": "unix+tls:/var/run/docker.sock"}]}}'):
             with self.subTest(body=body):
                 self.assertEqual(self.decide("change", "PUT", path, content=body, target="cloudflare:one").kind, "refused")
+        self.assertEqual(self.decide("runs", "..", target="github:one-org").kind, "refused")
+
+    def test_http_redirects_strip_auth_headers_cross_host_and_block_downgrade(self):
+        import urllib.error, urllib.request
+        handler = door_providers._SafeRedirectHandler()
+        req = urllib.request.Request("https://api.example.com/a", headers={
+            "Authorization": "Bearer secret", "X-Amz-Security-Token": "tok", "X-Api-Key": "k",
+            "Host": "api.example.com", "Accept": "application/json"})
+        same = handler.redirect_request(req, None, 302, "Found", {}, "https://api.example.com:443/b")
+        self.assertEqual(same.get_header("Authorization"), "Bearer secret")
+        cross = handler.redirect_request(req, None, 302, "Found", {}, "https://other.example.net/b")
+        self.assertIsNone(cross.get_header("Authorization"))
+        self.assertIsNone(cross.get_header("X-amz-security-token"))
+        self.assertIsNone(cross.get_header("X-api-key"))
+        self.assertIsNone(cross.get_header("Host"))
+        self.assertEqual(cross.get_header("Accept"), "application/json")
+        for bad_target in ("http://api.example.com/b", "ftp://api.example.com/b", "https://api.example.com:99999/b"):
+            with self.assertRaises(urllib.error.HTTPError):
+                handler.redirect_request(req, None, 302, "Found", {}, bad_target)
 
 
 if __name__ == "__main__":

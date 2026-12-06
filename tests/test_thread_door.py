@@ -473,7 +473,9 @@ class Changes(Case):
 
     def test_a_commit_message_closes_no_issue(self):
         for message in ("Fixes #12", "this closes acme/web#3", "Resolved: #4", "fixes GH-6",
-                        "Closes https://github.com/acme/web/issues/7"):
+                        "Closes https://github.com/acme/web/issues/7",
+                        "Fixes https://github.com/founderizer/founderizer/issues/1",
+                        "Fixes" + " " * 205 + "#12"):
             refs = dict(self.hub.refs)
             why = self.refused(td.repo_change, REPO, MINE, [{"path": "a.txt", "content": "x"}], message, CID,
                                self.recheck)

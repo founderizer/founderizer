@@ -201,6 +201,8 @@ def source(headers):
     if not found:
         return None
     last = found[-1].split(",")[-1].strip()
+    if "%" in last or not last.isascii() or any(ord(c) < 0x21 or ord(c) == 0x7f for c in last):
+        return None
     try:
         return str(ipaddress.ip_address(last))
     except ValueError:

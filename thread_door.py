@@ -311,7 +311,7 @@ def planned(changes):
 # A closing keyword and, close after it on its line, an issue in any form that GitHub reads: #5, owner/repo#5, GH-5,
 # or the issue's URL. GitHub reads it in a pull request's words and in a commit message that reaches the default
 # branch, so neither of the two may hold one.
-CLOSING = re.compile(r"(?i)\b(close[sd]?|fix(e[sd])?|resolve[sd]?)\b[^\n]{0,40}?(#\d|GH-\d|/issues/\d)")
+CLOSING = re.compile(r"(?i)\b(close[sd]?|fix(e[sd])?|resolve[sd]?)\b(?:[ \t]*:[ \t]*|[ \t]+|[^\n]{0,200}?)(#\d|GH-\d|/issues/\d)")
 
 
 def repo_change(req, repo, branch, changes, message, cid, recheck):

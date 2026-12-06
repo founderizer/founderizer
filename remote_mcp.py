@@ -59,15 +59,18 @@ def mcp_address(value):
     the host). ASCII only, for the same reason: a host in Unicode (fullwidth letters) matches no host of
     hub.KEPT_APP_HOSTS, where IDNA connects to the real one (the Door area's read); an IDN host goes in its xn-- form."""
     if not isinstance(value, str) or not 1 <= len(value) <= 300 or value.strip() != value or \
-            any(c.isspace() for c in value) or "\\" in value or not value.isascii():
+            any(ord(c) < 0x21 or ord(c) == 0x7f or c.isspace() for c in value) or "\\" in value or not value.isascii():
         return None
     try:
         parts = urllib.parse.urlsplit(value)
+        if parts.port == 0:
+            return None
     except ValueError:
         return None
     if parts.scheme == "http" and parts.hostname not in ("127.0.0.1", "localhost"):
         return None
-    if parts.scheme not in ("https", "http") or not parts.hostname or parts.username or parts.password or parts.fragment:
+    if parts.scheme not in ("https", "http") or not parts.hostname or parts.username is not None or \
+            parts.password is not None or "@" in parts.netloc or parts.fragment:
         return None
     return value
 
@@ -102,9 +105,17 @@ def mcp_remote(tool):
             host in {e.lstrip(".") for e in endings}:       # an ending itself too: localhost, home.arpa, ts.net
         return False
     try:
-        return ipaddress.ip_address(host).is_global
+        ip = ipaddress.ip_address(host)
     except ValueError:
-        pass
+        ip = None
+    if ip is not None:
+        if ip.version == 6:
+            if ip.ipv4_mapped:
+                ip = ip.ipv4_mapped
+            elif ip.sixtofour or ip.teredo or ip in ipaddress.ip_network("64:ff9b::/96") or \
+                    ip in ipaddress.ip_network("64:ff9b:1::/48") or ip.is_site_local:
+                return False
+        return ip.is_global and not ip.is_multicast and not ip.is_reserved
     last = host.rsplit(".", 1)[-1]
     return "." in host and not re.fullmatch(r"[0-9]+|0x[0-9a-f]*", last)
 
@@ -146,7 +157,8 @@ def public(address):
         if ip.ipv4_mapped:
             return public(str(ip.ipv4_mapped))
         # Translation and transition addresses can name a different IPv4 destination.
-        if ip.sixtofour or ip.teredo or ip in ipaddress.ip_network("64:ff9b::/96"):
+        if ip.sixtofour or ip.teredo or ip in ipaddress.ip_network("64:ff9b::/96") or \
+                ip in ipaddress.ip_network("64:ff9b:1::/48"):
             return False
         if ip.is_site_local:
             return False
@@ -523,15 +535,22 @@ def strict_json(text):
     return value
 
 
-def each_text(value, change):
-    """A copy of a JSON value with `change` on each text and each member name. No recursion."""
+def each_text(value, change, unique=None):
+    """A copy of a JSON value with `change` on each text and each member name. When `unique` is given, raises
+    ValueError if two member names in the same object collide under `unique` before `change`. No recursion."""
     root = [None]
     left = [(value, root, 0)]
     while left:
         item, into, key = left.pop()
         if isinstance(item, dict):
             into[key] = out = {}
+            seen = set() if unique is not None else None
             for name, child in item.items():
+                if seen is not None:
+                    bare = unique(name)
+                    if bare in seen:
+                        raise ValueError("duplicate member name")
+                    seen.add(bare)
                 name = change(name)
                 out[name] = None            # the order of the members stays
                 left.append((child, out, name))
@@ -973,4 +992,12 @@ class Client:
             raw = strict_json(text)
             if not isinstance(raw, dict):
                 continue            # null, a number or a list is no message
-            yield raw, clean_rpc(self.hidden, each_text(raw, self.mask))
+            try:
+                raw_strip = lambda s: self.hidden.strip_hidden(s, escapes=None)[0]
+                pre = lambda s: self.mask(raw_strip(self.mask(s)))
+                masked = each_text(raw, pre, unique=raw_strip)
+                if "id" in raw:
+                    masked["id"] = self.mask(raw["id"]) if isinstance(raw["id"], str) else raw["id"]
+                yield raw, clean_rpc(self.hidden, masked)
+            except Exception:
+                yield raw, rpc_error(self.hidden, raw, self.hidden.WITHHELD)

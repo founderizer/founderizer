@@ -213,6 +213,16 @@ class Rule(unittest.TestCase):
         tagged = json.dumps("a" + tags("hi") + "b")
         self.assertEqual(hidden.strip_hidden(tagged, escapes=False), ('"ab"', 2, 2))
         self.assertEqual(hidden.strip_hidden("x" + HIDDEN + "\\u200b", escapes=False), ("x\\u200b", len(HIDDEN), len(HIDDEN)))
+        # CEX-06: nested invisible char splitting a Unicode tag escape must not survive pass 1; deep non-converging fails closed
+        smuggled = "\\udb40\\u\u200bdc41"
+        for esc in (True, False):
+            clean, n, t = hidden.strip_hidden(smuggled, escapes=esc)
+            self.assertEqual(clean, "", (esc, clean))
+            self.assertGreaterEqual(t, 1)
+            self.assertEqual(hidden.strip_hidden(clean, escapes=esc), (clean, 0, 0))
+            deep = "\\udb40\\u" * 17 + "\\udb40\\udc41" + "dc41" * 17
+            with self.assertRaises(ValueError):
+                hidden.strip_hidden(deep, escapes=esc)
 
     def test_only_pictographs_take_a_joiner_or_a_presentation_selector(self):
         for text in ("\u2500\u200d\u2500", "`\u200d`", "^\u200d^", "\u2500\ufe0f", "\u845b\ufe0e", "\u03a9\ufe0f"):

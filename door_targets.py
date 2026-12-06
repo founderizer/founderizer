@@ -35,6 +35,7 @@ import os
 import posixpath
 import re
 import time
+import urllib.parse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -75,7 +76,7 @@ DOOR_VALUE = ("env-new", "env-add")
 # them did not lock the door out, so the door ends the countdown then (door.py, Door.timer_off).
 TIMED_FORMS = ("script", "run")
 TARGET = re.compile(r"[a-z0-9][a-z0-9.-]{0,62}|[a-z]+:[A-Za-z0-9][A-Za-z0-9._/-]{0,99}")
-REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}")
+REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/(?![.]{1,2}$)[A-Za-z0-9._-]{1,100}")
 CONTENT_MAX = 256 * 1024     # bytes of content in one call
 PATH_MOST = 1000            # characters of a path of a repository: the commit rules read each path from each folder on
 FOLDERS_MOST = 64           # and folders of a path: 200 paths of 1000 characters in 500 folders took 1.9 s
@@ -202,7 +203,12 @@ def refused(why, **more):
 
 def vendor(repo):
     """One of the product's own repositories, in whatever case its name comes: GitHub reads names in any case."""
-    return isinstance(repo, str) and repo.lower() in {r.lower() for r in VENDOR_REPOS}
+    if not isinstance(repo, str):
+        return False
+    name = repo.strip().rstrip("/").lower()
+    if name.endswith(".git"):
+        name = name[:-4]
+    return name in {r.lower() for r in VENDOR_REPOS}
 
 
 def glob_match(path, pattern):
@@ -2333,7 +2339,7 @@ def with_generated(d, report, lookups, files, plan, target):
 TAG_CHAR = r"[0-9A-Za-z\-#;/?:@&=+$_.~*'()%]"      # what a tag holds after its !: YAML's ns-tag-char
 # Where a YAML node, and so a tag, can start: at the start of a line, after a document mark, after ": ", "- " or "? ",
 # and after [, { or , in a flow, each also after an anchor (&name). A ! inside a plain or a quoted text is none.
-NODE_AT = r"(?:^[ \t]*|^---[ \t]+|[:?\-][ \t]+|[\[{,][ \t]*)(?:&[^\s,\[\]{}]+[ \t]+)?"
+NODE_AT = r"(?:^[ \t]*:?[ \t]*|^---[ \t]+|[:?\-][ \t]+|[\"'\]\}][ \t]*:[ \t]*|[\[{,][ \t]*)(?:&[^\s,\[\]{}]+[ \t]+)?"
 CORE_TAGS = r"(?:str|int|float|bool|null|seq|map)"
 TAG_FORMS = (
     ("a %TAG directive", re.compile(r"^(%TAG)(?=[ \t])", re.M)),
@@ -2351,7 +2357,9 @@ def tag_text_refusal(files):
     for path, data, _mode in files:
         if data is None or not path.lower().endswith((".yaml", ".yml", ".json")):
             continue
-        text = data.decode("utf-8", "replace")
+        text = (data.decode("utf-8", "replace").lstrip("\ufeff")
+                .replace("\r\n", "\n").replace("\r", "\n")
+                .replace("\u0085", "\n").replace("\u2028", "\n").replace("\u2029", "\n"))
         for what, pattern in TAG_FORMS:
             found = pattern.search(text)
             if found:
@@ -3697,8 +3705,28 @@ def same_repository(url, repo):
     user: another host with the same owner and name (or one such as evilgithub.com, github.com.example.com,
     example.com/github.com, file://github.com or evil.com\\@github.com) is another repository, whose chart the door
     never read."""
-    found = re.match(r"(?:(?:https?|ssh|git)://)?(?:[^@/\\\s]+@)?github\.com[:/]([^/:\s]+/[^/:\s]+?)(?:\.git)?/?$",
-                     url.strip(), re.I) if isinstance(url, str) else None
+    if not isinstance(url, str):
+        return False
+    u = url.strip()
+    if not u or not u.isascii() or "\\" in u or "?" in u or "#" in u or \
+            any(ord(c) < 0x21 or ord(c) == 0x7f for c in u):
+        return False
+    if "://" in u:
+        try:
+            parts = urllib.parse.urlsplit(u)
+            if parts.port is not None:
+                return False
+        except ValueError:
+            return False
+        if parts.scheme.lower() not in ("https", "http", "ssh", "git") or (parts.hostname or "").lower() != "github.com":
+            return False
+        if parts.netloc.count("@") > 1 or ":" in parts.netloc:
+            return False
+        if parts.username is not None and not re.fullmatch(r"[A-Za-z0-9._-]+", parts.username):
+            return False
+        found = re.fullmatch(r"/([^/:\s?#]+/[^/:\s?#]+?)(?:\.git)?/?", parts.path, re.I)
+        return bool(found) and found.group(1).lower() == repo.lower()
+    found = re.fullmatch(r"(?:[A-Za-z0-9._-]+@)?github\.com[:/]([^/:\s?#]+/[^/:\s?#]+?)(?:\.git)?/?", u, re.I)
     return bool(found) and found.group(1).lower() == repo.lower()
 
 

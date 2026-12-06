@@ -162,6 +162,7 @@ class Forwarding(WithGate):
     def test_the_source_is_the_last_forwarded_address_or_none(self):
         for xff, want in ((["X-Forwarded-For: 198.51.100.7"], "198.51.100.7"),
                           (["X-Forwarded-For: 10.0.0.1", "X-Forwarded-For: 2001:db8::1"], "2001:db8::1"),
+                          (["X-Forwarded-For: 2001:db8::1%foo\x07bar"], None),
                           (["X-Forwarded-For: not-an-address"], None), (["X-Forwarded-For: "], None), ([], None)):
             self.send(request(headers=xff))
             got = dict(self.hub.seen[-1]["headers"]).get("X-Gate-Source")
