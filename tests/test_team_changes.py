@@ -2317,6 +2317,17 @@ class TeamChanges(Remove):
         with self.assertRaises(hub.ToolError) as refused:
             self.plan([{"kind": "profile", "agent": "vps", "base_sha256": self.base_of("vps"), "sections": [files]}])
         self.assertIn("knowledge/owner/missing.md is not in the knowledge catalog", str(refused.exception))
+        # gate step 7 (Release, 5 December 2026): no plan lists for a reviewer an owner file whose text comes from a
+        # web page, as the owner's own save refuses it (test_knowledge_isolation)
+        page = {"key": "knowledge_files", "title": "Knowledge files", "text": "- knowledge/owner/prices.md"}
+        catalog = [dict(path="knowledge/owner/prices.md", title="Prices", scope="owner", bytes=40,
+                        source="https://shop.example.test/prices", commit="0" * 40, blob="0" * 40)]
+        hub.TEAM["agents"]["vps"]["reviewer"] = True
+        with patch.object(hub, "knowledge_entries", lambda: catalog), self.assertRaises(hub.ToolError) as refused:
+            self.plan([{"kind": "profile", "agent": "vps", "base_sha256": self.base_of("vps"), "sections": [page]}])
+        self.assertIn("vps reviews the work of the team, so it takes no knowledge file whose text comes from a web "
+                      "page that an agent may change: leave knowledge/owner/prices.md out", str(refused.exception))
+        del hub.TEAM["agents"]["vps"]["reviewer"]
         # a catalog that cannot be read now names no file as missing, and the refusal passes by itself, so that a
         # card stays and a pressed plan tries again (lanes/a-knowledge-read-that-fails.md)
         with patch.dict(hub.CFG, {"artifact_repo": str(self.root / "gone")}), \

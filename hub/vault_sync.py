@@ -602,6 +602,11 @@ def t_door_fleet(agent, a):
         refused = fleet_holder_refusal(TEAM, holder)
         if refused:
             raise ToolError(refused)
+        if is_reviewer(holder):
+            # gate step 7, Release's addition (b): the fleet's own servers are access that an agent gives (reader D,
+            # 5 December 2026); fleet_view and the owner's app read no such check, so it stands here
+            raise ToolError(f"{holder} reviews the work of the team, so it takes no access that an agent gives it: "
+                            f"only the owner grants it one.")
     guard(agent, why)
     command, stored = agent_write(agent, "door_fleet", a, {"agent": holder, "why": why})
     if stored:
@@ -658,6 +663,12 @@ def t_door_gitops(agent, a):
     unknown = [n for n in names if n not in agents()]
     if unknown:
         raise ToolError(f"{', '.join(unknown)}: no agent of this fleet has that name.")
+    marked = [n for n in names if is_reviewer(n)]
+    if marked:          # gate step 7, Release's addition (b): a repository through the door is access (reader D)
+        raise ToolError(f"{marked[0]} reviews the work of the team, so it takes no access that an agent gives it: "
+                        f"only the owner grants it one." if len(marked) == 1 else
+                        f"{', '.join(marked)} review the work of the team, so they take no access that an agent "
+                        f"gives them: only the owner grants it.")
     apart = [n for n in names if n not in door_holders()]
     if apart:           # the door's file names an agent with a target only with its business (door_holders)
         raise ToolError(f"{', '.join(apart)} hold{'s' if len(apart) == 1 else ''} no server through the door, so the "

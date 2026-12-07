@@ -78,11 +78,12 @@ def shell_line(agent):
     reports to the same agent as it does) and the team that it leads. The owner, 18 November 2026, of a support agent
     whose Shell box is off: "Fix immediately, any agent can talk to the manager or its lead!", and then "it can
     message the manager and other agents of the same reporting line (peers!)". An agent in setup gets no message
-    (agent_active). team.json only."""
-    above, up = line_above(agent), reports_to(agent)
+    (agent_active), and a reviewer gets messages only from the manager (agent_message_refusal), so only the
+    manager's line holds it. team.json only."""
+    above, up, manager = line_above(agent), reports_to(agent), manager_name()
     peers = [n for n in agents() if n != agent and n not in above and up and reports_to(n) == up]
     team = [n for n in agents() if n != agent and n not in above + peers and reports_to(n) == agent]
-    return [n for n in above + peers + team if agent_active(n)]
+    return [n for n in above + peers + team if agent_active(n) and (agent == manager or not is_reviewer(n))]
 
 
 def shell_line_text(agent, asks=False):

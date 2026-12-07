@@ -1661,6 +1661,13 @@ class DoorCalls(Access):
         with self.assertRaisesRegex(hub.ToolError, "vps holds no server through the door"):
             hub.t_door_gitops("manager", dict(base, request_id="gitops-test-0"))
         self.grant(level="fix")
+        # gate step 7 (reader D, 5 December 2026): a reviewer that holds servers takes no repository that an agent
+        # gives it through the door, whose files the door then reads for it
+        hub.TEAM["agents"]["vps"]["reviewer"] = True
+        with self.assertRaisesRegex(hub.ToolError, "^vps reviews the work of the team, so it takes no access that an "
+                                                   "agent gives it: only the owner grants it one"):
+            hub.t_door_gitops("manager", dict(base, request_id="gitops-test-r"))
+        del hub.TEAM["agents"]["vps"]["reviewer"]
         said = hub.t_door_gitops("manager", dict(base, request_id="gitops-test-1"))
         self.assertIn("vps gets acme/gitops through the door", said)
         # the door gets it only at the owner's Mac's next round, and the manager gives the work at once: a refusal
@@ -2050,6 +2057,21 @@ class DoorCalls(Access):
         self.assertEqual(self.origin_team()["door"]["fleet"], "lead")
         self.assertEqual(hub.t_door_fleet("manager", dict(base, request_id="fleet-test-1")), said)      # one command
         self.assertIn("It was so already", hub.t_door_fleet("manager", dict(base, request_id="fleet-test-2")))
+        # gate step 7 (reader D, 5 December 2026): a reviewer takes no access that an agent gives it, the fleet's own
+        # servers neither, and the words of its need send the manager to no holder of them. The bug: the manager
+        # names the reviewer, and the owner's app gives it every agent's server at its next round.
+        for name in ("lead", "studio"):
+            hub.TEAM["agents"][name]["reviewer"] = True
+        with self.assertRaisesRegex(hub.ToolError, "^lead reviews the work of the team, so it takes no access that "
+                                                   "an agent gives it: only the owner grants it one"):
+            hub.t_door_fleet("manager", dict(base, request_id="fleet-test-3"))
+        line = hub.access_route("studio", "server:vps", "manager", "patch")
+        self.assertIn("studio reviews the work of the team, so it takes no access that an agent gives it, and "
+                      "door_fleet does not name it: answer the question", line)
+        self.assertNotIn("Give the work on vps", line)
+        for name in ("lead", "studio"):
+            del hub.TEAM["agents"][name]["reviewer"]
+        self.assertNotIn("reviews the work of the team", hub.access_route("studio", "server:vps", "manager", "patch"))
         self.assertEqual(self.request("/ui/door?db=test-generation", source=OWNER)[1]["fleet"]["holder"], "lead")
         # the door knows a caller by its server's address: an agent on a Mac or beside another agent is refused
         for agent, why in (("studio", "runs on no Linux server of the fleet"), ("ghost", "no agent of this fleet")):

@@ -706,6 +706,12 @@ def duty_target(body, old=None):
             "SELECT COUNT(*) n FROM responsibilities WHERE agent=? AND state!='retired' AND person IS NULL",
             (agent,))["n"] >= DUTY_MAX:
         raise Refusal(409, f"{agent} already has {DUTY_MAX} duties; retire one first")
+    if old is not None and old["agent"] != agent and is_reviewer(agent):
+        # gate step 7 (readers C and D, 5 December 2026): a duty keeps its text, its watches and its cases with their
+        # records and joins, which other agents wrote and worked; a reviewer's duty is one that is written for it
+        raise Refusal(400, f"{agent} reviews the work of the team, so it takes no duty of another agent: its words, "
+                           f"its watches and its cases are the words of the agents that wrote and worked them. Give "
+                           f"{agent} a new duty")
 
 
 def duty_watch_target(body, want, t0):
@@ -3129,8 +3135,12 @@ def t_open_case(agent, a):
     # One event is one case, in the whole fleet: a key that another duty has open is that duty's event, so this duty
     # joins its case instead of keeping a copy that goes stale beside it (3 November 2026: a lead's duty held 25
     # copies of a DevOps agent's cases, and one was closed before its fix while the case it copied stayed open).
-    other = q1("SELECT c.* FROM duty_cases c JOIN responsibilities d ON d.id=c.responsibility WHERE c.key=? AND "
-               "c.state='open' AND c.responsibility<>? AND d.state<>'retired' ORDER BY c.id LIMIT 1", (key, r["id"]))
+    # Gate step 7: a reviewer's duty joins no case of another duty, and no duty joins a case of a reviewer's duty: the
+    # records and notices of a case are the words of each agent that works in it. Each opens a case of its own.
+    other = None if is_reviewer(r["agent"]) else next((c for c in q(
+        "SELECT c.* FROM duty_cases c JOIN responsibilities d ON d.id=c.responsibility WHERE c.key=? AND "
+        "c.state='open' AND c.responsibility<>? AND d.state<>'retired' ORDER BY c.id", (key, r["id"]))
+        if not is_reviewer(duty_row(c["responsibility"])["agent"])), None)
     if other:
         holder = duty_row(other["responsibility"])
         with transaction():
@@ -3569,8 +3579,18 @@ def duty_report_target(body, want):
         if lists_unread(body["lists"], catalog):    # a read that failed is no file that is not there
             raise KnowledgeUnread("set_duty", "Nothing was saved.")
         raise Refusal(400, f"lists names {body['lists']}, which is no owner knowledge file with lists")
+    if body.get("lists") and is_reviewer(body.get("agent")) and \
+            any(k["path"] == body["lists"] and page_sourced(k) for k in catalog):
+        # gate step 7 (reader C, 5 December 2026): whoever can change the page would write its list names and values
+        raise Refusal(400, f"{body['agent']} reviews the work of the team, so its duty takes no lists from a file "
+                           f"whose text comes from a web page that an agent may change: leave {body['lists']} out "
+                           f"of lists")
     if not body.get("report_to"):
         return
+    if is_reviewer(body.get("agent")):
+        # gate step 7: the notices of the case that covers its report quote the agent that closes it
+        raise Refusal(400, f"{body['agent']} reviews the work of the team, so its duty reports to no other duty: "
+                           f"the notices of the case that covers a report would bring another agent's words to it")
     if not (lists.get("symptom") and lists.get("component")):
         raise Refusal(400, "report_to needs lists with the lists symptom and component, which its reports take their "
                            "values from")
@@ -3586,6 +3606,10 @@ def duty_report_target(body, want):
         if role_of(to["agent"]) not in ("worker", "lead") or shell_off(to["agent"]):
             raise Refusal(400, f"{rref(rid)} is held by {to['agent']}, which cannot work a report: its holder must "
                                f"be a worker or a lead whose Shell box is on")
+        if is_reviewer(to["agent"]):
+            # gate step 7: a report is a task with another agent's summary, which check_task does not see
+            raise Refusal(400, f"{rref(rid)} is held by {to['agent']}, which reviews the work of the team, so it "
+                               f"takes no report of another agent's duty")
         theirs = case_lists(to["lists"], catalog) if to["lists"] else {}
         if to["lists"] and not theirs and lists_unread(to["lists"], catalog):
             raise KnowledgeUnread("set_duty", "Nothing was saved.")
@@ -3641,6 +3665,12 @@ def t_report_defect(agent, a):
         raise ToolError("duty must be one of the duties that this case may report to: "
                         + (", ".join(rref(x) for x in targets) or "none") + ".")
     to = duty_row(int(m.group(1)))
+    if is_reviewer(to["agent"]) or is_reviewer(agent):
+        # gate step 7, for a report_to that was saved before the mark (duty_report_target refuses a new one)
+        raise ToolError(f"Refused: {to['agent']} reviews the work of the team, so it takes no report of another "
+                        f"agent's duty." if is_reviewer(to["agent"]) else
+                        "Refused: you review the work of the team, so you report to no other duty: the notices of "
+                        "the case that covers a report would bring another agent's words to you.")
     values = {"symptom": a.get("symptom"), "component": a.get("component")}
     if not all(isinstance(v, str) and TYPED_WORD.fullmatch(v) for v in values.values()):
         raise ToolError("symptom and component must each be one value of its list.")
@@ -4428,24 +4458,43 @@ def case_line_title(title):
     return clip(" ".join(text.translate(REPORT_MARKS).split()).rstrip("\\ "), CASE_LINE_TITLE)
 
 
+def reviewer_lists(agent, path):
+    """Gate step 7 (reader C, 5 December 2026): the lists file of a duty, as `agent`'s session reads and checks it.
+    None for a reviewer when the file's text comes from a web page (page_sourced), whose list names and values would
+    be the words of whoever can change the page: its typed values are then its own words, as for a duty that names no
+    file (listed_values). A catalog that cannot be read now gives no list either (case_lists). Reads only."""
+    if not path or not is_reviewer(agent):
+        return path
+    entry = next((k for k in knowledge_entries() if k["path"] == path and k["scope"] == "owner"), None)
+    return None if entry and page_sourced(entry) else path
+
+
 def lists_start_text(task_id):
     """Support plan F4 and K2, in the start of a Shell-off session: the values of its duty's lists, the duties that it
     may report a defect or a request to, and the open cases that the reports of its duty joined, with their title
     (case_line_title), symptom, component and number of tickets, so that every customer hears one answer. "" for a duty that names neither. Reads only:
-    start_text runs inside admit_task's transaction."""
-    row = read_row("SELECT r.id, r.lists, r.report_to FROM tasks t JOIN responsibilities r ON r.id=t.responsibility "
-                   "WHERE t.id=?", (task_id,))
+    start_text runs inside admit_task's transaction. A reviewer's (gate step 7) gets no list from a web page
+    (reviewer_lists), and no duty to report to or case of its reports, whose titles and notices are other agents'."""
+    row = read_row("SELECT r.id, r.lists, r.report_to, t.owner FROM tasks t JOIN responsibilities r ON "
+                   "r.id=t.responsibility WHERE t.id=?", (task_id,))
     if not row:
         return ""
     out = []
-    if row["lists"]:
-        lists = case_lists(row["lists"])
+    path = reviewer_lists(row["owner"], row["lists"])
+    if row["lists"] and not path:
+        out.append(f"The lists of your duty ({row['lists']}) are not given to you: you review the work of the team, "
+                   f"and their text comes from a web page that an agent of this fleet may change. Give each value "
+                   f"as one word of a-z 0-9 _.")
+    elif path:
+        lists = case_lists(path)
         out.append(("Your typed values come from these lists: " + "; ".join(
             f"{k}: {', '.join(v) if v else '(it cannot be read now)'}" for k, v in lists.items()) + "."
             + (" A completed deliver_result, and close_case, give resolution." if "resolution" in lists else ""))
             if lists else
             f"The lists of your duty ({row['lists']}) cannot be read now, so the hub checks no list value now: give each as one word of a-z 0-9 _.")
-    targets = [read_row("SELECT id, agent, text FROM responsibilities WHERE id=?", (x,)) for x in duty_ids(row["report_to"])]
+    # gate step 7: report_defect refuses a reviewer's report, and the open cases' titles and notices are other agents'
+    targets = [] if is_reviewer(row["owner"]) else \
+        [read_row("SELECT id, agent, text FROM responsibilities WHERE id=?", (x,)) for x in duty_ids(row["report_to"])]
     targets = [d for d in targets if d]
     if targets:
         out.append("report_defect sends a report of a defect, or of a change that a customer asks for, to one of: "
@@ -4563,6 +4612,10 @@ def t_ask_reporter(agent, a):
                         f"what the report gives, or ask your requester.")
     if not shell_off(to):
         raise ToolError(f"{to}'s Shell box is on: ask it with message_agent, which it can answer.")
+    if is_reviewer(agent) and to != manager_name():
+        # gate step 7: the answer comes as a message of `to` (t_answer_report), and a reviewer takes none
+        raise ToolError(f"Refused: you review the work of the team, so you take messages only from {manager_name()}, "
+                        f"and {to}'s answer is a message: go on with what the report gives, or ask your requester.")
     if not report_question_watch(duty):
         raise ToolError(f"{rref(duty['id'])}, which sent {dref(rep['id'])}, has no watch that starts its sessions "
                         f"now, so no session of it can answer. Go on with what the report gives, or ask your "

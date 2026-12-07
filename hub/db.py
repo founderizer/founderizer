@@ -2387,10 +2387,13 @@ def holdings_notes(agent):
     block's facts and outside their cap (holdings_start_text): a note says which of two accounts a name means, and a
     clip inside it left an open quotation mark before the hub's own closing words. Each note is whole, and its
     writer stands before it, so no words of a note read as the hub's words about the next one. After HOLDINGS_NOTES
-    of them the rest are a count: a worker has no other read of a note, so it reads only those."""
+    of them the rest are a count: a worker has no other read of a note, so it reads only those. A reviewer (gate step
+    7) reads only the owner's notes: an agent that holds the same secret writes the others."""
     if (agents().get(agent) or {}).get("vault") == "none":
         return ""
-    noted = [(ref, logins()[ref]) for ref in sorted(secret_grants(agent)) if (logins().get(ref) or {}).get("note")]
+    owner_only = is_reviewer(agent)
+    noted = [(ref, logins()[ref]) for ref in sorted(secret_grants(agent)) if (logins().get(ref) or {}).get("note")
+             and (not owner_only or logins()[ref].get("note_by") == "owner")]
     if not noted:
         return ""
     said = [f'{e.get("env") or e["title"]} ({ref}), a note written by '

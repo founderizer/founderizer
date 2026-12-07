@@ -3674,9 +3674,12 @@ def page_writers(page_row):
 
 
 def page_can_read(page_row, agent):
-    """True when `agent` is the keeper or has a share row in page_shares."""
+    """True when `agent` is the keeper or has a share row in page_shares. A reviewer (gate step 7) reads only its own
+    pages: a share is another agent's (t_share_page refuses it), also one from before the mark."""
     if page_row["keeper"] == agent:
         return True
+    if is_reviewer(agent):
+        return False
     return read_row("SELECT 1 FROM page_shares WHERE page=? AND agent=?", (page_row["id"], agent)) is not None
 
 
@@ -4802,6 +4805,12 @@ def t_share_page(agent, a):
             unknown = [v for v in vals if v not in team]
             if unknown:
                 raise ToolError(f"Unknown agent(s) in {field}: {', '.join(unknown)}.")
+    marked = [v for v in (grant or ()) if v != agent and is_reviewer(v)]
+    if marked:
+        # gate step 7, Release's addition: a page is another agent's words, as a message is (agent_message_refusal)
+        raise ToolError(f"Refused: {', '.join(marked)} " + ("reviews the work of the team, so it takes" if
+                        len(marked) == 1 else "review the work of the team, so they take") +
+                        " no page that an agent shares. Nothing was shared.")
     pid, t0 = page_row["id"], now()
     if grant or revoke:
         with transaction():

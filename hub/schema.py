@@ -1545,7 +1545,8 @@ def team_start_text(agent, task_id=None):
 
     task_id: the task of a task session. While people.apart is on, a session whose label is a person's
     (apart_task_person) reads no duty of a colleague: the duties are the agents' own work (b5-privacy.md, R3). Each
-    colleague keeps its name, its role and its "Responsible for" line.
+    colleague keeps its name, its role and its "Responsible for" line. A reviewer (gate step 7) reads no duty of a
+    colleague either: each agent writes its own duty's words, which would reach it with no refusal.
 
     Reads only (read_rows, and git for the profiles): start_text runs inside admit_task's transaction. "" for an agent
     whose Shell box is off: no session of it reaches a colleague outside its reporting line (support plan F1), which
@@ -1554,9 +1555,9 @@ def team_start_text(agent, task_id=None):
         return ""
     owner = owner_start_text()
     rev, duties, apart = kit_revision(), {}, apart_task_person(task_id) is not None
-    # W1 2.3: a duty with a person is in no start text
+    # W1 2.3: a duty with a person is in no start text; and a reviewer's start reads no duty of a colleague
     for r in read_rows("SELECT agent, text FROM responsibilities WHERE state!='retired' AND person IS NULL "
-                       "ORDER BY id") if not apart else ():
+                       "ORDER BY id") if not (apart or is_reviewer(agent)) else ():
         duties.setdefault(r["agent"], []).append(duty_name(r["text"]))
     requester, mine = task_giver(agent), \
         [n for n in agents() if task_giver(n) == agent] if role_of(agent) in ("lead", "manager") else []
@@ -1589,7 +1590,8 @@ def team_start_text(agent, task_id=None):
                if apart and question_up_task(task_id) else         # B5's way up: no needs_access there
                ". Work that needs a colleague's access or machine: name the thing in ask_my_requester's needs_access "
                "and say who you think holds it; your requester reads the holder itself")
-            + ("" if apart else         # R3: a person's session has no message_agent
+            + ("" if apart or is_reviewer(agent) else   # R3: a person's session has no message_agent; a reviewer
+               # takes no answer of a colleague (agent_message_refusal)
                ". A question for one of them: message_agent: a message between linked tasks reaches the colleague's "
                "task, and any other its chat, which can talk and not act")
             + ". A colleague's role, in brackets, reaches it in every tool as its name does. None of this gives you "

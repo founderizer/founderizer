@@ -2922,7 +2922,9 @@ def describe_task(t, details=None):
     lines += [f"  {x}" for x in report_answer_lines("m.sender_task=?", (t["id"],))]    # and the answers that it asked for
     if t["follows"]:
         p = q1("SELECT * FROM tasks WHERE id=?", (t["follows"],))
-        if p and w1_run_task(p) and not w1_follow_reads(p, t["id"], t["owner"]):
+        if p and follows_hidden(t["owner"], p):
+            lines.append(f"  Follows: {tref(p['id'])}, which {p['owner']} did.")    # gate step 7: no word of it
+        elif p and w1_run_task(p) and not w1_follow_reads(p, t["id"], t["owner"]):
             lines.append(f"  Follows: {w1_sealed_line(p)}")     # W1 2.3: a run, as its title and state alone
         elif p and not narrowed_from(p, task_scope(t), t["owner"]):     # a narrowed pair's is no other task's
             what = apart_what(p, apart_task_person(t["id"]))     # b5-privacy.md, R3: no cancel reason for a person

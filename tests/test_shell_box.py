@@ -287,7 +287,9 @@ class Helper(unittest.TestCase):
         this checkout" in the place of the owner's rules (2 to 4 December 2026). The bugs: a start that reads them from
         the checkout, and one that goes on without them while the hub cannot read them."""
         profile = self.kit / "profiles" / "desk.md"
-        profile.write_text(profile.read_text().replace("- knowledge/gone.md\n", "- knowledge/owner/policy.md\n"))
+        profile.write_text(profile.read_text().replace("- knowledge/gone.md\n", "- knowledge/owner/policy.md\n"
+                                                                                  "- knowledge/services.md\n"))
+        (self.kit / "knowledge" / "services.md").write_text("# Services\n\nSERVICES-MARKER\n")
         answer, asked = [(200, {"files": {"knowledge/owner/policy.md": "# Policy\n\nOWNER-POLICY-MARKER\n"}})], []
 
         def http(method, path, data=None, timeout=40):
@@ -298,6 +300,20 @@ class Helper(unittest.TestCase):
             self.assertIn("Knowledge file knowledge/owner/policy.md:\n\n# Policy\n\nOWNER-POLICY-MARKER", text)
             self.assertIn("FLEET-KNOWLEDGE-MARKER", text)               # a shared file stays the checkout's
             self.assertEqual(asked, [("GET", "/helper/knowledge/desk")])
+            # gate step 7: a reviewer's start keeps the owner's files and knowledge/services.md alone, by the mark of
+            # the hub's start, or by the checkout's team.json (which it may not read at that moment)
+            team = self.kit / "team.json"
+            for how, closed in (("the hub's start", {"reviewer": True}), ("team.json", None)):
+                if closed is None:
+                    team.write_text(json.dumps({"agents": {"desk": dict(DESK, reviewer=True)}}))
+                with self.subTest(how):
+                    text = Path(self.parts(self.build(closed=closed))[2]("--append-system-prompt-file")).read_text()
+                    self.assertEqual([m in text for m in ("OWNER-POLICY-MARKER", "SERVICES-MARKER",
+                                                          "FLEET-KNOWLEDGE-MARKER")], [True, True, False])
+                    self.assertIn("(knowledge/support.md is not given to a reviewer: an agent of this fleet may "
+                                  "have written it.)", text)
+            team.unlink()
+            del asked[1:]
             answer[0] = (200, {"files": {}})                            # the hub has no such file: it hears that
             self.build()
             self.assertEqual(asked[1:], [("GET", "/helper/knowledge/desk"), ("POST", "/helper/knowledge/desk")])
@@ -1807,6 +1823,12 @@ class CodexClosed(Fleet):
         self.assertEqual((desk["runtime"], desk["web_hosts"], desk["servers"]),
                          ("claude", ["docs.example.com"], ["helpdesk"]))
         self.assertIn(hub.WEB_SEARCH, desk["built_ins"])
+        # gate step 7: a reviewer's start says so, by which its helper gives it no knowledge file of the checkout
+        # that an agent may have written, also while it cannot read the checkout's team.json
+        self.assertNotIn("reviewer", desk)
+        hub.TEAM["agents"]["desk"]["reviewer"] = True
+        self.assertIs(hub.closed_extra("desk")["shell_off"].get("reviewer"), True)
+        del hub.TEAM["agents"]["desk"]["reviewer"]
 
     def test_a_shell_off_agent_on_an_unlocked_owner_chat_has_no_chat(self):
         """Chat and files on round 2b: a worker whose Shell box is off on a runtime whose owner chat is not locked (a
@@ -3246,6 +3268,42 @@ class Reports(Cases):
         text, error = self.report(self.tasks()[0], symptom="wrong_price", component="price_update")
         self.assertTrue(error)
         self.assertIn("ops cannot work a report", text)
+        # gate step 7: a report is a task with another agent's summary, and the notices of its case quote the agent
+        # that closes it, so a reviewer's duty takes no report and sends none (ops and desk report to the manager)
+        hub.TEAM["agents"]["ops"]["can"] = ["shell", "web"]
+        for name, said in (("ops", "ops reviews the work of the team, so it takes no report of another agent's"),
+                           ("desk", "review the work of the team, so you report to no other duty")):
+            hub.TEAM["agents"][name].pop("reports_to", None)
+            hub.TEAM["agents"][name]["reviewer"] = True
+            with self.subTest(reviewer=name):
+                text, error = self.report(self.tasks()[0], symptom="wrong_price", component="price_update")
+                self.assertEqual((bool(error), said in text), (True, True), text)
+                with self.assertRaises(hub.Refusal) as caught, hub.LOCK:
+                    hub.duty_save(hub.duty_fields({"report_to": [f"R-{self.dev['id']}"]}, False), "manager",
+                                  hub.now(), duty_id=self.r["id"])
+                self.assertIn("reviews the work of the team, so", str(caught.exception))
+            del hub.TEAM["agents"][name]["reviewer"]
+        self.assertEqual(hub.q1("SELECT COUNT(*) n FROM duty_reports")["n"], 0)
+        # nor lists from an owner file whose text comes from a web page (reader C, 5 December 2026)
+        entries = hub.knowledge_entries
+        hub.TEAM["agents"]["desk"]["reviewer"] = True
+        with patch.object(hub, "knowledge_entries", lambda: [dict(k, source="https://example.com/case-values") if
+                                                             k["path"] == LISTS_PATH else k for k in entries()]), \
+                self.assertRaises(hub.Refusal) as caught, hub.LOCK:
+            hub.duty_save(hub.duty_fields({"lists": LISTS_PATH}, False), "manager", hub.now(), duty_id=self.r["id"])
+        self.assertIn(f"desk reviews the work of the team, so its duty takes no lists from a file whose text comes "
+                      f"from a web page that an agent may change: leave {LISTS_PATH} out of lists",
+                      str(caught.exception))
+        # and no duty of another agent, whose words, watches and cases are theirs (readers C and D)
+        with self.assertRaises(hub.Refusal) as caught, hub.LOCK:
+            hub.duty_save(hub.duty_fields({"agent": "desk"}, False), "manager", hub.now(), duty_id=self.dev["id"])
+        self.assertIn("desk reviews the work of the team, so it takes no duty of another agent", str(caught.exception))
+        self.assertEqual(hub.duty_row(self.dev["id"])["agent"], "ops")
+        with hub.LOCK:          # a duty written for it is its own (reader D's N1)
+            own = hub.duty_save(hub.duty_fields({"agent": "desk", "text": "Review the pull requests.", "watch": [
+                {"kind": "clock", "schedule": EVERY}]}, True), "manager", hub.now())
+        self.assertEqual(hub.duty_row(own["id"])["agent"], "desk")
+        del hub.TEAM["agents"]["desk"]["reviewer"]
 
     def test_a_case_session_starts_with_its_lists_its_duties_and_the_open_cases_of_its_reports(self):
         first, *_ = self.joined()
@@ -3278,6 +3336,28 @@ class Reports(Cases):
         self.assertIn(f"C-{case} \"Ask (an email) about ", text)
         self.assertNotIn("jane@", text)
         assert_no_part(self, text, login.replace('"', "'"))
+        # gate step 7 (reader C, 5 December 2026): a reviewer's start gives no list of a file whose text comes from a
+        # web page, and no duty to report to or case of its reports, whose titles and notices are other agents'
+        # words; its typed values are its own words. The bug: the page's headings and values, which whoever can
+        # change the page writes, as the hub's text of its typed values.
+        entries = hub.knowledge_entries
+        hub.TEAM["agents"]["desk"]["reviewer"] = True
+        with patch.object(hub, "knowledge_entries", lambda: [dict(k, source="https://example.com/case-values") if
+                                                             k["path"] == LISTS_PATH else k for k in entries()]):
+            text = hub.lists_start_text(first["id"])
+            self.assertEqual([w in text for w in ("wrong_price", "price_update", "report_defect", f"C-{case}",
+                                                   f"The lists of your duty ({LISTS_PATH}) are not given to you")],
+                             [False, False, False, False, True], text)
+            for name, fields in (("deliver_result", {"outcome": "completed"}), ("close_case", {"outcome": "handled"})):
+                said = hub.typed_args("desk", name, dict(fields, task_id=hub.tref(first["id"]), request_id="r-1",
+                                                         values={"symptom": "my_word"}))
+                self.assertIn("symptom=my_word", str(said), name)
+        text = hub.lists_start_text(first["id"])
+        self.assertEqual([w in text for w in ("wrong_price", "report_defect")], [True, False], text)  # not a page
+        with self.assertRaisesRegex(hub.ToolError, "symptom must be one of the values of its list"):
+            hub.typed_args("desk", "close_case", {"task_id": hub.tref(first["id"]), "request_id": "r-2",
+                                                  "outcome": "handled", "values": {"symptom": "my_word"}})
+        del hub.TEAM["agents"]["desk"]["reviewer"]
 
 
 class Questions(Reports):
@@ -3315,6 +3395,19 @@ class Questions(Reports):
         """The task ends as a task of the hub ends: its state, and the waits that it held or asked for."""
         hub.q("UPDATE tasks SET state='completed', outcome='completed', delivered=? WHERE id=?", (hub.now(), task["id"]))
         hub.end_waits(task["id"])
+
+    def test_a_reviewer_asks_no_reporter(self):
+        """Gate step 7 (the owner's D1): an agent that the owner marks as a reviewer takes messages only from the
+        manager, and the answer to a question about a report is a message of the reporting duty's agent. So the bug
+        would be a reviewer whose question brings desk's words into its work: its question is refused, and none is
+        stored."""
+        hub.TEAM["agents"]["ops"].pop("reports_to")          # a reviewer reports to the manager (validate_team)
+        hub.TEAM["agents"]["ops"]["reviewer"] = True
+        said, error = self.ask()
+        self.assertTrue(error, said)
+        self.assertIn("you review the work of the team, so you take messages only from manager, and desk's answer is "
+                      "a message", said)
+        self.assertEqual(self.questions(), [])
 
     def test_a_message_of_the_answering_session_is_no_answer_to_its_question(self):
         """The review of 18 November 2026: a session whose Shell box is off writes to its peers now, and the agent that

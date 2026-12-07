@@ -119,6 +119,7 @@ class UiTeamRoutes:
                             vault_grant=vault_grant(line["agent"], team),
                             vault_create=a.get("vault_create") is True,             # create_login, off by default
                             vault_create_grant=vault_create_grant(line["agent"], team) if a else None,
+                            reviewer=a.get("reviewer") is True,     # gate step 7: work only from the manager
                             runtime_switch=runtime_switch(line["agent"], team),     # owner feature runtime_switch
                             switch_targets=runtime_switch_targets(line["agent"], team))  # runtime_switch_multi
                 spelled = agent_spelling(line["agent"], team["agents"])     # owner feature agent_spelling, as on
@@ -163,7 +164,7 @@ class UiTeamRoutes:
         def read(data):
             extra = sorted(set(data) - {"request_id", "db", "base_sha256", "active", "model", "effort", "can", "title",
                                         "expertise", "account", "screen", "vault", "runtime", "vault_create",
-                                        "web_hosts"})
+                                        "web_hosts", "reviewer"})
             if extra:
                 raise ValueError(f"unknown field {extra[0]}")
             if "vault_create" in data:      # create_login: the agent's permission, in a command of its own
@@ -171,6 +172,11 @@ class UiTeamRoutes:
                     raise ValueError("vault_create must be true or false")
                 if set(data) - {"request_id", "db", "base_sha256", "vault_create"}:
                     raise ValueError("vault_create is set in a command of its own")
+            if "reviewer" in data:          # gate step 7: the reviewer mark, in a command of its own
+                if not isinstance(data["reviewer"], bool):
+                    raise ValueError("reviewer must be true or false")
+                if set(data) - {"request_id", "db", "base_sha256", "reviewer"}:
+                    raise ValueError("reviewer is set in a command of its own")
             if "vault" in data:             # owner feature vault_access: broker access, in a command of its own
                 if data["vault"] not in ("broker", "none"):
                     raise ValueError("vault must be broker or none")
@@ -235,17 +241,20 @@ class UiTeamRoutes:
                 body["runtime"] = data["runtime"]
             if "vault_create" in data:
                 body["vault_create"] = data["vault_create"]
+            if "reviewer" in data:
+                body["reviewer"] = data["reviewer"]
             if len(body) == 2:
                 raise ValueError("give active, model, effort, can, title, expertise, account, screen, web_hosts, vault, "
-                                 "runtime or vault_create")
+                                 "runtime, vault_create or reviewer")
             return body
-        # A switch of runtime, a stop (active false) and a host list each refuse for the agent's open or running
-        # work, which must still be so when their commit lands: they keep LOCK for it (ui_command, unlocked).
+        # A switch of runtime, a stop (active false), a host list and a reviewer mark each refuse for the agent's open
+        # or running work, which must still be so when their commit lands: they keep LOCK for it (ui_command, unlocked).
         return self.ui_command(f"team/agents/{agent}", read, lambda body: save_vault(agent, body) if "vault" in body
                                else save_runtime(agent, body) if "runtime" in body
                                else save_vault_create(agent, body) if "vault_create" in body
+                               else save_reviewer(agent, body) if "reviewer" in body
                                else save_agent_settings(agent, body),
-                               unlocked=lambda body: not {"runtime", "web_hosts"} & set(body) and
+                               unlocked=lambda body: not {"runtime", "web_hosts", "reviewer"} & set(body) and
                                body.get("active") is not False)
 
     def team_entry(self, route, what, fields, check, save, ident=None):
@@ -2072,6 +2081,9 @@ class UiTeamRoutes:
             unknown = profile_unknown_file(body["sections"])
             if unknown:
                 raise Refusal(400, f"{unknown} is not in the knowledge catalog")
+            page = reviewer_page_refusal(agent, body["sections"])
+            if page:
+                raise Refusal(400, page)
             return save_profile(agent, body["base_sha256"], body["sections"])
         return self.ui_command(f"profiles/{agent}", read, act, unlocked=True)
 

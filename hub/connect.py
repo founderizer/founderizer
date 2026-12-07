@@ -1457,6 +1457,9 @@ MANAGER_OPS = {
         "/ui/team/agents/{} title", "/ui/team/agents/{} expertise", "/ui/team/agents/{} can",
         "/ui/team/agents/{} web_hosts", "/ui/team/agents/{} account", "/ui/team/agents/{} runtime",
         "/ui/team/agents/{} vault", "/ui/team/agents/{} vault_create",
+        # the reviewer mark (owner API, reviewer_mark): only the owner sets it or takes it away; a manager that took
+        # it away could steer the agent that reviews its team
+        "/ui/team/agents/{} reviewer",
         "/ui/team/lines", "/ui/machines/{}/manager", "/ui/team/reload",
         "/ui/settings settings=model_changes", "/ui/settings settings=contacts.v2",
         "/ui/settings settings=conversations.closed_runtime", "/ui/settings settings=conversations.closed_version",

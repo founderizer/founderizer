@@ -161,6 +161,14 @@ def earlier_work_unlisted(task_id):
     return "see_earlier_work" not in pack_tools(auto_packs(t["owner"], (None, tref(task_id), None)))
 
 
+def follows_hidden(owner, p):
+    """Gate step 7 (reader C, 5 December 2026): True when a task of `owner` that follows task row `p` gets none of p's
+    words: `owner` is a reviewer, and p is a task of another agent than itself and the manager. Its title, its result,
+    its output, its notes, its check note and what it sent outside are the words of the agents whose work the reviewer
+    reviews. warm_follows, describe_task (list_my_tasks) and work_was_hard keep to it."""
+    return owner is not None and is_reviewer(owner) and p["owner"] not in (owner, manager_name())
+
+
 def warm_follows(follows, closed=False, scope=None, owner=None, task_id=None):
     """The opening of a task that follows another: what the earlier task did, where its output is, how it was
     checked, why it fell short, and the last of what its agent wrote down while doing it. The requester no longer
@@ -168,7 +176,8 @@ def warm_follows(follows, closed=False, scope=None, owner=None, task_id=None):
     (task_scope's): a narrowed pair's task that is not its own gives it nothing (narrowed_from). task_id: the new
     task. While people.apart is on, a session that a person's words drive gets nothing of a task that the person may
     not read (task_read_label, person_reads), and of one that they may read no check note, which the session that
-    checked it wrote and which can name other people (b5-privacy.md, R3)."""
+    checked it wrote and which can name other people (b5-privacy.md, R3). A reviewer's task (gate step 7) gets only
+    the number and the agent of a task of another agent than the manager."""
     p = read_row("SELECT * FROM tasks WHERE id=?", (follows,)) if follows else None
     if not p or narrowed_from(p, scope, owner):
         return ""
@@ -176,6 +185,9 @@ def warm_follows(follows, closed=False, scope=None, owner=None, task_id=None):
     # task with the same person's label of birth (w1_follow_reads); every other task reads its title and its state
     if w1_run_task(p) and not w1_follow_reads(p, task_id, owner):
         return f"\n\nWHAT CAME BEFORE. Your task follows {w1_sealed_line(p)}"
+    if follows_hidden(owner, p):
+        return (f"\n\nWHAT CAME BEFORE. Your task follows {tref(p['id'])}, which {p['owner']} did. You review the "
+                f"work of the team, so its result and its notes, which are {p['owner']}'s words, are not here.")
     label = apart_task_person(task_id)
     if label is not None and apart_hides(label, p["id"], p["owner"]):
         return ""
@@ -933,7 +945,8 @@ def access_route(asker, rid, requester, want=None, restarts=None, apart=False):
     held = live_holders(kind, what, resource_holders(kind, what))
     mine = next((h["level"] for h in held if h["agent"] == asker), None)
     enough = level_at_least(kind, mine, want)
-    others = [h for h in held if h["agent"] != asker]
+    # gate step 7: the work of a reviewer goes to no holder of the thing; its access comes from the owner (card_access)
+    others = [h for h in held if h["agent"] != asker] if not is_reviewer(asker) else []
     top = resource_top(rid)
     # What the grant would have to give: the level the task named, else as much as the owner allows.
     # the level that the task named, else the kind's lowest: never the top by itself (the Door area's read of the pool
@@ -1010,6 +1023,12 @@ def access_route(asker, rid, requester, want=None, restarts=None, apart=False):
                        f"no command, file or script of its own. If the work cannot be done with them, " +
                        ("raise a Needs-you item that says what the server needs and why." if manager else
                         "pass the question up with answer(..., pass_up=true)."))
+        elif is_reviewer(asker):
+            # gate step 7: its work goes to no holder, and door_fleet names no reviewer (reader D, 5 December 2026)
+            out.append(f"{asker} reviews the work of the team, so it takes no access that an agent gives it, and "
+                       f"door_fleet does not name it: " +
+                       (f"answer the question, and say that no agent can give it {what}, so that the work goes on "
+                        f"without it." if manager else "pass the question up with answer(..., pass_up=true)."))
         elif not others:
             out.append(FLEET_SERVER_NOTE.format(server=what) + door_fleet_change_words() if manager else
                        "It is one of the fleet's own servers, which no agent holds yet: the manager names the agent "
@@ -1040,8 +1059,12 @@ def access_route(asker, rid, requester, want=None, restarts=None, apart=False):
     elif not enough and not others and kind == "server" and no_door_for(what):
         out.append(no_door_words(what) if manager else f"This fleet has no door, so nobody can give {what} to an agent.")
     elif not enough and not others:
-        out.append("It stays the owner's to give and no agent holds it, so the manager cannot give it" +
-                   (": raise a Needs-you item and say what the work needs it for." if manager else "."))
+        marked = is_reviewer(asker)         # gate step 7: a peer may hold it, but no holder does a reviewer's work
+        out.append(("It stays the owner's to give to a reviewer" if marked else
+                    "It stays the owner's to give and no agent holds it") + ", so the manager cannot give it" +
+                   ((f': raise a Needs-you item with needs_agent="{asker}", and say what the work needs it for.'
+                     if marked else ": raise a Needs-you item and say what the work needs it for.") if manager
+                    else "."))
     if not enough and not manager and not in_team:
         out.append(f"Pass the question up with answer(..., pass_up=true): once it is settled, {restart}.")
     if kind == "repo" and "deploy" in (level, mine):
@@ -1186,9 +1209,11 @@ def work_was_hard(t):
         return f"this was attempt {t['attempt']}"
     if (t["restarts"] or 0) > 0:
         return "this task was restarted"
-    before = q1("SELECT outcome, accepted, check_note FROM tasks WHERE id=?", (t["follows"],)) if t["follows"] else None
+    before = q1("SELECT owner, outcome, accepted, check_note FROM tasks WHERE id=?", (t["follows"],)) \
+        if t["follows"] else None
     if before and before["accepted"] == 0:
-        if apart_task_person(t["id"]) is not None:        # b5-privacy.md, R3: no check note in a person's session
+        # b5-privacy.md, R3: no check note in a person's session; gate step 7: none of a peer's task for a reviewer
+        if apart_task_person(t["id"]) is not None or follows_hidden(t["owner"], before):
             return f"it follows {tref(t['follows'])}, which was not accepted"
         return f"it follows {tref(t['follows'])}, which was not accepted: {before['check_note'] or 'no reason given'}"
     if before and before["outcome"] in ("failed", "rejected"):
@@ -2795,9 +2820,9 @@ def authority(actor, target, action):
 
 def peers(actor, target):
     """(True, None) when `actor` and `target` are peers that may give each other work: two workers or leads, each
-    other's equal on the reporting line (the same agent above them), with the actor's Shell box on and the target
-    active; else (False, the reason). It holds while the task lives, as authority() does for a lead's team, so a peer
-    that moved to another line acts on nothing more."""
+    other's equal on the reporting line (the same agent above them), with the actor's Shell box on, the target
+    active, and neither of them a reviewer (gate step 7); else (False, the reason). It holds while the task lives,
+    as authority() does for a lead's team, so a peer that moved to another line acts on nothing more."""
     team = agents()
     if actor == target or actor not in team or target not in team:
         return False, f"{target} is not your peer."
@@ -2806,6 +2831,15 @@ def peers(actor, target):
     boss = reports_to(actor)
     if boss is None or reports_to(target) != boss:
         return False, f"{target} is not your peer: it reports to {reports_to(target)}, and you to {boss}."
+    if is_reviewer(actor):
+        # gate step 7: the results, questions and reports of a peer task come back into the giver's work, and a
+        # reviewer takes no words of the agents whose work it reviews (agent_message_refusal)
+        return False, (f"You review the work of the team, so you give no task to a peer: its results and questions "
+                       f"would come back to you. Ask {boss} with ask_my_requester.")
+    if is_reviewer(target):
+        # and it takes no task of a peer (check_task), so the start of a peer's task, its team list and tag_route
+        # do not offer it as a peer that takes a part
+        return False, f"{target} reviews the work of the team, so it takes tasks only from {manager_name()}."
     if shell_off(actor):
         return False, ("Your Shell box is off, so you give no task to a peer: your sessions read other people's words. "
                        f"Ask {boss} with ask_my_requester.")

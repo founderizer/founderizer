@@ -914,9 +914,10 @@ def take_resource(body):
 def grant_fits(agent, entry, team=None):
     """True when the owner's policy of one resource covers this agent: a worker or a lead (never the manager, which
     would be granting to itself). The level is a separate question, which grant_check answers; this rule alone says
-    who could be given the resource at all, so see_capacity and grant_check never disagree about it."""
+    who could be given the resource at all, so see_capacity and grant_check never disagree about it. A reviewer (gate
+    step 7) takes access only from the owner, so the manager can give it none (grant_check)."""
     a = ((team or TEAM).get("agents") or {}).get(agent) or {}
-    return a.get("role") in ("worker", "lead")
+    return a.get("role") in ("worker", "lead") and a.get("reviewer") is not True
 
 
 def grant_pool(names, team=None):
@@ -1018,6 +1019,12 @@ def grant_check(agent, rid, level, folder=False):
         raise ToolError(f"{agent} is the {a.get('role')}: a repository, a tool, a Google service and a secret reach "
                         f"task sessions, so only a worker or a lead gets one. You never grant to yourself." +
                         team_no_holder_for(rid))
+    if a.get("reviewer") is True:
+        # gate step 7, Release's addition (b): a share of a resource to a reviewer from anyone but the owner is refused,
+        # with the reason (the owner's grant routes do not come here)
+        return (f"{agent} reviews the work of the team, so it takes no access that an agent gives it: only the owner "
+                f'grants it one. Ask the owner with raise_needs_you(reason="access", needs_access="{rid}", '
+                f'needs_agent="{agent}"), and say what the work needs it for.')
     if kind == "repo":
         import door_targets
         if door_targets.vendor(what):
@@ -2211,6 +2218,9 @@ def team_profile(ctx, c):
     if profile_too_large(n, sections) or unknown:
         raise ToolError(f"The owner's own profile save would refuse this profile: "
                         f"{f'{unknown} is not in the knowledge catalog' if unknown else 'it is larger than 32 KiB'}.")
+    page = reviewer_page_refusal(n, sections)
+    if page:
+        raise ToolError(f"The owner's own profile save would refuse this profile: {page}.")
     new = render_profile(n, sections).encode()
     if new == git_blob(rev, f"profiles/{n}.md"):
         raise ToolError(f"The profile of {n} has these sections already: nothing changes.")

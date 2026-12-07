@@ -2443,6 +2443,8 @@ def closed_extra(owner, responsibility=None, record=None, task=None, trigger_id=
     locked = locked_task(owner, task)
     if locked and not shell_off(owner):
         out = locked_extra(owner)
+        if is_reviewer(owner):          # gate step 7, as for its closed start below
+            out["shell_off"]["reviewer"] = True
         if task_scope(read_row("SELECT id, owner, scope_person, source_conversation FROM tasks WHERE id=?", (task,))):
             out["shell_off"]["servers"] = []        # a narrowed list names no MCP server, as its window has none
         return out
@@ -2469,6 +2471,10 @@ def closed_extra(owner, responsibility=None, record=None, task=None, trigger_id=
     # start Claude Code's lists
     out = dict(runtime=runtime, version=closed_version_of(runtime),
                built_ins=[n for n in allowed if named is None or n in named], servers=listed)
+    if is_reviewer(owner):
+        # gate step 7: its helper gives it no knowledge file of the checkout that an agent may have written
+        # (fleet.knowledge_texts), also while it cannot read the checkout's team.json
+        out["reviewer"] = True
     if locked:
         # R7 for a Shell-off owner (Door's read of piece 4, MUST): a person's task keeps its own list of tools, of
         # its servers only the remote ones, with no page fetch and no host list
@@ -2875,7 +2881,7 @@ def typed_args(agent, name, a):
         outcome = str(a.get("outcome") or "").strip().lower()
         values, ids = typed_values(a.get("values")), typed_list(a.get("ids"), "ids")
         t = read_row("SELECT * FROM tasks WHERE id=? AND owner=?", (parse_task(a.get("task_id")), agent))
-        path = task_lists(t)
+        path = reviewer_lists(agent, task_lists(t))         # gate step 7: no list from a web page for a reviewer
         listed_values(path, values)
         why = resolution_refusal(path, values) if outcome == "completed" and t and t["duty_case"] else None
         if why:
@@ -2906,7 +2912,8 @@ def typed_args(agent, name, a):
             raise ToolError(f"{CASE_REMINDER_STEP} is the hub's own step, which set_reminder writes. Use another word.")
         return dict(out, step=step, text=typed_line({}, typed_list(a.get("ids"), "ids")))
     values = typed_values(a.get("values"))
-    path = read_row("SELECT lists FROM responsibilities WHERE id=?", (c["responsibility"],))["lists"]
+    path = reviewer_lists(agent, read_row("SELECT lists FROM responsibilities WHERE id=?",
+                                          (c["responsibility"],))["lists"])     # gate step 7, as for deliver_result
     listed_values(path, values)
     why = resolution_refusal(path, values)      # close_case always ends the case
     if why:

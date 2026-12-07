@@ -151,7 +151,7 @@ refuses that page to the MCP form too (409 `whatsapp_from_tool`, UI-API.md 1.395
 Since 14 November 2026 `call` also takes the setup tools `setup_state` and `setup_show` by
 name (below, "The link to the running app"), and the read `setup_diagnosis` on the same link.
 `write` takes each other tool that the
-program has: the nine below, the 59 of the table, and `save_bot_token`, `prepare_problem_report`,
+program has: the nine below, the 60 of the table, and `save_bot_token`, `prepare_problem_report`,
 `save_secret`, `grant_secret`, `share_secret` and `answer_secret_request` on the link. A read
 through `write` is refused, and a write through `call` is refused, each with words that name the
 right verb; a tool that the program does
@@ -195,7 +195,7 @@ Claude Code's own "always allow" button in its window, and Codex, which has no r
 
 **Its tools in this version.** The tools of this server, with the same names, words, fields and
 `readOnlyHint` (one exception: the program's words of `answer_needs_you` have its sentences about the
-door's card after the table's). The Python server and the app build 59 tools directly from
+door's card after the table's). The Python server and the app build 60 tools directly from
 `owner-tools.json`. Run `python3 api/generate.py` to build this table from `api/owner_schema.py`.
 `python3 owner_mcp.py --dump-tools` prints the installed table. `release.sh` and `run.sh` copy it to
 `Contents/Resources/owner-tools.json`, from the same revision as `onboard.py`. Seventeen are written
@@ -223,7 +223,7 @@ program's own and are not
 in the table or in this server: `setup_state`, `setup_show` and `setup_diagnosis`, on the link to
 the running app (below). Six more, `save_bot_token`, `prepare_problem_report`, `save_secret`,
 `grant_secret`, `share_secret` and `answer_secret_request`, write on the same link (below). So
-`tools/list` gives 85 tools: the 59 of the table, the seventeen, the three reads of the link and its
+`tools/list` gives 86 tools: the 60 of the table, the seventeen, the three reads of the link and its
 six writes. One request more writes on the link and is no tool of its own: `answer_needs_you`'s
 signed press of a door card.
 
@@ -1377,7 +1377,7 @@ hub came through the link. **Not proved:** Codex's own window (only `codex exec`
 provider's server, and the verbs `call` and `write` and the nine writes in a release build (they
 came after that build).
 
-**The parity check** holds the two programs to each other. Each tool that both have (the 59 of the
+**The parity check** holds the two programs to each other. Each tool that both have (the 60 of the
 table, the four reads and the nine writes) runs on one fixed script of arguments against a
 stand-in hub with fixed answers, with more cases for the shared part and the nine: a new
 generation read again once, a 409 with `sha256`, a bad request id and the agent's own, each kind
@@ -1642,6 +1642,7 @@ Agents and their settings.
 | `rename_agent` | `/ui/team/agents/<a>/rename` | A new name for an agent: everything it has moves with it, and nobody signs in again. The manager only while it has no server yet. |
 | `move_agent` | `/ui/team/agents/<a>/move` | An agent onto another server: a Linux server, also beside other agents (each has its own user account), or an empty Mac (a Mac runs one agent); one with the browser or the screen stays on a Mac. The install job there, and its old session ends. A new fleet's manager onto its first server, with `runtime` its AI provider. |
 | `activate_agent` / `agent_settings` | `/ui/team/agents/<a>` | Turn an agent on or off; its model, effort, capabilities and host list. |
+| `reviewer_mark` | `/ui/team/agents/<a>` | Mark one worker under the manager as a reviewer of the team's work, or take the mark away: a marked agent takes its work only from the manager, and no knowledge file, page, secret note, case, report or grant of another agent reaches it through the hub (keep its Shell box off: its checkout holds other agents' files). A command of its own. |
 | `set_reporting_lines` | `/ui/team/lines` | The whole shape of the team: each agent's role and who it reports to. |
 | `switch_runtime` | `/ui/team/agents/<a>` | Switch one agent to its other runtime. A command of its own. |
 | `prepare_runtime` | `/ui/servers/<s>/prepare` | Prepare an agent's other runtime before its switch. |

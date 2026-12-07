@@ -202,6 +202,10 @@ def check_task(agent, a, by_goal=False):
     goal_id = q1("SELECT goal_id FROM tasks WHERE id=?", (parent,))["goal_id"] if parent else task_goal(goal)
     follows = parse_task(a["follows"]) if a.get("follows") not in (None, "", 0, "0") else None
     step = split_step(agent, a.get("step"), goal_id, parent)
+    if is_reviewer(owner) and agent != manager_name():
+        # gate step 7 (the owner's D1): the agents whose work a reviewer reviews give it no task as its peers, as they
+        # send it no message (agent_message_refusal); validate_team keeps it under the manager, so no lead is above it
+        raise ToolError(f"Refused: {owner} reviews the work of the team, so it takes tasks only from {manager_name()}.")
     allowed, reason = authority(agent, owner, "task")
     peer = False
     if not allowed and owner in agents() and reports_to(owner) == reports_to(agent) and owner != agent:
@@ -274,6 +278,18 @@ def check_task(agent, a, by_goal=False):
         r = duty_row(duty_case["responsibility"])
         if not r or not case_reader(agent, duty_case, r):
             raise ToolError(f"{cref(duty_case)} is not a case of a duty you may read.")
+        if is_reviewer(owner) and r["agent"] != owner:
+            # gate step 7 (reader D, 5 December 2026): the records and notices of a case, and the lists and reports of
+            # its duty, are the words of the agents in it, as for a case joined by key (t_open_case)
+            raise ToolError(f"{owner} reviews the work of the team, so it works no case of another agent's duty: the "
+                            f"records and notices of a case are the words of each agent in it. Give it the work as a "
+                            f"task with no case_id.")
+        if is_reviewer(r["agent"]) and owner != r["agent"]:
+            # gate step 7 (reader C, 5 December 2026), the other way round: a case worker records in the case and
+            # closes it with its note, and the duty's holder reads them (see_responsibilities)
+            raise ToolError(f"{cref(duty_case)} is a case of a duty of {r['agent']}, which reviews the work of the "
+                            f"team: no other agent works a case of its duty, whose records and notes it reads. Give "
+                            f"the work to {r['agent']} with this case_id, or to {owner} as a task with no case_id.")
         if duty_case["state"] != "open":
             raise ToolError(f"{cref(duty_case)} is closed ({duty_case['outcome']}). A new event is a new case.")
         details = ((details + "\n\n") if details else "") + duty_case_line(r, duty_case["id"], bool(
@@ -1174,8 +1190,11 @@ def answer_no_turn(holder, t0):
 
 def question_line(agent):
     """The agents that a question of a person's task of `agent` can name: the line above it and its peers, and never its
-    own team (shell_line). team.json only."""
-    return [n for n in shell_line(agent) if n not in team_below(agent)]
+    own team or a reviewer (shell_line). A reviewer's question names only the manager, because a peer's answer task
+    would bring the peer's words into its work (gate step 7). The default holder is the asking task's requester, and a
+    reviewer has none of another agent's tasks (peers, save_reviewer). team.json only."""
+    line = [n for n in shell_line(agent) if n not in team_below(agent)]
+    return [n for n in line if n == manager_name()] if is_reviewer(agent) else line
 
 
 def answer_holders(agent, t):

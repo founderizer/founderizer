@@ -218,6 +218,15 @@ def trigger_edit(trigger_id, base, body, by, t0, created_by=..., source=None, co
     if t["state"] in ("done", "deleted"):
         raise Refusal(409, f"trigger {trigger_id} is {t['state']}; it cannot change")
     old, new = trigger_edit_fields(t, body, created_by)
+    duty = duty_row(t["responsibility"]) if t["responsibility"] else None
+    if duty and new["agent"] not in (t["agent"], duty["agent"]) and \
+            (is_reviewer(new["agent"]) or is_reviewer(duty["agent"])):
+        # gate step 7 (reader C, 5 December 2026): a watch's run opens a case of its duty and gives its task to the
+        # watch's agent, which records in the case and closes it, past check_task's refusals of a case task
+        marked = new["agent"] if is_reviewer(new["agent"]) else duty["agent"]
+        raise Refusal(400, f"{marked} reviews the work of the team, so a watch of {rref(duty['id'])} stays with "
+                           f"{duty['agent']}, which holds the duty: its run opens a case of the duty, whose records "
+                           f"and notes are the words of the agent that works it")
     problem = agent_rule_problem(new, old)
     if problem:
         raise Refusal(400, problem)

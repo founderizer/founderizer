@@ -1861,6 +1861,37 @@ class PageTools(DrawsCase):
         self.assertEqual(json.loads(hub.kv_get(key))["rows"], [])
         self.assertEqual(hub.change_token().split(".")[1], state)
 
+    def test_a_reviewer_reads_no_page_that_another_agent_shares(self):
+        """Gate step 7, Release's addition: an agent that the owner marks as a reviewer takes no words of the agents
+        whose work it reviews, and a shared page is their words as a message is. So the bug would be wes that shares a
+        page with the reviewer rex, which then reads it, also by a share from before the mark. A share to it is
+        refused whole, and its own page it still reads."""
+        self.open_pages()
+        hub.TEAM["addresses"]["rex-host"] = "127.0.0.6"
+        hub.TEAM["agents"]["rex"] = dict(role="worker", runtime="claude", machine="rex-host", can=["shell"])
+        hub.q("INSERT INTO machine_status(agent,data,reported) VALUES(?,?,?)",
+              ("rex", json.dumps({"features": [hub.PAGE_FEATURE]}), hub.now()))
+        _, wes_ctx = self.make_task("wes")
+        _, rex_ctx = self.make_task("rex")
+        cfg = {"title": "Plan", "lists": {"items": {"kind": "open", "type": "number"}}}
+        files = {"index.html": "<p>p</p>", "page.json": json.dumps(cfg)}
+        for agent, context, name in (("wes", wes_ctx, "plan"), ("rex", rex_ctx, "notes")):
+            (text, err), _, _ = self.write_via_helper(agent, context, name, files)
+            self.assertFalse(err, text)
+        text, err = hub.call_tool("wes", "share_page", {"page": "PG-1", "agents": ["rex"]}, wes_ctx)
+        self.assertFalse(err, text)                             # before the mark, as for every agent
+        self.assertFalse(hub.call_tool("rex", "read_page", {"page": "PG-1"}, rex_ctx)[1])
+        hub.TEAM["agents"]["rex"]["reviewer"] = True
+        text, err = hub.call_tool("rex", "read_page", {"page": "PG-1"}, rex_ctx)
+        self.assertTrue(err, text)
+        self.assertIn("You do not have access to PG-1", text)
+        text, err = hub.call_tool("wes", "share_page", {"page": "PG-1", "agents": ["lena", "rex"]}, wes_ctx)
+        self.assertTrue(err, text)
+        self.assertIn("rex reviews the work of the team, so it takes no page that an agent shares", text)
+        self.assertEqual(hub.q1("SELECT COUNT(*) n FROM page_shares WHERE agent='lena'")["n"], 0)     # nothing shared
+        text, err = hub.call_tool("rex", "read_page", {"page": "PG-2"}, rex_ctx)
+        self.assertFalse(err, text)                             # its own page
+
     def test_share_page_and_end_page(self):
         """Keeper shares/revokes agents (refuses people in Core), shared agents can read_page only, and end_page locks
         the artifact against further writes and sharing."""

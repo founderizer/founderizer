@@ -1176,6 +1176,22 @@ class Cases(Base):
                                 key="cve/CVE-2026-2/shop", title="sharp in shop", task_id=hub.tref(work["id"]))
         self.assertFalse(error, text)
         self.assertEqual(self.case()["responsibility"], theirs["id"])
+        # Gate step 7: a reviewer's duty joins no case of another duty, and no duty joins a case of a reviewer's: the
+        # records of a case are the words of each agent in it. The bugs: studio in a case of the reviewer vps (key 3),
+        # and vps in studio's case (key 2).
+        text, error = self.tool("vps", "open_case", request_id=str(uuid.uuid4()), responsibility="R-1",
+                                key="cve/CVE-2026-3/shop", title="tar in shop", task_id=hub.tref(found["id"]))
+        self.assertFalse(error, text)
+        hub.TEAM["agents"]["vps"]["reviewer"] = True
+        for who, duty, key, task in (("studio", theirs, "cve/CVE-2026-3/shop", work),
+                                     ("vps", mine, "cve/CVE-2026-2/shop", found)):
+            text, error = self.tool(who, "open_case", request_id=str(uuid.uuid4()), responsibility=hub.rref(duty["id"]),
+                                    key=key, title="In shop", task_id=hub.tref(task["id"]))
+            self.assertFalse(error, text)
+            self.assertNotIn("One event is one case", text)
+            self.assertEqual(self.case()["responsibility"], duty["id"])
+        self.assertEqual(hub.q1("SELECT COUNT(*) n FROM duty_history WHERE kind='case_joined'")["n"], 1)
+        del hub.TEAM["agents"]["vps"]["reviewer"]
 
     def test_a_lead_gives_the_work_of_a_case_that_its_duty_joined_and_its_worker_closes_it(self):
         """The half that makes a joined case worth having: the lead gives its fix to its own team with create_task
@@ -2524,6 +2540,17 @@ class Edits(Base):
         self.assertEqual(json.loads(hub.trigger_row(rule["id"])["schedule"])["minutes"], 30)
         self.assertFalse(self.edit(self.mine, watch=stale)[1])          # the refusal showed it: read
         self.assertEqual(json.loads(hub.trigger_row(rule["id"])["schedule"])["minutes"], 10)
+        # gate step 7 (reader C, 5 December 2026): a watch of a reviewer's duty goes to no other agent, and no watch
+        # of another agent's duty to a reviewer: its run opens a case of the duty for the watch's agent, which
+        # records in it and closes it with its note
+        for marked in ("vps", "studio"):
+            hub.TEAM["agents"][marked]["reviewer"] = True
+            text, error = self.tool("manager", "save_trigger", request_id=str(uuid.uuid4()), trigger_id=rule["id"],
+                                    base_revision=hub.trigger_row(rule["id"])["revision"], agent="studio")
+            self.assertEqual((bool(error), f"{marked} reviews the work of the team, so a watch of r-1 stays with "
+                                           f"vps, which holds the duty" in text.lower()), (True, True), text)
+            del hub.TEAM["agents"][marked]["reviewer"]
+        self.assertEqual(hub.trigger_row(rule["id"])["agent"], "vps")
 
     def test_a_lead_is_held_by_its_own_session_whatever_task_it_names(self):
         """A lead's team tools name a subtask's task_id, which call_tool leaves as it is: the session is still its
@@ -2725,6 +2752,24 @@ class CaseLists(Base):
         text, error = self.ask("studio", case=f"R-1/C-{self.ids[0]}")
         self.assertTrue(error)
         self.assertIn("is not a case of your duties", text)
+        # gate step 7 (reader D, 5 December 2026): a reviewer works no case of another agent's duty, whose records,
+        # notices and lists are other agents' words; a case of its own duty it works
+        for name in ("studio", "vps"):
+            hub.TEAM["agents"][name]["reviewer"] = True
+        with self.assertRaisesRegex(hub.ToolError, "^studio reviews the work of the team, so it works no case of "
+                                                   "another agent's duty"):
+            hub.check_task("manager", {"owner": "studio", "title": "Patch advisory 00", "done_when": "Patched.",
+                                       "case_id": f"R-1/C-{self.ids[0]}"})
+        self.assertEqual(hub.check_task("manager", {"owner": "vps", "title": "Patch advisory 00", "done_when": "Done.",
+                                                    "case_id": f"R-1/C-{self.ids[0]}"})["duty_case"], self.ids[0])
+        del hub.TEAM["agents"]["studio"]["reviewer"]
+        # and the other way round: a peer works no case of the reviewer's duty, whose records and close note the
+        # reviewer reads (reader C, 5 December 2026)
+        with self.assertRaisesRegex(hub.ToolError, "is a case of a duty of vps, which reviews the work of the team: no "
+                                                   "other agent works a case of its duty"):
+            hub.check_task("manager", {"owner": "studio", "title": "Patch advisory 00", "done_when": "Patched.",
+                                       "case_id": f"R-1/C-{self.ids[0]}"})
+        del hub.TEAM["agents"]["vps"]["reviewer"]
         f = hub.check_task("manager", {"owner": "studio", "title": "Patch advisory 00", "done_when": "Patched.",
                                        "case_id": f"R-1/C-{self.ids[0]}"})
         with hub.LOCK, hub.transaction():

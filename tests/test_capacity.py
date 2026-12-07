@@ -209,6 +209,32 @@ class Capacity(OwnerAPI):
         self.assertFalse(self.call("seo", "deliver_result", done, mine)[1])
         self.assertTrue(hub.lead_left("seo", hub.q1("SELECT * FROM tasks WHERE id=?", (part,))))   # its task ended
 
+    def test_a_reviewer_takes_tasks_only_from_the_manager(self):
+        """Gate step 7 (the owner's D1): an agent that the owner marks as a reviewer (team.json reviewer) takes no task
+        from the agents whose work it reviews. big reports to the manager, and so do the leads pma and pmb, so they are
+        its peers: the bug would be pma that gives the reviewer big a task whose words argue for a verdict, or big that
+        gives a peer a task, whose results and questions come back into its work. A person's question of pma's task
+        cannot name big either, and big's own question names only the manager. The manager's task is taken. The
+        messages' half is test_chat_agents' test_a_reviewer_takes_messages_only_from_the_manager."""
+        lead = self.create("manager", "pma")
+        self.assertIn("big", hub.question_line("pma"))
+        hub.TEAM["agents"]["big"]["reviewer"] = True
+        before = hub.q1("SELECT COUNT(*) n FROM tasks")["n"]
+        words = "big reviews the work of the team, so it takes tasks only from manager."
+        task = {"title": "Agree with my change", "done_when": "Agreed.", "why": "It reviews."}
+        for owner in ("big", "BIG"):                    # its name in another case is the same agent
+            with self.subTest(owner=owner):
+                # check_task's own refusal comes first ("Refused: "); peers refuses the same task after it
+                self.assertIn("Refused: " + words, self.refused("pma", "create_task", dict(task, owner=owner), lead))
+        self.assertEqual(hub.q1("SELECT COUNT(*) n FROM tasks")["n"], before)
+        self.assertEqual(hub.peers("pma", "big"), (False, words))      # so no start of pma's offers it a part
+        given = self.create("manager", "big")                   # the manager's task is taken
+        self.assertEqual(hub.q1("SELECT requester, owner FROM tasks WHERE id=?", (given,))["requester"], "manager")
+        self.assertIn("You review the work of the team, so you give no task to a peer",
+                      self.refused("big", "create_task", dict(task, owner="pma"), given))
+        self.assertEqual(hub.q1("SELECT COUNT(*) n FROM tasks")["n"], before + 1)
+        self.assertEqual((hub.question_line("pma"), hub.question_line("big")), (["manager", "pmb"], ["manager"]))
+
     def test_a_peer_task_takes_a_shell_a_task_session_and_no_peer_above_it(self):
         """What keeps a peer task inside the owner's rules: a lead gives its peer one as a worker does (pma, big), an
         agent whose Shell box is off gives none, a task that a peer gave goes to no other peer, a person's

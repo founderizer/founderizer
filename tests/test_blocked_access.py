@@ -293,6 +293,46 @@ class BlockedAccess(OwnerAPI):
 
     # ---- the two outcomes
 
+    def test_the_manager_gives_a_reviewer_no_access(self):
+        """Gate step 7, Release's addition (b): a reviewer takes access only from the owner, as it takes words only from
+        the manager. The bugs: the manager's grant_access that gives it a resource, and the pool that offers it."""
+        self.stand(WEB, {"max": "write"})
+        pool = lambda: next(e for e in hub.grant_pool(list(hub.agents())) if e["resource"] == WEB)["eligible"]
+        self.assertIn("dev", pool())
+        hub.TEAM["agents"]["dev"]["reviewer"] = True
+        self.assertIn("dev reviews the work of the team, so it takes no access that an agent gives it: only the owner "
+                      'grants it one. Ask the owner with raise_needs_you(reason="access", '
+                      'needs_access="repo:acme/web", needs_agent="dev")', self.refused("manager", "grant_access", {
+                          "request_id": str(uuid.uuid4()), "agent": "dev", "resource": WEB, "level": "write"}))
+        self.assertEqual(hub.q1("SELECT COUNT(*) n FROM resource_grants")["n"], 0)
+        self.assertNotIn("dev", pool())
+        # so its need goes to the owner's card: ops holds acme/web, but the work under review never goes to a holder
+        # (a GitHub App that reaches acme/web: else its card goes up for the owner's GitHub step first, for any agent)
+        with patch.object(hub, "github_repo_known", lambda repo: ("reached", None)), \
+                patch.object(hub, "team_repo_owner_step", lambda what: False):
+            self.assertIsNone(hub.card_access(WEB, "read", agent="dev"))
+            # also when no other agent may hold it, as in a fleet whose one worker is the reviewer
+            with patch.object(hub, "team_no_holder_for", lambda rid, team=None: " Propose an agent."):
+                self.assertIsNone(hub.card_access(WEB, "read", agent="dev"))
+            del hub.TEAM["agents"]["dev"]["reviewer"]
+            self.assertIn("Not raised: ops (write) holds", hub.card_access(WEB, "read", agent="dev"))
+        hub.TEAM["agents"]["dev"]["reviewer"] = True
+        tid = self.task_for("dev")
+        self.ask("dev", tid, needs_access=WEB)
+        told = self.said_to("manager")
+        self.assertNotIn("Held now by", told)
+        self.assertIn("dev reviews the work of the team, so it takes no access that an agent gives it", told)
+        # its own hold refuses its card, as for any agent (reader D's N3)
+        with patch.object(hub, "github_repo_known", lambda repo: ("reached", None)), \
+                patch.object(hub, "team_repo_owner_step", lambda what: False), \
+                patch.object(hub, "card_holders", lambda kind, what: [{"agent": "dev", "level": "write"}]):
+            self.assertIn("Not raised: dev (write) holds", hub.card_access(WEB, "read", agent="dev"))
+        # a thing that no grant of an agent gives: the words say no false fact (no holder) and name the card's agent
+        with patch.object(hub, "resource_top", lambda rid, team=None: None):
+            self.assertIn("It stays the owner's to give to a reviewer, so the manager cannot give it: raise a "
+                          'Needs-you item with needs_agent="dev", and say what the work needs it for.',
+                          hub.access_route("dev", WEB, "manager"))
+
     def test_outcome_one_the_manager_grants_it_and_the_task_goes_on(self):
         tid = self.task_for("dev")
         self.ask("dev", tid, needs_access=WEB)
@@ -657,6 +697,11 @@ class BlockedAccess(OwnerAPI):
                          ". Duties: Watch the nightly deploy of the shop and put a failed one right")
         self.assertIn("the deploys. Duties: Watch the nightly deploy of the shop and put a failed one right; "
                       "expertise infra", self.ok("manager", "see_capacity", {}))
+        # gate step 7: each agent writes its own duty's words, so a reviewer's team directory names no duty
+        marks = ("Duties: Watch the nightly deploy", "The machines: the server at app-1", "A question for one of them")
+        self.assertEqual([m in hub.team_start_text("dev") for m in marks], [True, True, True])
+        hub.TEAM["agents"]["dev"]["reviewer"] = True        # and no question to a colleague: it takes no answer
+        self.assertEqual([m in hub.team_start_text("dev") for m in marks], [False, True, False])
 
     def test_a_login_registered_after_a_start_never_shows_in_part_in_what_an_agent_looks_after(self):
         """What an agent looks after is its profile's "Responsible for" line, cut before its last word when it is

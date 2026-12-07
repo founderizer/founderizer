@@ -4134,6 +4134,13 @@ def chat_unreadable(agent):
         runtime_fact(conf.get("runtime"), "owner_chat") and not owner_chat(conf, agent)
 
 
+def is_reviewer(name):
+    """True for an agent that the owner marked as a reviewer of the team's work (save_reviewer): it takes agent
+    messages (agent_message_refusal) and tasks (check_task) from the manager alone, holds no question of another agent
+    (question_line), and gives no task to a peer (peers). validate_team keeps it a worker under the manager."""
+    return (agents().get(name) or {}).get("reviewer") is True
+
+
 def agent_message_refusal(agent, to, parent_id, t0):
     """(the message that this one answers or None, the refusal of 16.2 or None) for a new message. Inside the lock."""
     conf = agents().get(to)
@@ -4144,6 +4151,10 @@ def agent_message_refusal(agent, to, parent_id, t0):
         named = cut_whole(to, 40)
         return None, (f"Refused: there is no active agent {'named ' + named if named else 'of that name'}. The "
                       f"agents are: {here}.")
+    if is_reviewer(to) and agent != manager_name():
+        # gate step 7 (the owner's D1): an agent that reviews the team's work takes no steering from the agents whose
+        # work it reviews: no message, no answer and no question about a report (t_ask_reporter) of theirs reaches it
+        return None, f"Refused: {to} reviews the work of the team, so it takes messages only from {manager_name()}."
     for name in (agent, to):
         if not runtime_fact(agents()[name].get("runtime"), "agent_messages"):
             label = runtime_label(agents()[name].get("runtime"))
@@ -4286,6 +4297,11 @@ def t_message_agent(agent, a):
         if old:
             am = q1("SELECT * FROM agent_messages WHERE id=?", (old["message"],))
         else:
+            if waits and is_reviewer(agent) and to != manager_name():
+                # the answer could not reach it (agent_message_refusal), so its task would wait for ever
+                raise ToolError(f"Refused: you review the work of the team, so only {manager_name()} can send you "
+                                f"messages, and {to}'s answer cannot reach you: send the message without waits, and "
+                                f"go on.")
             if waits and shell_off(to) and agent not in shell_line(to):
                 # 12 November 2026: four tasks waited on such a message, which its reader had no tool to answer. Since
                 # 18 November its chat answers the agents of its reporting line, so one of those waits for it (the

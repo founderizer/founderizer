@@ -1351,6 +1351,8 @@ def validate_team(team, kept=None, shared_ok=None, browser_ok=None):
                              f"more: its vault is broker or none")
         if "vault_create" in a and (a["vault_create"] is not True or a["role"] not in ("worker", "lead")):
             raise ValueError(f"agent {name}: vault_create is true for a worker or a lead, or absent")
+        if "reviewer" in a and a["reviewer"] is not True:
+            raise ValueError(f"agent {name}: reviewer is true, or absent")
         if not isinstance(a.get("active", True), bool) or (a["role"] == "manager" and a.get("active") is False):
             raise ValueError(f"agent {name}: active must be true or false, and the manager is always active")
         if a.get("model") is not None and not (isinstance(a["model"], str) and MODEL_NAME.fullmatch(a["model"])):
@@ -1559,6 +1561,13 @@ def validate_team(team, kept=None, shared_ok=None, browser_ok=None):
     validate_door(team)             # DevOps plan C4: the door, when this fleet has one
     validate_chat_apps(team)
     check_lines({n: (a["role"], a.get("reports_to")) for n, a in team["agents"].items()})
+    # gate step 7: a reviewer takes its work only from the manager (agent_message_refusal, check_task). A lead above it
+    # would still write its duty, its KPIs and its model, and request its wake-up tasks; a team below it would bring
+    # their results and questions to it. So it is a worker that reports to the manager. save_lines comes here too.
+    manager = next(n for n, a in team["agents"].items() if a["role"] == "manager")
+    for name, a in team["agents"].items():
+        if a.get("reviewer") is True and (a["role"] != "worker" or (a.get("reports_to") or manager) != manager):
+            raise ValueError(f"agent {name} is a reviewer, so it must be a worker that reports to {manager}")
     return team
 
 
@@ -2503,6 +2512,93 @@ def save_vault_create(agent, body):
     log("owner", f"{done} new logins by {agent} in {commit[:12]}")
     return dict(receipt, revision=commit, sha256=hashlib.sha256(data).hexdigest(),
                 changed=[{"field": "vault_create", "before": old, "after": new}])
+
+
+def reviewer_open_work(agent):
+    """The work of agents other than the manager that is open with `agent` now, which a reviewer mark would not stop,
+    because the refusals act on what comes after it (save_reviewer): a task from one of them, a question of theirs
+    that it holds (a person's question too), a task that it gave one of them (open, or its result not checked while
+    the task that the result goes to is open: whoever gives a task checks its result), their message that it has not
+    read or not answered (in its chat window, or in an open task of its own: a message that went into a task that
+    ended unread is never read, linked_tasks; and a message with no task that came while it was the manager, a `say`
+    that only the manager's session reads), a question of theirs about a report that still waits for its session (it
+    has no event until report_question_start, and none when its wait ended first), and its own message that waits
+    for their answer. Short words for each. An agent in setup has none of it from the time since it was added,
+    because every refusal stops work for an agent in setup."""
+    manager, work = manager_name(), []
+    work += [f"{tref(r['id'])}, a task from {r['requester']}" for r in read_rows(
+        f"SELECT id, requester FROM tasks WHERE owner=? AND requester NOT IN (?, ?) AND {OPEN_TASK} ORDER BY id",
+        (agent, agent, manager))]
+    work += [f"Q-{r['id']}, a question from {r['asker']}" for r in read_rows(
+        f"SELECT q.id, q.asker FROM questions q JOIN tasks t ON t.id=q.task WHERE q.requester=? AND q.asker<>? AND "
+        f"q.answer IS NULL AND t.{OPEN_TASK} ORDER BY q.id", (agent, manager))]
+    work += [f"{tref(r['id'])}, " + (f"a result of {r['owner']} that it has not checked" if r["state"] in TERMINAL
+                                     else f"a task that it gave {r['owner']}") for r in read_rows(
+        f"SELECT id, owner, state FROM tasks WHERE requester=? AND owner NOT IN (?, ?) AND ({OPEN_TASK} OR (state IN "
+        f"('completed','failed','rejected') AND accepted IS NULL AND parent IN (SELECT id FROM tasks WHERE "
+        f"{OPEN_TASK}))) ORDER BY id", (agent, agent, manager))]
+    work += [f"AM-{r['id']}, a message from {r['sender']}" for r in read_rows(
+        f"SELECT m.id, m.sender FROM agent_messages m LEFT JOIN events e ON e.id=m.event_id LEFT JOIN tasks t ON "
+        f"t.id=e.task WHERE m.recipient=? AND m.sender<>? AND (m.read_at IS NULL OR (m.waits=1 AND m.wait_end IS "
+        f"NULL)) AND ((e.id IS NULL AND m.waits=1 AND m.wait_end IS NULL) OR (e.id IS NOT NULL AND e.task IS NULL "
+        f"AND e.kind='chat') OR t.{OPEN_TASK}) ORDER BY m.id", (agent, manager))]
+    work += [f"AM-{r['id']}, its message that waits for the answer of {r['recipient']}" for r in read_rows(
+        "SELECT id, recipient FROM agent_messages WHERE sender=? AND recipient<>? AND waits=1 AND wait_end IS NULL "
+        "ORDER BY id", (agent, manager))]
+    return work
+
+
+def save_reviewer(agent, body):
+    """Gate step 7 (the owner's D1): the owner marks an agent that reviews the team's work, or takes the mark away. A
+    marked agent takes agent messages (agent_message_refusal) and tasks (check_task) from the manager alone, so no agent
+    whose work it reviews steers it. The mark gives no tool and no access, and no screen shows it. It waits while work
+    of other agents is open with the agent (reviewer_open_work), and the route keeps LOCK until the commit lands, so
+    that no such work comes between the check and the mark."""
+    rev = kit_revision(fresh=True)
+    team, current, _ = team_view(rev)
+    a = team["agents"].get(agent)
+    if a is None:
+        raise Refusal(404, code="no_such_agent")
+    if body["base_sha256"] != current:
+        raise Conflict(code="team_changed", sha256=current)
+    old, new = a.get("reviewer") is True, body["reviewer"]
+    receipt = {"agent": agent, "revision": rev, "sha256": current, "changed": [], "updates_requested": [],
+               "settings_pending": settings_pending(agent), "activation": None}
+    if new == old:
+        return receipt
+    if new:
+        manager = next(n for n, x in team["agents"].items() if x.get("role") == "manager")
+        if a.get("role") != "worker" or (a.get("reports_to") or manager) != manager:
+            raise Refusal(400, f"only a worker that reports to {manager} can be a reviewer")
+        # Release's decision (2): an agent of the same OS user reads and writes its files, its runtime's settings
+        # and its key (a legacy fleet; os_user_rule refuses a new pair)
+        shared = sorted({n for t in os_user_breaches(team) if t[0] == "pair" and agent in t[1] for n in t[1]}
+                        - {agent})
+        if shared:
+            raise Conflict(f"{agent} runs as one OS user with {', '.join(shared)}, which reads and writes its files: "
+                           f"give {agent} an OS user of its own first.")
+        work = reviewer_open_work(agent)
+        if work:
+            raise Conflict(f"{agent} has work of other agents open, and the mark stops only what comes after it: "
+                           f"{'; '.join(work)}. Mark it again when this work is over: control_task ends a task, and "
+                           f"{agent} reads each message in its next session.", open_work=work)
+        a["reviewer"] = True
+    else:
+        a.pop("reviewer", None)
+    try:
+        validate_team(team)
+    except ValueError as e:
+        raise Refusal(400, str(e)) from None
+    data = (json.dumps(team, indent=2) + "\n").encode()
+    done = "marked" if new else "took the reviewer mark from"
+    commit = commit_kit_file("team.json", data, f"Owner {done} {agent}" + (" as a reviewer" if new else ""))
+    apply_team(team)
+    emit(manager_name(), "say", f"[hub] The owner {done} {agent}" + (
+        " as a reviewer of the team's work: from now on, only you can send it messages and give it tasks." if new else
+        ": every agent can send it messages again, and its peers can give it tasks again."), extra=QUIET_SAY)
+    log("owner", f"{done} {agent}" + (" as a reviewer" if new else "") + f" in {commit[:12]}")
+    return dict(receipt, revision=commit, sha256=hashlib.sha256(data).hexdigest(),
+                changed=[{"field": "reviewer", "before": old, "after": new}])
 
 
 def key_view(name):

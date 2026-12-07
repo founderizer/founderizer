@@ -3466,11 +3466,13 @@ def owner_texts(agent, required=True):
     return files
 
 
-def knowledge_texts(agent):
+def knowledge_texts(agent, reviewer=False):
     """Support plan F1: the files that the "Knowledge files" section of this agent's profile lists, plus any
     customer-visible inherited owner files the hub returns (owner_texts, V5-M1), each whole, as a closed session
     reads them in its start: it has no file tool. A file that is not there, or one longer than KNOWLEDGE_FILE_MAX,
-    says so in its place."""
+    says so in its place. A reviewer (gate step 7: `reviewer`, which the hub's closed start sends, or team.json
+    reviewer) gets the owner's files and knowledge/services.md alone: an agent of the fleet may have written any
+    other (hub.reviewer_knowledge)."""
     try:
         with open(os.path.join(KIT, "profiles", f"{agent}.md"), encoding="utf-8") as f:
             lines = f.read().replace("\r\n", "\n").split("\n")
@@ -3492,9 +3494,12 @@ def knowledge_texts(agent):
         for path in sorted(owner):
             if path.startswith(OWNER_KNOWLEDGE) and ".." not in path.split("/") and path not in paths:
                 paths.append(path)
+    reviewer = reviewer or ((checkout_team().get("agents") or {}).get(agent) or {}).get("reviewer") is True
     for path in paths[:32]:
         if owner is not None and path in owner:
             text = str(owner[path]).strip()
+        elif reviewer and not path.startswith(OWNER_KNOWLEDGE) and path != "knowledge/services.md":
+            text = f"({path} is not given to a reviewer: an agent of this fleet may have written it.)"
         else:
             try:
                 with open(os.path.join(KIT, path), encoding="utf-8") as f:
@@ -3521,7 +3526,8 @@ def stable_text(agent, opening, parts, head=None, skills=True, knowledge=False, 
     skills: the list of the agent's own skills comes last (design v4 D3, helper feature stable_skills), so a new
     skill leaves the rules and the profile in the cache; the owner chat, which reads no file, has none. knowledge:
     the text of each file that the profile's "Knowledge files" lists comes after the profile (knowledge_texts), for a
-    session that reads no file itself. profile: False for a start with nothing of the agent's own (closed_parts), which
+    session that reads no file itself; "reviewer" for a reviewer's closed start (closed_parts), which gets the owner's
+    files alone. profile: False for a start with nothing of the agent's own (closed_parts), which
     gets the rules alone: a browser step's (R7b) and an answer session's of B5's way up."""
     def read(name):
         with open(os.path.join(KIT, name), encoding="utf-8") as f:
@@ -3531,7 +3537,7 @@ def stable_text(agent, opening, parts, head=None, skills=True, knowledge=False, 
         texts = (rules if opening in ("read", "system") else []) + ([read(f"profiles/{agent}.md")] if profile else [])
     except OSError:
         return None
-    texts += knowledge_texts(agent) if knowledge else []
+    texts += knowledge_texts(agent, reviewer=knowledge == "reviewer") if knowledge else []
     listed = skills_text(KIT, agent) if skills else ""
     texts += [listed.strip()] if listed else []
     where, rules = STABLE_WHERE[opening]
@@ -4426,7 +4432,9 @@ def closed_parts(closed):
     if answer_start(closed) or step_start(closed):
         return {"knowledge": False, "profile": False}, False
     knowledge = closed.get("knowledge") is not False
-    return {"knowledge": knowledge, "profile": True}, knowledge
+    # gate step 7: a reviewer's start ("reviewer": true, hub.closed_extra) keeps the owner's files alone
+    return {"knowledge": ("reviewer" if closed.get("reviewer") is True else True) if knowledge else False,
+            "profile": True}, knowledge
 
 
 def locked_codex_task(agent, conf, prompt, task, needs, attempt, generation, session, token, env, opening, rules,

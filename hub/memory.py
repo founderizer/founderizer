@@ -3570,9 +3570,20 @@ def t_write_knowledge(agent, a):
     command, stored = agent_write(agent, "write_knowledge", a, fields)
     if stored:
         return stored["text"]
+    # gate step 7: edits need no read (knowledge_edited), so a reviewer's edits go only over the text of a file that is
+    # given to it, else the file keeps the words of whoever wrote the rest of it, and the receipt of its write gives
+    # that file to the reviewer (reviewer_knowledge)
+    given = {k["path"]: k["blob"] for k in knowledge_usable(agent)} if edits is not None and is_reviewer(agent) \
+        else None
+    if given is not None and path not in given:
+        raise ToolError(f"{path} is not a knowledge file that you may use, so your edits do not change it: write "
+                        f"your words in a file of your own, with text. Nothing was written.")
     base = None
     if edits is not None:
         base, text = knowledge_edited(path, edits)
+        if given is not None and base != given[path]:       # another agent's write came after the check (reader C)
+            raise ToolError(f"{path} changed after the hub checked it for your edits. Nothing was written: read it "
+                            f"again with read_knowledge, and call write_knowledge again.")
         guard(agent, text)      # a login that two edits, or an edit and the file's own words, put together
     shape = written_key(text)   # goal_text made \r\n into \n; a key with a bare \r passed here, and went in with \n
     if shape:                   # as write_skill: every agent's start lists this file, and git keeps every version
@@ -3654,7 +3665,7 @@ def t_write_knowledge(agent, a):
             f"read_knowledge and search_knowledge read it. " +
             ("Its summary stays as it was." if kept else "The manager writes its new summary."))
     with transaction():
-        keep_command(command, {"path": path, "commit": commit, "text": said}, t0)
+        keep_command(command, {"path": path, "commit": commit, "blob": blob, "text": said}, t0)
     log(agent, f"wrote {path} as {commit[:12]}: {why}")
     return said
 

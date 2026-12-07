@@ -2029,13 +2029,21 @@ def refresh_page(entry):
     return commit
 
 
+def page_sourced(entry):
+    """True for an owner knowledge file whose Source line (knowledge_heading) is a web address. Add URL makes such a
+    file, and while it is as the page gave it (PAGE_SOURCE), refresh_knowledge takes the page's new text each day with
+    no step of the owner, so whoever can change the page writes the file. A file that the owner changed keeps its
+    Source line and counts too. A reviewer gets no such file (reviewer_knowledge, helper_knowledge)."""
+    return entry["scope"] == "owner" and (entry.get("source") or "").startswith(("http://", "https://"))
+
+
 def refresh_knowledge(t0):
     """Read the page of each owner knowledge file that came from a URL again once a day (refresh_page). The first look
     at a file starts its day. A page that cannot be read, or that cannot be kept, keeps the file's last text, and the
     hub tries again the next day; when the hub checkout cannot commit now (409, 503), or git's fetch or push failed
     (KitFault), it tries again at the next look."""
     for entry in knowledge_entries():
-        if entry["scope"] != "owner" or not (entry.get("source") or "").startswith(("http://", "https://")):
+        if not page_sourced(entry):
             continue
         key = "knowledge_read:" + entry["path"]
         with LOCK:
