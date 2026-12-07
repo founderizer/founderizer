@@ -144,6 +144,7 @@ import platform
 import pwd
 import re
 import secrets
+import select
 import shlex
 import shutil
 import signal
@@ -7711,6 +7712,345 @@ def cmd_one_server(args):
     print(json.dumps(dict({"ok": True}, **done)), flush=True)
 
 
+# ---------------------------------------------------------------- reviewer-setup and reviewer-readback (M10)
+
+# The root command that sets up one reviewer of release_server/reviewers/DUTY.md on its hub (hub.reviewer_setup says
+# what it does and why), and its read-back of the hub alone: run by root on the hub's own Linux host, from root's own
+# clone (ROOT_KIT), one run at a time. Root checks the role's program on this host here (reviewer_program_refusal,
+# Door's need 2), and runs the hub's own code as the hub's user, never as root: root runs no code and no git in a
+# folder that the hub's user can write. The reviewers' own outside read-back is release_server/reviewers/
+# reviewer_readback.py, a root command of the review host's install.
+REVIEWER_HUB_USER = "fleet"                             # hub.sh's HUB_USER, the user that the review hub runs as
+REVIEWER_BIN = "/usr/local/bin"                         # where install-review-host.sh writes each role's program
+REVIEWER_LIB = "/usr/local/lib/founderizer-reviewers"   # and the programs that it runs (its $programs)
+REVIEWER_PYTHON = "/usr/bin/python3"                    # the interpreter of each program, as it writes it
+REVIEWER_LOCK = "/run/founderizer-reviewer-setup.lock"
+REVIEWER_TIPS = "/var/lib/founderizer-reviewer-setup"   # root's own folder: the config commit of its last read-back
+REVIEWER_WAIT = 600             # seconds that the hub's part of one run may take
+REVIEWER_OUT_MOST = 4 << 20     # bytes of its output that root keeps at most: the hub's user writes that output
+REVIEWER_BUSY = "reviewer-setup or reviewer-readback runs on this host already: try again when it has ended. Nothing " \
+                "changed."
+REVIEWER_RUNNING = ("active", "activating", "deactivating", "reloading", "refreshing")
+REVIEWER_STOPPED = ("inactive", "failed")
+
+
+def reviewer_program_text(role, lib=REVIEWER_LIB):
+    """The one text of the role's program, as install-review-host.sh's write_mcp_command writes it: the host's GitHub
+    owner (its --owner, a GitHub name) is its one free part."""
+    return re.compile(rf"#!/bin/sh\nexec {re.escape(REVIEWER_PYTHON)} -I {re.escape(lib)}/reviewer_mcp\.py --role "
+                      rf"{re.escape(role)} --repository [A-Za-z0-9](?:[A-Za-z0-9-]{{0,37}}[A-Za-z0-9])?"
+                      rf"/founderizer-source\n")
+
+
+def reviewer_held(path, owners=(0,), top="/"):
+    """None when `path` and each folder above it, up to `top`, is owned by one of `owners` and writable by no group and
+    no other user, and none of them is a link; else the first path that is not. Taken by realpath, with no link
+    (Door's need 2): a path whose realpath is another path is refused as it is."""
+    path = os.path.abspath(path)
+    if os.path.realpath(path) != path:
+        return path
+    while True:
+        try:
+            info = os.lstat(path)
+        except OSError:
+            return path
+        if stat.S_ISLNK(info.st_mode) or info.st_uid not in owners or info.st_mode & 0o022:
+            return path
+        if path == top or os.path.dirname(path) == path:
+            return None
+        path = os.path.dirname(path)
+
+
+def reviewer_folder_held(folder, owners=(0,), top="/"):
+    """reviewer_held of `folder`, and of each file and folder in it, with no link among them: the program runs
+    reviewer_mcp.py, which imports its neighbours from there."""
+    held = reviewer_held(folder, owners, top)
+    if held or not os.path.isdir(folder):
+        return held or folder
+    for base, folders, files in os.walk(folder):
+        for name in folders + files:
+            one = os.path.join(base, name)
+            info = os.lstat(one)
+            if stat.S_ISLNK(info.st_mode) or info.st_uid not in owners or info.st_mode & 0o022:
+                return one
+    return None
+
+
+def reviewer_program_refusal(role, bin_dir=REVIEWER_BIN, lib=REVIEWER_LIB, python=REVIEWER_PYTHON, home=None,
+                             shadows=("/opt/homebrew/bin",), owners=(0,), top="/"):
+    """None, or why the role's program is not the one that root alone holds (Door's need 2; DUTY.md, apply steps 2 and
+    3): `<bin_dir>/founderizer-<role>-mcp` must be a plain file, root's, writable by no group and no other user, with
+    each folder above it so, and with the one text of install-review-host.sh for that role; the folder of the
+    programs that it runs (reviewer_mcp.py and its neighbours) and each folder above it root's alone, with no link
+    anywhere, by realpath; its interpreter too; and no program of the same name in a folder that the agent's sessions
+    find first on their PATH: ~/.local/bin of the agent's OS user fleet-<role>, which that user writes, and
+    `shadows`. The other arguments are for the tests: the folders, the agent's home, the owners and the top."""
+    name = f"founderizer-{role}-mcp"
+    program = os.path.join(bin_dir, name)
+    try:
+        info = os.lstat(program)
+    except OSError:
+        return f"{program} is not there: install-review-host.sh writes it (DUTY.md, apply step 2)"
+    if not stat.S_ISREG(info.st_mode):
+        return f"{program} is no plain file"
+    held = reviewer_held(program, owners, top)
+    if held:
+        return f"{held} is not root's alone: another owner, a write for its group or others, or a link"
+    try:
+        text = cloud_read(program, 4096).decode("ascii")
+    except (OSError, UnicodeError) as e:
+        return f"{program} cannot be read ({type(e).__name__})"
+    if not reviewer_program_text(role, lib).fullmatch(text):
+        return f"{program} runs another command than the one that install-review-host.sh writes for {role}"
+    held = reviewer_folder_held(lib, owners, top)
+    if held:
+        return f"{held}, which {program} runs, is not root's alone: another owner, a write for its group or others, " \
+               f"or a link"
+    if not os.path.isfile(os.path.join(lib, "reviewer_mcp.py")):
+        return f"{lib}/reviewer_mcp.py is not there: install-review-host.sh puts it there"
+    held = reviewer_held(os.path.realpath(python), owners, top)
+    if held:
+        return f"{held}, the interpreter of {program}, is not root's alone"
+    if home is None:
+        try:
+            home = pwd.getpwnam(f"fleet-{role}").pw_dir
+        except KeyError:
+            return f"this host has no OS user fleet-{role}: the install job of the agent {role} makes it (DUTY.md, " \
+                   f"apply step 1)"
+    for folder in (os.path.join(home, ".local", "bin"), *shadows):
+        if os.path.lexists(os.path.join(folder, name)):
+            return f"{os.path.join(folder, name)} is there, and the sessions of {role} would run it in the place of " \
+                   f"{program}: root takes it away first"
+    return None
+
+
+def reviewer_root(what):
+    """Stop unless this runs as root on a Linux host from root's own clone, as each root step of the hub does."""
+    if platform.system() != "Linux":
+        raise Stop(f"{what} is for a hub on a Linux server, and this machine is not one.")
+    if os.geteuid() != 0:
+        raise Stop(f"run it as root on the hub's host: python3 {ROOT_KIT}/hubsetup.py {what}")
+    if os.path.realpath(KIT) != ROOT_KIT or not root_owned(ROOT_KIT):
+        raise Stop(f"{what} runs only from root's own clone, {ROOT_KIT}, which kit-clone makes: never from a folder "
+                   f"that the hub's user can change")
+
+
+def reviewer_service(word, hub_user=REVIEWER_HUB_USER):
+    """(exit status, what it said) of `systemctl --user <word> fleet-hub.service` as the hub's user, with no control
+    character: a unit's text comes from the hub user's service manager. A systemctl that gives no answer in its time,
+    or that cannot start, is (1, why), never an exception, as hub_service gives it."""
+    try:
+        code, said = cloud_hub_service(word, hub_user, _shell, cloud_account)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 1, f"no answer ({type(e).__name__})"
+    return code, hub.readback_text(said, 400)
+
+
+class ReviewerPause(HubPause):
+    """The hub's service, stopped by root for the time of the hub's part of reviewer-setup (which takes the records'
+    lock that the service holds while it runs: hub.reviewer_hub_open), and started again in every case, in HubPause's
+    form (Release's answer of 7 December 2026):
+    - the signals that end this program wait while its guard starts (GUARD: it restarts the service when this program
+      is gone, a SIGKILL or the kernel's out-of-memory kill), and from then on a SIGHUP or a SIGTERM ends the run as an
+      error does (catch), and so does a Ctrl-C (KeyboardInterrupt);
+    - the mark `stopped` comes before the stop, so that a stop that is ended, or a systemd that gives no answer after
+      it, still starts the service again;
+    - the start holds every such signal (hold), and it is a restart, so that a hub that something started meanwhile
+      (it waited for the records' lock with the team.json of before) reads team.json again. A restart that failed
+      leaves the guard its turn: it tries once more.
+    It starts no service that it did not stop: a service that did not run stays as it was."""
+
+    def __init__(self, hub_user=REVIEWER_HUB_USER):
+        self.hub_user, self.stopped, self.handlers, self.guard = hub_user, False, {}, None
+
+    def stop(self):
+        """True when the service ran and is stopped now; False when it did not run; Stop when systemd does not say
+        whether it runs (nothing was stopped), or when it did not stop (__exit__ starts it again)."""
+        found = reviewer_service("is-active", self.hub_user)[1]
+        if found in REVIEWER_STOPPED:
+            return False
+        if found not in REVIEWER_RUNNING:
+            raise Stop(f"systemd does not say whether the hub's service {HUB_SERVICE} runs "
+                       f"({found[-200:] or 'no answer'}). Nothing changed.")
+        ends = {getattr(signal, name) for name in (*CLAIM_ENDS, "SIGINT")}
+        held = signal.pthread_sigmask(signal.SIG_BLOCK, ends)
+        try:
+            self.watch()
+            self.catch()
+            self.stopped = True         # from here on __exit__ starts the service again, after any end of the stop
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, held)
+        code, said = reviewer_service("stop", self.hub_user)
+        after = reviewer_service("is-active", self.hub_user)[1]
+        if after not in REVIEWER_STOPPED:
+            raise Stop(f"the hub's service {HUB_SERVICE} did not stop ({(after or said)[-200:] or code}). Nothing "
+                       f"changed.")
+        return True
+
+    def watch(self):
+        """The guard (GUARD), with `systemctl --user restart` as the hub's user: a run that cannot have one stops
+        nothing. -I: the guard takes no module from any folder; its own session: no signal of root's terminal."""
+        uid = cloud_account(self.hub_user)[0]
+        argv = ["runuser", "-u", self.hub_user, "--", "env", f"XDG_RUNTIME_DIR=/run/user/{uid}", "systemctl",
+                "--user", "restart", HUB_SERVICE]
+        try:
+            self.guard = subprocess.Popen([sys.executable, "-I", "-c", GUARD, *argv], stdin=subprocess.PIPE,
+                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd="/",
+                                          env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8"},
+                                          start_new_session=True)
+        except OSError as e:
+            raise Stop(f"reviewer-setup could not start its guard, which starts the hub's service again when this "
+                       f"program is killed ({e.strerror}). Nothing was stopped and nothing changed.") from None
+
+    def catch(self):
+        """From here on, a SIGHUP or a SIGTERM ends the run as an error does, so that __exit__ starts the service."""
+        def ended(number, _frame):
+            self.hold()             # one end is enough: a second signal must not end the start of the hub
+            sys.exit(f"Founderizer install stopped: reviewer-setup was ended from outside "
+                     f"({signal.Signals(number).name}); the hub's service starts again.")
+        for name in CLAIM_ENDS:
+            self.handlers[name] = signal.signal(getattr(signal, name), ended)
+
+    def __exit__(self, kind, _error, _trace):
+        if not self.stopped:
+            self.release()
+            self.give_back()
+            return False
+        self.hold()
+        code, said = reviewer_service("restart", self.hub_user)    # first, before any word: the terminal can be gone
+        if code == 0:
+            self.release()
+        else:                       # the guard tries once more: the end of its input with no byte
+            guard, self.guard = self.guard, None
+            with contextlib.suppress(OSError, ValueError):
+                guard.stdin.close()
+        self.give_back()
+        with contextlib.suppress(OSError):
+            say("the hub's service runs again" if code == 0 else
+                f"the hub's service did not start again ({said[-200:] or code}): start it as {self.hub_user} with "
+                f"systemctl --user restart {HUB_SERVICE}")
+        return False
+
+
+def reviewer_hub_run(args, hub_user=REVIEWER_HUB_USER, wait=REVIEWER_WAIT):
+    """(exit status, its lines, the config commit of its last line or None) of `python3 -m hub <args>` in the hub's
+    checkout, as the hub's user (runuser), with only HOME, XDG_RUNTIME_DIR, PATH and LANG of its own: the hub's own
+    code, as its service runs it (no argument but these), never root's. It runs in a session of its own, with no
+    terminal of root's that it could write into, and each line comes with no control character (hub.readback_text),
+    so that nothing that the hub's user wrote acts on root's terminal. A run that is stopped (its time, or a signal to
+    root's command) ends its part too, so that the hub's lock is free when its service starts again."""
+    try:
+        info = pwd.getpwnam(hub_user)
+    except KeyError:
+        raise Stop(f"this host has no user {hub_user}, which runs the hub. Nothing changed.") from None
+    checkout = hub_checkout(info.pw_dir)
+    argv = ["runuser", "-u", hub_user, "--", "env", "-i", f"HOME={info.pw_dir}",
+            f"XDG_RUNTIME_DIR=/run/user/{info.pw_uid}", f"PATH={info.pw_dir}/.local/bin:/usr/local/bin:/usr/bin:/bin",
+            "LANG=C.UTF-8", "sh", "-c", 'cd "$1" && shift && exec "$@"', "sh", checkout, REVIEWER_PYTHON, "-m", "hub",
+            *args]
+    try:
+        child = subprocess.Popen(argv, cwd="/", stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, start_new_session=True)
+    except OSError as e:
+        raise Stop(f"the hub's part did not start ({e.strerror}).") from None
+    out, deadline = bytearray(), time.monotonic() + wait
+    try:
+        while True:             # at most REVIEWER_OUT_MOST bytes in root's memory, and only for `wait` seconds
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise Stop(f"the hub's part did not end in {wait} seconds, and it is stopped now.")
+            if not select.select([child.stdout], [], [], left)[0]:
+                continue
+            part = os.read(child.stdout.fileno(), 65536)
+            if not part:
+                break
+            out += part
+            if len(out) > REVIEWER_OUT_MOST:
+                raise Stop(f"the hub's part wrote more than {REVIEWER_OUT_MOST} bytes, and it is stopped now.")
+        child.wait(max(1.0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        raise Stop(f"the hub's part did not end in {wait} seconds, and it is stopped now.") from None
+    finally:
+        if child.poll() is None:            # runuser passes the signal on to the hub's part, which it waits for
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(child.pid, signal.SIGTERM)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                child.wait(30)
+        child.stdout.close()
+    lines = [hub.readback_text(line, 4000) for line in out.decode("utf-8", "replace").split("\n") if line.strip()]
+    # the tip of a run that ended with 0 only, from its last tip line: a warning at its exit can follow that line
+    tips = [line[len(hub.REVIEWER_TIP):] for line in lines if line.startswith(hub.REVIEWER_TIP)]
+    tip = tips[-1] if tips and child.returncode == 0 else None
+    return child.returncode, lines, tip if tip and re.fullmatch(r"[0-9a-f]{40}", tip) else None
+
+
+def reviewer_tip(folder=REVIEWER_TIPS):
+    """The config commit of root's last read-back, from root's own file, or None before the first."""
+    try:
+        text = cloud_read(os.path.join(folder, "config-tip"), 100).decode("ascii").strip()
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeError) as e:
+        raise Stop(f"root's record of its last read-back, {folder}/config-tip, cannot be read "
+                   f"({type(e).__name__}). Nothing changed.") from None
+    return text if re.fullmatch(r"[0-9a-f]{40}", text) else None
+
+
+def reviewer_tip_keep(tip, folder=REVIEWER_TIPS):
+    """Keep `tip` as the commit of root's last read-back: a file of root's alone, in a folder of root's alone."""
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    info = os.lstat(folder)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise Stop(f"{folder} is not a folder of root's alone, so this read-back's commit was not kept there.")
+    path = os.path.join(folder, "config-tip")
+    fd = os.open(path + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(tip + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(path + ".new", path)
+
+
+def cmd_reviewer_setup(args):
+    """reviewer-setup <role>, as root on the hub's Linux host, from root's own clone: the role's program is checked
+    here (reviewer_program_refusal); then the hub's service stops, the hub's own part runs as the hub's user under the
+    hub's lock (hub.reviewer_setup: the read-back, DUTY.md's apply steps 1, 3, 4 and 5, the read-back again), and the
+    service starts again in every case in which this run stopped it. Root keeps the config commit of the read-back
+    for the next one. Nothing on the owner's screen calls it."""
+    reviewer_root(f"reviewer-setup {args.role}")
+    with one_run(REVIEWER_LOCK, busy=REVIEWER_BUSY):
+        refused = reviewer_program_refusal(args.role)
+        if refused:
+            raise Stop(f"{refused}. Nothing changed.")
+        say(f"the program {REVIEWER_BIN}/founderizer-{args.role}-mcp and what it runs are root's alone")
+        since = reviewer_tip()
+        with ReviewerPause() as pause:
+            if pause.stop():
+                say("the hub's service is stopped for the time of this command; it starts again at its end")
+            code, lines, tip = reviewer_hub_run([hub.REVIEWER_SETUP_FLAG, args.role, since or "-"])
+            for line in lines:
+                print(line, flush=True)
+        if tip:
+            reviewer_tip_keep(tip)
+        if code != 0 or tip is None:
+            raise Stop("the hub's part refused or stopped: its line above says why.")
+
+
+def cmd_reviewer_readback(args):
+    """reviewer-readback, as root on the hub's Linux host, from root's own clone: the hub's read-back alone
+    (hub.reviewer_readback), as the hub's user, beside the hub that runs; root keeps its config commit for the next
+    one. It changes nothing of the hub's."""
+    reviewer_root("reviewer-readback")
+    with one_run(REVIEWER_LOCK, busy=REVIEWER_BUSY):
+        code, lines, tip = reviewer_hub_run([hub.REVIEWER_READBACK_FLAG, reviewer_tip() or "-"])
+        for line in lines:
+            print(line, flush=True)
+        if tip:
+            reviewer_tip_keep(tip)
+        if code != 0 or tip is None:
+            raise Stop("the hub's part refused or stopped: its line above says why.")
+
+
 def cmd_kit_clone(args):
     """kit-clone, as root on the hub's machine (kit_clone), one run at a time (KIT_CLONE_LOCK): root's timer
     (maintain_central_vault) and a Mac's root step never move the clone at once."""
@@ -7882,6 +8222,16 @@ def main(argv=None):
     osv = sub.add_parser("one-server")
     osv.add_argument("--hub-user", default="fleet", help="the user the hub runs as: its server service runs as it")
     osv.set_defaults(fn=cmd_one_server)
+    rs = sub.add_parser("reviewer-setup", help="as root on the hub's host: one reviewer of release_server/reviewers/"
+                                             "DUTY.md, its apply steps 1, 3, 4 and 5, through the hub's own writes")
+    rs.add_argument("role", choices=hub.REVIEWER_ROLES,
+                    help="the role of DUTY.md's table, which is the agent's name. Only a role whose agent runs on the "
+                         "hub's own machine passes: on the review hub reviewer-2 and reviewer-security; reviewer-1 "
+                         "runs on a server of its own, and the hub refuses it")
+    rs.set_defaults(fn=cmd_reviewer_setup)
+    rr = sub.add_parser("reviewer-readback", help="as root on the hub's host: the hub's read-back of Door's ruling, "
+                                                  "beside the hub that runs; it changes nothing")
+    rr.set_defaults(fn=cmd_reviewer_readback)
     kc = sub.add_parser("kit-clone")
     kc.add_argument("--hub-user", default="fleet", help="the user the hub runs as: its checkout holds release.json")
     kc.add_argument("--source", help="the published repository; default: " + releases.DEFAULT_UPSTREAM)

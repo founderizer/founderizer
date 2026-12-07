@@ -4073,6 +4073,12 @@ def commit_message_refusal(message, author):
     return f"a line that starts with {found[0].split(':', 1)[0]}:"
 
 
+# The root command reviewer-setup (settings.reviewer_setup, hubsetup.py), while it runs in this process:
+# ["reviewer-setup <role>"], which opens the subject of each commit that commit_kit_file makes, so that the history
+# names the command and its role (Door's need 1). Empty at every other time, and in each hub that serves.
+SETUP_SUBJECT = []
+
+
 def commit_kit_file(path, data, message, more=None, author=None, allow=None, check=None, pushing=None):
     """Commit one configuration file for the owner (or its removal, with data None) on top of the hub's revision,
     straight into the origin's repository with git's plumbing (kit_tree_commit: no clone, no work tree), move origin's
@@ -4137,6 +4143,8 @@ def commit_kit_file(path, data, message, more=None, author=None, allow=None, che
     if refused:
         raise Refusal(500, f"the hub refused its own commit message, which holds {refused}: only the hub's restore "
                            f"commit and the owner's gift of a skill write such a line. Nothing was written")
+    if SETUP_SUBJECT:           # a root command of hubsetup.py runs in this process: its name and role open the subject
+        message = f"{SETUP_SUBJECT[0]}: {message}"
     writes = {path: data, **(more or {})}
     for one in writes:
         # a removal of a file that a fleet held before a copy's key names were refused (CONFIG_PLACES): the owner's

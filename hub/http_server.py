@@ -3029,6 +3029,8 @@ def main():
     if sys.argv[1:] == [START_CHECK]:       # the proof of a start line, before a unit says it (unit_follows_code):
         print(os.path.realpath(__file__))   # this file ran, and what it compiled and kept was read back above
         return 0
+    if sys.argv[1:2] in ([REVIEWER_SETUP_FLAG], [REVIEWER_READBACK_FLAG]):     # root's hubsetup.py reviewer-setup
+        return reviewer_setup_main(sys.argv[1:])        # and reviewer-readback, as the hub's user: no service starts
     diagnostics.code_id()       # the lane "Bug reports": this code's id, before a thread or a release moves a file
     threading.excepthook = thread_fault     # and a thread that ends on an error is a fault of the hub too
     sys.setswitchinterval(SWITCH_INTERVAL)      # for every thread of the hub
